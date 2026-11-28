@@ -2079,30 +2079,35 @@ impl Shell {
         self.folder_match.set(None);
         let worker_cancel = cancel.clone();
         let worker_root = root.clone();
-        let work = blocking(move || scan_folder(worker_root, query, worker_cancel));
-        let s = self.clone();
-        spawn(async move {
-            let result = work.await;
-            let current = s
-                .search_cancel
-                .borrow()
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, &cancel));
-            if !current {
-                return;
-            }
-            s.searching.set(false);
-            if s.root.get() != Some(root) {
-                s.search_notice.set("根目录已改变，旧结果已丢弃".into());
-                return;
-            }
-            match result {
-                Ok(report) => {
-                    s.search_notice.set(report.status());
-                    s.hits.set(report.hits);
+        let shell = self.clone();
+        // The start button is replaced by Cancel while this job runs.
+        self.owner.run(|| {
+            let work = blocking(move || scan_folder(worker_root, query, worker_cancel));
+            spawn(async move {
+                let result = work.await;
+                let current = shell
+                    .search_cancel
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &cancel));
+                if !current {
+                    return;
                 }
-                Err(e) => s.search_notice.set(format!("目录搜索失败：{e}").into()),
-            }
+                shell.searching.set(false);
+                if shell.root.get() != Some(root) {
+                    shell.search_notice.set("根目录已改变，旧结果已丢弃".into());
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        shell.search_notice.set(report.status());
+                        shell.hits.set(report.hits);
+                    }
+                    Err(error) => shell
+                        .search_notice
+                        .set(format!("目录搜索失败：{error}").into()),
+                }
+            });
         });
     }
     fn run(self: &Rc<Self>, id: &str) {
