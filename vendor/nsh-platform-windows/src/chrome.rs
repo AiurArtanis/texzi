@@ -2348,12 +2348,13 @@ pub fn finish_text_menu(target: TextMenuTarget, role: Option<MenuRole>) -> bool 
     else {
         return false;
     };
-    if !receiver.attached()
-        || crate::app_window::window_of(&surface, &host)
-            != crate::app_window::window_of(&surface, &receiver)
-    {
+    let owner = crate::app_window::window_of(&surface, &host);
+    if !receiver.attached() || owner != crate::app_window::window_of(&surface, &receiver) {
         return false;
     }
+    // An engine task has no WndProc input root. The edit key must reach the
+    // original workbench's mounted bindings, including its editor keymap.
+    let _input = crate::app_window::enter(&surface, owner);
     if receiver.kind() == nsh_core::ViewKind::Input {
         crate::text_input::restore_menu_focus(&surface, &receiver);
         if crate::text_input::focused(&surface).as_ref() != Some(&receiver) {

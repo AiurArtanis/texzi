@@ -4526,7 +4526,19 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
         _ => message,
     };
     let message = if let Some(large) = large {
-        let state = large.status();
+        let archived = current.as_ref().is_some_and(|doc| {
+            session_recovery::archive_location(document, doc.id).is_some_and(|location| {
+                matches!(location.state, session_recovery::ArchiveState::Written)
+                    && doc
+                        .path
+                        .with(|path| location.matches_original(path.as_deref()))
+            })
+        });
+        let state = if archived {
+            format!("{} · 草稿已归档", large.status())
+        } else {
+            large.status()
+        };
         if message.is_empty() {
             state
         } else if important(&message) {

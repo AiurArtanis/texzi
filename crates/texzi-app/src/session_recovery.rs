@@ -986,8 +986,7 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
     let mut first_error = None;
     let max_id = record.tabs.iter().map(|tab| tab.id).max().unwrap_or(0);
     for tab in record.tabs {
-        if let Some(archive) = &tab.archived {
-            first_error.get_or_insert_with(|| archive.reason.clone());
+        if tab.archived.is_some() {
             retained.push(tab);
             continue;
         }
@@ -1022,6 +1021,23 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
         }
     }
     let retained_count = retained.len();
+    let first_error = first_error.or_else(|| {
+        retained.iter().find_map(|tab| {
+            let archive = tab.archived.as_ref()?;
+            let has_preview = archive_location(shell, archive.preview_id).is_some_and(|location| {
+                shell.docs.with(|docs| {
+                    docs.iter().any(|doc| {
+                        doc.id == archive.preview_id
+                            && doc.large.is_some()
+                            && doc
+                                .path
+                                .with(|path| location.matches_original(path.as_deref()))
+                    })
+                })
+            });
+            (!has_preview).then(|| archive.reason.clone())
+        })
+    });
     if let Some(session) = shell.session.borrow().as_ref() {
         *session.retained.borrow_mut() = retained;
     }

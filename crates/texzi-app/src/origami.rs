@@ -89,6 +89,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("editor-syntax-number", "number-readable"),
     ("editor-syntax-attribute", "warning-fg"),
     ("editor-syntax-built-in", "success-fg"),
+    ("editor-syntax-emphasis", "warning-fg"),
+    ("editor-syntax-quote", "syn-str"),
 ];
 
 static PALETTE: LazyLock<Tokens> = LazyLock::new(|| {
@@ -438,6 +440,8 @@ impl SystemVisuals {
             }
             palette.set_color("editor-syntax-attribute", rgb(system.text).into());
             palette.set_color("editor-syntax-built-in", rgb(system.text).into());
+            palette.set_color("editor-syntax-emphasis", rgb(system.text).into());
+            palette.set_color("editor-syntax-quote", rgb(system.text).into());
             palette.set_color("accent-foreground", rgb(system.highlight_text).into());
             palette.set_color(
                 "sidebar-accent-foreground",

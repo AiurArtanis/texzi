@@ -43,6 +43,7 @@ pub(crate) enum Token {
     Deletion,
     Bold,
     Italic,
+    MarkdownQuote,
     /// An operator: a keyword when it is a word (Rust's `as`), else
     /// plain. Settled by its text ([`Token::settle`]).
     Operator,
@@ -68,7 +69,7 @@ impl Token {
             Self::Deletion => s.text_color(color(0xcf222e, 0xf87171)),
             Self::Bold => s.font_weight(FontWeight::BOLD),
             Self::Italic => s.italic(),
-            Self::Operator | Self::Storage => s,
+            Self::MarkdownQuote | Self::Operator | Self::Storage => s,
         }
     }
 
@@ -83,6 +84,8 @@ impl Token {
             Self::Attr => "editor-syntax-attribute",
             Self::Built => "editor-syntax-built-in",
             Self::Macro => "editor-syntax-macro",
+            Self::Bold | Self::Italic => "editor-syntax-emphasis",
+            Self::MarkdownQuote => "editor-syntax-quote",
             _ => return None,
         };
         palette.color(name)
@@ -371,6 +374,8 @@ mod syntect_syntaxes {
             Token::Bold
         } else if is("markup.italic") {
             Token::Italic
+        } else if is("markup.quote.markdown") || is("markup.blockquote.markdown") {
+            Token::MarkdownQuote
         } else {
             return None;
         };
