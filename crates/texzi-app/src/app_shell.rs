@@ -3591,6 +3591,7 @@ fn title_bar(shell: Rc<Shell>) -> impl IntoElement {
     let menus = shell.clone();
     let panel = shell.panel;
     let query = shell.palette_query;
+    let compact_menus = computed(move || shell.compact_menu());
     view()
         .flex_row()
         .items_center()
@@ -3606,7 +3607,7 @@ fn title_bar(shell: Rc<Shell>) -> impl IntoElement {
                 .flex_row()
                 .flex_shrink_0()
                 .role(AccessibilityRole::Menubar);
-            if menus.compact_menu() {
+            if compact_menus.get() {
                 row = row.child(title_menu::anchored(menus.clone(), None));
             } else {
                 for group in MenuGroup::ALL {
