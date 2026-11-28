@@ -2339,7 +2339,7 @@ pub fn focused_text_menu_target(host: nsh_core::NodeId) -> Option<TextMenuTarget
     })
 }
 
-/// Returns focus to the original live receiver and optionally invokes its native edit role.
+/// Returns focus to the original live receiver, or invokes a role once focus is back there.
 pub fn finish_text_menu(target: TextMenuTarget, role: Option<MenuRole>) -> bool {
     let Some(surface) = crate::surface::task_surface() else {
         return false;
@@ -2355,6 +2355,15 @@ pub fn finish_text_menu(target: TextMenuTarget, role: Option<MenuRole>) -> bool 
     // An engine task has no WndProc input root. The edit key must reach the
     // original workbench's mounted bindings, including its editor keymap.
     let _input = crate::app_window::enter(&surface, owner);
+    if let Some(role) = role {
+        let focused = crate::text_input::focused(&surface)
+            .or_else(|| crate::keyboard::focused_in(&surface, owner));
+        if focused.as_ref() != Some(&receiver) || !role.edits_text() {
+            return false;
+        }
+        choose(&surface, 0, Some(role), None);
+        return true;
+    }
     if receiver.kind() == nsh_core::ViewKind::Input {
         crate::text_input::restore_menu_focus(&surface, &receiver);
         if crate::text_input::focused(&surface).as_ref() != Some(&receiver) {
@@ -2362,9 +2371,6 @@ pub fn finish_text_menu(target: TextMenuTarget, role: Option<MenuRole>) -> bool 
         }
     } else if !crate::keyboard::focus_control(&surface, &receiver) {
         return false;
-    }
-    if let Some(role) = role.filter(|role| role.edits_text()) {
-        choose(&surface, 0, Some(role), None);
     }
     true
 }

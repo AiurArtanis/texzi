@@ -63,14 +63,27 @@ fn finish(
     owner.run(|| {
         spawn(async move {
             let _ = next_frame().await;
-            if shell.compact_menu_generation.get() == generation
-                && shell.compact_title_menu.with(Option::is_none)
-                && !shell.modal.get()
-            {
-                let _ = run_on_main_thread(move || {
-                    nsh_platform_windows::finish_text_menu(target, role)
-                })
-                .await;
+            let current = || {
+                shell.compact_menu_generation.get() == generation
+                    && shell.compact_title_menu.with(Option::is_none)
+                    && !shell.modal.get()
+            };
+            if !current() {
+                return;
+            }
+            let restored =
+                run_on_main_thread(move || nsh_platform_windows::finish_text_menu(target, None))
+                    .await
+                    .unwrap_or(false);
+            if restored && let Some(role) = role {
+                // Focusing the editor makes Core mount its focused bindings.
+                let _ = next_frame().await;
+                if current() {
+                    let _ = run_on_main_thread(move || {
+                        nsh_platform_windows::finish_text_menu(target, Some(role))
+                    })
+                    .await;
+                }
             }
         });
     });
@@ -161,12 +174,14 @@ fn item(
     name: impl Into<SharedString>,
     shortcut: Option<String>,
     disabled: bool,
+    close_on_select: bool,
     run: impl Fn() + 'static,
 ) -> impl IntoElement {
     let name = name.into();
     nsh_base::menu_item()
         .accessibility_label(name.clone())
         .disabled(disabled)
+        .close_on_select(close_on_select)
         .rounded(px(7.0))
         .app_class(CONTROL_STATES)
         .child(row().child(row_label(name)).child(shortcut.map(|key| {
@@ -207,15 +222,15 @@ fn root_items(shell: Rc<Shell>) -> AnyElement {
                 .child(dynamic(move || group_items(shell.clone(), group)))
         }))
         .child(separator())
-        .child(item("资源管理器", None, false, move || {
+        .child(item("资源管理器", None, false, true, move || {
             files.toggle_files()
         }))
         .child(shell.blocked("texzi.find.inFolder").is_none().then(|| {
-            item("文件夹搜索", None, false, move || {
+            item("文件夹搜索", None, false, true, move || {
                 search.run("texzi.find.inFolder")
             })
         }))
-        .child(item("设置", None, false, move || {
+        .child(item("设置", None, false, true, move || {
             settings.show_settings()
         }))
         .into_element()
@@ -241,16 +256,22 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
             let role = crate::native_menu::role(id);
             let disabled = role.is_some() && shell.compact_menu_target.with(Option::is_none);
             items.push(
-                item(command.name.clone(), shortcut, disabled, move || {
-                    if let Some(role) = role {
-                        if let Some(target) = run.compact_menu_target.get_untracked() {
-                            let generation = run.compact_menu_generation.get().wrapping_add(1);
-                            finish(&run, generation, target, Some(role));
+                item(
+                    command.name.clone(),
+                    shortcut,
+                    disabled,
+                    role.is_none(),
+                    move || {
+                        if let Some(role) = role {
+                            let (generation, target) = close(&run);
+                            if let Some(target) = target {
+                                finish(&run, generation, target, Some(role));
+                            }
+                        } else {
+                            run.run(id);
                         }
-                    } else {
-                        run.run(id);
-                    }
-                })
+                    },
+                )
                 .into_element(),
             );
         }
