@@ -1,7 +1,9 @@
-//! The compact workbench's application menu, anchored below its title button.
+//! The workbench's application menus, anchored below their title buttons.
 use super::*;
 
 const CHEVRON_RIGHT: &str = "M10 6l6 6-6 6";
+const POPUP_WIDTH: f32 = 176.0;
+const COMPACT_SUBMENU_WIDTH: f32 = 160.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Selection {
@@ -9,47 +11,104 @@ pub(super) enum Selection {
     Group(MenuGroup),
 }
 
+impl Selection {
+    fn anchored_to(self, group: Option<MenuGroup>) -> bool {
+        match (self, group) {
+            (_, None) | (Self::Root, Some(MenuGroup::File)) => true,
+            (Self::Root, _) => false,
+            (Self::Group(active), Some(anchor)) => active == anchor,
+        }
+    }
+}
+
+pub(super) fn bind_group_navigation(shell: Rc<Shell>) {
+    effect(move || {
+        if shell.compact_menu() || shell.zen.get() || shell.modal.get() {
+            return;
+        }
+        let Some(Selection::Group(group)) = shell.open_title_menu.get() else {
+            return;
+        };
+        let groups = MenuGroup::ALL;
+        let index = groups
+            .iter()
+            .position(|candidate| *candidate == group)
+            .unwrap();
+        for (key, step) in [("left", groups.len() - 1), ("right", 1)] {
+            let shell = shell.clone();
+            let next = groups[(index + step) % groups.len()];
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    repeat: false,
+                    ..Default::default()
+                },
+                move |_| shell.show_title_menu(Some(next)),
+            );
+        }
+    });
+}
+
 pub(super) fn open(shell: &Rc<Shell>, selection: Selection) {
-    if shell.compact_title_menu.with(Option::is_some) {
-        shell.compact_title_menu.set(Some(selection));
+    let previous = shell.open_title_menu.get_untracked();
+    if previous == Some(selection) {
         return;
     }
-    let generation = shell.compact_menu_generation.get().wrapping_add(1);
-    shell.compact_menu_generation.set(generation);
+    let compact = shell.compact_menu();
+    let previous_target = shell.title_menu_target.get_untracked();
+    if previous.is_some() {
+        // Even File → F10 uses the same trigger. Close that popup before
+        // presenting different items so the new level receives fresh focus.
+        shell.open_title_menu.set(None);
+    }
+    let generation = shell.title_menu_generation.get().wrapping_add(1);
+    shell.title_menu_generation.set(generation);
     let host = shell.draft_dialog_host.node();
     let owner = shell.owner.clone();
     let shell = shell.clone();
     owner.run(|| {
         spawn(async move {
-            let target = match host {
-                Some(host) => {
+            if previous.is_some() {
+                let _ = next_frame().await;
+            }
+            let target = match (previous_target, host) {
+                (Some(target), _) => Some(target),
+                (None, Some(host)) => {
                     run_on_main_thread(move || nsh_platform_windows::focused_text_menu_target(host))
                         .await
                         .ok()
                         .flatten()
                 }
-                None => None,
+                (None, None) => None,
             };
-            if shell.compact_menu_generation.get() == generation
-                && shell.compact_menu()
+            if shell.title_menu_generation.get() == generation
+                && shell.compact_menu() == compact
                 && !shell.zen.get()
                 && !shell.modal.get()
                 && !shell.current().is_some_and(|doc| doc.gate.busy())
             {
-                shell.compact_menu_target.set(target);
-                shell.compact_title_menu.set(Some(selection));
+                shell.title_menu_target.set(target);
+                shell.open_title_menu.set(Some(selection));
             }
         });
     });
 }
 
-pub(super) fn close(shell: &Shell) -> (u64, Option<nsh_platform_windows::TextMenuTarget>) {
-    let target = shell.compact_menu_target.get_untracked();
-    let generation = shell.compact_menu_generation.get().wrapping_add(1);
-    shell.compact_menu_generation.set(generation);
-    shell.compact_title_menu.set(None);
-    shell.compact_menu_target.set(None);
+fn close(shell: &Shell) -> (u64, Option<nsh_platform_windows::TextMenuTarget>) {
+    let target = shell.title_menu_target.get_untracked();
+    let generation = shell.title_menu_generation.get().wrapping_add(1);
+    shell.title_menu_generation.set(generation);
+    shell.open_title_menu.set(None);
+    shell.title_menu_target.set(None);
     (generation, target)
+}
+
+pub(super) fn dismiss(shell: &Rc<Shell>) {
+    let (generation, target) = close(shell);
+    if let Some(target) = target {
+        finish(shell, generation, target, None);
+    }
 }
 
 fn finish(
@@ -64,8 +123,8 @@ fn finish(
         spawn(async move {
             let _ = next_frame().await;
             let current = || {
-                shell.compact_menu_generation.get() == generation
-                    && shell.compact_title_menu.with(Option::is_none)
+                shell.title_menu_generation.get() == generation
+                    && shell.open_title_menu.with(Option::is_none)
                     && !shell.modal.get()
             };
             if !current() {
@@ -89,8 +148,14 @@ fn finish(
     });
 }
 
-pub(super) fn compact(shell: Rc<Shell>) -> impl IntoElement {
-    let selection = shell.compact_title_menu;
+pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoElement {
+    let selection = shell.open_title_menu;
+    let open = move || {
+        selection
+            .get()
+            .is_some_and(|selection| selection.anchored_to(group))
+    };
+    let label = group.map_or("菜单", |g| g.label().split_once('(').unwrap().0);
     let trigger = view()
         .w(px(TITLE_MENU_WIDTH))
         .h(px(27.0))
@@ -101,10 +166,12 @@ pub(super) fn compact(shell: Rc<Shell>) -> impl IntoElement {
         .app_class(CONTROL_STATES)
         .rounded(px(7.0))
         .bg(move || {
-            color(if selection.with(Option::is_some) {
+            color(if open() {
                 "selected-bg"
-            } else {
+            } else if group.is_none() {
                 "paper-subtle"
+            } else {
+                "control-face"
             })
         })
         .text_color(|| color("control-text"))
@@ -112,23 +179,41 @@ pub(super) fn compact(shell: Rc<Shell>) -> impl IntoElement {
         .focusable(false)
         .window_drag(false)
         .role(AccessibilityRole::Button)
-        .label("菜单")
-        .child(text("菜单").text_size(px(font_size("label"))))
-        .child(shell_glyph(CHEVRON_DOWN_ICON, 10.0));
+        .label(label)
+        .child(text(label).text_size(px(font_size("label"))))
+        .child(
+            group
+                .is_none()
+                .then(|| shell_glyph(CHEVRON_DOWN_ICON, 10.0)),
+        );
     let toggle = shell.clone();
+    let layout = shell.clone();
     nsh_base::menu()
-        .open(move || Some(selection.with(Option::is_some)))
+        .open(move || Some(open()))
         .focus_first_on_programmatic_open(true)
         .offset(px(5.0))
         .margin(px(5.0))
-        .popup_class("w-[176px] rounded-xl")
+        .popup_class(move || {
+            let width = if group.is_none() && selection.get() == Some(Selection::Root) {
+                // Keep the next level inside the same workbench without
+                // covering the parent rows or their right-pointing arrows.
+                (layout.content_width() - TITLE_ICON_WIDTH - COMPACT_SUBMENU_WIDTH - 12.0)
+                    .clamp(96.0, POPUP_WIDTH)
+            } else {
+                POPUP_WIDTH
+            };
+            Some(SharedString::from(format!(
+                "w-[{}px] rounded-xl",
+                width.floor() as u16
+            )))
+        })
         .popup_decoration(|_| local_glass_surface(px(12.0)))
         .trigger(trigger)
         .on_open_change(move |event: &nsh_base::MenuEvent| {
-            if let nsh_base::MenuEvent::OpenChange(open, reason) = event {
-                if *open {
-                    toggle.show_title_menu(None);
-                } else {
+            if let nsh_base::MenuEvent::OpenChange(requested, reason) = event {
+                if *requested {
+                    toggle.show_title_menu(group);
+                } else if open() {
                     let (generation, target) = close(&toggle);
                     if matches!(
                         reason,
@@ -141,9 +226,14 @@ pub(super) fn compact(shell: Rc<Shell>) -> impl IntoElement {
                 }
             }
         })
-        .child(dynamic(move || match selection.get()? {
-            Selection::Root => Some(root_items(shell.clone())),
-            Selection::Group(group) => Some(group_items(shell.clone(), group)),
+        .child(dynamic(move || {
+            match selection
+                .get()
+                .filter(|selection| selection.anchored_to(group))?
+            {
+                Selection::Root => Some(root_items(shell.clone(), group.is_none())),
+                Selection::Group(group) => Some(group_items(shell.clone(), group)),
+            }
         }))
 }
 
@@ -201,7 +291,7 @@ fn separator() -> impl IntoElement {
         .bg(divider)
 }
 
-fn root_items(shell: Rc<Shell>) -> AnyElement {
+fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
     let files = shell.clone();
     let search = shell.clone();
     let settings = shell.clone();
@@ -211,6 +301,7 @@ fn root_items(shell: Rc<Shell>) -> AnyElement {
             let label = group.label().split_once('(').unwrap().0;
             nsh_base::submenu()
                 .offset(px(4.0))
+                .when(compact, |menu| menu.popup_class("w-[160px] rounded-xl"))
                 .trigger(
                     row()
                         .label(label)
@@ -221,17 +312,23 @@ fn root_items(shell: Rc<Shell>) -> AnyElement {
                 )
                 .child(dynamic(move || group_items(shell.clone(), group)))
         }))
-        .child(separator())
-        .child(item("资源管理器", None, false, true, move || {
-            files.toggle_files()
-        }))
-        .child(shell.blocked("texzi.find.inFolder").is_none().then(|| {
-            item("文件夹搜索", None, false, true, move || {
-                search.run("texzi.find.inFolder")
+        .child(compact.then(separator))
+        .child(compact.then(|| {
+            item("资源管理器", None, false, true, move || {
+                files.toggle_files()
             })
         }))
-        .child(item("设置", None, false, true, move || {
-            settings.show_settings()
+        .child(
+            (compact && shell.blocked("texzi.find.inFolder").is_none()).then(|| {
+                item("文件夹搜索", None, false, true, move || {
+                    search.run("texzi.find.inFolder")
+                })
+            }),
+        )
+        .child(compact.then(|| {
+            item("设置", None, false, true, move || {
+                settings.show_settings()
+            })
         }))
         .into_element()
 }
@@ -254,7 +351,7 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
             let shortcut = crate::native_menu::displayed_key(command).map(str::to_owned);
             let run = shell.clone();
             let role = crate::native_menu::role(id);
-            let disabled = role.is_some() && shell.compact_menu_target.with(Option::is_none);
+            let disabled = role.is_some() && shell.title_menu_target.with(Option::is_none);
             items.push(
                 item(
                     command.name.clone(),

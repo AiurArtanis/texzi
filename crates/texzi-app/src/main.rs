@@ -106,6 +106,9 @@ mod app {
             }
             .into(),
         );
+        classes.image_paragraph = Some(
+            "max-w-[340px] rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] mt-[18px] text-[13px] text-(--ink-2)".into(),
+        );
         classes.nodes = Some(BTreeMap::from([
             ("paragraph".into(), "mb-[10px]".into()),
             (
@@ -122,7 +125,11 @@ mod app {
             ),
             (
                 "blockquote".into(),
-                "border-l-[3px] border-(--active-paper-edge) rounded-r-lg bg-muted text-(--ink-2) px-4 py-[6px] my-[10px]".into(),
+                if zen {
+                    "border-l-[3px] border-(--iris) rounded-r-lg bg-muted text-(--ink-2) px-4 py-[6px] mt-[21px] mb-[10px]"
+                } else {
+                    "border-l-[3px] border-(--active-paper-edge) rounded-r-lg bg-muted text-(--ink-2) px-4 py-[6px] my-[10px]"
+                }.into(),
             ),
             ("bulletList".into(), "pl-5 my-1".into()),
             ("orderedList".into(), "pl-5 my-1".into()),

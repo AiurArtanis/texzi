@@ -724,7 +724,7 @@ fn row(
                 .flex_1()
                 .min_w(px(0.0))
                 .max_w(px(480.0))
-                .style_when(move || narrow.get(), |style| style.flex_none().w_full())
+                .style_when(move || narrow.get(), |style| style.flex_none().basis(auto()).w_full())
                 .gap(px(4.0))
                 .child(
                     view()
@@ -1299,15 +1299,25 @@ mod tests {
             SettingsLayoutProps { narrow }
         }));
         let mut trigger = None;
+        let mut description = None;
         for _ in 0..5 {
             core.run_component_tasks();
             if let Some(batch) = core.commit() {
                 for item in batch.items {
-                    if let MountItem::ViewProps { id, props } = item
-                        && props.accessibility.role == AccessibilityRole::Combobox
-                        && props.accessibility.label.as_deref() == Some("新文件默认编码")
-                    {
-                        trigger = Some(id);
+                    match item {
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.role == AccessibilityRole::Combobox
+                                && props.accessibility.label.as_deref()
+                                    == Some("新文件默认编码") =>
+                        {
+                            trigger = Some(id);
+                        }
+                        MountItem::Text { id, text, .. }
+                            if text.text == setting_description(settings::DEFAULT_ENCODING) =>
+                        {
+                            description = Some(id);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1315,6 +1325,13 @@ mod tests {
         let trigger = trigger.unwrap();
         let bounds = core.measure(trigger).unwrap();
         assert!(bounds.page.x.0 >= 0.0 && bounds.page.x.0 + bounds.frame.size.width.0 <= width);
+        if narrow {
+            let description = core.measure(description.unwrap()).unwrap();
+            assert!(
+                bounds.page.y.0 - description.page.y.0 - description.frame.size.height.0 >= 8.0,
+                "the control must start below the wrapped setting description"
+            );
+        }
         assert!(core.component_event(
             trigger,
             EventKind::Layout,

@@ -214,7 +214,10 @@ fn gutter(ed: Ed, layer: Layer, pointer: GutterPointer) -> impl IntoElement {
                 return px(0.0);
             }
             ed.text_rev.get();
-            ed.st.borrow().line_height()
+            props
+                .fold_marker_width
+                .get()
+                .unwrap_or_else(|| ed.st.borrow().line_height())
         });
         move || width.get()
     };

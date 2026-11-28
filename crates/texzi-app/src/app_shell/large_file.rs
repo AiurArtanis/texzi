@@ -905,6 +905,8 @@ fn archive_banner(
             ArchiveState::Failed(error) => format!("无法写入恢复记录 · {error}"),
         };
         let failed = matches!(archive.state, ArchiveState::Failed(_));
+        let wide_paths = archive.clone();
+        let narrow_paths = archive.clone();
         let actions = when(written, move || {
             let copy = copy.clone();
             let location = location.clone();
@@ -1007,7 +1009,9 @@ fn archive_banner(
                                         })
                                     }),
                                 )
-                                .child(archive_paths(&archive, written, full_paths)),
+                                .child(when(side_by_side, move || {
+                                    archive_paths(&wide_paths, written, full_paths)
+                                })),
                         )
                         .child(when(
                             move || !missing.get() && feedback.with(Option::is_some),
@@ -1035,7 +1039,11 @@ fn archive_banner(
                             },
                         )),
                 )
-                .child(actions),
+                .child(actions)
+                .child(when(
+                    move || !side_by_side.get(),
+                    move || archive_paths(&narrow_paths, written, full_paths),
+                )),
         )
     })
 }
@@ -1613,8 +1621,8 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                                 .label(inspector_label)
                                 .rounded(px(12.0))
                                 .px(|| px(13.0 + border_width().0))
-                                .py(|| px(8.0 + border_width().0))
-                                .gap(px(8.0))
+                                .py(|| px(13.0 + border_width().0))
+                                .gap(px(10.0))
                                 .child(local_glass_surface(px(12.0)))
                                 .child(heading)
                                 .child(when(
@@ -1657,7 +1665,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
         .child(dynamic(move || {
             let page = file.page.get()?;
             let mut classes = nsh_base::editor::EditorClasses::default();
-            classes.gutter = Some("pl-[4px] pr-[3px]".into());
+            classes.gutter = Some("pl-[1px] pr-0".into());
             classes.line_number = Some("text-(--muted-readable)".into());
             classes.active_line_number = Some("text-(--iris) font-semibold".into());
             classes.active_line = Some("bg-(--iris) opacity-10".into());
@@ -1670,6 +1678,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     // Byte seeks do not resolve a global line number.
                     .line_numbers(true)
                     .line_number_padding(4u32)
+                    .fold_marker_width(Some(px(12.0)))
                     .font_size(px(14.0))
                     .line_height(px(24.0))
                     .classes(classes)

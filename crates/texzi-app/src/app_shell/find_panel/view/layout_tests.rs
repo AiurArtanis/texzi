@@ -25,8 +25,11 @@ const SECOND_ROW: [&str; 3] = ["替换为", "替换当前", "全部替换"];
 #[component]
 fn SplitFindFixture() -> impl IntoElement {
     let shell = Shell::new();
-    shell.add(NativeView::fixture("one two"), None);
-    let doc = shell.current().unwrap();
+    let doc = shell.add_with_mode(
+        NativeView::fixture("one two"),
+        Some(PathBuf::from("paired.md")),
+        Some(false),
+    );
     doc.gate.source_mounted();
     assert_eq!(status_scope(&shell), None);
     open(&shell, false);
@@ -45,6 +48,13 @@ fn SplitFindFixture() -> impl IntoElement {
                 .flex_1()
                 .min_w(px(0.0))
                 .relative()
+                .child(
+                    mode_button(shell.clone(), doc.clone(), false, Some(computed(|| true)))
+                        .label("编辑模式")
+                        .absolute()
+                        .right(px(16.0))
+                        .top(px(MODE_CONTROLS_TOP)),
+                )
                 .child(overlay(shell, doc)),
         )
 }
@@ -103,7 +113,8 @@ fn find_overlay_wraps_in_160_dip_group_and_preserves_mounted_inputs_and_controls
         );
     }
     let card = measured(&core, &names, "文内查找");
-    assert_eq!(card.page.y.0, 40.0);
+    let mode = measured(&core, &names, "编辑模式");
+    assert!(card.page.y.0 - mode.page.y.0 - mode.frame.size.height.0 >= 5.0);
     assert_eq!(card.frame.size.width.0, 404.0);
     assert!((card.page.x.0 + card.frame.size.width.0 - (1125.0 - 14.0)).abs() <= 1.0);
     let start = measured(&core, &names, "显示或收起替换");
@@ -135,6 +146,8 @@ fn find_overlay_wraps_in_160_dip_group_and_preserves_mounted_inputs_and_controls
     settle(&mut core, &mut names);
     assert_eq!((names["查找文字"], names["替换为"]), (query, replacement));
     let card = measured(&core, &names, "文内查找");
+    let mode = measured(&core, &names, "编辑模式");
+    assert!(card.page.y.0 - mode.page.y.0 - mode.frame.size.height.0 >= 5.0);
     assert!((card.frame.size.width.0 - 132.0).abs() <= 1.0);
     assert!(measured(&core, &names, "查找文字").frame.size.width.0 >= 64.0);
     assert!(measured(&core, &names, "替换为").frame.size.width.0 >= 80.0);

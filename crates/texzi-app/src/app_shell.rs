@@ -131,23 +131,67 @@ struct OpenedFolderMatch {
 }
 
 #[derive(Clone, PartialEq, Default)]
-struct FolderSearchStatus {
+struct SearchStatus {
     summary: String,
+    counts: String,
+    budget: String,
     detail: String,
 }
 
-impl From<String> for FolderSearchStatus {
+impl From<String> for SearchStatus {
     fn from(summary: String) -> Self {
         Self {
             summary,
-            detail: String::new(),
+            ..Self::default()
         }
     }
 }
 
-impl From<&str> for FolderSearchStatus {
+impl From<&str> for SearchStatus {
     fn from(summary: &str) -> Self {
         summary.to_owned().into()
+    }
+}
+
+impl SearchStatus {
+    fn quick(
+        report: &crate::quick_open::ScanReport,
+        limits: crate::quick_open::ScanLimits,
+    ) -> Self {
+        let completion = if report.cancelled {
+            "扫描已取消"
+        } else {
+            "扫描结束"
+        };
+        let summary = if report.limited {
+            format!("{completion} · 结果不完整")
+        } else {
+            completion.to_owned()
+        };
+        let counts = format!(
+            "{} 个候选 · 检查 {} · 跳过 {}",
+            report.files.len(),
+            report.scanned,
+            report.skipped,
+        );
+        let budget = format!(
+            "上限 {} 项、{} 个文件候选。",
+            limits.max_entries, limits.max_files
+        );
+        let mut detail = String::from("不跟随链接。");
+        if !report.errors.is_empty() {
+            detail.push('\n');
+            detail.push_str(&report.errors.join("\n"));
+        }
+        if report.errors_omitted > 0 {
+            detail.push_str(&format!("\n另有 {} 个错误未展开。", report.errors_omitted));
+        }
+        Self {
+            summary,
+            counts,
+            budget,
+            detail,
+        }
     }
 }
 
@@ -165,32 +209,36 @@ struct SearchReport {
 }
 
 impl SearchReport {
-    fn status(&self) -> FolderSearchStatus {
+    fn status(&self) -> SearchStatus {
         let completion = if self.cancelled {
             "已取消"
         } else {
             "搜索完成"
         };
-        let limit = if self.limited {
-            " · 已达预算，结果不完整"
-        } else {
-            ""
-        };
-        let summary = format!(
-            "{completion} · 已读 {} 个 UTF-8 文本 · {} 行命中 · 跳过 {} 项{limit}",
-            self.scanned,
-            self.hits.len(),
-            self.skipped
+        let mut summary = format!("{completion} · 命中 {} 行", self.hits.len());
+        if self.limited {
+            summary.push_str(" · 结果不完整");
+        }
+        let counts = format!(
+            "已读 {} 个 UTF-8 文本 · 跳过 {} 项",
+            self.scanned, self.skipped
         );
-        let mut detail = format!(
-            "上限 {FOLDER_SEARCH_ENTRIES} 目录或文件、{FOLDER_SEARCH_HITS} 行、单文件 {} MiB。跳过链接、非 UTF-8、二进制、大文件及不可读项。",
+        let budget = format!(
+            "上限 {FOLDER_SEARCH_ENTRIES} 项 · {FOLDER_SEARCH_HITS} 行 · {} MiB/文件",
             FOLDER_SEARCH_BYTES / (1024 * 1024)
         );
+        let mut detail =
+            String::from("已读统计仅含 UTF-8 文本。跳过链接、非 UTF-8、二进制、大文件及不可读项。");
         if !self.errors.is_empty() {
             detail.push('\n');
             detail.push_str(&self.errors.join("\n"));
         }
-        FolderSearchStatus { summary, detail }
+        SearchStatus {
+            summary,
+            counts,
+            budget,
+            detail,
+        }
     }
 }
 
@@ -516,9 +564,9 @@ struct Shell {
     query: Signal<String>,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
-    compact_title_menu: Signal<Option<title_menu::Selection>>,
-    compact_menu_target: Signal<Option<nsh_platform_windows::TextMenuTarget>>,
-    compact_menu_generation: Cell<u64>,
+    open_title_menu: Signal<Option<title_menu::Selection>>,
+    title_menu_target: Signal<Option<nsh_platform_windows::TextMenuTarget>>,
+    title_menu_generation: Cell<u64>,
     find_panel: find_panel::State,
     zen: Signal<bool>,
     zen_exit: Rc<crate::zen_state::ZenState>,
@@ -537,14 +585,14 @@ struct Shell {
     hits: Signal<Vec<SearchHit>>,
     search_query: Signal<String>,
     search_origin: Signal<Option<(PathBuf, String)>>,
-    search_notice: Signal<FolderSearchStatus>,
+    search_notice: Signal<SearchStatus>,
     folder_match: Signal<Option<OpenedFolderMatch>>,
     searching: Signal<bool>,
     search_cancel: RefCell<Option<Arc<AtomicBool>>>,
     recent: Signal<Vec<PathBuf>>,
     quick_files: Signal<Vec<crate::quick_open::Candidate>>,
     quick_origin: Signal<Option<PathBuf>>,
-    quick_notice: Signal<String>,
+    quick_notice: Signal<SearchStatus>,
     quick_scanning: Signal<bool>,
     quick_cancel: RefCell<Option<Arc<AtomicBool>>>,
 }
@@ -610,7 +658,7 @@ impl Shell {
         let panel = self.panel.get();
         !is_quick_panel(&panel)
             && !find_panel::is_open(&panel)
-            && self.compact_title_menu.with(Option::is_none)
+            && self.open_title_menu.with(Option::is_none)
             && !self
                 .current()
                 .is_some_and(|doc| doc.displayed_rich() && doc.controls.table.is_open())
@@ -809,9 +857,9 @@ impl Shell {
             query: signal(String::new()),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
-            compact_title_menu: signal(None),
-            compact_menu_target: signal(None),
-            compact_menu_generation: Cell::new(0),
+            open_title_menu: signal(None),
+            title_menu_target: signal(None),
+            title_menu_generation: Cell::new(0),
             find_panel: find_panel::State::new(),
             zen: signal(false),
             zen_exit: crate::zen_state::ZenState::new(),
@@ -830,14 +878,14 @@ impl Shell {
             hits: signal(vec![]),
             search_query: signal(String::new()),
             search_origin: signal(None),
-            search_notice: signal(FolderSearchStatus::default()),
+            search_notice: signal(SearchStatus::default()),
             folder_match: signal(None),
             searching: signal(false),
             search_cancel: RefCell::new(None),
             recent: signal(vec![]),
             quick_files: signal(vec![]),
             quick_origin: signal(None),
-            quick_notice: signal(String::new()),
+            quick_notice: signal(SearchStatus::default()),
             quick_scanning: signal(false),
             quick_cancel: RefCell::new(None),
         });
@@ -927,6 +975,7 @@ impl Shell {
                 move |_| menus.show_title_menu(Some(group)),
             );
         }
+        title_menu::bind_group_navigation(s.clone());
         let source_sidebar = s.clone();
         effect(move || {
             if source_sidebar
@@ -1060,7 +1109,7 @@ impl Shell {
         if self.modal.get() || self.current().is_some_and(|doc| doc.gate.busy()) {
             return;
         }
-        if self.compact_menu() && !self.zen.get() {
+        if !self.zen.get() {
             title_menu::open(
                 self,
                 group.map_or(title_menu::Selection::Root, title_menu::Selection::Group),
@@ -1294,13 +1343,8 @@ impl Shell {
             .set("正在列出当前文件夹的文件；可以先搜索已打开和最近文件".into());
         let worker_root = root.clone();
         let worker_cancel = cancel.clone();
-        let work = blocking(move || {
-            crate::quick_open::scan(
-                worker_root,
-                crate::quick_open::ScanLimits::default(),
-                worker_cancel,
-            )
-        });
+        let limits = crate::quick_open::ScanLimits::default();
+        let work = blocking(move || crate::quick_open::scan(worker_root, limits, worker_cancel));
         let shell = self.clone();
         spawn(async move {
             let result = work.await;
@@ -1316,17 +1360,12 @@ impl Shell {
             shell.quick_scanning.set(false);
             match result {
                 Ok(report) => {
-                    shell.quick_notice.set(format!(
-                        "{}：{} 个文件候选，检查 {} 项，跳过 {} 项{}。单次最多 2000 项；不跟随链接。{}{}",
-                        if report.cancelled { "扫描已取消" } else { "扫描结束" },
-                        report.files.len(), report.scanned, report.skipped,
-                        if report.limited { "；结果不完整，已达扫描预算" } else { "" },
-                        report.errors.join("\n"),
-                        if report.errors_omitted > 0 { format!("；另有 {} 个错误未展开", report.errors_omitted) } else { String::new() },
-                    ));
+                    shell.quick_notice.set(SearchStatus::quick(&report, limits));
                     shell.quick_files.set(report.files);
                 }
-                Err(error) => shell.quick_notice.set(format!("目录候选扫描失败：{error}")),
+                Err(error) => shell
+                    .quick_notice
+                    .set(format!("目录候选扫描失败：{error}").into()),
             }
         });
     }
@@ -3165,43 +3204,48 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             move || {
                 let breadcrumb_doc = breadcrumb_doc.clone();
                 view()
-                    .h(px(29.0))
                     .bg(|| color("paper"))
                     .flex_shrink_0()
-                    .justify_center()
-                    .pl(px(14.0))
-                    .pr(right_inset)
-                    .border_b(border_width)
-                    .border_color(divider)
                     .child(
-                        text(move || {
-                            let Some(path) = path.get() else {
-                                return String::new();
-                            };
-                            let mut label = breadcrumb_text(&path, root.get().as_deref());
-                            if current_panel.get() == "folder"
-                                && let Some(hit) =
-                                    folder_match.get().filter(|hit| hit.document == document)
-                            {
-                                breadcrumb_doc.source.track();
-                                if breadcrumb_doc
-                                    .source
-                                    .snapshot()
-                                    .is_ok_and(|source| source.revision == hit.revision)
-                                {
-                                    label.push_str(&format!(
-                                        " · 已定位至第 {} 行",
-                                        hit.range.start.line + 1
-                                    ));
-                                }
-                            }
-                            label
-                        })
-                        .text_color(secondary_foreground)
-                        .text_size(px(font_size("meta")))
-                        .number_of_lines(1)
-                        .text_overflow(EllipsizeMode::Middle),
+                        view()
+                            .h(px(29.0))
+                            .justify_center()
+                            .pl(px(14.0))
+                            .pr(right_inset)
+                            .border_b(border_width)
+                            .border_color(divider)
+                            .child(
+                                text(move || {
+                                    let Some(path) = path.get() else {
+                                        return String::new();
+                                    };
+                                    let mut label = breadcrumb_text(&path, root.get().as_deref());
+                                    if current_panel.get() == "folder"
+                                        && let Some(hit) = folder_match
+                                            .get()
+                                            .filter(|hit| hit.document == document)
+                                    {
+                                        breadcrumb_doc.source.track();
+                                        if breadcrumb_doc
+                                            .source
+                                            .snapshot()
+                                            .is_ok_and(|source| source.revision == hit.revision)
+                                        {
+                                            label.push_str(&format!(
+                                                " · 已定位至第 {} 行",
+                                                hit.range.start.line + 1
+                                            ));
+                                        }
+                                    }
+                                    label
+                                })
+                                .text_color(secondary_foreground)
+                                .text_size(px(font_size("meta")))
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Middle),
+                            ),
                     )
+                    .child(view().h(px(12.0)))
             },
         ))
         .child(content)
@@ -3211,7 +3255,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             move || {
                 format_button(format_shell.clone(), format_doc.clone(), second)
                     .absolute()
-                    .top(px(12.0))
+                    .top(px(MODE_CONTROLS_TOP))
                     .right(move || px(mode_capsule_width(wide_paper.get()) + 21.0))
                     .z_index(1)
             },
@@ -3221,7 +3265,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             move || {
                 mode_button(s.clone(), doc.clone(), second, Some(wide_paper))
                     .absolute()
-                    .top(px(12.0))
+                    .top(px(MODE_CONTROLS_TOP))
                     .right(px(16.0))
                     .z_index(1)
             },
@@ -3265,6 +3309,12 @@ fn can_show_mode_button(doc: &Document) -> bool {
         && (doc.is_markdown() || doc.displayed_rich() || doc.pending_mode.get().is_some())
 }
 
+const MODE_CONTROLS_TOP: f32 = 12.0;
+
+fn mode_capsule_height() -> f32 {
+    metric("modeHeight") + 4.0
+}
+
 fn mode_capsule_width(labelled: bool) -> f32 {
     let segment = if labelled { 64.0 } else { metric("modeWidth") };
     segment * 2.0 + 6.0
@@ -3282,7 +3332,7 @@ fn mode_button(
             .test_id("texzi.editor.mode-toggle")
             .relative()
             .w(move || px(mode_capsule_width(labelled.get())))
-            .h(px(metric("modeHeight") + 4.0))
+            .h(px(mode_capsule_height()))
             .flex_row()
             .flex_shrink_0()
             .items_center()
@@ -3530,39 +3580,6 @@ pub fn view_shell() -> impl IntoElement {
     render_shell(Shell::new())
 }
 
-fn title_menu_button(
-    label: &'static str,
-    shell: Rc<Shell>,
-    group: Option<MenuGroup>,
-) -> impl IntoElement {
-    let compact = group.is_none();
-    view()
-        .w(px(TITLE_MENU_WIDTH))
-        .h(px(27.0))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(3.0))
-        .app_class(CONTROL_STATES)
-        .rounded(px(6.0))
-        .bg(move || {
-            if compact {
-                color("paper-subtle")
-            } else {
-                color("control-face")
-            }
-        })
-        .text_color(|| color("control-text"))
-        .text_size(px(font_size("label")))
-        .focusable(false)
-        .window_drag(false)
-        .role(AccessibilityRole::Button)
-        .label(label)
-        .child(text(label))
-        .child(compact.then(|| shell_glyph(CHEVRON_DOWN_ICON, 11.0)))
-        .on_press(move |_: &()| shell.show_title_menu(group))
-}
-
 fn title_bar(shell: Rc<Shell>) -> impl IntoElement {
     let window = shell.window.clone();
     let search = shell.clone();
@@ -3590,11 +3607,10 @@ fn title_bar(shell: Rc<Shell>) -> impl IntoElement {
                 .flex_shrink_0()
                 .role(AccessibilityRole::Menubar);
             if menus.compact_menu() {
-                row = row.child(title_menu::compact(menus.clone()));
+                row = row.child(title_menu::anchored(menus.clone(), None));
             } else {
                 for group in MenuGroup::ALL {
-                    let label = group.label().split_once('(').unwrap().0;
-                    row = row.child(title_menu_button(label, menus.clone(), Some(group)));
+                    row = row.child(title_menu::anchored(menus.clone(), Some(group)));
                 }
             }
             row
@@ -4222,12 +4238,15 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let narrow = signal(false);
     let editor_width = signal(None::<Points>);
     let layout = s.clone();
+    let compact_menus = stored(layout.compact_menu());
     effect(move || {
         let width = layout.content_width();
-        if (!layout.compact_menu() || layout.zen.get())
-            && layout.compact_title_menu.with(Option::is_some)
+        let compact = layout.compact_menu();
+        if (compact_menus.replace(compact) != compact || layout.zen.get())
+            && (layout.open_title_menu.get_untracked().is_some()
+                || layout.title_menu_target.get_untracked().is_some())
         {
-            title_menu::close(&layout);
+            title_menu::dismiss(&layout);
         }
         let categories = if width < metric("settingsStackBelow") {
             0.0
@@ -4854,7 +4873,20 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                     .text_color(secondary_foreground)
                     .text_size(px(font_size("meta"))),
             )
-            .child(button("打开文件夹", s, "texzi.folder.open"))
+            .child(
+                nsh_base::button()
+                    .self_center()
+                    .h(px(metric("field")))
+                    .px(px(12.0))
+                    .rounded(px(7.0))
+                    .border(border_width)
+                    .border_color(divider)
+                    .bg(|| color("control-face"))
+                    .text_color(|| color("control-text"))
+                    .app_class(CONTROL_STATES)
+                    .child(text("打开文件夹"))
+                    .on_press(move |_: &()| s.run("texzi.folder.open")),
+            )
             .into_element();
     };
     let expanded = s.expanded.get();
@@ -5247,6 +5279,7 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
     let search = s.clone();
     let notice = s.quick_notice;
     let scanning = s.quick_scanning;
+    let scan_details = signal(false);
     let stop = s.clone();
     let description = local_glass_description("muted-readable");
     let content = view()
@@ -5394,31 +5427,41 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
         )
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
+                .gap(px(4.0))
                 .px(px(12.0))
                 .py(px(6.0))
                 .border_t(border_width)
                 .border_color(divider)
-                .child(text("↑↓ 选择 · Enter 打开或执行 · Esc 关闭")
-                    .text_color(description).text_size(px(font_size("meta")))
-                    .min_w(px(0.0)))
+                .child(view().flex_row().flex_wrap().items_center().justify_between().gap(px(4.0))
+                    .child(text("↑↓ 选择 · Enter 打开或执行 · Esc 关闭")
+                        .text_color(description).text_size(px(font_size("meta"))))
+                    .child(when(move || files && scanning.get(), move || {
+                        let stop = stop.clone();
+                        nsh_base::button().flex_shrink_0()
+                            .child(text("取消目录扫描").text_size(px(font_size("meta"))))
+                            .on_press(move |_: &()| stop.cancel_quick(true))
+                    })))
+                .child(when(move || files && notice.with(|status| !status.summary.is_empty()), move || {
+                    view().flex_row().items_center().gap(px(6.0))
+                        .child(text(move || notice.with(|status| {
+                            if status.counts.is_empty() {
+                                status.summary.clone()
+                            } else {
+                                format!("{} · {}", status.summary, status.counts)
+                            }
+                        }))
+                        .flex_1().min_w(px(0.0)).text_color(description).text_size(px(font_size("meta"))))
+                        .child(when(move || notice.with(|status| !status.detail.is_empty()),
+                            move || scan_detail_button("目录扫描详情", scan_details)))
+                }))
                 .child(when(
-                    move || files && !notice.with(String::is_empty),
-                    move || text(move || notice.get())
-                        .label(move || notice.get())
-                        .accessible(true)
-                        .flex_1().min_w(px(0.0)).ml(auto())
-                        .number_of_lines(1).text_overflow(EllipsizeMode::Tail)
-                        .text_color(description).text_size(px(font_size("meta"))),
-                ))
-                .child(when(move || files && scanning.get(), move || {
-                    let stop = stop.clone();
-                    nsh_base::button().flex_shrink_0()
-                        .child(text("取消目录扫描").text_size(px(font_size("meta"))))
-                        .on_press(move |_: &()| stop.cancel_quick(true))
-                })),
+                    move || files && scan_details.get() && notice.with(|status| !status.detail.is_empty()),
+                    move || scroll().max_h(px(90.0)).min_h(px(0.0)).child(
+                        view().gap(px(3.0)).text_color(description).text_size(px(font_size("meta")))
+                            .child(text(move || notice.with(|status| status.budget.clone())))
+                            .child(text(move || notice.with(|status| status.detail.clone())))
+                    ),
+                )),
         );
     // Clip the controls after the glass has sampled the surrounding workbench.
     view()
@@ -5439,6 +5482,7 @@ fn folder_search_panel(s: Rc<Shell>) -> impl IntoElement {
     let cancel = s.clone();
     let results = s.clone();
     let field_focused = signal(false);
+    let search_details = signal(false);
     let same_query = move || match (root.get(), origin.get()) {
         (Some(root), Some((searched_root, searched_query))) => {
             root == searched_root && query.get() == searched_query
@@ -5687,7 +5731,37 @@ fn folder_search_panel(s: Rc<Shell>) -> impl IntoElement {
                         .tabular_nums(),
                     )
                     .child(when(
-                        move || same_query() && notice.with(|status| !status.detail.is_empty()),
+                        move || same_query() && notice.with(|status| !status.counts.is_empty()),
+                        move || {
+                            text(move || notice.with(|status| status.counts.clone()))
+                                .text_size(px(font_size("meta")))
+                                .tabular_nums()
+                                .text_color(|| color("ink-1"))
+                        },
+                    ))
+                    .child(when(
+                        move || same_query() && notice.with(|status| !status.budget.is_empty()),
+                        move || {
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.0))
+                                .child(
+                                    text(move || notice.with(|status| status.budget.clone()))
+                                        .text_size(px(font_size("meta")))
+                                        .text_color(secondary_foreground),
+                                )
+                                .child(scan_detail_button("文件夹搜索详情", search_details))
+                        },
+                    ))
+                    .child(when(
+                        move || {
+                            same_query()
+                                && search_details.get()
+                                && notice.with(|status| !status.detail.is_empty())
+                        },
                         move || {
                             text(move || notice.with(|status| status.detail.clone()))
                                 .text_size(px(font_size("meta")))
@@ -5696,6 +5770,35 @@ fn folder_search_panel(s: Rc<Shell>) -> impl IntoElement {
                     )),
             ),
         )
+}
+
+fn scan_detail_button(label: &'static str, expanded: Signal<bool>) -> impl IntoElement {
+    view()
+        .role(AccessibilityRole::Button)
+        .focusable(true)
+        .label(label)
+        .accessibility_state(move || nsh_core::AccessibilityState {
+            expanded: Some(expanded.get()),
+            ..Default::default()
+        })
+        .flex_shrink_0()
+        .h(px(20.0))
+        .px(px(5.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(5.0))
+        .app_class(CONTROL_STATES)
+        .child(
+            text(move || {
+                if expanded.get() {
+                    "收起详情"
+                } else {
+                    "详情"
+                }
+            })
+            .text_size(px(font_size("meta"))),
+        )
+        .on_press(move |_: &()| expanded.update(|open| *open = !*open))
 }
 
 fn folder_search_button(label: &'static str) -> nsh_base::ButtonElement {

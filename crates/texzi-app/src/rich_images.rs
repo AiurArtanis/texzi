@@ -4,7 +4,7 @@ use crate::origami::{border_width, color, font_size};
 use nsh_base::rich_editor::{
     model::Node,
     state::NodeSelection,
-    view::{EditorSession, NodeView, NodeViewCx},
+    view::{EditorSession, NodeView, NodeViewCx, RichEditorClasses},
 };
 use nsh_core::prelude::*;
 use nsh_core::{AccessibilityRole, EllipsizeMode};
@@ -150,6 +150,15 @@ impl NodeView for ImageNodeView {
         let source = display.resolved.clone();
         let accessible = display.alt.clone();
         let selected = cx.selected();
+        let shares_paragraph_card = cx.pos().is_some_and(|position| {
+            let state = cx.session.state();
+            state.doc().resolve(position).is_ok_and(|resolved| {
+                resolved.index(resolved.depth) == 0
+                    && RichEditorClasses::is_image_paragraph(resolved.parent())
+            })
+        });
+        let thumbnail_only =
+            move || shares_paragraph_card && !selected.get() && notice.with(String::is_empty);
         let address = if display.original.is_empty() {
             "（无地址）"
         } else {
@@ -166,15 +175,24 @@ impl NodeView for ImageNodeView {
             "重试加载"
         };
         view()
-            .w(px(340.0))
+            .w(move || px(if thumbnail_only() { 32.0 } else { 340.0 }))
             .max_w(relative(1.0))
-            .mb(px(16.0))
+            .mb(px(if shares_paragraph_card { 0.0 } else { 16.0 }))
             .p(px(1.0))
             .gap(px(2.0))
             .rounded(px(9.0))
-            .bg(|| color("paper-subtle"))
+            .bg(move || {
+                if thumbnail_only() {
+                    rgba(0).into()
+                } else {
+                    color("paper-subtle")
+                }
+            })
             .border(border_width)
             .border_color(move || {
+                if thumbnail_only() {
+                    return rgba(0).into();
+                }
                 color(if selected.get() {
                     "active-paper-edge"
                 } else {
@@ -183,14 +201,14 @@ impl NodeView for ImageNodeView {
             })
             .child(
                 view()
-                    .min_h(px(42.0))
+                    .min_h(move || px(if thumbnail_only() { 28.0 } else { 42.0 }))
                     .min_w(px(0.0))
                     .flex_row()
                     .flex_wrap()
                     .items_center()
                     .gap(px(10.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(move || px(if thumbnail_only() { 0.0 } else { 10.0 }))
+                    .py(move || px(if thumbnail_only() { 0.0 } else { 6.0 }))
                     .rounded(px(7.0))
                     .focusable(true)
                     .role(AccessibilityRole::Button)
@@ -228,15 +246,18 @@ impl NodeView for ImageNodeView {
                                 .into_element(),
                         )
                     }))
-                    .child(
-                        text(caption)
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .number_of_lines(1)
-                            .text_overflow(EllipsizeMode::Middle)
-                            .text_size(px(font_size("label")))
-                            .text_color(|| color("muted-readable")),
-                    )
+                    .child(when(
+                        move || !thumbnail_only(),
+                        move || {
+                            text(caption.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Middle)
+                                .text_size(px(font_size("label")))
+                                .text_color(|| color("muted-readable"))
+                        },
+                    ))
                     .on_press(move |_: &()| {
                         let result = get_pos()
                             .ok_or_else(|| "图片位置已变化，请重新选择".to_owned())

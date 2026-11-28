@@ -3081,6 +3081,8 @@ pub struct SubmenuProps {
     /// As a sheet: the row above its items that returns to the items it
     /// is among (Escape and back do too).
     pub back: Prop<Option<Slot>>,
+    /// An optional popup class for this level. Defaults to the menu's class.
+    pub popup_class: Prop<Option<SharedString>>,
     /// Its items.
     #[prop(lazy)]
     pub children: Prop<Children>,
@@ -3143,7 +3145,11 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
             }
     });
     let sub_open = computed(move || wanted.get() && !away.get());
-    let presence = PopupPresence::new(move || sub_open.get(), menu.looks);
+    let mut looks = menu.looks;
+    if props.popup_class.get_untracked().is_some() {
+        looks.class = Some(props.popup_class);
+    }
+    let presence = PopupPresence::new(move || sub_open.get(), looks);
     // A sheet's: while its items are on the path.
     let open = match sheet {
         true => computed(move || around.get() && path.with(|p| p.contains(&id))),

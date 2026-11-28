@@ -120,6 +120,9 @@ pub struct EditorProps {
     /// (default true).
     #[prop(default = true)]
     pub folding: Prop<bool>,
+    /// Width of the fold marker column. Defaults to one line height.
+    #[prop(default)]
+    pub fold_marker_width: Prop<Option<Points>>,
     /// Brackets and quotes close as they are typed (default true).
     #[prop(default = true)]
     pub auto_close: Prop<bool>,
