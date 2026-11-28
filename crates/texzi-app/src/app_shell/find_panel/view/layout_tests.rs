@@ -28,7 +28,12 @@ fn SplitFindFixture() -> impl IntoElement {
     shell.add(NativeView::fixture("one two"), None);
     let doc = shell.current().unwrap();
     doc.gate.source_mounted();
+    assert_eq!(status_scope(&shell), None);
     open(&shell, false);
+    assert_eq!(
+        status_scope(&shell).as_deref(),
+        Some("查找范围：源码 · 普通文字 · 不区分大小写")
+    );
     shell.find_panel.status.set("源码 · 1/2".into());
     view()
         .size_full()
@@ -97,9 +102,13 @@ fn find_overlay_wraps_in_160_dip_group_and_preserves_mounted_inputs_and_controls
             "{name}"
         );
     }
+    let card = measured(&core, &names, "文内查找");
+    assert_eq!(card.page.y.0, 40.0);
+    assert_eq!(card.frame.size.width.0, 404.0);
+    assert!((card.page.x.0 + card.frame.size.width.0 - (1125.0 - 14.0)).abs() <= 1.0);
     let start = measured(&core, &names, "显示或收起替换");
     let end = measured(&core, &names, "关闭文内查找");
-    assert!((end.page.x.0 + end.frame.size.width.0 - start.page.x.0 - 376.0).abs() <= 1.0);
+    assert!((end.page.x.0 + end.frame.size.width.0 - start.page.x.0 - 384.0).abs() <= 1.0);
     let scope = measured(&core, &names, "范围：源码 · 普通文字 · 不区分大小写");
     assert!(center_y(scope) > row_y);
     assert!(!names.contains_key("替换为"));
@@ -111,6 +120,8 @@ fn find_overlay_wraps_in_160_dip_group_and_preserves_mounted_inputs_and_controls
     settle(&mut core, &mut names);
     let replace_y = center_y(measured(&core, &names, "替换为"));
     assert!(replace_y > row_y);
+    let height = measured(&core, &names, "文内查找").frame.size.height.0;
+    assert!((99.0..=111.0).contains(&height), "expanded card: {height}");
     for name in SECOND_ROW {
         assert!(
             (center_y(measured(&core, &names, name)) - replace_y).abs() <= 1.0,
@@ -123,6 +134,8 @@ fn find_overlay_wraps_in_160_dip_group_and_preserves_mounted_inputs_and_controls
     core.set_viewport(size(325.0)); // 160 + 5 + 160 DIP
     settle(&mut core, &mut names);
     assert_eq!((names["查找文字"], names["替换为"]), (query, replacement));
+    let card = measured(&core, &names, "文内查找");
+    assert!((card.frame.size.width.0 - 132.0).abs() <= 1.0);
     assert!(measured(&core, &names, "查找文字").frame.size.width.0 >= 64.0);
     assert!(measured(&core, &names, "替换为").frame.size.width.0 >= 80.0);
     let mut placed = Vec::new();

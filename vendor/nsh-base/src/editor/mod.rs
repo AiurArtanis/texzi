@@ -104,6 +104,9 @@ pub struct EditorProps {
     /// The gutter's line numbers (default true).
     #[prop(default = true)]
     pub line_numbers: Prop<bool>,
+    /// Minimum digits shown in each gutter line number, padded with zeroes.
+    #[prop(default)]
+    pub line_number_padding: Prop<u32>,
     /// Long lines wrap at the editor's width, rather than scrolling
     /// sideways.
     #[prop(default)]

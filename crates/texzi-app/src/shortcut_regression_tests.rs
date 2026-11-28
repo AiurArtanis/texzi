@@ -743,7 +743,7 @@ fn activity_settings_opens_one_closable_tab_at_the_bottom() {
     assert!(frame.page.y.0 + frame.frame.size.height.0 <= 600.0 - 26.0);
     assert_eq!(
         core.tokens().color("paper"),
-        Some(AdaptiveColor::rgb(0xfcfcfe, 0x161923))
+        Some(AdaptiveColor::rgb(0xfcfcfe, 0x151923))
     );
     assert!(core.component_event(gear, EventKind::Press, &EventPayload::None));
     let opened = controls(&mut core);

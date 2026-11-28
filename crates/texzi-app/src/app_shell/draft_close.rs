@@ -97,7 +97,7 @@ fn draft_summary(draft: &Document) -> (Option<String>, Option<String>) {
     if first_line.next().is_some() {
         excerpt.push('…');
     }
-    (Some(format!("1 │ {excerpt}")), Some(stats))
+    (Some(format!("1   {excerpt}")), Some(stats))
 }
 
 impl Shell {

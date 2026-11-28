@@ -605,7 +605,6 @@ pub struct RawBlockAction {
     pub revision: u64,
     pub source: std::ops::Range<usize>,
     pub line: usize,
-    pub preview: String,
 }
 
 /// The visible mode changes only after a complete destination was prepared.
@@ -682,6 +681,41 @@ impl ModeGate {
     pub fn busy(&self) -> bool {
         self.source.is_composing() || self.rich.is_composing()
     }
+    fn raw_action(
+        owner: &RichOwner,
+        block: &crate::rich_projection::Block,
+    ) -> Option<RawBlockAction> {
+        let revision = owner.revision.get_untracked();
+        let snapshot = owner.native.body_snapshot()?;
+        if snapshot.revision.0 != revision {
+            return None;
+        }
+        let (line, _) = snapshot.body.line_column(block.source.start).ok()?;
+        Some(RawBlockAction {
+            revision,
+            source: block.source.clone(),
+            line,
+        })
+    }
+
+    pub(crate) fn raw_block_at(&self, position: usize) -> Option<RawBlockAction> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        owner.native.track();
+        let p = owner.projection.borrow();
+        let at = p.doc.resolve(position).ok()?;
+        let block = p.blocks.get(at.index(0))?;
+        if at.depth == 0 && block.opaque {
+            Self::raw_action(owner, block)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
     pub fn raw_blocks(&self) -> Vec<RawBlockAction> {
         if !self.rich_mode.get() {
             return vec![];
@@ -695,22 +729,7 @@ impl ModeGate {
         p.blocks
             .iter()
             .filter(|block| block.opaque)
-            .map(|block| RawBlockAction {
-                revision: owner.revision.get_untracked(),
-                source: block.source.clone(),
-                line: p.source[..block.source.start]
-                    .bytes()
-                    .filter(|b| *b == b'\n')
-                    .count()
-                    + 1,
-                preview: p.source[block.source.clone()]
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(60)
-                    .collect(),
-            })
+            .filter_map(|block| Self::raw_action(owner, block))
             .collect()
     }
     /// A local source entry is view state only. Its captured revision and exact
@@ -2247,6 +2266,34 @@ mod tests {
             }
         });
     }
+    #[test]
+    fn inline_raw_entry_uses_its_own_top_level_boundary_not_the_nearest_code_block() {
+        run(|| {
+            let raw = "<div>first</div>\n\n```rust\nfn plain() {}\n```\n\n<div>second</div>\n";
+            let source = NativeView::fixture(raw);
+            let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+            gate.to_rich();
+            assert!(gate.rich_mode.get());
+            let state = gate.session().state();
+            let first = state.doc().child(0).node_size();
+            let last = first + state.doc().child(1).node_size();
+            let first_action = gate.raw_block_at(0).unwrap();
+            assert_eq!(&raw[first_action.source], "<div>first</div>");
+            assert!(gate.raw_block_at(first).is_none());
+            assert!(gate.raw_block_at(last + 1).is_none());
+            let last_action = gate.raw_block_at(last).unwrap();
+            assert_eq!(&raw[last_action.source.clone()], "<div>second</div>");
+            gate.select_raw_block(&last_action).unwrap();
+            assert_eq!(gate.session().state().selection().from(), last);
+            gate.edit_raw_block(&last_action).unwrap();
+            assert_eq!(
+                source.snapshot().unwrap().selections.ranges,
+                vec![(last_action.source.start, last_action.source.end)]
+            );
+            assert_eq!(bytes(&source), raw.as_bytes());
+        });
+    }
+
     #[test]
     fn raw_source_control_rejects_stale_span_revision_and_composition_without_view_changes() {
         run(|| {

@@ -38,6 +38,7 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
     let material = shell.clone();
     let jobs = Rc::new(Jobs::new());
     let label = signal(String::new());
+    let lines = signal(None::<usize>);
     let pending = signal(None::<(Target, u64)>);
     let requested = Cell::new(None::<Target>);
     let observe = shell.clone();
@@ -51,9 +52,11 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
             label.set(value);
         };
         let Some(doc) = observe.current() else {
+            lines.set(None);
             return reset(String::new());
         };
         if let Some(large) = &doc.large {
+            lines.set(None);
             return reset(
                 large
                     .visible_byte_position()
@@ -61,8 +64,13 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
             );
         }
         let Some(snapshot) = doc.source.body_snapshot() else {
+            lines.set(None);
             return reset(String::new());
         };
+        let line_count = Some(snapshot.body.logical_line_count());
+        if lines.get_untracked() != line_count {
+            lines.set(line_count);
+        }
         let target = Target {
             tab: doc.id,
             second: observe.second_active.get(),
@@ -93,6 +101,7 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
     });
     let results = jobs.clone();
     let mode_shell = shell.clone();
+    let format_shell = shell.clone();
     effect(move || {
         if let Some((target, generation)) = pending.get() {
             let results = results.clone();
@@ -110,6 +119,7 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
     });
     cleanup(move || jobs.cancel());
     view()
+        .group_named("zen-footer")
         .absolute()
         .bottom(px(18.0))
         .right(px(20.0))
@@ -135,10 +145,24 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
                 .text_color(|| color("muted-readable"))
                 .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
         }))
+        .child(when(move || lines.with(Option::is_some), move || {
+            text(move || lines.get().map_or_else(String::new, |count| format!("· {count} 行")))
+                .tabular_nums()
+                .text_color(secondary_foreground)
+                .text_size(px(font_size("meta")))
+                .number_of_lines(1)
+        }))
+        .child(dynamic(move || {
+            let doc = format_shell.current().filter(|doc| doc.displayed_rich())?;
+            Some(format_button(format_shell.clone(), doc, format_shell.second_active.get())
+                .opacity(0.0)
+                .group_hover_named("zen-footer", |state| state.opacity(1.0))
+                .group_focus_within_named("zen-footer", |state| state.opacity(1.0)))
+        }))
         .child(dynamic(move || {
             let doc = mode_shell.current()?;
             can_show_mode_button(&doc).then(|| {
-                mode_button(mode_shell.clone(), doc, mode_shell.second_active.get(), false).into_element()
+                mode_button(mode_shell.clone(), doc, mode_shell.second_active.get(), None).into_element()
             })
         }))
 }

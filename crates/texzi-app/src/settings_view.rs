@@ -1,4 +1,4 @@
-use super::{SEARCH_ICON, divider, frame, secondary_foreground, shell_glyph};
+use super::{CHEVRON_DOWN_ICON, SEARCH_ICON, divider, frame, secondary_foreground, shell_glyph};
 use crate::origami::{CONTROL_STATES, border_width, color, font_size, metric};
 use crate::{native_menu, settings};
 use nsh_core::{
@@ -141,7 +141,7 @@ fn segment_panel() -> View {
         .flex_row()
         .flex_wrap()
         .gap(px(2.0))
-        .p(px(2.0))
+        .p(px(3.0))
         .rounded(px(9.0))
         .border(border_width)
         .border_color(divider)
@@ -153,12 +153,12 @@ fn choice_control(selected: impl Fn() -> bool + Clone + 'static) -> nsh_base::Bu
     let ink = selected.clone();
     let edge = selected.clone();
     nsh_base::button()
-        .h(px(26.0))
-        .px(px(10.0))
+        .h(px(25.0))
+        .px(px(11.0))
         .items_center()
         .justify_center()
         .app_class(CONTROL_STATES)
-        .rounded(px(6.0))
+        .rounded(px(6.5))
         .border(border_width)
         .border_color(move || {
             color(if edge() {
@@ -238,7 +238,7 @@ fn theme_choice(
                 .flex_shrink_0()
                 .rounded(px(6.0))
                 .border(border_width)
-                .border_color(divider)
+                .border_color(|| color("seam"))
                 .child(crate::origami::ribbon(
                     view()
                         .absolute()
@@ -266,11 +266,12 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
         view()
     };
     let categories = labels
-        .px(px(8.0))
+        .pl(px(if compact { 8.0 } else { 10.0 }))
+        .pr(px(8.0))
         .gap(px(2.0))
         .children(CATEGORIES.iter().copied().map(move |category| {
             nsh_base::button()
-                .h(px(28.0))
+                .h(px(if compact { 28.0 } else { 27.0 }))
                 .flex_shrink_0()
                 .px(px(12.0))
                 .justify_center()
@@ -322,7 +323,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             .child(
                 text("设置分类")
                     .pt(px(12.0))
-                    .pb(px(7.0))
+                    .pb(px(6.0))
                     .px(px(16.0))
                     .text_size(px(11.5))
                     .text_color(secondary_foreground)
@@ -556,18 +557,27 @@ fn encoding_picker(
                 )
                 .accessibility_label("新文件默认编码")
                 .value(move || nsh_base::SelectValue::from(selected.get()))
+                .offset(px(4.0))
+                .margin(px(8.0))
                 .popup_class(|| {
                     Some(SharedString::from(format!(
-                        "rounded-md border-[{}px] border-(--chrome-edge) bg-(--glass-solid) text-(--glass-label)",
+                        "rounded-[10px] border-[{}px] border-(--chrome-edge) bg-(--glass-solid) text-(--glass-label)",
                         border_width().0
                     )))
                 })
+                .list_class("max-h-64 p-1")
+                .item_class(
+                    "min-h-7 rounded-md px-2 py-1 text-xs selected:bg-sidebar-accent selected:text-sidebar-accent-foreground focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)",
+                )
                 .trigger(
                     view()
-                        .h(px(metric("field")))
-                        .px(px(11.0))
+                        .min_h(px(31.0))
+                        .min_w(px(128.0))
+                        .max_w(relative(1.0))
+                        .px(px(10.0))
                         .flex_row()
                         .items_center()
+                        .justify_between()
                         .gap(px(8.0))
                         .app_class(CONTROL_STATES)
                         .rounded(px(8.0))
@@ -583,10 +593,10 @@ fn encoding_picker(
                                     .and_then(|option| option["label"].as_str())
                                     .unwrap_or_default()
                             })
-                            .text_size(px(font_size("label")))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD),
                         )
-                        .child(text("▾").text_color(secondary_foreground)),
+                        .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0)),
                 )
                 .on_change(move |value: &Option<SharedString>| {
                     if let Some(value) = value {
@@ -621,6 +631,9 @@ fn encoding_picker(
 
 fn setting_description(id: &str) -> &'static str {
     match id {
+        settings::THEME => {
+            "选择浅色云母、深色折光或跟随 Windows 系统。系统开启高对比度时，texzi 会使用系统提供的窗口、文字和选中颜色。"
+        }
         settings::AUTO_SAVE => {
             "关闭时只在显式保存时写原文件。未命名文档进入安全恢复区，不自动选择磁盘路径。"
         }
@@ -629,6 +642,26 @@ fn setting_description(id: &str) -> &'static str {
         }
         _ => settings::definition(id)["description"].as_str().unwrap(),
     }
+}
+
+fn reset_action(
+    settings: Rc<settings::Settings>,
+    id: &'static str,
+    state: Rc<SettingsView>,
+    root: Signal<Option<PathBuf>>,
+) -> nsh_base::ButtonElement {
+    let name = settings::definition(id)["name"].as_str().unwrap();
+    nsh_base::button()
+        .min_h(px(16.0))
+        .px(px(4.0))
+        .rounded(px(4.0))
+        .app_class(CONTROL_STATES)
+        .text_color(secondary_foreground)
+        .accessibility_label(format!("重置{name}"))
+        .on_press(move |_: &()| {
+            settings.apply(id, selected_root(&state, root).as_deref(), None);
+        })
+        .child(text("重置此项").text_size(px(11.0)))
 }
 
 fn row(
@@ -647,9 +680,15 @@ fn row(
             .effective(id, selected_root(&source_scope, root).as_deref())
             .1
     });
+    let scope = state.clone();
+    let can_edit =
+        computed(move || settings::folder_supported(id) || selected_root(&scope, root).is_none());
+    let inline_reset = matches!(
+        id,
+        settings::DEFAULT_EOL | settings::AUTO_SAVE | settings::RESTORE
+    );
     let reset = settings.clone();
     let reset_scope = state.clone();
-    let limited_scope = state.clone();
     let font = settings.clone();
     let font_scope = state.clone();
     let control_width = match id {
@@ -677,6 +716,9 @@ fn row(
                 .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
         })
         .style_when(move || narrow.get(), |style| style.flex_col())
+        .style_when(move || inline_reset && !narrow.get(), |style| {
+            style.min_h(px(75.0))
+        })
         .child(
             view()
                 .flex_1()
@@ -690,11 +732,16 @@ fn row(
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
-                        .child(text(spec["name"].as_str().unwrap()).font_weight(FontWeight::SEMIBOLD))
+                        .child(
+                            text(spec["name"].as_str().unwrap())
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
                         .child(when(show_key, move || {
                             text(id)
-                                .text_size(px(11.0))
+                                .text_size(px(10.0))
                                 .font_family("Cascadia Mono, Consolas, monospace")
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(|| color("syn-kw"))
                         }))
                         .child(
@@ -702,17 +749,22 @@ fn row(
                                 .rounded_full()
                                 .px(px(7.0))
                                 .py(px(1.0))
-                                .bg(move || color(if source.get() == "默认" { "paper" } else { "iris-soft" }))
+                                .bg(move || color(if source.get() == "默认" { "paper-subtle" } else { "selected-bg" }))
                                 .child(
                                     text(move || format!("来源 · {}", source.get()))
                                         .text_size(px(10.5))
-                                        .text_color(move || color(if source.get() == "默认" { "ink-2" } else { "syn-kw" })),
+                                        .text_color(move || color(if source.get() == "默认" { "ink-2" } else { "selected-text" })),
                                 ),
-                        ),
+                        )
+                        .child(when(
+                            move || inline_reset && can_edit.get(),
+                            move || reset_action(reset.clone(), id, reset_scope.clone(), root),
+                        )),
                 )
                 .child(
                     text(setting_description(id))
-                        .text_size(px(font_size("meta")))
+                        .text_size(px(12.0))
+                        .line_height(px(18.6))
                         .text_color(secondary_foreground),
                 )
                 .child(when(id == settings::FONT_FAMILY, move || {
@@ -735,14 +787,14 @@ fn row(
         )
         .child(
             when(
-                move || {
-                    !settings::folder_supported(id) && selected_root(&limited_scope, root).is_some()
+                move || !can_edit.get(),
+                || {
+                    text("此设置只支持用户范围")
+                        .text_size(px(12.0))
+                        .text_color(secondary_foreground)
                 },
-                || text("此设置只支持用户范围").text_color(secondary_foreground),
             )
             .otherwise(move || {
-                let reset = reset.clone();
-                let reset_scope = reset_scope.clone();
                 view()
                     .gap(px(6.0))
                     .w(px(control_width))
@@ -751,17 +803,9 @@ fn row(
                     .items_end()
                     .style_when(move || narrow.get(), |style| style.items_start())
                     .child(control(settings.clone(), id, state.clone(), root))
-                    .child(
-                        nsh_base::button()
-                            .min_h(px(16.0))
-                            .app_class(CONTROL_STATES)
-                            .text_color(secondary_foreground)
-                            .accessibility_label(format!("重置{}", spec["name"].as_str().unwrap()))
-                            .on_press(move |_: &()| {
-                                reset.apply(id, selected_root(&reset_scope, root).as_deref(), None);
-                            })
-                            .child(text("重置此项").text_size(px(11.0))),
-                    )
+                    .child((!inline_reset).then(|| {
+                        reset_action(settings.clone(), id, state.clone(), root)
+                    }))
             }),
         )
 }
@@ -812,7 +856,7 @@ pub(super) fn content(
                             .gap(px(14.0))
                             .child(
                                 text("设置")
-                                    .text_size(px(font_size("section")))
+                                    .text_size(px(20.0))
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
                             .child(
@@ -874,7 +918,7 @@ pub(super) fn content(
                                     .font_family(
                                         "Cascadia Mono, Consolas, Microsoft YaHei UI, monospace",
                                     )
-                                    .text_size(px(font_size("label")))
+                                    .text_size(px(12.5))
                                     .bg(|| color("control-face"))
                                     .value(move || query.get())
                                     .on_change(move |value: &str| {
@@ -1225,27 +1269,35 @@ mod tests {
     }
 
     #[component]
-    fn DefaultEncodingFixture() -> impl IntoElement {
+    fn DefaultEncodingFixture(props: SettingsLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
         let view = Rc::new(SettingsView::new(&[]));
         view.locate(settings::DEFAULT_ENCODING);
-        content(settings, view, signal(None), signal(false))
+        content(settings, view, signal(None), signal(props.narrow))
     }
 
     #[test]
     fn default_encoding_combobox_contains_all_seven_real_encodings() {
+        for (width, narrow) in [(800.0, false), (335.0, true)] {
+            assert_default_encoding_options(width, narrow);
+        }
+    }
+
+    fn assert_default_encoding_options(width: f32, narrow: bool) {
         use nsh_core::{
             ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Size,
             element::{Environment, Root},
             platform::Os,
         };
-        let size = Size::new(px(800.0), px(640.0));
+        let size = Size::new(px(width), px(640.0));
         let mut core = Core::new(ApproxTextEngine, size);
         let mut environment = Environment::default();
         environment.os = Os::Windows;
         environment.window = size;
         core.set_environment(environment);
-        core.mount_root(&Root::new::<DefaultEncodingFixture>(|| ()));
+        core.mount_root(&Root::new::<DefaultEncodingFixture>(move || {
+            SettingsLayoutProps { narrow }
+        }));
         let mut trigger = None;
         for _ in 0..5 {
             core.run_component_tasks();
@@ -1261,8 +1313,13 @@ mod tests {
             }
         }
         let trigger = trigger.unwrap();
-        let frame = core.measure(trigger).unwrap().frame;
-        assert!(core.component_event(trigger, EventKind::Layout, &EventPayload::Layout(frame)));
+        let bounds = core.measure(trigger).unwrap();
+        assert!(bounds.page.x.0 >= 0.0 && bounds.page.x.0 + bounds.frame.size.width.0 <= width);
+        assert!(core.component_event(
+            trigger,
+            EventKind::Layout,
+            &EventPayload::Layout(bounds.frame)
+        ));
         assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
         let mut labels = std::collections::BTreeSet::new();
         for _ in 0..6 {
@@ -1285,14 +1342,15 @@ mod tests {
                 }
             }
         }
-        for expected in settings::definition(settings::DEFAULT_ENCODING)["options"]
+        let expected = settings::definition(settings::DEFAULT_ENCODING)["options"]
             .as_array()
-            .unwrap()
-        {
+            .unwrap();
+        assert_eq!(expected.len(), 7);
+        for expected in expected {
             let label = expected["label"].as_str().unwrap();
             assert!(
                 labels.contains(label),
-                "missing {label}; observed {labels:?}"
+                "missing {label} at {width} DIP; observed {labels:?}"
             );
         }
     }

@@ -153,6 +153,27 @@ impl State {
         // template keep the valid index so the user can correct the template.
         self.regex.get() && !self.index_ready.get()
     }
+    fn scope_summary(&self, doc: &Document) -> String {
+        let scope = if self.scoped.get() {
+            "选区"
+        } else if doc.displayed_rich() {
+            "正文"
+        } else {
+            "源码"
+        };
+        let pattern = match (self.regex.get(), self.word.get()) {
+            (true, true) => "正则表达式 · 整词",
+            (true, false) => "正则表达式",
+            (false, true) => "普通文字 · 整词",
+            (false, false) => "普通文字",
+        };
+        let casing = if self.case.get() {
+            "区分大小写"
+        } else {
+            "不区分大小写"
+        };
+        format!("{scope} · {pattern} · {casing}")
+    }
     pub(super) fn close(&self) {
         self.supersede();
         self.retire_query();
@@ -222,6 +243,10 @@ fn bound(s: &Shell, doc: &Rc<Document>) -> bool {
 }
 pub(super) fn active(s: &Shell, doc: &Rc<Document>) -> bool {
     is_open(&s.panel.get()) && bound(s, doc)
+}
+pub(super) fn status_scope(s: &Shell) -> Option<String> {
+    let doc = s.current()?;
+    active(s, &doc).then(|| format!("查找范围：{}", s.find_panel.scope_summary(&doc)))
 }
 fn target(s: &Shell) -> Option<Rc<Document>> {
     let panel = s.panel.get();

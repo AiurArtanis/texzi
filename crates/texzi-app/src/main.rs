@@ -87,53 +87,66 @@ mod app {
     const WINDOW_TITLE: &str = "texzi — 原生编辑";
 
     pub(crate) fn rich_classes() -> nsh_base::rich_editor::view::RichEditorClasses {
-        rich_classes_for_editor(false)
+        rich_classes_for_editor(false, false)
     }
 
     pub(crate) fn rich_classes_for_editor(
         wide: bool,
+        zen: bool,
     ) -> nsh_base::rich_editor::view::RichEditorClasses {
         use std::collections::BTreeMap;
         let mut classes = nsh_base::rich_editor::view::RichEditorClasses::default();
         classes.content = Some(
-            if wide {
-                "px-[44px] pt-[22px] pb-4 text-[16px] leading-[27px]"
+            if zen {
+                "p-0 text-[15px] leading-[26px]"
+            } else if wide {
+                "px-[44px] pt-[24px] pb-8 text-[15px] leading-[26px]"
             } else {
-                "p-4 text-[16px] leading-[27px]"
+                "p-4 text-[15px] leading-[26px]"
             }
             .into(),
         );
         classes.nodes = Some(BTreeMap::from([
-            ("paragraph".into(), "mb-3".into()),
-            ("heading".into(), "font-bold mt-4 mb-3".into()),
+            ("paragraph".into(), "mb-[10px]".into()),
+            (
+                "heading".into(),
+                "font-semibold mt-[10px] mb-3 text-(--syn-h)".into(),
+            ),
             ("heading[level=1]".into(), "text-[26px]".into()),
-            ("heading[level=2]".into(), "text-2xl".into()),
+            ("heading[level=2]".into(), "text-[19px]".into()),
             ("heading[level=3]".into(), "text-xl".into()),
             ("heading[level=4]".into(), "text-lg".into()),
             (
                 "codeBlock".into(),
-                "font-mono rounded-lg bg-muted p-3 mb-3".into(),
+                "font-mono text-[13px] leading-[21px] max-w-[732px] rounded-lg bg-muted border border-(--chrome-edge) px-[14px] py-[10px] my-[6px]".into(),
             ),
             (
                 "blockquote".into(),
-                "border-l-2 border-primary rounded-r-lg bg-muted px-4 py-1 my-3".into(),
+                "border-l-[3px] border-(--active-paper-edge) rounded-r-lg bg-muted text-(--ink-2) px-4 py-[6px] my-[10px]".into(),
             ),
-            ("bulletList".into(), "pl-6 my-2".into()),
-            ("orderedList".into(), "pl-6 my-2".into()),
+            ("bulletList".into(), "pl-5 my-1".into()),
+            ("orderedList".into(), "pl-5 my-1".into()),
+            (
+                "table".into(),
+                "mt-[42px] mb-[10px] rounded-[10px] overflow-hidden border-(--active-paper-edge)".into(),
+            ),
             (
                 "tableCell".into(),
-                "border border-border px-3 py-[3px]".into(),
+                "text-[14px] border-border px-[14px] py-1".into(),
             ),
             (
                 "tableHeader".into(),
-                "font-bold bg-muted border border-border px-3 py-[3px]".into(),
+                "font-semibold text-[14px] bg-muted border-border px-[14px] py-1".into(),
             ),
         ]));
         classes.marks = Some(BTreeMap::from([
             ("bold".into(), "font-bold".into()),
             ("italic".into(), "italic".into()),
             ("strike".into(), "line-through".into()),
-            ("link".into(), "underline".into()),
+            (
+                "link".into(),
+                "text-(--iris) underline underline-offset-3".into(),
+            ),
             ("code".into(), "font-mono bg-muted".into()),
         ]));
         classes.task_checkbox =

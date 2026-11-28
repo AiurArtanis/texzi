@@ -1,72 +1,127 @@
-//! Local, revision-bound source entries for blocks retained as raw syntax.
-use crate::rich_owner::{ModeGate, RawBlockAction};
-use nsh_core::prelude::*;
-use std::rc::Rc;
+//! Revision-bound source entries mounted on the rich editor's real code card.
+use crate::origami::{CONTROL_STATES, color, font_size};
+use crate::rich_owner::ModeGate;
+use nsh_base::rich_editor::{
+    model::Node,
+    view::{EditorSession, NodeView, NodeViewCx},
+};
+use nsh_core::{AccessibilityRole, EllipsizeMode, prelude::*};
+use std::{rc::Rc, sync::Arc};
 
-pub fn raw_block_controls(
+#[derive(Clone)]
+struct RawBlockContext {
     gate: Rc<ModeGate>,
     owner: Owner,
-    on_source: impl Fn() + Clone + 'static,
-) -> impl IntoElement {
-    let entries = gate.clone();
-    view()
-        .w_full()
-        .max_w(relative(1.0))
-        .min_w(px(0.0))
-        .child(each(
-            move || entries.raw_blocks(),
-            |action: &RawBlockAction| (action.revision, action.source.start, action.source.end),
-            move |action, _| {
-                let action = action.get_untracked();
-                let gate = gate.clone();
-                let on_source = on_source.clone();
-                let select_gate = gate.clone();
-                let select_action = action.clone();
-                let select_focus = on_source.clone();
-                view()
-                    .w_full()
-                    .max_w(relative(1.0))
-                    .min_w(px(0.0))
-                    .flex_col()
-                    .gap(px(8.0))
-                    .p(px(6.0))
-                    .child(
-                        text(format!(
-                            "原样块 · 第 {} 行 · {}",
-                            action.line, action.preview
-                        ))
-                        .w_full()
-                        .max_w(relative(1.0))
-                        .min_w(px(0.0))
-                        .number_of_lines(0),
-                    )
-                    .child(
-                        view()
-                            .w_full()
-                            .max_w(relative(1.0))
-                            .min_w(px(0.0))
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .child(nsh_base::button().child(text("选择整块")).on_press(
-                                move |_: &()| {
-                                    owner.run(|| {
-                                        match select_gate.select_raw_block(&select_action) {
-                                            Ok(()) => select_focus(),
-                                            Err(error) => select_gate.status.set(error),
+    on_source: Rc<dyn Fn()>,
+}
+
+pub(crate) fn provide(gate: Rc<ModeGate>, owner: Owner, on_source: Rc<dyn Fn()>) {
+    provide_context(RawBlockContext {
+        gate,
+        owner,
+        on_source,
+    });
+}
+
+pub(crate) fn install(session: &EditorSession) {
+    let mut views = session.node_views();
+    if views.get("codeBlock").is_none() {
+        views.insert("codeBlock", Arc::new(CodeCard));
+        session.set_node_views(views);
+    }
+}
+
+struct CodeCard;
+
+impl NodeView for CodeCard {
+    fn editable_content_slot(&self) -> bool {
+        true
+    }
+
+    fn create(&self, cx: &NodeViewCx, node: &Node) -> AnyElement {
+        let language = node
+            .attrs()
+            .get("language")
+            .and_then(serde_json::Value::as_str)
+            .filter(|language| !language.is_empty())
+            .map(str::to_owned);
+        let get_pos = cx.get_pos();
+        let context = use_context::<RawBlockContext>();
+        let tools = dynamic(move || {
+            if let Some(context) = &context
+                && let Some(action) = get_pos().and_then(|pos| context.gate.raw_block_at(pos))
+            {
+                let select = context.clone();
+                let source = context.clone();
+                let selected = action.clone();
+                return Some(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .role(AccessibilityRole::Group)
+                        .label(format!("原文块保护 · 第 {} 行", action.line))
+                        .child(badge("原文块保护"))
+                        .child(
+                            nsh_base::button()
+                                .accessibility_label(format!("选择整块 · 第 {} 行", action.line))
+                                .rounded(px(4.0))
+                                .px(px(5.0))
+                                .py(px(3.0))
+                                .app_class(CONTROL_STATES)
+                                .child(text("选择整块").text_size(px(font_size("meta"))))
+                                .on_press(move |_: &()| {
+                                    select.owner.run(|| {
+                                        match select.gate.select_raw_block(&selected) {
+                                            Ok(()) => (select.on_source)(),
+                                            Err(error) => select.gate.status.set(error),
                                         }
                                     })
-                                },
-                            ))
-                            .child(nsh_base::button().child(text("编辑源码")).on_press(
-                                move |_: &()| {
-                                    owner.run(|| match gate.edit_raw_block(&action) {
-                                        Ok(()) => on_source(),
-                                        Err(error) => gate.status.set(error),
-                                    })
-                                },
-                            )),
-                    )
-            },
-        ))
+                                }),
+                        )
+                        .child(
+                            nsh_base::button()
+                                .accessibility_label(format!("编辑源码 · 第 {} 行", action.line))
+                                .rounded(px(4.0))
+                                .px(px(5.0))
+                                .py(px(3.0))
+                                .app_class(CONTROL_STATES)
+                                .child(text("编辑源码").text_size(px(font_size("meta"))))
+                                .on_press(move |_: &()| {
+                                    source
+                                        .owner
+                                        .run(|| match source.gate.edit_raw_block(&action) {
+                                            Ok(()) => (source.on_source)(),
+                                            Err(error) => source.gate.status.set(error),
+                                        })
+                                }),
+                        )
+                        .into_element(),
+                );
+            }
+            language.clone().map(|tag| badge(tag).into_element())
+        });
+        view()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(view().flex_1().min_w(px(0.0)).children(cx.take_content()))
+            .child(tools)
+            .into_element()
+    }
+}
+
+fn badge(label: impl Into<SharedString>) -> impl IntoElement {
+    text(label.into())
+        .max_w(px(120.0))
+        .px(px(6.0))
+        .py(px(3.0))
+        .rounded(px(5.0))
+        .bg(|| color("pill-hover"))
+        .text_size(px(font_size("meta")))
+        .text_color(|| color("muted-readable"))
+        .number_of_lines(1)
+        .text_overflow(EllipsizeMode::Tail)
 }

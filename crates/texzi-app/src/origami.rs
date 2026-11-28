@@ -1,5 +1,5 @@
 use nsh_core::{
-    Color,
+    BoxShadow, Color,
     desktop::{Backdrop, WindowAttributes},
     element::{Tokens, set_tokens, tokens},
     prelude::*,
@@ -13,26 +13,57 @@ static DESIGN: LazyLock<Value> = LazyLock::new(|| {
 });
 
 static GLASS_TINTS: LazyLock<[nsh_core::Gradient; 2]> = LazyLock::new(|| {
-    ["light", "dark"].map(|theme| {
-        let css = DESIGN["themes"][theme]["glass-bg"]
-            .as_str()
-            .expect("Origami glass gradient");
-        let mut style = nsh_core::Style::default();
-        style
-            .set("backgroundImage", nsh_core::StyleValue::Str(css))
-            .expect("Origami glass gradient parses");
-        style
+    [("light", [168, 156, 161]), ("dark", [194, 186, 189])].map(|(theme, opacity)| {
+        let style = glass_design_style(theme, "glass-bg", "backgroundImage");
+        let mut tint = style
             .view
             .effects
             .as_deref()
             .and_then(|effect| effect.background_images.first())
             .expect("Origami glass gradient resolved")
-            .clone()
+            .clone();
+        // Keep the design hues and leave a visibly larger share of the real
+        // sampled backdrop. The text colors below cover the full backdrop range.
+        for (stop, alpha) in tint.stops.iter_mut().zip(opacity) {
+            stop.color = Color((stop.color.0 & 0xffffff00) | alpha);
+        }
+        tint
     })
 });
 
 static GLASS_EDGES: LazyLock<[Color; 2]> =
     LazyLock::new(|| ["light", "dark"].map(|theme| parse(&DESIGN["themes"][theme]["seam-strong"])));
+
+static GLASS_SHADOWS: LazyLock<[Vec<BoxShadow>; 2]> = LazyLock::new(|| {
+    ["light", "dark"].map(|theme| {
+        glass_design_style(theme, "glass-shadow", "boxShadow")
+            .view
+            .effects
+            .as_deref()
+            .expect("Origami glass shadows resolved")
+            .box_shadows
+            .clone()
+    })
+});
+
+const GLASS_DESCRIPTION: AdaptiveColor = AdaptiveColor::rgb(0x292d3b, 0xdde4ef);
+
+const MICA_WASH: [(&str, u32, u32); 3] = [
+    ("mica-wash-warm", 0xfcf0ef, 0x211925),
+    ("mica-wash-iris", 0xefefff, 0x171936),
+    ("mica-wash-celadon", 0xeaf8f6, 0x14232a),
+];
+
+fn glass_design_style(theme: &str, token: &str, property: &str) -> nsh_core::Style {
+    let css = DESIGN["themes"][theme][token]
+        .as_str()
+        .expect("Origami glass design token");
+    let mut style = nsh_core::Style::default();
+    style
+        .set(property, nsh_core::StyleValue::Str(css))
+        .expect("Origami glass CSS parses");
+    style
+}
 
 const ALIASES: &[(&str, &str)] = &[
     ("foreground", "ink-1"),
@@ -77,6 +108,15 @@ static PALETTE: LazyLock<Tokens> = LazyLock::new(|| {
         parse(&DESIGN["fallback"]["dark"]["shell"]),
     );
     palette.set_color("shell-solid", shell);
+    for (name, light, dark) in MICA_WASH {
+        palette.set_color(
+            name,
+            AdaptiveColor::new(rgb(light).alpha(0.78), rgb(dark).alpha(0.80)),
+        );
+    }
+    for (name, opacity) in [("mica-sidebar", 0.72), ("mica-statusbar", 0.62)] {
+        palette.set_color(name, required(&palette, name).opacity(opacity));
+    }
     palette.set_color("chrome-edge", required(&palette, "seam-strong"));
     palette.set_number("workbench-border", 1.0);
     palette.set_color("control-face", AdaptiveColor::TRANSPARENT);
@@ -154,6 +194,28 @@ pub(super) fn border_width() -> Points {
     px(tokens().number("workbench-border").unwrap_or(1.0))
 }
 
+/// Colors the workbench above the live DWM material. An opaque system fallback
+/// covers the entire frame when the native material is unavailable or disabled.
+pub(super) fn mica_shell<S: Styled>(style: S) -> S {
+    let has_mica = || tokens().number("workbench-mica") == Some(1.0);
+    style
+        .bg(move || {
+            if has_mica() {
+                AdaptiveColor::TRANSPARENT
+            } else {
+                color("mica-shell")
+            }
+        })
+        .style_when(has_mica, |style| {
+            style
+                .bg_linear(deg(132.0))
+                .gradient_from(|| color("mica-wash-warm"))
+                .gradient_via(|| color("mica-wash-iris"))
+                .gradient_via_position(nsh_core::geometry::percentage(0.55))
+                .gradient_to(|| color("mica-wash-celadon"))
+        })
+}
+
 /// First, non-interactive child of a relatively positioned HUD card.
 pub(super) fn local_glass_surface(radius: Points) -> View {
     local_glass_surface_when(radius, || true)
@@ -177,6 +239,7 @@ pub(super) fn local_glass_surface_when(
         tint: &GLASS_TINTS,
         glass_border: px(1.0),
         glass_edge: *GLASS_EDGES,
+        glass_shadows: &GLASS_SHADOWS,
     };
     view()
         .absolute()
@@ -222,7 +285,7 @@ pub(super) fn local_glass_description(
     let preference = use_context::<VisualPreferences>();
     move || {
         if preference.is_some_and(|value| value.0.get().local_glass()) {
-            AdaptiveColor::rgb(0x444a5b, 0xb4bdcc)
+            GLASS_DESCRIPTION
         } else {
             color(solid_token)
         }
@@ -301,6 +364,7 @@ impl SystemVisuals {
 
     fn palette(self) -> Tokens {
         let mut palette = PALETTE.clone();
+        palette.set_number("workbench-mica", if self.mica() { 1.0 } else { 0.0 });
         if !self.mica() {
             let solid = required(&palette, "shell-solid");
             for surface in ["mica-shell", "mica-sidebar", "mica-statusbar"] {
@@ -338,6 +402,7 @@ impl SystemVisuals {
                         "syn-fn",
                         "syn-str",
                         "syn-mac",
+                        "syn-h",
                         "seam",
                         "seam-strong",
                         "chrome-edge",
@@ -424,7 +489,7 @@ impl SystemVisuals {
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
             (
-                preference.is_ok() && transparency != 0,
+                preference.is_ok() && transparency != 0 && contrast_result.is_ok(),
                 contrast_result.is_ok() && contrast.dwFlags.contains(HCF_HIGHCONTRASTON),
             )
         };
@@ -527,6 +592,9 @@ fn workbench_uses_mica_alt(title: &str) -> bool {
     let Some(hwnd) = query.handle else {
         return false;
     };
+    if !nsh_platform_windows::app_window_has_transparent_composition(hwnd) {
+        return false;
+    }
     let mut kind = 0i32;
     // SAFETY: the query uses the visible HWND and an i32 output of the required size.
     unsafe {
@@ -554,6 +622,29 @@ mod tests {
             );
             assert_eq!(tint.stops.len(), 3);
             assert!(tint.stops.iter().all(|stop| stop.color.0 & 0xff < 0xff));
+        }
+    }
+
+    #[test]
+    fn local_glass_tint_keeps_backdrop_transfer_and_description_contrast() {
+        let themes = [
+            (GLASS_DESCRIPTION.light, 0.0),
+            (GLASS_DESCRIPTION.dark, 1.0),
+        ];
+        for (tint, (description, backdrop)) in GLASS_TINTS.iter().zip(themes) {
+            for stop in &tint.stops {
+                let (r, g, b, alpha) = stop.color.to_f64();
+                assert!(1.0 - alpha > 0.23);
+                let composite = |channel: f64| {
+                    ((channel * alpha + backdrop * (1.0 - alpha)) * 255.0).round() as u8
+                };
+                let face = Color::rgba(composite(r), composite(g), composite(b), 255);
+                assert!(description.contrast_ratio(face.into()) >= 4.5);
+            }
+        }
+        for shadows in GLASS_SHADOWS.iter() {
+            assert_eq!(shadows.iter().filter(|layer| layer.inset).count(), 3);
+            assert_eq!(shadows.iter().filter(|layer| !layer.inset).count(), 3);
         }
     }
 
@@ -607,10 +698,13 @@ mod tests {
 
         assert_eq!(
             mica.color("paper"),
-            Some(AdaptiveColor::rgb(0xfcfcfe, 0x161923))
+            Some(AdaptiveColor::rgb(0xfcfcfe, 0x151923))
         );
         assert_eq!(solid.color("paper"), mica.color("paper"));
         assert_ne!(mica.color("mica-shell"), solid.color("mica-shell"));
+        assert_eq!(mica.number("workbench-mica"), Some(1.0));
+        assert_eq!(solid.number("workbench-mica"), Some(0.0));
+        assert_eq!(contrast.number("workbench-mica"), Some(0.0));
         assert_eq!(
             solid.color("mica-sidebar"),
             Some(AdaptiveColor::rgb(0xeef0f6, 0x11141c))

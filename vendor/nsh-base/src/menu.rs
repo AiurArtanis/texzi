@@ -94,6 +94,8 @@ struct MenuContext {
     next: Stored<u32>,
     /// The popup part and its states' looks, for the submenus' popups.
     looks: StateLooks,
+    /// A decoration drawn around this menu level, outside its scrolling items.
+    popup_decoration: Prop<Option<Renderer<u32>>>,
     /// Desktops: this level's popup, which its submenus open outside of.
     popup: ElementRef,
     /// Every level's items, which an opening from the keyboard focuses
@@ -1514,6 +1516,19 @@ fn items_scroll(items: &Items, level: u32, children: Prop<Children>) -> AnyEleme
         .into_element()
 }
 
+fn popup_decoration(decoration: Prop<Option<Renderer<u32>>>, level: u32) -> AnyElement {
+    dynamic(move || {
+        decoration.get().map(|decoration| {
+            decoration
+                .render(level.to_string(), level)
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .accessible(false)
+        })
+    })
+}
+
 /// The parts and placement both kinds of menus take.
 #[derive(Clone, Copy)]
 struct Surface {
@@ -1523,6 +1538,7 @@ struct Surface {
     margin: Prop<Points>,
     popup_class: Prop<Option<SharedString>>,
     popup_style: Prop<Style>,
+    popup_decoration: Prop<Option<Renderer<u32>>>,
     popup_starting_class: Prop<Option<SharedString>>,
     popup_starting_style: Prop<Style>,
     popup_ending_class: Prop<Option<SharedString>>,
@@ -1685,6 +1701,7 @@ fn surface(
         open: computed(move || open.get()),
         next: stored(1),
         looks: parts.looks(),
+        popup_decoration: parts.popup_decoration,
         popup: presence.popup(),
         items: items.clone(),
         leave: None,
@@ -1877,6 +1894,7 @@ fn surface(
                     }
                 })
                 .on_cancel(cancel.clone())
+                .child(popup_decoration(parts.popup_decoration, 0))
                 .child(items_scroll(&items, 0, children));
             backdrop
                 .into_iter()
@@ -1896,6 +1914,10 @@ pub struct MenuProps {
     /// Open at first, while `open` is not set.
     #[prop(default)]
     pub default_open: Prop<bool>,
+    /// When the app opens a controlled popup, focus its first enabled item.
+    /// This does not change how the trigger opens the popup.
+    #[prop(default)]
+    pub focus_first_on_programmatic_open: Prop<bool>,
     /// As a popup: the side of the trigger it goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -1915,6 +1937,10 @@ pub struct MenuProps {
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// Draws a decoration behind the scrolling items of each popup. It fills
+    /// the popup without affecting layout or taking pointer input. The root
+    /// receives `0`; each submenu receives its own level identifier.
+    pub popup_decoration: Prop<Option<Renderer<u32>>>,
     /// As a popup: classes the popup (and its submenus' popups) has in
     /// its first frame, which its `transition` classes animate from
     /// (Tailwind's `starting:`, CSS's `@starting-style`): its entrance. A
@@ -2049,6 +2075,18 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
     // An opening from the keyboard: which item it focuses once they are
     // there.
     let keyed = stored(None::<Keyed>);
+    let shown = stored(false);
+    effect(move || {
+        let now = open.get();
+        let before = shown.replace(now);
+        if now
+            && !before
+            && props.focus_first_on_programmatic_open.get()
+            && untracked(|| open.opened_by_app())
+        {
+            keyed.replace(Some(Keyed::First));
+        }
+    });
     let why = Why::new();
     let change: Rc<dyn Fn(bool, OpenChangeReason)> = Rc::new(move |next, reason| {
         if !next {
@@ -2065,6 +2103,7 @@ pub fn Menu(props: MenuProps, cx: Scope<MenuEvent>) -> impl IntoElement {
         margin: props.margin,
         popup_class: props.popup_class,
         popup_style: props.popup_style,
+        popup_decoration: props.popup_decoration,
         popup_starting_class: props.popup_starting_class,
         popup_starting_style: props.popup_starting_style,
         popup_ending_class: props.popup_ending_class,
@@ -2332,6 +2371,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         margin: props.margin,
         popup_class: props.popup_class,
         popup_style: props.popup_style,
+        popup_decoration: Prop::new(None),
         popup_starting_class: props.popup_starting_class,
         popup_starting_style: props.popup_starting_style,
         popup_ending_class: props.popup_ending_class,
@@ -3466,6 +3506,7 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         }),
     };
     let items = menu.items.clone();
+    let decoration = menu.popup_decoration;
     // Open, it closes once the menu's items scroll its trigger out of
     // view, as a `MenuList` row's does when the list scrolls the row away:
     // its popup stays beside nothing. Measured as the menu scrolls, only
@@ -3518,6 +3559,7 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                     .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
                     .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
                     .on_cancel(cancel.clone())
+                    .child(popup_decoration(decoration, id))
                     .child(items_scroll(&items, id, props.children))
             },
         ))

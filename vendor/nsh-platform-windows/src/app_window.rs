@@ -200,6 +200,14 @@ pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
     get(surface, id).map(|w| w.hwnd)
 }
 
+pub(crate) fn has_transparent_composition(surface: &Surface, hwnd: HWND) -> bool {
+    surface.windows.try_borrow().is_ok_and(|windows| {
+        windows.iter().any(|window| {
+            window.hwnd == hwnd && !window.closed.get() && window.composition.is_some()
+        })
+    })
+}
+
 /// Every native window the app currently has open on `surface`.
 pub(crate) fn hwnds(surface: &Surface) -> Vec<HWND> {
     surface.windows.borrow().iter().map(|w| w.hwnd).collect()

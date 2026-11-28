@@ -54,6 +54,8 @@ impl Language {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Keyword,
+    Function,
+    Macro,
     String,
     Number,
     Comment,
@@ -64,6 +66,8 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Self::Keyword => "keyword",
+            Self::Function => "function",
+            Self::Macro => "macro",
             Self::String => "string",
             Self::Number => "number",
             Self::Comment => "comment",
@@ -76,6 +80,8 @@ impl Kind {
     fn class(self) -> &'static str {
         match self {
             Self::Keyword => "text-violet-700 dark:text-violet-300",
+            Self::Function => "text-blue-700 dark:text-sky-300",
+            Self::Macro => "text-purple-700 dark:text-purple-300",
             Self::String => "text-emerald-700 dark:text-emerald-300",
             Self::Number | Self::Literal => "text-amber-800 dark:text-amber-300",
             Self::Comment => "text-slate-600 dark:text-slate-400",
@@ -156,6 +162,23 @@ fn identifier_start(ch: char) -> bool {
 fn identifier_continue(ch: char) -> bool {
     ch == '_' || ch.is_alphanumeric() || !ch.is_ascii() && !ch.is_whitespace()
 }
+
+fn rust_name(c: &mut Cursor<'_>, expected_function: bool) -> Option<Kind> {
+    if expected_function {
+        return Some(Kind::Function);
+    }
+    let tail = c.tail();
+    let operator = tail.trim_start_matches([' ', '\t']);
+    let args = operator.strip_prefix('!')?.trim_start_matches([' ', '\t']);
+    if !matches!(args.as_bytes().first(), Some(b'(' | b'[' | b'{')) {
+        return None;
+    }
+    if tail.starts_with('!') {
+        c.advance();
+    }
+    Some(Kind::Macro)
+}
+
 fn raw_prefix(text: &str) -> Option<(usize, usize)> {
     let mut at = if text.starts_with("br") || text.starts_with("cr") {
         2
@@ -239,6 +262,7 @@ fn tokenize(text: &str, language: Language, deadline: Option<Instant>) -> Option
     }
     let mut c = Cursor::new(text, deadline);
     let mut spans = Vec::new();
+    let mut expected_function = false;
     while c.at < text.len() && !c.exhausted {
         let (start, units) = (c.at, c.units);
         let tail = c.tail();
@@ -319,7 +343,7 @@ fn tokenize(text: &str, language: Language, deadline: Option<Instant>) -> Option
             while c.peek().is_some_and(identifier_continue) && !c.exhausted {
                 c.advance();
             }
-            None
+            rust_name(&mut c, expected_function)
         } else if identifier_start(ch) {
             c.advance();
             while c.peek().is_some_and(identifier_continue) && !c.exhausted {
@@ -371,6 +395,8 @@ fn tokenize(text: &str, language: Language, deadline: Option<Instant>) -> Option
                 )
             {
                 Some(Kind::Keyword)
+            } else if language == Language::Rust {
+                rust_name(&mut c, expected_function)
             } else {
                 None
             }
@@ -378,6 +404,9 @@ fn tokenize(text: &str, language: Language, deadline: Option<Instant>) -> Option
             c.advance();
             None
         };
+        if language == Language::Rust && !ch.is_whitespace() && kind != Some(Kind::Comment) {
+            expected_function = kind == Some(Kind::Keyword) && &text[start..c.at] == "fn";
+        }
         if let Some(kind) = kind {
             if spans.len() >= MAX_SPANS {
                 return None;
@@ -636,6 +665,26 @@ mod tests {
         assert_eq!(spans[0].kind, Kind::Keyword);
     }
     #[test]
+    fn rust_function_names_and_macro_calls_use_real_lexical_spans() {
+        let text = "fn /* docs */ main() { println!(\"示例🚀\"); let same = name != other; } fn r#type() {} let f: fn(i32) = other; vec ! [1];";
+        let spans = tokenize(text, Language::Rust, None).unwrap();
+        valid_boundaries(text, &spans);
+        let spans: Vec<_> = spans
+            .iter()
+            .filter(|span| matches!(span.kind, Kind::Function | Kind::Macro))
+            .map(|span| (span.kind, &text[span.bytes.clone()]))
+            .collect();
+        assert_eq!(
+            spans,
+            vec![
+                (Kind::Function, "main"),
+                (Kind::Macro, "println!"),
+                (Kind::Function, "r#type"),
+                (Kind::Macro, "vec"),
+            ]
+        );
+    }
+    #[test]
     fn configured_limits_fall_back_to_plain_instead_of_partial_or_stale_spans() {
         assert!(tokenize(&"x".repeat(MAX_BYTES), Language::Rust, None).is_none());
         assert!(
@@ -667,6 +716,8 @@ mod tests {
         let theme = Theme::default();
         for kind in [
             Kind::Keyword,
+            Kind::Function,
+            Kind::Macro,
             Kind::String,
             Kind::Number,
             Kind::Comment,
