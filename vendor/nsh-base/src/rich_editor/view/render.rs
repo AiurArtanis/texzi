@@ -23,7 +23,7 @@ use super::{
     controller::{BlockItem, Rv},
     geometry::{DOC, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
-    parts::{self, Part},
+    parts::{self, Part, RichEditorClasses},
     table,
 };
 use crate::{
@@ -1518,7 +1518,8 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
         })
         .child(dynamic(move || {
             let inline = content.get();
-            let mut list = spans(&spans_rv, inline.pieces.clone(), id);
+            let image_card = item.with(|item| RichEditorClasses::is_image_paragraph(&item.node));
+            let mut list = spans(&spans_rv, inline.pieces.clone(), id, image_card);
             if inline.pieces == [Piece::Filler]
                 && let Some(label) = placeholder.get()
             {
@@ -1634,7 +1635,7 @@ fn placeholder_text(rv: &Rv, it: &BlockItem) -> Option<String> {
 }
 
 /// The spans of textblock `id`'s pieces.
-fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64) -> Vec<AnyElement> {
+fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyElement> {
     let props = rv.props;
     // Inline leaves by their order in the block: a node view's key that
     // typing before it does not change.
@@ -1697,7 +1698,7 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64) -> Vec<AnyElement> {
             Piece::Leaf { node, offset, text } => {
                 leaves += 1;
                 let key = SharedString::from(format!("i{id}.{leaves}"));
-                leaf(rv, node, (id, offset), text, key)
+                leaf(rv, node, (id, offset), text, key, image_card && offset == 0)
             }
             Piece::Widget { class } => view()
                 .app_class(class.map(SharedString::from))
@@ -1734,6 +1735,7 @@ fn leaf(
     at: (u64, usize),
     drawn: Option<String>,
     key: SharedString,
+    image_card: bool,
 ) -> AnyElement {
     let props = rv.props;
     let classes_node = node.clone();
@@ -1789,7 +1791,19 @@ fn leaf(
         .rendered_at(rv.cx.__host(), key, rv.doc_rev.read_only());
         let el = view.create(&cx, &node);
         cleanup(move || view.destroy());
-        return styled(view_box()).child(el).into_element();
+        // DirectWrite sizes the inline wrapper. Its child's style does not
+        // participate in the paragraph's attachment alignment.
+        return styled(view_box())
+            .style_when(
+                move || {
+                    image_card
+                        && !selected.get()
+                        && props.classes.with(|c| c.image_paragraph.is_some())
+                },
+                |style| style.align_middle(),
+            )
+            .child(el)
+            .into_element();
     }
     if render_kind(&node) == Some("image") {
         return styled(view_box()).child(image_of(&node)).into_element();

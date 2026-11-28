@@ -107,7 +107,7 @@ mod app {
             .into(),
         );
         classes.image_paragraph = Some(
-            "max-w-[340px] rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] mt-[23px] text-[12px] text-(--ink-2)".into(),
+            "max-w-[340px] min-h-[59px] justify-center rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] mt-[23px] text-[12px] text-(--ink-2)".into(),
         );
         classes.nodes = Some(BTreeMap::from([
             ("paragraph".into(), "mb-[10px]".into()),

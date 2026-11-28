@@ -46,6 +46,6 @@ The workbench opts in to first-item focus when a controlled application menu ope
 
 The source editor can separately color Markdown quote and emphasis tokens from the built-in grammar. The code block view retains its existing bold and italic styles.
 
-The application can style an editable paragraph that begins with an image and has following inline content as one card. A read-only page can set the width of its fold markers independently of its line height. Ordinary editor defaults still apply without these options.
+The application can style an editable paragraph that begins with an image and has following inline content as one card. Its unselected leading image uses the text layout's middle attachment alignment. A read-only page can set the width of its fold markers independently of its line height. Ordinary editor defaults still apply without these options.
 
 From the workspace on Windows x64, run `cargo test --workspace --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1`. Document/source/rich integration, mode switches, focus, Zen Escape, and shortcut arbitration are exercised by texzi's workspace tests. CI builds and packages the same checkout.
