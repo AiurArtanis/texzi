@@ -82,21 +82,37 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         .pt(px(2.0))
         .pb(px(10.0))
         .gap(px(6.0))
-        .child(
-            text(move || {
-                root.with(|path| match path {
-                    Some(path) => format!(
-                        "范围：{} · {}",
-                        display_path(path),
-                        range.search_flags.get().description()
-                    ),
-                    None => format!("范围：{}", find_panel::sidebar_scope(&range).2),
-                })
-            })
-            .number_of_lines(2)
-            .text_size(px(font_size("meta")))
-            .text_color(secondary_foreground),
-        )
+        .child(dynamic(move || {
+            let path = root.get();
+            let mode = range.clone();
+            if let Some(path) = path {
+                view()
+                    .gap(px(2.0))
+                    .child(
+                        text(format!("范围：{}", root_name(&path)))
+                            .label(format!("范围：{}", display_path(&path)))
+                            .accessible(true)
+                            .role(AccessibilityRole::Text)
+                            .w_full()
+                            .number_of_lines(1)
+                            .text_overflow(EllipsizeMode::Middle)
+                            .text_size(px(font_size("meta")))
+                            .text_color(secondary_foreground),
+                    )
+                    .child(
+                        text(move || mode.search_flags.get().description())
+                            .text_size(px(font_size("meta")))
+                            .text_color(secondary_foreground),
+                    )
+            } else {
+                view().child(
+                    text(move || format!("范围：{}", find_panel::sidebar_scope(&mode).2))
+                        .number_of_lines(2)
+                        .text_size(px(font_size("meta")))
+                        .text_color(secondary_foreground),
+                )
+            }
+        }))
         .child(
             view()
                 .min_h(px(metric("field")))
@@ -237,6 +253,12 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         )
 }
 
+fn root_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path(path))
+}
+
 fn grouped_results(s: &Rc<Shell>) -> impl IntoElement {
     let results = s.clone();
     let selected = s.sidebar_selected;
@@ -294,12 +316,7 @@ fn grouped_results(s: &Rc<Shell>) -> impl IntoElement {
                         .parent()
                         .filter(|parent| !parent.as_os_str().is_empty())
                         .map(display_path)
-                        .unwrap_or_else(|| {
-                            root.as_deref().and_then(Path::file_name).map_or_else(
-                                || String::new(),
-                                |name| name.to_string_lossy().into_owned(),
-                            )
-                        });
+                        .or_else(|| root.as_deref().map(root_name));
                     view()
                         .rounded(px(8.0))
                         .border(border_width)
@@ -307,40 +324,43 @@ fn grouped_results(s: &Rc<Shell>) -> impl IntoElement {
                         .bg(|| color("paper"))
                         .child(
                             view()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .label(display_path(&path))
+                                .gap(px(2.0))
                                 .px(px(6.0))
                                 .py(px(4.0))
-                                .child(file_kind(relative).map(file_type_chip))
                                 .child(
                                     view()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(5.0))
-                                        .flex_1()
-                                        .min_w(px(0.0))
+                                        .gap(px(6.0))
+                                        .child(file_kind(relative).map(file_type_chip))
                                         .child(
                                             text(title)
+                                                .label(display_path(&path))
+                                                .accessible(true)
+                                                .role(AccessibilityRole::Text)
+                                                .flex_1()
+                                                .min_w(px(0.0))
                                                 .number_of_lines(1)
                                                 .text_overflow(EllipsizeMode::Middle)
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_size(px(font_size("label"))),
                                         )
                                         .child(
-                                            text(if parent.is_empty() {
-                                                format!("{count} 处")
-                                            } else {
-                                                format!("{parent} · {count} 处")
-                                            })
-                                            .text_color(secondary_foreground)
-                                            .text_size(px(font_size("meta")))
-                                            .min_w(px(0.0))
-                                            .number_of_lines(1)
-                                            .text_overflow(EllipsizeMode::Middle),
+                                            text(format!("{count} 处"))
+                                                .flex_shrink_0()
+                                                .text_color(secondary_foreground)
+                                                .text_size(px(font_size("meta")))
+                                                .number_of_lines(1),
                                         ),
-                                ),
+                                )
+                                .child(parent.map(|parent| {
+                                    text(parent)
+                                        .w_full()
+                                        .text_color(secondary_foreground)
+                                        .text_size(px(font_size("meta")))
+                                        .number_of_lines(1)
+                                        .text_overflow(EllipsizeMode::Middle)
+                                })),
                         )
                         .children(matches.into_iter().map(|hit| {
                             let shell = results.clone();

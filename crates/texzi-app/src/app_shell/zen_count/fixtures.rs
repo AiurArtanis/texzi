@@ -8,7 +8,7 @@ use nsh_core::{
     keymap::{Keymap, Keystroke},
     platform::Os,
 };
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 struct Observed {
     source: Rc<NativeView>,
@@ -55,6 +55,7 @@ struct Screen {
     keys: Option<Arc<Keymap>>,
     editor: Option<NodeId>,
     footer: Option<(NodeId, String)>,
+    controls: HashMap<String, NodeId>,
     published: Vec<String>,
 }
 
@@ -65,6 +66,13 @@ impl Screen {
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     match item {
+                        MountItem::ViewProps { id, props } => {
+                            if let Some(label) = props.accessibility.label
+                                && matches!(label.as_ref(), "退出 Zen" | "格式命令" | "切换到源码")
+                            {
+                                self.controls.insert(label.to_string(), id);
+                            }
+                        }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::Input { id, config } if config.multiline => {
                             self.editor = Some(id)
@@ -80,10 +88,11 @@ impl Screen {
                                 self.footer = Some((id, value.into()));
                             }
                         }
-                        MountItem::Delete { id }
-                            if self.footer.as_ref().is_some_and(|(n, _)| *n == id) =>
-                        {
-                            self.footer = None
+                        MountItem::Delete { id } => {
+                            if self.footer.as_ref().is_some_and(|(node, _)| *node == id) {
+                                self.footer = None;
+                            }
+                            self.controls.retain(|_, node| *node != id);
                         }
                         _ => {}
                     }
@@ -130,9 +139,10 @@ impl Screen {
     }
 }
 
-#[test]
-fn zen_footer_tracks_committed_text_undo_latest_revision_and_visible_rich_link() {
-    let size = Size::new(px(960.0), px(640.0));
+fn mount_counting_workbench(
+    runtime: &tokio::runtime::Runtime,
+    size: Size<Points>,
+) -> (Core<ApproxTextEngine>, Screen, Rc<Observed>) {
     let bounds = Bounds {
         origin: point(px(0.0), px(0.0)),
         size,
@@ -144,9 +154,6 @@ fn zen_footer_tracks_committed_text_undo_latest_revision_and_visible_rich_link()
     env.os = Os::Windows;
     env.window = size;
     env.window_state = Some(window);
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
     let mut core = Core::new(ApproxTextEngine, size);
     core.set_task_runtime(runtime.handle().clone());
     core.set_environment(env);
@@ -154,6 +161,69 @@ fn zen_footer_tracks_committed_text_undo_latest_revision_and_visible_rich_link()
     let mut screen = Screen::default();
     screen.pump(&mut core);
     let probe = PROBE.with(|slot| slot.borrow_mut().take().unwrap());
+    (core, screen, probe)
+}
+
+#[test]
+fn zen_rich_footer_keeps_each_action_and_its_focus_ring_inside_the_viewport() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for size in [
+        Size::new(px(2048.0), px(1152.0)),
+        Size::new(px(335.0), px(664.0)),
+    ] {
+        let (mut core, mut screen, probe) = mount_counting_workbench(&runtime, size);
+        assert!(core.component_event(
+            screen.editor.unwrap(),
+            EventKind::Focus,
+            &EventPayload::None
+        ));
+        screen.pump(&mut core);
+        screen.key(&mut core, "ctrl+k");
+        screen.key(&mut core, "z");
+        screen.key(&mut core, "ctrl+pagedown");
+        screen.wait_for(&mut core, "1 字");
+        assert!(probe.rich.get());
+
+        let controls = ["格式命令", "切换到源码", "退出 Zen"].map(|label| {
+            let id = screen.controls[label];
+            let bounds = core.measure(id).expect("mounted footer control");
+            assert!(bounds.frame.size.width.0 > 0.0 && bounds.frame.size.height.0 > 0.0);
+            assert!(
+                bounds.page.x.0 >= 4.0 && bounds.page.y.0 >= 4.0,
+                "{label}: {bounds:?}"
+            );
+            assert!(
+                bounds.page.x.0 + bounds.frame.size.width.0 + 4.0 <= size.width.0
+                    && bounds.page.y.0 + bounds.frame.size.height.0 + 4.0 <= size.height.0,
+                "{label}: {bounds:?} in {size:?}",
+            );
+            bounds
+        });
+        for (left, right) in controls.iter().zip(&controls[1..]) {
+            let left_center = left.page.y.0 + left.frame.size.height.0 / 2.0;
+            let right_center = right.page.y.0 + right.frame.size.height.0 / 2.0;
+            assert!((left_center - right_center).abs() <= 1.0);
+            assert!(left.page.x.0 + left.frame.size.width.0 <= right.page.x.0);
+        }
+        assert!(core.component_event(
+            screen.controls["退出 Zen"],
+            EventKind::Press,
+            &EventPayload::None
+        ));
+        screen.pump(&mut core);
+        assert!(screen.footer.is_none());
+    }
+}
+
+#[test]
+fn zen_footer_tracks_committed_text_undo_latest_revision_and_visible_rich_link() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (mut core, mut screen, probe) =
+        mount_counting_workbench(&runtime, Size::new(px(960.0), px(640.0)));
     assert!(screen.footer.is_none());
     let sink = screen.editor.expect("mounted source editor input");
     assert!(core.component_event(sink, EventKind::Focus, &EventPayload::None));
