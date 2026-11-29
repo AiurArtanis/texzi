@@ -149,36 +149,40 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     } else {
         button.child(dynamic(icon)).child(word).child(badge)
     };
-    view()
+    let half = view()
         .group_named(TAB_CLOSE_GROUP)
         .flex_1()
         .min_w(px(0.0))
         .h_full()
         .flex_row()
-        .items_center()
-        .child(button)
-        .child(tab_close_button(
-            shell,
+        .items_center();
+    let close_button = tab_close_button(
+        shell,
+        if second {
+            "关闭编辑组 2"
+        } else {
+            "关闭编辑组 1 的标签"
+        },
+        selected,
+        move || {
+            if close.modal.get() || closing_doc.gate.busy() {
+                return;
+            }
             if second {
-                "关闭编辑组 2"
+                close.leave_second_group();
             } else {
-                "关闭编辑组 1 的标签"
-            },
-            selected,
-            move || {
-                if close.modal.get() || closing_doc.gate.busy() {
-                    return;
-                }
-                if second {
-                    close.leave_second_group();
-                } else {
-                    close.close_tab(id);
-                }
-                if !close.modal.get() {
-                    close.restore_editor_focus();
-                }
-            },
-        ))
+                close.close_tab(id);
+            }
+            if !close.modal.get() {
+                close.restore_editor_focus();
+            }
+        },
+    );
+    if second {
+        half.child(button).child(close_button)
+    } else {
+        half.child(close_button).child(button)
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +194,8 @@ mod tests {
 
     const FIRST: &str = "编辑组 1：C:\\fixture\\left\\report.md";
     const SECOND: &str = "编辑组 2：C:\\fixture\\right\\report.md";
+    const REPLACED: &str = "编辑组 1：C:\\fixture\\left\\replaced.md";
+    const REPLACE_DOCUMENT: &str = "replace fixture document";
 
     #[derive(Clone, Copy)]
     struct ShownTabs {
@@ -231,7 +237,24 @@ mod tests {
                     .with(|docs| docs.iter().any(|doc| doc.id == secondary_id)),
             });
         });
-        tab_bar(shell)
+        let replace = shell.clone();
+        view().child(tab_bar(shell)).child(
+            nsh_base::button()
+                .accessibility_label(REPLACE_DOCUMENT)
+                .on_press(move |_: &()| {
+                    let id = replace.active.get();
+                    let replacement = replace.make_document(
+                        id,
+                        NativeView::fixture("new left"),
+                        Some(r"C:\fixture\left\replaced.md".into()),
+                        None,
+                        false,
+                    );
+                    replace.docs.update(|docs| {
+                        *docs.iter_mut().find(|doc| doc.id == id).unwrap() = replacement;
+                    });
+                }),
+        )
     }
 
     fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut BTreeMap<String, NodeId>) {
@@ -249,6 +272,7 @@ mod tests {
                             id,
                             label: Some(label),
                         } => {
+                            labels.retain(|_, node| *node != id);
                             labels.insert(label.to_string(), id);
                         }
                         MountItem::Delete { id } => labels.retain(|_, node| *node != id),
@@ -308,6 +332,15 @@ mod tests {
         assert_eq!(SHOWN_TABS.get().active, right);
         assert!(core.component_event(labels[FIRST], EventKind::Press, &EventPayload::None));
         settle(&mut core, &mut labels);
+        assert_eq!(SHOWN_TABS.get().active, left);
+        assert!(core.component_event(
+            labels[REPLACE_DOCUMENT],
+            EventKind::Press,
+            &EventPayload::None
+        ));
+        settle(&mut core, &mut labels);
+        assert!(labels.contains_key(REPLACED));
+        assert!(!labels.contains_key(FIRST));
         assert_eq!(SHOWN_TABS.get().active, left);
         assert!(core.component_event(
             labels["关闭编辑组 2"],

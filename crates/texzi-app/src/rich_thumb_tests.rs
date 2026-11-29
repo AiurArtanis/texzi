@@ -1,10 +1,12 @@
 //! Exercise the actual rich editor mount batches while withholding the
 //! Windows mount fence and native offset receipt independently.
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
+use nsh_base::{editor::ExternalDocument, rich_editor::view::RichEditorApi};
 use nsh_core::{
     ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
     ROOT_ID, ViewKind,
@@ -14,6 +16,8 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::{Value, json};
+
+use crate::{editor_owner::NativeView, rich_owner::ModeGate};
 
 #[component]
 fn ThumbFixture() -> impl IntoElement {
@@ -32,6 +36,7 @@ struct Mounted {
     keys: Option<Arc<Keymap>>,
     scroll_to: Option<f32>,
     receiver: Option<NodeId>,
+    gap_probe: Option<NodeId>,
     scroll: Option<NodeId>,
     scrolls: HashSet<NodeId>,
     parents: HashMap<NodeId, NodeId>,
@@ -80,6 +85,11 @@ impl Mounted {
                             if props.test_id.as_deref() == Some("texzi.rich.thumb-target") =>
                         {
                             self.receiver = Some(id)
+                        }
+                        MountItem::ViewProps { id, props }
+                            if props.test_id.as_deref() == Some("test.rich-gap-reveal") =>
+                        {
+                            self.gap_probe = Some(id)
                         }
                         MountItem::Text { id, text, .. } => {
                             if let Some(n) = text.text.strip_prefix("row-") {
@@ -149,6 +159,104 @@ impl Mounted {
         }
         y
     }
+}
+
+thread_local! {
+    static VISIBLE_GAP_TOP: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+#[component]
+fn GapRevealFixture() -> impl IntoElement {
+    let raw = format!("{}\n", ["***"; 80].join("\n\n"));
+    let source = NativeView::fixture(&raw);
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    let snapshot = source.snapshot().unwrap();
+    let at = raw.match_indices("***").nth(59).unwrap().0 + 1;
+    source
+        .select(
+            snapshot.revision,
+            snapshot.view_epoch,
+            nsh_base::editor::ExternalSelections {
+                primary: 0,
+                ranges: vec![(at, at)],
+            },
+        )
+        .unwrap();
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    let session = gate.session();
+    assert!(session.state().selection().is_gap_cursor());
+
+    let reference = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    let mut classes = crate::app::rich_classes();
+    classes
+        .nodes
+        .get_or_insert_with(Default::default)
+        .insert("horizontalRule".into(), "h-[20px]".into());
+    view()
+        .relative()
+        .size_full()
+        .child(
+            nsh_base::rich_editor::view::rich_editor()
+                .editor(session)
+                .component_ref(&reference)
+                .classes(classes)
+                .size_full(),
+        )
+        .child(
+            nsh_base::button()
+                .test_id("test.rich-gap-reveal")
+                .on_press(move |_: &()| {
+                    assert!(gate.session().is_focused());
+                    let api = reference.api::<RichEditorApi>().unwrap();
+                    VISIBLE_GAP_TOP.set(api.viewport_caret_top());
+                    api.reveal_primary_caret(Some(90.0));
+                }),
+        )
+}
+
+#[test]
+fn reveal_moves_a_focused_gap_cursor_into_the_requested_viewport_position() {
+    let size = Size::new(px(600.0), px(330.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    let mut environment = Environment::default();
+    environment.os = Os::Windows;
+    environment.window = size;
+    core.set_environment(environment);
+    VISIBLE_GAP_TOP.set(None);
+    core.mount_root(&Root::new::<GapRevealFixture>(|| ()));
+    let mut mounted = Mounted::default();
+    mounted.flush(&mut core);
+    assert_eq!(mounted.scrolls.len(), 1);
+    let outer = *mounted.scrolls.iter().next().unwrap();
+    mounted.scroll = Some(outer);
+    assert!(core.component_event(
+        mounted.input.unwrap(),
+        EventKind::Focus,
+        &EventPayload::None
+    ));
+    mounted.flush(&mut core);
+    let trigger = mounted.gap_probe.unwrap();
+    assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+    mounted.flush(&mut core);
+    assert_eq!(
+        VISIBLE_GAP_TOP.get(),
+        None,
+        "the initial gap is below the viewport"
+    );
+    let y = mounted
+        .scroll_to
+        .expect("reveal sends a native scroll command");
+    assert!(y > 0.0);
+    core.set_scroll_offset(outer, Point::new(px(0.0), px(y)), 0);
+    mounted.flush(&mut core);
+    assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+    assert!(
+        VISIBLE_GAP_TOP
+            .get()
+            .is_some_and(|top| (top - 90.0).abs() <= 1.0),
+        "the painted gap edge is captured at the requested viewport position"
+    );
 }
 
 #[component]

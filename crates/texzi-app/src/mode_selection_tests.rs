@@ -148,6 +148,105 @@ fn source_caret_on_divider_enters_rich_once_and_roundtrips_without_body_changes(
 }
 
 #[test]
+fn divider_trivia_keeps_its_exact_source_caret_on_a_mode_roundtrip() {
+    runtime(|| {
+        for (raw, offsets, rich_gap) in [
+            ("***\n", &[4][..], 1),
+            ("\u{feff}***\r\n", &[4], 1),
+            (" \n***", &[0, 1], 0),
+            ("***\n \t\n---", &[4, 5, 6], 1),
+        ] {
+            let source = NativeView::fixture(raw);
+            let rich = source.sibling().unwrap();
+            let gate = ModeGate::new(source.clone(), rich);
+            let before = body(&source);
+            for &at in offsets {
+                let snapshot = source.snapshot().unwrap();
+                let selection = ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(at, at)],
+                };
+                source
+                    .select(snapshot.revision, snapshot.view_epoch, selection.clone())
+                    .unwrap();
+                gate.to_rich();
+                assert!(gate.rich_mode.get(), "byte {at}: {}", gate.status.get());
+                assert!(gate.status.get().is_empty());
+                let state = gate.session().state();
+                assert!(state.selection().is_gap_cursor());
+                assert_eq!(state.selection().head(), rich_gap);
+                gate.to_source();
+                assert!(!gate.rich_mode.get(), "{}", gate.status.get());
+                assert_eq!(source.snapshot().unwrap().selections, selection);
+                gate.source_mounted();
+                assert_eq!(body(&source), before);
+            }
+        }
+    });
+}
+
+#[test]
+fn sibling_source_edit_refreshes_a_rich_divider_gap_without_losing_the_new_revision() {
+    runtime(|| {
+        let source = NativeView::fixture("\u{feff}***\r\n");
+        let sibling = source.sibling_source().unwrap();
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich);
+        let original = body(&source);
+        let snapshot = source.snapshot().unwrap();
+        source
+            .select(
+                snapshot.revision,
+                snapshot.view_epoch,
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(4, 4)],
+                },
+            )
+            .unwrap();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert!(gate.session().state().selection().is_gap_cursor());
+
+        let snapshot = sibling.snapshot().unwrap();
+        batch(|| {
+            sibling
+                .edit(
+                    snapshot.revision,
+                    snapshot.view_epoch,
+                    vec![(0..0, "---\n\n".into())],
+                    ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(5, 5)],
+                    },
+                    ExternalEditKind::Other,
+                )
+                .unwrap();
+            sibling.notify();
+        });
+
+        let revised = body(&source);
+        assert_eq!(revised.revision, original.revision + 1);
+        let projected = gate.visible_text_root(revised.revision).unwrap();
+        assert_eq!(projected.child_count(), 2);
+        let state = gate.session().state();
+        assert_eq!(state.doc(), &projected);
+        assert!(state.selection().is_gap_cursor());
+        assert_eq!(state.selection().head(), 2);
+        assert!(gate.status.get().is_empty());
+        gate.to_source();
+        assert!(!gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(source.snapshot().unwrap().selections.ranges, vec![(8, 8)]);
+        assert_eq!(revised.history, (1, 0));
+        assert!(revised.dirty);
+        assert_eq!(revised.profile, original.profile);
+        assert!(revised.bytes.starts_with("\u{feff}---".as_bytes()));
+        assert!(revised.bytes.ends_with(b"***\r\n"));
+        assert_eq!(body(&source), revised);
+    });
+}
+
+#[test]
 fn navigating_in_rich_mode_replaces_the_saved_divider_caret() {
     runtime(|| {
         let source = NativeView::fixture("before\n\n---\n\nafter\n");

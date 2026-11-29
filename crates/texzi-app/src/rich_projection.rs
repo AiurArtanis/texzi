@@ -250,18 +250,45 @@ impl Projection {
         }
         nearest.map(|(_, pos)| pos)
     }
+    fn divider_source_contains(&self, index: usize, byte: usize) -> bool {
+        let span = &self.blocks[index].source;
+        if (span.start..=span.end).contains(&byte) {
+            return true;
+        }
+        // Parser positions omit adjoining whitespace. Only claim a source gap
+        // between this rule and its immediate neighbor or the document edge.
+        let trivia = if byte < span.start {
+            let previous = index.checked_sub(1).map(|i| self.blocks[i].source.end);
+            if previous.is_some_and(|end| byte <= end) {
+                return false;
+            }
+            previous.unwrap_or(0)..span.start
+        } else {
+            let next = self.blocks.get(index + 1).map(|block| block.source.start);
+            if byte > self.source.len() || next.is_some_and(|start| byte >= start) {
+                return false;
+            }
+            span.end..next.unwrap_or(self.source.len())
+        };
+        self.source.as_bytes().get(trivia).is_some_and(|bytes| {
+            bytes
+                .iter()
+                .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        })
+    }
+
     /// A thematic break has a visible block but no inline source map. In mode
     /// switches, place the caret at a mapped boundary of an adjacent block, or
     /// in an actual editor gap when there is no neighboring text position.
     pub(crate) fn divider_caret(&self, byte: usize) -> Option<Selection> {
         let mut start = 0;
-        for block in &self.blocks {
+        for (index, block) in self.blocks.iter().enumerate() {
             let end = start + block.node.node_size();
             if block.node.ty().name() == "horizontalRule"
-                && (block.source.start..=block.source.end).contains(&byte)
+                && self.divider_source_contains(index, byte)
             {
                 let mut edges = [(start, -1), (end, 1)];
-                if byte - block.source.start > block.source.end - byte {
+                if byte.abs_diff(block.source.start) > byte.abs_diff(block.source.end) {
                     edges.swap(0, 1);
                 }
                 for (edge, direction) in edges {

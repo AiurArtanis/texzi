@@ -320,17 +320,19 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     let mut core = Core::new(ApproxTextEngine, size);
     core.set_environment(environment);
     core.mount_root(&Root::new::<SavePickerFixture>(|| ()));
+    let title_menu = Cell::new(None);
     let search_nodes = |core: &mut Core<ApproxTextEngine>| {
         let mut nodes = Vec::new();
         for _ in 0..5 {
             core.run_component_tasks();
             if let Some(batch) = core.commit() {
                 for item in batch.items {
-                    if let MountItem::ViewProps { id, props } = item
-                        && props.accessibility.label.as_deref() == Some(super::SPOTLIGHT_LABEL)
-                        && !nodes.contains(&id)
-                    {
-                        nodes.push(id);
+                    if let MountItem::ViewProps { id, props } = item {
+                        match props.accessibility.label.as_deref() {
+                            Some(super::SPOTLIGHT_LABEL) if !nodes.contains(&id) => nodes.push(id),
+                            Some("菜单") => title_menu.set(Some(id)),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -403,6 +405,25 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
         core.measure(reopened).is_none(),
         "outside press closed Spotlight"
     );
+
+    assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+    let input = search_nodes(&mut core)
+        .into_iter()
+        .find(|&id| id != trigger)
+        .expect("Spotlight reopens before a title-menu press");
+    let menu = title_menu.get().unwrap();
+    let frame = core.measure(menu).unwrap();
+    let at_menu = point(frame.page.x + px(3.0), frame.page.y + px(3.0));
+    let outside = core.presses_on_native(menu, at_menu);
+    assert_eq!(outside.len(), 1);
+    for (overlay, payload) in outside {
+        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
+    }
+    search_nodes(&mut core);
+    assert!(core.measure(input).is_some());
+    assert!(core.component_event(menu, EventKind::Press, &EventPayload::None));
+    search_nodes(&mut core);
+    assert!(core.measure(input).is_none());
 }
 
 thread_local! {

@@ -3648,7 +3648,11 @@ pub fn view_shell() -> impl IntoElement {
     render_shell(Shell::new())
 }
 
-fn title_bar(shell: Rc<Shell>, quick_trigger: Signal<Option<Bounds<Points>>>) -> impl IntoElement {
+fn title_bar(
+    shell: Rc<Shell>,
+    quick_trigger: Signal<Option<Bounds<Points>>>,
+    menu_bounds: Signal<Option<Bounds<Points>>>,
+) -> impl IntoElement {
     let window = shell.window.clone();
     let search = shell.clone();
     let width = shell.clone();
@@ -3674,6 +3678,7 @@ fn title_bar(shell: Rc<Shell>, quick_trigger: Signal<Option<Bounds<Points>>>) ->
             let mut row = view()
                 .flex_row()
                 .flex_shrink_0()
+                .on_layout(move |bounds: &Bounds<Points>| menu_bounds.set(Some(*bounds)))
                 .role(AccessibilityRole::Menubar);
             if compact_menus.get() {
                 row = row.child(title_menu::anchored(menus.clone(), None));
@@ -4120,11 +4125,9 @@ fn settings_tab_button(shell: Rc<Shell>) -> impl IntoElement {
 fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl IntoElement {
     let active = s.active;
     let settings_tab = s.settings_tab;
-    let doc = tab_document.get_untracked();
     let tab = s.clone();
     let close = s.clone();
-    let id = doc.id;
-    let label = doc.clone();
+    let id = tab_document.get_untracked().id;
     view()
         .relative()
         .group_named(TAB_CLOSE_GROUP)
@@ -4169,9 +4172,10 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                         },
                     )
                 })
-                .accessibility_label({
-                    let label = label.clone();
-                    move || Some(SharedString::from(label.name()))
+                .accessibility_label(move || {
+                    Some(SharedString::from(
+                        tab_document.with(|document| document.name()),
+                    ))
                 })
                 .selected(move || active.get() == id && settings_tab.get() != SettingsTab::Active)
                 .child(dynamic(move || {
@@ -4187,7 +4191,7 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                     }
                 }))
                 .child(
-                    text(move || label.name())
+                    text(move || tab_document.with(|document| document.name()))
                         .text_size(px(font_size("label")))
                         .min_w(px(0.0))
                         .number_of_lines(1)
@@ -4195,6 +4199,7 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                 )
                 .child(when(
                     move || {
+                        let doc = tab_document.get();
                         doc.source.track();
                         doc.needs_close_confirmation()
                     },
@@ -4270,16 +4275,10 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                                     split_tabs::Placement::Single => {
                                         Some(document_tab(shell.clone(), doc).into_element())
                                     }
-                                    split_tabs::Placement::Combined => {
-                                        split.get_untracked().map(|second| {
-                                            split_tabs::render(
-                                                shell.clone(),
-                                                doc.get_untracked(),
-                                                second,
-                                            )
+                                    split_tabs::Placement::Combined => split.get().map(|second| {
+                                        split_tabs::render(shell.clone(), doc.get(), second)
                                             .into_element()
-                                        })
-                                    }
+                                    }),
                                     split_tabs::Placement::RepresentedInCombined => None,
                                 })
                             },
@@ -4348,6 +4347,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let nav_panel = s.panel;
     let workbench_focused = signal(false);
     let quick_trigger = signal(None::<Bounds<Points>>);
+    let menu_bounds = signal(None::<Bounds<Points>>);
     s.draft_dialog_host
         .on_focus_in(move || workbench_focused.set(true));
     s.draft_dialog_host
@@ -4361,7 +4361,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .on_file_drop(move |event: &FileDropEvent| drop_shell.open_dropped(&event.uris))
         .child(when(
             move || !zen.get(),
-            move || title_bar(toolbar.clone(), quick_trigger),
+            move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
         ))
         .child(when(
             move || zen.get(),
@@ -4583,11 +4583,13 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     .z_index(3)
                     .window_drag(false)
                     .on_press_outside(move |point: &Point<Points>| {
-                        // The title trigger handles its own toggle on release.
-                        if zen.get()
-                            || !quick_trigger
-                                .with(|bounds| bounds.is_some_and(|frame| frame.contains(point)))
-                        {
+                        // The toolbar commands handle their own dismissal on release.
+                        let title_command = !zen.get()
+                            && [quick_trigger, menu_bounds].into_iter().any(|bounds| {
+                                bounds
+                                    .with(|frame| frame.is_some_and(|frame| frame.contains(point)))
+                            });
+                        if !title_command {
                             outside.close_quick_on_press_outside(workbench_focused);
                         }
                     })

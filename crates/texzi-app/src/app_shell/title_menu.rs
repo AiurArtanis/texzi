@@ -55,6 +55,11 @@ pub(super) fn open(shell: &Rc<Shell>, selection: Selection) {
     if previous == Some(selection) {
         return;
     }
+    let from_quick = is_quick_panel(&shell.panel.get_untracked());
+    let quick_generation = shell.quick_generation.get();
+    if from_quick {
+        shell.close_panel();
+    }
     let compact = shell.compact_menu();
     let previous_target = shell.title_menu_target.get_untracked();
     if previous.is_some() {
@@ -69,7 +74,7 @@ pub(super) fn open(shell: &Rc<Shell>, selection: Selection) {
     let shell = shell.clone();
     owner.run(|| {
         spawn(async move {
-            if previous.is_some() {
+            if previous.is_some() || from_quick {
                 let _ = next_frame().await;
             }
             let target = match (previous_target, host) {
@@ -83,6 +88,7 @@ pub(super) fn open(shell: &Rc<Shell>, selection: Selection) {
                 (None, None) => None,
             };
             if shell.title_menu_generation.get() == generation
+                && (!from_quick || shell.quick_generation.get() == quick_generation)
                 && shell.compact_menu() == compact
                 && !shell.zen.get()
                 && !shell.modal.get()

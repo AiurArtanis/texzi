@@ -182,13 +182,13 @@ impl RichOwner {
         }
         let previous = self.session.state();
         let projected = Projection::parse(previous.schema(), current.rope.to_string())?;
-        let (a, h) = restored_selection(&projected, &current.selections)
+        let selection = mode_selection(&projected, &current.selections)
             .ok_or("更新后的正文位置不能映射，原文仍可从源码访问")?;
         let next = EditorState::create(
             EditorStateConfig::new(previous.schema().clone())
                 .doc(projected.doc.clone())
                 .plugins(previous.plugins().to_vec())
-                .selection(TextSelection::create(&projected.doc, a, Some(h))),
+                .selection(selection),
         )
         .map_err(|e| e.to_string())?;
         self.session.update_state(next);
