@@ -1466,6 +1466,7 @@ mod tests {
             false,
             Some(original.view.clone()),
             Some(draft.clone()),
+            super::super::large_file::PagingSettings::for_shell(&shell),
         );
         let preview = shell.make_document(
             original.id,

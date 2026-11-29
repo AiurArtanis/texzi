@@ -27,6 +27,8 @@ pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
 pub const MINIMAP: &str = "editor.minimap";
 pub const RESTORE: &str = "session.restoreOnStartup";
+pub const HUGE_FILE_THRESHOLD: &str = "performance.hugeFileThresholdMiB";
+pub const PAGED_PREVIEW_LINES: &str = "performance.pagedPreviewLines";
 
 pub const ENABLED: &[&str] = &[
     THEME,
@@ -44,9 +46,19 @@ pub const ENABLED: &[&str] = &[
     AUTO_SAVE,
     MINIMAP,
     RESTORE,
+    HUGE_FILE_THRESHOLD,
+    PAGED_PREVIEW_LINES,
 ];
 
 pub fn definition(id: &str) -> &'static Value {
+    // Product limits may be stricter than the suggested values in the original design.
+    static PAGING: OnceLock<Value> = OnceLock::new();
+    if matches!(id, HUGE_FILE_THRESHOLD | PAGED_PREVIEW_LINES) {
+        let specs = PAGING.get_or_init(|| {
+            serde_json::from_str(include_str!("paging-settings.json")).expect("paging settings")
+        });
+        return &specs[id];
+    }
     static DEFINITIONS: OnceLock<Value> = OnceLock::new();
     let registry = DEFINITIONS.get_or_init(|| {
         serde_json::from_str(include_str!("../../../docs/design-v1/data/settings.json"))
@@ -259,6 +271,52 @@ mod tests {
             json!({"future.preference": 1, "editor.fontSize": 19})
         );
         fs::remove_file(path).unwrap();
+        fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn paging_controls_validate_persist_inherit_and_reset_using_the_real_registry() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let folder = Path::new(r"C:\texzi-paging-settings-workspace");
+        let directory =
+            std::env::temp_dir().join(format!("texzi-paging-prefs-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        fs::write(
+            &path,
+            br#"{"version":1,"user":{"future.pref":3},"folders":{}}"#,
+        )
+        .unwrap();
+        for (id, default, user, local, invalid) in [
+            (HUGE_FILE_THRESHOLD, 200, 50, 256, 257),
+            (PAGED_PREVIEW_LINES, 1000, 1, 10000, 10001),
+        ] {
+            assert!(ENABLED.contains(&id));
+            let prefs = Settings::with_path(Some(path.clone()));
+            assert_eq!(prefs.effective(id, Some(folder)), (json!(default), "默认"));
+            assert!(prefs.apply(id, None, Some(json!(user))));
+            assert!(prefs.apply(id, Some(folder), Some(json!(local))));
+            assert!(!prefs.apply(id, Some(folder), Some(json!(invalid))));
+            assert!(!prefs.apply(id, Some(folder), Some(json!(1.5))));
+            let reopened = Settings::with_path(Some(path.clone()));
+            assert_eq!(
+                reopened.effective(id, Some(folder)),
+                (json!(local), "当前文件夹")
+            );
+            assert!(reopened.apply(id, Some(folder), None));
+            assert_eq!(reopened.effective(id, Some(folder)), (json!(user), "用户"));
+            assert!(reopened.apply(id, None, None));
+            assert_eq!(
+                Settings::with_path(Some(path.clone()))
+                    .effective(id, None)
+                    .0,
+                json!(default)
+            );
+        }
+        assert_eq!(read(&path).unwrap()["user"], json!({"future.pref":3}));
+        fs::remove_file(&path).unwrap();
         fs::remove_file(directory.join("settings.lock")).unwrap();
         fs::remove_dir(directory).unwrap();
     }
