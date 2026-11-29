@@ -4191,12 +4191,16 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                     }
                 }))
                 .child(
-                    view().min_w(px(0.0)).overflow_hidden().child(
-                        text(move || tab_document.with(|document| document.name()))
-                            .text_size(px(font_size("label")))
-                            .number_of_lines(1)
-                            .text_overflow(EllipsizeMode::Tail),
-                    ),
+                    view()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .overflow_hidden()
+                        .child(
+                            text(move || tab_document.with(|document| document.name()))
+                                .text_size(px(font_size("label")))
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Tail),
+                        ),
                 )
                 .child(when(
                     move || {
