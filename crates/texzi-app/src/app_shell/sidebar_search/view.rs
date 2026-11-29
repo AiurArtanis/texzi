@@ -36,6 +36,13 @@ fn option(
         .border_color(move || color(if selected() { "iris-border" } else { "seam" }))
         .bg(move || color(if tint() { "selected-bg" } else { "paper" }))
         .disabled(move || {
+            if disabled.root.with(Option::is_none)
+                && !disabled
+                    .current()
+                    .is_some_and(|doc| doc.editable_body_ready())
+            {
+                return true;
+            }
             if which != Toggle::Selection {
                 return false;
             }
