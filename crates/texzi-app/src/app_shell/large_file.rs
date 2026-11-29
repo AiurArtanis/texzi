@@ -3,7 +3,7 @@ use super::*;
 use crate::editor_owner::{
     MAX_EDIT_BYTES, PrepareError, PreparedFile, SourcePreparation, line_limit_message,
 };
-use crate::origami::{local_glass_description, local_glass_surface};
+use crate::origami::{center_action, form_input, local_glass_description, local_glass_surface};
 use std::{
     collections::VecDeque,
     sync::Mutex,
@@ -857,12 +857,10 @@ fn action_caption(
     caption: &'static str,
     click: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    nsh_base::button()
+    center_action(nsh_base::button())
         .h(px(23.0))
         .min_w(px(23.0))
         .px(px(7.0))
-        .items_center()
-        .justify_center()
         .rounded(px(6.0))
         .border(border_width)
         .border_color(|| color("chrome-edge"))
@@ -1173,7 +1171,7 @@ fn archive_paths(
                         .text_color(|| color("muted-readable")),
                 )
                 .child(
-                    nsh_base::button()
+                    center_action(nsh_base::button())
                         .h(px(23.0))
                         .px(px(6.0))
                         .rounded(px(6.0))
@@ -1587,19 +1585,14 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     .child(navigate("下一页", true, |p| LinePosition::Next(p.end)))
                     .child(navigate("末页", true, |_| LinePosition::Last))
                     .child(
-                        nsh_core::element::input()
+                        form_input()
                             .label("文件字节位置")
                             .h(px(23.0))
                             .w(px(132.0))
                             .max_w(relative(1.0))
-                            .px(px(8.0))
                             .tabular_nums()
                             .rounded(px(6.0))
-                            .border(border_width)
-                            .border_color(|| color("chrome-edge"))
-                            .bg(|| color("paper"))
                             .text_color(|| color("ink-1"))
-                            .app_class(CONTROL_STATES)
                             .placeholder("字节偏移…")
                             .value(move || input.get())
                             .on_change(move |s: &str| input.set(s.into()))
