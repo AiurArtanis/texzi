@@ -1,4 +1,5 @@
 use super::*;
+use crate::origami::{center_action, input_focus};
 use nsh_base::{
     editor::{EditorDecoration, EditorPosition, EditorRange},
     rich_editor::state::Decoration,
@@ -96,6 +97,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
             let r_actions = s.clone();
             let scope = s.clone();
             let compact = signal(false);
+            let query_focused = signal(false);
             let nav_width = move || px(if compact.get() { 22.0 } else { 27.0 });
             let glyph = move || {
                 if mode.get() == "replace" {
@@ -138,7 +140,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .border(border_width)
                         .border_color(divider)
                         .rounded(px(7.0))
-                        .focus_within(field_focus)
+                        .style_when(move || query_focused.get(), input_focus)
                         .child(
                             input()
                                 .element_ref(&input_ref)
@@ -155,6 +157,8 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                 .text_color(foreground)
                                 .text_size(px(font_size("label")))
                                 .value(move || query.get())
+                                .on_focus(move |_: &()| query_focused.set(true))
+                                .on_blur(move |_: &()| query_focused.set(false))
                                 .on_composition_change(move |e: &Composition| {
                                     let was = preedit.find_panel.composing_query.get();
                                     preedit.find_panel.composing_query.set(e.composing);
@@ -266,7 +270,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                     .border(border_width)
                                     .border_color(divider)
                                     .rounded(px(7.0))
-                                    .focus(field_focus)
+                                    .focus(input_focus)
                                     .placeholder_color(secondary_foreground)
                                     .text_color(foreground)
                                     .text_size(px(font_size("label")))
@@ -346,13 +350,6 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
     )
 }
 
-fn field_focus<S: Styled>(style: S) -> S {
-    style
-        .border_color(|| color("iris"))
-        .outline(px(2.5))
-        .outline_color(|| color("iris-soft"))
-}
-
 fn result_count(status: &str) -> Option<(&str, &str, bool)> {
     let (scope, rest) = status.split_once(" · ")?;
     if !matches!(scope, "正文" | "源码" | "选区") {
@@ -397,14 +394,12 @@ fn replace_button(
     let shell = s.clone();
     let disabled = computed(move || shell.find_panel.is_replace_blocked());
     let primary = id == "texzi.find.replaceAll";
-    nsh_base::button()
+    center_action(nsh_base::button())
         .accessibility_label(label)
         .disabled(move || disabled.get())
         .h(px(27.0))
         .px(px(9.0))
         .flex_shrink_0()
-        .items_center()
-        .justify_center()
         .rounded(px(7.0))
         .bg(move || {
             color(if primary && !disabled.get() {
@@ -449,13 +444,11 @@ fn replace_button(
 }
 
 fn action(label: &'static str) -> nsh_base::ButtonElement {
-    nsh_base::button()
+    center_action(nsh_base::button())
         .accessibility_label(label)
         .w(px(22.0))
         .h(px(27.0))
         .flex_shrink_0()
-        .items_center()
-        .justify_center()
         .rounded(px(7.0))
         .app_class(CONTROL_STATES)
 }

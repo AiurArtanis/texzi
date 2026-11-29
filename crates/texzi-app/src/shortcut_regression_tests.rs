@@ -334,6 +334,24 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
                     }
                 }
             }
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            for event in events {
+                match event {
+                    nsh_core::element::JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                    nsh_core::element::JsEvent::Event(id, EventKind::Layout, payload) => {
+                        core.component_event(id, EventKind::Layout, &payload);
+                    }
+                    _ => {}
+                }
+            }
         }
         nodes
     };
@@ -345,14 +363,46 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     assert!(button.page.x.0 + button.frame.size.width.0 < 321.0 - 138.0);
     assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
     let nodes = search_nodes(&mut core);
-    let input = nodes
+    let (input_id, input) = nodes
         .into_iter()
-        .filter_map(|id| core.measure(id))
-        .find(|measure| measure.page.y.0 >= 38.0)
+        .filter_map(|id| core.measure(id).map(|rect| (id, rect)))
+        .find(|(_, measure)| measure.page.y.0 >= 38.0)
         .expect("quick input below the title");
     assert!(input.frame.size.width.0 > 280.0);
     assert!(input.page.x.0 >= 8.0);
     assert!(input.page.x.0 + input.frame.size.width.0 <= 321.0 - 8.0);
+    assert!(core.presses_on_native(input_id, input.page).is_empty());
+
+    let at_trigger = point(button.page.x + px(3.0), button.page.y + px(3.0));
+    let outside = core.presses_on_native(trigger, at_trigger);
+    assert_eq!(outside.len(), 1);
+    for (overlay, payload) in outside {
+        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
+    }
+    search_nodes(&mut core);
+    assert!(
+        core.measure(input_id).is_some(),
+        "trigger waits for release"
+    );
+    assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+    search_nodes(&mut core);
+    assert!(core.measure(input_id).is_none(), "trigger closes once");
+
+    assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+    let reopened = search_nodes(&mut core)
+        .into_iter()
+        .find(|&id| id != trigger)
+        .expect("the trigger reopens Spotlight");
+    let outside = core.presses_beyond_root(point(px(2.0), px(400.0)));
+    assert_eq!(outside.len(), 1);
+    for (overlay, payload) in outside {
+        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
+    }
+    search_nodes(&mut core);
+    assert!(
+        core.measure(reopened).is_none(),
+        "outside press closed Spotlight"
+    );
 }
 
 thread_local! {

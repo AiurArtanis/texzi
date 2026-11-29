@@ -1,5 +1,7 @@
 use super::{CHEVRON_DOWN_ICON, SEARCH_ICON, divider, frame, secondary_foreground, shell_glyph};
-use crate::origami::{CONTROL_STATES, border_width, color, font_size, metric};
+use crate::origami::{
+    CONTROL_STATES, border_width, center_action, color, font_size, input_focus, metric,
+};
 use crate::{native_menu, settings};
 use nsh_core::{
     AccessibilityRole,
@@ -152,11 +154,9 @@ fn choice_control(selected: impl Fn() -> bool + Clone + 'static) -> nsh_base::Bu
     let fill = selected.clone();
     let ink = selected.clone();
     let edge = selected.clone();
-    nsh_base::button()
+    center_action(nsh_base::button())
         .h(px(25.0))
         .px(px(11.0))
-        .items_center()
-        .justify_center()
         .app_class(CONTROL_STATES)
         .rounded(px(6.5))
         .border(border_width)
@@ -212,7 +212,7 @@ fn theme_choice(
             label,
         ),
     };
-    nsh_base::button()
+    center_action(nsh_base::button())
         .selected(selected)
         .app_class(CONTROL_STATES)
         .rounded(px(10.0))
@@ -223,7 +223,6 @@ fn theme_choice(
         .h(px(86.0))
         .p(px(7.0))
         .gap(px(6.0))
-        .items_center()
         .border(border_width)
         .border_color(move || color(if chosen() { "iris" } else { "chrome-edge" }))
         .style_when(ring, |style| {
@@ -276,6 +275,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                 .px(px(12.0))
                 .justify_center()
                 .items_start()
+                .when(compact, center_action)
                 .rounded(px(7.0))
                 .app_class(CONTROL_STATES)
                 .bg(move || {
@@ -427,7 +427,8 @@ fn control(
             .bg(frame)
             .border(border_width)
             .border_color(divider)
-            .app_class(CONTROL_STATES)
+            .rounded(px(7.0))
+            .focus(input_focus)
             .label(spec["name"].as_str().unwrap())
             .value(move || {
                 let active_root = selected_root(&show_scope, root);
@@ -651,7 +652,7 @@ fn reset_action(
     root: Signal<Option<PathBuf>>,
 ) -> nsh_base::ButtonElement {
     let name = settings::definition(id)["name"].as_str().unwrap();
-    nsh_base::button()
+    center_action(nsh_base::button())
         .min_h(px(16.0))
         .px(px(4.0))
         .rounded(px(4.0))
@@ -899,12 +900,7 @@ pub(super) fn content(
                                 })
                             })
                             .style_when(move || narrow.get(), |style| style.w_full())
-                            .focus_within(|style| {
-                                style
-                                    .outline(px(2.0))
-                                    .outline_offset(px(1.0))
-                                    .outline_color(|| color("iris"))
-                            })
+                            .focus_within(input_focus)
                             .child(shell_glyph(SEARCH_ICON, 14.0))
                             .child(
                                 input()
@@ -919,7 +915,6 @@ pub(super) fn content(
                                         "Cascadia Mono, Consolas, Microsoft YaHei UI, monospace",
                                     )
                                     .text_size(px(12.5))
-                                    .bg(|| color("control-face"))
                                     .value(move || query.get())
                                     .on_change(move |value: &str| {
                                         target.set(None);
@@ -967,7 +962,7 @@ pub(super) fn content(
                             let settings = retry_settings.clone();
                             let state = retry_scope.clone();
                             let label = entry.label();
-                            nsh_base::button()
+                            center_action(nsh_base::button())
                                 .child(text(label))
                                 .on_press(move |_: &()| {
                                     settings.retry(&entry, selected_root(&state, root).as_deref());
@@ -1103,7 +1098,7 @@ fn no_results(term: String, query: Signal<String>) -> AnyElement {
         .items_start()
         .child(text(format!("没有与「{term}」匹配的项目")))
         .child(
-            nsh_base::button()
+            center_action(nsh_base::button())
                 .on_press(move |_: &()| query.set(String::new()))
                 .child(text("清除搜索")),
         )

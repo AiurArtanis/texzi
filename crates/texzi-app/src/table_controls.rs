@@ -1,4 +1,5 @@
 //! Revision-bound table actions. The Store remains the only body and history.
+use crate::origami::center_action;
 use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Projection};
 use nsh_base::{
     editor::ExternalDocument,
@@ -512,7 +513,7 @@ pub fn dialog(
             let apply = controls.clone();
             let focus = return_focus.clone();
             body = body.child(
-                nsh_base::button()
+                center_action(nsh_base::button())
                     .disabled(!enabled)
                     .child(text(label))
                     .on_press(move |_: &()| {
@@ -539,7 +540,7 @@ pub fn dialog(
                         .max_h(relative(0.85))
                         .child(
                             body.child(text(move || status.get())).child(
-                                nsh_base::button()
+                                center_action(nsh_base::button())
                                     .child(text("取消"))
                                     .on_press(move |_: &()| {
                                         cancel.cancel();

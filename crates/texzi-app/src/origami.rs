@@ -1,7 +1,7 @@
 use nsh_core::{
     BoxShadow, Color,
     desktop::{Backdrop, WindowAttributes},
-    element::{Tokens, set_tokens, tokens},
+    element::{Input, Tokens, set_tokens, tokens},
     prelude::*,
 };
 use serde_json::Value;
@@ -194,6 +194,34 @@ pub(super) fn current_color(name: &str) -> Hsla {
 
 pub(super) fn border_width() -> Points {
     px(tokens().number("workbench-border").unwrap_or(1.0))
+}
+
+/// Focus indication for a rounded field or its housing. The outline sits
+/// 1 DIP inside the edge and leaves the field's layout and text inset alone.
+pub(super) fn input_focus<S: Styled>(style: S) -> S {
+    style
+        .outline(px(2.0))
+        .outline_offset(px(-3.0))
+        .outline_color(|| color("ring"))
+}
+
+/// Command's search housing accepts classes for state styles.
+pub(super) const INPUT_FOCUS_WITHIN: &str =
+    "focus-within:outline-2 focus-within:-outline-offset-[3px] focus-within:outline-ring";
+
+pub(super) fn form_input() -> Input {
+    nsh_core::element::input()
+        .h(px(metric("field")))
+        .px(px(8.0))
+        .rounded(px(7.0))
+        .bg(|| color("paper"))
+        .border(border_width)
+        .border_color(|| color("chrome-edge"))
+        .focus(input_focus)
+}
+
+pub(super) fn center_action<S: Styled>(style: S) -> S {
+    style.items_center().justify_center().text_center()
 }
 
 /// Colors the workbench above the live DWM material. An opaque system fallback

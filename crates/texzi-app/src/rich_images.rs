@@ -1,6 +1,6 @@
 //! Application-owned image presentation. Loading/selection is local viewing
 //! state; document image attributes remain untouched in the shared Store.
-use crate::origami::{border_width, color, font_size};
+use crate::origami::{border_width, center_action, color, font_size};
 use nsh_base::rich_editor::{
     model::Node,
     state::NodeSelection,
@@ -280,7 +280,7 @@ impl NodeView for ImageNodeView {
             .child(when(
                 move || can_load && (!requested.get() || failed.get()),
                 move || {
-                    nsh_base::button()
+                    center_action(nsh_base::button())
                         .self_start()
                         .mx(px(8.0))
                         .mb(px(4.0))

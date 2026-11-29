@@ -2,15 +2,13 @@
 //! or history, and every submission goes through the live EditorSession.
 use crate::{
     editor_owner::NativeView,
+    origami::{center_action, form_input},
     rich_owner::ModeGate,
     rich_projection::{Projection, ResourceKind, ResourceTarget, ResourceValues},
 };
 use nsh_base::editor::ExternalDocument;
 use nsh_base::rich_editor::model::Node;
-use nsh_core::{
-    element::{input, view as box_view},
-    prelude::*,
-};
+use nsh_core::{element::view as box_view, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 
 struct Draft {
@@ -197,7 +195,7 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                             let body = box_view().gap(px(4.0)).child(text("链接文字"));
                             if empty_selection {
                                 body.child(
-                                    input()
+                                    form_input()
                                         .value(move || link_text.get())
                                         .on_change(move |value: &str| link_text.set(value.into())),
                                 )
@@ -217,20 +215,20 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                             "链接地址"
                         }))
                         .child(
-                            input()
+                            form_input()
                                 .value(move || url.get())
                                 .on_change(move |v: &str| url.set(v.into())),
                         )
                         .child(when(image, move || {
                             box_view().gap(px(4.0)).child(text("替代文本")).child(
-                                input()
+                                form_input()
                                     .value(move || alt.get())
                                     .on_change(move |v: &str| alt.set(v.into())),
                             )
                         }))
                         .child(text("标题（可留空）"))
                         .child(
-                            input()
+                            form_input()
                                 .value(move || title.get())
                                 .on_change(move |v: &str| title.set(v.into())),
                         )
@@ -239,22 +237,26 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                             box_view()
                                 .flex_row()
                                 .gap(px(8.0))
-                                .child(nsh_base::button().child(text("取消")).on_press(
-                                    move |_: &()| {
-                                        cancel.cancel();
-                                        cancel_focus();
-                                    },
-                                ))
-                                .child(nsh_base::button().child(text("应用")).on_press(
-                                    move |_: &()| {
-                                        let result = apply.apply();
-                                        let done = result.is_ok();
-                                        apply.report(result);
-                                        if done {
-                                            apply_focus();
-                                        }
-                                    },
-                                )),
+                                .child(
+                                    center_action(nsh_base::button())
+                                        .child(text("取消"))
+                                        .on_press(move |_: &()| {
+                                            cancel.cancel();
+                                            cancel_focus();
+                                        }),
+                                )
+                                .child(
+                                    center_action(nsh_base::button())
+                                        .child(text("应用"))
+                                        .on_press(move |_: &()| {
+                                            let result = apply.apply();
+                                            let done = result.is_ok();
+                                            apply.report(result);
+                                            if done {
+                                                apply_focus();
+                                            }
+                                        }),
+                                ),
                         ),
                 )
                 .into_element(),
