@@ -785,6 +785,41 @@ impl ModeGate {
         }
     }
 
+    pub(crate) fn frontmatter_raw_only(&self) -> Option<bool> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        owner.native.track();
+        owner.revision.get();
+        let projection = owner.projection.borrow();
+        Some(projection.blocks.first()?.frontmatter.as_ref()?.raw_only)
+    }
+
+    pub(crate) fn frontmatter_search_data(
+        &self,
+        fields: bool,
+    ) -> Option<(std::ops::Range<usize>, Vec<FrontmatterField>)> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        let projection = owner.projection.borrow();
+        let block = projection.blocks.first()?;
+        let props = block.frontmatter.as_ref()?;
+        let source = Self::raw_action(owner, block)?.source;
+        Some((
+            source,
+            if fields {
+                props.fields.clone()
+            } else {
+                Vec::new()
+            },
+        ))
+    }
+
     pub(crate) fn frontmatter_at(&self, position: usize) -> Option<FrontmatterCard> {
         if position != 0 || !self.rich_mode.get() {
             return None;

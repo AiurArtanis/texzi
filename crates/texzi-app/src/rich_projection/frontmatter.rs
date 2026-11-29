@@ -22,6 +22,8 @@ pub(crate) enum FrontmatterValue {
 pub(crate) struct FrontmatterField {
     pub key: String,
     pub value: FrontmatterValue,
+    pub key_source: Range<usize>,
+    pub value_sources: Vec<Range<usize>>,
 }
 
 pub(super) struct Header {
@@ -82,7 +84,10 @@ pub(super) fn read(source: &str) -> Option<Header> {
             let fields = if raw_only {
                 Vec::new()
             } else {
-                fields.into_iter().map(Field::finish).collect()
+                fields
+                    .into_iter()
+                    .map(|field| field.finish(source))
+                    .collect()
             };
             return Some(Header {
                 span: 0..offset + line.len(),
@@ -97,10 +102,11 @@ pub(super) fn read(source: &str) -> Option<Header> {
                 continue;
             }
             if line == trimmed
-                && let Some((key, value)) = mapping_line(line)
+                && let Some((key, key_token, value)) = mapping_line(line)
             {
                 if let Some(field) = current.replace(Field {
                     key,
+                    key_token,
                     value,
                     following: Vec::new(),
                 }) {
@@ -146,41 +152,71 @@ fn is_fence(line: &str) -> bool {
 
 struct Field<'a> {
     key: String,
+    key_token: &'a str,
     value: &'a str,
     following: Vec<&'a str>,
 }
 
 impl Field<'_> {
-    fn finish(self) -> FrontmatterField {
+    fn finish(self, source: &str) -> FrontmatterField {
+        let mut value_sources = Vec::new();
         let value = if self.following.is_empty() {
             if matches!(self.value, "" | "~" | "null" | "Null" | "NULL") {
                 Some(FrontmatterValue::Unset)
             } else if self.value.starts_with('[') {
-                flow_list(self.value).map(FrontmatterValue::List)
+                flow_list(self.value).map(|tokens| list_value(source, tokens, &mut value_sources))
             } else {
-                scalar(self.value).map(FrontmatterValue::Scalar)
+                scalar(self.value).map(|value| {
+                    value_sources.push(token_range(source, self.value));
+                    FrontmatterValue::Scalar(value)
+                })
             }
         } else if self.value.is_empty() {
             self.following
                 .into_iter()
                 .map(|line| {
-                    let item = list_item(line)?;
-                    (!item.is_empty()).then_some(())?;
-                    scalar(item)
+                    let token = list_item(line)?;
+                    (!token.is_empty()).then_some(())?;
+                    Some((scalar(token)?, token))
                 })
                 .collect::<Option<Vec<_>>>()
-                .map(FrontmatterValue::List)
+                .map(|tokens| list_value(source, tokens, &mut value_sources))
         } else {
             None
         };
         FrontmatterField {
             key: self.key,
             value: value.unwrap_or(FrontmatterValue::Complex),
+            key_source: token_range(source, self.key_token),
+            value_sources,
         }
     }
 }
 
-fn mapping_line(line: &str) -> Option<(String, &str)> {
+fn list_value(
+    source: &str,
+    tokens: Vec<(String, &str)>,
+    ranges: &mut Vec<Range<usize>>,
+) -> FrontmatterValue {
+    FrontmatterValue::List(
+        tokens
+            .into_iter()
+            .map(|(value, token)| {
+                ranges.push(token_range(source, token));
+                value
+            })
+            .collect(),
+    )
+}
+
+fn token_range(source: &str, token: &str) -> Range<usize> {
+    // The parser only gives this function nonempty slices of the same source.
+    let start = token.as_ptr() as usize - source.as_ptr() as usize;
+    debug_assert_eq!(source.get(start..start + token.len()), Some(token));
+    start..start + token.len()
+}
+
+fn mapping_line(line: &str) -> Option<(String, &str, &str)> {
     let split = outside_quotes(line, |index, byte| {
         byte == b':'
             && line
@@ -188,11 +224,12 @@ fn mapping_line(line: &str) -> Option<(String, &str)> {
                 .get(index + 1)
                 .is_none_or(u8::is_ascii_whitespace)
     })?;
-    let key = scalar(line[..split].trim())?;
+    let key_token = line[..split].trim();
+    let key = scalar(key_token)?;
     if key.is_empty() {
         return None;
     }
-    Some((key, without_comment(&line[split + 1..])))
+    Some((key, key_token, without_comment(&line[split + 1..])))
 }
 
 fn list_item(line: &str) -> Option<&str> {
@@ -236,7 +273,7 @@ fn scalar(value: &str) -> Option<String> {
     Some(value.into())
 }
 
-fn flow_list(value: &str) -> Option<Vec<String>> {
+fn flow_list(value: &str) -> Option<Vec<(String, &str)>> {
     let mut tail = value.strip_prefix('[')?.strip_suffix(']')?.trim();
     let mut values = Vec::new();
     while !tail.is_empty() {
@@ -246,7 +283,7 @@ fn flow_list(value: &str) -> Option<Vec<String>> {
         if item.is_empty() {
             return None;
         }
-        values.push(scalar(item)?);
+        values.push((scalar(item)?, item));
         tail = comma.map_or("", |index| tail[index + 1..].trim());
     }
     Some(values)
@@ -276,4 +313,37 @@ fn outside_quotes(text: &str, mut matches: impl FnMut(usize, u8) -> bool) -> Opt
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_tokens_keep_exact_source_spans_for_visible_yaml() {
+        let source = "---\r\n\"ti\\u0074le\": '海''外' # hidden comment\r\n".to_owned()
+            + "tags: [alpha, \"be\\u0074a\"]\r\nlabels:\r\n  - Gamma\r\n"
+            + "  - delta # hidden too\r\ncomplex: { x: 1 }\r\n---\r\nBody";
+        let header = read(&source).unwrap();
+        let fields = header.properties.fields;
+        assert_eq!(fields[0].key, "title");
+        assert_eq!(fields[0].value, FrontmatterValue::Scalar("海'外".into()));
+        assert_eq!(&source[fields[0].key_source.clone()], r#""ti\u0074le""#);
+        assert_eq!(&source[fields[0].value_sources[0].clone()], "'海''外'");
+        let tokens = |field: &FrontmatterField| {
+            field
+                .value_sources
+                .iter()
+                .map(|range| &source[range.clone()])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            fields[1].value,
+            FrontmatterValue::List(vec!["alpha".into(), "beta".into()])
+        );
+        assert_eq!(tokens(&fields[1]), ["alpha", r#""be\u0074a""#]);
+        assert_eq!(tokens(&fields[2]), ["Gamma", "delta"]);
+        assert!(tokens(&fields[3]).is_empty());
+        assert!(source[header.span].ends_with("---"));
+    }
 }

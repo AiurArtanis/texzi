@@ -5,16 +5,21 @@ use nsh_base::rich_editor::{
     model::Node,
     view::{EditorSession, NodeView, NodeViewCx},
 };
+use nsh_core::{RevealOptions, ScrollAlignment, element::Text};
 
 const RADIUS: f32 = 12.0;
 const DOUBLE_COLUMN: f32 = 480.0;
 const STACK_FIELD: f32 = 315.0;
+const RAW_LINE_HEIGHT: f32 = 19.2;
+const RAW_VIEW_HEIGHT: f32 = 210.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct State {
     collapsed: Signal<bool>,
     single_column: Signal<bool>,
     show_yaml: Signal<bool>,
+    width: Signal<f32>,
+    search_hit: Signal<Option<SearchTarget>>,
 }
 
 impl State {
@@ -23,8 +28,118 @@ impl State {
             collapsed: signal(false),
             single_column: signal(false),
             show_yaml: signal(false),
+            width: signal(0.0),
+            search_hit: signal(None),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchVisibility {
+    Fields,
+    Summary,
+    Raw,
+    Hidden,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchTarget {
+    Key(usize),
+    Scalar(usize),
+    Chip(usize, usize),
+    RawLine(usize),
+}
+
+pub(super) struct SearchContent {
+    pub source: Range<usize>,
+    pub segments: Option<Vec<SearchSegment>>,
+}
+
+pub(super) struct SearchSegment {
+    pub target: SearchTarget,
+    pub text: String,
+    pub source: Range<usize>,
+}
+
+pub(super) fn search_visibility(doc: &Document) -> Option<SearchVisibility> {
+    let raw_only = doc.gate.frontmatter_raw_only()?;
+    let state = doc.frontmatter;
+    Some(if state.collapsed.get() {
+        if raw_only || state.width.get() < STACK_FIELD {
+            SearchVisibility::Hidden
+        } else {
+            SearchVisibility::Summary
+        }
+    } else if raw_only || state.show_yaml.get() {
+        SearchVisibility::Raw
+    } else {
+        SearchVisibility::Fields
+    })
+}
+
+pub(super) fn search_content(
+    doc: &Document,
+    visibility: SearchVisibility,
+) -> Option<SearchContent> {
+    if search_visibility(doc) != Some(visibility) {
+        return None;
+    }
+    let needs_fields = matches!(
+        visibility,
+        SearchVisibility::Fields | SearchVisibility::Summary
+    );
+    let (source, fields) = doc.gate.frontmatter_search_data(needs_fields)?;
+    let segments = match visibility {
+        SearchVisibility::Hidden => Some(Vec::new()),
+        SearchVisibility::Raw => None,
+        SearchVisibility::Summary => Some(summary(&fields).collect()),
+        SearchVisibility::Fields => {
+            let mut segments = Vec::new();
+            for (index, field) in fields.iter().enumerate() {
+                segments.push(SearchSegment {
+                    target: SearchTarget::Key(index),
+                    text: field.key.clone(),
+                    source: field.key_source.clone(),
+                });
+                segments.extend(field_values(index, field));
+            }
+            Some(segments)
+        }
+    };
+    Some(SearchContent { source, segments })
+}
+
+pub(super) fn reveal(doc: &Document, target: &SearchTarget, range: Range<usize>) -> bool {
+    let Some(visibility) = search_visibility(doc) else {
+        return false;
+    };
+    if range.is_empty()
+        || !matches!(
+            (visibility, target),
+            (SearchVisibility::Raw, SearchTarget::RawLine(_))
+                | (
+                    SearchVisibility::Fields,
+                    SearchTarget::Key(_) | SearchTarget::Scalar(_) | SearchTarget::Chip(..)
+                )
+                | (
+                    SearchVisibility::Summary,
+                    SearchTarget::Scalar(_) | SearchTarget::Chip(..)
+                )
+        )
+    {
+        return false;
+    }
+    let Some(editor) = doc.rich_reference.api::<RichEditorApi>() else {
+        return false;
+    };
+    // Frontmatter is the first block and may be outside the mounted viewport.
+    editor.set_scroll_top(0.0);
+    doc.frontmatter.search_hit.set(Some(*target));
+    true
+}
+
+pub(super) fn clear_search_hit(doc: &Document) {
+    doc.frontmatter.search_hit.set(None);
 }
 
 #[derive(Clone)]
@@ -78,13 +193,15 @@ fn card(
     zen: Signal<bool>,
     may_sample: Rc<dyn Fn() -> bool>,
 ) -> impl IntoElement {
-    let width = signal(0.0_f32);
+    let width = state.width;
     let wide = computed(move || width.get() >= DOUBLE_COLUMN);
     let two_columns = computed(move || wide.get() && !state.single_column.get());
     let stacked_fields = computed(move || width.get() < STACK_FIELD);
     let raw_only = data.raw_only;
     let count = data.fields.len();
-    let summary = summary(&data.fields);
+    let summary: Vec<_> = summary(&data.fields)
+        .map(|item| (item.target, item.text))
+        .collect();
     let has_summary = !summary.is_empty();
     let heading = element_ref();
     view()
@@ -139,6 +256,7 @@ fn card(
                             }))
                         })
                         .on_press(move |_: &()| {
+                            state.search_hit.set(None);
                             state.collapsed.update(|collapsed| *collapsed = !*collapsed);
                             if state.collapsed.get_untracked() {
                                 heading.focus();
@@ -161,7 +279,7 @@ fn card(
                 )
                 .child(when(
                     move || state.collapsed.get() && width.get() >= STACK_FIELD && has_summary,
-                    move || chips(summary.clone()),
+                    move || chips(summary.clone(), state),
                 ))
                 .child(view().flex_1().min_w(px(0.0)))
                 .child(when(
@@ -212,6 +330,7 @@ fn card(
                                         }
                                     }))
                                     .on_press(move |_: &()| {
+                                        state.search_hit.set(None);
                                         state.show_yaml.update(|show| *show = !*show);
                                     }),
                             )
@@ -228,11 +347,16 @@ fn card(
                     .pb(px(10.0))
                     .child(dynamic(move || {
                         if raw_only || state.show_yaml.get() {
-                            Some(raw_preview(data.raw.clone()).into_element())
+                            Some(raw_preview(data.raw.clone(), state).into_element())
                         } else {
                             Some(
-                                properties(&data.fields, two_columns.get(), stacked_fields.get())
-                                    .into_element(),
+                                properties(
+                                    &data.fields,
+                                    two_columns.get(),
+                                    stacked_fields.get(),
+                                    state,
+                                )
+                                .into_element(),
                             )
                         }
                     }))
@@ -253,73 +377,147 @@ fn action() -> nsh_base::ButtonElement {
         .app_class(CONTROL_STATES)
 }
 
-fn raw_preview(raw: String) -> impl IntoElement {
-    scroll()
-        .label("只读 YAML 原文")
-        .max_h(px(210.0))
-        .min_h(px(0.0))
-        .rounded(px(7.0))
-        .border(border_width)
-        .border_color(|| color("chrome-edge"))
-        .bg(|| color("paper"))
-        .child(
-            text(raw)
-                .px(px(10.0))
-                .py(px(7.0))
-                .app_class("font-mono")
-                .text_size(px(12.0))
-                .line_height(px(19.2)),
-        )
+fn raw_lines(raw: &str) -> Vec<Range<usize>> {
+    let mut start = 0;
+    let mut lines = Vec::new();
+    let mut endings = raw.match_indices(['\r', '\n']).peekable();
+    while let Some((end, ending)) = endings.next() {
+        lines.push(start..end);
+        start = end + 1;
+        if ending == "\r" && endings.peek() == Some(&(start, "\n")) {
+            endings.next();
+            start += 1;
+        }
+    }
+    lines.push(start..raw.len());
+    lines
+}
+
+fn raw_preview(raw: String, state: State) -> impl IntoElement {
+    let lines = Rc::new(raw_lines(&raw));
+    let count = lines.len();
+    let raw: Rc<str> = raw.into();
+    let list = element_ref();
+    effect(move || {
+        if let Some(SearchTarget::RawLine(line)) = state.search_hit.get() {
+            spawn(async move {
+                let _ = next_frame().await;
+                if state.search_hit.get_untracked() == Some(SearchTarget::RawLine(line)) {
+                    list.scroll_to_index(line as u32, Percentage(0.25), px(0.0), false);
+                }
+            });
+        }
+    });
+    virtual_list(
+        move || count,
+        move |at: Position| {
+            let raw = raw.clone();
+            let lines = lines.clone();
+            dynamic(move || {
+                let index = at.index();
+                let line = raw.get(lines.get(index)?.clone())?;
+                let label = line.to_owned();
+                Some(
+                    text(label)
+                        .style_when(
+                            move || state.search_hit.get() == Some(SearchTarget::RawLine(index)),
+                            |style| {
+                                style
+                                    .bg(|| color("apricot-soft"))
+                                    .text_color(|| color("warning-fg"))
+                            },
+                        )
+                        .min_h(px(RAW_LINE_HEIGHT))
+                        .px(px(10.0))
+                        .app_class("font-mono")
+                        .text_size(px(12.0))
+                        .line_height(px(RAW_LINE_HEIGHT)),
+                )
+            })
+        },
+    )
+    .element_ref(&list)
+    .label("只读 YAML 原文")
+    .h(px(
+        (count as f32 * RAW_LINE_HEIGHT + 2.0).min(RAW_VIEW_HEIGHT)
+    ))
+    .min_h(px(0.0))
+    .rounded(px(7.0))
+    .border(border_width)
+    .border_color(|| color("chrome-edge"))
+    .bg(|| color("paper"))
 }
 
 fn properties(
     fields: &[FrontmatterField],
     two_columns: bool,
     stacked: bool,
+    state: State,
 ) -> impl IntoElement + use<> {
     let mut rows = Vec::new();
     let mut pending = None;
-    for field in fields {
+    for (index, field) in fields.iter().enumerate() {
         if !two_columns || matches!(&field.value, FrontmatterValue::Complex) {
             if let Some(first) = pending.take() {
-                rows.push(property_pair(first, None).into_element());
+                rows.push(property_pair(first, None, state).into_element());
             }
-            rows.push(property(field, stacked).into_element());
+            rows.push(property(index, field, stacked, state).into_element());
         } else if let Some(first) = pending.take() {
-            rows.push(property_pair(first, Some(field)).into_element());
+            rows.push(property_pair(first, Some((index, field)), state).into_element());
         } else {
-            pending = Some(field);
+            pending = Some((index, field));
         }
     }
     if let Some(first) = pending {
-        rows.push(property_pair(first, None).into_element());
+        rows.push(property_pair(first, None, state).into_element());
     }
     view().min_w(px(0.0)).gap(px(2.0)).children(rows)
 }
 
 fn property_pair(
-    first: &FrontmatterField,
-    second: Option<&FrontmatterField>,
+    (index, first): (usize, &FrontmatterField),
+    second: Option<(usize, &FrontmatterField)>,
+    state: State,
 ) -> impl IntoElement + use<> {
     view()
         .flex_row()
         .gap(px(14.0))
-        .child(view().flex_1().min_w(px(0.0)).child(property(first, false)))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .children(second.map(|field| property(field, false))),
+                .child(property(index, first, false, state)),
+        )
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .children(second.map(|(i, field)| property(i, field, false, state))),
         )
 }
 
-fn property(field: &FrontmatterField, stacked: bool) -> impl IntoElement + use<> {
+fn property(
+    index: usize,
+    field: &FrontmatterField,
+    stacked: bool,
+    state: State,
+) -> impl IntoElement + use<> {
     let value = match &field.value {
         FrontmatterValue::Unset => hint("未赋值").into_element(),
         FrontmatterValue::Scalar(value) if value.is_empty() => hint("空字符串").into_element(),
-        FrontmatterValue::Scalar(value) => text(value.clone()).into_element(),
+        FrontmatterValue::Scalar(value) => {
+            search_text(value.clone(), SearchTarget::Scalar(index), state).into_element()
+        }
         FrontmatterValue::List(values) if values.is_empty() => hint("空列表").into_element(),
-        FrontmatterValue::List(values) => chips(values.clone()).into_element(),
+        FrontmatterValue::List(values) => chips(
+            values
+                .iter()
+                .enumerate()
+                .map(|(item, value)| (SearchTarget::Chip(index, item), value.clone()))
+                .collect(),
+            state,
+        )
+        .into_element(),
         FrontmatterValue::Complex => hint("复杂值 · 查看 { } YAML").into_element(),
     };
     view()
@@ -333,7 +531,7 @@ fn property(field: &FrontmatterField, stacked: bool) -> impl IntoElement + use<>
         .bg(|| color("glass-solid"))
         .text_size(px(font_size("label")))
         .child(
-            text(field.key.clone())
+            search_text(field.key.clone(), SearchTarget::Key(index), state)
                 .when(!stacked, |key| {
                     key.w(px(96.0)).max_w(relative(0.42)).flex_shrink_0()
                 })
@@ -347,19 +545,45 @@ fn property(field: &FrontmatterField, stacked: bool) -> impl IntoElement + use<>
         )
 }
 
+fn search_text(value: String, target: SearchTarget, state: State) -> Text {
+    let element = element_ref();
+    effect(move || {
+        if state.search_hit.get() == Some(target) {
+            spawn(async move {
+                let _ = next_frame().await;
+                if state.search_hit.get_untracked() == Some(target) {
+                    element.reveal(
+                        RevealOptions::default()
+                            .vertical(ScrollAlignment::Nearest)
+                            .animated(false),
+                    );
+                }
+            });
+        }
+    });
+    text(value).element_ref(&element).style_when(
+        move || state.search_hit.get() == Some(target),
+        |style| {
+            style
+                .bg(|| color("apricot-soft"))
+                .text_color(|| color("warning-fg"))
+        },
+    )
+}
+
 fn hint(label: &'static str) -> impl IntoElement {
     text(label).text_color(|| color("muted-readable"))
 }
 
-fn chips(values: Vec<String>) -> impl IntoElement {
+fn chips(values: Vec<(SearchTarget, String)>, state: State) -> impl IntoElement {
     view()
         .min_w(px(0.0))
         .flex_row()
         .flex_wrap()
         .items_center()
         .gap(px(4.0))
-        .children(values.into_iter().map(|value| {
-            text(value)
+        .children(values.into_iter().map(|(target, value)| {
+            search_text(value, target, state)
                 .min_w(px(0.0))
                 .max_w(relative(1.0))
                 .px(px(5.0))
@@ -371,22 +595,42 @@ fn chips(values: Vec<String>) -> impl IntoElement {
         }))
 }
 
-fn summary(fields: &[FrontmatterField]) -> Vec<String> {
+fn field_values(
+    index: usize,
+    field: &FrontmatterField,
+) -> impl Iterator<Item = SearchSegment> + '_ {
+    let (values, is_list): (&[String], bool) = match &field.value {
+        FrontmatterValue::Scalar(value) => (std::slice::from_ref(value), false),
+        FrontmatterValue::List(values) => (values, true),
+        FrontmatterValue::Unset | FrontmatterValue::Complex => (&[], false),
+    };
+    values
+        .iter()
+        .zip(&field.value_sources)
+        .enumerate()
+        .filter(|(_, (value, _))| !value.is_empty())
+        .map(move |(item, (value, source))| SearchSegment {
+            target: if is_list {
+                SearchTarget::Chip(index, item)
+            } else {
+                SearchTarget::Scalar(index)
+            },
+            text: value.clone(),
+            source: source.clone(),
+        })
+}
+
+fn summary(fields: &[FrontmatterField]) -> impl Iterator<Item = SearchSegment> + '_ {
     fields
         .iter()
-        .filter(|field| {
+        .enumerate()
+        .filter(|(_, field)| {
             matches!(
                 field.key.to_ascii_lowercase().as_str(),
                 "category" | "categories" | "tag" | "tags" | "分类" | "标签"
             )
         })
-        .flat_map(|field| match &field.value {
-            FrontmatterValue::Scalar(value) => std::slice::from_ref(value),
-            FrontmatterValue::List(values) => values,
-            FrontmatterValue::Unset | FrontmatterValue::Complex => &[],
-        })
-        .filter(|value| !value.is_empty() && value.chars().take(25).count() <= 24)
+        .flat_map(|(index, field)| field_values(index, field))
+        .filter(|item| item.text.chars().take(25).count() <= 24)
         .take(4)
-        .cloned()
-        .collect()
 }
