@@ -220,6 +220,15 @@ fn exit(hwnd: HWND, session: ZenFullScreen) -> Result<(), &'static str> {
 mod tests {
     use super::*;
 
+    struct ReleaseTestGraphics;
+
+    impl Drop for ReleaseTestGraphics {
+        fn drop(&mut self) {
+            crate::decor::probe::release_test_resources();
+            crate::gfx::lost();
+        }
+    }
+
     struct TestWindow(HWND);
 
     impl TestWindow {
@@ -237,9 +246,17 @@ mod tests {
 
     #[test]
     fn zen_uses_the_monitor_and_restores_windowed_or_existing_full_screen() {
+        // The windows and their surfaces must drop before the thread's
+        // Direct3D device, including when an assertion fails.
+        let _graphics = ReleaseTestGraphics;
         let surface = Surface::new(Default::default());
         let owner = TestWindow::new(&surface);
-        let other = TestWindow::new(&surface);
+        // Creating a top-level window assigns its HWND as the surface's
+        // render target. A second top-level window needs its own surface.
+        let other_surface = Surface::new(Default::default());
+        let other = TestWindow::new(&other_surface);
+        assert_eq!(surface.hwnd(), owner.0);
+        assert_eq!(other_surface.hwnd(), other.0);
         let hwnd = owner.0;
         // SAFETY: only query or show the fixture's windows. Ordinary showing
         // and Zen entry need no foreground activation.

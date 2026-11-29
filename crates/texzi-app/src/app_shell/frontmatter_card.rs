@@ -31,13 +31,20 @@ impl State {
 struct CardContext {
     gate: Rc<ModeGate>,
     state: State,
+    zen: Signal<bool>,
     may_sample: Rc<dyn Fn() -> bool>,
 }
 
-pub(super) fn provide(gate: Rc<ModeGate>, state: State, may_sample: Rc<dyn Fn() -> bool>) {
+pub(super) fn provide(
+    gate: Rc<ModeGate>,
+    state: State,
+    zen: Signal<bool>,
+    may_sample: Rc<dyn Fn() -> bool>,
+) {
     provide_context(CardContext {
         gate,
         state,
+        zen,
         may_sample,
     });
 }
@@ -59,13 +66,18 @@ impl NodeView for PropertiesView {
         dynamic(move || {
             let context = context.as_ref()?;
             let data = context.gate.frontmatter_at(get_pos()?)?;
-            Some(card(data, context.state, context.may_sample.clone()).into_element())
+            Some(card(data, context.state, context.zen, context.may_sample.clone()).into_element())
         })
         .into_element()
     }
 }
 
-fn card(data: FrontmatterCard, state: State, may_sample: Rc<dyn Fn() -> bool>) -> impl IntoElement {
+fn card(
+    data: FrontmatterCard,
+    state: State,
+    zen: Signal<bool>,
+    may_sample: Rc<dyn Fn() -> bool>,
+) -> impl IntoElement {
     let width = signal(0.0_f32);
     let wide = computed(move || width.get() >= DOUBLE_COLUMN);
     let two_columns = computed(move || wide.get() && !state.single_column.get());
@@ -79,7 +91,8 @@ fn card(data: FrontmatterCard, state: State, may_sample: Rc<dyn Fn() -> bool>) -
         .relative()
         .w_full()
         .min_w(px(0.0))
-        .role(AccessibilityRole::Group)
+        .mt(move || px(if zen.get() { 0.0 } else { 28.0 }))
+        .role(AccessibilityRole::Region)
         .label("笔记属性")
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
         .child(local_glass_surface_when(px(RADIUS), move || may_sample()))

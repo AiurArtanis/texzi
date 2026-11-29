@@ -3069,6 +3069,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 frontmatter_card::provide(
                     rich.clone(),
                     focus_doc.frontmatter,
+                    escape.zen,
                     Rc::new(move || material.mode_glass_allowed()),
                 );
                 crate::raw_block_controls::provide(rich.clone(), controls_owner, focus.clone());
@@ -4371,7 +4372,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let zen_footer = s.clone();
     let drop_shell = s.clone();
     let zen = s.zen;
-    let exit_zen = s.clone();
     let zen_armed = s.zen_exit.armed;
     let nav_panel = s.panel;
     let workbench_focused = signal(false);
@@ -4392,30 +4392,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .child(when(
             move || !zen.get(),
             move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
-        ))
-        .child(when(
-            move || zen.get(),
-            move || {
-                let exit = exit_zen.clone();
-                view()
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .z_index(2)
-                    .group_named("zen-exit")
-                    .h(px(34.0))
-                    .px(px(8.0))
-                    .justify_center()
-                    .items_center()
-                    .child(
-                        center_action(nsh_base::button())
-                            .opacity(0.0)
-                            .group_hover_named("zen-exit", |style| style.opacity(1.0))
-                            .group_focus_within_named("zen-exit", |style| style.opacity(1.0))
-                            .child(text("退出 Zen"))
-                            .on_press(move |_: &()| exit.run("texzi.view.exitZen")),
-                    )
-            },
         ))
         .child(
             view()
