@@ -19,7 +19,7 @@ pub(super) struct State {
     single_column: Signal<bool>,
     show_yaml: Signal<bool>,
     width: Signal<f32>,
-    search_hit: Signal<Option<SearchTarget>>,
+    search_hit: Signal<Option<SearchMark>>,
 }
 
 impl State {
@@ -48,6 +48,12 @@ pub(super) enum SearchTarget {
     Scalar(usize),
     Chip(usize, usize),
     RawLine(usize),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SearchMark {
+    target: SearchTarget,
+    bytes: Range<usize>,
 }
 
 pub(super) struct SearchContent {
@@ -134,7 +140,10 @@ pub(super) fn reveal(doc: &Document, target: &SearchTarget, range: Range<usize>)
     };
     // Frontmatter is the first block and may be outside the mounted viewport.
     editor.set_scroll_top(0.0);
-    doc.frontmatter.search_hit.set(Some(*target));
+    doc.frontmatter.search_hit.set(Some(SearchMark {
+        target: *target,
+        bytes: range,
+    }));
     true
 }
 
@@ -399,14 +408,22 @@ fn raw_preview(raw: String, state: State) -> impl IntoElement {
     let raw: Rc<str> = raw.into();
     let list = element_ref();
     effect(move || {
-        if let Some(SearchTarget::RawLine(line)) = state.search_hit.get() {
-            spawn(async move {
-                let _ = next_frame().await;
-                if state.search_hit.get_untracked() == Some(SearchTarget::RawLine(line)) {
-                    list.scroll_to_index(line as u32, Percentage(0.25), px(0.0), false);
-                }
-            });
-        }
+        let Some(SearchMark {
+            target: SearchTarget::RawLine(line),
+            ..
+        }) = state.search_hit.get()
+        else {
+            return;
+        };
+        spawn(async move {
+            let _ = next_frame().await;
+            if state.search_hit.with_untracked(|hit| {
+                hit.as_ref()
+                    .is_some_and(|hit| hit.target == SearchTarget::RawLine(line))
+            }) {
+                list.scroll_to_index(line as u32, Percentage(0.25), px(0.0), false);
+            }
+        });
     });
     virtual_list(
         move || count,
@@ -416,17 +433,8 @@ fn raw_preview(raw: String, state: State) -> impl IntoElement {
             dynamic(move || {
                 let index = at.index();
                 let line = raw.get(lines.get(index)?.clone())?;
-                let label = line.to_owned();
                 Some(
-                    text(label)
-                        .style_when(
-                            move || state.search_hit.get() == Some(SearchTarget::RawLine(index)),
-                            |style| {
-                                style
-                                    .bg(|| color("apricot-soft"))
-                                    .text_color(|| color("warning-fg"))
-                            },
-                        )
+                    highlighted_text(line.to_owned(), SearchTarget::RawLine(index), state)
                         .min_h(px(RAW_LINE_HEIGHT))
                         .px(px(10.0))
                         .app_class("font-mono")
@@ -545,13 +553,47 @@ fn property(
         )
 }
 
+fn highlighted_text(value: String, target: SearchTarget, state: State) -> Text {
+    let bytes = computed(move || {
+        state.search_hit.with(|hit| {
+            hit.as_ref()
+                .filter(|hit| hit.target == target)
+                .map(|hit| hit.bytes.clone())
+        })
+    });
+    text("").label(value.clone()).child(dynamic(move || {
+        let Some(range) = bytes
+            .get()
+            .filter(|range| value.get(range.clone()).is_some())
+        else {
+            return text(value.clone()).into_element();
+        };
+        text("")
+            .child(text(value[..range.start].to_owned()))
+            .child(
+                text(value[range.clone()].to_owned())
+                    .bg(|| color("apricot-soft"))
+                    .text_color(|| color("warning-fg"))
+                    .underline(),
+            )
+            .child(text(value[range.end..].to_owned()))
+            .into_element()
+    }))
+}
+
 fn search_text(value: String, target: SearchTarget, state: State) -> Text {
     let element = element_ref();
     effect(move || {
-        if state.search_hit.get() == Some(target) {
+        if state
+            .search_hit
+            .with(|hit| hit.as_ref().is_some_and(|hit| hit.target == target))
+        {
             spawn(async move {
                 let _ = next_frame().await;
-                if state.search_hit.get_untracked() == Some(target) {
+                if state
+                    .search_hit
+                    .with_untracked(|hit| hit.as_ref().is_some_and(|hit| hit.target == target))
+                {
                     element.reveal(
                         RevealOptions::default()
                             .vertical(ScrollAlignment::Nearest)
@@ -561,14 +603,7 @@ fn search_text(value: String, target: SearchTarget, state: State) -> Text {
             });
         }
     });
-    text(value).element_ref(&element).style_when(
-        move || state.search_hit.get() == Some(target),
-        |style| {
-            style
-                .bg(|| color("apricot-soft"))
-                .text_color(|| color("warning-fg"))
-        },
-    )
+    highlighted_text(value, target, state).element_ref(&element)
 }
 
 fn hint(label: &'static str) -> impl IntoElement {
