@@ -2578,12 +2578,6 @@ fn source_command(id: &str) -> Option<EditorCommand> {
         _ => return None,
     })
 }
-fn button(label: &'static str, s: Rc<Shell>, id: &'static str) -> impl IntoElement {
-    center_action(nsh_base::button())
-        .child(text(label))
-        .on_press(move |_: &()| s.run(id))
-}
-
 const CHORD_PREFIX: &str = "mod+k";
 const CHORDS: &[(&str, &str)] = &[
     ("mod+o", "texzi.folder.open"),
@@ -5497,11 +5491,9 @@ fn scan_detail_button(label: &'static str, expanded: Signal<bool>) -> impl IntoE
 }
 
 fn folder_search_button(label: &'static str) -> nsh_base::ButtonElement {
-    nsh_base::button()
+    center_action(nsh_base::button())
         .h(px(22.0))
         .px(px(7.0))
-        .items_center()
-        .justify_center()
         .rounded(px(6.0))
         .border(border_width)
         .border_color(divider)

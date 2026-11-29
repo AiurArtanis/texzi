@@ -17,11 +17,9 @@ fn option(
     let disabled = s.clone();
     let tint = selected.clone();
     let run = s.clone();
-    nsh_base::button()
+    center_action(nsh_base::button())
         .accessibility_label(name)
         .app_class(CONTROL_STATES)
-        .items_center()
-        .justify_center()
         .border(border_width)
         .w(px(if which == Toggle::Selection {
             32.0
@@ -57,6 +55,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
     let root = s.root;
     let query = s.search_query;
     let search_input = element_ref();
+    let query_focused = signal(false);
     let input_shell = s.clone();
     let select = s.clone();
     let range = s.clone();
@@ -109,7 +108,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
                 .rounded(px(8.0))
                 .border(border_width)
                 .border_color(divider)
-                .focus_within(input_focus)
+                .style_when(move || query_focused.get(), input_focus)
                 .bg(|| color("paper"))
                 .child(dynamic(move || {
                     let edit = input_shell.clone();
@@ -132,6 +131,8 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
                             "搜索当前文件"
                         })
                         .value(move || query.get())
+                        .on_focus(move |_: &()| query_focused.set(true))
+                        .on_blur(move |_: &()| query_focused.set(false))
                         .on_change(move |v: &str| {
                             if !query.with(|q| q == v) {
                                 query.set(v.into());
