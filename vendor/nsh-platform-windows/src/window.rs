@@ -458,6 +458,21 @@ pub(crate) fn shell(hwnd: HWND) -> Option<&'static crate::shell::Shell> {
     data(hwnd).map(|d| &d.shell)
 }
 
+/// Whether a local AppWindow has a composition for transparent pixels.
+/// An opaque fallback and the hidden host both return `false`.
+pub fn app_window_has_transparent_composition(hwnd: HWND) -> bool {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    // SAFETY: the thread query uses no output pointer. Only the owner may read the window data.
+    if unsafe { GetWindowThreadProcessId(hwnd, None) != GetCurrentThreadId() } {
+        return false;
+    }
+    data(hwnd)
+        .and_then(|window| window.surface.upgrade())
+        .is_some_and(|surface| crate::app_window::has_transparent_composition(&surface, hwnd))
+}
+
 /// The mode hidden window `hwnd` takes when it shows, if another than the
 /// one it is in.
 pub(crate) fn held_mode(hwnd: HWND) -> Option<nsh_core::desktop::WindowMode> {

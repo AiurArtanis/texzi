@@ -1716,6 +1716,21 @@ mod tests {
         }
 
         #[test]
+        fn markdown_quote_and_emphasis_keep_distinct_tokens() {
+            let text = "普通正文\n\n> 青绿引文\n\n带有 **暖色强调** 的正文\n";
+            let highlighter = highlighted("markdown", text);
+            assert_eq!(token_of(&highlighter, text, 0, "普通正文"), None);
+            assert_eq!(
+                token_of(&highlighter, text, 2, "青绿引文"),
+                Some(Token::MarkdownQuote)
+            );
+            assert_eq!(
+                token_of(&highlighter, text, 4, "暖色强调"),
+                Some(Token::Bold)
+            );
+        }
+
+        #[test]
         fn empty_and_plain_texts() {
             let highlighter = highlighted("rust", "");
             assert_eq!(highlighter.tokens(0), Some(&[][..]));

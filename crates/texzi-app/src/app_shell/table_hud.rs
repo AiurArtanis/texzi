@@ -10,8 +10,9 @@ use nsh_core::{
 };
 use std::{cell::Cell, rc::Rc};
 
-const GAP: f32 = 8.0;
-const PADDING: f32 = 6.0;
+const GAP: f32 = 7.0;
+const EDGE: f32 = 8.0;
+const PADDING: f32 = 5.0;
 const ROW: f32 = 25.0;
 const GRID_GAP: f32 = 2.0;
 const STATUS_HEIGHT: f32 = 17.0;
@@ -34,7 +35,7 @@ fn place(
     rtl: bool,
     has_status: bool,
 ) -> Option<Placement> {
-    let width = (viewport.width.0 - 2.0 * GAP).min(TOOLBAR_WIDTH);
+    let width = (viewport.width.0 - 2.0 * EDGE).min(TOOLBAR_WIDTH);
     let columns = match width {
         TOOLBAR_WIDTH.. => BUTTON_COUNT,
         306.0.. => 5,
@@ -56,10 +57,10 @@ fn place(
     } else {
         table.origin.x.0
     };
-    let aligned = aligned.clamp(GAP, viewport.width.0 - width - GAP);
+    let aligned = aligned.clamp(EDGE, viewport.width.0 - width - EDGE);
     let [before, after] = neighbors;
-    let fits_above = above >= GAP;
-    let fits_below = below + height <= viewport.height.0 - GAP;
+    let fits_above = above >= EDGE;
+    let fits_below = below + height <= viewport.height.0 - EDGE;
     let (x, y) = if fits_above && before.is_none_or(|before| above >= before.0 + 4.0) {
         (aligned, above)
     } else if fits_below && after.is_none_or(|after| below + height + 4.0 <= after.0) {
@@ -70,10 +71,10 @@ fn place(
         } else {
             table.right().0 + GAP
         };
-        let y = table.origin.y.0.max(GAP);
-        if x >= GAP
-            && x + width <= viewport.width.0 - GAP
-            && y + height <= table.bottom().0.min(viewport.height.0 - GAP)
+        let y = table.origin.y.0.max(EDGE);
+        if x >= EDGE
+            && x + width <= viewport.width.0 - EDGE
+            && y + height <= table.bottom().0.min(viewport.height.0 - EDGE)
         {
             (x, y)
         } else if fits_above {
@@ -105,7 +106,7 @@ enum AnchorState {
     Stale,
     Composing,
     Missing,
-    Placed(Placement),
+    Placed(Placement, Bounds<Points>),
 }
 
 pub(super) struct TableHud {
@@ -115,6 +116,7 @@ pub(super) struct TableHud {
     second: bool,
     surface: Signal<Surface>,
     placement: Signal<Option<Placement>>,
+    active_cell: Signal<Option<Bounds<Points>>>,
     parked: Signal<bool>,
     viewport_focused: Signal<bool>,
     tools: ElementRef,
@@ -135,6 +137,7 @@ impl TableHud {
             second,
             surface: signal(Surface::Closed),
             placement: signal(None),
+            active_cell: signal(None),
             parked: signal(false),
             viewport_focused: signal(false),
             tools: element_ref(),
@@ -155,12 +158,21 @@ impl TableHud {
         let state = hud.clone();
         effect(move || {
             let Some(anchor) = state.doc.controls.table.anchor() else {
+                state.active_cell.set(None);
                 state.set_surface(Surface::Closed);
                 return;
             };
-            match state.anchor_state(anchor) {
+            let geometry = state.anchor_state(anchor);
+            let rect = match geometry {
+                AnchorState::Placed(_, cell) => Some(cell),
+                _ => None,
+            };
+            if state.active_cell.get_untracked() != rect {
+                state.active_cell.set(rect);
+            }
+            match geometry {
                 AnchorState::Stale | AnchorState::Composing => state.close(),
-                AnchorState::Placed(placement) => match state.surface.get_untracked() {
+                AnchorState::Placed(placement, _) => match state.surface.get_untracked() {
                     Surface::Closed => {
                         state.open_focus.set(true);
                         state.placement.set(Some(placement));
@@ -207,10 +219,10 @@ impl TableHud {
             Some(TableAnchorGeometry::Stale) => AnchorState::Stale,
             Some(TableAnchorGeometry::Composing) => AnchorState::Composing,
             Some(TableAnchorGeometry::Visible {
+                cell,
                 table,
                 viewport,
                 neighbors,
-                ..
             }) => place(
                 table,
                 viewport,
@@ -218,7 +230,9 @@ impl TableHud {
                 layout_rtl(),
                 !self.doc.controls.table.status().get().is_empty(),
             )
-            .map_or(AnchorState::Missing, AnchorState::Placed),
+            .map_or(AnchorState::Missing, |placement| {
+                AnchorState::Placed(placement, cell)
+            }),
             _ => AnchorState::Missing,
         }
     }
@@ -297,7 +311,7 @@ impl TableHud {
             return;
         };
         match self.anchor_state(anchor) {
-            AnchorState::Placed(_) => self.restore_visible_input(),
+            AnchorState::Placed(..) => self.restore_visible_input(),
             AnchorState::Missing if self.tools_focused.get() => self.park_viewport(),
             _ => {}
         }
@@ -316,7 +330,7 @@ impl TableHud {
         let controls = &self.doc.controls.table;
         if !controls
             .anchor()
-            .is_some_and(|anchor| matches!(self.anchor_state(anchor), AnchorState::Placed(_)))
+            .is_some_and(|anchor| matches!(self.anchor_state(anchor), AnchorState::Placed(..)))
         {
             return;
         }
@@ -388,10 +402,30 @@ impl TableHud {
     pub(super) fn layer(self: &Rc<Self>, focus: Rc<dyn Fn()>) -> View {
         let hud = self.clone();
         let surface = self.surface;
+        let cell = self.active_cell;
         view()
             .absolute()
             .inset(px(0.0))
             .pointer_events(PointerEvents::BoxNone)
+            .child(dynamic(move || {
+                if surface.get() != Surface::Anchored {
+                    return None;
+                }
+                let cell = cell.get()?;
+                Some(
+                    view()
+                        .test_id("texzi.table-tools.active-cell")
+                        .absolute()
+                        .left(Length::from(cell.origin.x))
+                        .top(Length::from(cell.origin.y))
+                        .w(Length::from(cell.size.width))
+                        .h(Length::from(cell.size.height))
+                        .border(px(1.5))
+                        .border_color(|| color("iris"))
+                        .bg(|| color("paper-active-line"))
+                        .pointer_events(PointerEvents::None),
+                )
+            }))
             .child(self.navigation())
             .child(when(
                 move || surface.get() == Surface::Anchored,
@@ -424,9 +458,9 @@ impl TableHud {
         });
         for (label, _, action, enabled) in controls.buttons() {
             let short = match action {
-                TableAction::RowBefore => "上插行",
-                TableAction::RowAfter => "下插行",
-                TableAction::ColumnAfter => "右插列",
+                TableAction::RowBefore => "+↑行",
+                TableAction::RowAfter => "+↓行",
+                TableAction::ColumnAfter => "+→列",
                 TableAction::AlignLeft => "左对齐",
                 TableAction::AlignCenter => "居中",
                 TableAction::AlignRight => "右对齐",
@@ -451,17 +485,22 @@ impl TableHud {
                             .bg(|| color("pill-active"))
                             .text_color(|| color("selected-text"))
                     })
-                    .style_when(
+                    .child(when(
                         move || {
                             (action == TableAction::AlignLeft || header)
                                 && position.get().is_some_and(|p| p.columns == BUTTON_COUNT)
                         },
-                        |style| {
-                            style
-                                .border_l(px(1.0))
-                                .border_color(|| color("chrome-edge"))
+                        || {
+                            view()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(4.5))
+                                .w(px(1.0))
+                                .h(px(16.0))
+                                .bg(|| color("chrome-edge"))
+                                .pointer_events(PointerEvents::None)
                         },
-                    )
+                    ))
                     .when(header, |button| button.test_id("texzi.table-tools.header"))
                     .when(action == TableAction::RowBefore, move |button| {
                         button
@@ -513,7 +552,7 @@ impl TableHud {
                             .on_press(move |_: &()| more.set_surface(Surface::Dialog)),
                     )
                     .child(
-                        tool_button("关闭表格操作", "关闭")
+                        tool_button("关闭表格操作", "×")
                             .test_id("texzi.table-tools.close")
                             .on_key_down(move |event: &KeyEvent| {
                                 if event.default_prevented && event.key.as_ref() == "Escape" {
@@ -546,6 +585,7 @@ fn capture(keys: &[&str]) -> KeyCapture {
 
 fn tool_button(label: &'static str, short: &'static str) -> View {
     view()
+        .relative()
         .role(AccessibilityRole::Button)
         .focusable(true)
         .label(label)
@@ -579,11 +619,11 @@ mod tests {
         let above = place(table(112.0, 280.0), wide, [None; 2], false, false).unwrap();
         assert_eq!(above.x, 112.0);
         assert_eq!(above.columns, BUTTON_COUNT);
-        assert_eq!(above.y, 235.0);
+        assert_eq!(above.y, 238.0);
         let error = place(table(112.0, 280.0), wide, [None; 2], false, true).unwrap();
         assert_eq!(error.y + STATUS_HEIGHT + GRID_GAP, above.y);
         let below = place(table(112.0, 5.0), wide, [None; 2], false, false).unwrap();
-        assert_eq!(below.y, 101.0);
+        assert_eq!(below.y, 100.0);
         let right = place(table(780.0, 5.0), wide, [None; 2], false, false).unwrap();
         assert_eq!(right.x + right.width, 812.0);
         let rtl = place(table(530.0, 5.0), wide, [None; 2], true, false).unwrap();
@@ -596,10 +636,10 @@ mod tests {
         assert!(place(table(80.0, 50.0), short, [None; 2], false, false).is_none());
         let occupied_above = [Some(px(270.0)), None];
         let below = place(table(112.0, 280.0), wide, occupied_above, false, false).unwrap();
-        assert_eq!(below.y, 376.0);
+        assert_eq!(below.y, 375.0);
         let occupied_both = [Some(px(270.0)), Some(px(380.0))];
         let beside = place(table(112.0, 280.0), wide, occupied_both, false, false).unwrap();
-        assert_eq!((beside.x, beside.y), (270.0, 280.0));
+        assert_eq!((beside.x, beside.y), (269.0, 280.0));
         let dense = place(
             table(10.0, 5.0),
             narrow,
@@ -608,7 +648,7 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(dense.y, 101.0);
+        assert_eq!(dense.y, 100.0);
     }
 }
 
@@ -722,6 +762,7 @@ mod mounted_tests {
         neighbor: Option<NodeId>,
         first_tool: Option<NodeId>,
         close_tool: Option<NodeId>,
+        active_cell: Option<NodeId>,
         header_tool: Option<(String, bool)>,
         viewport_focus: Option<NodeId>,
         table_scroll: Option<NodeId>,
@@ -778,6 +819,9 @@ mod mounted_tests {
                             MountItem::Delete { id } if Some(id) == self.first_tool => {
                                 self.first_tool = None;
                             }
+                            MountItem::Delete { id } if Some(id) == self.active_cell => {
+                                self.active_cell = None;
+                            }
                             MountItem::Command {
                                 id,
                                 command: Command::Focus,
@@ -790,6 +834,9 @@ mod mounted_tests {
                                 Some("table-hud-test-neighbor") => self.neighbor = Some(id),
                                 Some("texzi.table-tools.first") => self.first_tool = Some(id),
                                 Some("texzi.table-tools.close") => self.close_tool = Some(id),
+                                Some("texzi.table-tools.active-cell") => {
+                                    self.active_cell = Some(id)
+                                }
                                 Some("texzi.table-tools.header") => {
                                     self.header_tool = Some((
                                         props.accessibility.label.as_deref().unwrap().to_owned(),
@@ -894,6 +941,7 @@ mod mounted_tests {
             assert!(core.component_event(open, EventKind::Press, &EventPayload::None));
             mounted.pump(&mut core);
             let first = mounted.first_tool.expect("mounted, cell-anchored tool");
+            assert!(mounted.active_cell.is_some(), "mounted anchor highlight");
             assert!(mounted.focus_commands.contains(&first));
             let expected_header_label = if edit_row == 0 {
                 "取消当前行表头"
@@ -926,6 +974,7 @@ mod mounted_tests {
                 scroll_fixture(&mut mounted, &mut core, 365.0);
                 let proxy = mounted.viewport_focus.unwrap();
                 assert!(mounted.first_tool.is_none());
+                assert!(mounted.active_cell.is_none());
                 assert!(mounted.focus_commands.contains(&proxy));
                 core.set_states(proxy, FOCUSED);
                 scroll_fixture(&mut mounted, &mut core, 0.0);

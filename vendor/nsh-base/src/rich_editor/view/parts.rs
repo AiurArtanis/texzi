@@ -105,6 +105,10 @@ pub struct RichEditorClasses {
     /// attribute (`heading[level=2]`).
     #[prop(skip_none)]
     pub nodes: Option<BTreeMap<String, String>>,
+    /// Extra styles for a paragraph that begins with an image and has
+    /// other inline content. Its content remains an editable textblock.
+    #[prop(skip_none)]
+    pub image_paragraph: Option<SharedString>,
     /// The marks' text, by type name (`bold`) or by type and attribute
     /// (`link[href=…]`).
     #[prop(skip_none)]
@@ -237,6 +241,15 @@ pub(crate) enum Part {
 }
 
 impl RichEditorClasses {
+    /// Whether the paragraph has a leading image followed by inline content.
+    pub fn is_image_paragraph(node: &Node) -> bool {
+        node.ty().name() == "paragraph"
+            && node.child_count() > 1
+            && node
+                .first_child()
+                .is_some_and(|child| child.ty().name() == "image")
+    }
+
     pub(crate) fn part(&self, part: Part) -> Option<&SharedString> {
         match part {
             Part::Root => self.root.as_ref(),
@@ -307,7 +320,13 @@ pub(crate) fn part_names(name: &str, attrs: &Attrs) -> Vec<String> {
 
 /// The classes of a node's part.
 pub(crate) fn node_classes(classes: &RichEditorClasses, node: &Node) -> Vec<String> {
-    lookup(classes.nodes.as_ref(), node.ty().name(), node.attrs())
+    let mut result = lookup(classes.nodes.as_ref(), node.ty().name(), node.attrs());
+    if let Some(class) = &classes.image_paragraph
+        && RichEditorClasses::is_image_paragraph(node)
+    {
+        result.push(class.to_string());
+    }
+    result
 }
 
 /// The classes of a mark's part.

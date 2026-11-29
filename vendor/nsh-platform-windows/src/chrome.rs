@@ -2319,6 +2319,62 @@ pub(crate) fn menu_command(surface: &Rc<Surface>, command: u16) {
     }
 }
 
+/// The workbench focus held before an application-drawn title menu opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TextMenuTarget {
+    host: nsh_core::NodeId,
+    receiver: nsh_core::NodeId,
+}
+
+/// Captures the original field or key receiver on the engine's UI thread.
+pub fn focused_text_menu_target(host: nsh_core::NodeId) -> Option<TextMenuTarget> {
+    let surface = crate::surface::task_surface()?;
+    let owner = crate::app_window::window_of(&surface, &surface.view(host)?);
+    let focus = crate::text_input::focused(&surface)
+        .filter(|view| crate::app_window::window_of(&surface, view) == owner)
+        .or_else(|| crate::keyboard::focused_in(&surface, owner))?;
+    Some(TextMenuTarget {
+        host,
+        receiver: focus.id(),
+    })
+}
+
+/// Returns focus to the original live receiver, or invokes a role once focus is back there.
+pub fn finish_text_menu(target: TextMenuTarget, role: Option<MenuRole>) -> bool {
+    let Some(surface) = crate::surface::task_surface() else {
+        return false;
+    };
+    let (Some(host), Some(receiver)) = (surface.view(target.host), surface.view(target.receiver))
+    else {
+        return false;
+    };
+    let owner = crate::app_window::window_of(&surface, &host);
+    if !receiver.attached() || owner != crate::app_window::window_of(&surface, &receiver) {
+        return false;
+    }
+    // An engine task has no WndProc input root. The edit key must reach the
+    // original workbench's mounted bindings, including its editor keymap.
+    let _input = crate::app_window::enter(&surface, owner);
+    if let Some(role) = role {
+        let focused = crate::text_input::focused(&surface)
+            .or_else(|| crate::keyboard::focused_in(&surface, owner));
+        if focused.as_ref() != Some(&receiver) || !role.edits_text() {
+            return false;
+        }
+        choose(&surface, 0, Some(role), None);
+        return true;
+    }
+    if receiver.kind() == nsh_core::ViewKind::Input {
+        crate::text_input::restore_menu_focus(&surface, &receiver);
+        if crate::text_input::focused(&surface).as_ref() != Some(&receiver) {
+            return false;
+        }
+    } else if !crate::keyboard::focus_control(&surface, &receiver) {
+        return false;
+    }
+    true
+}
+
 /// An item was chosen: the platform carries out its role, the app hears
 /// about the rest.
 fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>, area: Option<&NshView>) {

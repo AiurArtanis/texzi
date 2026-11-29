@@ -2195,6 +2195,11 @@ pub(crate) fn focus(view: &NshView) {
     }
 }
 
+/// A menu restores the old field and keeps its selection, including for cut and copy.
+pub(crate) fn restore_menu_focus(surface: &Rc<Surface>, view: &NshView) {
+    set_focus(surface, Some(view));
+}
+
 /// Focuses `view` without a press (`focus()`, `autoFocus`): with
 /// `selectTextOnFocus`, its whole text selected as the focus arrives. A
 /// press's own handling decides after it ([`pointer`]); Tab selects all

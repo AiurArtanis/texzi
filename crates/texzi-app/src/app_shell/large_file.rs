@@ -11,7 +11,7 @@ use std::{
 };
 use texzi_document::files::{
     Encoding,
-    paged::{Calibration, FileSource, Page, PagedFile, Position},
+    paged::{Calibration, FileSource, PAGE_BYTES, Page, PagedFile, Position},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -152,6 +152,15 @@ impl LargeFile {
         })
     }
 
+    pub(super) fn size_label(&self) -> String {
+        format!("{:.1} MiB", self.len as f64 / MIB as f64)
+    }
+
+    pub(super) fn encoding_label(&self) -> Option<&'static str> {
+        self.page
+            .with(|page| page.as_ref().map(|page| encoding_name(page.encoding)))
+    }
+
     pub(super) fn new(
         path: PathBuf,
         source: Arc<FileSource>,
@@ -199,10 +208,7 @@ impl LargeFile {
             ImportState::Cancelling => "正在取消完整加载 · 预览只读".into(),
             ImportState::Cancelled => "已取消完整加载 · 预览只读".into(),
             ImportState::LineLimit => "行数超限 · 只读分页".into(),
-            ImportState::Idle => format!(
-                "大文件 · 只读分页 · {:.1} MiB",
-                self.len as f64 / MIB as f64
-            ),
+            ImportState::Idle => format!("大文件 · 只读分页 · {}", self.size_label()),
         }
     }
 
@@ -746,6 +752,31 @@ fn byte_range_label(start: u64, end: u64, total: u64) -> String {
     format!("字节 [{start}, {end}) / {total} B")
 }
 
+fn grouped_bytes(value: u64) -> String {
+    let digits = value.to_string();
+    let mut grouped = String::with_capacity(digits.len() + (digits.len() - 1) / 3);
+    for (index, digit) in digits.bytes().enumerate() {
+        if index != 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(char::from(digit));
+    }
+    grouped
+}
+
+fn page_position(page: &VisiblePage, total: u64) -> String {
+    let nominal = PAGE_BYTES as u64;
+    let count = total.saturating_sub(page.first).div_ceil(nominal).max(1);
+    // Codepoint alignment and arbitrary byte seeks do not determine a global page index.
+    let index = (page.data.start.saturating_sub(page.first) / nominal + 1).min(count);
+    let count = grouped_bytes(count);
+    if page.data.start == page.first {
+        format!("第 1 / 约 {count} 页")
+    } else {
+        format!("约第 {} / {count} 页", grouped_bytes(index))
+    }
+}
+
 fn byte_limit_message() -> String {
     format!(
         "文件超过 {} MiB 完整编辑预算，可只读分页查看。",
@@ -754,13 +785,21 @@ fn byte_limit_message() -> String {
 }
 
 fn action(label: &'static str, click: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    action_caption(label, label, click)
+}
+
+fn action_caption(
+    label: &'static str,
+    caption: &'static str,
+    click: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
     nsh_base::button()
-        .h(px(metric("field")))
-        .min_w(px(metric("field")))
+        .h(px(23.0))
+        .min_w(px(23.0))
         .px(px(7.0))
         .items_center()
         .justify_center()
-        .rounded(px(7.0))
+        .rounded(px(6.0))
         .border(border_width)
         .border_color(|| color("chrome-edge"))
         .bg(|| color("paper"))
@@ -768,7 +807,7 @@ fn action(label: &'static str, click: impl Fn() + 'static) -> nsh_base::ButtonEl
         .text_size(px(font_size("meta")))
         .app_class(CONTROL_STATES)
         .accessibility_label(label)
-        .child(text(label))
+        .child(text(caption))
         .on_press(move |_: &()| click())
 }
 
@@ -862,10 +901,12 @@ fn archive_banner(
         let status = match &archive.state {
             ArchiveState::Writing => "正在写入恢复记录".into(),
             ArchiveState::Unavailable => "恢复记录位置不可用".into(),
-            ArchiveState::Written => "草稿已写入此窗口的恢复记录，原文件以只读方式打开".into(),
+            ArchiveState::Written => "草稿已保存在恢复记录中，原文件只读".into(),
             ArchiveState::Failed(error) => format!("无法写入恢复记录 · {error}"),
         };
         let failed = matches!(archive.state, ArchiveState::Failed(_));
+        let wide_paths = archive.clone();
+        let narrow_paths = archive.clone();
         let actions = when(written, move || {
             let copy = copy.clone();
             let location = location.clone();
@@ -874,28 +915,38 @@ fn archive_banner(
                 .flex_shrink_0()
                 .flex_wrap()
                 .gap(px(6.0))
-                .child(action("复制恢复记录路径", move || {
-                    let original = original.get_untracked();
-                    act_on_archive(
-                        &copy,
-                        preview,
-                        original.as_deref(),
-                        ArchiveAction::Copy,
-                        missing,
-                        feedback,
-                    );
-                }))
-                .child(action("打开所在目录", move || {
-                    let original = original.get_untracked();
-                    act_on_archive(
-                        &location,
-                        preview,
-                        original.as_deref(),
-                        ArchiveAction::OpenDirectory,
-                        missing,
-                        feedback,
-                    );
-                }))
+                .child(
+                    action_caption(
+                        "复制恢复记录路径",
+                        "⧉ 复制恢复记录路径",
+                        move || {
+                            let original = original.get_untracked();
+                            act_on_archive(
+                                &copy,
+                                preview,
+                                original.as_deref(),
+                                ArchiveAction::Copy,
+                                missing,
+                                feedback,
+                            );
+                        },
+                    )
+                    .h(px(27.0)),
+                )
+                .child(
+                    action("打开所在目录", move || {
+                        let original = original.get_untracked();
+                        act_on_archive(
+                            &location,
+                            preview,
+                            original.as_deref(),
+                            ArchiveAction::OpenDirectory,
+                            missing,
+                            feedback,
+                        );
+                    })
+                    .h(px(27.0)),
+                )
         });
         Some(
             view()
@@ -907,23 +958,24 @@ fn archive_banner(
                         side_by_side.set(wide);
                     }
                 })
-                .gap(px(4.0))
-                .px(px(14.0))
-                .py(px(8.0))
+                .gap(px(7.0))
+                .px(px(11.0))
+                .py(px(7.0))
                 .rounded(px(11.0))
                 .border(border_width)
                 .border_color(|| color("apricot-border"))
                 .bg(|| color("apricot-soft"))
                 .role(AccessibilityRole::Group)
                 .label("草稿归档")
+                .style_when(
+                    move || side_by_side.get(),
+                    |style| style.flex_row().items_center().justify_between(),
+                )
                 .child(
                     view()
+                        .flex_1()
                         .min_w(px(0.0))
-                        .gap(px(5.0))
-                        .style_when(
-                            move || side_by_side.get(),
-                            |style| style.flex_row().items_center().justify_between(),
-                        )
+                        .gap(px(3.0))
                         .child(
                             text(archive.reason.clone())
                                 .min_w(px(0.0))
@@ -931,31 +983,36 @@ fn archive_banner(
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(|| color("warning-fg")),
                         )
-                        .child(actions),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .gap(px(4.0))
                         .child(
-                            text(move || {
-                                if missing.get() {
-                                    "找不到恢复记录文件".to_owned()
-                                } else {
-                                    status.clone()
-                                }
-                            })
-                            .text_size(px(font_size("meta")))
-                            .text_color(move || {
-                                color(if failed || missing.get() {
-                                    "error-fg"
-                                } else {
-                                    "muted-readable"
-                                })
-                            }),
+                            view()
+                                .min_w(px(0.0))
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    text(move || {
+                                        if missing.get() {
+                                            "找不到恢复记录文件".to_owned()
+                                        } else {
+                                            status.clone()
+                                        }
+                                    })
+                                    .min_w(px(0.0))
+                                    .max_w(relative(1.0))
+                                    .text_size(px(font_size("meta")))
+                                    .text_color(move || {
+                                        color(if failed || missing.get() {
+                                            "error-fg"
+                                        } else {
+                                            "muted-readable"
+                                        })
+                                    }),
+                                )
+                                .child(when(side_by_side, move || {
+                                    archive_paths(&wide_paths, written, full_paths)
+                                })),
                         )
-                        .child(archive_paths(&archive, written, full_paths))
                         .child(when(
                             move || !missing.get() && feedback.with(Option::is_some),
                             move || {
@@ -981,7 +1038,12 @@ fn archive_banner(
                                 })
                             },
                         )),
-                ),
+                )
+                .child(actions)
+                .child(when(
+                    move || !side_by_side.get(),
+                    move || archive_paths(&narrow_paths, written, full_paths),
+                )),
         )
     })
 }
@@ -1002,11 +1064,19 @@ fn archive_paths(
         "恢复记录位置不可用".into()
     };
     let record_tail = if written {
-        archive
+        // Keep the recognizable recovery-directory suffix while retaining the full path in UIA.
+        let mut suffix: Vec<_> = archive
             .record
-            .file_name()
-            .map(|name| format!("…\\{}", name.to_string_lossy()))
-            .unwrap_or_else(|| record.clone())
+            .components()
+            .rev()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy()),
+                _ => None,
+            })
+            .take(4)
+            .collect();
+        suffix.reverse();
+        format!("…\\{}", suffix.join("\\"))
     } else {
         record.clone()
     };
@@ -1014,6 +1084,7 @@ fn archive_paths(
     let original_label = format!("原文件 · {original}");
     view()
         .min_w(px(0.0))
+        .max_w(relative(1.0))
         .gap(px(4.0))
         .child(
             view()
@@ -1022,7 +1093,7 @@ fn archive_paths(
                 .flex_wrap()
                 .gap(px(4.0))
                 .child(
-                    text(format!("恢复记录 · {record_tail}"))
+                    text(record_tail)
                         .label(record_label.clone())
                         .min_w(px(0.0))
                         .max_w(relative(1.0))
@@ -1039,7 +1110,7 @@ fn archive_paths(
                 )
                 .child(
                     nsh_base::button()
-                        .h(px(metric("field")))
+                        .h(px(23.0))
                         .px(px(6.0))
                         .rounded(px(6.0))
                         .text_size(px(font_size("meta")))
@@ -1098,6 +1169,15 @@ fn track_import_progress(
 }
 
 fn import_progress_track(progress: Signal<ImportProgress>, total: u64) -> impl IntoElement {
+    let step = signal(0u8);
+    effect(move || {
+        if progress.get().read_amount(total).is_none() && !reduce_motion() {
+            let timer = set_interval(Duration::from_millis(80), move || {
+                step.update(|step| *step = (*step + 1) % 24);
+            });
+            cleanup(move || timer.cancel());
+        }
+    });
     nsh_base::progress()
         .w_full()
         .accessibility_label(move || {
@@ -1118,11 +1198,16 @@ fn import_progress_track(progress: Signal<ImportProgress>, total: u64) -> impl I
         })
         .indicator_style(move |s| {
             let s = crate::origami::ribbon(s.h_full().rounded_full());
-            if progress.get().read_percent(total).is_none() {
-                s.w(px(0.0))
-            } else {
-                s
+            if progress.get().read_amount(total).is_some() {
+                return s;
             }
+            let position = if reduce_motion() {
+                0.5
+            } else {
+                let step = step.get();
+                f32::from(step.min(24 - step)) / 12.0
+            };
+            s.w(relative(0.30)).ml(relative(position * 0.70))
         })
 }
 
@@ -1138,6 +1223,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
     let import_state = file.import_state;
     let progress = track_import_progress(file.import_progress);
     let bytes = file.len;
+    let size = file.size_label();
     let name = doc.name();
     let original = doc.path;
     let inspector_label = format!("大文件导入检视舱，{name}");
@@ -1158,12 +1244,39 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                 .min_w(px(0.0))
                 .max_w(relative(1.0))
                 .flex_row()
+                .items_center()
                 .flex_wrap()
-                .gap(px(8.0))
+                .gap(px(5.0))
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .border(border_width)
+                .border_color(|| color("chrome-edge"))
+                .bg(|| color("paper-subtle"))
+                .child(
+                    text(move || {
+                        page.with(|page| page.as_ref().map_or("", |p| encoding_name(p.encoding)))
+                    })
+                    .label(move || {
+                        page.with(|page| {
+                            page.as_ref().map_or_else(String::new, |p| {
+                                format!("当前编码 · {}", encoding_name(p.encoding))
+                            })
+                        })
+                    })
+                    .text_size(px(font_size("meta")))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(|| color("ink-1")),
+                )
                 .child(
                     text(move || {
                         range().map_or_else(String::new, |(start, end)| {
-                            byte_range_label(start, end, bytes)
+                            format!(
+                                "字节 [{}, {}) / {} B",
+                                grouped_bytes(start),
+                                grouped_bytes(end),
+                                grouped_bytes(bytes),
+                            )
                         })
                     })
                     .label(move || {
@@ -1174,23 +1287,6 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     .min_w(px(0.0))
                     .max_w(relative(1.0))
                     .tabular_nums()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded_full()
-                    .bg(|| color("paper-subtle"))
-                    .text_size(px(font_size("meta")))
-                    .text_color(|| color("ink-1")),
-                )
-                .child(
-                    text(move || {
-                        page.with(|page| {
-                            page.as_ref().map_or_else(String::new, |p| {
-                                format!("当前编码 · {}", encoding_name(p.encoding))
-                            })
-                        })
-                    })
-                    .min_w(px(0.0))
-                    .max_w(relative(1.0))
                     .text_size(px(font_size("meta")))
                     .text_color(description),
                 )
@@ -1220,7 +1316,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                         .text_color(|| color("ink-1")),
                 )
                 .child(
-                    text(format!("{:.1} MiB", bytes as f64 / MIB as f64))
+                    text(size)
                         .flex_shrink_0()
                         .px(px(8.0))
                         .py(px(2.0))
@@ -1233,18 +1329,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                         .font_weight(FontWeight::BOLD)
                         .text_color(|| color("success-fg")),
                 )
-                .child(when(
-                    move || page.with(Option::is_some),
-                    || {
-                        text("只读分页")
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(|| color("paper-subtle"))
-                            .text_size(px(font_size("meta")))
-                            .text_color(|| color("ink-1"))
-                    },
-                ))
+                .child(page_details)
                 .child(when(
                     move || {
                         matches!(
@@ -1265,20 +1350,39 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     },
                 )),
         )
-        .child(page_details)
         .child(
             view()
+                .min_w(px(0.0))
                 .max_w(relative(1.0))
                 .flex_row()
                 .flex_wrap()
                 .items_center()
                 .gap(px(4.0))
                 .child(when(
+                    move || page.with(Option::is_some),
+                    || {
+                        text("只读分页")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .border(border_width)
+                            .border_color(|| color("chrome-edge"))
+                            .bg(|| color("paper-subtle"))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(font_size("meta")))
+                            .text_color(|| color("ink-1"))
+                    },
+                ))
+                .child(when(
                     move || import_state.get() == ImportState::Loading,
                     move || {
                         text(move || progress.get().label(bytes))
                             .min_w(px(0.0))
                             .max_w(relative(1.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(|| color("paper-subtle"))
                             .tabular_nums()
                             .text_size(px(font_size("meta")))
                             .text_color(description)
@@ -1291,6 +1395,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                         action("只读分页查看", move || {
                             open.load(owner, Position::Boundary(0), None);
                         })
+                        .h(px(26.0))
                     },
                 ))
                 .child(when(
@@ -1308,6 +1413,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                         action("尝试完整编辑", move || {
                             start.queue_import(doc.clone(), import.clone());
                         })
+                        .h(px(26.0))
                     },
                 ))
                 .child(when(
@@ -1323,12 +1429,13 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                         action("取消完整加载", move || {
                             shell.cancel_full_import(&cancel)
                         })
+                        .h(px(26.0))
                         .disabled(move || import_state.get() == ImportState::Cancelling)
                         .border_color(|| color("error-fg"))
                         .text_color(|| color("error-fg"))
                     },
                 ))
-                .child(action("关闭文件", move || close.close_tab(id))),
+                .child(action_caption("关闭文件", "×", move || close.close_tab(id)).h(px(26.0))),
         );
 
     let navigator = file.clone();
@@ -1391,7 +1498,8 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     .max_w(relative(1.0))
                     .flex_row()
                     .flex_wrap()
-                    .gap(px(4.0))
+                    .items_center()
+                    .gap(px(6.0))
                     .child(navigate("首页", false, |_, _| Position::Boundary(0)))
                     .child(navigate("上一页", false, |p, _| {
                         if p.start < 4 {
@@ -1400,6 +1508,20 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                             Position::Before(p.start)
                         }
                     }))
+                    .child(
+                        text(move || {
+                            page.with(|page| {
+                                page.as_ref()
+                                    .map_or_else(String::new, |p| page_position(p, bytes))
+                            })
+                        })
+                        .min_w(px(100.0))
+                        .text_center()
+                        .tabular_nums()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(font_size("meta")))
+                        .text_color(|| color("ink-1")),
+                    )
                     .child(navigate("下一页", true, |p, _| {
                         Position::Boundary(p.end)
                     }))
@@ -1407,8 +1529,8 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     .child(
                         nsh_core::element::input()
                             .label("文件字节位置")
-                            .h(px(metric("field")))
-                            .w(px(100.0))
+                            .h(px(23.0))
+                            .w(px(132.0))
                             .max_w(relative(1.0))
                             .px(px(8.0))
                             .tabular_nums()
@@ -1418,7 +1540,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                             .bg(|| color("paper"))
                             .text_color(|| color("ink-1"))
                             .app_class(CONTROL_STATES)
-                            .placeholder("字节位置")
+                            .placeholder("字节偏移…")
                             .value(move || input.get())
                             .on_change(move |s: &str| input.set(s.into()))
                             .on_submit(move |_: &str| jump_submit()),
@@ -1436,11 +1558,17 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                 .max_w(relative(1.0))
                 .flex_row()
                 .flex_wrap()
+                .items_center()
                 .gap(px(4.0))
                 .role(AccessibilityRole::Group)
                 .label("分页编码")
-                .child(codec("UTF-8", Encoding::Utf8))
+                .child(
+                    text("编码")
+                        .text_size(px(font_size("meta")))
+                        .text_color(description),
+                )
                 .child(codec("GB18030", Encoding::Gb18030WebEncodingRs0844))
+                .child(codec("UTF-8", Encoding::Utf8))
                 .child(codec("UTF-16 LE", Encoding::Utf16Le))
                 .child(codec("UTF-16 BE", Encoding::Utf16Be)),
         );
@@ -1483,7 +1611,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                         .min_w(px(0.0))
                         .px(px(12.0))
                         .py(px(7.0))
-                        .gap(px(5.0))
+                        .gap(px(7.0))
                         .child(
                             // An explicit group keeps the inspector text and its controls separately readable.
                             view()
@@ -1493,8 +1621,8 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                                 .label(inspector_label)
                                 .rounded(px(12.0))
                                 .px(|| px(13.0 + border_width().0))
-                                .py(|| px(8.0 + border_width().0))
-                                .gap(px(5.0))
+                                .py(|| px(13.0 + border_width().0))
+                                .gap(px(10.0))
                                 .child(local_glass_surface(px(12.0)))
                                 .child(heading)
                                 .child(when(
@@ -1536,6 +1664,11 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
         )
         .child(dynamic(move || {
             let page = file.page.get()?;
+            let mut classes = nsh_base::editor::EditorClasses::default();
+            classes.gutter = Some("pl-[1px] pr-0".into());
+            classes.line_number = Some("text-(--muted-readable)".into());
+            classes.active_line_number = Some("text-(--iris) font-semibold".into());
+            classes.active_line = Some("bg-(--iris) opacity-10".into());
             Some(
                 nsh_base::editor::editor()
                     .element_ref(&body)
@@ -1544,6 +1677,11 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     .read_only(true)
                     // Byte seeks do not resolve a global line number.
                     .line_numbers(true)
+                    .line_number_padding(4u32)
+                    .fold_marker_width(Some(px(12.0)))
+                    .font_size(px(14.0))
+                    .line_height(px(24.0))
+                    .classes(classes)
                     .accessibility_label("只读分页正文，行号从当前页开始")
                     .soft_wrap(false)
                     .on_focus(move |_: &()| focus.set(false))
@@ -1558,6 +1696,26 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_caption_distinguishes_the_first_page_from_byte_position_estimates() {
+        let nominal = PAGE_BYTES as u64;
+        let mut page = VisiblePage {
+            data: Page {
+                text: String::new(),
+                start: 3,
+                end: nominal + 3,
+            },
+            encoding: Encoding::Utf8,
+            first: 3,
+        };
+        let total = 3072 * nominal + page.first;
+        assert_eq!(page_position(&page, total), "第 1 / 约 3,072 页");
+
+        page.data.start = 1075 * nominal + page.first + 7;
+        page.data.end = page.data.start + nominal - 1;
+        assert_eq!(page_position(&page, total), "约第 1,076 / 3,072 页");
+    }
 
     #[test]
     fn determinate_progress_describes_only_a_valid_read_for_this_source() {

@@ -17,6 +17,8 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
         move || {
             let s = s.clone();
             let doc = doc.clone();
+            let mode_doc = doc.clone();
+            let zen = s.zen;
             bindings(&s);
             let observer = s.clone();
             let rich_doc = doc.clone();
@@ -45,6 +47,8 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         return;
                     }
                     let current = st.current_mark.borrow().clone();
+                    let outline = current_color("apricot");
+                    let point_outline = outline.opacity(0.72);
                     let mut marks = Vec::new();
                     let mut points = Vec::new();
                     for range in st
@@ -55,7 +59,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .chain(current.iter())
                     {
                         if !range.is_empty() {
-                            let style = highlight_class(Some(range) == current.as_ref(), dark());
+                            let style = highlight_class(Some(range) == current.as_ref());
                             marks.push(Decoration::inline(
                                 range.start,
                                 range.end,
@@ -64,12 +68,12 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                     .collect(),
                             ));
                         } else if Some(range) != current.as_ref() {
-                            points.push((range.start, outline_color(false, dark())));
+                            points.push((range.start, point_outline));
                         }
                     }
                     api.set_external_decorations_with_outline(
                         marks,
-                        current.map(|r| (r, outline_color(true, dark()))),
+                        current.map(|r| (r, outline)),
                         points,
                     );
                 }
@@ -90,20 +94,9 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
             let close = s.clone();
             let all = s.clone();
             let r_actions = s.clone();
-            let scoped = st.scoped;
-            let case = st.case;
-            let word = st.word;
-            let regex = st.regex;
+            let scope = s.clone();
             let compact = signal(false);
-            let scope = computed(move || {
-                if scoped.get() {
-                    "选区"
-                } else if doc.displayed_rich() {
-                    "正文"
-                } else {
-                    "源码"
-                }
-            });
+            let nav_width = move || px(if compact.get() { 22.0 } else { 27.0 });
             let glyph = move || {
                 if mode.get() == "replace" {
                     "⌄"
@@ -119,9 +112,10 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 .flex_grow(1.0)
                 .max_w(relative(1.0))
                 .min_w(px(0.0))
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(
                     action("显示或收起替换")
+                        .h(px(22.0))
                         .child(text(glyph))
                         .on_press(move |_: &()| {
                             if expand.panel.get() == "replace" {
@@ -138,14 +132,13 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .items_center()
                         .flex_1()
                         .min_w(px(0.0))
-                        .gap(px(3.0))
+                        .gap(px(4.0))
                         .px(px(5.0))
-                        .py(px(1.0))
                         .bg(|| color("paper"))
                         .border(border_width)
                         .border_color(divider)
                         .rounded(px(7.0))
-                        .focus_within(|style| style.border_color(|| color("iris")))
+                        .focus_within(field_focus)
                         .child(
                             input()
                                 .element_ref(&input_ref)
@@ -153,11 +146,11 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                 .label("查找文字")
                                 .placeholder("查找文字")
                                 .placeholder_color(secondary_foreground)
-                                .basis(px(72.0))
+                                .basis(px(66.0))
                                 .max_w(relative(1.0))
                                 .flex_grow(1.0)
                                 .min_w(px(0.0))
-                                .h(px(25.0))
+                                .h(px(27.0))
                                 .px(px(2.0))
                                 .text_color(foreground)
                                 .text_size(px(font_size("label")))
@@ -179,6 +172,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                             text(move || match_count(&status.get()))
                                 .min_w(px(0.0))
                                 .max_w(relative(1.0))
+                                .px(px(2.0))
                                 .text_size(px(11.0))
                                 .tabular_nums()
                                 .app_class("font-semibold")
@@ -199,21 +193,25 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
             let navigation = button_group()
                 .child(
                     action("选中全部匹配")
+                        .w(nav_width)
                         .child(text("≣"))
                         .on_press(move |_: &()| select_all(&all)),
                 )
                 .child(
                     action("上一个")
+                        .w(nav_width)
                         .child(text("↑"))
                         .on_press(move |_: &()| navigate(&prev, true)),
                 )
                 .child(
                     action("下一个")
+                        .w(nav_width)
                         .child(text("↓"))
                         .on_press(move |_: &()| navigate(&next, false)),
                 )
                 .child(
                     action("关闭文内查找")
+                        .w(nav_width)
                         .child(text("×"))
                         .on_press(move |_: &()| close.close_panel()),
                 );
@@ -222,15 +220,17 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(6.0))
                 .child(field)
                 .child(navigation);
             let controls = view()
                 .relative()
                 .w(px(metric("findWidth")))
                 .max_w(relative(1.0))
+                .role(AccessibilityRole::Group)
+                .label("文内查找")
                 .px(px(10.0))
-                .py(px(8.0))
+                .py(px(9.0))
                 .gap(px(7.0))
                 .on_layout(move |bounds: &Bounds<Points>| {
                     let next = bounds.size.width.0 < 330.0;
@@ -251,7 +251,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
-                            .pl(move || px(if compact.get() { 0.0 } else { 26.0 }))
+                            .pl(move || px(if compact.get() { 0.0 } else { 28.0 }))
                             .child(
                                 input()
                                     .label("替换为")
@@ -266,7 +266,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                     .border(border_width)
                                     .border_color(divider)
                                     .rounded(px(7.0))
-                                    .focus(|style| style.border_color(|| color("iris")))
+                                    .focus(field_focus)
                                     .placeholder_color(secondary_foreground)
                                     .text_color(foreground)
                                     .text_size(px(font_size("label")))
@@ -289,10 +289,12 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                             )
                             .child(replace_button(
                                 "替换当前",
+                                "替换",
                                 s.clone(),
                                 "texzi.find.replaceOne",
                             ))
                             .child(replace_button(
+                                "全部替换",
                                 "全部替换",
                                 s.clone(),
                                 "texzi.find.replaceAll",
@@ -306,26 +308,14 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .justify_between()
                         .flex_wrap()
                         .gap(px(4.0))
-                        .pl(move || px(if compact.get() { 0.0 } else { 26.0 }))
+                        .pl(move || px(if compact.get() { 0.0 } else { 28.0 }))
+                        .pr(px(4.0))
                         .text_color(crate::origami::local_glass_description("muted-readable"))
                         .text_size(px(11.0))
                         .child(
-                            text(move || {
-                                let pattern = match (regex.get(), word.get()) {
-                                    (true, true) => "正则表达式 · 整词",
-                                    (true, false) => "正则表达式",
-                                    (false, true) => "普通文字 · 整词",
-                                    (false, false) => "普通文字",
-                                };
-                                let casing = if case.get() {
-                                    "区分大小写"
-                                } else {
-                                    "不区分大小写"
-                                };
-                                format!("范围：{} · {pattern} · {casing}", scope.get())
-                            })
-                            .min_w(px(0.0))
-                            .max_w(relative(1.0)),
+                            text(move || format!("范围：{}", scope.find_panel.scope_summary(&doc)))
+                                .min_w(px(0.0))
+                                .max_w(relative(1.0)),
                         )
                         .child(text("Enter 下一处").flex_shrink_0()),
                 )
@@ -339,8 +329,14 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 ));
             view()
                 .absolute()
-                .top(px(40.0))
-                .left(px(8.0))
+                .top(move || {
+                    px(if !zen.get() && can_show_mode_button(&mode_doc) {
+                        MODE_CONTROLS_TOP + mode_capsule_height() + 6.0
+                    } else {
+                        40.0
+                    })
+                })
+                .left(px(metric("findInset")))
                 .right(px(metric("findInset")))
                 .items_end()
                 .z_index(3)
@@ -349,6 +345,14 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
         },
     )
 }
+
+fn field_focus<S: Styled>(style: S) -> S {
+    style
+        .border_color(|| color("iris"))
+        .outline(px(2.5))
+        .outline_color(|| color("iris-soft"))
+}
+
 fn result_count(status: &str) -> Option<(&str, &str, bool)> {
     let (scope, rest) = status.split_once(" · ")?;
     if !matches!(scope, "正文" | "源码" | "选区") {
@@ -384,15 +388,20 @@ fn match_count(status: &str) -> String {
     }
 }
 
-fn replace_button(label: &'static str, s: Rc<Shell>, id: &'static str) -> impl IntoElement {
+fn replace_button(
+    label: &'static str,
+    caption: &'static str,
+    s: Rc<Shell>,
+    id: &'static str,
+) -> impl IntoElement {
     let shell = s.clone();
     let disabled = computed(move || shell.find_panel.is_replace_blocked());
     let primary = id == "texzi.find.replaceAll";
     nsh_base::button()
         .accessibility_label(label)
         .disabled(move || disabled.get())
-        .h(px(28.0))
-        .px(px(8.0))
+        .h(px(27.0))
+        .px(px(9.0))
         .flex_shrink_0()
         .items_center()
         .justify_center()
@@ -435,7 +444,7 @@ fn replace_button(label: &'static str, s: Rc<Shell>, id: &'static str) -> impl I
         .app_class(
             "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
         )
-        .child(text(label).text_size(px(11.5)))
+        .child(text(caption).text_size(px(11.5)))
         .on_press(move |_: &()| s.run(id))
 }
 
@@ -443,11 +452,11 @@ fn action(label: &'static str) -> nsh_base::ButtonElement {
     nsh_base::button()
         .accessibility_label(label)
         .w(px(22.0))
-        .h(px(26.0))
+        .h(px(27.0))
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .rounded(px(5.0))
+        .rounded(px(7.0))
         .app_class(CONTROL_STATES)
 }
 
@@ -472,8 +481,9 @@ fn toggle(
             22.0
         }))
         .h(px(19.0))
+        .rounded(px(5.0))
         .border(border_width)
-        .border_color(move || color(if flag.get() { "iris" } else { "seam-strong" }))
+        .border_color(move || color(if flag.get() { "iris-border" } else { "seam" }))
         .selected(move || flag.get())
         .disabled(move || which == Toggle::Selection && !flag.get() && !available.get())
         .accessibility_hint(if which == Toggle::Selection {
@@ -482,11 +492,11 @@ fn toggle(
             name
         })
         .bg(move || {
-            color(if flag.get() {
-                "pill-active"
+            if flag.get() {
+                color("pill-active")
             } else {
-                "paper-subtle"
-            })
+                AdaptiveColor::TRANSPARENT
+            }
         })
         .text_color(move || {
             color(
@@ -638,22 +648,12 @@ pub(super) fn request_marks(s: &Rc<Shell>, doc: &Rc<Document>, immediate: bool) 
         )
     });
 }
-fn highlight_class(current: bool, dark: bool) -> &'static str {
-    match (current, dark) {
-        (true, true) => "bg-[#955239] text-[#ffffff]",
-        (true, false) => "bg-[#eaa077] text-[#25160e]",
-        (false, true) => "bg-[#5b432f] text-[#fff0d8]",
-        (false, false) => "bg-[#ffdeb9] text-[#332313]",
+fn highlight_class(current: bool) -> &'static str {
+    if current {
+        "bg-(--apricot-soft) underline decoration-(--apricot) decoration-2"
+    } else {
+        "bg-(--apricot-soft) underline decoration-(--apricot) decoration-1"
     }
-}
-fn outline_color(current: bool, dark: bool) -> Hsla {
-    let rgb_code = match (current, dark) {
-        (true, false) => 0xe07a48,
-        (true, true) => 0xf6b28e,
-        (false, false) => 0xecc5a4,
-        (false, true) => 0x82634e,
-    };
-    rgb(rgb_code).into()
 }
 pub(super) fn note_present(s: &Shell, doc: &Rc<Document>) {
     let st = &s.find_panel;
@@ -705,6 +705,8 @@ pub(in crate::app_shell) fn source_marks(s: &Shell, doc: &Rc<Document>) -> Vec<E
     let rope = snapshot.body.source();
     let current = st.current_mark.borrow();
     let ranges = st.visible.borrow();
+    let outline = current_color("apricot");
+    let point_outline = outline.opacity(0.72);
     ranges
         .iter()
         .filter(|r| Some(*r) != current.as_ref())
@@ -716,10 +718,10 @@ pub(in crate::app_shell) fn source_marks(s: &Shell, doc: &Rc<Document>) -> Vec<E
             let to = position(rope, r.end);
             d.range = EditorRange::new(from, to);
             if !r.is_empty() {
-                d.class = Some(highlight_class(is_current, dark()).into());
+                d.class = Some(highlight_class(is_current).into());
             }
             if is_current || r.is_empty() {
-                d.outline_color = Some(outline_color(is_current, dark()));
+                d.outline_color = Some(if is_current { outline } else { point_outline });
             }
             d
         })

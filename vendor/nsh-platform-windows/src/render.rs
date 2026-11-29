@@ -2780,6 +2780,14 @@ mod tests {
                 let tint = &style.view.effects.as_ref().unwrap().background_images[0];
                 [tint.clone(), tint.clone()]
             });
+        static SHADOWS: std::sync::LazyLock<[Vec<BoxShadow>; 2]> = std::sync::LazyLock::new(|| {
+            let ring = BoxShadow {
+                spread: Points(6.0),
+                color: Color(0x11aa33ff),
+                ..BoxShadow::default()
+            };
+            [vec![ring], vec![ring]]
+        });
         let _release_graphics = ReleaseTestGraphics;
         let Ok(gfx) = gfx::get() else {
             return;
@@ -2820,14 +2828,18 @@ mod tests {
                 tint: &TINT,
                 glass_border: Points(1.0),
                 glass_edge: [Color(0x556677ff), Color(0xbdd3e7ff)],
+                glass_shadows: &SHADOWS,
             });
         }
         let into = target(&gfx, size);
         let pixel = |x, y| ((y * size.0 + x) * 4) as usize;
         let center = pixel(200, 145);
+        let ring = pixel(147, 145);
+        assert_eq!(crate::decor::outset(&card.state()), 6.0);
         draw_into(&surface, &gfx, &into, 1.0, true, None, None, None).unwrap();
         let image = read(&gfx, &into, size);
         assert_eq!(&image[center..center + 4], &[0x44, 0x33, 0x22, 0xff]);
+        assert_eq!(&image[ring..ring + 4], &[0x22, 0x44, 0xcc, 0xff]);
 
         if gfx
             .local_glass
@@ -2847,6 +2859,7 @@ mod tests {
             .unwrap();
             let image = read(&gfx, &into, size);
             assert_ne!(&image[center..center + 4], &[0x44, 0x33, 0x22, 0xff]);
+            assert_eq!(&image[ring..ring + 4], &[0x33, 0xaa, 0x11, 0xff]);
 
             // A visible part of a clipped card still paints its solid face.
             card.state_mut().frame = rect(-20.0, 45.0, 100.0, 100.0);

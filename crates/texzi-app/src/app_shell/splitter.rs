@@ -278,10 +278,10 @@ fn handle(separator: Rc<Separator>) -> View {
     let grip = view()
         .pointer_events(PointerEvents::None)
         .rounded(px(2.0))
-        .bg(|| color("ink-2"))
+        .bg(|| color("ink-4"))
         .map(|v| match axis {
-            Axis::Horizontal => v.w(px(2.0)).h(px(24.0)).max_h(relative(0.5)),
-            Axis::Vertical => v.h(px(2.0)).w(px(24.0)).max_w(relative(0.5)),
+            Axis::Horizontal => v.w(px(2.0)).h(px(36.0)).max_h(relative(0.5)),
+            Axis::Vertical => v.h(px(2.0)).w(px(36.0)).max_w(relative(0.5)),
         });
     let marker = view()
         // Keep preview updates out of the editor panes' flex layout.

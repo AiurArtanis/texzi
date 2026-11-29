@@ -75,6 +75,7 @@ mod window;
 mod window_close;
 mod window_state;
 
+pub use crate::chrome::{TextMenuTarget, finish_text_menu, focused_text_menu_target};
 pub use crate::decor::local_glass::{
     LocalGlassStyle, refresh_local_glass_pressure, set_local_glass,
 };
@@ -84,6 +85,7 @@ pub use crate::system::{
     RecoveredDraftChoice, RecoveredDraftDetails, show_recovered_draft_dialog,
     show_recovered_draft_dialog_with_details,
 };
+pub use crate::window::app_window_has_transparent_composition;
 pub use nsh_core::{
     Cursor, file_type,
     platform::{Appearance, Locale},

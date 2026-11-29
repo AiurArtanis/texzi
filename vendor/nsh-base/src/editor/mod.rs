@@ -104,6 +104,9 @@ pub struct EditorProps {
     /// The gutter's line numbers (default true).
     #[prop(default = true)]
     pub line_numbers: Prop<bool>,
+    /// Minimum digits shown in each gutter line number, padded with zeroes.
+    #[prop(default)]
+    pub line_number_padding: Prop<u32>,
     /// Long lines wrap at the editor's width, rather than scrolling
     /// sideways.
     #[prop(default)]
@@ -117,6 +120,9 @@ pub struct EditorProps {
     /// (default true).
     #[prop(default = true)]
     pub folding: Prop<bool>,
+    /// Width of the fold marker column. Defaults to one line height.
+    #[prop(default)]
+    pub fold_marker_width: Prop<Option<Points>>,
     /// Brackets and quotes close as they are typed (default true).
     #[prop(default = true)]
     pub auto_close: Prop<bool>,

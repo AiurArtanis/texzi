@@ -22,7 +22,7 @@
 
 mod cache;
 pub(crate) mod frozen_modal;
-mod gradient;
+pub(crate) mod gradient;
 pub(crate) mod layer;
 pub(crate) mod local_glass;
 
@@ -35,7 +35,7 @@ pub(crate) fn begin_frame() -> cache::FrameGuard {
 
 use std::{cell::RefCell, hash::Hasher};
 
-use nsh_core::{BorderStyle, Borders, Bounds, Color, Outline, Points, geometry::Edges};
+use nsh_core::{BorderStyle, Borders, Bounds, BoxShadow, Color, Outline, Points, geometry::Edges};
 use rustc_hash::FxHasher;
 use windows::{
     Win32::Graphics::{
@@ -126,7 +126,17 @@ pub(crate) fn outset(state: &ViewState) -> f32 {
         o = o.max((outline.offset + outline.width).0);
     }
     if let Some(e) = &state.style.effects {
-        for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
+        let live_shadows = state
+            .local_glass
+            .filter(|_| !e.backdrop_filters.is_empty())
+            .into_iter()
+            .flat_map(|glass| glass.glass_shadows.iter().flatten());
+        for b in e
+            .box_shadows
+            .iter()
+            .chain(live_shadows)
+            .filter(|b| !b.inset && b.is_visible())
+        {
             o = o.max(
                 b.offset_x.0.abs().max(b.offset_y.0.abs()) + b.spread.0 + 1.5 * b.blur.0.max(0.0),
             );
@@ -317,24 +327,24 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState, glass: boo
     }
     let radii = state.radii();
     let effects = state.style.effects.as_deref();
-
-    if let Some(e) = effects {
-        // CSS lists the top layer first.
-        for b in e.box_shadows.iter().rev() {
-            if !b.inset && b.is_visible() {
-                #[cfg(test)]
-                probe::count(state.id, |counts| counts.shadows += 1);
-                let spec = ShadowSpec {
-                    dx: b.offset_x.0,
-                    dy: b.offset_y.0,
-                    spread: b.spread.0,
-                    blur: b.blur.0.max(0.0),
-                    color: b.color,
-                    cut: true,
-                };
-                outer_shadow(cx, w, h, radii, &spec);
-            }
-        }
+    let local_glass = state.local_glass.filter(|_| glass);
+    let shadows = match local_glass {
+        Some(style) => style.glass_shadows[usize::from(cx.dark)].as_slice(),
+        None => effects.map_or(&[][..], |effect| effect.box_shadows.as_slice()),
+    };
+    // CSS lists the top layer first.
+    for b in shadows.iter().rev().filter(|b| !b.inset && b.is_visible()) {
+        #[cfg(test)]
+        probe::count(state.id, |counts| counts.shadows += 1);
+        let spec = ShadowSpec {
+            dx: b.offset_x.0,
+            dy: b.offset_y.0,
+            spread: b.spread.0,
+            blur: b.blur.0.max(0.0),
+            color: b.color,
+            cut: true,
+        };
+        outer_shadow(cx, w, h, radii, &spec);
     }
 
     let bg = if glass {
@@ -381,21 +391,20 @@ pub(crate) fn draw_background(cx: &mut DrawCx<'_>, state: &ViewState, glass: boo
         }
     }
 
-    if let Some(e) = effects {
-        let widths = state.style.borders.widths.to_array().map(|w| w.0);
-        for b in e.box_shadows.iter().rev() {
-            if b.inset && b.is_visible() {
-                let spec = ShadowSpec {
-                    dx: b.offset_x.0,
-                    dy: b.offset_y.0,
-                    spread: b.spread.0,
-                    blur: b.blur.0.max(0.0),
-                    color: b.color,
-                    cut: true,
-                };
-                inset_shadow(cx, w, h, radii, widths, &spec);
-            }
-        }
+    let widths = local_glass.map_or_else(
+        || state.style.borders.widths.to_array().map(|w| w.0),
+        |style| [style.glass_border.0; 4],
+    );
+    for b in shadows.iter().rev().filter(|b| b.inset && b.is_visible()) {
+        let spec = ShadowSpec {
+            dx: b.offset_x.0,
+            dy: b.offset_y.0,
+            spread: b.spread.0,
+            blur: b.blur.0.max(0.0),
+            color: b.color,
+            cut: true,
+        };
+        inset_shadow(cx, w, h, radii, widths, &spec);
     }
 }
 
@@ -597,6 +606,36 @@ fn bake_scale(r: Bounds<Points>, scale: f32) -> f32 {
     scale
         .min(MAX_BAKE / r.size.width.0.max(1.0))
         .min(MAX_BAKE / r.size.height.0.max(1.0))
+}
+
+/// Draws a hosted card's outer shadow in its parent's coordinates.
+pub(crate) fn draw_rounded_box_shadow(
+    cx: &mut DrawCx<'_>,
+    bounds: Bounds<Points>,
+    radius: f32,
+    layer: &BoxShadow,
+) {
+    let world = cx.transform;
+    cx.set_transform(
+        Mat4::new()
+            .translate(bounds.origin.x.0, bounds.origin.y.0)
+            .then(&world),
+    );
+    outer_shadow(
+        cx,
+        bounds.size.width.0,
+        bounds.size.height.0,
+        [radius; 4],
+        &ShadowSpec {
+            dx: layer.offset_x.0,
+            dy: layer.offset_y.0,
+            spread: layer.spread.0,
+            blur: layer.blur.0.max(0.0),
+            color: layer.color,
+            cut: true,
+        },
+    );
+    cx.set_transform(world);
 }
 
 /// Draws an outer shadow of the `w` x `h` box with `radii`.

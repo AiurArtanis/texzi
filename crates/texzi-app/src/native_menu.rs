@@ -35,7 +35,7 @@ pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
 ];
 pub(super) const MENU_KEY: &str = "f10";
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuGroup {
     File,
     Edit,
@@ -179,7 +179,7 @@ fn key(text: &str) -> Option<String> {
         .then(|| text.to_ascii_lowercase().replace("ctrl", "mod"))
 }
 
-fn displayed_key(command: &Command) -> Option<&str> {
+pub(super) fn displayed_key(command: &Command) -> Option<&str> {
     match command.id.as_str() {
         "texzi.sidebar.toggle" => Some("Ctrl+K Ctrl+B"),
         "texzi.group.focusIndex" => Some("Ctrl+1 / Ctrl+2"),

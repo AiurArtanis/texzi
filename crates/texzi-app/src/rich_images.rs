@@ -1,11 +1,13 @@
 //! Application-owned image presentation. Loading/selection is local viewing
 //! state; document image attributes remain untouched in the shared Store.
+use crate::origami::{border_width, color, font_size};
 use nsh_base::rich_editor::{
     model::Node,
     state::NodeSelection,
-    view::{EditorSession, NodeView, NodeViewCx},
+    view::{EditorSession, NodeView, NodeViewCx, RichEditorClasses},
 };
 use nsh_core::prelude::*;
+use nsh_core::{AccessibilityRole, EllipsizeMode};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -147,6 +149,23 @@ impl NodeView for ImageNodeView {
         let size = signal((240.0, 160.0));
         let source = display.resolved.clone();
         let accessible = display.alt.clone();
+        let selected = cx.selected();
+        let shares_paragraph_card = cx.pos().is_some_and(|position| {
+            let state = cx.session.state();
+            state.doc().resolve(position).is_ok_and(|resolved| {
+                resolved.index(resolved.depth) == 0
+                    && RichEditorClasses::is_image_paragraph(resolved.parent())
+            })
+        });
+        let thumbnail_only =
+            move || shares_paragraph_card && !selected.get() && notice.with(String::is_empty);
+        let address = if display.original.is_empty() {
+            "（无地址）"
+        } else {
+            &display.original
+        };
+        let caption = format!("{} · {address}", display.alt);
+        let edit_label = format!("选择图片以编辑属性：{caption}");
         let can_load = display.resolved.is_some();
         let get_pos = cx.get_pos();
         let session = cx.session.clone();
@@ -156,65 +175,89 @@ impl NodeView for ImageNodeView {
             "重试加载"
         };
         view()
-            .w(px(320.0))
+            .w(move || px(if thumbnail_only() { 32.0 } else { 340.0 }))
             .max_w(relative(1.0))
-            .min_h(px(76.0))
-            .p(px(8.0))
-            .gap(px(6.0))
-            .bg(crate::app_shell::background)
-            .text_color(crate::app_shell::foreground)
-            .child(text(format!("图片 · {}", display.alt)))
-            .child(text(format!(
-                "地址：{}",
-                if display.original.is_empty() {
-                    "（空）"
+            .mb(px(if shares_paragraph_card { 0.0 } else { 16.0 }))
+            .p(px(1.0))
+            .gap(px(2.0))
+            .rounded(px(9.0))
+            .bg(move || {
+                if thumbnail_only() {
+                    rgba(0).into()
                 } else {
-                    &display.original
+                    color("paper-subtle")
                 }
-            )))
-            .child(dynamic(move || {
-                if !requested.get() {
-                    return None;
+            })
+            .border(border_width)
+            .border_color(move || {
+                if thumbnail_only() {
+                    return rgba(0).into();
                 }
-                let src = source.clone()?;
-                let alt = accessible.clone();
-                let key = generation.get();
-                Some(
-                    image(src)
-                        .key(format!("preview-{key}"))
-                        .object_fit(ResizeMode::Contain)
-                        .label(alt)
-                        .w(move || px(size.get().0))
-                        .h(move || px(size.get().1))
-                        .on_load(move |actual: &Size<DevicePixels>| {
-                            size.set(preview_size(actual.width.0 as f32, actual.height.0 as f32));
-                            failed.set(false);
-                            notice.set(String::new());
-                        })
-                        .on_error(move |error: &str| {
-                            failed.set(true);
-                            notice.set(format!("图片暂不能显示：{error}"));
-                        })
-                        .into_element(),
-                )
-            }))
-            .child(text(move || notice.get()))
-            .child(when(
-                move || can_load && (!requested.get() || failed.get()),
-                move || {
-                    nsh_base::button()
-                        .child(text(load_label))
-                        .on_press(move |_: &()| {
-                            failed.set(false);
-                            notice.set("正在加载图片…".into());
-                            generation.update(|v| *v += 1);
-                            requested.set(true);
-                        })
-                },
-            ))
+                color(if selected.get() {
+                    "active-paper-edge"
+                } else {
+                    "chrome-edge"
+                })
+            })
             .child(
-                nsh_base::button()
-                    .child(text("选择图片以编辑属性"))
+                view()
+                    .min_h(move || px(if thumbnail_only() { 28.0 } else { 42.0 }))
+                    .min_w(px(0.0))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(move || px(if thumbnail_only() { 0.0 } else { 10.0 }))
+                    .py(move || px(if thumbnail_only() { 0.0 } else { 6.0 }))
+                    .rounded(px(7.0))
+                    .focusable(true)
+                    .role(AccessibilityRole::Button)
+                    .label(edit_label)
+                    .app_class(crate::origami::CONTROL_STATES)
+                    .child(dynamic(move || {
+                        if !requested.get() || failed.get() {
+                            return None;
+                        }
+                        let src = source.clone()?;
+                        let alt = accessible.clone();
+                        let key = generation.get();
+                        Some(
+                            image(src)
+                                .key(format!("preview-{key}"))
+                                .object_fit(ResizeMode::Contain)
+                                .label(alt)
+                                .w(move || px(if selected.get() { size.get().0 } else { 28.0 }))
+                                .h(move || px(if selected.get() { size.get().1 } else { 28.0 }))
+                                .max_w(relative(1.0))
+                                .flex_shrink_0()
+                                .rounded(px(6.0))
+                                .on_load(move |actual: &Size<DevicePixels>| {
+                                    size.set(preview_size(
+                                        actual.width.0 as f32,
+                                        actual.height.0 as f32,
+                                    ));
+                                    failed.set(false);
+                                    notice.set(String::new());
+                                })
+                                .on_error(move |error: &str| {
+                                    failed.set(true);
+                                    notice.set(format!("图片暂不能显示：{error}"));
+                                })
+                                .into_element(),
+                        )
+                    }))
+                    .child(when(
+                        move || !thumbnail_only(),
+                        move || {
+                            text(caption.clone())
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Middle)
+                                .text_size(px(font_size("label")))
+                                .text_color(|| color("muted-readable"))
+                        },
+                    ))
                     .on_press(move |_: &()| {
                         let result = get_pos()
                             .ok_or_else(|| "图片位置已变化，请重新选择".to_owned())
@@ -224,6 +267,32 @@ impl NodeView for ImageNodeView {
                         }
                     }),
             )
+            .child(when(
+                move || notice.with(|message| !message.is_empty()),
+                move || {
+                    text(move || notice.get())
+                        .px(px(10.0))
+                        .pb(px(4.0))
+                        .text_size(px(font_size("meta")))
+                        .text_color(|| color("muted-readable"))
+                },
+            ))
+            .child(when(
+                move || can_load && (!requested.get() || failed.get()),
+                move || {
+                    nsh_base::button()
+                        .self_start()
+                        .mx(px(8.0))
+                        .mb(px(4.0))
+                        .child(text(load_label))
+                        .on_press(move |_: &()| {
+                            failed.set(false);
+                            notice.set("正在加载图片…".into());
+                            generation.update(|v| *v += 1);
+                            requested.set(true);
+                        })
+                },
+            ))
             .into_element()
     }
 }

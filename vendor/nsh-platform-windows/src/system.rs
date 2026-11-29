@@ -78,14 +78,15 @@ use std::{
     cell::{Cell, RefCell},
     future::Future,
     rc::Rc,
+    sync::LazyLock,
 };
 
 use nsh_base::{AlertDialogOptions, AlertDialogPresentation};
 use nsh_core::{
-    Bounds, Color, Command, Dialog, DialogButton, DialogButtonStyle, EventKind, EventPayload,
-    NodeId, PayloadValue, Points, ROOT_ID,
+    Bounds, BoxShadow, Color, ColorStop, Command, Dialog, DialogButton, DialogButtonStyle,
+    EventKind, EventPayload, Gradient, GradientKind, NodeId, PayloadValue, Points, ROOT_ID,
     element::{ElementRef, run_on_main_thread},
-    geometry::px,
+    geometry::{deg, percentage, px},
     platform::{Appearance, clipboard},
 };
 use nsh_engine::{
@@ -102,12 +103,15 @@ use windows::{
             LOCALE_IREADINGLAYOUT, LOCALE_STIMEFORMAT, MUI_LANGUAGE_NAME,
         },
         Graphics::{
-            Direct2D::{D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ROUNDED_RECT},
+            Direct2D::{
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+                ID2D1Brush,
+            },
             DirectWrite::{
                 DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_METRICS,
-                DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                 DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextLayout,
             },
             Gdi::{
@@ -144,7 +148,11 @@ use windows::{
 };
 
 use crate::{
-    decor::frozen_modal::FrozenModal,
+    decor::{
+        draw_rounded_box_shadow,
+        frozen_modal::FrozenModal,
+        gradient::{self, Paint},
+    },
     geom::{Mat4, rect},
     input::{Cursor, KeyEvent, PointerKind, WheelEvent},
     render::{DrawCx, rect_f},
@@ -1590,6 +1598,16 @@ impl Label {
         self
     }
 
+    fn with_line_spacing(self, spacing: f32, baseline: f32) -> Self {
+        // SAFETY: applies positive line metrics to this live DirectWrite layout.
+        unsafe {
+            let _ =
+                self.layout
+                    .SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, spacing, baseline);
+        }
+        self
+    }
+
     fn draw(&self, cx: &DrawCx<'_>, x: f32, y: f32, color: Color) {
         // SAFETY: a COM call between BeginDraw and EndDraw.
         unsafe {
@@ -1653,6 +1671,151 @@ fn draw_shadow(cx: &DrawCx<'_>, r: Bounds<Points>, radius: f32, dy: f32, alpha: 
             r.size.height.0 + 2.0 * grow,
         );
         fill_rounded(cx, shadow, radius + grow, with_alpha(Color::BLACK, a));
+    }
+}
+
+fn modal_gradient(angle: f32, stops: [(u32, f32); 3]) -> Gradient {
+    Gradient {
+        kind: GradientKind::Linear { angle: deg(angle) },
+        stops: stops
+            .into_iter()
+            .map(|(color, position)| ColorStop {
+                color: Color(color),
+                position: Some(percentage(position).into()),
+            })
+            .collect(),
+        repeating: false,
+    }
+}
+
+static RECOVERY_TINT: LazyLock<[Gradient; 2]> = LazyLock::new(|| {
+    [
+        modal_gradient(
+            145.0,
+            [(0xffff_ffb8, 0.0), (0xf8f9_ffa5, 0.54), (0xf1fb_f8b0, 1.0)],
+        ),
+        modal_gradient(
+            145.0,
+            [(0x2328_3ac7, 0.0), (0x181c_29b8, 0.56), (0x1524_25c2, 1.0)],
+        ),
+    ]
+});
+
+static RECOVERY_HIGHLIGHT: LazyLock<[Gradient; 2]> = LazyLock::new(|| {
+    [
+        modal_gradient(
+            145.0,
+            [(0xfff4_ecde, 0.0), (0xffff_ff82, 0.52), (0x7cd4_ba48, 1.0)],
+        ),
+        modal_gradient(
+            145.0,
+            [(0xfaca_a450, 0.0), (0xffff_ff1e, 0.52), (0x5ccb_b048, 1.0)],
+        ),
+    ]
+});
+
+static RECOVERY_RIBBON: LazyLock<Gradient> = LazyLock::new(|| {
+    modal_gradient(
+        118.0,
+        [(0xf6b2_8bff, 0.0), (0x8c82_f3ff, 0.48), (0x5ccb_b0ff, 1.0)],
+    )
+});
+
+fn modal_gradient_brush(
+    cx: &DrawCx<'_>,
+    bounds: Bounds<Points>,
+    material: &Gradient,
+) -> Option<ID2D1Brush> {
+    match gradient::paint(cx, material, bounds.size.width.0, bounds.size.height.0)? {
+        Paint::Brush(brush) => Some(brush),
+        Paint::Bitmap(_) => None,
+    }
+}
+
+/// Draws the prepared brush in the local geometry of its gradient.
+fn paint_modal_gradient(
+    cx: &mut DrawCx<'_>,
+    bounds: Bounds<Points>,
+    radius: f32,
+    brush: &ID2D1Brush,
+    line_width: Option<f32>,
+) {
+    let (w, h) = (bounds.size.width.0, bounds.size.height.0);
+    let world = cx.transform;
+    cx.set_transform(
+        Mat4::new()
+            .translate(bounds.origin.x.0, bounds.origin.y.0)
+            .then(&world),
+    );
+    // SAFETY: the shared brush was made on the same live Direct2D context.
+    unsafe {
+        if let Some(line_width) = line_width {
+            let inset = line_width / 2.0;
+            let local = rect(inset, inset, w - line_width, h - line_width);
+            cx.dc.DrawRoundedRectangle(
+                &rounded(local, (radius - inset).max(0.0)),
+                brush,
+                line_width,
+                None,
+            );
+        } else if radius > 0.0 {
+            cx.dc
+                .FillRoundedRectangle(&rounded(rect(0.0, 0.0, w, h), radius), brush);
+        } else {
+            cx.dc.FillRectangle(&rect_f(0.0, 0.0, w, h), brush);
+        }
+    }
+    cx.set_transform(world);
+}
+
+fn draw_recovery_shadow(cx: &mut DrawCx<'_>, bounds: Bounds<Points>, radius: f32) {
+    let layers = if cx.dark {
+        [
+            (28.0, 56.0, -10.0, 0x0000_00ad),
+            (8.0, 18.0, -4.0, 0x0000_0073),
+        ]
+    } else {
+        [
+            (24.0, 52.0, -12.0, 0x1c1a_4438),
+            (6.0, 14.0, -3.0, 0x1619_3017),
+        ]
+    };
+    for (dy, blur, spread, color) in layers {
+        draw_rounded_box_shadow(
+            cx,
+            bounds,
+            radius,
+            &BoxShadow {
+                offset_y: px(dy),
+                blur: px(blur),
+                spread: px(spread),
+                color: Color(color),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn draw_recovery_trim(cx: &mut DrawCx<'_>, card: Bounds<Points>, radius: f32) {
+    let (x, y, w, h) = (
+        card.origin.x.0,
+        card.origin.y.0,
+        card.size.width.0,
+        card.size.height.0,
+    );
+    if w <= 4.0 || h <= 4.0 {
+        return;
+    }
+    let highlight = &RECOVERY_HIGHLIGHT[usize::from(cx.dark)];
+    let inner = rect(x + 1.0, y + 1.0, w - 2.0, h - 2.0);
+    if let Some(brush) = modal_gradient_brush(cx, inner, highlight) {
+        paint_modal_gradient(cx, inner, radius - 1.0, &brush, Some(1.0));
+    }
+    let ribbon = rect(x, y, w, 3.0);
+    if let Some(brush) = modal_gradient_brush(cx, ribbon, &RECOVERY_RIBBON) {
+        cx.push_clip_rounded_shapes(card, [radius; 4]);
+        paint_modal_gradient(cx, ribbon, 0.0, &brush, None);
+        cx.pop();
     }
 }
 
@@ -1744,6 +1907,9 @@ impl Palette {
             return;
         }
         // Origami iris/on-primary, as used by the workbench.
+        if glass {
+            self.scrim = Color(0x0f12_1c47);
+        }
         (self.accent, self.accent_text) = if dark {
             (Color(0x9b92_ffff), Color(0x1719_27ff))
         } else {
@@ -1751,19 +1917,19 @@ impl Palette {
         };
         self.focus = self.accent;
         if dark {
-            self.card = Color(if glass { 0x2025_34dc } else { 0x1b20_2dff });
+            self.card = Color(0x1b20_2dff);
             self.text = Color(0xf0f3_faff);
             self.secondary = Color(0xb4bd_ccff);
-            self.stroke = Color(if glass { 0xb4bd_cc42 } else { 0xb4bd_ccff });
+            self.stroke = Color(if glass { 0x0000_0094 } else { 0xb4bd_ccff });
             self.button = Color(0x2e34_43ff);
             self.button_hover = Color(0x3d44_56ff);
             self.button_pressed = Color(0x282e_3cff);
             self.button_stroke = Color(0xc2cb_e049);
         } else {
-            self.card = Color(if glass { 0xf5f7_fce0 } else { 0xf5f7_fcff });
+            self.card = Color(0xf5f7_fcff);
             self.text = Color(0x181b_25ff);
-            self.secondary = Color(0x444a_5bff);
-            self.stroke = Color(if glass { 0x1a20_5228 } else { 0x5259_6bff });
+            self.secondary = Color(if glass { 0x3237_4aff } else { 0x444a_5bff });
+            self.stroke = Color(if glass { 0x1c20_3a1a } else { 0x5259_6bff });
             self.button = Color(0xfcfc_feff);
             self.button_hover = Color(0xf0ed_fbff);
             self.button_pressed = Color(0xe5e0_f7ff);
@@ -1915,6 +2081,7 @@ mod metrics {
     pub(super) const RECOVERED_ROW_INNER_MIN: f32 = 300.0;
     pub(super) const BADGE_PAD_X: f32 = 9.0;
     pub(super) const BADGE_PAD_Y: f32 = 3.0;
+    pub(super) const BADGE_MARK_RESERVE: f32 = 10.0;
     pub(super) const BADGE_GAP: f32 = 10.0;
     pub(super) const SUMMARY_GAP: f32 = 14.0;
     pub(super) const SUMMARY_PAD_X: f32 = 12.0;
@@ -2055,8 +2222,9 @@ fn layout_alert(
         0.0
     };
     let (badge_w, badge_h) = if details.badge {
-        let (w, h) = measure(Part::Badge, (inner - 2.0 * BADGE_PAD_X).max(0.0));
-        ((w + 2.0 * BADGE_PAD_X).min(inner), h + 2.0 * BADGE_PAD_Y)
+        let inset = 2.0 * BADGE_PAD_X + BADGE_MARK_RESERVE;
+        let (w, h) = measure(Part::Badge, (inner - inset).max(0.0));
+        ((w + inset).min(inner), h + 2.0 * BADGE_PAD_Y)
     } else {
         (0.0, 0.0)
     };
@@ -2494,7 +2662,7 @@ impl DialogItem {
         };
         if let (Some(l), Some(r)) = (&t.badge, geometry.badge) {
             l.fit(
-                r.size.width.0 - 2.0 * metrics::BADGE_PAD_X,
+                r.size.width.0 - 2.0 * metrics::BADGE_PAD_X - metrics::BADGE_MARK_RESERVE,
                 r.size.height.0 - 2.0 * metrics::BADGE_PAD_Y,
             );
         }
@@ -2700,12 +2868,22 @@ impl Hosted for DialogItem {
             .recovered
             .as_ref()
             .and_then(|draft| draft.appearance.get().contrast);
+        // A ready capture alone cannot support the glass frame. Resolve the
+        // tint first so a brush failure selects the entire opaque palette.
+        let tint = if let Some(recovered) = &self.recovered
+            && recovered.appearance.get().capture
+            && !cx.offscreen
+            && let [card] = g.cards.as_slice()
+        {
+            let material = &RECOVERY_TINT[usize::from(cx.dark)];
+            modal_gradient_brush(cx, *card, material)
+                .filter(|_| recovered.frozen.backdrop(cx, size, *card))
+        } else {
+            None
+        };
+        let glass = tint.is_some();
         let mut p = Palette::new(cx.dark);
-        let mut glass = false;
-        let radius = if let Some(recovered) = &self.recovered {
-            if let [card] = g.cards.as_slice() {
-                glass = recovered.frozen.backdrop(cx, size, *card);
-            }
+        let radius = if self.recovered.is_some() {
             p.recovered(cx.dark, contrast, glass);
             RECOVERED_RADIUS
         } else {
@@ -2724,14 +2902,9 @@ impl Hosted for DialogItem {
         if opacity < 1.0 {
             cx.push_opacity(opacity);
         }
-        // SAFETY: a COM call between BeginDraw and EndDraw.
-        unsafe {
-            cx.dc
-                .FillRectangle(&rect_f(0.0, 0.0, size.0, size.1), cx.solid(p.scrim))
-        };
         // Opening and closing scale the cards a little around their middle.
         let world = cx.transform;
-        if opacity < 1.0
+        let animated = if opacity < 1.0
             && let Some(first) = g.cards.first()
         {
             let last = g.cards.last().unwrap_or(first);
@@ -2740,22 +2913,51 @@ impl Hosted for DialogItem {
                 (first.origin.y.0 + last.origin.y.0 + last.size.height.0) / 2.0,
             );
             let s = 1.0 + 0.04 * (1.0 - opacity);
-            cx.set_transform(
+            Some(
                 Mat4::new()
                     .translate(mx, my)
                     .scale(s, s)
                     .translate(-mx, -my)
                     .then(&world),
-            );
+            )
+        } else {
+            None
+        };
+        // Both frozen images come from before the overlay. Shade them
+        // together so the translucent parts of a capture see one scrim.
+        if glass
+            && let Some(recovered) = &self.recovered
+            && let [card] = g.cards.as_slice()
+        {
+            if let Some(transform) = animated {
+                cx.set_transform(transform);
+            }
+            recovered.frozen.card(cx, *card, radius);
+            if animated.is_some() {
+                cx.set_transform(world);
+            }
+        }
+        // SAFETY: a COM call between BeginDraw and EndDraw.
+        unsafe {
+            cx.dc
+                .FillRectangle(&rect_f(0.0, 0.0, size.0, size.1), cx.solid(p.scrim))
+        };
+        if let Some(transform) = animated {
+            cx.set_transform(transform);
         }
         for card in &g.cards {
             if contrast.is_none() {
-                draw_shadow(cx, *card, radius, 8.0, if cx.dark { 0.6 } else { 0.25 });
+                if self.recovered.is_some() {
+                    draw_recovery_shadow(cx, *card, radius);
+                } else {
+                    draw_shadow(cx, *card, radius, 8.0, if cx.dark { 0.6 } else { 0.25 });
+                }
             }
-            if glass && let Some(recovered) = &self.recovered {
-                recovered.frozen.card(cx, *card, radius);
+            if let Some(brush) = &tint {
+                paint_modal_gradient(cx, *card, radius, brush, None);
+            } else {
+                fill_rounded(cx, *card, radius, p.card);
             }
-            fill_rounded(cx, *card, radius, p.card);
         }
         if self.recovered.is_none()
             && let (Some(footer), Some(card)) = (g.footer, g.cards.first())
@@ -2778,6 +2980,9 @@ impl Hosted for DialogItem {
         }
         for card in &g.cards {
             stroke_rounded(cx, *card, radius, p.stroke, border_width);
+            if glass {
+                draw_recovery_trim(cx, *card, radius);
+            }
         }
         if let Some(sep) = g.separator {
             // SAFETY: a COM call between BeginDraw and EndDraw.
@@ -2803,10 +3008,20 @@ impl Hosted for DialogItem {
         }
         let t = &self.texts;
         if let (Some(label), Some(r)) = (&t.badge, g.badge) {
-            let (fill, fg) = match contrast {
-                Some(contrast) => (contrast.window, contrast.text),
-                None if cx.dark => (Color(0xf5b1_8c26), Color(0xffc4_9aff)),
-                None => (Color(0xde76_4521), Color(0x8c43_1bff)),
+            let (fill, fg, edge, dot) = match contrast {
+                Some(contrast) => (contrast.window, contrast.text, contrast.text, contrast.text),
+                None if cx.dark => (
+                    Color(0xf5b1_8c26),
+                    Color(0xffc9_a5ff),
+                    Color(0xf5b1_8c57),
+                    Color(0xf5b1_8cff),
+                ),
+                None => (
+                    Color(0xf5dc_ca99),
+                    Color(0x843e_20ff),
+                    Color(0xde76_4552),
+                    Color(0xde76_45ff),
+                ),
             };
             let r = rect(
                 r.origin.x.0,
@@ -2814,14 +3029,32 @@ impl Hosted for DialogItem {
                 r.size.width.0,
                 r.size.height.0,
             );
-            let pill_radius = (r.size.height.0 * 0.5).min(12.0);
+            let pill_radius = 0.5 * r.size.height.0.min(r.size.width.0);
             fill_rounded(cx, r, pill_radius, fill);
-            if contrast.is_some() {
-                stroke_rounded(cx, r, pill_radius, fg, 1.5);
+            stroke_rounded(
+                cx,
+                r,
+                pill_radius,
+                edge,
+                if contrast.is_some() { 1.5 } else { 1.0 },
+            );
+            // SAFETY: a COM call between BeginDraw and EndDraw.
+            unsafe {
+                cx.dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: windows_numerics::Vector2 {
+                            X: r.origin.x.0 + BADGE_PAD_X + 2.0,
+                            Y: r.origin.y.0 + r.size.height.0 / 2.0,
+                        },
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    cx.solid(dot),
+                );
             }
             label.draw(
                 cx,
-                r.origin.x.0 + BADGE_PAD_X,
+                r.origin.x.0 + BADGE_PAD_X + BADGE_MARK_RESERVE,
                 r.origin.y.0 + BADGE_PAD_Y,
                 fg,
             );
@@ -2847,10 +3080,10 @@ impl Hosted for DialogItem {
             );
         }
         if let Some(r) = g.summary {
-            let paper = match contrast {
-                Some(contrast) => contrast.window,
-                None if cx.dark => Color(0x1619_23ff),
-                None => Color(0xfcfc_feff),
+            let (paper, edge, stats_ink) = match contrast {
+                Some(contrast) => (contrast.window, contrast.text, contrast.text),
+                None if cx.dark => (Color(0x1619_23ff), Color(0xffff_ff13), Color(0xa4ae_bfff)),
+                None => (Color(0xfcfc_feff), Color(0x1a20_3410), Color(0x6873_87ff)),
             };
             let r = rect(
                 r.origin.x.0,
@@ -2859,11 +3092,16 @@ impl Hosted for DialogItem {
                 r.size.height.0,
             );
             fill_rounded(cx, r, SUMMARY_RADIUS, paper);
-            let edge = if glass { p.button_stroke } else { p.stroke };
-            stroke_rounded(cx, r, SUMMARY_RADIUS, edge, border_width);
+            stroke_rounded(
+                cx,
+                r,
+                SUMMARY_RADIUS,
+                edge,
+                if contrast.is_some() { 1.5 } else { 1.0 },
+            );
             for (label, bounds, ink) in [
                 (&t.summary, g.summary_excerpt, p.text),
-                (&t.summary_stats, g.summary_stats, p.secondary),
+                (&t.summary_stats, g.summary_stats, stats_ink),
             ] {
                 if let (Some(label), Some(bounds)) = (label, bounds) {
                     let x = bounds.origin.x.0;
@@ -2952,9 +3190,9 @@ impl Hosted for DialogItem {
                     stroke_rounded(cx, *r, button_radius, p.button_stroke, 1.0);
                 } else if recovered && style == DialogButtonStyle::Destructive {
                     let stroke = if cx.dark {
-                        Color(0xf26d_7852)
+                        Color(0xf26d_784d)
                     } else {
-                        Color(0xd645_504d)
+                        Color(0xd645_503d)
                     };
                     stroke_rounded(cx, *r, button_radius, stroke, 1.0);
                 }
@@ -3080,19 +3318,25 @@ fn show_dialog_item(
     let texts = DialogTexts {
         badge: details
             .and_then(|details| details.badge.as_deref())
-            .and_then(|text| Label::new(text, 11.0 * fs, 600, text_align, true)),
+            .and_then(|text| Label::new(text, 11.0 * fs, 600, text_align, true))
+            .map(|label| label.with_line_spacing(17.0 * fs, 13.0 * fs)),
         title: dialog
             .title
             .as_deref()
             .and_then(|t| Label::new(t, title_size * fs, title_weight, text_align, true)),
         message: dialog.message.as_deref().and_then(|t| {
-            Label::new(
+            let label = Label::new(
                 t,
                 if sheet || recovered { 13.0 } else { 14.0 } * fs,
                 400,
                 text_align,
                 true,
-            )
+            )?;
+            Some(if recovered {
+                label.with_line_spacing(13.0 * 1.55 * fs, 15.5 * fs)
+            } else {
+                label
+            })
         }),
         summary: details
             .and_then(|details| details.summary.as_deref())
