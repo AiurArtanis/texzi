@@ -1361,6 +1361,9 @@ pub(crate) fn menu_key(surface: &Rc<Surface>, event: KeyEvent) -> bool {
 }
 
 fn dispatch_key(surface: &Rc<Surface>, event: KeyEvent, from_menu: bool) -> bool {
+    if !from_menu && crate::keymap::suppress_held(surface, &event) {
+        return true;
+    }
     let input = &surface.input;
     if crate::scroll::key_move(&event).is_some() {
         crate::scroll::rich_thumb::supersede_input(surface);

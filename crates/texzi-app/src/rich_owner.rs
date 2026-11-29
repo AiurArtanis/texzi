@@ -211,11 +211,10 @@ impl RichOwner {
         }
         let state = self.session.state();
         let p = self.projection.borrow();
-        let a = p
-            .source_position(state.selection().anchor())
+        let selection = state.selection();
+        let a = selection_source_point(&p, selection.anchor(), selection.empty())
             .ok_or("该段初始位置暂不能映射，请继续在源码编辑")?;
-        let h = p
-            .source_position(state.selection().head())
+        let h = selection_source_point(&p, selection.head(), selection.empty())
             .ok_or("该段初始位置暂不能映射，请继续在源码编辑")?;
         let selected = self.native.select(
             current.revision,
@@ -390,11 +389,10 @@ impl RichOwner {
             self.revision.set(update.snapshot.revision);
             self.native.notify();
         } else if !selection_matches(&p, &next, &current.selections) {
-            let a = p
-                .source_position(next.selection().anchor())
+            let selection = next.selection();
+            let a = selection_source_point(&p, selection.anchor(), selection.empty())
                 .ok_or("选区起点暂不能保真映射，已保留原选区")?;
-            let h = p
-                .source_position(next.selection().head())
+            let h = selection_source_point(&p, selection.head(), selection.empty())
                 .ok_or("选区终点暂不能保真映射，已保留原选区")?;
             let selected = self.native.select(
                 current.revision,
@@ -568,9 +566,18 @@ fn selection_matches(p: &Projection, state: &EditorState, s: &ExternalSelections
     if (*a == *h) != (state.selection().anchor() == state.selection().head()) {
         return false;
     }
-    let exact =
-        |byte, pos| p.source_position(pos) == Some(byte) || p.rich_position(byte) == Some(pos);
+    let exact = |byte, pos| {
+        selection_source_point(p, pos, state.selection().empty()) == Some(byte)
+            || p.rich_position(byte) == Some(pos)
+    };
     s.primary == 0 && exact(*a, state.selection().anchor()) && exact(*h, state.selection().head())
+}
+
+fn selection_source_point(p: &Projection, pos: usize, collapsed: bool) -> Option<usize> {
+    // Padded cells share one real row boundary for a collapsed rich caret.
+    // Strict source/search/editing coordinates never claim synthetic columns.
+    p.source_position(pos)
+        .or_else(|| collapsed.then(|| p.implicit_table_boundary(pos)).flatten())
 }
 
 /// Guard the actual steps, including appended plugin steps, before Store gets
@@ -684,11 +691,20 @@ struct SourceRoundtrip {
     rich_epoch: u64,
     selections: ExternalSelections,
 }
+
+struct ImplicitTableRoundtrip {
+    revision: u64,
+    source_epoch: u64,
+    source_byte: usize,
+    rich_cell: usize,
+}
+
 pub struct ModeGate {
     source: Rc<NativeView>,
     rich: Rc<NativeView>,
     active: RefCell<Option<Rc<RichOwner>>>,
     source_roundtrip: RefCell<Option<SourceRoundtrip>>,
+    implicit_table_roundtrip: RefCell<Option<ImplicitTableRoundtrip>>,
     pub rich_mode: Signal<bool>,
     pub status: Signal<String>,
 }
@@ -716,6 +732,7 @@ impl ModeGate {
             rich,
             active: RefCell::new(None),
             source_roundtrip: RefCell::new(None),
+            implicit_table_roundtrip: RefCell::new(None),
             rich_mode: signal(false),
             status: signal(String::new()),
         })
@@ -750,6 +767,9 @@ impl ModeGate {
     }
     pub fn busy(&self) -> bool {
         self.source.is_composing() || self.rich.is_composing()
+    }
+    pub(crate) fn invalidate_implicit_table_roundtrip(&self) {
+        self.implicit_table_roundtrip.borrow_mut().take();
     }
     fn raw_action(
         owner: &RichOwner,
@@ -940,6 +960,7 @@ impl ModeGate {
         self.source.fence();
         self.source.trace_state("raw_block_source");
         self.source_roundtrip.borrow_mut().take();
+        self.invalidate_implicit_table_roundtrip();
         self.rich_mode.set(false);
         self.status.set(String::new());
         Ok(())
@@ -957,8 +978,21 @@ impl ModeGate {
         let next = prepare()?;
         let origin = self.source.snapshot()?;
         let state = next.session.state();
-        let destination = mode_selection(&next.projection.borrow(), &origin.selections)
-            .ok_or("当前源码位置不能映射到正文，已保留源码模式")?;
+        let destination = {
+            let projection = next.projection.borrow();
+            let pending = self.implicit_table_roundtrip.borrow();
+            let cell = pending.as_ref().filter(|saved| {
+                saved.revision == origin.revision
+                    && saved.source_epoch == origin.view_epoch
+                    && origin.selections.primary == 0
+                    && origin.selections.ranges == [(saved.source_byte, saved.source_byte)]
+                    && projection.implicit_table_boundary(saved.rich_cell)
+                        == Some(saved.source_byte)
+            });
+            cell.map(|saved| TextSelection::create(state.doc(), saved.rich_cell, None))
+                .or_else(|| mode_selection(&projection, &origin.selections))
+                .ok_or("当前源码位置不能映射到正文，已保留源码模式")?
+        };
         let selection = (destination.anchor(), destination.head());
         let mut tr = state.tr();
         tr.set_selection(destination);
@@ -992,6 +1026,7 @@ impl ModeGate {
                 selections: source.selections,
             });
         *self.active.borrow_mut() = Some(next);
+        self.invalidate_implicit_table_roundtrip();
         self.rich_mode.set(true);
         self.status.set(if multiple {
             "排版视图使用主选区".into()
@@ -1059,9 +1094,20 @@ impl ModeGate {
             if rich.revision != source.revision {
                 return Err("视图版本不一致，已保留正文模式".into());
             }
+            let implicit = self.active.borrow().as_ref().and_then(|owner| {
+                let state = owner.session.state();
+                let position = state.selection().cursor()?.pos;
+                let byte = owner
+                    .projection
+                    .borrow()
+                    .implicit_table_boundary(position)?;
+                (rich.selections.primary == 0 && rich.selections.ranges == [(byte, byte)])
+                    .then_some((position, byte))
+            });
             let saved = self.source_roundtrip.borrow();
             let restore = saved.as_ref().filter(|saved| {
-                saved.revision == source.revision
+                implicit.is_none()
+                    && saved.revision == source.revision
                     && saved.source_epoch == source.view_epoch
                     && saved.rich_epoch == rich.view_epoch
                     && saved.selections == source.selections
@@ -1072,14 +1118,22 @@ impl ModeGate {
                 && restore.is_none();
             // The Source view still owns its original anchors when the visible
             // selection used only a primary range or a nearby text boundary.
-            if restore.is_none() {
+            let selected = if restore.is_none() {
                 self.source
-                    .select(source.revision, source.view_epoch, rich.selections)?;
-            }
-            Ok::<_, String>(invalidated)
+                    .select(source.revision, source.view_epoch, rich.selections)?
+            } else {
+                source
+            };
+            let hint = implicit.map(|(rich_cell, source_byte)| ImplicitTableRoundtrip {
+                revision: selected.revision,
+                source_epoch: selected.view_epoch,
+                source_byte,
+                rich_cell,
+            });
+            Ok::<_, String>((invalidated, hint))
         })();
-        let invalidated = match transferred {
-            Ok(invalidated) => invalidated,
+        let (invalidated, hint) = match transferred {
+            Ok(transfer) => transfer,
             Err(e) => {
                 self.status.set(e);
                 return;
@@ -1088,6 +1142,7 @@ impl ModeGate {
         self.source.fence();
         self.source.trace_state("mode_source");
         self.source_roundtrip.borrow_mut().take();
+        *self.implicit_table_roundtrip.borrow_mut() = hint;
         self.rich_mode.set(false);
         self.status.set(if invalidated {
             "原多选已因正文或光标变化失效，已按当前选区返回源码".into()

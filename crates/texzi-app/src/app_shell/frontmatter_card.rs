@@ -221,7 +221,10 @@ fn card(
         .role(AccessibilityRole::Region)
         .label("笔记属性")
         .on_layout(move |frame: &Bounds<Points>| width.set(frame.size.width.0))
-        .child(local_glass_surface_when(px(RADIUS), move || may_sample()))
+        .child(crate::origami::frontmatter_glass_surface(
+            px(RADIUS),
+            move || may_sample(),
+        ))
         .child(crate::origami::ribbon(
             view()
                 .absolute()

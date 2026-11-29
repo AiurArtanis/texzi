@@ -1,17 +1,43 @@
 //! Resolve reference resources only in the disposable import input. Original
 //! reference spelling, labels and definitions remain authoritative source.
 use markdown::mdast;
+use std::ops::Range;
+
+type SourceEdit = (Range<usize>, String);
+
+fn overlay(source: &str, span: Range<usize>, mut edits: Vec<SourceEdit>) -> Option<String> {
+    let mut raw = source.get(span.clone())?.to_owned();
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut before = span.end;
+    for (range, text) in edits.into_iter().rev() {
+        if range.start < span.start || range.start > range.end || range.end > before {
+            return None;
+        }
+        raw.replace_range(range.start - span.start..range.end - span.start, &text);
+        before = range.start;
+    }
+    Some(raw)
+}
 
 pub(super) fn import_source(
     node: &mdast::Node,
     source: &str,
     definitions: &[&mdast::Definition],
 ) -> Option<String> {
+    import_with_source_edits(node, source, definitions, Vec::new())
+}
+
+pub(super) fn import_with_source_edits(
+    node: &mdast::Node,
+    source: &str,
+    definitions: &[&mdast::Definition],
+    mut edits: Vec<SourceEdit>,
+) -> Option<String> {
     fn walk(
         node: &mdast::Node,
         source: &str,
         definitions: &[&mdast::Definition],
-        edits: &mut Vec<(std::ops::Range<usize>, String)>,
+        edits: &mut Vec<SourceEdit>,
     ) -> Option<()> {
         let reference = match node {
             mdast::Node::LinkReference(r) => {
@@ -32,9 +58,15 @@ pub(super) fn import_source(
                     .replace('[', "\\[")
                     .replace(']', "\\]")
             } else if let (Some(first), Some(last)) = (children.first(), children.last()) {
-                source
-                    .get(first.position()?.start.offset..last.position()?.end.offset)?
-                    .into()
+                let span = first.position()?.start.offset..last.position()?.end.offset;
+                // The reference replaces the whole bracketed link. Apply a
+                // table token within its label before resolving the outer link.
+                let label_edits = edits
+                    .extract_if(.., |(range, _)| {
+                        range.start >= span.start && range.end <= span.end
+                    })
+                    .collect();
+                overlay(source, span, label_edits)?
             } else {
                 String::new()
             };
@@ -58,14 +90,6 @@ pub(super) fn import_source(
         Some(())
     }
     let p = node.position()?;
-    let mut raw = source.get(p.start.offset..p.end.offset)?.to_owned();
-    let mut edits = Vec::new();
     walk(node, source, definitions, &mut edits)?;
-    for (range, text) in edits.into_iter().rev() {
-        raw.replace_range(
-            range.start - p.start.offset..range.end - p.start.offset,
-            &text,
-        );
-    }
-    Some(raw)
+    overlay(source, p.start.offset..p.end.offset, edits)
 }

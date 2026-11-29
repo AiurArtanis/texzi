@@ -194,7 +194,7 @@ pub(in crate::app_shell) fn sidebar_composition(s: &Rc<Shell>, composing: bool) 
 
 pub(in crate::app_shell) fn sidebar_submit(s: &Rc<Shell>) {
     if showing(s) && !s.find_panel.editing() {
-        refresh(s, Intent::Count, false);
+        super::navigate(s, false);
     }
 }
 pub(in crate::app_shell) fn sidebar_toggle(s: &Rc<Shell>, which: Toggle) {

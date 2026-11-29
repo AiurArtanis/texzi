@@ -11,14 +11,14 @@ use std::ops::Range;
 
 type SourceEdit = (Range<usize>, String);
 
-struct SourceRow {
+pub(super) struct SourceRow {
     range: Range<usize>,
-    cells: Vec<Range<usize>>,
+    pub(super) cells: Vec<Range<usize>>,
     leading_pipe: bool,
     trailing_pipe: bool,
 }
 impl SourceRow {
-    fn parse(source: &str, range: Range<usize>, columns: usize) -> Result<Self, String> {
+    pub(super) fn parse(source: &str, range: Range<usize>, columns: usize) -> Result<Self, String> {
         let raw = &source[range.clone()];
         let pipes: Vec<_> = raw
             .match_indices('|')
@@ -61,6 +61,12 @@ impl SourceRow {
             leading_pipe,
             trailing_pipe,
         })
+    }
+    pub(super) fn tail_boundary(&self) -> Option<(usize, bool)> {
+        Some((
+            self.cells.last()?.end + usize::from(self.trailing_pipe),
+            self.trailing_pipe,
+        ))
     }
     fn insert_column(&self, source: &str, column: usize, content: &str) -> SourceEdit {
         if column < self.cells.len() {

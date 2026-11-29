@@ -42,6 +42,12 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 
 ## Reproducing checks
 
+The Command search input also reports query focus and composition transitions.
+texzi uses these to scope the four Ctrl+K continuations to the initial search
+field. The underlying editor's ordinary input shortcuts and search navigation
+keep their own routing. The texzi Core regression is
+`spotlight_k_only_arms_while_the_initial_search_input_has_focus`.
+
 The workbench opts in to first-item focus when a controlled application menu opens. Its optional popup decoration sits behind the scrollable items for both levels, so the surrounding shadow stays visible while the item list remains clipped and usable at the window edges.
 
 The source editor can separately color Markdown quote and emphasis tokens from the built-in grammar. The code block view retains its existing bold and italic styles.

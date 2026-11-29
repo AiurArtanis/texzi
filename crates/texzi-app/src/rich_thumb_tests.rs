@@ -41,6 +41,7 @@ struct Mounted {
     scrolls: HashSet<NodeId>,
     parents: HashMap<NodeId, NodeId>,
     rows: HashMap<NodeId, usize>,
+    table_nodes: HashSet<NodeId>,
     frames: HashMap<NodeId, Bounds<Points>>,
     content: HashMap<NodeId, Size<Points>>,
     requests: Vec<(NodeId, u32, u64, f32)>,
@@ -91,6 +92,11 @@ impl Mounted {
                         {
                             self.gap_probe = Some(id)
                         }
+                        MountItem::ViewProps { id, props }
+                            if props.test_id.as_deref() == Some("rich-editor-table-scroll") =>
+                        {
+                            self.table_nodes.insert(id);
+                        }
                         MountItem::Text { id, text, .. } => {
                             if let Some(n) = text.text.strip_prefix("row-") {
                                 self.rows.insert(
@@ -101,6 +107,7 @@ impl Mounted {
                         }
                         MountItem::Delete { id } => {
                             self.rows.remove(&id);
+                            self.table_nodes.remove(&id);
                         }
                         MountItem::Command {
                             id,
@@ -257,6 +264,142 @@ fn reveal_moves_a_focused_gap_cursor_into_the_requested_viewport_position() {
             .is_some_and(|top| (top - 90.0).abs() <= 1.0),
         "the painted gap edge is captured at the requested viewport position"
     );
+}
+
+#[component]
+fn TableRevealFixture(props: TableRevealProps) -> impl IntoElement {
+    const TABLE: &str = "| A | B |\n| --- | --- |\n| row-900 | tail |\n";
+    let mut raw = String::new();
+    for n in 1..props.blocks {
+        raw.push_str(&format!("row-{n}\n\n"));
+    }
+    let at = raw.len() + TABLE.find("row-900").unwrap();
+    raw.push_str(TABLE);
+    let source = NativeView::fixture(&raw);
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    let snapshot = source.snapshot().unwrap();
+    source
+        .select(
+            snapshot.revision,
+            snapshot.view_epoch,
+            nsh_base::editor::ExternalSelections {
+                primary: 0,
+                ranges: vec![(at, at)],
+            },
+        )
+        .unwrap();
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    gate.to_source();
+    assert_eq!(source.snapshot().unwrap().selections.ranges, [(at, at)]);
+    gate.source_mounted();
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    let session = gate.session();
+    let state = session.state();
+    assert_eq!(state.doc().child_count(), props.blocks);
+    let mut tables = 0;
+    state.doc().descendants(&mut |node, _, _, _| {
+        if node.ty().name() == "table" {
+            tables += 1;
+            assert_eq!(node.child_count(), 2);
+            assert!(node.content().iter().all(|row| row.child_count() == 2));
+        }
+        true
+    });
+    assert_eq!(tables, 1);
+
+    let reference = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    view()
+        .relative()
+        .size_full()
+        .child(
+            nsh_base::rich_editor::view::rich_editor()
+                .editor(session)
+                .component_ref(&reference)
+                .classes(crate::app::rich_classes())
+                .size_full(),
+        )
+        .child(
+            nsh_base::button()
+                .test_id("test.rich-gap-reveal")
+                .on_press(move |_: &()| {
+                    let session = gate.session();
+                    assert!(session.is_focused());
+                    let state = session.state();
+                    assert_eq!(
+                        state.selection().resolved_head().parent().text_content(),
+                        "row-900"
+                    );
+                    let api = reference.api::<RichEditorApi>().unwrap();
+                    VISIBLE_GAP_TOP.set(api.viewport_caret_top());
+                    api.reveal_primary_caret(Some(90.0));
+                }),
+        )
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct TableRevealProps {
+    blocks: usize,
+}
+
+#[test]
+fn feedback_table_remounts_and_reveals_the_selected_cell_at_299_and_301_blocks() {
+    for blocks in [299, 301] {
+        let size = Size::new(px(600.0), px(330.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        let mut environment = Environment::default();
+        environment.os = Os::Windows;
+        environment.window = size;
+        core.set_environment(environment);
+        VISIBLE_GAP_TOP.set(None);
+        core.mount_root(&Root::new::<TableRevealFixture>(move || TableRevealProps {
+            blocks,
+        }));
+        let mut mounted = Mounted::default();
+        mounted.flush(&mut core);
+        assert_eq!(mounted.receiver.is_some(), blocks == 301);
+        let outer = if let Some(receiver) = mounted.receiver {
+            mounted.parents[&receiver]
+        } else {
+            let mut row = *mounted.rows.iter().find(|(_, n)| **n == 1).unwrap().0;
+            while !mounted.scrolls.contains(&row) {
+                row = mounted.parents[&row];
+            }
+            row
+        };
+        mounted.scroll = Some(outer);
+        assert!(core.component_event(
+            mounted.input.unwrap(),
+            EventKind::Focus,
+            &EventPayload::None
+        ));
+        mounted.flush(&mut core);
+        let trigger = mounted.gap_probe.unwrap();
+        assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+        mounted.flush(&mut core);
+        assert_eq!(VISIBLE_GAP_TOP.get(), None, "offscreen at {blocks} blocks");
+        for _ in 0..4 {
+            let y = mounted.scroll_to.expect("reveal emits a native scroll");
+            assert!(y > 0.0);
+            core.set_scroll_offset(outer, Point::new(px(0.0), px(y)), 0);
+            mounted.flush(&mut core);
+            assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+            if VISIBLE_GAP_TOP.get().is_some() {
+                break;
+            }
+            mounted.flush(&mut core);
+        }
+        assert_eq!(
+            mounted.table_nodes.len(),
+            1,
+            "native table layout at {blocks} blocks"
+        );
+        assert!(
+            VISIBLE_GAP_TOP.get().is_some(),
+            "selected table cell visible at {blocks} blocks"
+        );
+    }
 }
 
 #[component]

@@ -67,12 +67,18 @@ impl SettingsView {
                     "窗口聚焦，模态与组字优先",
                 )
             })
+            .chain([(
+                pretty_key(super::CHORD_PREFIX),
+                "texzi.navigation.spotlight",
+                "窗口快捷键",
+                "打开全部并聚焦查询",
+            )])
             .chain(chords.iter().map(|&(key, id)| {
                 (
                     format!("Ctrl+K {}", pretty_key(key)),
                     id,
                     "窗口续键",
-                    "窗口聚焦，等待 Ctrl+K 续键",
+                    "Ctrl+K 唤起的全部范围，空查询框实焦且在 1.5 秒内",
                 )
             }));
         let bindings = rows

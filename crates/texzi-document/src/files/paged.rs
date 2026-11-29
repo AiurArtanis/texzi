@@ -1,6 +1,6 @@
 //! Random-access, read-only text windows. No line index or full-file allocation.
 mod lines;
-use super::{Encoding, decode};
+use super::{BYTE_PREVIEW_BYTES, BytePreview, Encoding, decode, is_binary_sample};
 pub use lines::{LinePage, LinePosition, LineReadError, MAX_PAGE_LINES};
 use same_file::Handle;
 use std::{
@@ -17,7 +17,6 @@ use std::{
 
 pub const PAGE_BYTES: usize = 16 * 1024;
 const SYNC_BYTES: usize = 4096;
-const SAMPLE_BYTES: usize = 4096;
 pub const SCAN_BYTES: usize = 256 * 1024;
 
 pub enum Calibration {
@@ -98,6 +97,25 @@ impl FileSource {
         self.file.lock().map_err(|_| io::Error::other("读取已中断"))
     }
 
+    fn preview_bytes(&self, start: u64) -> io::Result<Vec<u8>> {
+        let remaining = self
+            .len
+            .checked_sub(start)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "字节偏移超过文件末尾"))?;
+        let mut bytes = vec![0; remaining.min(BYTE_PREVIEW_BYTES as u64) as usize];
+        let mut file = self.lock()?;
+        self.check(file.metadata()?)?;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut bytes)?;
+        self.check(file.metadata()?)?;
+        Ok(bytes)
+    }
+
+    pub fn byte_preview(&self, start: u64) -> io::Result<BytePreview> {
+        self.preview_bytes(start)
+            .map(|bytes| BytePreview::from_block(start, &bytes, self.len))
+    }
+
     pub fn complete_bytes(&self, limit: u64, cancel: &AtomicBool) -> io::Result<Vec<u8>> {
         self.complete_bytes_with_progress(limit, cancel, |_| {})
     }
@@ -145,13 +163,29 @@ impl PagedFile {
 
     /// Encoding changes reuse the same open file, including after a path replacement.
     pub fn from_source(source: Arc<FileSource>, choice: Option<Encoding>) -> io::Result<Self> {
+        let sample = source.preview_bytes(0)?;
+        Self::from_sample(source, choice, &sample)
+    }
+
+    /// Detect known byte-only inputs with the same bounded read used to choose a text codec.
+    pub fn for_text_preview(
+        source: Arc<FileSource>,
+        choice: Option<Encoding>,
+    ) -> io::Result<Result<Self, BytePreview>> {
+        let sample = source.preview_bytes(0)?;
+        if is_binary_sample(&sample, choice) {
+            Ok(Err(BytePreview::from_prefix(&sample, source.len)))
+        } else {
+            Self::from_sample(source, choice, &sample).map(Ok)
+        }
+    }
+
+    fn from_sample(
+        source: Arc<FileSource>,
+        choice: Option<Encoding>,
+        sample: &[u8],
+    ) -> io::Result<Self> {
         let len = source.len;
-        let mut sample = vec![0; len.min(SAMPLE_BYTES as u64) as usize];
-        let mut file = source.lock()?;
-        source.check(file.metadata()?)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.read_exact(&mut sample)?;
-        drop(file);
         let (encoding, first) =
             if sample.starts_with(&[0xff, 0xfe, 0, 0]) || sample.starts_with(&[0, 0, 0xfe, 0xff]) {
                 return Err(io::Error::other("分页查看暂不支持 UTF-32"));
@@ -170,7 +204,7 @@ impl PagedFile {
             ) = choice
             {
                 (choice, 0)
-            } else if !std::str::from_utf8(&sample).is_err_and(|err| err.error_len().is_some()) {
+            } else if !std::str::from_utf8(sample).is_err_and(|err| err.error_len().is_some()) {
                 (Encoding::Utf8, 0)
             } else {
                 (Encoding::Gb18030WebEncodingRs0844, 0)
@@ -490,6 +524,62 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn byte_preview_reads_bounded_absolute_pages_and_the_actual_tail() {
+        let stride = BYTE_PREVIEW_BYTES;
+        let tail_start = (2 * stride) as u64;
+        let mut original = vec![b'.'; tail_start as usize];
+        original[0] = 0;
+        original[stride..stride + 6].copy_from_slice(b"center");
+        original.extend_from_slice(b"TAIL\xff");
+        let fixture = Fixture::new(&original);
+        let source = FileSource::open(&fixture.0).unwrap();
+        let first = source.byte_preview(0).unwrap();
+        let middle = source.byte_preview(stride as u64).unwrap();
+        let tail = source.byte_preview(tail_start).unwrap();
+        assert_eq!(first.shown, stride as u64);
+        assert_eq!((middle.start, middle.shown), (stride as u64, stride as u64));
+        assert!(middle.text.starts_with("00001000  63 65 6E 74 65 72 "));
+        assert_eq!(
+            (tail.start, tail.shown, tail.total),
+            (tail_start, 5, tail_start + 5)
+        );
+        assert!(tail.text.starts_with("00002000  54 41 49 4C FF "));
+        assert_eq!(
+            source.byte_preview(tail.total + 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(fixture.0.as_path()).unwrap(), original);
+    }
+
+    #[test]
+    fn explicit_utf16_reopens_the_same_bomless_large_source_as_text() {
+        let line: Vec<_> = ("line ".repeat(13) + "\r\n")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut original = line.repeat(20 * 1024 * 1024 / line.len() + 1);
+        original.extend("真实末尾".encode_utf16().flat_map(u16::to_le_bytes));
+        let fixture = Fixture::new(&original);
+        let source = Arc::new(FileSource::open(&fixture.0).unwrap());
+        let automatic = PagedFile::for_text_preview(source.clone(), None).unwrap();
+        let Err(preview) = automatic else {
+            panic!("BOM-less null bytes need an explicit codec")
+        };
+        assert_eq!(preview.start, 0);
+        let reader = PagedFile::for_text_preview(source.clone(), Some(Encoding::Utf16Le))
+            .unwrap()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let first = reader.read_lines(LinePosition::First, 2, &cancel).unwrap();
+        let last = reader.read_lines(LinePosition::Last, 2, &cancel).unwrap();
+        assert_eq!(reader.encoding, Encoding::Utf16Le);
+        assert!(first.data.text.starts_with("line line "));
+        assert!(last.data.text.ends_with("真实末尾"));
+        assert_eq!(last.data.end, original.len() as u64);
+        assert_eq!(fs::read(fixture.0.as_path()).unwrap(), original);
     }
 
     #[test]

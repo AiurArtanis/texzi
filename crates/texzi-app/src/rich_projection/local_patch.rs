@@ -34,6 +34,10 @@ fn encoded(text: &str) -> String {
     out
 }
 
+pub(super) fn inline_spellings(text: &str) -> [String; 3] {
+    [text.to_owned(), escaped(text), encoded(text)]
+}
+
 fn candidates(p: &Projection, pos: usize) -> Vec<usize> {
     let mut base = 0;
     let mut out = Vec::new();
@@ -81,7 +85,7 @@ pub(super) fn text_step(
     }
     let starts = candidates(p, step.from);
     let ends = candidates(p, step.to);
-    for inserted in [text.clone(), escaped(&text), encoded(&text)] {
+    for inserted in inline_spellings(&text) {
         for &a in &starts {
             for &z in &ends {
                 if a > z || (step.from == step.to && a != z) {

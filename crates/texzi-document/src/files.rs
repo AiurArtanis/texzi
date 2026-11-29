@@ -6,6 +6,7 @@ pub(crate) mod history_file;
 pub(crate) mod legacy_aliases;
 pub mod paged;
 pub(crate) const IMPORT_CHUNK: usize = 64 * 1024;
+pub const BYTE_PREVIEW_BYTES: usize = 4096;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub mod save;
@@ -27,6 +28,122 @@ pub enum Encoding {
 pub struct Format {
     pub encoding: Encoding,
     pub bom: bool,
+}
+
+/// A bounded, printable representation of the original bytes for the read-only viewer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BytePreview {
+    pub text: String,
+    pub start: u64,
+    pub shown: u64,
+    pub total: u64,
+}
+
+impl BytePreview {
+    pub fn from_prefix(bytes: &[u8], total: u64) -> Self {
+        Self::from_block(0, bytes, total)
+    }
+
+    fn from_block(start: u64, bytes: &[u8], total: u64) -> Self {
+        use std::fmt::Write as _;
+
+        let bytes = &bytes[..bytes.len().min(BYTE_PREVIEW_BYTES)];
+        let mut text = String::new();
+        for (row, chunk) in bytes.chunks(16).enumerate() {
+            if row != 0 {
+                text.push('\n');
+            }
+            let _ = write!(text, "{:08X}  ", start + (row * 16) as u64);
+            for byte in chunk {
+                let _ = write!(text, "{byte:02X} ");
+            }
+            for _ in chunk.len()..16 {
+                text.push_str("   ");
+            }
+            text.push_str("  ");
+            for &byte in chunk {
+                text.push(if byte.is_ascii_graphic() || byte == b' ' {
+                    char::from(byte)
+                } else {
+                    '.'
+                });
+            }
+        }
+        Self {
+            text,
+            start,
+            shown: bytes.len() as u64,
+            total,
+        }
+    }
+}
+
+/// Positive evidence for a byte preview. Check signatures before considering the
+/// requested codec; UTF-16 uses zero bytes in legitimate text.
+pub fn is_binary_sample(sample: &[u8], choice: Option<Encoding>) -> bool {
+    let sample = &sample[..sample.len().min(BYTE_PREVIEW_BYTES)];
+    if [
+        b"\x00\x00\xfe\xff".as_slice(),
+        b"\xff\xfe\x00\x00",
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff",
+        b"PK\x03\x04",
+        b"PK\x05\x06",
+        b"\x1f\x8b\x08",
+        b"\x7fELF",
+        b"SQLite format 3\x00",
+    ]
+    .iter()
+    .any(|prefix| sample.starts_with(prefix))
+        || is_pdf(sample)
+    {
+        return true;
+    }
+    if matches!(choice, Some(Encoding::Utf16Le | Encoding::Utf16Be))
+        || sample.starts_with(b"\xff\xfe")
+        || sample.starts_with(b"\xfe\xff")
+    {
+        return false;
+    }
+    sample.contains(&0)
+}
+
+fn is_pdf(sample: &[u8]) -> bool {
+    if !matches!(
+        sample,
+        [
+            b'%',
+            b'P',
+            b'D',
+            b'F',
+            b'-',
+            b'1' | b'2',
+            b'.',
+            b'0'..=b'9',
+            b'\r' | b'\n',
+            ..
+        ]
+    ) {
+        return false;
+    }
+    sample[9..]
+        .split(|b| matches!(b, b'\r' | b'\n'))
+        .any(|line| {
+            let mut tokens = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|token| !token.is_empty());
+            match (tokens.next(), tokens.next(), tokens.next()) {
+                (Some(id), Some(generation), Some(b"obj")) => {
+                    id.iter().all(u8::is_ascii_digit) && generation.iter().all(u8::is_ascii_digit)
+                }
+                _ => false,
+            }
+        })
+}
+
+pub fn is_binary_text(text: &str) -> bool {
+    // A NUL anywhere in an editable buffer can truncate native text controls.
+    text.as_bytes().contains(&0)
 }
 #[derive(Debug)]
 pub enum FileError {

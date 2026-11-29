@@ -87,6 +87,7 @@ impl Mounter {
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
+        crate::file_drop::sync(surface);
     }
 
     fn get(&self, id: NodeId) -> Option<NshView> {

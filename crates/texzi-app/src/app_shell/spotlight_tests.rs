@@ -260,10 +260,8 @@ fn spotlight_cycles_both_ways_and_keeps_the_query_and_ime_target() {
     assert!(harness.press("tab").consumed());
     assert_eq!(harness.state().scope, QuickScope::Commands);
     assert!(harness.press("escape").consumed());
-    assert!(harness.state().query.is_empty());
-    assert_eq!(harness.state().panel, "spotlight");
-    assert!(harness.press("escape").consumed());
     assert!(harness.state().panel.is_empty());
+    assert_eq!(harness.state().current.as_deref(), Some(FIRST));
     assert!(!harness.press("tab").consumed());
 }
 

@@ -16,7 +16,9 @@ pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
     ("f1", "texzi.commandPalette.open"),
     ("mod+shift+p", "texzi.commandPalette.open"),
     ("mod+e", "texzi.navigation.quickOpen"),
-    ("mod+p", "texzi.navigation.quickOpen"),
+    ("mod+p", "texzi.navigation.spotlight"),
+    ("mod+,", "texzi.settings.open"),
+    ("alt+p", "texzi.view.openPagedPreview"),
     ("mod+f4", "texzi.tab.close"),
     ("mod+w", "texzi.tab.close"),
     ("mod+shift+t", "texzi.tab.reopenClosed"),
@@ -108,7 +110,6 @@ const REMOVED_COMMANDS: &[&str] = &[
     "texzi.group.focusDirection",
     "texzi.tab.moveToNewWindow",
     "texzi.tab.copyToNewWindow",
-    "texzi.settings.open",
     "texzi.settings.keybindings",
     "texzi.tab.closeOthers",
     "texzi.tab.closeAll",
@@ -149,6 +150,8 @@ pub fn commands() -> Vec<Command> {
         ("texzi.appearance.light", "浅色主题"),
         ("texzi.appearance.dark", "深色主题"),
         ("texzi.multicursor.clear", "清除额外选区"),
+        ("texzi.navigation.spotlight", "打开统一搜索"),
+        ("texzi.view.openPagedPreview", "只读分页查看"),
     ] {
         commands.push(Command {
             id: id.into(),
@@ -156,6 +159,21 @@ pub fn commands() -> Vec<Command> {
             group: "帮助与外观".into(),
             keys: vec![],
         });
+    }
+    for command in &mut commands {
+        let keys: &[&str] = match command.id.as_str() {
+            "texzi.navigation.spotlight" => &["Ctrl+K", "Ctrl+P"],
+            "texzi.navigation.quickOpen" => &["Ctrl+E"],
+            "texzi.view.toggleZen" => &["Ctrl+K Ctrl+Z"],
+            "texzi.view.openPagedPreview" => &["Alt+P"],
+            "texzi.file.saveAll" | "texzi.folder.close" => &[],
+            "texzi.settings.open" => {
+                command.name = "外观主题设置".into();
+                &["Ctrl+,"]
+            }
+            _ => continue,
+        };
+        command.keys = keys.iter().map(|key| (*key).to_owned()).collect();
     }
     commands
 }
@@ -353,7 +371,10 @@ mod tests {
         );
         for (key, id) in [
             ("mod+shift+p", "texzi.commandPalette.open"),
-            ("mod+p", "texzi.navigation.quickOpen"),
+            ("mod+p", "texzi.navigation.spotlight"),
+            ("mod+e", "texzi.navigation.quickOpen"),
+            ("mod+,", "texzi.settings.open"),
+            ("alt+p", "texzi.view.openPagedPreview"),
         ] {
             assert!(SHELL_SHORTCUTS.contains(&(key, id)));
             assert!(commands.iter().any(|command| command.id == id));
@@ -363,6 +384,18 @@ mod tests {
                     .all(|group| !group.commands().contains(&id))
             );
         }
+        let keys = |id: &str| {
+            commands
+                .iter()
+                .find(|command| command.id == id)
+                .unwrap()
+                .keys
+                .as_slice()
+        };
+        assert_eq!(keys("texzi.navigation.spotlight"), ["Ctrl+K", "Ctrl+P"]);
+        assert_eq!(keys("texzi.view.toggleZen"), ["Ctrl+K Ctrl+Z"]);
+        assert!(keys("texzi.file.saveAll").is_empty());
+        assert!(keys("texzi.folder.close").is_empty());
         assert!(
             MenuGroup::Edit
                 .commands()

@@ -163,8 +163,6 @@ mod app {
 
     #[component]
     pub fn Window() -> impl IntoElement {
-        let visuals = crate::origami::VisualPreferences::watch(WINDOW_TITLE);
-        provide_context(visuals);
         nsh_core::element::desktop::window()
             .id("main")
             .title(WINDOW_TITLE)
