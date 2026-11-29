@@ -10,7 +10,10 @@ use nsh_base::{
     rich_editor::{
         commands::BoxCommand,
         extensions::{ExtensionManager, keymap::keymap},
-        state::{EditorState, EditorStateConfig, TextSelection, Transaction, TransactionOrigin},
+        state::{
+            EditorState, EditorStateConfig, Selection, TextSelection, Transaction,
+            TransactionOrigin,
+        },
         view::{EditorSession, NodeViews},
     },
 };
@@ -481,6 +484,39 @@ fn restored_selection(p: &Projection, s: &ExternalSelections) -> Option<(usize, 
     let (a, h) = *s.ranges.get(s.primary)?;
     Some((p.nearest_rich_position(a)?, p.nearest_rich_position(h)?))
 }
+
+fn mode_selection(p: &Projection, source: &ExternalSelections) -> Option<Selection> {
+    let (anchor, head) = *source.ranges.get(source.primary)?;
+    let caret_at = |byte| {
+        if !p.source.is_char_boundary(byte) {
+            return None;
+        }
+        let mapped = p
+            .nearest_rich_position(byte)
+            .map(|pos| TextSelection::create(&p.doc, pos, None));
+        if mapped
+            .as_ref()
+            .is_some_and(|caret| caret.resolved_head().parent().is_textblock())
+        {
+            return mapped;
+        }
+        p.divider_caret(byte).or(mapped)
+    };
+    let anchor_caret = caret_at(anchor)?;
+    if anchor == head {
+        return Some(anchor_caret);
+    }
+    let head_caret = caret_at(head)?;
+    let anchor = anchor_caret.resolved_anchor();
+    let head = head_caret.resolved_head();
+    Some(
+        match (anchor_caret.is_gap_cursor(), head_caret.is_gap_cursor()) {
+            (true, true) => head_caret,
+            (true, false) | (false, true) => TextSelection::between(anchor, head, None),
+            (false, false) => TextSelection::new(anchor.clone(), head.clone()).into(),
+        },
+    )
+}
 // An exact source edit disambiguates a collapsed caret at an inline boundary.
 // For example, after typing before a link, the inserted end is outside `[`,
 // while the same visible position also maps inside its label. Prefer that end
@@ -608,7 +644,7 @@ pub struct RawBlockAction {
 }
 
 /// The visible mode changes only after a complete destination was prepared.
-struct SourceMultiSelection {
+struct SourceRoundtrip {
     revision: u64,
     source_epoch: u64,
     rich_epoch: u64,
@@ -618,7 +654,7 @@ pub struct ModeGate {
     source: Rc<NativeView>,
     rich: Rc<NativeView>,
     active: RefCell<Option<Rc<RichOwner>>>,
-    source_multi: RefCell<Option<SourceMultiSelection>>,
+    source_roundtrip: RefCell<Option<SourceRoundtrip>>,
     pub rich_mode: Signal<bool>,
     pub status: Signal<String>,
 }
@@ -645,7 +681,7 @@ impl ModeGate {
             source,
             rich,
             active: RefCell::new(None),
-            source_multi: RefCell::new(None),
+            source_roundtrip: RefCell::new(None),
             rich_mode: signal(false),
             status: signal(String::new()),
         })
@@ -815,7 +851,7 @@ impl ModeGate {
         )?;
         self.source.fence();
         self.source.trace_state("raw_block_source");
-        self.source_multi.borrow_mut().take();
+        self.source_roundtrip.borrow_mut().take();
         self.rich_mode.set(false);
         self.status.set(String::new());
         Ok(())
@@ -833,21 +869,18 @@ impl ModeGate {
         let next = prepare()?;
         let origin = self.source.snapshot()?;
         let state = next.session.state();
-        let selection = restored_selection(&next.projection.borrow(), &origin.selections)
+        let destination = mode_selection(&next.projection.borrow(), &origin.selections)
             .ok_or("当前源码位置不能映射到正文，已保留源码模式")?;
+        let selection = (destination.anchor(), destination.head());
         let mut tr = state.tr();
-        tr.set_selection(TextSelection::create(
-            state.doc(),
-            selection.0,
-            Some(selection.1),
-        ));
+        tr.set_selection(destination);
         let restored = state.apply(tr).map_err(|e| e.to_string())?;
         next.session.update_state(restored);
         next.activate()?;
         self.source.fence();
         self.source.trace_state("mode_rich");
         // Revision equality is necessary but not sufficient: real navigation
-        // in either logical view invalidates the saved multi-selection, even
+        // in either logical view invalidates the saved source selection, even
         // if the user later returns to the same coordinates. Freeze actual
         // epochs after successful activation/fencing; pure rendering and
         // selecting the same position do not change those epochs.
@@ -863,12 +896,13 @@ impl ModeGate {
             );
         }
         let multiple = source.selections.ranges.len() > 1;
-        *self.source_multi.borrow_mut() = multiple.then_some(SourceMultiSelection {
-            revision: source.revision,
-            source_epoch: source.view_epoch,
-            rich_epoch: rich.view_epoch,
-            selections: source.selections,
-        });
+        *self.source_roundtrip.borrow_mut() =
+            (source.selections != rich.selections).then_some(SourceRoundtrip {
+                revision: source.revision,
+                source_epoch: source.view_epoch,
+                rich_epoch: rich.view_epoch,
+                selections: source.selections,
+            });
         *self.active.borrow_mut() = Some(next);
         self.rich_mode.set(true);
         self.status.set(if multiple {
@@ -937,16 +971,19 @@ impl ModeGate {
             if rich.revision != source.revision {
                 return Err("视图版本不一致，已保留正文模式".into());
             }
-            let saved = self.source_multi.borrow();
+            let saved = self.source_roundtrip.borrow();
             let restore = saved.as_ref().filter(|saved| {
                 saved.revision == source.revision
                     && saved.source_epoch == source.view_epoch
                     && saved.rich_epoch == rich.view_epoch
                     && saved.selections == source.selections
             });
-            let invalidated = saved.is_some() && restore.is_none();
-            // The independent Source view still owns its original complete
-            // multi-selection. Do not recreate its anchors on a pure roundtrip.
+            let invalidated = saved
+                .as_ref()
+                .is_some_and(|s| s.selections.ranges.len() > 1)
+                && restore.is_none();
+            // The Source view still owns its original anchors when the visible
+            // selection used only a primary range or a nearby text boundary.
             if restore.is_none() {
                 self.source
                     .select(source.revision, source.view_epoch, rich.selections)?;
@@ -962,7 +999,7 @@ impl ModeGate {
         };
         self.source.fence();
         self.source.trace_state("mode_source");
-        self.source_multi.borrow_mut().take();
+        self.source_roundtrip.borrow_mut().take();
         self.rich_mode.set(false);
         self.status.set(if invalidated {
             "原多选已因正文或光标变化失效，已按当前选区返回源码".into()
@@ -996,7 +1033,7 @@ impl ModeGate {
     }
     pub fn source_mounted(&self) {
         self.active.borrow_mut().take();
-        self.source_multi.borrow_mut().take();
+        self.source_roundtrip.borrow_mut().take();
     }
 }
 

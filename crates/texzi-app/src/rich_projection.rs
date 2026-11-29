@@ -4,7 +4,7 @@ use nsh_base::rich_editor::{
     extensions::{ExtensionManager, kit},
     formats::{DocFormat, MarkdownFormat},
     model::{Fragment, Node, Schema},
-    state::Transaction,
+    state::{GapCursor, Selection, Transaction},
     transform::ReplaceStep,
 };
 use serde_json::json;
@@ -249,6 +249,44 @@ impl Projection {
             base += block.node.node_size();
         }
         nearest.map(|(_, pos)| pos)
+    }
+    /// A thematic break has a visible block but no inline source map. In mode
+    /// switches, place the caret at a mapped boundary of an adjacent block, or
+    /// in an actual editor gap when there is no neighboring text position.
+    pub(crate) fn divider_caret(&self, byte: usize) -> Option<Selection> {
+        let mut start = 0;
+        for block in &self.blocks {
+            let end = start + block.node.node_size();
+            if block.node.ty().name() == "horizontalRule"
+                && (block.source.start..=block.source.end).contains(&byte)
+            {
+                let mut edges = [(start, -1), (end, 1)];
+                if byte - block.source.start > block.source.end - byte {
+                    edges.swap(0, 1);
+                }
+                for (edge, direction) in edges {
+                    let at = self.doc.resolve(edge).ok()?;
+                    let neighbor = if direction < 0 {
+                        at.node_before()
+                    } else {
+                        at.node_after()
+                    };
+                    if let Some(neighbor) = neighbor.filter(|node| !node.is_atom())
+                        && let Some(caret) = Selection::find_from(&at, direction, true)
+                        && edge.abs_diff(caret.head()) < neighbor.node_size()
+                        && self.source_position(caret.head()).is_some()
+                    {
+                        return Some(caret);
+                    }
+                }
+                return edges.into_iter().find_map(|(edge, _)| {
+                    let at = self.doc.resolve(edge).ok()?;
+                    GapCursor::valid(&at).then(|| GapCursor::create(at))
+                });
+            }
+            start = end;
+        }
+        None
     }
     /// A single plain-text ReplaceStep supplies the identity of the edited
     /// source range. Validate the complete projection before preferring it to

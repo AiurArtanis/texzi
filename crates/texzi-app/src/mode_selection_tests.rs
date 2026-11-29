@@ -100,6 +100,82 @@ fn assert_primary(source: &NativeView, original: &ExternalSelections) {
 }
 
 #[test]
+fn source_caret_on_divider_enters_rich_once_and_roundtrips_without_body_changes() {
+    runtime(|| {
+        for (raw, rule) in [("一\r\n\r\n---\r\n\r\n二\n", "---"), ("***\n", "***")] {
+            let source = NativeView::fixture(raw);
+            let rich = source.sibling().unwrap();
+            let gate = ModeGate::new(source.clone(), rich.clone());
+            let before = body(&source);
+            let logical = source.snapshot().unwrap().rope.to_string();
+            let start = logical.find(rule).unwrap();
+            let end = start + rule.len();
+            for at in start..=end {
+                let snapshot = source.snapshot().unwrap();
+                let selection = ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(at, at)],
+                };
+                source
+                    .select(snapshot.revision, snapshot.view_epoch, selection.clone())
+                    .unwrap();
+
+                gate.to_rich();
+                assert!(gate.rich_mode.get(), "{}", gate.status.get());
+                let state = gate.session().state();
+                let earlier = at - start <= end - at;
+                let mapped_at = if let Some(next_text) = logical.find('二') {
+                    assert!(state.selection().cursor().is_some());
+                    if earlier { '一'.len_utf8() } else { next_text }
+                } else {
+                    assert!(state.selection().is_gap_cursor());
+                    if earlier { start } else { end }
+                };
+                assert_eq!(
+                    rich.snapshot().unwrap().selections.ranges,
+                    vec![(mapped_at, mapped_at)]
+                );
+                assert!(gate.status.get().is_empty());
+                gate.to_source();
+                assert!(!gate.rich_mode.get(), "{}", gate.status.get());
+                assert_eq!(source.snapshot().unwrap().selections, selection);
+                gate.source_mounted();
+                assert_eq!(body(&source), before);
+                assert_eq!(body(&rich), before);
+            }
+        }
+    });
+}
+
+#[test]
+fn navigating_in_rich_mode_replaces_the_saved_divider_caret() {
+    runtime(|| {
+        let source = NativeView::fixture("before\n\n---\n\nafter\n");
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich);
+        let before = body(&source);
+        let snapshot = source.snapshot().unwrap();
+        source
+            .select(
+                snapshot.revision,
+                snapshot.view_epoch,
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(9, 9)],
+                },
+            )
+            .unwrap();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        select_rich(&gate, 2, 2);
+        gate.to_source();
+        assert_eq!(source.snapshot().unwrap().selections.ranges, vec![(2, 2)]);
+        assert!(gate.status.get().is_empty());
+        assert_eq!(body(&source), before);
+    });
+}
+
+#[test]
 fn multi_source_roundtrip_keeps_primary_direction_original_view_and_body_with_one_notice() {
     runtime(|| {
         let (source, rich, gate, multi) = fixture();
