@@ -17,6 +17,10 @@
 //!   `KeyDown` / `KeyUp` ([`crate::keyboard`]); characters and IME
 //!   messages go to the focused field ([`crate::text_input`]).
 
+mod zen;
+
+pub use zen::{ZenFullScreen, enter_zen_full_screen, exit_zen_full_screen};
+
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -34,7 +38,7 @@ use windows::{
             Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute},
             Gdi::{
                 BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
-                GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
                 MonitorFromWindow, PAINTSTRUCT, ReleaseDC, ScreenToClient, UpdateWindow,
                 ValidateRect,
             },
@@ -136,6 +140,7 @@ struct WindowData {
     windowed: Cell<Option<WINDOWPLACEMENT>>,
     /// Its frame's style bits before it went full screen.
     windowed_style: Cell<isize>,
+    zen_full_screen: Cell<Option<zen::ActiveSession>>,
     /// The mode a hidden window was asked for, which it takes when it shows
     /// ([`crate::window_state::set_mode`]): Windows changes a window's mode
     /// by showing it.
@@ -255,6 +260,7 @@ pub(crate) fn create(
         margins: Cell::new(None),
         windowed: Cell::new(None),
         windowed_style: Cell::new(0),
+        zen_full_screen: Cell::new(None),
         held_mode: Cell::new(None),
         shell: crate::shell::Shell::new(nsh_core::desktop::WindowKind::Normal),
         root: Cell::new(None),
@@ -364,6 +370,7 @@ pub(crate) fn create_app_window(
         margins: Cell::new(None),
         windowed: Cell::new(None),
         windowed_style: Cell::new(0),
+        zen_full_screen: Cell::new(None),
         held_mode: Cell::new(None),
         shell,
         root: Cell::new(None),
@@ -556,7 +563,10 @@ pub(crate) fn set_windowed(hwnd: HWND, placement: WINDOWPLACEMENT) {
 /// Takes a top-level window to full screen on its monitor (no frame, over
 /// the taskbar), or back to where it was.
 pub(crate) fn toggle_full_screen(hwnd: HWND) {
-    toggle_full_screen_inner(hwnd);
+    if data(hwnd).is_some_and(|data| data.zen_full_screen.get().is_some()) {
+        return;
+    }
+    let _ = toggle_full_screen_inner(hwnd, false);
     full_screen_changed(hwnd);
 }
 
@@ -587,12 +597,25 @@ fn full_screen_changed(hwnd: HWND) {
     }
 }
 
-fn toggle_full_screen_inner(hwnd: HWND) {
-    let Some(data) = data(hwnd) else { return };
+const FULL_SCREEN_FRAME: isize = (WS_OVERLAPPEDWINDOW.0 | WS_POPUP.0) as isize;
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the monitor is queried with a local output value.
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info)
+}
+
+fn toggle_full_screen_inner(hwnd: HWND, preserve_activation: bool) -> Result<(), &'static str> {
+    let data = data(hwnd).ok_or("工作台窗口已关闭")?;
     if !crate::window_state::top_level(hwnd) {
-        return;
+        return Err("工作台不是顶层窗口");
     }
-    let frame = (WS_OVERLAPPEDWINDOW.0 | WS_POPUP.0) as isize;
+    let frame = FULL_SCREEN_FRAME;
     // SAFETY: plain calls on a live window with local structures.
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -602,29 +625,30 @@ fn toggle_full_screen_inner(hwnd: HWND) {
                     length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
                     ..Default::default()
                 };
-                let mut info = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
                 let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-                if GetWindowPlacement(hwnd, &mut placement).is_err()
-                    || !GetMonitorInfoW(monitor, &mut info).as_bool()
-                {
-                    return;
-                }
+                GetWindowPlacement(hwnd, &mut placement).map_err(|_| "无法读取原窗口位置")?;
+                let info = monitor_info(monitor).ok_or("无法读取工作台所在屏幕")?;
                 data.windowed.set(Some(placement));
                 data.windowed_style.set(style & frame);
                 SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !frame) | WS_POPUP.0 as isize);
                 let r = info.rcMonitor;
-                let _ = SetWindowPos(
+                let mut flags = SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+                if preserve_activation {
+                    flags |= SWP_NOACTIVATE;
+                }
+                SetWindowPos(
                     hwnd,
                     Some(HWND_TOP),
                     r.left,
                     r.top,
                     r.right - r.left,
                     r.bottom - r.top,
-                    SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-                );
+                    flags,
+                )
+                .map_err(|_| "无法铺满工作台所在屏幕")?;
+                if GetWindowLongPtrW(hwnd, GWL_STYLE) & frame != WS_POPUP.0 as isize {
+                    return Err("无法移除工作台外框");
+                }
             }
             Some(placement) => {
                 // Only the frame's bits come back: the window's own
@@ -634,19 +658,22 @@ fn toggle_full_screen_inner(hwnd: HWND) {
                     GWL_STYLE,
                     (style & !frame) | (data.windowed_style.get() & frame),
                 );
-                let _ = SetWindowPlacement(hwnd, &placement);
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-                );
+                let restored = SetWindowPlacement(hwnd, &placement);
+                let mut flags =
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED;
+                if preserve_activation {
+                    flags |= SWP_NOACTIVATE;
+                }
+                let refreshed = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+                restored.map_err(|_| "无法恢复原窗口位置")?;
+                refreshed.map_err(|_| "无法恢复工作台外框")?;
+                if GetWindowLongPtrW(hwnd, GWL_STYLE) & frame != data.windowed_style.get() & frame {
+                    return Err("无法恢复工作台外框");
+                }
             }
         }
     }
+    Ok(())
 }
 
 /// Shows a top-level window (without activating it when its attributes

@@ -13,6 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod block_styles;
 mod code_actions;
+mod frontmatter;
 mod heading_import;
 mod list_items;
 mod local_patch;
@@ -24,6 +25,7 @@ mod table_rows;
 mod table_structures;
 mod text_map;
 
+pub(crate) use frontmatter::{FRONTMATTER_NODE, FrontmatterField, FrontmatterValue};
 pub use resources::{ResourceKind, ResourceTarget, ResourceValues};
 
 pub fn manager() -> ExtensionManager {
@@ -33,6 +35,7 @@ pub fn manager() -> ExtensionManager {
                 "codeBlock":{"enableTabIndentation":true,"tabSize":4,"exitOnTripleEnter":false}}),
         ),
         kit::table_kit(),
+        frontmatter::extension(),
     ])
     .expect("fixed rich schema")
 }
@@ -42,6 +45,7 @@ pub struct Block {
     pub source: Range<usize>,
     pub node: Node,
     pub opaque: bool,
+    pub(crate) frontmatter: Option<frontmatter::Properties>,
     text_map: text_map::TextMap,
 }
 impl Block {
@@ -486,7 +490,8 @@ impl Projection {
         let mut base = 0;
         let target = self.blocks.iter().enumerate().find_map(|(index, block)| {
             let end = base + block.node.node_size();
-            let exact = block.opaque && step.from == base && step.to == end;
+            let exact =
+                block.opaque && block.frontmatter.is_none() && step.from == base && step.to == end;
             base = end;
             exact.then_some((index, block))
         });
@@ -599,7 +604,12 @@ impl Projection {
             log::info!("RICH_PROJECTION action=full_parse bytes={}", source.len());
         }
         let ast_started = trace.then(std::time::Instant::now);
-        let mut tree = markdown::to_mdast(&source, &parse_options()).map_err(message)?;
+        let mut header = schema
+            .node_type(FRONTMATTER_NODE)
+            .and_then(|_| frontmatter::read(&source));
+        let mut options = parse_options();
+        options.constructs.frontmatter = header.is_some();
+        let mut tree = markdown::to_mdast(&source, &options).map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
         list_items::recognize_empty_tasks(&mut tree, &source);
         let mut blocks = Vec::new();
@@ -615,6 +625,18 @@ impl Projection {
             })
             .collect();
         for (index, child) in children.iter().enumerate() {
+            if matches!(child, mdast::Node::Yaml(_))
+                && let Some(header) = header.take()
+            {
+                blocks.push(Block {
+                    node: frontmatter::node(schema, &source[header.span.clone()])?,
+                    source: header.span,
+                    opaque: true,
+                    frontmatter: Some(header.properties),
+                    text_map: text_map::TextMap::default(),
+                });
+                continue;
+            }
             let heading = heading_import::prepare(child, &source);
             let child = heading
                 .as_ref()
@@ -698,6 +720,7 @@ impl Projection {
                 text_map: text_map::TextMap::build(&node, child, &source, opaque, span),
                 node,
                 opaque,
+                frontmatter: None,
             });
         }
         // Markdown discards blank paragraphs. Project pairs of otherwise unused
@@ -738,6 +761,7 @@ impl Projection {
                 source: source.len()..source.len(),
                 node: empty,
                 opaque: false,
+                frontmatter: None,
                 text_map: text_map::TextMap::default(),
             });
         }
@@ -936,6 +960,7 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
             .node("paragraph", None, Fragment::empty(), vec![])
             .map_err(message)?,
         opaque: false,
+        frontmatter: None,
         text_map: text_map::TextMap::default(),
     })
 }

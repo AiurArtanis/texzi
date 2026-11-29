@@ -85,7 +85,10 @@ pub use crate::system::{
     RecoveredDraftChoice, RecoveredDraftDetails, show_recovered_draft_dialog,
     show_recovered_draft_dialog_with_details,
 };
-pub use crate::window::app_window_has_transparent_composition;
+pub use crate::window::{
+    ZenFullScreen, app_window_has_transparent_composition, enter_zen_full_screen,
+    exit_zen_full_screen,
+};
 pub use nsh_core::{
     Cursor, file_type,
     platform::{Appearance, Locale},

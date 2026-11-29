@@ -100,6 +100,187 @@ fn assert_primary(source: &NativeView, original: &ExternalSelections) {
 }
 
 #[test]
+fn yaml_frontmatter_uses_one_protected_card_and_edits_the_real_source() {
+    use crate::rich_projection::{FRONTMATTER_NODE, FrontmatterValue};
+    runtime(|| {
+        let raw = concat!(
+            "\u{feff}--- \r\n# keep this comment\nname: 'cobalt # pigment' # annotation\r\n",
+            "labels:\r\n  - one\n  - 'two words'\r\nempty: \"\"\r\nlist: []\n",
+            "unset: # notice\r\nother: null\nshape:\r\n  nested: yes\n--- \r\n",
+            "\r\nBody remains editable.\n\n***\r\n",
+        );
+        let source = NativeView::fixture(raw);
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich);
+        let initial = body(&source);
+        let snapshot = source.snapshot().unwrap();
+        let logical = snapshot.rope.to_string();
+        let at = logical.find("cobalt").unwrap();
+        let caret = ExternalSelections {
+            primary: 0,
+            ranges: vec![(at, at)],
+        };
+        source
+            .select(snapshot.revision, snapshot.view_epoch, caret.clone())
+            .unwrap();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let card = gate.frontmatter_at(0).unwrap();
+        assert!(!card.raw_only);
+        assert_eq!(card.raw, &logical[..logical.find("\n\nBody").unwrap()]);
+        assert_eq!(card.source.source, 0..card.raw.len());
+        let fields: Vec<_> = card
+            .fields
+            .iter()
+            .map(|field| (field.key.as_str(), field.value.clone()))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                ("name", FrontmatterValue::Scalar("cobalt # pigment".into())),
+                (
+                    "labels",
+                    FrontmatterValue::List(vec!["one".into(), "two words".into()])
+                ),
+                ("empty", FrontmatterValue::Scalar(String::new())),
+                ("list", FrontmatterValue::List(vec![])),
+                ("unset", FrontmatterValue::Unset),
+                ("other", FrontmatterValue::Unset),
+                ("shape", FrontmatterValue::Complex),
+            ]
+        );
+        let session = gate.session();
+        let state = session.state();
+        assert_eq!(state.doc().child(0).ty().name(), FRONTMATTER_NODE);
+        assert!(state.selection().as_node().is_some());
+        assert_eq!(
+            state.doc().child(1).text_content(),
+            "Body remains editable."
+        );
+        assert_eq!(state.doc().child(2).ty().name(), "horizontalRule");
+        assert!(gate.frontmatter_at(1).is_none());
+        let mut delete = state.tr();
+        delete.delete(0, 1).unwrap();
+        session.dispatch(delete).unwrap();
+        assert!(!gate.status.get().is_empty());
+        assert_eq!(body(&source), initial);
+        gate.to_source();
+        assert_eq!(source.snapshot().unwrap().selections, caret);
+        gate.source_mounted();
+
+        gate.to_rich();
+        gate.edit_raw_block(&gate.frontmatter_at(0).unwrap().source)
+            .unwrap();
+        assert!(!gate.rich_mode.get());
+        assert_eq!(
+            source.snapshot().unwrap().selections.ranges,
+            vec![(0, card.raw.len())]
+        );
+        gate.source_mounted();
+        let snapshot = source.snapshot().unwrap();
+        source
+            .edit(
+                snapshot.revision,
+                snapshot.view_epoch,
+                vec![(at..at + "cobalt".len(), "azure".into())],
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(at + 5, at + 5)],
+                },
+                ExternalEditKind::Other,
+            )
+            .unwrap();
+        source.notify();
+        assert_eq!(
+            body(&source).bytes,
+            raw.replacen("cobalt", "azure", 1).as_bytes()
+        );
+        gate.shell_history(true).unwrap();
+        assert_eq!(body(&source).bytes, initial.bytes);
+        assert_eq!(body(&source).eols, initial.eols);
+
+        let snapshot = source.snapshot().unwrap();
+        let body_end = logical.find("editable.").unwrap() + "editable.".len();
+        source
+            .select(
+                snapshot.revision,
+                snapshot.view_epoch,
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(body_end, body_end)],
+                },
+            )
+            .unwrap();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let session = gate.session();
+        let mut edit = session.state().tr();
+        edit.insert_text("!", None, None);
+        session.dispatch(edit).unwrap();
+        assert_eq!(
+            body(&source).bytes,
+            raw.replacen("editable.", "editable.!", 1).as_bytes()
+        );
+        assert_eq!(gate.frontmatter_at(0).unwrap().raw, card.raw);
+        gate.shell_history(true).unwrap();
+        assert_eq!(body(&source).bytes, initial.bytes);
+        assert_eq!(body(&source).profile, initial.profile);
+        assert_eq!(body(&source).eols, initial.eols);
+    });
+}
+
+#[test]
+fn yaml_frontmatter_requires_the_file_start_and_keeps_raw_only_recovery_exact() {
+    use crate::rich_projection::FRONTMATTER_NODE;
+    runtime(|| {
+        let manager = manager();
+        for raw in [
+            "---\n\nA regular paragraph.\n\n---\n",
+            "---\nname: no closing marker\n",
+            "A regular paragraph.\n\n---\nname: after the start\n---\n",
+            "```yaml\n---\nname: inside a fence\n---\n```\n",
+            "+++\nname = 'TOML'\n+++\n",
+        ] {
+            let parsed = Projection::parse(manager.schema(), raw.into()).unwrap();
+            assert!(
+                parsed
+                    .blocks
+                    .iter()
+                    .all(|block| block.frontmatter.is_none())
+            );
+            assert_eq!(parsed.source, raw);
+        }
+
+        let source = NativeView::fixture("---\ncolor: indigo\n'color': amber\n---\n");
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich);
+        let before = body(&source);
+        let snapshot = source.snapshot().unwrap();
+        let eof = snapshot.rope.len_bytes();
+        let caret = ExternalSelections {
+            primary: 0,
+            ranges: vec![(eof, eof)],
+        };
+        source
+            .select(snapshot.revision, snapshot.view_epoch, caret.clone())
+            .unwrap();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(
+            gate.session().state().doc().child(0).ty().name(),
+            FRONTMATTER_NODE
+        );
+        let card = gate.frontmatter_at(0).unwrap();
+        assert!(card.raw_only);
+        assert!(card.fields.is_empty());
+        assert_eq!(card.raw, "---\ncolor: indigo\n'color': amber\n---");
+        gate.to_source();
+        assert_eq!(source.snapshot().unwrap().selections, caret);
+        assert_eq!(body(&source), before);
+    });
+}
+
+#[test]
 fn source_caret_on_divider_enters_rich_once_and_roundtrips_without_body_changes() {
     runtime(|| {
         for (raw, rule) in [("一\r\n\r\n---\r\n\r\n二\n", "---"), ("***\n", "***")] {

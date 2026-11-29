@@ -74,7 +74,7 @@ fn placement_of(hwnd: HWND) -> Option<WINDOWPLACEMENT> {
         .then_some(placement)
 }
 
-fn window_rect(hwnd: HWND) -> Option<RECT> {
+pub(crate) fn window_rect(hwnd: HWND) -> Option<RECT> {
     let mut rect = RECT::default();
     // SAFETY: a query with a local out value.
     unsafe { GetWindowRect(hwnd, &mut rect) }

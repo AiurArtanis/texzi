@@ -49,3 +49,5 @@ The source editor can separately color Markdown quote and emphasis tokens from t
 The application can style an editable paragraph that begins with an image and has following inline content as one card. Its unselected leading image uses the text layout's middle attachment alignment. A read-only page can set the width of its fold markers independently of its line height. Ordinary editor defaults still apply without these options.
 
 From the workspace on Windows x64, run `cargo test --workspace --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1`. Document/source/rich integration, mode switches, focus, Zen Escape, and shortcut arbitration are exercised by texzi's workspace tests. CI builds and packages the same checkout.
+
+- `Command` 提供可选 `scope_page` 与 `on_scope_page`，用于同一 Spotlight 输入和真实结果间的 Tab／Shift+Tab 域切换。域变化选择首个可用结果并复用匹配计数，原有箭头与执行继续使用命令组件。输入法组合期间保留原生 Enter／Esc，并防止逃逸的 Tab 改焦。未传 scope 的 Command 保持既有行为。应用定向验证入口在 `app_shell/spotlight_tests.rs`。

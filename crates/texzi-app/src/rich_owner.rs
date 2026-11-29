@@ -2,7 +2,7 @@
 mod find;
 use crate::{
     editor_owner::NativeView,
-    rich_projection::{Projection, manager},
+    rich_projection::{FrontmatterField, Projection, manager},
 };
 pub(crate) use find::RenderedText;
 use nsh_base::{
@@ -11,7 +11,7 @@ use nsh_base::{
         commands::BoxCommand,
         extensions::{ExtensionManager, keymap::keymap},
         state::{
-            EditorState, EditorStateConfig, Selection, TextSelection, Transaction,
+            EditorState, EditorStateConfig, NodeSelection, Selection, TextSelection, Transaction,
             TransactionOrigin,
         },
         view::{EditorSession, NodeViews},
@@ -121,8 +121,8 @@ impl RichOwner {
         let mut config = EditorStateConfig::new(m.schema().clone())
             .doc(p.doc.clone())
             .plugins(plugins);
-        if let Some((a, h)) = restored_selection(&p, &s.selections) {
-            config = config.selection(TextSelection::create(&p.doc, a, Some(h)));
+        if let Some(selection) = restored_selection(&p, &s.selections) {
+            config = config.selection(selection);
         }
         let state = EditorState::create(config).map_err(|e| e.to_string())?;
         let session = EditorSession::new(state, NodeViews::new());
@@ -438,8 +438,8 @@ impl RichOwner {
                     let mut config = EditorStateConfig::new(state.schema().clone())
                         .doc(p.doc.clone())
                         .plugins(state.plugins().to_vec());
-                    if let Some((a, h)) = restored_selection(&p, &u.snapshot.selections) {
-                        config = config.selection(TextSelection::create(&p.doc, a, Some(h)));
+                    if let Some(selection) = restored_selection(&p, &u.snapshot.selections) {
+                        config = config.selection(selection);
                     }
                     let new = EditorState::create(config).map_err(|e| e.to_string())?;
                     Ok((p, new))
@@ -480,17 +480,34 @@ impl RichOwner {
     }
 }
 
-fn restored_selection(p: &Projection, s: &ExternalSelections) -> Option<(usize, usize)> {
+fn restored_selection(p: &Projection, s: &ExternalSelections) -> Option<Selection> {
+    if p.blocks
+        .first()
+        .is_some_and(|block| block.frontmatter.is_some())
+    {
+        return mode_selection(p, s);
+    }
     let (a, h) = *s.ranges.get(s.primary)?;
-    Some((p.nearest_rich_position(a)?, p.nearest_rich_position(h)?))
+    Some(TextSelection::create(
+        &p.doc,
+        p.nearest_rich_position(a)?,
+        Some(p.nearest_rich_position(h)?),
+    ))
 }
 
 fn mode_selection(p: &Projection, source: &ExternalSelections) -> Option<Selection> {
     let (anchor, head) = *source.ranges.get(source.primary)?;
+    if !p.source.is_char_boundary(anchor) || !p.source.is_char_boundary(head) {
+        return None;
+    }
+    let frontmatter = p.blocks.first().filter(|block| block.frontmatter.is_some());
+    let on_card = |byte| {
+        frontmatter.is_some_and(|block| (block.source.start..=block.source.end).contains(&byte))
+    };
+    if on_card(head) {
+        return Some(NodeSelection::create(&p.doc, 0));
+    }
     let caret_at = |byte| {
-        if !p.source.is_char_boundary(byte) {
-            return None;
-        }
         let mapped = p
             .nearest_rich_position(byte)
             .map(|pos| TextSelection::create(&p.doc, pos, None));
@@ -502,11 +519,19 @@ fn mode_selection(p: &Projection, source: &ExternalSelections) -> Option<Selecti
         }
         p.divider_caret(byte).or(mapped)
     };
-    let anchor_caret = caret_at(anchor)?;
-    if anchor == head {
-        return Some(anchor_caret);
+    let head_caret = caret_at(head).or_else(|| {
+        let card = frontmatter?;
+        // A YAML-only document can end with an unmapped line ending. Keep its
+        // source offset on the normal pristine roundtrip via the same card.
+        let tail = p.source.get(card.source.end..)?;
+        tail.bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            .then(|| NodeSelection::create(&p.doc, 0))
+    })?;
+    if anchor == head || on_card(anchor) || head_caret.as_node().is_some() {
+        return Some(head_caret);
     }
-    let head_caret = caret_at(head)?;
+    let anchor_caret = caret_at(anchor)?;
     let anchor = anchor_caret.resolved_anchor();
     let head = head_caret.resolved_head();
     Some(
@@ -573,33 +598,34 @@ fn protect_raw_blocks(p: &Projection, transactions: &[Transaction]) -> Result<()
                 .map_err(|e| e.to_string())?;
             let mut removed = Vec::new();
             for (index, (span, block)) in protected.iter_mut().enumerate() {
-                if step
-                    .as_any()
-                    .downcast_ref::<ReplaceStep>()
-                    .is_some_and(|step| {
-                        let before = &transaction.docs[step_index];
-                        let empty_document = before.child_count() == 1
-                            && span.start == 0
-                            && span.end == before.content().size()
-                            && step.slice.content.child_count() == 1
-                            && before
-                                .ty()
-                                .schema()
-                                .node(
-                                    "paragraph",
-                                    None,
-                                    nsh_base::rich_editor::model::Fragment::empty(),
-                                    vec![],
-                                )
-                                .is_ok_and(|empty| step.slice.content.child(0) == &empty)
-                            && after.child_count() == 1
-                            && after.child(0) == step.slice.content.child(0);
-                        step.from == span.start
-                            && step.to == span.end
-                            && (step.slice.content.size() == 0 || empty_document)
-                            && step.slice.open_start == 0
-                            && step.slice.open_end == 0
-                    })
+                if block.frontmatter.is_none()
+                    && step
+                        .as_any()
+                        .downcast_ref::<ReplaceStep>()
+                        .is_some_and(|step| {
+                            let before = &transaction.docs[step_index];
+                            let empty_document = before.child_count() == 1
+                                && span.start == 0
+                                && span.end == before.content().size()
+                                && step.slice.content.child_count() == 1
+                                && before
+                                    .ty()
+                                    .schema()
+                                    .node(
+                                        "paragraph",
+                                        None,
+                                        nsh_base::rich_editor::model::Fragment::empty(),
+                                        vec![],
+                                    )
+                                    .is_ok_and(|empty| step.slice.content.child(0) == &empty)
+                                && after.child_count() == 1
+                                && after.child(0) == step.slice.content.child(0);
+                            step.from == span.start
+                                && step.to == span.end
+                                && (step.slice.content.size() == 0 || empty_document)
+                                && step.slice.open_start == 0
+                                && step.slice.open_end == 0
+                        })
                 {
                     removed.push(index);
                     continue;
@@ -641,6 +667,14 @@ pub struct RawBlockAction {
     pub revision: u64,
     pub source: std::ops::Range<usize>,
     pub line: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrontmatterCard {
+    pub raw: String,
+    pub fields: Vec<FrontmatterField>,
+    pub raw_only: bool,
+    pub source: RawBlockAction,
 }
 
 /// The visible mode changes only after a complete destination was prepared.
@@ -749,6 +783,25 @@ impl ModeGate {
         } else {
             None
         }
+    }
+
+    pub(crate) fn frontmatter_at(&self, position: usize) -> Option<FrontmatterCard> {
+        if position != 0 || !self.rich_mode.get() {
+            return None;
+        }
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        owner.native.track();
+        owner.revision.get();
+        let projection = owner.projection.borrow();
+        let block = projection.blocks.first()?;
+        let properties = block.frontmatter.as_ref()?;
+        Some(FrontmatterCard {
+            raw: projection.source.get(block.source.clone())?.to_owned(),
+            fields: properties.fields.clone(),
+            raw_only: properties.raw_only,
+            source: Self::raw_action(owner, block)?,
+        })
     }
 
     #[cfg(test)]

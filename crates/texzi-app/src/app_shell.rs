@@ -1,9 +1,13 @@
 //! Application shell. Native menus and the palette share command identities.
 mod draft_close;
 pub(crate) mod find_panel;
+mod frontmatter_card;
+mod fullscreen_zen;
 mod large_file;
 mod split_tabs;
 mod splitter;
+#[cfg(test)]
+mod spotlight_tests;
 mod table_hud;
 mod title_menu;
 mod zen_count;
@@ -301,6 +305,7 @@ struct Document {
     reference: ComponentRef<Editor>,
     rich_reference: ComponentRef<nsh_base::rich_editor::view::RichEditor>,
     controls: RichControlSet,
+    frontmatter: frontmatter_card::State,
     wrap: Signal<Option<bool>>,
     tab_size: Signal<Option<u32>>,
     retained_scroll: Signal<Option<(bool, f32, f32)>>,
@@ -573,6 +578,7 @@ struct Shell {
     title_menu_generation: Cell<u64>,
     find_panel: find_panel::State,
     zen: Signal<bool>,
+    zen_window: fullscreen_zen::WindowSession,
     zen_exit: Rc<crate::zen_state::ZenState>,
     chord: Signal<bool>,
     chord_generation: Cell<u64>,
@@ -868,6 +874,7 @@ impl Shell {
             title_menu_generation: Cell::new(0),
             find_panel: find_panel::State::new(),
             zen: signal(false),
+            zen_window: fullscreen_zen::WindowSession::new(),
             zen_exit: crate::zen_state::ZenState::new(),
             chord: signal(false),
             chord_generation: Cell::new(0),
@@ -895,6 +902,7 @@ impl Shell {
             quick_scanning: signal(false),
             quick_cancel: RefCell::new(None),
         });
+        s.track_zen_window_placement();
         let preferences = s.clone();
         let window_focused = computed(move || {
             preferences
@@ -1216,6 +1224,7 @@ impl Shell {
             reference,
             rich_reference,
             controls,
+            frontmatter: self.owner.run(frontmatter_card::State::new),
             wrap,
             tab_size: self.owner.run(|| signal(None)),
             retained_scroll: self.owner.run(|| signal(None)),
@@ -1234,6 +1243,16 @@ impl Shell {
         self.notice.set(String::new());
     }
     fn blocked(&self, id: &str) -> Option<String> {
+        if matches!(
+            id,
+            "texzi.view.toggleFullScreen" | "texzi.view.toggleZen" | "texzi.view.exitZen"
+        ) && self.zen_window.changing.get()
+        {
+            return Some("正在切换全屏 Zen。".into());
+        }
+        if id == "texzi.view.toggleFullScreen" && self.zen.get() {
+            return Some("请先退出全屏 Zen。".into());
+        }
         if self.settings_active() && document_action(id) {
             return Some("请先切回文档".into());
         }
@@ -1958,6 +1977,7 @@ impl Shell {
             reference,
             rich_reference,
             controls,
+            frontmatter: frontmatter_card::State::new(),
             wrap,
             tab_size: doc.tab_size,
             retained_scroll: signal(None),
@@ -2061,13 +2081,9 @@ impl Shell {
         } else {
             let stamp = self.zen.get().then(|| self.zen_stamp()).flatten();
             match self.zen_exit.escape(stamp, false) {
-                crate::zen_state::EscapeAction::Exit => {
-                    self.zen.set(false);
-                    self.notice.set(String::new());
-                    self.restore_editor_focus();
-                }
+                crate::zen_state::EscapeAction::Exit => self.set_zen(false),
                 crate::zen_state::EscapeAction::Armed => {
-                    self.notice.set("再按一次 Esc 退出 Zen".into())
+                    self.notice.set(fullscreen_zen::ESC_HINT.into())
                 }
                 crate::zen_state::EscapeAction::Ignored => {}
             }
@@ -2277,8 +2293,9 @@ impl Shell {
             "texzi.tab.reopenClosed"=>{let doc=self.closed.borrow_mut().pop();match doc{Some(ClosedTab::Document(doc))=>{let id=doc.id;self.docs.update(|ds|ds.push(doc));self.activate_primary(id);self.restore_editor_focus();},Some(ClosedTab::File(path))=>self.open(&path),None=>self.notice.set("没有已关闭标签".into())}},
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
             "texzi.sidebar.toggle"=>self.drawer().update(|v|*v=!*v),"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前源码视图：自动换行已开启"}else{"当前源码视图：自动换行已关闭"}.into());},
-            "texzi.view.toggleZen"|"texzi.view.exitZen"=>{if id.ends_with("exitZen"){self.zen.set(false);}else{self.zen.update(|v|*v=!*v);}if self.notice.get()=="再按一次 Esc 退出 Zen"{self.notice.set(String::new());}},
-            "texzi.view.toggleFullScreen"=>self.window.set_mode(if self.window.state().is_some_and(|s|s.mode==WindowMode::FullScreen){WindowMode::Normal}else{WindowMode::FullScreen}),
+            "texzi.view.toggleZen"=>self.set_zen(!self.zen.get()),
+            "texzi.view.exitZen"=>self.set_zen(false),
+            "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
             "texzi.commandPalette.open"=>self.open_quick("commands"),
             "texzi.navigation.quickOpen"=>self.open_quick("files"),
             "texzi.navigation.gotoLine"=>{if let Some(doc)=self.current(){doc.gate.to_source();if doc.gate.rich_mode.get(){self.notice.set(doc.gate.status.get());return;}}self.query.set(String::new());self.panel.set("line".into());self.notice.set("转到行的范围已切换为源码".into());},
@@ -3038,6 +3055,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 effect(move || {
                     crate::rich_images::install(&session, image_document_path.get());
                     crate::raw_block_controls::install(&session);
+                    frontmatter_card::install(&session);
                 });
                 let shell = controls_shell.clone();
                 let escape = shell.clone();
@@ -3047,6 +3065,12 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let blur_doc = focus_doc.clone();
                 let focus: Rc<dyn Fn()> =
                     Rc::new(move || shell.focus_group(if second { 2 } else { 1 }));
+                let material = escape.clone();
+                frontmatter_card::provide(
+                    rich.clone(),
+                    focus_doc.frontmatter,
+                    Rc::new(move || material.mode_glass_allowed()),
+                );
                 crate::raw_block_controls::provide(rich.clone(), controls_owner, focus.clone());
                 let table = table_hud::TableHud::new(escape.clone(), focus_doc.clone(), second);
                 let rich_escape = table.clone();
@@ -3584,12 +3608,12 @@ fn document_paper(
         .pb(move || px(if zen.get() { 46.0 } else { 0.0 }))
         .rounded(move || {
             px(if zen.get() {
-                11.0
+                0.0
             } else {
                 metric("paperRadius")
             })
         })
-        .border(border_width)
+        .border(move || if zen.get() { px(0.0) } else { border_width() })
         .border_color(move || {
             color(if !zen.get() && active() {
                 "active-paper-edge"
@@ -4348,7 +4372,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let drop_shell = s.clone();
     let zen = s.zen;
     let exit_zen = s.clone();
-    let zen_window = s.window.clone();
     let zen_armed = s.zen_exit.armed;
     let nav_panel = s.panel;
     let workbench_focused = signal(false);
@@ -4364,6 +4387,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .size_full()
         .text_color(|| color("ink-1"))
         .text_size(px(font_size("bodyUI")))
+        .style_when(move || zen.get(), |style| style.bg(|| color("paper")))
         .on_file_drop(move |event: &FileDropEvent| drop_shell.open_dropped(&event.uris))
         .child(when(
             move || !zen.get(),
@@ -4373,28 +4397,23 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             move || zen.get(),
             move || {
                 let exit = exit_zen.clone();
-                let window = zen_window.clone();
-                let caption = window.clone();
                 view()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .z_index(2)
                     .group_named("zen-exit")
-                    .h(move || caption.title_bar().top.max(px(34.0)))
-                    .w_full()
-                    .flex_row()
-                    .pr(move || window.title_bar().right)
-                    .justify_end()
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .justify_center()
                     .items_center()
-                    .child(title_icon())
-                    .child(view().flex_1().h_full().window_drag(true))
                     .child(
                         center_action(nsh_base::button())
                             .opacity(0.0)
                             .group_hover_named("zen-exit", |style| style.opacity(1.0))
                             .group_focus_within_named("zen-exit", |style| style.opacity(1.0))
                             .child(text("退出 Zen"))
-                            .on_press(move |_: &()| {
-                                exit.run("texzi.view.exitZen");
-                                exit.restore_editor_focus();
-                            }),
+                            .on_press(move |_: &()| exit.run("texzi.view.exitZen")),
                     )
             },
         ))
@@ -4554,7 +4573,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                             )
                             .child(shortcut_cap("Esc"))
                             .child(
-                                text("再按一次 Esc 退出 Zen")
+                                text(fullscreen_zen::ESC_HINT)
                                     .text_size(px(font_size("label")))
                                     .number_of_lines(1),
                             )
@@ -5208,12 +5227,20 @@ fn palette_commands(
     entries
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuickScope {
     All,
     Commands,
     Files,
     Settings,
+}
+
+impl QuickScope {
+    fn page(self, backward: bool) -> Self {
+        let pages = [Self::All, Self::Commands, Self::Files, Self::Settings];
+        let step = if backward { pages.len() - 1 } else { 1 };
+        pages[(self as usize + step) % pages.len()]
+    }
 }
 
 fn spotlight_scopes(
@@ -5310,6 +5337,7 @@ fn spotlight_match(label: &str, query: &str) -> impl IntoElement + use<> {
 fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
     let query = s.palette_query;
     let scope = s.quick_scope;
+    let panel = s.panel;
     let command = component_ref::<nsh_base::Command>();
     let compact = s.compact_menu();
     let files = quick_lists_files(mode);
@@ -5388,6 +5416,7 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
     let notice = s.quick_notice;
     let scanning = s.quick_scanning;
     let scan_details = signal(false);
+    let result_count = signal(None);
     let stop = s.clone();
     let description = local_glass_description("muted-readable");
     let content = view()
@@ -5397,6 +5426,17 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
         .child(
             nsh_base::command()
                 .component_ref(&command)
+                .scope_page(move || spotlight.then(|| scope.get() as u32))
+                .on_scope_page(move |backward: &bool| {
+                    if panel.get_untracked() == "spotlight" {
+                        scope.set(scope.get_untracked().page(*backward));
+                    }
+                })
+                .on_result_count_change(move |count: &u32| {
+                    if result_count.get_untracked() != Some(*count) {
+                        result_count.set(Some(*count));
+                    }
+                })
                 .items(move || {
                     if !files {
                         let folded = query.with(|query| query.trim().to_lowercase());
@@ -5431,7 +5471,10 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                     _ => "搜索命令名称或 ID",
                 })
                 .auto_focus(true)
-                .loading(move || files && scanning.get())
+                .loading(move || {
+                    files && scanning.get()
+                        && (!spotlight || matches!(scope.get(), QuickScope::All | QuickScope::Files))
+                })
                 .search_class("h-8 flex-1 min-w-0")
                 .search_bar_class(INPUT_FOCUS_WITHIN)
                 .search_bar_style(move |s| {
@@ -5543,7 +5586,19 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                 .border_t(border_width)
                 .border_color(divider)
                 .child(view().flex_row().flex_wrap().items_center().justify_between().gap(px(4.0))
-                    .child(text("↑↓ 选择 · Enter 打开或执行 · Esc 关闭")
+                    .child(spotlight.then(|| {
+                        text(move || result_count.get().map_or_else(String::new, |count| {
+                            format!("{count} 项结果")
+                        }))
+                        .text_color(description)
+                        .text_size(px(font_size("meta")))
+                        .tabular_nums()
+                    }))
+                    .child(text(if spotlight {
+                        "Tab / Shift+Tab 切换范围 · ↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
+                    } else {
+                        "↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
+                    })
                         .text_color(description).text_size(px(font_size("meta"))))
                     .child(when(move || files && scanning.get(), move || {
                         let stop = stop.clone();
