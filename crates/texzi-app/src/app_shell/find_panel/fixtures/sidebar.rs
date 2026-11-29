@@ -105,13 +105,141 @@ fn SidebarPanesFixture() -> impl IntoElement {
     activate(&matches[0]);
     assert_eq!(right.source.snapshot().unwrap().selections.ranges, [(0, 3)]);
     shell.close_panel();
-    view()
+    view().test_id("test.sidebar.panes-complete")
+}
+
+fn windows_core() -> Core<ApproxTextEngine> {
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.set_environment(nsh_core::element::Environment {
+        os: nsh_core::platform::Os::Windows,
+        ..Default::default()
+    });
+    core
+}
+
+fn mounted(
+    core: &mut Core<ApproxTextEngine>,
+    ids: &mut std::collections::HashMap<String, nsh_core::NodeId>,
+) {
+    for _ in 0..4 {
+        core.run_component_tasks();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                if let nsh_core::MountItem::ViewProps { id, props } = item
+                    && let Some(name) = props.test_id
+                {
+                    ids.insert(name.to_string(), id);
+                }
+            }
+        }
+    }
 }
 
 #[test]
 fn sidebar_selection_follows_the_active_buffer_and_rejects_stale_result_activation() {
-    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    let mut core = windows_core();
     core.mount_root(&Root::new::<SidebarPanesFixture>(|| ()));
-    core.run_component_tasks();
-    core.commit();
+    let mut ids = Default::default();
+    mounted(&mut core, &mut ids);
+    assert!(
+        ids.contains_key("test.sidebar.panes-complete"),
+        "pane assertions finished"
+    );
+}
+
+#[component]
+fn SidebarRootChangeFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(NativeView::fixture("cat cat"), None, Some(false));
+    let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/app_shell");
+    let first = parent.join("find_panel/fixtures");
+    let second = parent.join("sidebar_search");
+    shell.show_folder(first.clone());
+    shell.search_query.set("cat".into());
+    shell.run("texzi.find.inFolder");
+    let close = shell.clone();
+    let local = shell.clone();
+    let check = shell.clone();
+    let cached = Rc::new(RefCell::new(None::<(SearchHit, ChooseHit)>));
+    let save = cached.clone();
+    let sentinel = Arc::new(AtomicBool::new(false));
+    let old = sentinel.clone();
+    let right = second.clone();
+    let active = doc.clone();
+    let complete = signal(false);
+    view()
+        .child(
+            nsh_base::button()
+                .test_id("close-probe-root")
+                .on_press(move |_: &()| {
+                    assert!(crate::app_shell::sidebar_search::folder_current(&close));
+                    assert_eq!(close.root.get(), Some(first.clone()));
+                    close.search_cancel.replace(Some(old.clone()));
+                    close.run("texzi.folder.close");
+                    assert_eq!(close.panel.get(), "folder");
+                    assert!(close.root.get().is_none());
+                    assert!(!crate::app_shell::sidebar_search::folder_current(&close));
+                }),
+        )
+        .child(
+            nsh_base::button()
+                .test_id("reopen-probe-root")
+                .on_press(move |_: &()| {
+                    assert!(sentinel.load(Ordering::Acquire));
+                    assert!(side_state::showing(&local) && bound(&local, &active));
+                    let (hits, choose) = rows(&local, &active);
+                    assert_eq!(
+                        hits.iter()
+                            .map(|h| h.source_match.clone())
+                            .collect::<Vec<_>>(),
+                        [0..3, 4..7]
+                    );
+                    save.replace(Some((hits[1].clone(), choose)));
+                    local.show_folder(right.clone());
+                    assert!(!side_state::showing(&local));
+                }),
+        )
+        .child(
+            nsh_base::button()
+                .test_id("check-probe-root")
+                .on_press(move |_: &()| {
+                    assert!(crate::app_shell::sidebar_search::folder_current(&check));
+                    assert_eq!(check.search_origin.get().unwrap().0, second);
+                    assert!(sidebar_rows(&check).is_none());
+                    assert!(check.find_panel.target.borrow().is_none());
+                    let before = doc.source.snapshot().unwrap().selections.ranges;
+                    let (stale, activate) = cached.take().unwrap();
+                    activate(&stale);
+                    assert_eq!(doc.source.snapshot().unwrap().selections.ranges, before);
+                    let fresh = crate::app_shell::sidebar_search::scan_folder(
+                        second.clone(),
+                        "cat".into(),
+                        SearchFlags::default(),
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                    assert!(!fresh.hits.is_empty());
+                    assert!(fresh.hits.iter().all(|hit| hit.path.starts_with(&second)));
+                    check.close_panel();
+                    complete.set(true);
+                }),
+        )
+        .child(when(complete, || {
+            view().test_id("test.sidebar.roots-complete")
+        }))
+}
+#[test]
+fn closing_a_root_rebinds_the_active_document_and_rejects_its_hits_under_a_new_root() {
+    use nsh_core::{EventKind, EventPayload};
+    let mut core = windows_core();
+    core.mount_root(&Root::new::<SidebarRootChangeFixture>(|| ()));
+    let mut ids = Default::default();
+    for action in ["close-probe-root", "reopen-probe-root", "check-probe-root"] {
+        mounted(&mut core, &mut ids);
+        assert!(core.component_event(ids[action], EventKind::Press, &EventPayload::None));
+    }
+    mounted(&mut core, &mut ids);
+    assert!(
+        ids.contains_key("test.sidebar.roots-complete"),
+        "root and stale-click assertions finished"
+    );
 }
