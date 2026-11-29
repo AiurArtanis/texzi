@@ -4,7 +4,7 @@ use nsh_base::rich_editor::{
     extensions::{ExtensionManager, kit},
     formats::{DocFormat, MarkdownFormat},
     model::{Fragment, Node, Schema},
-    state::Transaction,
+    state::{GapCursor, Selection, Transaction},
     transform::ReplaceStep,
 };
 use serde_json::json;
@@ -13,17 +13,20 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod block_styles;
 mod code_actions;
+mod frontmatter;
 mod heading_import;
 mod list_items;
 mod local_patch;
 mod plain_insert;
 mod references;
 mod resources;
+mod sidebar_positions;
 mod table_header;
 mod table_rows;
 mod table_structures;
 mod text_map;
 
+pub(crate) use frontmatter::{FRONTMATTER_NODE, FrontmatterField, FrontmatterValue};
 pub use resources::{ResourceKind, ResourceTarget, ResourceValues};
 
 pub fn manager() -> ExtensionManager {
@@ -33,6 +36,7 @@ pub fn manager() -> ExtensionManager {
                 "codeBlock":{"enableTabIndentation":true,"tabSize":4,"exitOnTripleEnter":false}}),
         ),
         kit::table_kit(),
+        frontmatter::extension(),
     ])
     .expect("fixed rich schema")
 }
@@ -42,6 +46,7 @@ pub struct Block {
     pub source: Range<usize>,
     pub node: Node,
     pub opaque: bool,
+    pub(crate) frontmatter: Option<frontmatter::Properties>,
     text_map: text_map::TextMap,
 }
 impl Block {
@@ -250,6 +255,71 @@ impl Projection {
         }
         nearest.map(|(_, pos)| pos)
     }
+    fn divider_source_contains(&self, index: usize, byte: usize) -> bool {
+        let span = &self.blocks[index].source;
+        if (span.start..=span.end).contains(&byte) {
+            return true;
+        }
+        // Parser positions omit adjoining whitespace. Only claim a source gap
+        // between this rule and its immediate neighbor or the document edge.
+        let trivia = if byte < span.start {
+            let previous = index.checked_sub(1).map(|i| self.blocks[i].source.end);
+            if previous.is_some_and(|end| byte <= end) {
+                return false;
+            }
+            previous.unwrap_or(0)..span.start
+        } else {
+            let next = self.blocks.get(index + 1).map(|block| block.source.start);
+            if byte > self.source.len() || next.is_some_and(|start| byte >= start) {
+                return false;
+            }
+            span.end..next.unwrap_or(self.source.len())
+        };
+        self.source.as_bytes().get(trivia).is_some_and(|bytes| {
+            bytes
+                .iter()
+                .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        })
+    }
+
+    /// A thematic break has a visible block but no inline source map. In mode
+    /// switches, place the caret at a mapped boundary of an adjacent block, or
+    /// in an actual editor gap when there is no neighboring text position.
+    pub(crate) fn divider_caret(&self, byte: usize) -> Option<Selection> {
+        let mut start = 0;
+        for (index, block) in self.blocks.iter().enumerate() {
+            let end = start + block.node.node_size();
+            if block.node.ty().name() == "horizontalRule"
+                && self.divider_source_contains(index, byte)
+            {
+                let mut edges = [(start, -1), (end, 1)];
+                if byte.abs_diff(block.source.start) > byte.abs_diff(block.source.end) {
+                    edges.swap(0, 1);
+                }
+                for (edge, direction) in edges {
+                    let at = self.doc.resolve(edge).ok()?;
+                    let neighbor = if direction < 0 {
+                        at.node_before()
+                    } else {
+                        at.node_after()
+                    };
+                    if let Some(neighbor) = neighbor.filter(|node| !node.is_atom())
+                        && let Some(caret) = Selection::find_from(&at, direction, true)
+                        && edge.abs_diff(caret.head()) < neighbor.node_size()
+                        && self.source_position(caret.head()).is_some()
+                    {
+                        return Some(caret);
+                    }
+                }
+                return edges.into_iter().find_map(|(edge, _)| {
+                    let at = self.doc.resolve(edge).ok()?;
+                    GapCursor::valid(&at).then(|| GapCursor::create(at))
+                });
+            }
+            start = end;
+        }
+        None
+    }
     /// A single plain-text ReplaceStep supplies the identity of the edited
     /// source range. Validate the complete projection before preferring it to
     /// a structural serializer/diff; never infer newline identity from a diff.
@@ -421,7 +491,8 @@ impl Projection {
         let mut base = 0;
         let target = self.blocks.iter().enumerate().find_map(|(index, block)| {
             let end = base + block.node.node_size();
-            let exact = block.opaque && step.from == base && step.to == end;
+            let exact =
+                block.opaque && block.frontmatter.is_none() && step.from == base && step.to == end;
             base = end;
             exact.then_some((index, block))
         });
@@ -534,7 +605,12 @@ impl Projection {
             log::info!("RICH_PROJECTION action=full_parse bytes={}", source.len());
         }
         let ast_started = trace.then(std::time::Instant::now);
-        let mut tree = markdown::to_mdast(&source, &parse_options()).map_err(message)?;
+        let mut header = schema
+            .node_type(FRONTMATTER_NODE)
+            .and_then(|_| frontmatter::read(&source));
+        let mut options = parse_options();
+        options.constructs.frontmatter = header.is_some();
+        let mut tree = markdown::to_mdast(&source, &options).map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
         list_items::recognize_empty_tasks(&mut tree, &source);
         let mut blocks = Vec::new();
@@ -550,6 +626,18 @@ impl Projection {
             })
             .collect();
         for (index, child) in children.iter().enumerate() {
+            if matches!(child, mdast::Node::Yaml(_))
+                && let Some(header) = header.take()
+            {
+                blocks.push(Block {
+                    node: frontmatter::node(schema, &source[header.span.clone()])?,
+                    source: header.span,
+                    opaque: true,
+                    frontmatter: Some(header.properties),
+                    text_map: text_map::TextMap::default(),
+                });
+                continue;
+            }
             let heading = heading_import::prepare(child, &source);
             let child = heading
                 .as_ref()
@@ -633,6 +721,7 @@ impl Projection {
                 text_map: text_map::TextMap::build(&node, child, &source, opaque, span),
                 node,
                 opaque,
+                frontmatter: None,
             });
         }
         // Markdown discards blank paragraphs. Project pairs of otherwise unused
@@ -673,6 +762,7 @@ impl Projection {
                 source: source.len()..source.len(),
                 node: empty,
                 opaque: false,
+                frontmatter: None,
                 text_map: text_map::TextMap::default(),
             });
         }
@@ -715,24 +805,8 @@ impl Projection {
         let mut base = 0;
         for b in &self.blocks {
             let size = b.node.node_size();
-            if pos == base {
-                return Some(b.source.start);
-            }
-            if pos == base + size {
-                return Some(b.source.end);
-            }
-            if pos > base && pos < base + size {
-                let mut found = b.text_map.source_positions(pos - base).last().copied();
-                if found.is_none() {
-                    found = list_items::empty_positions(b, &self.source)
-                        .into_iter()
-                        .chain(table_rows::empty_positions(b, &self.source))
-                        .find_map(|(at, byte)| (pos == base + at).then_some(byte));
-                }
-                if found.is_none() && b.node.content().size() == 0 && pos == base + 1 {
-                    return empty_position(b, &self.source);
-                }
-                return found;
+            if pos <= base + size {
+                return b.source_byte(&self.source, pos - base);
             }
             base += size;
         }
@@ -871,6 +945,7 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
             .node("paragraph", None, Fragment::empty(), vec![])
             .map_err(message)?,
         opaque: false,
+        frontmatter: None,
         text_map: text_map::TextMap::default(),
     })
 }

@@ -1,4 +1,5 @@
 //! Small native paragraph-style picker; all body edits use the existing Owner.
+use crate::origami::center_action;
 use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Projection};
 use nsh_base::{
     editor::ExternalDocument,
@@ -226,16 +227,18 @@ pub fn dialog(controls: Rc<BlockControls>, focus: Rc<dyn Fn()>) -> impl IntoElem
             } else {
                 format!("标题 {n} (H{n})")
             };
-            choices = choices.child(nsh_base::button().child(text(label)).on_press(
-                move |_: &()| {
-                    let result = choose.apply_level(level);
-                    let done = result.is_ok();
-                    choose.report(result);
-                    if done {
-                        choose_focus();
-                    }
-                },
-            ));
+            choices = choices.child(
+                center_action(nsh_base::button())
+                    .child(text(label))
+                    .on_press(move |_: &()| {
+                        let result = choose.apply_level(level);
+                        let done = result.is_ok();
+                        choose.report(result);
+                        if done {
+                            choose_focus();
+                        }
+                    }),
+            );
         }
         let status = modal.gate.status;
         let info = modal.info;
@@ -258,7 +261,7 @@ pub fn dialog(controls: Rc<BlockControls>, focus: Rc<dyn Fn()>) -> impl IntoElem
                         .child(choices)
                         .child(text(move || status.get()))
                         .child(
-                            nsh_base::button()
+                            center_action(nsh_base::button())
                                 .child(text("取消"))
                                 .on_press(move |_: &()| {
                                     cancel.cancel();

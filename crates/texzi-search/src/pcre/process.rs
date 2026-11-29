@@ -441,6 +441,7 @@ mod tests {
                 navigation: Navigation::NextFrom(0),
                 viewport: 0..9,
                 select_cap: None,
+                preview_limit: 0,
             },
         };
         let cancel = AtomicBool::new(false);

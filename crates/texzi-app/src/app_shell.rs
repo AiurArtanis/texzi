@@ -1,8 +1,14 @@
 //! Application shell. Native menus and the palette share command identities.
 mod draft_close;
 pub(crate) mod find_panel;
+mod frontmatter_card;
+mod fullscreen_zen;
 mod large_file;
+mod sidebar_search;
+mod split_tabs;
 mod splitter;
+#[cfg(test)]
+mod spotlight_tests;
 mod table_hud;
 mod title_menu;
 mod zen_count;
@@ -28,6 +34,7 @@ use nsh_core::{
     platform::Appearance,
     prelude::*,
 };
+use sidebar_search::{Flags as SearchFlags, panel as folder_search_panel};
 use std::os::windows::fs::MetadataExt;
 use std::{
     cell::{Cell, RefCell},
@@ -51,8 +58,9 @@ mod session_recovery;
 mod settings_view;
 
 use crate::origami::{
-    CONTROL_STATES, border_width, color, current_color, font_size, local_glass_description,
-    local_glass_surface, local_glass_surface_when, metric,
+    CONTROL_STATES, INPUT_FOCUS_WITHIN, border_width, center_action, color, current_color,
+    font_size, form_input, input_focus, local_glass_description, local_glass_surface,
+    local_glass_surface_when, metric,
 };
 const TITLE_ICON_WIDTH: f32 = 42.0;
 const TITLE_MENU_WIDTH: f32 = 50.0;
@@ -64,67 +72,16 @@ const SPOTLIGHT_LABEL: &str = "搜索文件、命令或设置";
 struct SearchHit {
     path: PathBuf,
     line: usize,
+    column: usize,
     text: String,
     matched: Range<usize>,
     source_match: Range<usize>,
-}
-
-impl SearchHit {
-    fn from_line(path: &Path, line: usize, text: &str, matched: Range<usize>) -> Self {
-        let start = text[..matched.start]
-            .char_indices()
-            .rev()
-            .nth(39)
-            .map_or(0, |(offset, _)| offset);
-        let end = text[start..]
-            .char_indices()
-            .nth(160)
-            .map_or(text.len(), |(offset, _)| start + offset);
-        let prefix = if start == 0 { "" } else { "…" };
-        let suffix = if end == text.len() { "" } else { "…" };
-        let offset = prefix.len();
-        Self {
-            path: path.to_owned(),
-            line,
-            text: format!("{prefix}{}{suffix}", &text[start..end]),
-            matched: offset + matched.start - start..offset + matched.end.min(end) - start,
-            source_match: matched,
-        }
-    }
-
-    fn editor_range(
-        &self,
-        body: &texzi_document::Body,
-        query: &str,
-    ) -> Option<nsh_base::editor::EditorRange> {
-        use nsh_base::editor::{EditorPosition, EditorRange};
-        let row = self.line.checked_sub(1)?;
-        let line = body.logical_line_bytes(row)?;
-        let start = line.start + self.source_match.start;
-        let end = line.start + self.source_match.end;
-        let source = body.source();
-        if start >= end
-            || end > line.end
-            || !source.get_byte_slice(start..end)?.chars().eq(query.chars())
-        {
-            return None;
-        }
-        let editor_row = source.byte_to_line(start);
-        if source.byte_to_line(end - 1) != editor_row {
-            return None;
-        }
-        let editor_start = source.line_to_byte(editor_row);
-        let col = |at| u32::try_from(source.get_byte_slice(editor_start..at)?.len_utf16_cu()).ok();
-        let row = u32::try_from(editor_row).ok()?;
-        Some(EditorRange::new(
-            EditorPosition::new(row, col(start)?),
-            EditorPosition::new(row, col(end)?),
-        ))
-    }
+    stamp: Option<Arc<sidebar_search::FileStamp>>,
 }
 
 #[derive(Clone, PartialEq)]
 struct OpenedFolderMatch {
+    second: bool,
     document: u64,
     revision: u64,
     range: nsh_base::editor::EditorRange,
@@ -199,7 +156,9 @@ const FOLDER_SEARCH_ENTRIES: usize = 2000;
 const FOLDER_SEARCH_HITS: usize = 200;
 const FOLDER_SEARCH_BYTES: usize = 1024 * 1024;
 
+#[derive(Default)]
 struct SearchReport {
+    failure: Option<String>,
     hits: Vec<SearchHit>,
     scanned: usize,
     skipped: usize,
@@ -209,13 +168,22 @@ struct SearchReport {
 }
 
 impl SearchReport {
+    fn skip(&mut self, path: &Path, error: std::io::Error) {
+        self.skipped += 1;
+        if self.errors.len() < 20 {
+            self.errors.push(format!("{}：{error}", path.display()));
+        }
+    }
     fn status(&self) -> SearchStatus {
         let completion = if self.cancelled {
             "已取消"
         } else {
             "搜索完成"
         };
-        let mut summary = format!("{completion} · 命中 {} 行", self.hits.len());
+        let mut summary = self
+            .failure
+            .clone()
+            .unwrap_or_else(|| format!("{completion} · 命中 {} 处", self.hits.len()));
         if self.limited {
             summary.push_str(" · 结果不完整");
         }
@@ -224,7 +192,7 @@ impl SearchReport {
             self.scanned, self.skipped
         );
         let budget = format!(
-            "上限 {FOLDER_SEARCH_ENTRIES} 项 · {FOLDER_SEARCH_HITS} 行 · {} MiB/文件",
+            "上限 {FOLDER_SEARCH_ENTRIES} 项 · {FOLDER_SEARCH_HITS} 处 · {} MiB/文件",
             FOLDER_SEARCH_BYTES / (1024 * 1024)
         );
         let mut detail =
@@ -299,6 +267,7 @@ struct Document {
     reference: ComponentRef<Editor>,
     rich_reference: ComponentRef<nsh_base::rich_editor::view::RichEditor>,
     controls: RichControlSet,
+    frontmatter: frontmatter_card::State,
     wrap: Signal<Option<bool>>,
     tab_size: Signal<Option<u32>>,
     retained_scroll: Signal<Option<(bool, f32, f32)>>,
@@ -564,11 +533,14 @@ struct Shell {
     query: Signal<String>,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
+    quick_generation: Cell<u64>,
+    quick_focus_origin: Cell<Option<(u64, bool)>>,
     open_title_menu: Signal<Option<title_menu::Selection>>,
     title_menu_target: Signal<Option<nsh_platform_windows::TextMenuTarget>>,
     title_menu_generation: Cell<u64>,
     find_panel: find_panel::State,
     zen: Signal<bool>,
+    zen_window: fullscreen_zen::WindowSession,
     zen_exit: Rc<crate::zen_state::ZenState>,
     chord: Signal<bool>,
     chord_generation: Cell<u64>,
@@ -584,7 +556,11 @@ struct Shell {
     expanded: Signal<Vec<PathBuf>>,
     hits: Signal<Vec<SearchHit>>,
     search_query: Signal<String>,
-    search_origin: Signal<Option<(PathBuf, String)>>,
+    search_origin: Signal<Option<(PathBuf, String, SearchFlags)>>,
+    search_flags: Signal<SearchFlags>,
+    search_generation: Cell<u64>,
+    search_composing: Signal<bool>,
+    sidebar_selected: Signal<Option<(PathBuf, Range<usize>)>>,
     search_notice: Signal<SearchStatus>,
     folder_match: Signal<Option<OpenedFolderMatch>>,
     searching: Signal<bool>,
@@ -857,11 +833,14 @@ impl Shell {
             query: signal(String::new()),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
+            quick_generation: Cell::new(0),
+            quick_focus_origin: Cell::new(None),
             open_title_menu: signal(None),
             title_menu_target: signal(None),
             title_menu_generation: Cell::new(0),
             find_panel: find_panel::State::new(),
             zen: signal(false),
+            zen_window: fullscreen_zen::WindowSession::new(),
             zen_exit: crate::zen_state::ZenState::new(),
             chord: signal(false),
             chord_generation: Cell::new(0),
@@ -878,6 +857,10 @@ impl Shell {
             hits: signal(vec![]),
             search_query: signal(String::new()),
             search_origin: signal(None),
+            search_flags: signal(SearchFlags::default()),
+            search_generation: Cell::new(0),
+            search_composing: signal(false),
+            sidebar_selected: signal(None),
             search_notice: signal(SearchStatus::default()),
             folder_match: signal(None),
             searching: signal(false),
@@ -889,6 +872,7 @@ impl Shell {
             quick_scanning: signal(false),
             quick_cancel: RefCell::new(None),
         });
+        s.track_zen_window_placement();
         let preferences = s.clone();
         let window_focused = computed(move || {
             preferences
@@ -916,6 +900,7 @@ impl Shell {
         auto_save::install(&s);
         s.watch_draft_close_focus();
         find_panel::install(&s);
+        sidebar_search::install(&s);
         // Notify observers must precede actual Shell bindings: NSH chooses
         // one newest match, so later registration could shadow a real command.
         let reset = s.zen_exit.clone();
@@ -1210,6 +1195,7 @@ impl Shell {
             reference,
             rich_reference,
             controls,
+            frontmatter: self.owner.run(frontmatter_card::State::new),
             wrap,
             tab_size: self.owner.run(|| signal(None)),
             retained_scroll: self.owner.run(|| signal(None)),
@@ -1224,10 +1210,22 @@ impl Shell {
         let id = doc.id;
         self.docs.update(|ds| ds.push(doc));
         self.activate_primary(id);
-        self.panel.set(String::new());
+        if self.panel.get_untracked() != "folder" {
+            self.panel.set(String::new());
+        }
         self.notice.set(String::new());
     }
     fn blocked(&self, id: &str) -> Option<String> {
+        if matches!(
+            id,
+            "texzi.view.toggleFullScreen" | "texzi.view.toggleZen" | "texzi.view.exitZen"
+        ) && self.zen_window.changing.get()
+        {
+            return Some("正在切换全屏 Zen。".into());
+        }
+        if id == "texzi.view.toggleFullScreen" && self.zen.get() {
+            return Some("请先退出全屏 Zen。".into());
+        }
         if self.settings_active() && document_action(id) {
             return Some("请先切回文档".into());
         }
@@ -1952,6 +1950,7 @@ impl Shell {
             reference,
             rich_reference,
             controls,
+            frontmatter: frontmatter_card::State::new(),
             wrap,
             tab_size: doc.tab_size,
             retained_scroll: signal(None),
@@ -2017,6 +2016,7 @@ impl Shell {
     }
     fn escape_blocked(&self) -> bool {
         self.modal.get()
+            || (self.panel.get() == "folder" && self.search_composing.get())
             || self
                 .current()
                 .is_some_and(|d| d.gate.busy() || d.controls.open())
@@ -2055,13 +2055,9 @@ impl Shell {
         } else {
             let stamp = self.zen.get().then(|| self.zen_stamp()).flatten();
             match self.zen_exit.escape(stamp, false) {
-                crate::zen_state::EscapeAction::Exit => {
-                    self.zen.set(false);
-                    self.notice.set(String::new());
-                    self.restore_editor_focus();
-                }
+                crate::zen_state::EscapeAction::Exit => self.set_zen(false),
                 crate::zen_state::EscapeAction::Armed => {
-                    self.notice.set("再按一次 Esc 退出 Zen".into())
+                    self.notice.set(fullscreen_zen::ESC_HINT.into())
                 }
                 crate::zen_state::EscapeAction::Ignored => {}
             }
@@ -2069,7 +2065,13 @@ impl Shell {
     }
 
     fn close_panel(self: &Rc<Self>) {
-        let closing_find = find_panel::is_open(&self.panel.get());
+        let panel = self.panel.get();
+        if is_quick_panel(&panel) {
+            self.hide_quick();
+            self.focus_quick_origin();
+            return;
+        }
+        let closing_find = find_panel::is_open(&panel);
         let previous = closing_find.then(|| self.current()).flatten();
         self.find_panel.close();
         self.zen_exit.reset();
@@ -2096,59 +2098,64 @@ impl Shell {
             self.restore_editor_focus();
         }
     }
-    fn search_folder(self: &Rc<Self>) {
-        let Some(root) = self.root.get() else {
-            self.search_notice.set("请先打开文件夹".into());
-            return;
-        };
-        let query = self.search_query.get();
-        if query.is_empty() {
-            self.search_notice.set("请输入查找文字".into());
+    fn close_quick_on_press_outside(self: &Rc<Self>, workbench_focused: Signal<bool>) {
+        if !is_quick_panel(&self.panel.get()) {
             return;
         }
-        if let Some(previous) = self.search_cancel.borrow_mut().take() {
-            previous.store(true, Ordering::Relaxed);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.search_cancel.borrow_mut() = Some(cancel.clone());
-        self.searching.set(true);
-        self.search_origin.set(Some((root.clone(), query.clone())));
-        self.hits.set(vec![]);
-        self.search_notice.set("正在搜索根目录；可以取消".into());
-        self.folder_match.set(None);
-        let worker_cancel = cancel.clone();
-        let worker_root = root.clone();
-        let shell = self.clone();
-        // The start button is replaced by Cancel while this job runs.
+        let generation = self.quick_generation.get();
+        self.hide_quick();
+
+        // Keep the focus assigned by this press. A press on blank space
+        // clears the search field without giving focus to another control.
+        let shell = Rc::downgrade(self);
         self.owner.run(|| {
-            let work = blocking(move || scan_folder(worker_root, query, worker_cancel));
             spawn(async move {
-                let result = work.await;
-                let current = shell
-                    .search_cancel
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|c| Arc::ptr_eq(c, &cancel));
-                if !current {
-                    return;
-                }
-                shell.searching.set(false);
-                if shell.root.get() != Some(root) {
-                    shell.search_notice.set("根目录已改变，旧结果已丢弃".into());
-                    return;
-                }
-                match result {
-                    Ok(report) => {
-                        shell.search_notice.set(report.status());
-                        shell.hits.set(report.hits);
-                    }
-                    Err(error) => shell
-                        .search_notice
-                        .set(format!("目录搜索失败：{error}").into()),
+                let _ = next_frame().await;
+                if let Some(shell) = shell.upgrade()
+                    && shell.quick_generation.get() == generation
+                    && !workbench_focused.get()
+                    && shell.panel.get().is_empty()
+                    && !shell.modal.get()
+                    && shell.open_title_menu.get().is_none()
+                    && shell.window.state().is_none_or(|window| window.focused)
+                {
+                    shell.focus_quick_origin();
                 }
             });
         });
     }
+
+    fn hide_quick(&self) {
+        self.find_panel.close();
+        self.zen_exit.reset();
+        self.cancel_quick(false);
+        self.panel.set(String::new());
+    }
+
+    fn focus_quick_origin(&self) {
+        if !self.settings_active()
+            && let Some((id, second)) = self.quick_focus_origin.get()
+        {
+            let still_open = if second {
+                self.split.get()
+            } else {
+                self.primary()
+            };
+            if still_open.is_some_and(|doc| doc.id == id) {
+                self.focus_group(if second { 2 } else { 1 });
+                return;
+            }
+        }
+        self.focus_active_page();
+    }
+    fn search_folder(self: &Rc<Self>) {
+        if self.root.with(Option::is_some) {
+            sidebar_search::run_folder(self, false);
+        } else {
+            find_panel::sidebar_submit(self);
+        }
+    }
+
     fn run(self: &Rc<Self>, id: &str) {
         self.run_checked(id, |shell| shell.run_ready(id));
     }
@@ -2174,6 +2181,12 @@ impl Shell {
         self.owner.run(|| action(self));
     }
     fn open_quick(self: &Rc<Self>, mode: &str) {
+        if !is_quick_panel(&self.panel.get()) {
+            self.quick_focus_origin
+                .set(self.current().map(|doc| (doc.id, self.second_active.get())));
+        }
+        self.quick_generation
+            .set(self.quick_generation.get().wrapping_add(1));
         self.palette_query.set(String::new());
         self.quick_scope.set(QuickScope::All);
         let same_mode = self.panel.get() == mode;
@@ -2196,7 +2209,7 @@ impl Shell {
             return;
         }
         match id {
-            "texzi.find.inFolder"=>self.panel.set("folder".into()),
+            "texzi.find.inFolder"=>{self.drawer().set(true); self.panel.set("folder".into());},
             "texzi.file.new"=>self.add_blank(),"texzi.file.open"=>self.pick(false),"texzi.folder.open"=>self.pick(true),
             "texzi.file.save" => self.save(false,false),
             "texzi.file.saveAs" => self.save(false,true),
@@ -2209,8 +2222,9 @@ impl Shell {
             "texzi.tab.reopenClosed"=>{let doc=self.closed.borrow_mut().pop();match doc{Some(ClosedTab::Document(doc))=>{let id=doc.id;self.docs.update(|ds|ds.push(doc));self.activate_primary(id);self.restore_editor_focus();},Some(ClosedTab::File(path))=>self.open(&path),None=>self.notice.set("没有已关闭标签".into())}},
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
             "texzi.sidebar.toggle"=>self.drawer().update(|v|*v=!*v),"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前源码视图：自动换行已开启"}else{"当前源码视图：自动换行已关闭"}.into());},
-            "texzi.view.toggleZen"|"texzi.view.exitZen"=>{if id.ends_with("exitZen"){self.zen.set(false);}else{self.zen.update(|v|*v=!*v);}if self.notice.get()=="再按一次 Esc 退出 Zen"{self.notice.set(String::new());}},
-            "texzi.view.toggleFullScreen"=>self.window.set_mode(if self.window.state().is_some_and(|s|s.mode==WindowMode::FullScreen){WindowMode::Normal}else{WindowMode::FullScreen}),
+            "texzi.view.toggleZen"=>self.set_zen(!self.zen.get()),
+            "texzi.view.exitZen"=>self.set_zen(false),
+            "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
             "texzi.commandPalette.open"=>self.open_quick("commands"),
             "texzi.navigation.quickOpen"=>self.open_quick("files"),
             "texzi.navigation.gotoLine"=>{if let Some(doc)=self.current(){doc.gate.to_source();if doc.gate.rich_mode.get(){self.notice.set(doc.gate.status.get());return;}}self.query.set(String::new());self.panel.set("line".into());self.notice.set("转到行的范围已切换为源码".into());},
@@ -2564,12 +2578,6 @@ fn source_command(id: &str) -> Option<EditorCommand> {
         _ => return None,
     })
 }
-fn button(label: &'static str, s: Rc<Shell>, id: &'static str) -> impl IntoElement {
-    nsh_base::button()
-        .child(text(label))
-        .on_press(move |_: &()| s.run(id))
-}
-
 const CHORD_PREFIX: &str = "mod+k";
 const CHORDS: &[(&str, &str)] = &[
     ("mod+o", "texzi.folder.open"),
@@ -2711,102 +2719,6 @@ fn bind_chords(s: Rc<Shell>) {
         // to Windows. A native trace is still needed to establish that boundary.
         trace_chord_shell("continuations_registered", &s, None);
     });
-}
-
-fn scan_folder(root: PathBuf, query: String, cancel: Arc<AtomicBool>) -> SearchReport {
-    let mut result = SearchReport {
-        hits: vec![],
-        scanned: 0,
-        skipped: 0,
-        limited: false,
-        cancelled: false,
-        errors: vec![],
-    };
-    let mut pending = vec![root];
-    let mut seen = 0usize;
-    while let Some(path) = pending.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            result.cancelled = true;
-            break;
-        }
-        seen += 1;
-        if seen > FOLDER_SEARCH_ENTRIES || result.hits.len() >= FOLDER_SEARCH_HITS {
-            result.limited = true;
-            break;
-        }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                result.skipped += 1;
-                if result.errors.len() < 20 {
-                    result.errors.push(format!("{}：{e}", path.display()));
-                }
-                continue;
-            }
-        };
-        if meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0 {
-            result.skipped += 1;
-            continue;
-        }
-        if meta.is_dir() {
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    let mut children = vec![];
-                    for entry in entries.take(FOLDER_SEARCH_ENTRIES + 1) {
-                        match entry {
-                            Ok(e) => children.push(e.path()),
-                            Err(_) => result.skipped += 1,
-                        }
-                    }
-                    children.sort();
-                    pending.extend(children.into_iter().rev());
-                }
-                Err(_) => result.skipped += 1,
-            }
-            continue;
-        }
-        if !meta.is_file() || meta.len() > FOLDER_SEARCH_BYTES as u64 {
-            result.skipped += 1;
-            continue;
-        }
-        let mut bytes = vec![];
-        let read = std::fs::File::open(&path).and_then(|f| {
-            f.take(FOLDER_SEARCH_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-        });
-        if let Err(e) = &read {
-            if result.errors.len() < 20 {
-                result.errors.push(format!("{}：{e}", path.display()));
-            }
-        }
-        if read.is_err() || bytes.len() > FOLDER_SEARCH_BYTES || bytes.contains(&0) {
-            result.skipped += 1;
-            continue;
-        }
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(t) => t,
-            Err(_) => {
-                result.skipped += 1;
-                continue;
-            }
-        };
-        result.scanned += 1;
-        for (index, line) in text.lines().enumerate() {
-            if let Some(start) = line.find(&query) {
-                result.hits.push(SearchHit::from_line(
-                    &path,
-                    index + 1,
-                    line,
-                    start..start + query.len(),
-                ));
-                if result.hits.len() >= FOLDER_SEARCH_HITS {
-                    result.limited = true;
-                    break;
-                }
-            }
-        }
-    }
-    result
 }
 
 fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
@@ -2970,6 +2882,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 effect(move || {
                     crate::rich_images::install(&session, image_document_path.get());
                     crate::raw_block_controls::install(&session);
+                    frontmatter_card::install(&session);
                 });
                 let shell = controls_shell.clone();
                 let escape = shell.clone();
@@ -2979,6 +2892,13 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let blur_doc = focus_doc.clone();
                 let focus: Rc<dyn Fn()> =
                     Rc::new(move || shell.focus_group(if second { 2 } else { 1 }));
+                let material = escape.clone();
+                frontmatter_card::provide(
+                    rich.clone(),
+                    focus_doc.frontmatter,
+                    escape.zen,
+                    Rc::new(move || material.mode_glass_allowed()),
+                );
                 crate::raw_block_controls::provide(rich.clone(), controls_owner, focus.clone());
                 let table = table_hud::TableHud::new(escape.clone(), focus_doc.clone(), second);
                 let rich_escape = table.clone();
@@ -3120,9 +3040,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .classes(classes)
                     .decorations(move || {
                         let mut marks = Vec::new();
-                        if !second && current_panel.get() == "folder" {
-                            if let Some(found) =
-                                folder_match.get().filter(|hit| hit.document == document)
+                        if current_panel.get() == "folder" {
+                            if let Some(found) = folder_match
+                                .get()
+                                .filter(|hit| hit.document == document && hit.second == second)
                             {
                                 folder_source.track();
                                 if folder_source
@@ -3221,9 +3142,9 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     };
                                     let mut label = breadcrumb_text(&path, root.get().as_deref());
                                     if current_panel.get() == "folder"
-                                        && let Some(hit) = folder_match
-                                            .get()
-                                            .filter(|hit| hit.document == document)
+                                        && let Some(hit) = folder_match.get().filter(|hit| {
+                                            hit.document == document && hit.second == second
+                                        })
                                     {
                                         breadcrumb_doc.source.track();
                                         if breadcrumb_doc
@@ -3516,12 +3437,12 @@ fn document_paper(
         .pb(move || px(if zen.get() { 46.0 } else { 0.0 }))
         .rounded(move || {
             px(if zen.get() {
-                11.0
+                0.0
             } else {
                 metric("paperRadius")
             })
         })
-        .border(border_width)
+        .border(move || if zen.get() { px(0.0) } else { border_width() })
         .border_color(move || {
             color(if !zen.get() && active() {
                 "active-paper-edge"
@@ -3580,7 +3501,11 @@ pub fn view_shell() -> impl IntoElement {
     render_shell(Shell::new())
 }
 
-fn title_bar(shell: Rc<Shell>) -> impl IntoElement {
+fn title_bar(
+    shell: Rc<Shell>,
+    quick_trigger: Signal<Option<Bounds<Points>>>,
+    menu_bounds: Signal<Option<Bounds<Points>>>,
+) -> impl IntoElement {
     let window = shell.window.clone();
     let search = shell.clone();
     let width = shell.clone();
@@ -3606,6 +3531,7 @@ fn title_bar(shell: Rc<Shell>) -> impl IntoElement {
             let mut row = view()
                 .flex_row()
                 .flex_shrink_0()
+                .on_layout(move |bounds: &Bounds<Points>| menu_bounds.set(Some(*bounds)))
                 .role(AccessibilityRole::Menubar);
             if compact_menus.get() {
                 row = row.child(title_menu::anchored(menus.clone(), None));
@@ -3628,6 +3554,7 @@ fn title_bar(shell: Rc<Shell>) -> impl IntoElement {
                         27.0
                     })
                 })
+                .on_layout(move |bounds: &Bounds<Points>| quick_trigger.set(Some(*bounds)))
                 .window_drag(false)
                 .child(
                     view()
@@ -3680,9 +3607,13 @@ fn title_bar(shell: Rc<Shell>) -> impl IntoElement {
                             || shortcut_cap("Ctrl+P"),
                         ))
                         .on_press(move |_: &()| {
-                            search.run_checked("texzi.navigation.quickOpen", |shell| {
-                                shell.open_quick("spotlight")
-                            });
+                            if is_quick_panel(&search.panel.get()) {
+                                search.close_panel();
+                            } else {
+                                search.run_checked("texzi.navigation.quickOpen", |shell| {
+                                    shell.open_quick("spotlight")
+                                });
+                            }
                         }),
                 ),
         )
@@ -3722,12 +3653,21 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
             },
             move || files.toggle_files(),
         ))
-        .child(activity_icon(
-            SEARCH_ICON,
-            "在文件夹中搜索",
-            move || s.panel.get() == "folder",
-            move || search.run("texzi.find.inFolder"),
-        ))
+        .child(dynamic(move || {
+            let label = if s.root.with(Option::is_some) {
+                "在文件夹中搜索"
+            } else {
+                "当前文件搜索"
+            };
+            let panel = s.panel;
+            let search = search.clone();
+            activity_icon(
+                SEARCH_ICON,
+                label,
+                move || panel.get() == "folder",
+                move || search.run("texzi.find.inFolder"),
+            )
+        }))
         .child(view().flex_1().min_h(px(0.0)))
         .child(activity_icon(
             SETTINGS_ICON,
@@ -3838,6 +3778,7 @@ fn icon_button(
 
 fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     let close = s.clone();
+    let sidebar_root = s.root;
     let panel = s.panel;
     let width = s.sidebar_width;
     let start = s.sidebar_drag_start;
@@ -3888,7 +3829,11 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                 .child(
                     text(move || {
                         if panel.get() == "folder" {
-                            "文件夹搜索"
+                            if sidebar_root.with(Option::is_some) {
+                                "文件夹搜索"
+                            } else {
+                                "当前文件搜索"
+                            }
                         } else {
                             "资源管理器"
                         }
@@ -3902,7 +3847,11 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     let close = close.clone();
                     (compact || searching_folder).then(|| {
                         let label = if searching_folder {
-                            "关闭文件夹搜索"
+                            if sidebar_root.with(Option::is_some) {
+                                "关闭文件夹搜索"
+                            } else {
+                                "关闭当前文件搜索"
+                            }
                         } else {
                             "关闭资源管理器"
                         };
@@ -3910,13 +3859,17 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(searching_folder.then(|| {
-                                text("UTF-8")
-                                    .px(px(6.0))
-                                    .rounded_full()
-                                    .bg(|| color("paper-subtle"))
-                                    .text_size(px(font_size("meta")))
-                            }))
+                            .child(
+                                (searching_folder && sidebar_root.with(Option::is_some)).then(
+                                    || {
+                                        text("UTF-8")
+                                            .px(px(6.0))
+                                            .rounded_full()
+                                            .bg(|| color("paper-subtle"))
+                                            .text_size(px(font_size("meta")))
+                                    },
+                                ),
+                            )
                             .child(icon_button(CLOSE_ICON, label, 24.0, 12.0).on_press(
                                 move |_: &()| {
                                     if searching_folder {
@@ -4044,6 +3997,122 @@ fn settings_tab_button(shell: Rc<Shell>) -> impl IntoElement {
         ))
 }
 
+fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl IntoElement {
+    let active = s.active;
+    let settings_tab = s.settings_tab;
+    let tab = s.clone();
+    let close = s.clone();
+    let id = tab_document.get_untracked().id;
+    view()
+        .relative()
+        .group_named(TAB_CLOSE_GROUP)
+        .h(px(metric("tab")))
+        .rounded(px(metric("tabRadius")))
+        .border(border_width)
+        .border_color(move || {
+            if active.get() == id && settings_tab.get() != SettingsTab::Active {
+                divider()
+            } else {
+                rgba(0).into()
+            }
+        })
+        .min_w(px(104.0))
+        .max_w(px(metric("tabLimit")))
+        .pr(px(6.0))
+        .flex_row()
+        .items_center()
+        .bg(move || {
+            if active.get() == id && settings_tab.get() != SettingsTab::Active {
+                current_color("tab-active-bg")
+            } else {
+                Hsla::from(rgba(0))
+            }
+        })
+        .child(
+            nsh_base::button()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .px(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .app_class(CONTROL_STATES)
+                .text_color(move || {
+                    color(
+                        if active.get() == id && settings_tab.get() != SettingsTab::Active {
+                            "selected-text"
+                        } else {
+                            "ink-1"
+                        },
+                    )
+                })
+                .accessibility_label(move || {
+                    Some(SharedString::from(
+                        tab_document.with(|document| document.name()),
+                    ))
+                })
+                .selected(move || active.get() == id && settings_tab.get() != SettingsTab::Active)
+                .child(dynamic(move || {
+                    let current = tab_document.get();
+                    if current.large.is_some() || current.source.disk_len() >= LARGE_BYTES {
+                        Some(large_file_chip("大文件".into()).into_element())
+                    } else {
+                        current.path.with(|path| {
+                            path.as_deref()
+                                .and_then(file_kind)
+                                .map(|kind| file_type_chip(kind).into_element())
+                        })
+                    }
+                }))
+                .child(
+                    view()
+                        .min_w(px(0.0))
+                        .flex_shrink(1.0)
+                        .overflow_hidden()
+                        .child(
+                            text(move || tab_document.with(|document| document.name()))
+                                .text_size(px(font_size("label")))
+                                .whitespace_nowrap()
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Middle),
+                        ),
+                )
+                .child(when(
+                    move || {
+                        let doc = tab_document.get();
+                        doc.source.track();
+                        doc.needs_close_confirmation()
+                    },
+                    || {
+                        view()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .app_class("rounded-full")
+                            .bg(|| color("apricot"))
+                    },
+                ))
+                .on_press(move |_: &()| {
+                    let from_settings = tab.settings_active();
+                    tab.activate_primary(id);
+                    if from_settings {
+                        tab.restore_editor_focus();
+                    }
+                }),
+        )
+        .child(tab_close_button(
+            close.clone(),
+            "关闭此标签",
+            move || active.get() == id && settings_tab.get() != SettingsTab::Active,
+            move || close.close_tab(id),
+        ))
+        .child(when(
+            move || active.get() == id && settings_tab.get() != SettingsTab::Active,
+            tab_ribbon,
+        ))
+}
+
 fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
     let docs = s.docs;
     let active = s.active;
@@ -4074,134 +4143,25 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                             move || docs.get(),
                             |doc: &Rc<Document>| doc.id,
                             move |doc, _| {
-                                let tab_document = doc;
-                                let doc = doc.get_untracked();
-                                let tab = s.clone();
-                                let close = s.clone();
-                                let id = doc.id;
-                                let label = doc.clone();
-                                view()
-                                    .relative()
-                                    .group_named(TAB_CLOSE_GROUP)
-                                    .h(px(metric("tab")))
-                                    .rounded(px(metric("tabRadius")))
-                                    .border(border_width)
-                                    .border_color(move || {
-                                        if active.get() == id
-                                            && settings_tab.get() != SettingsTab::Active
-                                        {
-                                            divider()
-                                        } else {
-                                            rgba(0).into()
-                                        }
-                                    })
-                                    .min_w(px(104.0))
-                                    .max_w(px(metric("tabLimit")))
-                                    .pr(px(6.0))
-                                    .flex_row()
-                                    .items_center()
-                                    .bg(move || {
-                                        if active.get() == id
-                                            && settings_tab.get() != SettingsTab::Active
-                                        {
-                                            current_color("tab-active-bg")
-                                        } else {
-                                            Hsla::from(rgba(0))
-                                        }
-                                    })
-                                    .child(
-                                        nsh_base::button()
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .h_full()
-                                            .px(px(10.0))
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .app_class(CONTROL_STATES)
-                                            .text_color(move || {
-                                                color(
-                                                    if active.get() == id
-                                                        && settings_tab.get() != SettingsTab::Active
-                                                    {
-                                                        "selected-text"
-                                                    } else {
-                                                        "ink-1"
-                                                    },
-                                                )
-                                            })
-                                            .accessibility_label({
-                                                let label = label.clone();
-                                                move || Some(SharedString::from(label.name()))
-                                            })
-                                            .selected(move || {
-                                                active.get() == id
-                                                    && settings_tab.get() != SettingsTab::Active
-                                            })
-                                            .child(dynamic(move || {
-                                                let current = tab_document.get();
-                                                if current.large.is_some()
-                                                    || current.source.disk_len() >= LARGE_BYTES
-                                                {
-                                                    Some(
-                                                        large_file_chip("大文件".into())
-                                                            .into_element(),
-                                                    )
-                                                } else {
-                                                    current.path.with(|path| {
-                                                        path.as_deref().and_then(file_kind).map(
-                                                            |kind| {
-                                                                file_type_chip(kind).into_element()
-                                                            },
-                                                        )
-                                                    })
-                                                }
-                                            }))
-                                            .child(
-                                                text(move || label.name())
-                                                    .text_size(px(font_size("label")))
-                                                    .min_w(px(0.0))
-                                                    .number_of_lines(1)
-                                                    .text_overflow(EllipsizeMode::Tail),
-                                            )
-                                            .child(when(
-                                                move || {
-                                                    doc.source.track();
-                                                    doc.needs_close_confirmation()
-                                                },
-                                                || {
-                                                    view()
-                                                        .w(px(6.0))
-                                                        .h(px(6.0))
-                                                        .flex_shrink_0()
-                                                        .app_class("rounded-full")
-                                                        .bg(|| color("apricot"))
-                                                },
-                                            ))
-                                            .on_press(move |_: &()| {
-                                                let from_settings = tab.settings_active();
-                                                tab.activate_primary(id);
-                                                if from_settings {
-                                                    tab.restore_editor_focus();
-                                                }
-                                            }),
+                                let id = doc.get_untracked().id;
+                                let display = computed(move || {
+                                    split_tabs::placement(
+                                        id,
+                                        active.get(),
+                                        split.with(|doc| doc.as_ref().map(|doc| doc.id)),
                                     )
-                                    .child(tab_close_button(
-                                        close.clone(),
-                                        "关闭此标签",
-                                        move || {
-                                            active.get() == id
-                                                && settings_tab.get() != SettingsTab::Active
-                                        },
-                                        move || close.close_tab(id),
-                                    ))
-                                    .child(when(
-                                        move || {
-                                            active.get() == id
-                                                && settings_tab.get() != SettingsTab::Active
-                                        },
-                                        tab_ribbon,
-                                    ))
+                                });
+                                let shell = s.clone();
+                                dynamic(move || match display.get() {
+                                    split_tabs::Placement::Single => {
+                                        Some(document_tab(shell.clone(), doc).into_element())
+                                    }
+                                    split_tabs::Placement::Combined => split.get().map(|second| {
+                                        split_tabs::render(shell.clone(), doc.get(), second)
+                                            .into_element()
+                                    }),
+                                    split_tabs::Placement::RepresentedInCombined => None,
+                                })
                             },
                         ))
                         .child(when(
@@ -4262,46 +4222,26 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let zen_footer = s.clone();
     let drop_shell = s.clone();
     let zen = s.zen;
-    let exit_zen = s.clone();
-    let zen_window = s.window.clone();
     let zen_armed = s.zen_exit.armed;
     let nav_panel = s.panel;
+    let workbench_focused = signal(false);
+    let quick_trigger = signal(None::<Bounds<Points>>);
+    let menu_bounds = signal(None::<Bounds<Points>>);
+    s.draft_dialog_host
+        .on_focus_in(move || workbench_focused.set(true));
+    s.draft_dialog_host
+        .on_focus_out(move || workbench_focused.set(false));
     crate::origami::mica_shell(view())
         .element_ref(&s.draft_dialog_host)
         .relative()
         .size_full()
         .text_color(|| color("ink-1"))
         .text_size(px(font_size("bodyUI")))
+        .style_when(move || zen.get(), |style| style.bg(|| color("paper")))
         .on_file_drop(move |event: &FileDropEvent| drop_shell.open_dropped(&event.uris))
-        .child(when(move || !zen.get(), move || title_bar(toolbar.clone())))
         .child(when(
-            move || zen.get(),
-            move || {
-                let exit = exit_zen.clone();
-                let window = zen_window.clone();
-                let caption = window.clone();
-                view()
-                    .group_named("zen-exit")
-                    .h(move || caption.title_bar().top.max(px(34.0)))
-                    .w_full()
-                    .flex_row()
-                    .pr(move || window.title_bar().right)
-                    .justify_end()
-                    .items_center()
-                    .child(title_icon())
-                    .child(view().flex_1().h_full().window_drag(true))
-                    .child(
-                        nsh_base::button()
-                            .opacity(0.0)
-                            .group_hover_named("zen-exit", |style| style.opacity(1.0))
-                            .group_focus_within_named("zen-exit", |style| style.opacity(1.0))
-                            .child(text("退出 Zen"))
-                            .on_press(move |_: &()| {
-                                exit.run("texzi.view.exitZen");
-                                exit.restore_editor_focus();
-                            }),
-                    )
-            },
+            move || !zen.get(),
+            move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
         ))
         .child(
             view()
@@ -4459,7 +4399,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                             )
                             .child(shortcut_cap("Esc"))
                             .child(
-                                text("再按一次 Esc 退出 Zen")
+                                text(fullscreen_zen::ESC_HINT)
                                     .text_size(px(font_size("label")))
                                     .number_of_lines(1),
                             )
@@ -4482,8 +4422,9 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             }
             let width = quick.clone();
             let position = quick.clone();
+            let outside = quick.clone();
             Some(
-                view()
+                overlay()
                     .absolute()
                     .top(px(metric("spotTop")))
                     .left(move || {
@@ -4492,6 +4433,17 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     .w(move || width.quick_panel_width())
                     .z_index(3)
                     .window_drag(false)
+                    .on_press_outside(move |point: &Point<Points>| {
+                        // The toolbar commands handle their own dismissal on release.
+                        let title_command = !zen.get()
+                            && [quick_trigger, menu_bounds].into_iter().any(|bounds| {
+                                bounds
+                                    .with(|frame| frame.is_some_and(|frame| frame.contains(point)))
+                            });
+                        if !title_command {
+                            outside.close_quick_on_press_outside(workbench_focused);
+                        }
+                    })
                     .child(quick_panel(quick.clone(), &mode))
                     .into_element(),
             )
@@ -4690,7 +4642,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                     }
                 }
                 fields = fields.child(
-                    nsh_base::button()
+                    center_action(nsh_base::button())
                         .element_ref(&anchor)
                         .accessibility_label("当前文档缩进宽度")
                         .disabled(shell.settings_active())
@@ -4875,7 +4827,7 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                     .text_size(px(font_size("meta"))),
             )
             .child(
-                nsh_base::button()
+                center_action(nsh_base::button())
                     .self_center()
                     .h(px(metric("field")))
                     .px(px(12.0))
@@ -5101,12 +5053,20 @@ fn palette_commands(
     entries
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuickScope {
     All,
     Commands,
     Files,
     Settings,
+}
+
+impl QuickScope {
+    fn page(self, backward: bool) -> Self {
+        let pages = [Self::All, Self::Commands, Self::Files, Self::Settings];
+        let step = if backward { pages.len() - 1 } else { 1 };
+        pages[(self as usize + step) % pages.len()]
+    }
 }
 
 fn spotlight_scopes(
@@ -5131,7 +5091,7 @@ fn spotlight_scopes(
             ]
             .into_iter()
             .map(|(scope, label)| {
-                nsh_base::button()
+                center_action(nsh_base::button())
                     .h(px(27.0))
                     .px(px(10.0))
                     .rounded_full()
@@ -5203,6 +5163,7 @@ fn spotlight_match(label: &str, query: &str) -> impl IntoElement + use<> {
 fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
     let query = s.palette_query;
     let scope = s.quick_scope;
+    let panel = s.panel;
     let command = component_ref::<nsh_base::Command>();
     let compact = s.compact_menu();
     let files = quick_lists_files(mode);
@@ -5281,6 +5242,7 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
     let notice = s.quick_notice;
     let scanning = s.quick_scanning;
     let scan_details = signal(false);
+    let result_count = signal(None);
     let stop = s.clone();
     let description = local_glass_description("muted-readable");
     let content = view()
@@ -5290,6 +5252,17 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
         .child(
             nsh_base::command()
                 .component_ref(&command)
+                .scope_page(move || spotlight.then(|| scope.get() as u32))
+                .on_scope_page(move |backward: &bool| {
+                    if panel.get_untracked() == "spotlight" {
+                        scope.set(scope.get_untracked().page(*backward));
+                    }
+                })
+                .on_result_count_change(move |count: &u32| {
+                    if result_count.get_untracked() != Some(*count) {
+                        result_count.set(Some(*count));
+                    }
+                })
                 .items(move || {
                     if !files {
                         let folded = query.with(|query| query.trim().to_lowercase());
@@ -5324,14 +5297,19 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                     _ => "搜索命令名称或 ID",
                 })
                 .auto_focus(true)
-                .loading(move || files && scanning.get())
+                .loading(move || {
+                    files && scanning.get()
+                        && (!spotlight || matches!(scope.get(), QuickScope::All | QuickScope::Files))
+                })
                 .search_class("h-8 flex-1 min-w-0")
+                .search_bar_class(INPUT_FOCUS_WITHIN)
                 .search_bar_style(move |s| {
                     s.h(px(44.0))
                         .flex_row()
                         .items_center()
                         .px(px(if compact { 2.0 } else { 12.0 }))
                         .gap(px(8.0))
+                        .rounded(px(12.0))
                         .border_b(border_width)
                         .border_color(divider)
                 })
@@ -5434,11 +5412,23 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                 .border_t(border_width)
                 .border_color(divider)
                 .child(view().flex_row().flex_wrap().items_center().justify_between().gap(px(4.0))
-                    .child(text("↑↓ 选择 · Enter 打开或执行 · Esc 关闭")
+                    .child(spotlight.then(|| {
+                        text(move || result_count.get().map_or_else(String::new, |count| {
+                            format!("{count} 项结果")
+                        }))
+                        .text_color(description)
+                        .text_size(px(font_size("meta")))
+                        .tabular_nums()
+                    }))
+                    .child(text(if spotlight {
+                        "Tab / Shift+Tab 切换范围 · ↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
+                    } else {
+                        "↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
+                    })
                         .text_color(description).text_size(px(font_size("meta"))))
                     .child(when(move || files && scanning.get(), move || {
                         let stop = stop.clone();
-                        nsh_base::button().flex_shrink_0()
+                        center_action(nsh_base::button()).flex_shrink_0()
                             .child(text("取消目录扫描").text_size(px(font_size("meta"))))
                             .on_press(move |_: &()| stop.cancel_quick(true))
                     })))
@@ -5471,308 +5461,6 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
         .child(content)
 }
 
-fn folder_search_panel(s: Rc<Shell>) -> impl IntoElement {
-    let root = s.root;
-    let query = s.search_query;
-    let origin = s.search_origin;
-    let hits = s.hits;
-    let notice = s.search_notice;
-    let searching = s.searching;
-    let submit = s.clone();
-    let enter = s.clone();
-    let cancel = s.clone();
-    let results = s.clone();
-    let field_focused = signal(false);
-    let search_details = signal(false);
-    let same_query = move || match (root.get(), origin.get()) {
-        (Some(root), Some((searched_root, searched_query))) => {
-            root == searched_root && query.get() == searched_query
-        }
-        _ => false,
-    };
-
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .px(px(9.0))
-        .pt(px(2.0))
-        .pb(px(10.0))
-        .gap(px(6.0))
-        .child(
-            view()
-                .h(px(metric("field")))
-                .px(px(8.0))
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(8.0))
-                .border(border_width)
-                .border_color(move || {
-                    if field_focused.get() {
-                        indicator()
-                    } else if !query.with(String::is_empty) {
-                        current_color("iris-border")
-                    } else {
-                        divider()
-                    }
-                })
-                .bg(|| color("paper"))
-                .child(shell_glyph(SEARCH_ICON, 14.0))
-                .child(
-                    input()
-                        .h_full()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .app_class(CONTROL_STATES)
-                        .label("文件夹搜索文字")
-                        .placeholder("搜索文件中的文字")
-                        .value(move || query.get())
-                        .on_change(move |value: &str| query.set(value.into()))
-                        .on_focus(move |_: &()| field_focused.set(true))
-                        .on_blur(move |_: &()| field_focused.set(false))
-                        .auto_focus(true)
-                        .on_submit(move |_: &str| enter.search_folder()),
-                ),
-        )
-        .child(when(
-            move || root.with(Option::is_none),
-            move || button("打开文件夹", s.clone(), "texzi.folder.open"),
-        ))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.0))
-                .child(folder_flag("普通文字", false))
-                .child(folder_flag("区分大小写", true))
-                .child(when(
-                    move || !searching.get(),
-                    move || {
-                        let submit = submit.clone();
-                        folder_search_button("开始搜索")
-                            .disabled(move || {
-                                root.with(Option::is_none) || query.with(String::is_empty)
-                            })
-                            .on_press(move |_: &()| submit.search_folder())
-                    },
-                ))
-                .child(when(searching, move || {
-                    let cancel = cancel.clone();
-                    folder_search_button("取消搜索").on_press(move |_: &()| {
-                        if let Some(active) = cancel.search_cancel.borrow().as_ref() {
-                            active.store(true, Ordering::Relaxed);
-                            cancel.search_notice.set("正在取消目录搜索…".into());
-                        }
-                    })
-                })),
-        )
-        .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
-            if !same_query() {
-                return None;
-            }
-            let root = root.get()?;
-            let mut files: Vec<(PathBuf, Vec<SearchHit>)> = Vec::new();
-            for hit in hits.get() {
-                if let Some((path, matches)) = files.last_mut()
-                    && *path == hit.path
-                {
-                    matches.push(hit);
-                } else {
-                    files.push((hit.path.clone(), vec![hit]));
-                }
-            }
-            Some(
-                view()
-                    .gap(px(8.0))
-                    .children(files.into_iter().map(|(path, matches)| {
-                        let relative = path.strip_prefix(&root).unwrap_or(&path);
-                        let title = relative
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| display_path(relative));
-                        let parent = relative
-                            .parent()
-                            .filter(|parent| !parent.as_os_str().is_empty())
-                            .map(display_path)
-                            .unwrap_or_else(|| {
-                                root.file_name().map_or_else(
-                                    || display_path(&root),
-                                    |name| name.to_string_lossy().into_owned(),
-                                )
-                            });
-                        view()
-                            .rounded(px(8.0))
-                            .border(border_width)
-                            .border_color(divider)
-                            .bg(|| color("paper"))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .label(display_path(&path))
-                                    .px(px(6.0))
-                                    .py(px(4.0))
-                                    .child(file_kind(relative).map(file_type_chip))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .child(
-                                                text(title)
-                                                    .number_of_lines(1)
-                                                    .text_overflow(EllipsizeMode::Middle)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_size(px(font_size("label"))),
-                                            )
-                                            .child(
-                                                text(parent)
-                                                    .text_color(secondary_foreground)
-                                                    .text_size(px(font_size("meta")))
-                                                    .min_w(px(0.0))
-                                                    .number_of_lines(1)
-                                                    .text_overflow(EllipsizeMode::Middle),
-                                            ),
-                                    ),
-                            )
-                            .children(matches.into_iter().map(|hit| {
-                                let shell = results.clone();
-                                nsh_base::button()
-                                    .min_h(px(27.0))
-                                    .w_full()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .border_t(border_width)
-                                    .border_color(divider)
-                                    .app_class(CONTROL_STATES)
-                                    .accessibility_label(format!(
-                                        "{} 第 {} 行，{}",
-                                        display_path(relative),
-                                        hit.line,
-                                        hit.text
-                                    ))
-                                    .child(
-                                        text(hit.line.to_string())
-                                            .flex_shrink_0()
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .tabular_nums()
-                                            .text_size(px(font_size("meta")))
-                                            .text_color(secondary_foreground),
-                                    )
-                                    .child(
-                                        text("")
-                                            .child(text(hit.text[..hit.matched.start].to_owned()))
-                                            .child(
-                                                text(hit.text[hit.matched.clone()].to_owned())
-                                                    .bg(|| color("apricot-soft"))
-                                                    .text_color(|| color("warning-fg"))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .underline(),
-                                            )
-                                            .child(text(hit.text[hit.matched.end..].to_owned()))
-                                            .min_w(px(0.0))
-                                            .flex_1()
-                                            .text_size(px(font_size("meta")))
-                                            .font_family("Cascadia Mono, Consolas, monospace")
-                                            .number_of_lines(2)
-                                            .text_overflow(EllipsizeMode::Tail),
-                                    )
-                                    .on_press(move |_: &()| open_folder_result(&shell, &hit))
-                            }))
-                    })),
-            )
-        })))
-        .child(
-            scroll().max_h(relative(0.35)).min_h(px(0.0)).child(
-                view()
-                    .gap(px(4.0))
-                    .rounded(px(8.0))
-                    .border(border_width)
-                    .border_color(move || {
-                        if same_query() && !searching.get() {
-                            color("celadon-border")
-                        } else {
-                            color("chrome-edge")
-                        }
-                    })
-                    .bg(move || {
-                        if same_query() && !searching.get() {
-                            color("celadon-soft")
-                        } else {
-                            color("paper-subtle")
-                        }
-                    })
-                    .p(px(8.0))
-                    .child(
-                        text(move || {
-                            if root.with(Option::is_none) {
-                                return "请先打开文件夹".into();
-                            }
-                            if origin.with(Option::is_some) && !same_query() {
-                                return "搜索条件已更改，按 Enter 开始搜索".into();
-                            }
-                            let status = notice.get().summary;
-                            if status.is_empty() {
-                                "按 Enter 搜索当前文件夹".into()
-                            } else {
-                                status
-                            }
-                        })
-                        .text_size(px(font_size("meta")))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .tabular_nums(),
-                    )
-                    .child(when(
-                        move || same_query() && notice.with(|status| !status.counts.is_empty()),
-                        move || {
-                            text(move || notice.with(|status| status.counts.clone()))
-                                .text_size(px(font_size("meta")))
-                                .tabular_nums()
-                                .text_color(|| color("ink-1"))
-                        },
-                    ))
-                    .child(when(
-                        move || same_query() && notice.with(|status| !status.budget.is_empty()),
-                        move || {
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.0))
-                                .child(
-                                    text(move || notice.with(|status| status.budget.clone()))
-                                        .text_size(px(font_size("meta")))
-                                        .text_color(secondary_foreground),
-                                )
-                                .child(scan_detail_button("文件夹搜索详情", search_details))
-                        },
-                    ))
-                    .child(when(
-                        move || {
-                            same_query()
-                                && search_details.get()
-                                && notice.with(|status| !status.detail.is_empty())
-                        },
-                        move || {
-                            text(move || notice.with(|status| status.detail.clone()))
-                                .text_size(px(font_size("meta")))
-                                .text_color(secondary_foreground)
-                        },
-                    )),
-            ),
-        )
-}
-
 fn scan_detail_button(label: &'static str, expanded: Signal<bool>) -> impl IntoElement {
     view()
         .role(AccessibilityRole::Button)
@@ -5803,11 +5491,9 @@ fn scan_detail_button(label: &'static str, expanded: Signal<bool>) -> impl IntoE
 }
 
 fn folder_search_button(label: &'static str) -> nsh_base::ButtonElement {
-    nsh_base::button()
+    center_action(nsh_base::button())
         .h(px(22.0))
         .px(px(7.0))
-        .items_center()
-        .justify_center()
         .rounded(px(6.0))
         .border(border_width)
         .border_color(divider)
@@ -5816,73 +5502,65 @@ fn folder_search_button(label: &'static str) -> nsh_base::ButtonElement {
         .child(text(label).text_size(px(font_size("meta"))))
 }
 
-fn folder_flag(label: &'static str, emphasized: bool) -> impl IntoElement {
-    text(label)
-        .px(px(5.0))
-        .py(px(2.0))
-        .rounded_full()
-        .bg(move || {
-            color(if emphasized {
-                "iris-soft"
-            } else {
-                "paper-subtle"
-            })
-        })
-        .text_color(move || {
-            color(if emphasized {
-                "selected-text"
-            } else {
-                "muted-readable"
-            })
-        })
-        .text_size(px(font_size("meta")))
-}
-
 fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
+    if !sidebar_search::folder_current(shell) {
+        return;
+    }
     shell.folder_match.set(None);
-    let result = hit
-        .path
-        .canonicalize()
-        .map_err(|error| error.to_string())
-        .and_then(|path| shell.open_canonical_with_view(path, None));
-    let doc = match result {
+    shell.sidebar_selected.set(None);
+    let Some(root) = shell.root.get() else { return };
+    let opened = || -> Result<_, String> {
+        let path = hit.path.canonicalize().map_err(|e| e.to_string())?;
+        if !path.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
+            return Err("文件已移出当前工作区，请重新搜索".into());
+        }
+        let matches = |doc: &Rc<Document>| {
+            doc.path.with(|p| {
+                p.as_ref()
+                    .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+            })
+        };
+        let doc = if let Some(current) = shell.current().filter(&matches) {
+            current
+        } else if let Some(right) = shell.split.get().filter(&matches) {
+            shell.focus_group(2);
+            right
+        } else {
+            shell.open_canonical_with_view(path, None)?
+        };
+        if !doc.editable_body_ready() {
+            return Err("文件已改为只读分页，请按当前文件状态查看".into());
+        }
+        let (snapshot, _) = doc.source.search_snapshot()?;
+        let range = hit
+            .verified_range(&snapshot.body)
+            .ok_or("正文已变化，请重新搜索")?;
+        doc.gate.to_source();
+        if doc.gate.rich_mode.get() {
+            return Err(doc.gate.status.get());
+        }
+        doc.source
+            .find_select(snapshot.revision.0, std::slice::from_ref(&hit.source_match))?;
+        shell.folder_match.set(Some(OpenedFolderMatch {
+            second: shell.second_active.get(),
+            document: doc.id,
+            revision: snapshot.revision.0,
+            range,
+        }));
+        shell
+            .sidebar_selected
+            .set(Some((hit.path.clone(), hit.source_match.clone())));
+        Ok(doc)
+    };
+    let doc = match opened() {
         Ok(doc) => doc,
         Err(error) => {
             shell
                 .search_notice
-                .set(format!("打开搜索结果失败：{error}").into());
+                .set(format!("定位搜索结果失败：{error}").into());
             return;
         }
     };
-    // A newly opened document clears the old editor panel. The folder
-    // results belong to the sidebar and remain available after navigation.
-    shell.panel.set("folder".into());
-    if !doc.editable_body_ready() {
-        shell
-            .search_notice
-            .set("文件已改为只读分页，当前无法按行定位。".into());
-        return;
-    }
-    doc.gate.to_source();
-    if doc.gate.rich_mode.get() {
-        shell.search_notice.set(doc.gate.status.get().into());
-        return;
-    }
-    if let Err(error) = doc.source.go_to_line(hit.line) {
-        shell.search_notice.set(format!("定位失败：{error}").into());
-        return;
-    }
-    if let Some((_, query)) = shell.search_origin.get_untracked()
-        && let Some(body) = doc.source.current_body()
-        && let Some(range) = hit.editor_range(&body, &query)
-        && let Ok(snapshot) = doc.source.snapshot()
-    {
-        shell.folder_match.set(Some(OpenedFolderMatch {
-            document: doc.id,
-            revision: snapshot.revision,
-            range,
-        }));
-    }
     shell.restore_editor_focus();
     let owner = shell.owner;
     let shell = shell.clone();
@@ -5909,7 +5587,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let query = s.query;
     let close = s.clone();
     let mut panel = view().p(px(8.0)).gap(px(8.0)).bg(frame).child(
-        nsh_base::button()
+        center_action(nsh_base::button())
             .child(text("关闭面板（Esc）"))
             .on_press(move |_: &()| close.close_panel()),
     );
@@ -5919,7 +5597,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
         let exists = s.split.get().is_some();
         panel = panel
             .child(
-                nsh_base::button()
+                center_action(nsh_base::button())
                     .child(text("编辑组 1"))
                     .on_press(move |_: &()| {
                         first.focus_group(1);
@@ -5927,7 +5605,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
                     }),
             )
             .child(
-                nsh_base::button()
+                center_action(nsh_base::button())
                     .child(text(if exists {
                         "编辑组 2"
                     } else {
@@ -5944,7 +5622,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
         panel = panel
             .child(text("源码行或行:列（从 1 开始；列按字素簇，Tab 算 1 列）"))
             .child(
-                input()
+                form_input()
                     .value(move || query.get())
                     .on_change(move |v: &str| query.set(v.into()))
                     .auto_focus(true)
@@ -6004,55 +5682,62 @@ mod tests {
     }
     #[test]
     fn directory_search_reports_real_file_hits_and_honors_cancellation() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/app_shell.rs");
-        let report = scan_folder(
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/app_shell/sidebar_search.rs");
+        let report = sidebar_search::scan_folder(
             path.clone(),
             "fn scan_folder".into(),
+            SearchFlags::default(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(report.scanned, 1);
-        assert!(
-            report
-                .hits
-                .iter()
-                .any(|hit| hit.path == path && hit.line > 1)
-        );
-        assert!(
-            report
-                .hits
-                .iter()
-                .all(|hit| &hit.text[hit.matched.clone()] == "fn scan_folder")
-        );
+        assert!(!report.hits.is_empty());
+        for hit in &report.hits {
+            assert_eq!(hit.path, path);
+            assert!(hit.line > 1);
+            assert_eq!(&hit.text[hit.matched.clone()], "fn scan_folder");
+        }
         let long = format!("{}关键字与正文", "前".repeat(240));
         let start = long.find("关键字").unwrap();
-        let match_in_excerpt = SearchHit::from_line(&path, 2, &long, start..start + "关键字".len());
-        assert_eq!(&match_in_excerpt.text[match_in_excerpt.matched], "关键字");
-        let line = "😀关键字!";
-        let hit = SearchHit::from_line(&path, 2, line, "😀".len().."😀关键字".len());
-        let body =
-            texzi_document::Body::import_decoded(&format!("first\r\n{line}"), Default::default());
-        let range = hit.editor_range(&body, "关键字").unwrap();
+        let hit = SearchHit::preview(
+            &path,
+            &texzi_search::Rope::from_str(&long),
+            start..start + "关键字".len(),
+            None,
+        );
+        assert_eq!(&hit.text[hit.matched], "关键字");
+        let body = texzi_document::Body::import_utf8("first\r\n😀关键字!", Default::default());
+        let start = "first\n😀".len();
+        let hit = SearchHit::preview(
+            &path,
+            body.source(),
+            start..start + "关键字".len(),
+            Some(Arc::new(sidebar_search::FileStamp::new(body.source()))),
+        );
+        let range = hit.verified_range(&body).unwrap();
         assert_eq!(
             (range.start.line, range.start.column, range.end.column),
             (1, 2, 5)
         );
-        assert!(hit.editor_range(&body, "关键符").is_none());
+        let changed = texzi_document::Body::import_utf8("first\n😀关键符!", Default::default());
+        assert!(hit.verified_range(&changed).is_none());
         let status = report.status();
         assert_eq!(
             status.summary,
-            format!("搜索完成 · 命中 {} 行", report.hits.len())
+            format!("搜索完成 · 命中 {} 处", report.hits.len())
         );
         assert!(status.counts.contains("1 个 UTF-8 文本"));
-        assert!(status.budget.contains("200 行"));
+        assert!(status.budget.contains("200 处"));
         assert!(!report.cancelled);
-        let report = scan_folder(
+        let report = sidebar_search::scan_folder(
             path,
             "fn scan_folder".into(),
+            SearchFlags::default(),
             Arc::new(AtomicBool::new(true)),
         );
         assert!(report.cancelled);
         assert!(report.hits.is_empty());
         assert_eq!(report.scanned, 0);
-        assert_eq!(report.status().summary, "已取消 · 命中 0 行");
+        assert_eq!(report.status().summary, "已取消 · 命中 0 处");
     }
 }

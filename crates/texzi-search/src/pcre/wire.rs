@@ -39,6 +39,7 @@ pub enum Operation {
         navigation: Navigation,
         viewport: Range<usize>,
         select_cap: Option<usize>,
+        preview_limit: usize,
     },
     Replace {
         template: String,

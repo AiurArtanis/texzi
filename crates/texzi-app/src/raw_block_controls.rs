@@ -1,5 +1,5 @@
 //! Revision-bound source entries mounted on the rich editor's real code card.
-use crate::origami::{CONTROL_STATES, color, font_size};
+use crate::origami::{CONTROL_STATES, center_action, color, font_size};
 use crate::rich_owner::ModeGate;
 use nsh_base::rich_editor::{
     model::Node,
@@ -64,7 +64,7 @@ impl NodeView for CodeCard {
                         .label(format!("原文块保护 · 第 {} 行", action.line))
                         .child(badge("原文块保护"))
                         .child(
-                            nsh_base::button()
+                            center_action(nsh_base::button())
                                 .accessibility_label(format!("选择整块 · 第 {} 行", action.line))
                                 .rounded(px(4.0))
                                 .px(px(5.0))
@@ -81,7 +81,7 @@ impl NodeView for CodeCard {
                                 }),
                         )
                         .child(
-                            nsh_base::button()
+                            center_action(nsh_base::button())
                                 .accessibility_label(format!("编辑源码 · 第 {} 行", action.line))
                                 .rounded(px(4.0))
                                 .px(px(5.0))

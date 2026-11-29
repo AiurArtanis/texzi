@@ -4,6 +4,7 @@ use std::ops::{ControlFlow, Range};
 pub const MAX_VISIBLE: usize = 5000;
 pub const MAX_SELECTIONS: usize = 5000;
 pub const MAX_CHECKPOINTS: usize = 2048;
+pub const MAX_PREVIEWS: usize = 200;
 const MIN_STRIDE: usize = 64 * 1024;
 
 /// Byte anchors are for an initial editor selection. Subsequent navigation
@@ -76,6 +77,8 @@ impl Checkpoints {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchResults {
     pub total: u64,
+    /// Requested leading hits for a result list, independent of the editor viewport.
+    pub previews: Vec<Range<usize>>,
     pub first: Option<Hit>,
     pub last: Option<Hit>,
     pub current: Option<Hit>,
@@ -94,6 +97,8 @@ pub struct SearchResults {
 pub struct Collector {
     nav: Navigation,
     total: u64,
+    previews: Vec<Range<usize>>,
+    preview_limit: usize,
     first: Option<Hit>,
     last: Option<Hit>,
     current: Option<Hit>,
@@ -115,6 +120,8 @@ impl Collector {
         Self {
             nav,
             total: 0,
+            previews: Vec::new(),
+            preview_limit: 0,
             first: None,
             last: None,
             current: None,
@@ -128,6 +135,11 @@ impl Collector {
 
     pub fn total(&self) -> u64 {
         self.total
+    }
+
+    pub fn with_previews(mut self, limit: usize) -> Self {
+        self.preview_limit = limit.min(MAX_PREVIEWS);
+        self
     }
 
     pub fn first(&self) -> Option<&Hit> {
@@ -145,6 +157,9 @@ impl Collector {
     /// the UI can display it before waiting for the complete count.
     pub fn record(&mut self, range: Range<usize>, resume_after: Option<usize>) -> bool {
         self.total += 1;
+        if self.previews.len() < self.preview_limit {
+            self.previews.push(range.clone());
+        }
         let hit = Hit {
             ordinal: self.total,
             range,
@@ -204,6 +219,7 @@ impl Collector {
         });
         SearchResults {
             total: self.total,
+            previews: self.previews,
             first: self.first,
             last: self.last,
             current,

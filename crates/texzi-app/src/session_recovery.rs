@@ -785,7 +785,7 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
         folder: shell.root.get().as_deref().map(LocalPath::from_path),
         sidebar: shell.sidebar.get(),
         sidebar_width: shell.sidebar_width.get(),
-        placement: shell.window.state().map(|state| state.placement),
+        placement: shell.window_placement_for_recovery(),
         tabs,
         active: shell.active.get(),
         split: shell
@@ -1466,6 +1466,7 @@ mod tests {
             false,
             Some(original.view.clone()),
             Some(draft.clone()),
+            super::super::large_file::PagingSettings::for_shell(&shell),
         );
         let preview = shell.make_document(
             original.id,

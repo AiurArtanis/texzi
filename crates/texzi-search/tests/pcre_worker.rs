@@ -435,6 +435,35 @@ fn check_cleanup(mode: &str, expected_exit: i32) {
     }
 }
 
+fn sidebar_previews() {
+    use texzi_search::{MAX_PREVIEWS, pcre::SearchWindow};
+    let subject = stage(&"Cat ".repeat(310));
+    let find = |pattern, limit| {
+        subject
+            .search_window(
+                q(pattern, &Scope::Document),
+                SearchWindow {
+                    navigation: Navigation::NextFrom(0),
+                    viewport: 400..407,
+                    select_cap: None,
+                    preview_limit: limit,
+                },
+                &Budget::new(&LIVE),
+                |_| {},
+            )
+            .unwrap()
+    };
+    let literal = find("Cat", 3);
+    assert_eq!(literal.total, 310);
+    assert_eq!(literal.previews, [0..3, 4..7, 8..11]);
+    assert_eq!(literal.visible, [400..403, 404..407]);
+    let zero = find("(?=Cat)", usize::MAX);
+    assert_eq!(zero.total, 310);
+    assert_eq!(zero.previews.len(), MAX_PREVIEWS);
+    assert_eq!(zero.previews.last(), Some(&(796..796)));
+    assert!(find("(?=Cat)", 0).previews.is_empty());
+}
+
 fn main() {
     let mode = env::args().nth(1);
     if mode.as_deref() == Some(pcre::WORKER_FLAG) {
@@ -468,6 +497,7 @@ fn main() {
     semantics();
     replacement();
     bounded();
+    sidebar_previews();
     cancellation();
     check_cleanup("deadline", 0);
     for _ in 0..10 {

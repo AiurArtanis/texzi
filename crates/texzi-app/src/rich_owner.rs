@@ -2,7 +2,7 @@
 mod find;
 use crate::{
     editor_owner::NativeView,
-    rich_projection::{Projection, manager},
+    rich_projection::{FrontmatterField, Projection, manager},
 };
 pub(crate) use find::RenderedText;
 use nsh_base::{
@@ -10,7 +10,10 @@ use nsh_base::{
     rich_editor::{
         commands::BoxCommand,
         extensions::{ExtensionManager, keymap::keymap},
-        state::{EditorState, EditorStateConfig, TextSelection, Transaction, TransactionOrigin},
+        state::{
+            EditorState, EditorStateConfig, NodeSelection, Selection, TextSelection, Transaction,
+            TransactionOrigin,
+        },
         view::{EditorSession, NodeViews},
     },
 };
@@ -118,8 +121,8 @@ impl RichOwner {
         let mut config = EditorStateConfig::new(m.schema().clone())
             .doc(p.doc.clone())
             .plugins(plugins);
-        if let Some((a, h)) = restored_selection(&p, &s.selections) {
-            config = config.selection(TextSelection::create(&p.doc, a, Some(h)));
+        if let Some(selection) = restored_selection(&p, &s.selections) {
+            config = config.selection(selection);
         }
         let state = EditorState::create(config).map_err(|e| e.to_string())?;
         let session = EditorSession::new(state, NodeViews::new());
@@ -179,13 +182,13 @@ impl RichOwner {
         }
         let previous = self.session.state();
         let projected = Projection::parse(previous.schema(), current.rope.to_string())?;
-        let (a, h) = restored_selection(&projected, &current.selections)
+        let selection = mode_selection(&projected, &current.selections)
             .ok_or("更新后的正文位置不能映射，原文仍可从源码访问")?;
         let next = EditorState::create(
             EditorStateConfig::new(previous.schema().clone())
                 .doc(projected.doc.clone())
                 .plugins(previous.plugins().to_vec())
-                .selection(TextSelection::create(&projected.doc, a, Some(h))),
+                .selection(selection),
         )
         .map_err(|e| e.to_string())?;
         self.session.update_state(next);
@@ -435,8 +438,8 @@ impl RichOwner {
                     let mut config = EditorStateConfig::new(state.schema().clone())
                         .doc(p.doc.clone())
                         .plugins(state.plugins().to_vec());
-                    if let Some((a, h)) = restored_selection(&p, &u.snapshot.selections) {
-                        config = config.selection(TextSelection::create(&p.doc, a, Some(h)));
+                    if let Some(selection) = restored_selection(&p, &u.snapshot.selections) {
+                        config = config.selection(selection);
                     }
                     let new = EditorState::create(config).map_err(|e| e.to_string())?;
                     Ok((p, new))
@@ -477,9 +480,67 @@ impl RichOwner {
     }
 }
 
-fn restored_selection(p: &Projection, s: &ExternalSelections) -> Option<(usize, usize)> {
+fn restored_selection(p: &Projection, s: &ExternalSelections) -> Option<Selection> {
+    if p.blocks
+        .first()
+        .is_some_and(|block| block.frontmatter.is_some())
+    {
+        return mode_selection(p, s);
+    }
     let (a, h) = *s.ranges.get(s.primary)?;
-    Some((p.nearest_rich_position(a)?, p.nearest_rich_position(h)?))
+    Some(TextSelection::create(
+        &p.doc,
+        p.nearest_rich_position(a)?,
+        Some(p.nearest_rich_position(h)?),
+    ))
+}
+
+fn mode_selection(p: &Projection, source: &ExternalSelections) -> Option<Selection> {
+    let (anchor, head) = *source.ranges.get(source.primary)?;
+    if !p.source.is_char_boundary(anchor) || !p.source.is_char_boundary(head) {
+        return None;
+    }
+    let frontmatter = p.blocks.first().filter(|block| block.frontmatter.is_some());
+    let on_card = |byte| {
+        frontmatter.is_some_and(|block| (block.source.start..=block.source.end).contains(&byte))
+    };
+    if on_card(head) {
+        return Some(NodeSelection::create(&p.doc, 0));
+    }
+    let caret_at = |byte| {
+        let mapped = p
+            .nearest_rich_position(byte)
+            .map(|pos| TextSelection::create(&p.doc, pos, None));
+        if mapped
+            .as_ref()
+            .is_some_and(|caret| caret.resolved_head().parent().is_textblock())
+        {
+            return mapped;
+        }
+        p.divider_caret(byte).or(mapped)
+    };
+    let head_caret = caret_at(head).or_else(|| {
+        let card = frontmatter?;
+        // A YAML-only document can end with an unmapped line ending. Keep its
+        // source offset on the normal pristine roundtrip via the same card.
+        let tail = p.source.get(card.source.end..)?;
+        tail.bytes()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            .then(|| NodeSelection::create(&p.doc, 0))
+    })?;
+    if anchor == head || on_card(anchor) || head_caret.as_node().is_some() {
+        return Some(head_caret);
+    }
+    let anchor_caret = caret_at(anchor)?;
+    let anchor = anchor_caret.resolved_anchor();
+    let head = head_caret.resolved_head();
+    Some(
+        match (anchor_caret.is_gap_cursor(), head_caret.is_gap_cursor()) {
+            (true, true) => head_caret,
+            (true, false) | (false, true) => TextSelection::between(anchor, head, None),
+            (false, false) => TextSelection::new(anchor.clone(), head.clone()).into(),
+        },
+    )
 }
 // An exact source edit disambiguates a collapsed caret at an inline boundary.
 // For example, after typing before a link, the inserted end is outside `[`,
@@ -537,33 +598,34 @@ fn protect_raw_blocks(p: &Projection, transactions: &[Transaction]) -> Result<()
                 .map_err(|e| e.to_string())?;
             let mut removed = Vec::new();
             for (index, (span, block)) in protected.iter_mut().enumerate() {
-                if step
-                    .as_any()
-                    .downcast_ref::<ReplaceStep>()
-                    .is_some_and(|step| {
-                        let before = &transaction.docs[step_index];
-                        let empty_document = before.child_count() == 1
-                            && span.start == 0
-                            && span.end == before.content().size()
-                            && step.slice.content.child_count() == 1
-                            && before
-                                .ty()
-                                .schema()
-                                .node(
-                                    "paragraph",
-                                    None,
-                                    nsh_base::rich_editor::model::Fragment::empty(),
-                                    vec![],
-                                )
-                                .is_ok_and(|empty| step.slice.content.child(0) == &empty)
-                            && after.child_count() == 1
-                            && after.child(0) == step.slice.content.child(0);
-                        step.from == span.start
-                            && step.to == span.end
-                            && (step.slice.content.size() == 0 || empty_document)
-                            && step.slice.open_start == 0
-                            && step.slice.open_end == 0
-                    })
+                if block.frontmatter.is_none()
+                    && step
+                        .as_any()
+                        .downcast_ref::<ReplaceStep>()
+                        .is_some_and(|step| {
+                            let before = &transaction.docs[step_index];
+                            let empty_document = before.child_count() == 1
+                                && span.start == 0
+                                && span.end == before.content().size()
+                                && step.slice.content.child_count() == 1
+                                && before
+                                    .ty()
+                                    .schema()
+                                    .node(
+                                        "paragraph",
+                                        None,
+                                        nsh_base::rich_editor::model::Fragment::empty(),
+                                        vec![],
+                                    )
+                                    .is_ok_and(|empty| step.slice.content.child(0) == &empty)
+                                && after.child_count() == 1
+                                && after.child(0) == step.slice.content.child(0);
+                            step.from == span.start
+                                && step.to == span.end
+                                && (step.slice.content.size() == 0 || empty_document)
+                                && step.slice.open_start == 0
+                                && step.slice.open_end == 0
+                        })
                 {
                     removed.push(index);
                     continue;
@@ -607,8 +669,16 @@ pub struct RawBlockAction {
     pub line: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FrontmatterCard {
+    pub raw: String,
+    pub fields: Vec<FrontmatterField>,
+    pub raw_only: bool,
+    pub source: RawBlockAction,
+}
+
 /// The visible mode changes only after a complete destination was prepared.
-struct SourceMultiSelection {
+struct SourceRoundtrip {
     revision: u64,
     source_epoch: u64,
     rich_epoch: u64,
@@ -618,7 +688,7 @@ pub struct ModeGate {
     source: Rc<NativeView>,
     rich: Rc<NativeView>,
     active: RefCell<Option<Rc<RichOwner>>>,
-    source_multi: RefCell<Option<SourceMultiSelection>>,
+    source_roundtrip: RefCell<Option<SourceRoundtrip>>,
     pub rich_mode: Signal<bool>,
     pub status: Signal<String>,
 }
@@ -645,7 +715,7 @@ impl ModeGate {
             source,
             rich,
             active: RefCell::new(None),
-            source_multi: RefCell::new(None),
+            source_roundtrip: RefCell::new(None),
             rich_mode: signal(false),
             status: signal(String::new()),
         })
@@ -713,6 +783,60 @@ impl ModeGate {
         } else {
             None
         }
+    }
+
+    pub(crate) fn frontmatter_raw_only(&self) -> Option<bool> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        owner.native.track();
+        owner.revision.get();
+        let projection = owner.projection.borrow();
+        Some(projection.blocks.first()?.frontmatter.as_ref()?.raw_only)
+    }
+
+    pub(crate) fn frontmatter_search_data(
+        &self,
+        fields: bool,
+    ) -> Option<(std::ops::Range<usize>, Vec<FrontmatterField>)> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        let projection = owner.projection.borrow();
+        let block = projection.blocks.first()?;
+        let props = block.frontmatter.as_ref()?;
+        let source = Self::raw_action(owner, block)?.source;
+        Some((
+            source,
+            if fields {
+                props.fields.clone()
+            } else {
+                Vec::new()
+            },
+        ))
+    }
+
+    pub(crate) fn frontmatter_at(&self, position: usize) -> Option<FrontmatterCard> {
+        if position != 0 || !self.rich_mode.get() {
+            return None;
+        }
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        owner.native.track();
+        owner.revision.get();
+        let projection = owner.projection.borrow();
+        let block = projection.blocks.first()?;
+        let properties = block.frontmatter.as_ref()?;
+        Some(FrontmatterCard {
+            raw: projection.source.get(block.source.clone())?.to_owned(),
+            fields: properties.fields.clone(),
+            raw_only: properties.raw_only,
+            source: Self::raw_action(owner, block)?,
+        })
     }
 
     #[cfg(test)]
@@ -815,7 +939,7 @@ impl ModeGate {
         )?;
         self.source.fence();
         self.source.trace_state("raw_block_source");
-        self.source_multi.borrow_mut().take();
+        self.source_roundtrip.borrow_mut().take();
         self.rich_mode.set(false);
         self.status.set(String::new());
         Ok(())
@@ -833,21 +957,18 @@ impl ModeGate {
         let next = prepare()?;
         let origin = self.source.snapshot()?;
         let state = next.session.state();
-        let selection = restored_selection(&next.projection.borrow(), &origin.selections)
+        let destination = mode_selection(&next.projection.borrow(), &origin.selections)
             .ok_or("当前源码位置不能映射到正文，已保留源码模式")?;
+        let selection = (destination.anchor(), destination.head());
         let mut tr = state.tr();
-        tr.set_selection(TextSelection::create(
-            state.doc(),
-            selection.0,
-            Some(selection.1),
-        ));
+        tr.set_selection(destination);
         let restored = state.apply(tr).map_err(|e| e.to_string())?;
         next.session.update_state(restored);
         next.activate()?;
         self.source.fence();
         self.source.trace_state("mode_rich");
         // Revision equality is necessary but not sufficient: real navigation
-        // in either logical view invalidates the saved multi-selection, even
+        // in either logical view invalidates the saved source selection, even
         // if the user later returns to the same coordinates. Freeze actual
         // epochs after successful activation/fencing; pure rendering and
         // selecting the same position do not change those epochs.
@@ -863,12 +984,13 @@ impl ModeGate {
             );
         }
         let multiple = source.selections.ranges.len() > 1;
-        *self.source_multi.borrow_mut() = multiple.then_some(SourceMultiSelection {
-            revision: source.revision,
-            source_epoch: source.view_epoch,
-            rich_epoch: rich.view_epoch,
-            selections: source.selections,
-        });
+        *self.source_roundtrip.borrow_mut() =
+            (source.selections != rich.selections).then_some(SourceRoundtrip {
+                revision: source.revision,
+                source_epoch: source.view_epoch,
+                rich_epoch: rich.view_epoch,
+                selections: source.selections,
+            });
         *self.active.borrow_mut() = Some(next);
         self.rich_mode.set(true);
         self.status.set(if multiple {
@@ -937,16 +1059,19 @@ impl ModeGate {
             if rich.revision != source.revision {
                 return Err("视图版本不一致，已保留正文模式".into());
             }
-            let saved = self.source_multi.borrow();
+            let saved = self.source_roundtrip.borrow();
             let restore = saved.as_ref().filter(|saved| {
                 saved.revision == source.revision
                     && saved.source_epoch == source.view_epoch
                     && saved.rich_epoch == rich.view_epoch
                     && saved.selections == source.selections
             });
-            let invalidated = saved.is_some() && restore.is_none();
-            // The independent Source view still owns its original complete
-            // multi-selection. Do not recreate its anchors on a pure roundtrip.
+            let invalidated = saved
+                .as_ref()
+                .is_some_and(|s| s.selections.ranges.len() > 1)
+                && restore.is_none();
+            // The Source view still owns its original anchors when the visible
+            // selection used only a primary range or a nearby text boundary.
             if restore.is_none() {
                 self.source
                     .select(source.revision, source.view_epoch, rich.selections)?;
@@ -962,7 +1087,7 @@ impl ModeGate {
         };
         self.source.fence();
         self.source.trace_state("mode_source");
-        self.source_multi.borrow_mut().take();
+        self.source_roundtrip.borrow_mut().take();
         self.rich_mode.set(false);
         self.status.set(if invalidated {
             "原多选已因正文或光标变化失效，已按当前选区返回源码".into()
@@ -996,7 +1121,7 @@ impl ModeGate {
     }
     pub fn source_mounted(&self) {
         self.active.borrow_mut().take();
-        self.source_multi.borrow_mut().take();
+        self.source_roundtrip.borrow_mut().take();
     }
 }
 

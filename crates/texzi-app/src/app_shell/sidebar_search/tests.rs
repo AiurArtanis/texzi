@@ -1,0 +1,42 @@
+use super::*;
+
+#[test]
+fn same_line_occurrences_obey_case_word_and_preview_bounds() {
+    let rope = Rope::from_str("Cat cat scatter\nCAT\n猫cat");
+    let live = AtomicBool::new(false);
+    for (sensitive, whole, offsets) in [
+        (false, false, vec![0, 4, 9, 16, 23]),
+        (true, false, vec![4, 9, 23]),
+        (false, true, vec![0, 4, 16, 23]),
+        (true, true, vec![4, 23]),
+    ] {
+        let options = Options {
+            case_sensitive: sensitive,
+            whole_word: whole,
+        };
+        let matcher = Matcher::Literal(Literal::new("cat", options).unwrap());
+        let all = matcher
+            .ranges(&rope, "cat", options, offsets.len(), &live)
+            .unwrap();
+        assert!(!all.more);
+        assert_eq!(
+            all.ranges.iter().map(|r| r.start).collect::<Vec<_>>(),
+            offsets
+        );
+        let bounded = matcher.ranges(&rope, "cat", options, 1, &live).unwrap();
+        assert!(bounded.more);
+        assert_eq!(bounded.ranges, all.ranges[..1]);
+    }
+}
+
+#[test]
+fn snippets_keep_absolute_match_offsets_through_multiline_and_zero_width_hits() {
+    let rope = Rope::from_str("😀abc\n下\n");
+    let path = Path::new("文.txt");
+    let hit = SearchHit::preview(path, &rope, 5..11, None);
+    assert_eq!((hit.line, hit.column, hit.source_match), (1, 4, 5..11));
+    assert_eq!(&hit.text[hit.matched], "bc");
+    let hit = SearchHit::preview(path, &rope, rope.len_bytes()..rope.len_bytes(), None);
+    assert_eq!((hit.line, hit.column), (3, 1));
+    assert!(hit.matched.is_empty());
+}

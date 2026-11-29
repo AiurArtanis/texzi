@@ -13,6 +13,7 @@ pub(super) struct Unit {
 #[derive(Clone, Default)]
 pub(super) struct TextMap {
     pub units: Vec<Unit>,
+    inline_start: usize,
 }
 
 struct Atom {
@@ -322,6 +323,7 @@ impl TextMap {
                 }
             }
         }
+        let inline_start = units.len();
         if !opaque {
             let mut ast_atoms = Vec::new();
             inline_atoms(ast, &mut ast_atoms);
@@ -343,17 +345,27 @@ impl TextMap {
                 );
             }
         }
-        Self { units }
+        Self {
+            units,
+            inline_start,
+        }
     }
 
     pub fn source_positions(&self, rich: usize) -> Vec<usize> {
         let mut out = Vec::new();
-        for unit in &self.units {
-            if unit.rich.start == rich && !out.contains(&unit.source.start) {
-                out.push(unit.source.start);
-            }
-            if unit.rich.end == rich && !out.contains(&unit.source.end) {
-                out.push(unit.source.end);
+        // Text leaves and appended inline atoms are each in document order.
+        // Visit the touching edges in their original order, including both
+        // sides when Markdown maps one rich position to two source boundaries.
+        let (text, atoms) = self.units.split_at(self.inline_start);
+        for run in [text, atoms] {
+            let i = run.partition_point(|unit| unit.rich.end < rich);
+            for unit in run[i..].iter().take_while(|unit| unit.rich.start <= rich) {
+                if unit.rich.start == rich && !out.contains(&unit.source.start) {
+                    out.push(unit.source.start);
+                }
+                if unit.rich.end == rich && !out.contains(&unit.source.end) {
+                    out.push(unit.source.end);
+                }
             }
         }
         out

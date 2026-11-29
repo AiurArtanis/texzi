@@ -400,6 +400,7 @@ pub(super) fn groups<E: IntoElement>(
     };
     let gap = metric("splitGap");
     let split = shell.split;
+    let zen = shell.zen;
     let direction = if !down && layout_rtl() { -1.0 } else { 1.0 };
     let separator = Rc::new(Separator {
         shell,
@@ -429,8 +430,8 @@ pub(super) fn groups<E: IntoElement>(
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .px(px(gap))
-        .pb(px(gap))
+        .px(move || px(if zen.get() { 0.0 } else { gap }))
+        .pb(move || px(if zen.get() { 0.0 } else { gap }))
         .child(
             view()
                 .when(!down, |v| v.flex_row())

@@ -2996,8 +2996,21 @@ impl Rv {
         handle.scroll_to(Point::new((*offset + delta).max(px(0.)), px(0.)), false);
     }
 
+    fn viewport_caret_rect(&self) -> Option<Bounds<Points>> {
+        let gap = {
+            let state = self.st.borrow();
+            let selection = state.selection();
+            selection.is_gap_cursor().then(|| selection.head())
+        };
+        if let Some(pos) = gap {
+            self.block_edge_rect(pos)
+        } else {
+            self.caret_rect()
+        }
+    }
+
     pub(crate) fn viewport_caret_top(&self) -> Option<f32> {
-        let caret = self.caret_rect()?;
+        let caret = self.viewport_caret_rect()?;
         let height = self.viewport.get_untracked().height.0;
         let offset = (caret.origin.y - self.scroll_y.get_untracked()).0;
         (offset >= 0.0 && offset + caret.size.height.0 <= height).then_some(offset)
@@ -3046,7 +3059,10 @@ impl Rv {
         if super::render::reveal_unmounted_block(self, state.selection().head()) {
             return;
         }
-        let Some(caret) = self.node_selection_box().or_else(|| self.caret_rect()) else {
+        let Some(caret) = self
+            .node_selection_box()
+            .or_else(|| self.viewport_caret_rect())
+        else {
             return;
         };
         self.scroll_pending.set(false);

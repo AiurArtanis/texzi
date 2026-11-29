@@ -1,0 +1,24 @@
+{
+  "performance.hugeFileThresholdMiB": {
+    "name": "超大文件提示阈值",
+    "category": "编辑器",
+    "subcategory": "大文件",
+    "description": "文件达到此大小时，先选择只读分页或尝试完整编辑。单位为 MiB，可输入 50–256，默认为 200。下次打开文件时生效。",
+    "type": "integer",
+    "min": 50,
+    "max": 256,
+    "default": 200,
+    "scope": ["user", "workspaceLocal"]
+  },
+  "performance.pagedPreviewLines": {
+    "name": "分页预览每页行数",
+    "category": "编辑器",
+    "subcategory": "大文件",
+    "description": "只读分页每页显示的逻辑行数，可输入 1–10000，默认为 1000。超长行分段显示。下次打开文件时生效。",
+    "type": "integer",
+    "min": 1,
+    "max": 10000,
+    "default": 1000,
+    "scope": ["user", "workspaceLocal"]
+  }
+}

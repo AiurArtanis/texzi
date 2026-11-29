@@ -3,7 +3,7 @@ use super::*;
 use crate::editor_owner::{
     MAX_EDIT_BYTES, PrepareError, PreparedFile, SourcePreparation, line_limit_message,
 };
-use crate::origami::{local_glass_description, local_glass_surface};
+use crate::origami::{center_action, form_input, local_glass_description, local_glass_surface};
 use std::{
     collections::VecDeque,
     sync::Mutex,
@@ -11,12 +11,11 @@ use std::{
 };
 use texzi_document::files::{
     Encoding,
-    paged::{Calibration, FileSource, PAGE_BYTES, Page, PagedFile, Position},
+    paged::{Calibration, FileSource, LinePage, LinePosition, LineReadError, PagedFile, Position},
 };
 
 const MIB: u64 = 1024 * 1024;
 pub(super) const LARGE_BYTES: u64 = 20 * MIB;
-const HUGE_BYTES: u64 = 200 * MIB;
 // Editing owns decoded text, provenance, a Rope and a save-conflict baseline.
 // Only one such import runs at a time. Files above this bound stay seekable.
 pub(super) const SOURCE_ONLY_BYTES: u64 = 50_000_000;
@@ -97,9 +96,63 @@ pub(super) fn requires_editable(id: &str) -> bool {
 
 #[derive(PartialEq)]
 struct VisiblePage {
-    data: Page,
+    start: u64,
+    end: u64,
+    rows: usize,
+    has_next: bool,
+    limited: bool,
     encoding: Encoding,
     first: u64,
+    text: SharedString,
+}
+
+impl VisiblePage {
+    fn from_lines(data: LinePage, reader: &PagedFile) -> Self {
+        Self {
+            start: data.data.start,
+            end: data.data.end,
+            rows: data.rows,
+            has_next: data.has_next,
+            limited: data.limited,
+            encoding: reader.encoding,
+            first: reader.first,
+            text: SharedString::from(data.display_text()),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PagingSettings {
+    choice_bytes: u64,
+    rows: usize,
+}
+
+impl PagingSettings {
+    pub(super) fn for_shell(shell: &Shell) -> Self {
+        Self {
+            choice_bytes: (shell
+                .preference(settings::HUGE_FILE_THRESHOLD)
+                .as_u64()
+                .unwrap()
+                * MIB)
+                .min(MAX_EDIT_BYTES),
+            rows: shell
+                .preference(settings::PAGED_PREVIEW_LINES)
+                .as_u64()
+                .unwrap() as usize,
+        }
+    }
+
+    fn auto_import(self, size: u64, dirty_recovery: bool) -> bool {
+        // Keep recovery's existing deferred verification and draft ownership, even if
+        // a normal first open would now prompt at a lower (or higher) threshold.
+        let threshold = if dirty_recovery {
+            200 * MIB
+        } else {
+            self.choice_bytes
+        };
+        size < threshold && size <= MAX_EDIT_BYTES
+    }
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -128,7 +181,9 @@ pub(super) struct LargeFile {
     source: Arc<FileSource>,
     choice: Cell<Option<Encoding>>,
     limited_encodings: RefCell<Vec<Encoding>>,
-    pending_seek: Signal<Option<Position>>,
+    pending_seek: Signal<Option<(LinePosition, Position)>>,
+    rows: usize,
+    page_cancel: RefCell<Option<Arc<AtomicBool>>>,
     path: PathBuf,
     len: u64,
     initial_rich: bool,
@@ -147,7 +202,7 @@ pub(super) struct LargeFile {
 impl LargeFile {
     pub(super) fn visible_byte_position(&self) -> Option<String> {
         self.page.with(|page| {
-            let data = &page.as_ref()?.data;
+            let data = page.as_ref()?;
             Some(byte_range_label(data.start, data.end, self.len))
         })
     }
@@ -167,13 +222,17 @@ impl LargeFile {
         initial_rich: bool,
         restored_view: Option<session_recovery::EditorView>,
         restored_draft: Option<session_recovery::Draft>,
+        prefs: PagingSettings,
     ) -> Rc<Self> {
         let len = source.len;
+        let automatic = prefs.auto_import(len, restored_draft.is_some());
         Rc::new(Self {
             source,
             choice: Cell::new(None),
             limited_encodings: RefCell::new(Vec::new()),
             pending_seek: signal(None),
+            rows: prefs.rows,
+            page_cancel: Default::default(),
             path,
             len,
             initial_rich,
@@ -181,10 +240,10 @@ impl LargeFile {
             restored_draft: signal(restored_draft),
             reader: Default::default(),
             page: signal(None),
-            message: signal(InspectorMessage::info(if len >= HUGE_BYTES {
-                ""
-            } else {
+            message: signal(InspectorMessage::info(if automatic {
                 "正在准备首屏…"
+            } else {
+                ""
             })),
             reading: signal(false),
             import_state: signal(ImportState::Idle),
@@ -256,12 +315,11 @@ impl LargeFile {
             // Invalidate an in-flight navigation before replacing the sampled reader.
             let at = self
                 .page
-                .with(|page| page.as_ref().map_or(0, |page| page.data.start));
-            self.generation.set(self.generation.get().wrapping_add(1));
-            self.reading.set(false);
+                .with(|page| page.as_ref().map_or(0, |page| page.start));
+            self.cancel_read();
             self.reader.borrow_mut().take();
             self.page.set(None);
-            self.load(owner, Position::Near(at), None);
+            self.load(owner, LinePosition::At(at), None);
         }
     }
 
@@ -278,25 +336,24 @@ impl LargeFile {
         }
     }
 
-    pub(super) fn close(&self) {
-        self.cancel_import();
+    fn cancel_read(&self) {
+        if let Some(cancel) = self.page_cancel.borrow_mut().take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.generation.set(self.generation.get().wrapping_add(1));
-        self.reader.borrow_mut().take();
-        self.page.set(None);
+        self.pending_seek.set(None);
         self.reading.set(false);
     }
 
-    fn show_page(&self, data: Page, reader: &PagedFile) {
-        self.page.set(Some(Rc::new(VisiblePage {
-            data,
-            encoding: reader.encoding,
-            first: reader.first,
-        })));
-        self.message.set(InspectorMessage::default());
+    pub(super) fn close(&self) {
+        self.cancel_import();
+        self.cancel_read();
+        self.reader.borrow_mut().take();
+        self.page.set(None);
     }
 
     fn calibrate(self: &Rc<Self>, owner: Owner) {
-        let Some(pos) = self.pending_seek.get() else {
+        let Some((request, pos)) = self.pending_seek.get() else {
             return;
         };
         let Some(reader) = self.reader.borrow().clone() else {
@@ -341,10 +398,10 @@ impl LargeFile {
                                 return;
                             }
                         }
-                        Ok(Ok(Calibration::Ready(page))) => {
-                            view.show_page(page, &reader);
-                            view.pending_seek.set(None);
-                            break;
+                        Ok(Ok(Calibration::Ready(_))) => {
+                            view.reading.set(false);
+                            view.load(owner, request, None);
+                            return;
                         }
                         Ok(Err(e)) => {
                             view.message
@@ -363,7 +420,7 @@ impl LargeFile {
         });
     }
 
-    fn load(self: &Rc<Self>, owner: Owner, pos: Position, encoding: Option<Encoding>) {
+    fn load(self: &Rc<Self>, owner: Owner, pos: LinePosition, encoding: Option<Encoding>) {
         if self.reading.get() {
             return;
         }
@@ -387,6 +444,9 @@ impl LargeFile {
         let source = self.source.clone();
         let choice = encoding.or(self.choice.get());
         let generation = self.generation.get();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.page_cancel.borrow_mut() = Some(cancel.clone());
+        let rows = self.rows;
         self.reading.set(true);
         self.message
             .set(InspectorMessage::info("正在读取请求的页面…"));
@@ -398,7 +458,9 @@ impl LargeFile {
                         (Some(file), None) => file,
                         _ => Arc::new(PagedFile::from_source(source, choice)?),
                     };
-                    let page = reader.read(pos);
+                    let page = reader
+                        .read_lines(pos, rows, &cancel)
+                        .map(|page| VisiblePage::from_lines(page, &reader));
                     Ok::<_, std::io::Error>((reader, page))
                 })
                 .await;
@@ -416,25 +478,23 @@ impl LargeFile {
                     }
                 }
                 view.reading.set(false);
+                view.page_cancel.borrow_mut().take();
                 match result {
-                    Ok(Ok((reader, Err(error)))) => {
-                        if error.kind() == std::io::ErrorKind::WouldBlock {
-                            view.pending_seek.set(Some(pos));
-                            let at = match pos {
-                                Position::Boundary(at)
-                                | Position::Near(at)
-                                | Position::Before(at) => at,
-                            };
-                            view.message
-                                .set(InspectorMessage::info(format!("请求位置 {at} B · {error}")));
-                        } else {
-                            view.message.set(InspectorMessage::error(error.to_string()));
-                        }
+                    Ok(Ok((reader, Err(LineReadError::Calibrate(target))))) => {
+                        view.pending_seek.set(Some((pos, target)));
+                        view.message.set(InspectorMessage::info(
+                            "当前编码在请求位置的字符边界不确定，可校准后定位。",
+                        ));
+                        *view.reader.borrow_mut() = Some(reader);
+                    }
+                    Ok(Ok((reader, Err(LineReadError::File(error))))) => {
+                        view.message.set(InspectorMessage::error(error.to_string()));
                         *view.reader.borrow_mut() = Some(reader);
                     }
                     Ok(Ok((reader, Ok(page)))) => {
-                        *view.reader.borrow_mut() = Some(reader.clone());
-                        view.show_page(page, &reader);
+                        *view.reader.borrow_mut() = Some(reader);
+                        view.page.set(Some(Rc::new(page)));
+                        view.message.set(InspectorMessage::default());
                     }
                     Ok(Err(e)) => view
                         .message
@@ -481,6 +541,8 @@ impl Shell {
         restored_draft: Option<session_recovery::Draft>,
     ) -> Rc<Document> {
         let size = source.len;
+        let prefs = PagingSettings::for_shell(self);
+        let automatic = prefs.auto_import(size, restored_draft.is_some());
         self.remember(&path);
         let id = self.next.get();
         self.next.set(id + 1);
@@ -499,6 +561,7 @@ impl Shell {
                 initial_rich,
                 restored_view,
                 restored_draft,
+                prefs,
             );
             if let Some(encoding) = limited_encoding {
                 large.mark_line_limit(self.owner, encoding);
@@ -513,10 +576,10 @@ impl Shell {
             (doc, large)
         });
         self.show_new(doc.clone());
-        if size < HUGE_BYTES || restored_archive {
-            large.load(self.owner, Position::Boundary(0), None);
+        if automatic || restored_archive || limited_encoding.is_some() {
+            large.load(self.owner, LinePosition::First, None);
         }
-        if size < HUGE_BYTES && !restored_archive {
+        if automatic && !restored_archive {
             self.queue_import(doc.clone(), large);
         }
         doc
@@ -541,7 +604,7 @@ impl Shell {
         large.import_progress.set(Some(progress.clone()));
         large.import_state.set(ImportState::Loading);
         if large.page.with(Option::is_none) && !large.reading.get() {
-            large.load(self.owner, Position::Boundary(0), None);
+            large.load(self.owner, LinePosition::First, None);
         }
         let shell = self.clone();
         self.owner.run(|| {
@@ -764,17 +827,18 @@ fn grouped_bytes(value: u64) -> String {
     grouped
 }
 
-fn page_position(page: &VisiblePage, total: u64) -> String {
-    let nominal = PAGE_BYTES as u64;
-    let count = total.saturating_sub(page.first).div_ceil(nominal).max(1);
-    // Codepoint alignment and arbitrary byte seeks do not determine a global page index.
-    let index = (page.data.start.saturating_sub(page.first) / nominal + 1).min(count);
-    let count = grouped_bytes(count);
-    if page.data.start == page.first {
-        format!("第 1 / 约 {count} 页")
-    } else {
-        format!("约第 {} / {count} 页", grouped_bytes(index))
+fn page_position(page: &VisiblePage) -> String {
+    if page.limited {
+        return format!("安全分段 · 涉及 {} 行", page.rows);
     }
+    let caption = if page.start == page.first {
+        "首页"
+    } else if !page.has_next {
+        "末页"
+    } else {
+        "当前页"
+    };
+    format!("{caption} · {} 行", page.rows)
 }
 
 fn byte_limit_message() -> String {
@@ -793,12 +857,10 @@ fn action_caption(
     caption: &'static str,
     click: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    nsh_base::button()
+    center_action(nsh_base::button())
         .h(px(23.0))
         .min_w(px(23.0))
         .px(px(7.0))
-        .items_center()
-        .justify_center()
         .rounded(px(6.0))
         .border(border_width)
         .border_color(|| color("chrome-edge"))
@@ -1109,7 +1171,7 @@ fn archive_paths(
                         .text_color(|| color("muted-readable")),
                 )
                 .child(
-                    nsh_base::button()
+                    center_action(nsh_base::button())
                         .h(px(23.0))
                         .px(px(6.0))
                         .rounded(px(6.0))
@@ -1239,7 +1301,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
     let page_details = when(
         move || page.with(Option::is_some),
         move || {
-            let range = move || page.with(|page| page.as_ref().map(|p| (p.data.start, p.data.end)));
+            let range = move || page.with(|page| page.as_ref().map(|p| (p.start, p.end)));
             view()
                 .min_w(px(0.0))
                 .max_w(relative(1.0))
@@ -1393,7 +1455,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     move || {
                         let open = open.clone();
                         action("只读分页查看", move || {
-                            open.load(owner, Position::Boundary(0), None);
+                            open.load(owner, LinePosition::First, None);
                         })
                         .h(px(26.0))
                     },
@@ -1439,20 +1501,20 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
         );
 
     let navigator = file.clone();
-    let navigate = move |label, toward_end, get: fn(&Page, u64) -> Position| {
+    let navigate = move |label, toward_end, get: fn(&VisiblePage) -> LinePosition| {
         let file = navigator.clone();
         action(label, move || {
             if let Some(page) = file.page.get() {
-                file.load(owner, get(&page.data, bytes), None);
+                file.load(owner, get(&page), None);
             }
         })
         .disabled(move || {
             page.with(|page| {
                 page.as_ref().is_none_or(|p| {
                     if toward_end {
-                        p.data.end >= bytes
+                        !p.has_next
                     } else {
-                        p.data.start <= p.first
+                        p.start <= p.first
                     }
                 })
             })
@@ -1461,7 +1523,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
     let jump = {
         let file = file.clone();
         move || match input.get().trim().parse::<u64>() {
-            Ok(at) if at < bytes => file.load(owner, Position::Near(at), None),
+            Ok(at) if at < bytes => file.load(owner, LinePosition::At(at), None),
             _ => file.message.set(InspectorMessage::error(format!(
                 "请输入 0 至 {} 之间的字节位置",
                 bytes.saturating_sub(1),
@@ -1473,8 +1535,8 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
         let file = codec_file.clone();
         let current = move || page.with(|p| p.as_ref().is_some_and(|p| p.encoding == encoding));
         action(label, move || {
-            let start = file.page.with(|p| p.as_ref().map_or(0, |p| p.data.start));
-            file.load(owner, Position::Near(start), Some(encoding));
+            let start = file.page.with(|p| p.as_ref().map_or(0, |p| p.start));
+            file.load(owner, LinePosition::At(start), Some(encoding));
         })
         .selected(current)
         .selected_style(|s| {
@@ -1483,6 +1545,9 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
         })
     };
     let calibration = file.clone();
+    let page_reader = file.clone();
+    let page_reading = file.reading;
+    let pending_seek = file.pending_seek;
     let controls = view()
         .flex_row()
         .flex_wrap()
@@ -1500,19 +1565,14 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
-                    .child(navigate("首页", false, |_, _| Position::Boundary(0)))
-                    .child(navigate("上一页", false, |p, _| {
-                        if p.start < 4 {
-                            Position::Boundary(0)
-                        } else {
-                            Position::Before(p.start)
-                        }
+                    .child(navigate("首页", false, |_| LinePosition::First))
+                    .child(navigate("上一页", false, |p| {
+                        LinePosition::Previous(p.start)
                     }))
                     .child(
                         text(move || {
                             page.with(|page| {
-                                page.as_ref()
-                                    .map_or_else(String::new, |p| page_position(p, bytes))
+                                page.as_ref().map_or_else(String::new, |p| page_position(p))
                             })
                         })
                         .min_w(px(100.0))
@@ -1522,24 +1582,17 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                         .text_size(px(font_size("meta")))
                         .text_color(|| color("ink-1")),
                     )
-                    .child(navigate("下一页", true, |p, _| {
-                        Position::Boundary(p.end)
-                    }))
-                    .child(navigate("末页", true, |_, len| Position::Before(len)))
+                    .child(navigate("下一页", true, |p| LinePosition::Next(p.end)))
+                    .child(navigate("末页", true, |_| LinePosition::Last))
                     .child(
-                        nsh_core::element::input()
+                        form_input()
                             .label("文件字节位置")
                             .h(px(23.0))
                             .w(px(132.0))
                             .max_w(relative(1.0))
-                            .px(px(8.0))
                             .tabular_nums()
                             .rounded(px(6.0))
-                            .border(border_width)
-                            .border_color(|| color("chrome-edge"))
-                            .bg(|| color("paper"))
                             .text_color(|| color("ink-1"))
-                            .app_class(CONTROL_STATES)
                             .placeholder("字节偏移…")
                             .value(move || input.get())
                             .on_change(move |s: &str| input.set(s.into()))
@@ -1583,11 +1636,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                 .gap(px(8.0))
                 .child(action("校准并定位", move || begin.calibrate(owner)))
                 .child(action("取消定位", move || {
-                    cancel
-                        .generation
-                        .set(cancel.generation.get().wrapping_add(1));
-                    cancel.pending_seek.set(None);
-                    cancel.reading.set(false);
+                    cancel.cancel_read();
                     cancel
                         .message
                         .set(InspectorMessage::info("已取消定位，保留当前页"));
@@ -1630,6 +1679,24 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                                     move || import_progress_track(progress, bytes),
                                 ))
                                 .child(controls)
+                                .child(when(
+                                    move || page_reading.get()
+                                        && pending_seek.get().is_none()
+                                        && import_state.get() != ImportState::Loading,
+                                    move || {
+                                        let file = page_reader.clone();
+                                        action("取消读页", move || {
+                                            file.cancel_read();
+                                            file.message.set(InspectorMessage::info("已取消读页"));
+                                        })
+                                    },
+                                ))
+                                .child(when(
+                                    move || page.with(|p| p.as_ref().is_some_and(|p| p.limited)),
+                                    move || text("安全分段预览 · 本段达到行长或页大小保护范围，可用上一页或下一页继续阅读。")
+                                        .text_size(px(font_size("meta")))
+                                        .text_color(description),
+                                ))
                                 .child(when(bytes > MAX_EDIT_BYTES, || {
                                     text(byte_limit_message())
                                         .text_size(px(font_size("meta")))
@@ -1673,7 +1740,7 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                 nsh_base::editor::editor()
                     .element_ref(&body)
                     .component_ref(&reference)
-                    .default_value(Some(SharedString::from(page.data.text.clone())))
+                    .default_value(Some(page.text.clone()))
                     .read_only(true)
                     // Byte seeks do not resolve a global line number.
                     .line_numbers(true)
@@ -1698,23 +1765,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn page_caption_distinguishes_the_first_page_from_byte_position_estimates() {
-        let nominal = PAGE_BYTES as u64;
+    fn normal_open_honors_the_threshold_but_dirty_recovery_keeps_its_import_path() {
+        for mib in [50, 200, 256] {
+            let settings = PagingSettings {
+                choice_bytes: mib * MIB,
+                rows: 1000,
+            };
+            assert!(settings.auto_import(mib * MIB - 1, false));
+            assert!(!settings.auto_import(mib * MIB, false));
+            assert!(!settings.auto_import(mib * MIB + 1, false));
+            assert!(settings.auto_import(200 * MIB - 1, true));
+            assert!(!settings.auto_import(200 * MIB, true));
+            assert!(!settings.auto_import(MAX_EDIT_BYTES + 1, true));
+        }
+    }
+
+    #[test]
+    fn page_caption_reports_real_rows_and_safe_fragments_at_unknown_offsets() {
         let mut page = VisiblePage {
-            data: Page {
-                text: String::new(),
-                start: 3,
-                end: nominal + 3,
-            },
+            text: SharedString::from(""),
+            start: 3,
+            end: 10003,
+            rows: 1000,
+            has_next: true,
+            limited: false,
             encoding: Encoding::Utf8,
             first: 3,
         };
-        let total = 3072 * nominal + page.first;
-        assert_eq!(page_position(&page, total), "第 1 / 约 3,072 页");
-
-        page.data.start = 1075 * nominal + page.first + 7;
-        page.data.end = page.data.start + nominal - 1;
-        assert_eq!(page_position(&page, total), "约第 1,076 / 3,072 页");
+        assert_eq!(page_position(&page), "首页 · 1000 行");
+        page.start = 10003;
+        assert_eq!(page_position(&page), "当前页 · 1000 行");
+        page.has_next = false;
+        assert_eq!(page_position(&page), "末页 · 1000 行");
+        page.limited = true;
+        assert_eq!(page_position(&page), "安全分段 · 涉及 1000 行");
     }
 
     #[test]

@@ -147,8 +147,10 @@ impl Query {
                 navigation,
                 viewport,
                 select_cap,
+                preview_limit,
             } => {
-                let mut collector = Collector::new(text.len(), navigation, viewport, select_cap);
+                let mut collector = Collector::new(text.len(), navigation, viewport, select_cap)
+                    .with_previews(preview_limit);
                 let mut first = true;
                 if !self.empty {
                     enumerate(compiled, text, options, scope, 0, |range, resume, _| {

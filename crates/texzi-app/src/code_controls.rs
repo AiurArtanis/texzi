@@ -1,5 +1,10 @@
 //! Source-bound code actions using the live rich session and shared Store.
-use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Projection};
+use crate::{
+    editor_owner::NativeView,
+    origami::{center_action, form_input},
+    rich_owner::ModeGate,
+    rich_projection::Projection,
+};
 use nsh_base::{
     editor::ExternalDocument,
     rich_editor::{
@@ -7,10 +12,7 @@ use nsh_base::{
         state::{KeyEvent, Transaction, TransactionOrigin},
     },
 };
-use nsh_core::{
-    element::{input, view as box_view},
-    prelude::*,
-};
+use nsh_core::{element::view as box_view, prelude::*};
 use std::{cell::RefCell, rc::Rc};
 
 struct Draft {
@@ -169,7 +171,7 @@ pub fn dialog(controls: Rc<CodeControls>, focus: Rc<dyn Fn()>) -> impl IntoEleme
                         .text_color(crate::app_shell::foreground)
                         .child(text("代码语言"))
                         .child(
-                            input()
+                            form_input()
                                 .value(move || language.get())
                                 .placeholder("例如 rust、python；可留空")
                                 .on_change(move |value: &str| language.set(value.into())),
@@ -187,22 +189,26 @@ pub fn dialog(controls: Rc<CodeControls>, focus: Rc<dyn Fn()>) -> impl IntoEleme
                             box_view()
                                 .flex_row()
                                 .gap(px(8.0))
-                                .child(nsh_base::button().child(text("取消")).on_press(
-                                    move |_: &()| {
-                                        cancel.cancel();
-                                        cancel_focus();
-                                    },
-                                ))
-                                .child(nsh_base::button().child(text("应用")).on_press(
-                                    move |_: &()| {
-                                        let result = apply.apply_language();
-                                        let done = result.is_ok();
-                                        apply.report(result);
-                                        if done {
-                                            apply_focus();
-                                        }
-                                    },
-                                )),
+                                .child(
+                                    center_action(nsh_base::button())
+                                        .child(text("取消"))
+                                        .on_press(move |_: &()| {
+                                            cancel.cancel();
+                                            cancel_focus();
+                                        }),
+                                )
+                                .child(
+                                    center_action(nsh_base::button())
+                                        .child(text("应用"))
+                                        .on_press(move |_: &()| {
+                                            let result = apply.apply_language();
+                                            let done = result.is_ok();
+                                            apply.report(result);
+                                            if done {
+                                                apply_focus();
+                                            }
+                                        }),
+                                ),
                         ),
                 )
                 .into_element(),

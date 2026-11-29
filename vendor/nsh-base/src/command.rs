@@ -40,7 +40,7 @@ use std::{
 
 use nsh_core::{
     AccessibilityState, Checked,
-    element::{InputPartStyle, Style, TextPartStyle, input},
+    element::{Composition, InputPartStyle, Style, TextPartStyle, input},
     keymap::{Keystroke, When},
     prelude::*,
     time::now,
@@ -438,6 +438,10 @@ pub struct CommandProps {
     /// item.
     #[prop(default = true)]
     pub filterable: Prop<bool>,
+    /// The app's current scope page. While the search field has focus, Tab
+    /// and Shift+Tab request another page. Changing the page starts the
+    /// highlight at its first enabled result without changing the query.
+    pub scope_page: Prop<Option<u32>>,
     /// The search field's placeholder.
     pub placeholder: Prop<Option<SharedString>>,
     /// The search field takes the keyboard focus once shown (`Input`'s
@@ -540,6 +544,12 @@ pub enum CommandEvent {
     /// query. Set `query` to follow it.
     #[args(query)]
     QueryChange(SharedString),
+    /// Tab requests the next scope page, Shift+Tab the previous one.
+    #[args(backward)]
+    ScopePage(bool),
+    /// The shown result count for the current scope, including disabled items.
+    #[args(count)]
+    ResultCountChange(u32),
     /// Escape with an empty query (`gpui-component`'s `on_cancel`): close
     /// what holds the command (a `Dialog`'s `open`).
     Cancel,
@@ -910,15 +920,18 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         listbox: element_ref(),
         cx,
     };
-    // Each change of the rows: a new query highlights its first enabled
-    // item, new items keep the highlighted one while they can.
-    let last_query = stored(None::<String>);
+    // A new query or scope highlights the first enabled result. Other
+    // changes to the items keep the highlighted one while they can.
+    let last_search = stored(None::<(String, Option<u32>)>);
     effect(move || {
-        let query = query_of(props.query, own_query);
-        shown.with(|_| ());
+        let search = (query_of(props.query, own_query), props.scope_page.get());
+        let count = shown.with(|shown| shown.items.len() as u32);
         untracked(|| {
-            let last = last_query.replace(Some(query.clone()));
-            palette.follow(last.as_ref() != Some(&query), last.is_none());
+            let last = last_search.replace(Some(search.clone()));
+            palette.follow(last.as_ref() != Some(&search), last.is_none());
+            if search.1.is_some() {
+                cx.emit(CommandEvent::ResultCountChange(count));
+            }
         });
     });
 
@@ -927,7 +940,10 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     let root = element_ref();
     let field = element_ref();
     let field_focused = signal(false);
+    let field_composing = signal(false);
     let root_focused = signal(false);
+    let scoped = computed(move || props.scope_page.get().is_some());
+    let composing = computed(move || scoped.get() && field_composing.get());
     let focused = computed(move || {
         if props.searchable.get() {
             field_focused.get()
@@ -954,9 +970,25 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
                     for_focus: true,
                     ..Default::default()
                 },
-                move |_| f(),
+                move |_| {
+                    // Processed keys already belong to the IME. A raw
+                    // navigation key must not move results or focus in preedit.
+                    if !composing.get_untracked() {
+                        f();
+                    }
+                },
             );
         };
+        if searchable && scoped.get() {
+            for (keys, backward) in [("tab", false), ("shift+tab", true)] {
+                bind(
+                    keys,
+                    When::Always,
+                    false,
+                    Rc::new(move || cx.emit(CommandEvent::ScopePage(backward))),
+                );
+            }
+        }
         let moves = [
             ("up", Move::Previous, when),
             ("down", Move::Next, when),
@@ -979,7 +1011,10 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
             true,
             Rc::new(move || palette.move_by(Move::PageDown(palette.page()))),
         );
-        bind("enter", when, false, Rc::new(move || palette.accept()));
+        // While composing, the native input owns Return and Escape.
+        if !composing.get() {
+            bind("enter", when, false, Rc::new(move || palette.accept()));
+        }
         if !searchable {
             bind(
                 "space",
@@ -1002,7 +1037,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     // An unbound Escape would not reach a dialog around it: in a focused
     // text field the platforms only leave the field.
     effect(move || {
-        if !focused.get() {
+        if !focused.get() || composing.get() {
             return;
         }
         on_key_with(
@@ -1083,9 +1118,21 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
                         .app_class(props.search_class)
                         .inline_style(move || props.search_style.get())
                         .on_focus(move || field_focused.set(true))
-                        .on_blur(move || field_focused.set(false))
+                        .on_blur(move || {
+                            field_focused.set(false);
+                            field_composing.set(false);
+                        })
+                        .when(scoped.get(), |field| {
+                            field.on_composition_change(move |event: &Composition| {
+                                field_composing.set(event.composing);
+                            })
+                        })
                         .on_change(move |text: &str| edited(text))
-                        .on_submit(move |_: &str| palette.accept()),
+                        .on_submit(move |_: &str| {
+                            if !composing.get_untracked() {
+                                palette.accept();
+                            }
+                        }),
                 )
                 .child(props.search_suffix.place(|e| e))
         },
@@ -1100,7 +1147,10 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     // The field went: its focus too.
     effect(move || {
         if !props.searchable.get() {
-            untracked(|| field_focused.set(false));
+            untracked(|| {
+                field_focused.set(false);
+                field_composing.set(false);
+            });
         }
     });
 

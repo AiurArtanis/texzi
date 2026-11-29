@@ -1,4 +1,5 @@
 use super::*;
+use crate::origami::{center_action, input_focus};
 use nsh_base::{
     editor::{EditorDecoration, EditorPosition, EditorRange},
     rich_editor::state::Decoration,
@@ -10,74 +11,72 @@ use texzi_search::Rope;
 mod layout_tests;
 
 pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+    let observer = s.clone();
+    let rich_doc = doc.clone();
+    effect(move || {
+        if active(&observer, &rich_doc)
+            && rich_doc.displayed_rich()
+            && let Some(api) = rich_doc.rich_reference.api::<RichEditorApi>()
+            && let Some(range) = api.visible_document_range()
+        {
+            untracked(|| viewport_changed(&observer, &rich_doc, range));
+        }
+    });
+    let observer = s.clone();
+    let rich_doc = doc.clone();
+    effect(move || {
+        observer.find_panel.marks_rev.get();
+        if active(&observer, &rich_doc)
+            && rich_doc.displayed_rich()
+            && let Some(api) = rich_doc.rich_reference.api::<RichEditorApi>()
+        {
+            let st = &observer.find_panel;
+            if !rich_doc
+                .source
+                .search_snapshot()
+                .is_ok_and(|(snap, _)| st.version.get() == Some((snap.revision.0, true)))
+            {
+                api.set_external_decorations(Vec::new());
+                return;
+            }
+            let current = st.current_mark.borrow().clone();
+            let outline = current_color("apricot");
+            let point_outline = outline.opacity(0.72);
+            let mut marks = Vec::new();
+            let mut points = Vec::new();
+            for range in st
+                .visible
+                .borrow()
+                .iter()
+                .filter(|r| Some(*r) != current.as_ref())
+                .chain(current.iter())
+            {
+                if !range.is_empty() {
+                    let style = highlight_class(Some(range) == current.as_ref());
+                    marks.push(Decoration::inline(
+                        range.start,
+                        range.end,
+                        [("class".into(), serde_json::json!(style))]
+                            .into_iter()
+                            .collect(),
+                    ));
+                } else if Some(range) != current.as_ref() {
+                    points.push((range.start, point_outline));
+                }
+            }
+            api.set_external_decorations_with_outline(marks, current.map(|r| (r, outline)), points);
+        }
+    });
     let show = s.clone();
     let bound = doc.clone();
     when(
-        move || active(&show, &bound),
+        move || is_open(&show.panel.get()) && active(&show, &bound),
         move || {
             let s = s.clone();
             let doc = doc.clone();
             let mode_doc = doc.clone();
             let zen = s.zen;
             bindings(&s);
-            let observer = s.clone();
-            let rich_doc = doc.clone();
-            effect(move || {
-                if rich_doc.displayed_rich()
-                    && let Some(api) = rich_doc.rich_reference.api::<RichEditorApi>()
-                    && let Some(range) = api.visible_document_range()
-                {
-                    untracked(|| viewport_changed(&observer, &rich_doc, range));
-                }
-            });
-            let observer = s.clone();
-            let rich_doc = doc.clone();
-            effect(move || {
-                observer.find_panel.marks_rev.get();
-                if rich_doc.displayed_rich()
-                    && let Some(api) = rich_doc.rich_reference.api::<RichEditorApi>()
-                {
-                    let st = &observer.find_panel;
-                    if !rich_doc
-                        .source
-                        .search_snapshot()
-                        .is_ok_and(|(snap, _)| st.version.get() == Some((snap.revision.0, true)))
-                    {
-                        api.set_external_decorations(Vec::new());
-                        return;
-                    }
-                    let current = st.current_mark.borrow().clone();
-                    let outline = current_color("apricot");
-                    let point_outline = outline.opacity(0.72);
-                    let mut marks = Vec::new();
-                    let mut points = Vec::new();
-                    for range in st
-                        .visible
-                        .borrow()
-                        .iter()
-                        .filter(|r| Some(*r) != current.as_ref())
-                        .chain(current.iter())
-                    {
-                        if !range.is_empty() {
-                            let style = highlight_class(Some(range) == current.as_ref());
-                            marks.push(Decoration::inline(
-                                range.start,
-                                range.end,
-                                [("class".into(), serde_json::json!(style))]
-                                    .into_iter()
-                                    .collect(),
-                            ));
-                        } else if Some(range) != current.as_ref() {
-                            points.push((range.start, point_outline));
-                        }
-                    }
-                    api.set_external_decorations_with_outline(
-                        marks,
-                        current.map(|r| (r, outline)),
-                        points,
-                    );
-                }
-            });
             let st = &s.find_panel;
             let query = st.query;
             let value = st.replacement;
@@ -96,6 +95,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
             let r_actions = s.clone();
             let scope = s.clone();
             let compact = signal(false);
+            let query_focused = signal(false);
             let nav_width = move || px(if compact.get() { 22.0 } else { 27.0 });
             let glyph = move || {
                 if mode.get() == "replace" {
@@ -138,7 +138,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .border(border_width)
                         .border_color(divider)
                         .rounded(px(7.0))
-                        .focus_within(field_focus)
+                        .style_when(move || query_focused.get(), input_focus)
                         .child(
                             input()
                                 .element_ref(&input_ref)
@@ -155,6 +155,8 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                 .text_color(foreground)
                                 .text_size(px(font_size("label")))
                                 .value(move || query.get())
+                                .on_focus(move |_: &()| query_focused.set(true))
+                                .on_blur(move |_: &()| query_focused.set(false))
                                 .on_composition_change(move |e: &Composition| {
                                     let was = preedit.find_panel.composing_query.get();
                                     preedit.find_panel.composing_query.set(e.composing);
@@ -266,7 +268,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                     .border(border_width)
                                     .border_color(divider)
                                     .rounded(px(7.0))
-                                    .focus(field_focus)
+                                    .focus(input_focus)
                                     .placeholder_color(secondary_foreground)
                                     .text_color(foreground)
                                     .text_size(px(font_size("label")))
@@ -346,13 +348,6 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
     )
 }
 
-fn field_focus<S: Styled>(style: S) -> S {
-    style
-        .border_color(|| color("iris"))
-        .outline(px(2.5))
-        .outline_color(|| color("iris-soft"))
-}
-
 fn result_count(status: &str) -> Option<(&str, &str, bool)> {
     let (scope, rest) = status.split_once(" · ")?;
     if !matches!(scope, "正文" | "源码" | "选区") {
@@ -397,14 +392,12 @@ fn replace_button(
     let shell = s.clone();
     let disabled = computed(move || shell.find_panel.is_replace_blocked());
     let primary = id == "texzi.find.replaceAll";
-    nsh_base::button()
+    center_action(nsh_base::button())
         .accessibility_label(label)
         .disabled(move || disabled.get())
         .h(px(27.0))
         .px(px(9.0))
         .flex_shrink_0()
-        .items_center()
-        .justify_center()
         .rounded(px(7.0))
         .bg(move || {
             color(if primary && !disabled.get() {
@@ -449,13 +442,11 @@ fn replace_button(
 }
 
 fn action(label: &'static str) -> nsh_base::ButtonElement {
-    nsh_base::button()
+    center_action(nsh_base::button())
         .accessibility_label(label)
         .w(px(22.0))
         .h(px(27.0))
         .flex_shrink_0()
-        .items_center()
-        .justify_center()
         .rounded(px(7.0))
         .app_class(CONTROL_STATES)
 }
@@ -569,7 +560,7 @@ fn byte(rope: &Rope, p: EditorPosition) -> usize {
     let u = (rope.char_to_utf16_cu(start) + p.column as usize).min(rope.char_to_utf16_cu(end));
     rope.char_to_byte(rope.utf16_cu_to_char(u))
 }
-pub(super) fn position(rope: &Rope, byte: usize) -> EditorPosition {
+pub(in crate::app_shell) fn position(rope: &Rope, byte: usize) -> EditorPosition {
     let c = rope.byte_to_char(byte.min(rope.len_bytes()));
     let line = rope.char_to_line(c);
     EditorPosition::new(

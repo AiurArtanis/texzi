@@ -1,5 +1,7 @@
 //! Random-access, read-only text windows. No line index or full-file allocation.
+mod lines;
 use super::{Encoding, decode};
+pub use lines::{LinePage, LinePosition, LineReadError, MAX_PAGE_LINES};
 use same_file::Handle;
 use std::{
     collections::BTreeSet,
@@ -31,7 +33,7 @@ pub struct Page {
     pub end: u64,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Position {
     /// From this reader's BOM or a previously verified page end.
     Boundary(u64),
@@ -54,6 +56,8 @@ pub struct PagedFile {
     pub first: u64,
     pub encoding: Encoding,
     anchors: Mutex<BTreeSet<u64>>,
+    calibrated: Mutex<Option<(Position, u64)>>,
+    line_spans: Mutex<std::collections::VecDeque<lines::Span>>,
 }
 
 fn invalid() -> io::Error {
@@ -177,11 +181,19 @@ impl PagedFile {
             first,
             encoding,
             anchors: Mutex::new(BTreeSet::from([first])),
+            calibrated: Mutex::new(None),
+            line_spans: Mutex::default(),
         })
     }
 
     pub fn read(&self, position: Position) -> io::Result<Page> {
-        self.read_aligned(position, None)
+        let exact = self
+            .calibrated
+            .lock()
+            .unwrap()
+            .filter(|(request, _)| *request == position)
+            .map(|(_, at)| at);
+        self.read_aligned(position, exact)
     }
 
     fn read_aligned(&self, position: Position, exact_start: Option<u64>) -> io::Result<Page> {
@@ -398,8 +410,11 @@ impl PagedFile {
         if at < target {
             Ok(Calibration::More(at))
         } else {
-            self.read_aligned(position, Some(at))
-                .map(Calibration::Ready)
+            let page = self.read_aligned(position, Some(at))?;
+            // A sparse checkpoint bucket may already contain a different boundary.
+            // Preserve this specific verified seek so the logical-page request can resume.
+            *self.calibrated.lock().unwrap() = Some((position, at));
+            Ok(Calibration::Ready(page))
         }
     }
 }
@@ -457,9 +472,9 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
     impl Fixture {
-        fn new(bytes: &[u8]) -> Self {
+        pub(super) fn new(bytes: &[u8]) -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let path = std::env::temp_dir().join(format!(
                 "texzi-paged-{}-{}",
