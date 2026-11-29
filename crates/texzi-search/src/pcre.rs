@@ -150,6 +150,13 @@ pub struct RegexQuery<'a> {
     pub scope: &'a Scope,
 }
 
+pub struct SearchWindow {
+    pub navigation: Navigation,
+    pub viewport: Range<usize>,
+    pub select_cap: Option<usize>,
+    pub preview_limit: usize,
+}
+
 /// Share this handle between requests for the same frozen document revision.
 /// It is independent of the document's original on-disk path and encoding.
 pub struct RegexSubject {
@@ -206,14 +213,35 @@ impl RegexSubject {
         viewport: Range<usize>,
         select_cap: Option<usize>,
         budget: &Budget<'_>,
+        on_first: impl FnMut(Range<usize>),
+    ) -> Result<SearchResults, RegexError> {
+        self.search_window(
+            query,
+            SearchWindow {
+                navigation,
+                viewport,
+                select_cap,
+                preview_limit: 0,
+            },
+            budget,
+            on_first,
+        )
+    }
+
+    pub fn search_window(
+        &self,
+        query: RegexQuery<'_>,
+        window: SearchWindow,
+        budget: &Budget<'_>,
         mut on_first: impl FnMut(Range<usize>),
     ) -> Result<SearchResults, RegexError> {
         let request = self.request(
             query,
             Operation::Search {
-                navigation,
-                viewport,
-                select_cap,
+                navigation: window.navigation,
+                viewport: window.viewport,
+                select_cap: window.select_cap,
+                preview_limit: window.preview_limit,
             },
         )?;
         let executable = env::current_exe().map_err(|_| RegexError::Launch)?;

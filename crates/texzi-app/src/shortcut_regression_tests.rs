@@ -850,13 +850,17 @@ fn FolderSearchSidebarFixture() -> impl IntoElement {
     let root = PathBuf::from(r"C:\texzi-test\folder-scope");
     shell.root.set(Some(root.clone()));
     shell.search_query.set("hit".into());
-    shell.search_origin.set(Some((root.clone(), "hit".into())));
+    shell
+        .search_origin
+        .set(Some((root.clone(), "hit".into(), Default::default())));
     shell.hits.set(vec![super::SearchHit {
         path: root.join(r"nested\note.txt"),
         line: 7,
+        column: 1,
         text: "hit text".into(),
         matched: 0..3,
         source_match: 0..3,
+        stamp: None,
     }]);
     shell.run("texzi.find.inFolder");
     let modify = shell.search_query;
@@ -893,7 +897,7 @@ fn folder_search_shows_relative_results_in_the_sidebar_and_hides_a_stale_query()
                     }
                     match props.accessibility.label.as_deref() {
                         Some("文件夹搜索文字") => input = Some(id),
-                        Some(r"nested\note.txt 第 7 行，hit text") => result = Some(id),
+                        Some(r"nested\note.txt 第 7 行第 1 列，hit text") => result = Some(id),
                         _ => {}
                     }
                 }

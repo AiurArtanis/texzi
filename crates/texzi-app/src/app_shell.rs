@@ -4,6 +4,7 @@ pub(crate) mod find_panel;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod large_file;
+mod sidebar_search;
 mod split_tabs;
 mod splitter;
 #[cfg(test)]
@@ -33,6 +34,7 @@ use nsh_core::{
     platform::Appearance,
     prelude::*,
 };
+use sidebar_search::{Flags as SearchFlags, panel as folder_search_panel};
 use std::os::windows::fs::MetadataExt;
 use std::{
     cell::{Cell, RefCell},
@@ -70,67 +72,16 @@ const SPOTLIGHT_LABEL: &str = "搜索文件、命令或设置";
 struct SearchHit {
     path: PathBuf,
     line: usize,
+    column: usize,
     text: String,
     matched: Range<usize>,
     source_match: Range<usize>,
-}
-
-impl SearchHit {
-    fn from_line(path: &Path, line: usize, text: &str, matched: Range<usize>) -> Self {
-        let start = text[..matched.start]
-            .char_indices()
-            .rev()
-            .nth(39)
-            .map_or(0, |(offset, _)| offset);
-        let end = text[start..]
-            .char_indices()
-            .nth(160)
-            .map_or(text.len(), |(offset, _)| start + offset);
-        let prefix = if start == 0 { "" } else { "…" };
-        let suffix = if end == text.len() { "" } else { "…" };
-        let offset = prefix.len();
-        Self {
-            path: path.to_owned(),
-            line,
-            text: format!("{prefix}{}{suffix}", &text[start..end]),
-            matched: offset + matched.start - start..offset + matched.end.min(end) - start,
-            source_match: matched,
-        }
-    }
-
-    fn editor_range(
-        &self,
-        body: &texzi_document::Body,
-        query: &str,
-    ) -> Option<nsh_base::editor::EditorRange> {
-        use nsh_base::editor::{EditorPosition, EditorRange};
-        let row = self.line.checked_sub(1)?;
-        let line = body.logical_line_bytes(row)?;
-        let start = line.start + self.source_match.start;
-        let end = line.start + self.source_match.end;
-        let source = body.source();
-        if start >= end
-            || end > line.end
-            || !source.get_byte_slice(start..end)?.chars().eq(query.chars())
-        {
-            return None;
-        }
-        let editor_row = source.byte_to_line(start);
-        if source.byte_to_line(end - 1) != editor_row {
-            return None;
-        }
-        let editor_start = source.line_to_byte(editor_row);
-        let col = |at| u32::try_from(source.get_byte_slice(editor_start..at)?.len_utf16_cu()).ok();
-        let row = u32::try_from(editor_row).ok()?;
-        Some(EditorRange::new(
-            EditorPosition::new(row, col(start)?),
-            EditorPosition::new(row, col(end)?),
-        ))
-    }
+    stamp: Option<Arc<sidebar_search::FileStamp>>,
 }
 
 #[derive(Clone, PartialEq)]
 struct OpenedFolderMatch {
+    second: bool,
     document: u64,
     revision: u64,
     range: nsh_base::editor::EditorRange,
@@ -205,7 +156,9 @@ const FOLDER_SEARCH_ENTRIES: usize = 2000;
 const FOLDER_SEARCH_HITS: usize = 200;
 const FOLDER_SEARCH_BYTES: usize = 1024 * 1024;
 
+#[derive(Default)]
 struct SearchReport {
+    failure: Option<String>,
     hits: Vec<SearchHit>,
     scanned: usize,
     skipped: usize,
@@ -215,13 +168,22 @@ struct SearchReport {
 }
 
 impl SearchReport {
+    fn skip(&mut self, path: &Path, error: std::io::Error) {
+        self.skipped += 1;
+        if self.errors.len() < 20 {
+            self.errors.push(format!("{}：{error}", path.display()));
+        }
+    }
     fn status(&self) -> SearchStatus {
         let completion = if self.cancelled {
             "已取消"
         } else {
             "搜索完成"
         };
-        let mut summary = format!("{completion} · 命中 {} 行", self.hits.len());
+        let mut summary = self
+            .failure
+            .clone()
+            .unwrap_or_else(|| format!("{completion} · 命中 {} 处", self.hits.len()));
         if self.limited {
             summary.push_str(" · 结果不完整");
         }
@@ -230,7 +192,7 @@ impl SearchReport {
             self.scanned, self.skipped
         );
         let budget = format!(
-            "上限 {FOLDER_SEARCH_ENTRIES} 项 · {FOLDER_SEARCH_HITS} 行 · {} MiB/文件",
+            "上限 {FOLDER_SEARCH_ENTRIES} 项 · {FOLDER_SEARCH_HITS} 处 · {} MiB/文件",
             FOLDER_SEARCH_BYTES / (1024 * 1024)
         );
         let mut detail =
@@ -594,7 +556,11 @@ struct Shell {
     expanded: Signal<Vec<PathBuf>>,
     hits: Signal<Vec<SearchHit>>,
     search_query: Signal<String>,
-    search_origin: Signal<Option<(PathBuf, String)>>,
+    search_origin: Signal<Option<(PathBuf, String, SearchFlags)>>,
+    search_flags: Signal<SearchFlags>,
+    search_generation: Cell<u64>,
+    search_composing: Signal<bool>,
+    sidebar_selected: Signal<Option<(PathBuf, Range<usize>)>>,
     search_notice: Signal<SearchStatus>,
     folder_match: Signal<Option<OpenedFolderMatch>>,
     searching: Signal<bool>,
@@ -891,6 +857,10 @@ impl Shell {
             hits: signal(vec![]),
             search_query: signal(String::new()),
             search_origin: signal(None),
+            search_flags: signal(SearchFlags::default()),
+            search_generation: Cell::new(0),
+            search_composing: signal(false),
+            sidebar_selected: signal(None),
             search_notice: signal(SearchStatus::default()),
             folder_match: signal(None),
             searching: signal(false),
@@ -930,6 +900,7 @@ impl Shell {
         auto_save::install(&s);
         s.watch_draft_close_focus();
         find_panel::install(&s);
+        sidebar_search::install(&s);
         // Notify observers must precede actual Shell bindings: NSH chooses
         // one newest match, so later registration could shadow a real command.
         let reset = s.zen_exit.clone();
@@ -1239,7 +1210,9 @@ impl Shell {
         let id = doc.id;
         self.docs.update(|ds| ds.push(doc));
         self.activate_primary(id);
-        self.panel.set(String::new());
+        if self.panel.get_untracked() != "folder" {
+            self.panel.set(String::new());
+        }
         self.notice.set(String::new());
     }
     fn blocked(&self, id: &str) -> Option<String> {
@@ -2043,6 +2016,7 @@ impl Shell {
     }
     fn escape_blocked(&self) -> bool {
         self.modal.get()
+            || (self.panel.get() == "folder" && self.search_composing.get())
             || self
                 .current()
                 .is_some_and(|d| d.gate.busy() || d.controls.open())
@@ -2175,58 +2149,13 @@ impl Shell {
         self.focus_active_page();
     }
     fn search_folder(self: &Rc<Self>) {
-        let Some(root) = self.root.get() else {
-            self.search_notice.set("请先打开文件夹".into());
-            return;
-        };
-        let query = self.search_query.get();
-        if query.is_empty() {
-            self.search_notice.set("请输入查找文字".into());
-            return;
+        if self.root.with(Option::is_some) {
+            sidebar_search::run_folder(self, false);
+        } else {
+            find_panel::sidebar_submit(self);
         }
-        if let Some(previous) = self.search_cancel.borrow_mut().take() {
-            previous.store(true, Ordering::Relaxed);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.search_cancel.borrow_mut() = Some(cancel.clone());
-        self.searching.set(true);
-        self.search_origin.set(Some((root.clone(), query.clone())));
-        self.hits.set(vec![]);
-        self.search_notice.set("正在搜索根目录；可以取消".into());
-        self.folder_match.set(None);
-        let worker_cancel = cancel.clone();
-        let worker_root = root.clone();
-        let shell = self.clone();
-        // The start button is replaced by Cancel while this job runs.
-        self.owner.run(|| {
-            let work = blocking(move || scan_folder(worker_root, query, worker_cancel));
-            spawn(async move {
-                let result = work.await;
-                let current = shell
-                    .search_cancel
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|c| Arc::ptr_eq(c, &cancel));
-                if !current {
-                    return;
-                }
-                shell.searching.set(false);
-                if shell.root.get() != Some(root) {
-                    shell.search_notice.set("根目录已改变，旧结果已丢弃".into());
-                    return;
-                }
-                match result {
-                    Ok(report) => {
-                        shell.search_notice.set(report.status());
-                        shell.hits.set(report.hits);
-                    }
-                    Err(error) => shell
-                        .search_notice
-                        .set(format!("目录搜索失败：{error}").into()),
-                }
-            });
-        });
     }
+
     fn run(self: &Rc<Self>, id: &str) {
         self.run_checked(id, |shell| shell.run_ready(id));
     }
@@ -2280,7 +2209,7 @@ impl Shell {
             return;
         }
         match id {
-            "texzi.find.inFolder"=>self.panel.set("folder".into()),
+            "texzi.find.inFolder"=>{self.drawer().set(true); self.panel.set("folder".into());},
             "texzi.file.new"=>self.add_blank(),"texzi.file.open"=>self.pick(false),"texzi.folder.open"=>self.pick(true),
             "texzi.file.save" => self.save(false,false),
             "texzi.file.saveAs" => self.save(false,true),
@@ -2798,102 +2727,6 @@ fn bind_chords(s: Rc<Shell>) {
     });
 }
 
-fn scan_folder(root: PathBuf, query: String, cancel: Arc<AtomicBool>) -> SearchReport {
-    let mut result = SearchReport {
-        hits: vec![],
-        scanned: 0,
-        skipped: 0,
-        limited: false,
-        cancelled: false,
-        errors: vec![],
-    };
-    let mut pending = vec![root];
-    let mut seen = 0usize;
-    while let Some(path) = pending.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            result.cancelled = true;
-            break;
-        }
-        seen += 1;
-        if seen > FOLDER_SEARCH_ENTRIES || result.hits.len() >= FOLDER_SEARCH_HITS {
-            result.limited = true;
-            break;
-        }
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                result.skipped += 1;
-                if result.errors.len() < 20 {
-                    result.errors.push(format!("{}：{e}", path.display()));
-                }
-                continue;
-            }
-        };
-        if meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0 {
-            result.skipped += 1;
-            continue;
-        }
-        if meta.is_dir() {
-            match std::fs::read_dir(&path) {
-                Ok(entries) => {
-                    let mut children = vec![];
-                    for entry in entries.take(FOLDER_SEARCH_ENTRIES + 1) {
-                        match entry {
-                            Ok(e) => children.push(e.path()),
-                            Err(_) => result.skipped += 1,
-                        }
-                    }
-                    children.sort();
-                    pending.extend(children.into_iter().rev());
-                }
-                Err(_) => result.skipped += 1,
-            }
-            continue;
-        }
-        if !meta.is_file() || meta.len() > FOLDER_SEARCH_BYTES as u64 {
-            result.skipped += 1;
-            continue;
-        }
-        let mut bytes = vec![];
-        let read = std::fs::File::open(&path).and_then(|f| {
-            f.take(FOLDER_SEARCH_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-        });
-        if let Err(e) = &read {
-            if result.errors.len() < 20 {
-                result.errors.push(format!("{}：{e}", path.display()));
-            }
-        }
-        if read.is_err() || bytes.len() > FOLDER_SEARCH_BYTES || bytes.contains(&0) {
-            result.skipped += 1;
-            continue;
-        }
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(t) => t,
-            Err(_) => {
-                result.skipped += 1;
-                continue;
-            }
-        };
-        result.scanned += 1;
-        for (index, line) in text.lines().enumerate() {
-            if let Some(start) = line.find(&query) {
-                result.hits.push(SearchHit::from_line(
-                    &path,
-                    index + 1,
-                    line,
-                    start..start + query.len(),
-                ));
-                if result.hits.len() >= FOLDER_SEARCH_HITS {
-                    result.limited = true;
-                    break;
-                }
-            }
-        }
-    }
-    result
-}
-
 fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let history_shell = Rc::downgrade(&s);
     let history_doc = Rc::downgrade(&doc);
@@ -3213,9 +3046,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .classes(classes)
                     .decorations(move || {
                         let mut marks = Vec::new();
-                        if !second && current_panel.get() == "folder" {
-                            if let Some(found) =
-                                folder_match.get().filter(|hit| hit.document == document)
+                        if current_panel.get() == "folder" {
+                            if let Some(found) = folder_match
+                                .get()
+                                .filter(|hit| hit.document == document && hit.second == second)
                             {
                                 folder_source.track();
                                 if folder_source
@@ -3314,9 +3148,9 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     };
                                     let mut label = breadcrumb_text(&path, root.get().as_deref());
                                     if current_panel.get() == "folder"
-                                        && let Some(hit) = folder_match
-                                            .get()
-                                            .filter(|hit| hit.document == document)
+                                        && let Some(hit) = folder_match.get().filter(|hit| {
+                                            hit.document == document && hit.second == second
+                                        })
                                     {
                                         breadcrumb_doc.source.track();
                                         if breadcrumb_doc
@@ -3825,12 +3659,21 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
             },
             move || files.toggle_files(),
         ))
-        .child(activity_icon(
-            SEARCH_ICON,
-            "在文件夹中搜索",
-            move || s.panel.get() == "folder",
-            move || search.run("texzi.find.inFolder"),
-        ))
+        .child(dynamic(move || {
+            let label = if s.root.with(Option::is_some) {
+                "在文件夹中搜索"
+            } else {
+                "当前文件搜索"
+            };
+            let panel = s.panel;
+            let search = search.clone();
+            activity_icon(
+                SEARCH_ICON,
+                label,
+                move || panel.get() == "folder",
+                move || search.run("texzi.find.inFolder"),
+            )
+        }))
         .child(view().flex_1().min_h(px(0.0)))
         .child(activity_icon(
             SETTINGS_ICON,
@@ -3941,6 +3784,7 @@ fn icon_button(
 
 fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     let close = s.clone();
+    let sidebar_root = s.root;
     let panel = s.panel;
     let width = s.sidebar_width;
     let start = s.sidebar_drag_start;
@@ -3991,7 +3835,11 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                 .child(
                     text(move || {
                         if panel.get() == "folder" {
-                            "文件夹搜索"
+                            if sidebar_root.with(Option::is_some) {
+                                "文件夹搜索"
+                            } else {
+                                "当前文件搜索"
+                            }
                         } else {
                             "资源管理器"
                         }
@@ -4005,7 +3853,11 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     let close = close.clone();
                     (compact || searching_folder).then(|| {
                         let label = if searching_folder {
-                            "关闭文件夹搜索"
+                            if sidebar_root.with(Option::is_some) {
+                                "关闭文件夹搜索"
+                            } else {
+                                "关闭当前文件搜索"
+                            }
                         } else {
                             "关闭资源管理器"
                         };
@@ -4013,13 +3865,17 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(4.0))
-                            .child(searching_folder.then(|| {
-                                text("UTF-8")
-                                    .px(px(6.0))
-                                    .rounded_full()
-                                    .bg(|| color("paper-subtle"))
-                                    .text_size(px(font_size("meta")))
-                            }))
+                            .child(
+                                (searching_folder && sidebar_root.with(Option::is_some)).then(
+                                    || {
+                                        text("UTF-8")
+                                            .px(px(6.0))
+                                            .rounded_full()
+                                            .bg(|| color("paper-subtle"))
+                                            .text_size(px(font_size("meta")))
+                                    },
+                                ),
+                            )
                             .child(icon_button(CLOSE_ICON, label, 24.0, 12.0).on_press(
                                 move |_: &()| {
                                     if searching_folder {
@@ -5611,307 +5467,6 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
         .child(content)
 }
 
-fn folder_search_panel(s: Rc<Shell>) -> impl IntoElement {
-    let root = s.root;
-    let query = s.search_query;
-    let origin = s.search_origin;
-    let hits = s.hits;
-    let notice = s.search_notice;
-    let searching = s.searching;
-    let submit = s.clone();
-    let enter = s.clone();
-    let cancel = s.clone();
-    let results = s.clone();
-    let search_input = element_ref();
-    let search_details = signal(false);
-    let same_query = move || match (root.get(), origin.get()) {
-        (Some(root), Some((searched_root, searched_query))) => {
-            root == searched_root && query.get() == searched_query
-        }
-        _ => false,
-    };
-
-    view()
-        .flex_1()
-        .min_h(px(0.0))
-        .px(px(9.0))
-        .pt(px(2.0))
-        .pb(px(10.0))
-        .gap(px(6.0))
-        .child(
-            view()
-                .h(px(metric("field")))
-                .px(px(8.0))
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .rounded(px(8.0))
-                .border(border_width)
-                .border_color(move || {
-                    if !query.with(String::is_empty) {
-                        current_color("iris-border")
-                    } else {
-                        divider()
-                    }
-                })
-                .focus_within(input_focus)
-                .bg(|| color("paper"))
-                .focusable(false)
-                .on_press(move |_: &()| search_input.focus())
-                .child(shell_glyph(SEARCH_ICON, 14.0))
-                .child(
-                    input()
-                        .element_ref(&search_input)
-                        .h_full()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .label("文件夹搜索文字")
-                        .placeholder("搜索文件中的文字")
-                        .value(move || query.get())
-                        .on_change(move |value: &str| query.set(value.into()))
-                        .auto_focus(true)
-                        .on_submit(move |_: &str| enter.search_folder()),
-                ),
-        )
-        .child(when(
-            move || root.with(Option::is_none),
-            move || button("打开文件夹", s.clone(), "texzi.folder.open"),
-        ))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.0))
-                .child(folder_flag("普通文字", false))
-                .child(folder_flag("区分大小写", true))
-                .child(when(
-                    move || !searching.get(),
-                    move || {
-                        let submit = submit.clone();
-                        folder_search_button("开始搜索")
-                            .disabled(move || {
-                                root.with(Option::is_none) || query.with(String::is_empty)
-                            })
-                            .on_press(move |_: &()| submit.search_folder())
-                    },
-                ))
-                .child(when(searching, move || {
-                    let cancel = cancel.clone();
-                    folder_search_button("取消搜索").on_press(move |_: &()| {
-                        if let Some(active) = cancel.search_cancel.borrow().as_ref() {
-                            active.store(true, Ordering::Relaxed);
-                            cancel.search_notice.set("正在取消目录搜索…".into());
-                        }
-                    })
-                })),
-        )
-        .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
-            if !same_query() {
-                return None;
-            }
-            let root = root.get()?;
-            let mut files: Vec<(PathBuf, Vec<SearchHit>)> = Vec::new();
-            for hit in hits.get() {
-                if let Some((path, matches)) = files.last_mut()
-                    && *path == hit.path
-                {
-                    matches.push(hit);
-                } else {
-                    files.push((hit.path.clone(), vec![hit]));
-                }
-            }
-            Some(
-                view()
-                    .gap(px(8.0))
-                    .children(files.into_iter().map(|(path, matches)| {
-                        let relative = path.strip_prefix(&root).unwrap_or(&path);
-                        let title = relative
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| display_path(relative));
-                        let parent = relative
-                            .parent()
-                            .filter(|parent| !parent.as_os_str().is_empty())
-                            .map(display_path)
-                            .unwrap_or_else(|| {
-                                root.file_name().map_or_else(
-                                    || display_path(&root),
-                                    |name| name.to_string_lossy().into_owned(),
-                                )
-                            });
-                        view()
-                            .rounded(px(8.0))
-                            .border(border_width)
-                            .border_color(divider)
-                            .bg(|| color("paper"))
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .label(display_path(&path))
-                                    .px(px(6.0))
-                                    .py(px(4.0))
-                                    .child(file_kind(relative).map(file_type_chip))
-                                    .child(
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .flex_1()
-                                            .min_w(px(0.0))
-                                            .child(
-                                                text(title)
-                                                    .number_of_lines(1)
-                                                    .text_overflow(EllipsizeMode::Middle)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_size(px(font_size("label"))),
-                                            )
-                                            .child(
-                                                text(parent)
-                                                    .text_color(secondary_foreground)
-                                                    .text_size(px(font_size("meta")))
-                                                    .min_w(px(0.0))
-                                                    .number_of_lines(1)
-                                                    .text_overflow(EllipsizeMode::Middle),
-                                            ),
-                                    ),
-                            )
-                            .children(matches.into_iter().map(|hit| {
-                                let shell = results.clone();
-                                nsh_base::button()
-                                    .min_h(px(27.0))
-                                    .w_full()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(6.0))
-                                    .py(px(3.0))
-                                    .border_t(border_width)
-                                    .border_color(divider)
-                                    .app_class(CONTROL_STATES)
-                                    .accessibility_label(format!(
-                                        "{} 第 {} 行，{}",
-                                        display_path(relative),
-                                        hit.line,
-                                        hit.text
-                                    ))
-                                    .child(
-                                        text(hit.line.to_string())
-                                            .flex_shrink_0()
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .tabular_nums()
-                                            .text_size(px(font_size("meta")))
-                                            .text_color(secondary_foreground),
-                                    )
-                                    .child(
-                                        text("")
-                                            .child(text(hit.text[..hit.matched.start].to_owned()))
-                                            .child(
-                                                text(hit.text[hit.matched.clone()].to_owned())
-                                                    .bg(|| color("apricot-soft"))
-                                                    .text_color(|| color("warning-fg"))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .underline(),
-                                            )
-                                            .child(text(hit.text[hit.matched.end..].to_owned()))
-                                            .min_w(px(0.0))
-                                            .flex_1()
-                                            .text_size(px(font_size("meta")))
-                                            .font_family("Cascadia Mono, Consolas, monospace")
-                                            .number_of_lines(2)
-                                            .text_overflow(EllipsizeMode::Tail),
-                                    )
-                                    .on_press(move |_: &()| open_folder_result(&shell, &hit))
-                            }))
-                    })),
-            )
-        })))
-        .child(
-            scroll().max_h(relative(0.35)).min_h(px(0.0)).child(
-                view()
-                    .gap(px(4.0))
-                    .rounded(px(8.0))
-                    .border(border_width)
-                    .border_color(move || {
-                        if same_query() && !searching.get() {
-                            color("celadon-border")
-                        } else {
-                            color("chrome-edge")
-                        }
-                    })
-                    .bg(move || {
-                        if same_query() && !searching.get() {
-                            color("celadon-soft")
-                        } else {
-                            color("paper-subtle")
-                        }
-                    })
-                    .p(px(8.0))
-                    .child(
-                        text(move || {
-                            if root.with(Option::is_none) {
-                                return "请先打开文件夹".into();
-                            }
-                            if origin.with(Option::is_some) && !same_query() {
-                                return "搜索条件已更改，按 Enter 开始搜索".into();
-                            }
-                            let status = notice.get().summary;
-                            if status.is_empty() {
-                                "按 Enter 搜索当前文件夹".into()
-                            } else {
-                                status
-                            }
-                        })
-                        .text_size(px(font_size("meta")))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .tabular_nums(),
-                    )
-                    .child(when(
-                        move || same_query() && notice.with(|status| !status.counts.is_empty()),
-                        move || {
-                            text(move || notice.with(|status| status.counts.clone()))
-                                .text_size(px(font_size("meta")))
-                                .tabular_nums()
-                                .text_color(|| color("ink-1"))
-                        },
-                    ))
-                    .child(when(
-                        move || same_query() && notice.with(|status| !status.budget.is_empty()),
-                        move || {
-                            view()
-                                .flex_row()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.0))
-                                .child(
-                                    text(move || notice.with(|status| status.budget.clone()))
-                                        .text_size(px(font_size("meta")))
-                                        .text_color(secondary_foreground),
-                                )
-                                .child(scan_detail_button("文件夹搜索详情", search_details))
-                        },
-                    ))
-                    .child(when(
-                        move || {
-                            same_query()
-                                && search_details.get()
-                                && notice.with(|status| !status.detail.is_empty())
-                        },
-                        move || {
-                            text(move || notice.with(|status| status.detail.clone()))
-                                .text_size(px(font_size("meta")))
-                                .text_color(secondary_foreground)
-                        },
-                    )),
-            ),
-        )
-}
-
 fn scan_detail_button(label: &'static str, expanded: Signal<bool>) -> impl IntoElement {
     view()
         .role(AccessibilityRole::Button)
@@ -5955,73 +5510,65 @@ fn folder_search_button(label: &'static str) -> nsh_base::ButtonElement {
         .child(text(label).text_size(px(font_size("meta"))))
 }
 
-fn folder_flag(label: &'static str, emphasized: bool) -> impl IntoElement {
-    text(label)
-        .px(px(5.0))
-        .py(px(2.0))
-        .rounded_full()
-        .bg(move || {
-            color(if emphasized {
-                "iris-soft"
-            } else {
-                "paper-subtle"
-            })
-        })
-        .text_color(move || {
-            color(if emphasized {
-                "selected-text"
-            } else {
-                "muted-readable"
-            })
-        })
-        .text_size(px(font_size("meta")))
-}
-
 fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
+    if !sidebar_search::folder_current(shell) {
+        return;
+    }
     shell.folder_match.set(None);
-    let result = hit
-        .path
-        .canonicalize()
-        .map_err(|error| error.to_string())
-        .and_then(|path| shell.open_canonical_with_view(path, None));
-    let doc = match result {
+    shell.sidebar_selected.set(None);
+    let Some(root) = shell.root.get() else { return };
+    let opened = || -> Result<_, String> {
+        let path = hit.path.canonicalize().map_err(|e| e.to_string())?;
+        if !path.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
+            return Err("文件已移出当前工作区，请重新搜索".into());
+        }
+        let matches = |doc: &Rc<Document>| {
+            doc.path.with(|p| {
+                p.as_ref()
+                    .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+            })
+        };
+        let doc = if let Some(current) = shell.current().filter(&matches) {
+            current
+        } else if let Some(right) = shell.split.get().filter(&matches) {
+            shell.focus_group(2);
+            right
+        } else {
+            shell.open_canonical_with_view(path, None)?
+        };
+        if !doc.editable_body_ready() {
+            return Err("文件已改为只读分页，请按当前文件状态查看".into());
+        }
+        let (snapshot, _) = doc.source.search_snapshot()?;
+        let range = hit
+            .verified_range(&snapshot.body)
+            .ok_or("正文已变化，请重新搜索")?;
+        doc.gate.to_source();
+        if doc.gate.rich_mode.get() {
+            return Err(doc.gate.status.get());
+        }
+        doc.source
+            .find_select(snapshot.revision.0, std::slice::from_ref(&hit.source_match))?;
+        shell.folder_match.set(Some(OpenedFolderMatch {
+            second: shell.second_active.get(),
+            document: doc.id,
+            revision: snapshot.revision.0,
+            range,
+        }));
+        shell
+            .sidebar_selected
+            .set(Some((hit.path.clone(), hit.source_match.clone())));
+        Ok(doc)
+    };
+    let doc = match opened() {
         Ok(doc) => doc,
         Err(error) => {
             shell
                 .search_notice
-                .set(format!("打开搜索结果失败：{error}").into());
+                .set(format!("定位搜索结果失败：{error}").into());
             return;
         }
     };
-    // A newly opened document clears the old editor panel. The folder
-    // results belong to the sidebar and remain available after navigation.
-    shell.panel.set("folder".into());
-    if !doc.editable_body_ready() {
-        shell
-            .search_notice
-            .set("文件已改为只读分页，当前无法按行定位。".into());
-        return;
-    }
-    doc.gate.to_source();
-    if doc.gate.rich_mode.get() {
-        shell.search_notice.set(doc.gate.status.get().into());
-        return;
-    }
-    if let Err(error) = doc.source.go_to_line(hit.line) {
-        shell.search_notice.set(format!("定位失败：{error}").into());
-        return;
-    }
-    if let Some((_, query)) = shell.search_origin.get_untracked()
-        && let Some(body) = doc.source.current_body()
-        && let Some(range) = hit.editor_range(&body, &query)
-        && let Ok(snapshot) = doc.source.snapshot()
-    {
-        shell.folder_match.set(Some(OpenedFolderMatch {
-            document: doc.id,
-            revision: snapshot.revision,
-            range,
-        }));
-    }
     shell.restore_editor_focus();
     let owner = shell.owner;
     let shell = shell.clone();
@@ -6143,55 +5690,62 @@ mod tests {
     }
     #[test]
     fn directory_search_reports_real_file_hits_and_honors_cancellation() {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/app_shell.rs");
-        let report = scan_folder(
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/app_shell/sidebar_search.rs");
+        let report = sidebar_search::scan_folder(
             path.clone(),
             "fn scan_folder".into(),
+            SearchFlags::default(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(report.scanned, 1);
-        assert!(
-            report
-                .hits
-                .iter()
-                .any(|hit| hit.path == path && hit.line > 1)
-        );
-        assert!(
-            report
-                .hits
-                .iter()
-                .all(|hit| &hit.text[hit.matched.clone()] == "fn scan_folder")
-        );
+        assert!(!report.hits.is_empty());
+        for hit in &report.hits {
+            assert_eq!(hit.path, path);
+            assert!(hit.line > 1);
+            assert_eq!(&hit.text[hit.matched.clone()], "fn scan_folder");
+        }
         let long = format!("{}关键字与正文", "前".repeat(240));
         let start = long.find("关键字").unwrap();
-        let match_in_excerpt = SearchHit::from_line(&path, 2, &long, start..start + "关键字".len());
-        assert_eq!(&match_in_excerpt.text[match_in_excerpt.matched], "关键字");
-        let line = "😀关键字!";
-        let hit = SearchHit::from_line(&path, 2, line, "😀".len().."😀关键字".len());
-        let body =
-            texzi_document::Body::import_decoded(&format!("first\r\n{line}"), Default::default());
-        let range = hit.editor_range(&body, "关键字").unwrap();
+        let hit = SearchHit::preview(
+            &path,
+            &texzi_search::Rope::from_str(&long),
+            start..start + "关键字".len(),
+            None,
+        );
+        assert_eq!(&hit.text[hit.matched], "关键字");
+        let body = texzi_document::Body::import_utf8("first\r\n😀关键字!", Default::default());
+        let start = "first\n😀".len();
+        let hit = SearchHit::preview(
+            &path,
+            body.source(),
+            start..start + "关键字".len(),
+            Some(Arc::new(sidebar_search::FileStamp::new(body.source()))),
+        );
+        let range = hit.verified_range(&body).unwrap();
         assert_eq!(
             (range.start.line, range.start.column, range.end.column),
             (1, 2, 5)
         );
-        assert!(hit.editor_range(&body, "关键符").is_none());
+        let changed = texzi_document::Body::import_utf8("first\n😀关键符!", Default::default());
+        assert!(hit.verified_range(&changed).is_none());
         let status = report.status();
         assert_eq!(
             status.summary,
-            format!("搜索完成 · 命中 {} 行", report.hits.len())
+            format!("搜索完成 · 命中 {} 处", report.hits.len())
         );
         assert!(status.counts.contains("1 个 UTF-8 文本"));
-        assert!(status.budget.contains("200 行"));
+        assert!(status.budget.contains("200 处"));
         assert!(!report.cancelled);
-        let report = scan_folder(
+        let report = sidebar_search::scan_folder(
             path,
             "fn scan_folder".into(),
+            SearchFlags::default(),
             Arc::new(AtomicBool::new(true)),
         );
         assert!(report.cancelled);
         assert!(report.hits.is_empty());
         assert_eq!(report.scanned, 0);
-        assert_eq!(report.status().summary, "已取消 · 命中 0 行");
+        assert_eq!(report.status().summary, "已取消 · 命中 0 处");
     }
 }

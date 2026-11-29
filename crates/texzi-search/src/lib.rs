@@ -12,8 +12,8 @@ pub use literal::{Cancelled, Literal, ScanEvent};
 pub use ropey::{Rope, RopeBuilder};
 pub use scope::Scope;
 pub use summary::{
-    Checkpoint, Checkpoints, Collector, Hit, MAX_CHECKPOINTS, MAX_SELECTIONS, MAX_VISIBLE,
-    Navigation, NavigationReplay, SearchResults, SelectionLimit, VisibleReplay,
+    Checkpoint, Checkpoints, Collector, Hit, MAX_CHECKPOINTS, MAX_PREVIEWS, MAX_SELECTIONS,
+    MAX_VISIBLE, Navigation, NavigationReplay, SearchResults, SelectionLimit, VisibleReplay,
 };
 pub use texzi_word::is_word;
 

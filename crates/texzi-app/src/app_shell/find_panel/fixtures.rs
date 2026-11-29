@@ -2,6 +2,7 @@
 use super::*;
 
 mod rich_shortcuts;
+mod sidebar;
 
 #[component]
 fn InvalidRegexFixture() -> impl IntoElement {
@@ -111,6 +112,7 @@ fn scan(
         previous: false,
         viewport: 0..usize::MAX,
         select_all: false,
+        preview_limit: 0,
     }
     .run(&AtomicBool::new(false), |_, _| {})
 }

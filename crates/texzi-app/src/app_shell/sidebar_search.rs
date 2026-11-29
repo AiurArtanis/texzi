@@ -1,0 +1,447 @@
+//! The sidebar searches either one folder on disk or the active editor pane.
+#[cfg(test)]
+mod tests;
+mod view;
+use super::*;
+use sha2::{Digest, Sha256};
+use std::ops::ControlFlow;
+use texzi_search::{
+    Literal, Navigation, Options, Rope, Scope,
+    pcre::{Budget, RegexQuery, RegexSubject, SearchWindow},
+};
+pub(super) use view::panel;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Flags {
+    pub options: Options,
+    pub regex: bool,
+}
+
+impl Flags {
+    pub(super) fn description(self) -> String {
+        format!(
+            "{} · {} · {}",
+            if self.regex {
+                "正则表达式"
+            } else {
+                "普通文字"
+            },
+            if self.options.whole_word {
+                "整词"
+            } else {
+                "任意位置"
+            },
+            if self.options.case_sensitive {
+                "区分大小写"
+            } else {
+                "不区分大小写"
+            }
+        )
+    }
+}
+
+pub(super) fn install(s: &Rc<Shell>) {
+    let weak = Rc::downgrade(s);
+    effect(move || {
+        let Some(s) = weak.upgrade() else { return };
+        let panel = s.panel.get();
+        let root = s.root.get();
+        let query = s.search_query.get();
+        let _flags = s.search_flags.get();
+        let composing = s.search_composing.get();
+        untracked(|| {
+            if panel == "folder" && root.is_some() && !composing && !query.is_empty() {
+                if !folder_current(&s) {
+                    run_folder(&s, true);
+                }
+            } else {
+                cancel_folder(&s);
+                if panel != "folder" && composing {
+                    s.search_composing.set(false);
+                }
+                s.search_origin.set(None);
+                s.hits.set(Vec::new());
+                s.folder_match.set(None);
+                s.sidebar_selected.set(None);
+                s.search_notice.set(SearchStatus::default());
+            }
+        });
+    });
+}
+
+fn cancel_folder(s: &Shell) {
+    s.search_generation
+        .set(s.search_generation.get().wrapping_add(1));
+    if let Some(flag) = s.search_cancel.take() {
+        flag.store(true, Ordering::Release);
+    }
+    s.searching.set(false);
+}
+
+pub(super) fn folder_current(s: &Shell) -> bool {
+    s.search_origin.with(|origin| {
+        origin.as_ref().is_some_and(|(root, q, opts)| {
+            s.panel.get() == "folder"
+                && s.root.with(|r| r.as_ref() == Some(root))
+                && s.search_query.with(|v| v == q)
+                && s.search_flags.get() == *opts
+                && !s.search_composing.get()
+        })
+    })
+}
+
+pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
+    let Some(root) = s.root.get() else { return };
+    let query = s.search_query.get();
+    let flags = s.search_flags.get();
+    cancel_folder(s);
+    s.hits.set(Vec::new());
+    s.folder_match.set(None);
+    s.sidebar_selected.set(None);
+    if query.is_empty() || s.search_composing.get() {
+        s.search_origin.set(None);
+        s.search_notice.set("请输入查找文字".into());
+        return;
+    }
+    let generation = s.search_generation.get();
+    s.search_origin
+        .set(Some((root.clone(), query.clone(), flags)));
+    let cancel = Arc::new(AtomicBool::new(false));
+    s.search_cancel.replace(Some(cancel.clone()));
+    s.searching.set(true);
+    s.search_notice.set("正在搜索文件夹…".into());
+    let weak = Rc::downgrade(s);
+    let start = move || {
+        let Some(s) = weak.upgrade() else { return };
+        if s.search_generation.get() != generation || !folder_current(&s) {
+            return;
+        }
+        let worker_cancel = cancel.clone();
+        let weak = Rc::downgrade(&s);
+        s.owner.run(|| {
+            spawn(async move {
+                let report = blocking(move || scan_folder(root, query, flags, worker_cancel)).await;
+                let Some(s) = weak.upgrade() else { return };
+                if s.search_generation.get() != generation || !folder_current(&s) {
+                    return;
+                }
+                s.search_cancel.take();
+                s.searching.set(false);
+                match report {
+                    Ok(report) => {
+                        s.search_notice.set(report.status());
+                        s.hits.set(report.hits);
+                    }
+                    Err(e) => s.search_notice.set(format!("目录搜索失败：{e}").into()),
+                }
+            });
+        });
+    };
+    if debounce {
+        set_timeout(std::time::Duration::from_millis(160), start);
+    } else {
+        start();
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(super) struct FileStamp {
+    length: usize,
+    digest: [u8; 32],
+}
+
+impl FileStamp {
+    pub(super) fn new(rope: &Rope) -> Self {
+        let mut hash = Sha256::new();
+        for chunk in rope.chunks() {
+            hash.update(chunk.as_bytes());
+        }
+        Self {
+            length: rope.len_bytes(),
+            digest: hash.finalize().into(),
+        }
+    }
+
+    pub(super) fn matches(&self, rope: &Rope) -> bool {
+        rope.len_bytes() == self.length && *self == Self::new(rope)
+    }
+}
+
+impl SearchHit {
+    pub(super) fn preview(
+        path: &Path,
+        rope: &Rope,
+        range: Range<usize>,
+        stamp: Option<Arc<FileStamp>>,
+    ) -> Self {
+        let line = rope.byte_to_line(range.start);
+        let hit = rope.byte_to_char(range.start);
+        let first = rope.line_to_char(line);
+        let left = hit.saturating_sub(40).max(first);
+        let right = (left + 160).min(rope.len_chars());
+        let line_end = if line + 1 < rope.len_lines() {
+            rope.line_to_char(line + 1)
+        } else {
+            rope.len_chars()
+        };
+        let right = right.min(line_end);
+        let start = rope.char_to_byte(left);
+        let mut text = rope.slice(left..right).to_string();
+        let displayed = text.trim_end_matches(['\n', '\r']).len();
+        text.truncate(displayed);
+        let prefix = if left == first { "" } else { "…" };
+        let clipped = |at: usize| prefix.len() + at.saturating_sub(start).min(displayed);
+        let matched = clipped(range.start)..clipped(range.end);
+        if right < line_end || range.end > start + displayed {
+            text.push('…');
+        }
+        Self {
+            path: path.to_owned(),
+            line: line + 1,
+            column: rope.char_to_utf16_cu(hit) - rope.char_to_utf16_cu(first) + 1,
+            text: format!("{prefix}{text}"),
+            matched,
+            source_match: range,
+            stamp,
+        }
+    }
+
+    pub(super) fn verified_range(
+        &self,
+        body: &texzi_document::Body,
+    ) -> Option<nsh_base::editor::EditorRange> {
+        let rope = body.source();
+        if !self.stamp.as_ref()?.matches(rope)
+            || rope.get_byte_slice(self.source_match.clone()).is_none()
+        {
+            return None;
+        }
+        Some(nsh_base::editor::EditorRange::new(
+            find_panel::source_position(rope, self.source_match.start),
+            find_panel::source_position(rope, self.source_match.end),
+        ))
+    }
+}
+
+enum Matcher {
+    Literal(Literal),
+    Regex,
+}
+
+struct Matches {
+    ranges: Vec<Range<usize>>,
+    more: bool,
+}
+
+fn regex_hits(
+    rope: &Rope,
+    query: &str,
+    options: Options,
+    cap: usize,
+    cancel: &AtomicBool,
+) -> Result<Matches, String> {
+    let budget = Budget::new(cancel);
+    let subject = RegexSubject::stage(rope, &budget).map_err(|e| e.to_string())?;
+    let plan = SearchWindow {
+        navigation: Navigation::NextFrom(0),
+        viewport: 0..0,
+        select_cap: None,
+        preview_limit: cap,
+    };
+    let request = RegexQuery {
+        pattern: query,
+        options,
+        scope: &Scope::Document,
+    };
+    let result = subject
+        .search_window(request, plan, &budget, |_| {})
+        .map_err(|e| e.to_string());
+    subject.retire();
+    result.map(|r| Matches {
+        more: r.total > cap as u64,
+        ranges: r.previews,
+    })
+}
+
+impl Matcher {
+    fn ranges(
+        &self,
+        rope: &Rope,
+        q: &str,
+        options: Options,
+        cap: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Matches, String> {
+        match self {
+            Self::Regex => regex_hits(rope, q, options, cap, cancel),
+            Self::Literal(matcher) => {
+                let mut ranges = Vec::new();
+                let mut more = false;
+                let _ = matcher
+                    .scan(
+                        rope,
+                        0,
+                        &Scope::Document,
+                        || cancel.load(Ordering::Relaxed),
+                        |range| {
+                            if ranges.len() == cap {
+                                more = true;
+                                ControlFlow::Break(())
+                            } else {
+                                ranges.push(range);
+                                ControlFlow::Continue(())
+                            }
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                Ok(Matches { ranges, more })
+            }
+        }
+    }
+}
+
+pub(super) fn scan_folder(
+    root: PathBuf,
+    query: String,
+    flags: Flags,
+    cancel: Arc<AtomicBool>,
+) -> SearchReport {
+    let mut result = SearchReport::default();
+    let cancelled = || cancel.load(Ordering::Acquire);
+    if cancelled() {
+        result.cancelled = true;
+        return result;
+    }
+    let matcher = if flags.regex {
+        // Validate even an empty directory. The same isolated PCRE2 engine and
+        // watchdog handle real files; at most one subject is active at a time.
+        if let Err(error) = regex_hits(&Rope::new(), &query, flags.options, 0, &cancel) {
+            if cancelled() {
+                result.cancelled = true;
+            } else {
+                result.failure = Some(error);
+            }
+            return result;
+        }
+        Matcher::Regex
+    } else {
+        match Literal::try_new(&query, flags.options, cancelled) {
+            Ok(Some(literal)) => Matcher::Literal(literal),
+            Ok(None) => return result,
+            Err(_) => {
+                result.cancelled = true;
+                return result;
+            }
+        }
+    };
+    let mut pending = vec![root];
+    let mut seen = 0;
+    while let Some(path) = pending.pop() {
+        if cancelled() {
+            result.cancelled = true;
+            break;
+        }
+        if seen >= FOLDER_SEARCH_ENTRIES || result.hits.len() >= FOLDER_SEARCH_HITS {
+            result.limited = true;
+            break;
+        }
+        seen += 1;
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(v) => v,
+            Err(error) => {
+                result.skip(&path, error);
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() || meta.file_attributes() & 0x400 != 0 {
+            result.skipped += 1;
+            continue;
+        }
+        if meta.is_dir() {
+            match std::fs::read_dir(&path) {
+                Ok(entries) => {
+                    let mut children = Vec::new();
+                    let room = FOLDER_SEARCH_ENTRIES.saturating_sub(seen + pending.len());
+                    for entry in entries {
+                        if cancelled() {
+                            result.cancelled = true;
+                            break;
+                        }
+                        if children.len() >= room {
+                            result.limited = true;
+                            break;
+                        }
+                        match entry {
+                            Ok(entry) => children.push(entry.path()),
+                            Err(error) => result.skip(&path, error),
+                        }
+                    }
+                    children.sort();
+                    pending.extend(children.into_iter().rev());
+                }
+                Err(error) => result.skip(&path, error),
+            }
+            continue;
+        }
+        if !meta.is_file() || meta.len() > FOLDER_SEARCH_BYTES as u64 {
+            result.skipped += 1;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if let Err(error) = std::fs::File::open(&path).and_then(|file| {
+            file.take(FOLDER_SEARCH_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        }) {
+            result.skip(&path, error);
+            continue;
+        }
+        if bytes.len() > FOLDER_SEARCH_BYTES || bytes.contains(&0) {
+            result.skipped += 1;
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            result.skipped += 1;
+            continue;
+        };
+        // Share the editor's byte coordinates for mixed line endings and UTF-8 BOM.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        let rope = if text.contains('\r') {
+            Rope::from_str(&text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Rope::from_str(text)
+        };
+        result.scanned += 1;
+        match matcher.ranges(
+            &rope,
+            &query,
+            flags.options,
+            FOLDER_SEARCH_HITS - result.hits.len(),
+            &cancel,
+        ) {
+            Ok(Matches { ranges, more }) if !ranges.is_empty() => {
+                let stamp = Arc::new(FileStamp::new(&rope));
+                result.hits.extend(
+                    ranges
+                        .into_iter()
+                        .map(|range| SearchHit::preview(&path, &rope, range, Some(stamp.clone()))),
+                );
+                if more {
+                    result.limited = true;
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) if cancelled() => {
+                result.cancelled = true;
+                break;
+            }
+            Err(error) => {
+                result.failure = Some(error);
+                result.limited = true;
+                break;
+            }
+        }
+    }
+    result.cancelled |= cancelled();
+    result
+}

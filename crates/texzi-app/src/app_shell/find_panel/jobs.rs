@@ -11,7 +11,7 @@ use texzi_document::{BulkPart, PreparedBulk, PreparedBulkBuilder, Snapshot};
 use texzi_search::{
     Collector, Hit, Literal, MAX_SELECTIONS, Navigation, Options, Rope, ScanEvent, Scope,
     SearchResults,
-    pcre::{Budget, Piece, RegexQuery, RegexSubject, VisitError},
+    pcre::{Budget, Piece, RegexQuery, RegexSubject, SearchWindow, VisitError},
 };
 
 /// Positions supplied by a view are canonical source bytes or rendered document
@@ -22,7 +22,7 @@ pub(super) enum Text {
     Rich(Arc<RenderedText>),
 }
 impl Text {
-    fn rope(&self) -> &Rope {
+    pub(super) fn rope(&self) -> &Rope {
         match self {
             Self::Source(rope) => rope,
             Self::Rich(text) => &text.rope,
@@ -235,6 +235,7 @@ pub(super) struct Scan {
     pub previous: bool,
     pub viewport: Range<usize>,
     pub select_all: bool,
+    pub preview_limit: usize,
 }
 impl Scan {
     pub(super) fn run(
@@ -280,9 +281,17 @@ impl Scan {
                 .regex
                 .as_ref()
                 .unwrap()
-                .search(query, nav, viewport, select_cap, &budget, |r| {
-                    on_first(&subject, r)
-                })
+                .search_window(
+                    query,
+                    SearchWindow {
+                        navigation: nav,
+                        viewport,
+                        select_cap,
+                        preview_limit: self.preview_limit,
+                    },
+                    &budget,
+                    |r| on_first(&subject, r),
+                )
                 .map_err(message)?;
             (Matcher::Regex, results)
         } else {
@@ -301,7 +310,8 @@ impl Scan {
             if let Some(hit) = visible {
                 on_first(&subject, hit);
             }
-            let mut collector = Collector::new(rope.len_bytes(), nav, viewport, select_cap);
+            let mut collector = Collector::new(rope.len_bytes(), nav, viewport, select_cap)
+                .with_previews(self.preview_limit);
             let _ = literal
                 .scan_events(
                     rope,

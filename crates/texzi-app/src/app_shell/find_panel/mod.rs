@@ -3,11 +3,16 @@
 pub(crate) mod fixtures;
 mod jobs;
 mod selection;
+mod sidebar;
 mod view;
 
 use super::*;
 use crate::editor_owner::SearchScope;
 use jobs::{Index, Pattern, Scan, Subject};
+pub(super) use sidebar::{
+    sidebar_cancel, sidebar_composition, sidebar_pending, sidebar_query_changed, sidebar_rows,
+    sidebar_scope, sidebar_submit, sidebar_toggle,
+};
 use std::{
     ops::Range,
     sync::{
@@ -17,6 +22,7 @@ use std::{
     time::Duration,
 };
 use texzi_search::{Hit, Navigation, Options};
+pub(super) use view::position as source_position;
 pub(super) use view::{overlay, source_marks, source_viewport};
 
 #[derive(PartialEq)]
@@ -48,6 +54,9 @@ impl Toggle {
 }
 
 pub(super) struct State {
+    busy: Signal<bool>,
+    sidebar_session: RefCell<Option<sidebar::LocalSession>>,
+    sidebar_wants_scope: Cell<bool>,
     query: Signal<String>,
     replacement: Signal<String>,
     case: Signal<bool>,
@@ -85,6 +94,9 @@ pub(super) struct State {
 impl State {
     pub(super) fn new() -> Self {
         Self {
+            sidebar_session: RefCell::new(None),
+            sidebar_wants_scope: Cell::new(false),
+            busy: signal(false),
             query: signal(String::new()),
             replacement: signal(String::new()),
             case: signal(false),
@@ -129,6 +141,7 @@ impl State {
         }
     }
     fn supersede(&self) -> u64 {
+        self.busy.set(false);
         self.stop_viewport();
         if let Some(flag) = self.cancel.take() {
             self.metric("cancel_requested", 0);
@@ -202,6 +215,14 @@ impl State {
         self.viewport.replace(0..0);
         self.composing_query.set(false);
         self.composing_replacement.set(false);
+        if let Some(saved) = self.sidebar_session.take() {
+            self.query.set(saved.query);
+            self.case.set(saved.flags.options.case_sensitive);
+            self.word.set(saved.flags.options.whole_word);
+            self.regex.set(saved.flags.regex);
+            self.scoped.set(saved.scoped);
+            self.last_scope.replace(saved.last_scope);
+        }
     }
     fn observe_selection(&self, doc: &Document) -> Result<(), String> {
         let available = self.capture.observe(&doc.gate)?;
@@ -242,7 +263,7 @@ fn bound(s: &Shell, doc: &Rc<Document>) -> bool {
             .is_some_and(|target| Rc::ptr_eq(target, doc))
 }
 pub(super) fn active(s: &Shell, doc: &Rc<Document>) -> bool {
-    is_open(&s.panel.get()) && bound(s, doc)
+    (is_open(&s.panel.get()) || sidebar::showing(s)) && bound(s, doc)
 }
 pub(super) fn status_scope(s: &Shell) -> Option<String> {
     let doc = s.current()?;
@@ -250,7 +271,10 @@ pub(super) fn status_scope(s: &Shell) -> Option<String> {
 }
 fn target(s: &Shell) -> Option<Rc<Document>> {
     let panel = s.panel.get();
-    if !is_open(&panel) && !(panel.is_empty() && s.find_panel.outside_panel.get()) {
+    if !is_open(&panel)
+        && !sidebar::showing(s)
+        && !(panel.is_empty() && s.find_panel.outside_panel.get())
+    {
         return None;
     }
     s.current()
@@ -328,7 +352,7 @@ pub(super) fn open(s: &Rc<Shell>, replace: bool) {
         return;
     }
     let st = &s.find_panel;
-    let already = active(s, &doc);
+    let already = is_open(&s.panel.get()) && bound(s, &doc);
     if !already {
         st.close();
         if let Err(error) = st.observe_selection(&doc) {
@@ -362,9 +386,23 @@ pub(super) fn install(s: &Rc<Shell>) {
         let Some(s) = weak.upgrade() else { return };
         let panel = s.panel.get();
         let current = s.current();
+        let sidebar = sidebar::showing(&s);
+        if !sidebar {
+            s.find_panel.sidebar_wants_scope.set(false);
+        }
+        if sidebar {
+            if let Some(doc) = current.as_ref().filter(|doc| doc.editable_body_ready()) {
+                if s.find_panel.sidebar_session.borrow().is_none() || !bound(&s, doc) {
+                    untracked(|| sidebar::attach(&s, doc));
+                }
+            } else {
+                untracked(|| s.find_panel.close());
+                return;
+            }
+        }
         let bound = s.find_panel.target.borrow().clone();
         let Some(bound) = bound else { return };
-        if (!is_open(&panel) && !(s.find_panel.outside_panel.get() && panel.is_empty()))
+        if (!is_open(&panel) && !sidebar && !(s.find_panel.outside_panel.get() && panel.is_empty()))
             || current.as_ref().is_none_or(|doc| !Rc::ptr_eq(&bound, doc))
         {
             untracked(|| {
@@ -376,19 +414,21 @@ pub(super) fn install(s: &Rc<Shell>) {
             return;
         }
         bound.source.track();
-        if is_open(&panel) {
-            bound.gate.selection_view().track_selection();
-            untracked(|| {
-                if let Err(error) = s.find_panel.observe_selection(&bound) {
-                    s.find_panel.status.set(error);
-                }
-            });
-        }
         let rich = bound.displayed_rich();
         let Ok((snapshot, _)) = bound.source.search_snapshot() else {
             return;
         };
         let ver = (snapshot.revision.0, rich);
+        if is_open(&panel) || sidebar {
+            bound.gate.selection_view().track_selection();
+            untracked(|| {
+                if sidebar {
+                    sidebar::observe_scope(&s, &bound, ver);
+                } else if let Err(error) = s.find_panel.observe_selection(&bound) {
+                    s.find_panel.status.set(error);
+                }
+            });
+        }
         if s.find_panel.version.get() != Some(ver) {
             untracked(|| {
                 if s.find_panel.outside_panel.get() {
@@ -397,7 +437,11 @@ pub(super) fn install(s: &Rc<Shell>) {
                 }
                 if rich && (s.find_panel.regex.get() || panel == "replace") {
                     s.find_panel.regex.set(false);
-                    s.panel.set("find".into());
+                    if sidebar {
+                        s.search_flags.update(|f| f.regex = false);
+                    } else {
+                        s.panel.set("find".into());
+                    }
                     s.notice.set("查找范围已切换为正文".into());
                 }
                 set_version(&s, &bound);
@@ -479,6 +523,9 @@ fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
     set_version(s, &doc);
     let st = &s.find_panel;
     let generation = st.supersede();
+    if sidebar::showing(s) {
+        s.sidebar_selected.set(None);
+    }
     st.set_index(None);
     st.current.take();
     st.clear_marks();
@@ -540,7 +587,7 @@ fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
                 .scope
                 .borrow()
                 .as_ref()
-                .ok_or_else(|| "查找选区已关闭".to_string())
+                .ok_or_else(|| "请先在此编辑组的正文中选择文字".to_string())
                 .and_then(|scope| scope.borrow().ranges(snapshot.revision))
                 .and_then(|ranges| {
                     if rich {
@@ -579,6 +626,11 @@ fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
             previous: intent == Intent::Navigate(true),
             viewport: band.clone(),
             select_all: intent == Intent::SelectAll,
+            preview_limit: if sidebar::showing(&s) {
+                texzi_search::MAX_PREVIEWS
+            } else {
+                0
+            },
         };
         launch(&s, doc, generation, move |cancel, tx| {
             let result = scan.run(&cancel, |subject, range| {
@@ -618,6 +670,7 @@ fn launch(
     let st = &s.find_panel;
     let cancel = Arc::new(AtomicBool::new(false));
     st.cancel.replace(Some(cancel.clone()));
+    st.busy.set(true);
     let (tx, rx) = mpsc::channel();
     let serial = st.serial.clone();
     let trace_start = st.started.get();
@@ -648,6 +701,7 @@ fn launch(
             }
         })
     {
+        st.busy.set(false);
         st.status.set(error.to_string());
         return;
     }
@@ -676,6 +730,7 @@ fn poll(weak: std::rc::Weak<Shell>, doc: Rc<Document>, generation: u64, rx: Rece
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
+                    s.find_panel.busy.set(false);
                     s.find_panel.status.set("查找任务提前结束".into());
                     return;
                 }
@@ -687,6 +742,7 @@ fn poll(weak: std::rc::Weak<Shell>, doc: Rc<Document>, generation: u64, rx: Rece
 }
 fn finish(s: &Rc<Shell>, doc: &Rc<Document>, event: Event) {
     let st = &s.find_panel;
+    st.busy.set(false);
     match event {
         Event::Failed(error) => {
             st.status.set(error);
@@ -709,7 +765,9 @@ fn finish(s: &Rc<Shell>, doc: &Rc<Document>, event: Event) {
                 doc,
                 current,
                 index.results.wrapped,
-                may_select && !matches!(&intent, Intent::SelectAll | Intent::Replace { .. }),
+                may_select
+                    && !(sidebar::showing(s) && intent == Intent::Count)
+                    && !matches!(&intent, Intent::SelectAll | Intent::Replace { .. }),
             );
             if let Intent::Replace { all, template } = &intent {
                 // The rendered projection and the Markdown source have different
@@ -787,6 +845,11 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
     };
     let pos = hit.as_ref().map_or(0, |h| h.ordinal);
     let view_hit = hit.as_ref().and_then(|h| index.subject.text.view(&h.range));
+    if sidebar::showing(s) {
+        let path = doc.path.get().unwrap_or_else(|| PathBuf::from(doc.name()));
+        s.sidebar_selected
+            .set(hit.as_ref().map(|h| (path, h.range.clone())));
+    }
     st.current.replace(hit);
     st.current_mark.replace(view_hit.clone());
     st.marks_rev.update(|v| *v += 1);
@@ -799,7 +862,19 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
         "源码"
     };
     let wrap = if wrapped { " · 已回绕" } else { "" };
-    let message = format!("{scope} · {pos}/{}{wrap}", index.results.total);
+    let total = index.results.total;
+    let message = if sidebar::showing(s) {
+        match total {
+            0 => format!("{scope} · 0 处，无匹配"),
+            n if n > texzi_search::MAX_PREVIEWS as u64 => format!(
+                "{scope} · 第 {pos}/{n} 处 · 列出前 {} 处{wrap}",
+                texzi_search::MAX_PREVIEWS
+            ),
+            _ => format!("{scope} · 第 {pos}/{total} 处{wrap}"),
+        }
+    } else {
+        format!("{scope} · {pos}/{total}{wrap}")
+    };
     st.status.set(message.clone());
     if navigate && (wrapped || st.outside_panel.get()) {
         s.notice.set(message);
