@@ -4197,6 +4197,7 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                         .overflow_hidden()
                         .child(
                             text(move || tab_document.with(|document| document.name()))
+                                .w_full()
                                 .text_size(px(font_size("label")))
                                 .whitespace_nowrap()
                                 .number_of_lines(1)
