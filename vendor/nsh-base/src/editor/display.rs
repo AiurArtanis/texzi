@@ -655,13 +655,20 @@ fn layout_lines(
     let mut folds = folds.iter().copied().peekable();
     let mut line = lines.start;
     while line < lines.end {
-        let Some(range) = iter.next() else { break };
-        let row = row_base + out.rows.len();
-        out.line_rows.push(row);
         while folds.peek().is_some_and(|fold| fold.start < line) {
             folds.next();
         }
-        if let Some(fold) = folds.next_if(|fold| fold.start == line) {
+        let fold = folds.next_if(|fold| fold.start == line);
+        let range = if wrap.is_some() && fold.is_none() {
+            scratch.clear();
+            iter.next_line(|part| scratch.push_str(part))
+        } else {
+            iter.next_line(|_| {})
+        };
+        let Some(range) = range else { break };
+        let row = row_base + out.rows.len();
+        out.line_rows.push(row);
+        if let Some(fold) = fold {
             // A fold shows its first line as one row; its other lines
             // have none.
             out.rows.push(Row {
@@ -673,7 +680,7 @@ fn layout_lines(
             out.widths.push(f32::NAN);
             let last = fold.end.min(lines.end - 1);
             for _ in line + 1..=last {
-                if iter.next().is_none() {
+                if iter.next_line(|_| {}).is_none() {
                     break;
                 }
                 out.line_rows.push(row);
@@ -692,10 +699,6 @@ fn layout_lines(
                 out.widths.push(f32::NAN);
             }
             Some(width) => {
-                scratch.clear();
-                for chunk in rope.byte_slice(range.clone()).chunks() {
-                    scratch.push_str(chunk);
-                }
                 wrap_line(metrics, width, line, range.start, scratch, out);
             }
         }
@@ -730,23 +733,24 @@ impl<'a> LineRanges<'a> {
             finished: false,
         }
     }
-}
 
-impl Iterator for LineRanges<'_> {
-    type Item = Range<usize>;
-
-    fn next(&mut self) -> Option<Range<usize>> {
+    /// Visit the pieces of the line while finding its end. The caller can
+    /// wrap the assembled line without a second seek through the rope.
+    fn next_line(&mut self, mut visit: impl FnMut(&str)) -> Option<Range<usize>> {
         if self.finished {
             return None;
         }
         let start = self.at;
         loop {
             let local = self.at - self.chunk_start;
-            if let Some(i) = self.chunk[local..].find('\n') {
+            let rest = &self.chunk[local..];
+            if let Some(i) = rest.find('\n') {
+                visit(&rest[..i]);
                 let end = self.at + i;
                 self.at = end + 1;
                 return Some(start..end);
             }
+            visit(rest);
             self.at = self.chunk_start + self.chunk.len();
             match self.chunks.next() {
                 Some(chunk) => {
@@ -905,11 +909,22 @@ impl Metrics {
     }
 }
 
-/// The graphemes of `text` with their byte offsets; ASCII text (where each
-/// byte is one) skips segmentation.
+/// Printable ASCII and these Han characters and punctuation form one
+/// extended grapheme per scalar when the entire line consists of them.
+/// Any other scalar, including a variation selector, takes the full
+/// Unicode path for the line so it can join its neighbour.
+fn standalone_scalar(c: char) -> bool {
+    matches!(c, '\t' | ' '..='~' | '\u{2000}'..='\u{200a}' | '\u{2010}'..='\u{2027}'
+        | '\u{3000}'..='\u{301f}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+        | '\u{ff01}'..='\u{ff60}')
+}
+
+/// The graphemes of `text` with their byte offsets.
 fn graphemes(text: &str) -> Graphemes<'_> {
     if text.is_ascii() {
         Graphemes::Ascii(text, 0)
+    } else if text.chars().all(standalone_scalar) {
+        Graphemes::Scalars(text, text.char_indices())
     } else {
         Graphemes::Unicode(text.grapheme_indices(true))
     }
@@ -917,6 +932,7 @@ fn graphemes(text: &str) -> Graphemes<'_> {
 
 enum Graphemes<'a> {
     Ascii(&'a str, usize),
+    Scalars(&'a str, std::str::CharIndices<'a>),
     Unicode(GraphemeIndices<'a>),
 }
 
@@ -933,6 +949,9 @@ impl<'a> Iterator for Graphemes<'a> {
                 *at += 1;
                 Some((start, &text[start..start + 1]))
             }
+            Graphemes::Scalars(text, chars) => chars
+                .next()
+                .map(|(start, c)| (start, &text[start..start + c.len_utf8()])),
             Graphemes::Unicode(inner) => inner.next(),
         }
     }
@@ -1087,6 +1106,41 @@ mod tests {
         );
         assert_eq!(map.line_row(0), 0);
         assert_eq!(map.widest_row(), px(60.0));
+    }
+
+    #[test]
+    fn wrapping_across_rope_chunks_matches_the_contiguous_lines() {
+        let line = "\t中e\u{301} 連👍🏽".repeat(240);
+        let text = format!("先頭\n{line}\n\n{line}\n");
+        let buffer = Buffer::new(&text);
+        assert!(buffer.rope().chunks().count() > 3);
+        let map = map(&buffer, Some(78.0), vec![]);
+        let mut expected = Laid::default();
+        let mut at = 0;
+        for (index, text) in text.split('\n').enumerate() {
+            wrap_line(&map.metrics, px(78.0), index, at, text, &mut expected);
+            at += text.len() + 1;
+        }
+        assert_eq!(map.rows, expected.rows);
+        assert_eq!(*map.widths.borrow(), expected.widths);
+    }
+
+    #[test]
+    fn han_and_mixed_grapheme_paths_match_unicode_boundaries() {
+        let repertoire: String = (0..=0xff60)
+            .filter_map(char::from_u32)
+            .filter(|&c| standalone_scalar(c))
+            .collect();
+        for text in [
+            &*repertoire,
+            "字\u{e0100} A\u{301} 前",
+            "家👩🏽‍💻国",
+            "甲\r\n乙",
+            "中가🙂",
+            "‘中文’，ＡＢＣ——",
+        ] {
+            assert!(graphemes(text).eq(text.grapheme_indices(true)));
+        }
     }
 
     #[test]

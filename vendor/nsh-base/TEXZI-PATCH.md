@@ -4,6 +4,9 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 
 ## Source editor
 
+- Wrapped source rows collect each logical line during the sequential Rope scan. Folded and unwrapped lines only consume their byte ranges. An optional `EditorTextAdvance` context lets the Windows workbench request the canvas engine's width without also laying out unused baselines and vertical extents. Both routes use identical font, grapheme, tab and subpixel rules.
+- Lines containing only independently breaking Han characters, basic punctuation and ASCII take scalar offsets directly. Any combining mark, variation selector or other character sends the whole line through the Unicode grapheme iterator.
+
 - Word movement and double-click selection use the shared `texzi-word` grapheme classification. Whole-word find uses the same CJK, kana, Hangul and Unicode 16 word runs. Language-specific editor word characters still extend the default classification.
 
 - `EditorDecoration::outline_color` adds a pointer-transparent stroke to each displayed row of an external range. The row captures its endpoints during normal grapheme and tab layout. A zero-width range draws a narrow marker at its own position.

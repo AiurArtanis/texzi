@@ -130,33 +130,37 @@ impl Body {
             let (chunk, remaining) = rest.split_at(end);
             logical.clear();
             codes.clear();
-            let mut chars = chunk.chars().peekable();
-            while let Some(c) = chars.next() {
-                let eol = match c {
-                    '\r' => Some(if chars.next_if_eq(&'\n').is_some() {
-                        Eol::CrLf
-                    } else {
-                        Eol::Cr
-                    }),
-                    '\n' => Some(Eol::Lf),
-                    _ => None,
+            let bytes = chunk.as_bytes();
+            let mut start = 0;
+            while let Some(offset) = memchr::memchr2(b'\r', b'\n', &bytes[start..]) {
+                let at = start + offset;
+                logical.push_str(&chunk[start..at]);
+                logical.push('\n');
+                let (eol, width) = match bytes[at] {
+                    b'\n' => (Eol::Lf, 1),
+                    _ if bytes.get(at + 1) == Some(&b'\n') => (Eol::CrLf, 2),
+                    _ => (Eol::Cr, 1),
                 };
-                if let Some(eol) = eol {
-                    logical.push('\n');
-                    codes.push(eol.code());
-                    counts[index(eol)] += 1;
-                } else {
-                    logical.push(c);
-                }
+                codes.push(eol.code());
+                counts[index(eol)] += 1;
+                start = at + width;
             }
-            let breaks = break_markers(RopeSlice::from(logical.as_str()));
-            lines += breaks.len();
+            logical.push_str(&chunk[start..]);
+            let slice = RopeSlice::from(logical.as_str());
+            let breaks = slice.len_lines() - 1;
+            lines += breaks;
             if lines > max_lines {
                 return Err(Error::LineLimit);
             }
             text.append(&logical);
             eols.append(&codes);
-            line_breaks.append(&breaks);
+            // Rope can count extra Unicode separators. Ordinary text only
+            // needs one LF marker per original EOL, with no per-line slices.
+            if breaks == codes.len() {
+                line_breaks.append(&"\n".repeat(breaks));
+            } else {
+                line_breaks.append(&break_markers(slice));
+            }
             rest = remaining;
         }
         Ok(Self {

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+memchr = "=2.8.3"
 memmap2 = "=0.9.12"
 ropey = { version = "=1.6.1", default-features = false }
 same-file = "=1.0.6"
