@@ -1,3 +1,4 @@
+use super::sidebar::card::{CardText, Request as CardRequest};
 use crate::rich_owner::RenderedText;
 use nsh_base::rich_editor::model::Node;
 use std::{
@@ -20,18 +21,21 @@ use texzi_search::{
 pub(super) enum Text {
     Source(Rope),
     Rich(Arc<RenderedText>),
+    Card(Arc<CardText>),
 }
 impl Text {
     pub(super) fn rope(&self) -> &Rope {
         match self {
             Self::Source(rope) => rope,
             Self::Rich(text) => &text.rope,
+            Self::Card(text) => &text.rope,
         }
     }
     fn byte(&self, position: usize, end: bool) -> usize {
         match self {
             Self::Source(rope) => position.min(rope.len_bytes()),
             Self::Rich(text) => text.byte_at(position, end),
+            Self::Card(text) => text.byte_at(position, end),
         }
     }
     pub(super) fn view(&self, range: &Range<usize>) -> Option<Range<usize>> {
@@ -40,6 +44,7 @@ impl Text {
             Self::Rich(text) => {
                 Some(text.rich_at(range.start, false)?..text.rich_at(range.end, true)?)
             }
+            Self::Card(text) => text.body_range(range),
         }
     }
     fn band(&self, r: Range<usize>) -> Range<usize> {
@@ -53,6 +58,18 @@ pub(super) struct Subject {
     regex: Option<Arc<RegexSubject>>,
 }
 impl Subject {
+    pub(super) fn card(&self) -> Option<&CardText> {
+        if let Text::Card(card) = &self.text {
+            Some(card)
+        } else {
+            None
+        }
+    }
+    pub(super) fn forget_card(&mut self) {
+        if let Text::Card(card) = &self.text {
+            self.text = Text::Rich(card.body.clone());
+        }
+    }
     pub(super) fn retire(&self) {
         if let Some(regex) = &self.regex {
             regex.retire();
@@ -229,6 +246,7 @@ fn bulk_error(error: texzi_document::Error) -> String {
 pub(super) struct Scan {
     pub snapshot: Snapshot,
     pub rich: Option<Node>,
+    pub card: Option<CardRequest>,
     pub cached: Option<Subject>,
     pub pattern: Pattern,
     pub anchor: usize,
@@ -253,9 +271,27 @@ impl Scan {
                 regex: None,
             },
         };
-        let scope = match &self.pattern.scopes {
-            None => Scope::Document,
-            Some(ranges) => Scope::selections(ranges.iter().map(|r| subject.text.band(r.clone()))),
+        let mut card = self.card;
+        if let Some(content) = card.as_mut().and_then(|c| c.content.take()) {
+            let Text::Rich(body) = &subject.text else {
+                return Err("属性卡与当前正文模式不符".into());
+            };
+            subject.text = Text::Card(Arc::new(CardText::new(
+                body.clone(),
+                self.snapshot.body.source(),
+                content,
+                cancel,
+            )?));
+        }
+        let scope = match (&subject.text, &self.pattern.scopes) {
+            (Text::Card(subject), body) => subject.scope(
+                body.as_deref(),
+                card.as_ref().and_then(|c| c.selected_source.as_deref()),
+            ),
+            (_, None) => Scope::Document,
+            (_, Some(ranges)) => {
+                Scope::selections(ranges.iter().map(|r| subject.text.band(r.clone())))
+            }
         };
         let viewport = subject.text.band(self.viewport);
         let anchor = subject.text.byte(self.anchor, self.previous);

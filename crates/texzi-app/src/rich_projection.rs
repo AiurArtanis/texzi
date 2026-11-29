@@ -20,6 +20,7 @@ mod local_patch;
 mod plain_insert;
 mod references;
 mod resources;
+mod sidebar_positions;
 mod table_header;
 mod table_rows;
 mod table_structures;
@@ -804,24 +805,8 @@ impl Projection {
         let mut base = 0;
         for b in &self.blocks {
             let size = b.node.node_size();
-            if pos == base {
-                return Some(b.source.start);
-            }
-            if pos == base + size {
-                return Some(b.source.end);
-            }
-            if pos > base && pos < base + size {
-                let mut found = b.text_map.source_positions(pos - base).last().copied();
-                if found.is_none() {
-                    found = list_items::empty_positions(b, &self.source)
-                        .into_iter()
-                        .chain(table_rows::empty_positions(b, &self.source))
-                        .find_map(|(at, byte)| (pos == base + at).then_some(byte));
-                }
-                if found.is_none() && b.node.content().size() == 0 && pos == base + 1 {
-                    return empty_position(b, &self.source);
-                }
-                return found;
+            if pos <= base + size {
+                return b.source_byte(&self.source, pos - base);
             }
             base += size;
         }

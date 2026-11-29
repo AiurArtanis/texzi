@@ -3,6 +3,7 @@ use super::*;
 
 mod rich_shortcuts;
 mod sidebar;
+mod sidebar_card;
 
 #[component]
 fn InvalidRegexFixture() -> impl IntoElement {
@@ -96,6 +97,7 @@ fn scan(
         (None, a.max(b))
     };
     Scan {
+        card: None,
         snapshot,
         rich: root,
         cached: None,

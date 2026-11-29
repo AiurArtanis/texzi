@@ -74,6 +74,7 @@ pub(super) struct State {
     last_scope: RefCell<Option<(std::rc::Weak<Document>, Rc<RefCell<SearchScope>>)>>,
     scope: RefCell<Option<Rc<RefCell<SearchScope>>>>,
     version: Cell<Option<(u64, bool)>>,
+    card_visibility: Cell<Option<frontmatter_card::SearchVisibility>>,
     subject: RefCell<Option<Subject>>,
     index: RefCell<Option<Arc<Index>>>,
     index_ready: Signal<bool>,
@@ -114,6 +115,7 @@ impl State {
             last_scope: RefCell::default(),
             scope: RefCell::default(),
             version: Cell::new(None),
+            card_visibility: Cell::new(None),
             subject: RefCell::default(),
             index: RefCell::default(),
             index_ready: signal(false),
@@ -192,6 +194,9 @@ impl State {
         self.retire_query();
         self.outside_panel.set(false);
         if let Some(doc) = self.target.take() {
+            if self.card_visibility.take().is_some() {
+                frontmatter_card::clear_search_hit(&doc);
+            }
             self.last_scope.replace(if self.scoped.get() {
                 self.scope
                     .borrow()
@@ -429,7 +434,10 @@ pub(super) fn install(s: &Rc<Shell>) {
                 }
             });
         }
-        if s.find_panel.version.get() != Some(ver) {
+        let card_visibility = sidebar::card_visibility(&s, &bound);
+        if s.find_panel.version.get() != Some(ver)
+            || s.find_panel.card_visibility.get() != card_visibility
+        {
             untracked(|| {
                 if s.find_panel.outside_panel.get() {
                     s.find_panel.close();
@@ -456,16 +464,21 @@ fn set_version(s: &Shell, doc: &Document) {
         .search_snapshot()
         .ok()
         .map(|(v, _)| (v.revision.0, doc.displayed_rich()));
+    let visibility = sidebar::card_visibility(s, doc);
+    let changed_card = s.find_panel.card_visibility.replace(visibility) != visibility;
     if s.find_panel.version.replace(ver) != ver {
         s.find_panel.retire_query();
         s.find_panel.subject.take();
         s.find_panel.viewport.replace(0..0);
+    } else if changed_card && let Some(subject) = s.find_panel.subject.borrow_mut().as_mut() {
+        subject.forget_card();
     }
 }
 fn valid(s: &Shell, doc: &Rc<Document>, generation: u64) -> bool {
     let st = &s.find_panel;
     st.generation.get() == generation
         && target(s).is_some_and(|target| Rc::ptr_eq(&target, doc))
+        && st.card_visibility.get() == sidebar::card_visibility(s, doc)
         && doc
             .source
             .search_snapshot()
@@ -525,6 +538,7 @@ fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
     let generation = st.supersede();
     if sidebar::showing(s) {
         s.sidebar_selected.set(None);
+        frontmatter_card::clear_search_hit(&doc);
     }
     st.set_index(None);
     st.current.take();
@@ -582,29 +596,12 @@ fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
         } else {
             anchor
         };
-        let scopes = if st.scoped.get() {
-            let scopes = st
-                .scope
-                .borrow()
-                .as_ref()
-                .ok_or_else(|| "请先在此编辑组的正文中选择文字".to_string())
-                .and_then(|scope| scope.borrow().ranges(snapshot.revision))
-                .and_then(|ranges| {
-                    if rich {
-                        doc.gate.find_rich_scope(&ranges)
-                    } else {
-                        Ok(ranges)
-                    }
-                });
-            match scopes {
-                Ok(r) => Some(r),
-                Err(e) => {
-                    st.status.set(e);
-                    return;
-                }
+        let (scopes, card) = match sidebar::scan_ranges(&s, &doc, snapshot.revision) {
+            Ok(r) => r,
+            Err(error) => {
+                st.status.set(error);
+                return;
             }
-        } else {
-            None
         };
         let band =
             view::visible_band(&doc, &snapshot).unwrap_or_else(|| st.viewport.borrow().clone());
@@ -612,6 +609,7 @@ fn refresh(s: &Rc<Shell>, intent: Intent, debounce: bool) {
         let scan = Scan {
             snapshot,
             rich: root,
+            card,
             cached: st.subject.borrow().clone(),
             pattern: Pattern {
                 query: st.query.get(),
@@ -843,6 +841,9 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
     let Some(index) = st.index.borrow().clone() else {
         return;
     };
+    let card_hit = hit
+        .as_ref()
+        .and_then(|h| index.subject.card()?.card_hit(&h.range));
     let pos = hit.as_ref().map_or(0, |h| h.ordinal);
     let view_hit = hit.as_ref().and_then(|h| index.subject.text.view(&h.range));
     if sidebar::showing(s) {
@@ -878,6 +879,19 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
     st.status.set(message.clone());
     if navigate && (wrapped || st.outside_panel.get()) {
         s.notice.set(message);
+    }
+    if navigate && let Some(hit) = card_hit {
+        if !s.modal.get()
+            && !st.editing()
+            && !doc.gate.busy()
+            && !frontmatter_card::reveal(doc, &hit.target, hit.within)
+        {
+            st.status.set("属性显示状态已变化，请重新查找".into());
+        }
+        return;
+    }
+    if navigate && st.card_visibility.get().is_some() {
+        frontmatter_card::clear_search_hit(doc);
     }
     if navigate
         && let Some(r) = view_hit

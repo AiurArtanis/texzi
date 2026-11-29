@@ -16,6 +16,7 @@ fn rows(shell: &Rc<Shell>, doc: &Rc<Document>) -> (Vec<SearchHit>, ChooseHit) {
             .unwrap()
     });
     let index = Scan {
+        card: None,
         snapshot,
         rich: None,
         cached: None,
