@@ -6037,8 +6037,13 @@ mod tests {
             (1, 2, 5)
         );
         assert!(hit.editor_range(&body, "关键符").is_none());
-        assert!(report.status().summary.contains("1 个 UTF-8 文本"));
-        assert!(report.status().detail.contains("200 行"));
+        let status = report.status();
+        assert_eq!(
+            status.summary,
+            format!("搜索完成 · 命中 {} 行", report.hits.len())
+        );
+        assert!(status.counts.contains("1 个 UTF-8 文本"));
+        assert!(status.budget.contains("200 行"));
         assert!(!report.cancelled);
         let report = scan_folder(
             path,
@@ -6048,5 +6053,6 @@ mod tests {
         assert!(report.cancelled);
         assert!(report.hits.is_empty());
         assert_eq!(report.scanned, 0);
+        assert_eq!(report.status().summary, "已取消 · 命中 0 行");
     }
 }
