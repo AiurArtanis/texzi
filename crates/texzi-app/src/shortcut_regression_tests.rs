@@ -203,6 +203,7 @@ fn LargeImportStatusFixture() -> impl IntoElement {
             super::large_file::SOURCE_ONLY_BYTES as usize
                 + 1
         ])),
+        None,
     )
     .unwrap();
     let large = shell.add_with_mode(source, Some(r"C:\texzi-test\large.md".into()), Some(false));

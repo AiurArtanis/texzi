@@ -84,6 +84,7 @@ pub(super) fn requires_editable(id: &str) -> bool {
         || matches!(
             id,
             "texzi.file.save"
+                | super::line_endings::COMMAND
                 | "texzi.file.saveAs"
                 | "texzi.group.splitRight"
                 | "texzi.group.splitDown"

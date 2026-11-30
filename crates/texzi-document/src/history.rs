@@ -587,8 +587,42 @@ impl Store {
         max_lines: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<Snapshot, Error> {
+        self.open_recovered_with_baseline::<fn(&Body) -> bool>(
+            text,
+            format,
+            default_eol,
+            max_lines,
+            None,
+            cancelled,
+        )
+    }
+
+    /// Recover the text draft, retaining legacy byte spellings when its only
+    /// difference from the verified disk baseline is line-end serialization.
+    pub fn open_recovered_with_baseline<F: FnOnce(&Body) -> bool>(
+        &mut self,
+        text: Arc<str>,
+        format: crate::files::Format,
+        default_eol: Eol,
+        max_lines: usize,
+        original: Option<(crate::files::LoadedBytes, F)>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Snapshot, Error> {
         let empty = text.is_empty();
-        let body = Self::decoded_body(text, format, default_eol, max_lines, &cancelled)?;
+        let mut body = Self::decoded_body(text, format, default_eol, max_lines, &cancelled)?;
+        if let Some((loaded, verify)) = original.filter(|(loaded, _)| loaded.format() == format)
+            && let Some(legacy) = crate::files::legacy_aliases::LegacyBytes::from_loaded(&loaded)
+            && let Some(aliases) = legacy.capture(loaded.text(), &cancelled)?
+        {
+            let original = Self::decoded_body(
+                loaded.into_shared_text(),
+                format,
+                default_eol,
+                max_lines,
+                &cancelled,
+            )?;
+            body.inherit_recovered_aliases(original, aliases, verify)?;
+        }
         let baseline = self.allocate_token()?;
         self.open_import(body, empty, false, Some(baseline))
     }
@@ -941,8 +975,8 @@ impl Store {
         if s.revision != base {
             return Err(Error::StaleRevision);
         }
-        let eol_change = eol.is_some_and(|e| s.body.eols().iter().any(|old| *old != e));
-        if profile == s.body.profile && !eol_change {
+        let eol = eol.filter(|&ending| !s.body.has_only_eol(ending));
+        if profile == s.body.profile && eol.is_none() {
             return Ok(Receipt {
                 history_group: None,
                 snapshot: s.clone(),
@@ -956,10 +990,11 @@ impl Store {
         }
         let mut body = (*s.body).clone();
         body.profile = profile;
-        if let Some(e) = eol.filter(|_| eol_change) {
-            body.change_eols(e)?;
-        }
-        let charge = 4096 + s.body.len_bytes().saturating_mul(2);
+        let allocated = match eol {
+            Some(ending) => body.change_eols(ending)?,
+            None => 0,
+        };
+        let charge = 4096usize.saturating_add(allocated);
         self.commit(s, Arc::new(body), vec![], vec![], charge, None)
     }
     fn commit(
@@ -1201,9 +1236,10 @@ impl Store {
                 .map(|m| if redo { m.clone() } else { m.inverse() }),
             changed: true,
         };
-        // Bulk travel maps the current positions of all views, including the
-        // invoking sibling and views opened after the original replacement.
-        let restored = invoking.filter(|_| entry.bulk.is_none()).map(|view| {
+        // Bulk history uses its own map. Serialization-only history keeps every
+        // current position because it has no edits in logical source coordinates.
+        let invoking = invoking.filter(|_| entry.bulk.is_none() && !receipt.forward.is_empty());
+        let restored = invoking.map(|view| {
             let stored = if redo {
                 &entry.selection_after
             } else {

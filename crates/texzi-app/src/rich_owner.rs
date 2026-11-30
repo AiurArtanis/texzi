@@ -180,6 +180,9 @@ impl RichOwner {
         {
             return Ok(());
         }
+        if self.keep_projection(&current) {
+            return Ok(());
+        }
         let previous = self.session.state();
         let projected = Projection::parse(previous.schema(), current.rope.to_string())?;
         let selection = mode_selection(&projected, &current.selections)
@@ -198,6 +201,20 @@ impl RichOwner {
         self.activate()?;
         self.status.set(String::new());
         Ok(())
+    }
+    // A serialization revision can change without moving a single logical byte.
+    // Retain the current rich selection, including positions sharing a source anchor.
+    fn keep_projection(&self, current: &nsh_base::editor::ExternalSnapshot) -> bool {
+        let projection = self.projection.borrow();
+        if current.rope != projection.source.as_str()
+            || !selection_matches(&projection, &self.session.state(), &current.selections)
+        {
+            return false;
+        }
+        self.revision.set(current.revision);
+        self.epoch.set(current.view_epoch);
+        self.status.set(String::new());
+        true
     }
     pub fn session(&self) -> EditorSession {
         self.session.clone()
@@ -431,6 +448,10 @@ impl RichOwner {
         ) {
             Ok(None) => {}
             Ok(Some(u)) => {
+                if self.keep_projection(&u.snapshot) {
+                    self.native.notify();
+                    return;
+                }
                 let state = self.session.state();
                 match Projection::parse(state.schema(), u.snapshot.rope.to_string()).and_then(|p| {
                     let mut config = EditorStateConfig::new(state.schema().clone())

@@ -2,6 +2,7 @@ use super::*;
 use doc::files::{
     BytePreview, Encoding, FileError, Format, LoadedBytes, is_binary_sample, is_binary_text, save,
 };
+use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -69,10 +70,18 @@ impl NativeView {
         format: Format,
         eol: doc::Eol,
         original: Option<Arc<[u8]>>,
+        legacy_wire_sha256: Option<[u8; 32]>,
     ) -> Result<Rc<Self>, String> {
-        PreparedFile::from_recovery(raw, format, eol, original, &AtomicBool::new(false))
-            .map_err(|error| error.to_string())?
-            .attach()
+        PreparedFile::from_recovery(
+            raw,
+            format,
+            eol,
+            original,
+            legacy_wire_sha256,
+            &AtomicBool::new(false),
+        )
+        .map_err(|error| error.to_string())?
+        .attach()
     }
 
     pub(crate) fn disk_len(&self) -> u64 {
@@ -166,14 +175,38 @@ impl PreparedFile {
         format: Format,
         eol: doc::Eol,
         original: Option<Arc<[u8]>>,
+        legacy_wire_sha256: Option<[u8; 32]>,
         cancel: &AtomicBool,
     ) -> Result<Self, PrepareError> {
         Self::check_recovery_size(raw.len()).map_err(PrepareError::RecoveryLimit)?;
         let mut store = doc::Store::new(doc::HistoryBudget::default());
+        let cancelled = || cancel.load(Ordering::Relaxed);
+        let legacy_baseline =
+            original
+                .as_ref()
+                .zip(legacy_wire_sha256)
+                .and_then(|(bytes, expected)| {
+                    let loaded = LoadedBytes::decode_cancellable(
+                        bytes.clone(),
+                        Some(format.encoding),
+                        cancelled,
+                    )
+                    .ok()?;
+                    let verify = move |body: &doc::Body| {
+                        doc::files::encode_body(body, format)
+                            .is_ok_and(|wire| <[u8; 32]>::from(Sha256::digest(wire)) == expected)
+                    };
+                    Some((loaded, verify))
+                });
         let snapshot = store
-            .open_recovered_cancellable(raw, format, eol, MAX_EDIT_LINES, || {
-                cancel.load(Ordering::Relaxed)
-            })
+            .open_recovered_with_baseline(
+                raw,
+                format,
+                eol,
+                MAX_EDIT_LINES,
+                legacy_baseline,
+                cancelled,
+            )
             .map_err(|error| match error {
                 doc::Error::LineLimit => PrepareError::RecoveryLimit(format!(
                     "草稿超过完整编辑上限（{MAX_EDIT_LINES} 行）"
@@ -299,7 +332,7 @@ impl NativeView {
         self.owner.files.borrow().recovered
     }
 
-    pub(crate) fn file_status(&self) -> Option<(&'static str, &'static str)> {
+    pub(crate) fn file_status(&self) -> Option<(&'static str, Option<doc::Eol>)> {
         self.track();
         let encoding = match self.owner.files.borrow().format {
             Format {
@@ -331,14 +364,28 @@ impl NativeView {
                 ..
             } => "Windows-1252",
         };
-        let store = self.owner.store.borrow();
-        let snapshot = store.snapshot(store.view(self.view).ok()?.doc).ok()?;
-        let newline = match snapshot.body.dominant_eol() {
-            doc::Eol::Lf => "LF",
-            doc::Eol::CrLf => "CRLF",
-            doc::Eol::Cr => "CR",
+        Some((encoding, self.current_body()?.uniform_eol()))
+    }
+
+    pub(crate) fn convert_line_endings(&self, ending: doc::Eol) -> Result<bool, String> {
+        let receipt = {
+            let mut store = self.owner.store.borrow_mut();
+            let id = store.view(self.view).map_err(err)?.doc;
+            let snapshot = store.snapshot(id).map_err(err)?;
+            if snapshot.body.uniform_eol() == Some(ending) {
+                return Ok(false);
+            }
+            let mut profile = snapshot.body.profile;
+            profile.default_eol = ending;
+            store
+                .set_serialization(id, snapshot.revision, profile, Some(ending))
+                .map_err(err)?
         };
-        Some((encoding, newline))
+        if receipt.changed {
+            self.advance_search_scopes(&receipt);
+            self.notify();
+        }
+        Ok(receipt.changed)
     }
 
     #[cfg(test)]
@@ -737,6 +784,185 @@ mod tests {
                 assert_eq!(&fs::read(path).unwrap(), bytes);
                 assert!(!doc.is_dirty().unwrap());
             }
+        });
+    }
+
+    #[test]
+    fn line_endings_save_as_preserves_utf16_bom_then_reopens_and_undoes() {
+        with_file("line-ending-save-as", |dir, worker| {
+            let original = dir.join("mixed.txt");
+            let copy = dir.join("lf.txt");
+            let format = Format {
+                encoding: Encoding::Utf16Le,
+                bom: true,
+            };
+            let before = doc::files::encode("甲\r\n乙\n😀\r", format).unwrap();
+            fs::write(&original, &before).unwrap();
+            let document = NativeView::open_file(&original).unwrap();
+            let untouched = document.snapshot().unwrap();
+            let frozen = document.freeze_search_scope(&[(0, 3)]).unwrap();
+            assert_eq!(document.current_body().unwrap().uniform_eol(), None);
+
+            assert!(document.convert_line_endings(doc::Eol::Lf).unwrap());
+            assert!(!document.convert_line_endings(doc::Eol::Lf).unwrap());
+            assert!(document.is_dirty().unwrap());
+            assert_eq!(fs::read(&original).unwrap(), before);
+            let changed = document.snapshot().unwrap();
+            assert_eq!(changed.selections, untouched.selections);
+            assert!(changed.rope.is_instance(&untouched.rope));
+            let (snapshot, _) = document.search_snapshot().unwrap();
+            assert_eq!(frozen.borrow().ranges(snapshot.revision).unwrap(), [0..3]);
+            worker
+                .block_on(document.save_file(copy.clone(), false, false))
+                .unwrap();
+            assert_eq!(
+                fs::read(&copy).unwrap(),
+                doc::files::encode("甲\n乙\n😀\n", format).unwrap()
+            );
+            assert_eq!(fs::read(&original).unwrap(), before);
+            let reopened = NativeView::open_file(&copy).unwrap();
+            assert_eq!(reopened.recovery_format().0, format);
+            assert_eq!(
+                reopened.current_body().unwrap().uniform_eol(),
+                Some(doc::Eol::Lf)
+            );
+            assert!(!document.is_dirty().unwrap());
+
+            document.undo_redo(true).unwrap();
+            assert_eq!(document.current_body().unwrap().uniform_eol(), None);
+            worker
+                .block_on(document.save_file(copy.clone(), true, false))
+                .unwrap();
+            assert_eq!(fs::read(copy).unwrap(), before);
+        });
+    }
+
+    #[test]
+    fn line_endings_recovery_preserves_legacy_spelling_and_an_empty_documents_default() {
+        with_file("line-ending-recovery", |dir, worker| {
+            let bytes: Arc<[u8]> = Arc::from([0x80, b'\r', b'\n', 0xa2, 0xe3, b'\n']);
+            let path = dir.join("source.txt");
+            fs::write(&path, &bytes).unwrap();
+            let format = Format {
+                encoding: Encoding::Gb18030WebEncodingRs0844,
+                bom: false,
+            };
+            let source = doc::files::paged::FileSource::open(&path).unwrap();
+            let native = PreparedFile::from_source(
+                &source,
+                4096,
+                &AtomicBool::new(false),
+                Some(format.encoding),
+            )
+            .unwrap()
+            .attach()
+            .unwrap();
+            assert!(native.convert_line_endings(doc::Eol::CrLf).unwrap());
+            let body = native.current_body().unwrap();
+            let expected = [0x80, b'\r', b'\n', 0xa2, 0xe3, b'\r', b'\n'];
+            assert_eq!(doc::files::encode_body(&body, format).unwrap(), expected);
+            let raw = Arc::from(String::from_utf8(body.to_utf8()).unwrap());
+            let recovered = NativeView::recover_file(
+                raw,
+                format,
+                body.default_eol(),
+                Some(bytes.clone()),
+                Some(Sha256::digest(expected).into()),
+            )
+            .unwrap();
+            assert!(recovered.is_dirty().unwrap());
+            assert_eq!(fs::read(&path).unwrap(), bytes.as_ref());
+            worker
+                .block_on(recovered.save_file(path.clone(), true, false))
+                .unwrap();
+            assert_eq!(fs::read(path).unwrap(), expected);
+
+            // Retyping the same character removes its original byte spelling.
+            for (range, inserted, caret) in [(0..3, "", 0), (0..0, "€", 3)] {
+                let before = native.snapshot().unwrap();
+                native
+                    .edit(
+                        before.revision,
+                        before.view_epoch,
+                        vec![(range, inserted.into())],
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(caret, caret)],
+                        },
+                        ExternalEditKind::Other,
+                    )
+                    .unwrap();
+            }
+            let retyped = native.current_body().unwrap();
+            let wire = doc::files::encode_body(&retyped, format).unwrap();
+            assert_eq!(wire, [0xa2, 0xe3, b'\r', b'\n', 0xa2, 0xe3, b'\r', b'\n']);
+            let restored = NativeView::recover_file(
+                Arc::from(String::from_utf8(retyped.to_utf8()).unwrap()),
+                format,
+                retyped.default_eol(),
+                Some(bytes),
+                Some(Sha256::digest(&wire).into()),
+            )
+            .unwrap();
+            assert_eq!(
+                doc::files::encode_body(&restored.current_body().unwrap(), format).unwrap(),
+                wire
+            );
+
+            let empty = NativeView::new_file(UTF8, doc::Eol::CrLf);
+            assert!(empty.convert_line_endings(doc::Eol::Lf).unwrap());
+            assert!(empty.is_dirty().unwrap());
+            let blank = NativeView::recover_file(
+                Arc::from(""),
+                UTF8,
+                empty.current_body().unwrap().default_eol(),
+                None,
+                None,
+            )
+            .unwrap();
+            append(&blank, "a\n");
+            assert_eq!(blank.current_body().unwrap().to_utf8(), b"a\n");
+            empty.undo_redo(true).unwrap();
+            assert_eq!(
+                empty.current_body().unwrap().uniform_eol(),
+                Some(doc::Eol::CrLf)
+            );
+            assert!(!empty.is_dirty().unwrap());
+        });
+    }
+
+    #[test]
+    fn late_save_completion_keeps_a_newer_line_ending_conversion_dirty() {
+        with_file("line-ending-save-race", |dir, worker| {
+            let path = dir.join("race.txt");
+            fs::write(&path, b"one\r\ntwo\nthree").unwrap();
+            let document = NativeView::open_file(&path).unwrap();
+            document.convert_line_endings(doc::Eol::Lf).unwrap();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (resume, blocked) = std::sync::mpsc::channel();
+            document.before_next_publication(Box::new(move |_| {
+                started.send(()).unwrap();
+                blocked
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }));
+            worker.block_on(async {
+                let convert = async {
+                    ready.await.unwrap();
+                    document.convert_line_endings(doc::Eol::CrLf).unwrap();
+                    resume.send(()).unwrap();
+                };
+                let (save, ()) =
+                    tokio::join!(document.save_file(path.clone(), true, false), convert);
+                save.unwrap();
+            });
+            assert_eq!(fs::read(&path).unwrap(), b"one\ntwo\nthree");
+            assert!(document.is_dirty().unwrap());
+            worker
+                .block_on(document.save_file(path.clone(), true, false))
+                .unwrap();
+            assert_eq!(fs::read(path).unwrap(), b"one\r\ntwo\r\nthree");
+            assert!(!document.is_dirty().unwrap());
         });
     }
 

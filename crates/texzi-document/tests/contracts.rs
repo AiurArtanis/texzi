@@ -359,6 +359,78 @@ fn metadata_noop_budget_and_redo_branch() {
 }
 
 #[test]
+fn serialization_keeps_selections_and_fits_a_large_shared_body() {
+    let raw = format!("head\r\nbody\n{}", "X".repeat(33 * 1024 * 1024));
+    let (mut store, source) = store(&raw);
+    let selection = SelectionSet::caret(&source, 6);
+    let view = store
+        .open_view(
+            source.doc,
+            ModeTag::Source,
+            selection.clone(),
+            selection.selections[0].head,
+            0,
+        )
+        .unwrap();
+    let sibling = store
+        .open_view(
+            source.doc,
+            ModeTag::Source,
+            SelectionSet::caret(&source, 1),
+            selection.selections[0].head,
+            0,
+        )
+        .unwrap();
+    assert_eq!(source.body.uniform_eol(), None);
+    let change = store
+        .set_serialization(
+            source.doc,
+            source.revision,
+            source.body.profile,
+            Some(Eol::Lf),
+        )
+        .unwrap();
+    assert!(
+        change
+            .snapshot
+            .body
+            .source()
+            .is_instance(source.body.source())
+    );
+    assert_eq!(change.snapshot.body.uniform_eol(), Some(Eol::Lf));
+    assert!(store.history_charge() <= 8192);
+    let check = |store: &Store| {
+        assert_eq!(
+            store.view(view.id).unwrap().selection.selections[0]
+                .head
+                .position
+                .offset,
+            6
+        );
+        assert_eq!(
+            store.view(sibling.id).unwrap().selection.selections[0]
+                .head
+                .position
+                .offset,
+            1
+        );
+        assert_eq!(store.view(sibling.id).unwrap().scroll.position.offset, 6);
+    };
+    check(&store);
+    let undo = store
+        .undo_view(view.id, store.view(view.id).unwrap().epoch)
+        .unwrap();
+    assert_eq!(undo.snapshot.body.eols(), vec![Eol::CrLf, Eol::Lf]);
+    assert!(!store.dirty(source.doc).unwrap());
+    check(&store);
+    let redo = store
+        .redo_view(view.id, store.view(view.id).unwrap().epoch)
+        .unwrap();
+    assert_eq!(redo.snapshot.body.uniform_eol(), Some(Eol::Lf));
+    check(&store);
+}
+
+#[test]
 fn inserted_bom_is_text_and_scalar_patches_are_explicit() {
     let (mut st, s) = store("e\u{301}");
     let n = submit(&mut st, &s, 0..0, "\u{feff}").snapshot;

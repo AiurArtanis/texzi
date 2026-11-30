@@ -4,6 +4,7 @@ pub(crate) mod find_panel;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod large_file;
+mod line_endings;
 mod sidebar_search;
 mod split_tabs;
 mod splitter;
@@ -538,6 +539,8 @@ struct Shell {
     sidebar_drag_start: Signal<f32>,
     notice: Signal<String>,
     panel: Signal<String>,
+    line_endings_target: Cell<Option<(u64, bool)>>,
+    line_endings_cancel: ElementRef,
     query: Signal<String>,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
@@ -841,6 +844,8 @@ impl Shell {
             sidebar_drag_start: signal(232.0),
             notice: signal(String::new()),
             panel: signal(String::new()),
+            line_endings_target: Cell::new(None),
+            line_endings_cancel: element_ref(),
             query: signal(String::new()),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
@@ -1280,6 +1285,19 @@ impl Shell {
             && large_file::requires_editable(id)
         {
             return Some("此标签尚未载入完整编辑模型，分页内容仅供查看和复制。".into());
+        }
+        if id == line_endings::COMMAND {
+            let doc = match self.current() {
+                Some(doc) => doc,
+                None => return Some("没有活动文档".into()),
+            };
+            if [self.primary(), self.split.get()]
+                .into_iter()
+                .flatten()
+                .any(|view| view.id == doc.id && view.gate.busy())
+            {
+                return Some("请先完成或取消中文组合".into());
+            }
         }
         if find_panel::Toggle::command(id).is_some() && !find_panel::is_open(&self.panel.get()) {
             return Some("请先打开文内查找".into());
@@ -2137,6 +2155,9 @@ impl Shell {
             return;
         }
         let closing_find = find_panel::is_open(&panel);
+        if panel == line_endings::PANEL {
+            self.line_endings_target.set(None);
+        }
         let previous = closing_find.then(|| self.current()).flatten();
         self.find_panel.close();
         self.zen_exit.reset();
@@ -2305,6 +2326,7 @@ impl Shell {
             "texzi.file.new"=>self.add_blank(),"texzi.file.open"=>self.pick(false),"texzi.folder.open"=>self.pick(true),
             "texzi.file.save" => self.save(false,false),
             "texzi.file.saveAs" => self.save(false,true),
+            line_endings::COMMAND => line_endings::open(self),
             "texzi.file.saveAll" => self.save(true,false),
             "texzi.folder.close"=>{self.root.set(None);self.notice.set("已关闭文件夹，已打开标签保持不变".into());},
             "texzi.window.close"=>self.close_window(),"texzi.tab.close"=>if self.settings_active(){self.dismiss_settings(true);}else if self.second_active.get(){self.leave_second_group();}else{self.close_tab(self.active.get());},
@@ -2574,6 +2596,7 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.file.open"
                 | "texzi.file.save"
                 | "texzi.file.saveAs"
+                | line_endings::COMMAND
                 | "texzi.file.saveAll"
                 | "texzi.folder.open"
                 | "texzi.folder.close"
@@ -2631,6 +2654,7 @@ fn document_action(id: &str) -> bool {
             id,
             "texzi.file.save"
                 | "texzi.file.saveAs"
+                | line_endings::COMMAND
                 | "texzi.find.open"
                 | "texzi.find.replaceOpen"
                 | "texzi.find.next"
@@ -4718,16 +4742,17 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                         .on_press(move |_: &()| activate.show_tab_size_menu(doc.clone(), anchor)),
                 );
             }
+            let ending = line_endings::status_button(shell.clone(), newline);
             if compact {
                 if show_optional {
                     fields = fields.child(text(encoding).number_of_lines(1));
                 }
-                return Some(fields.into_element());
+                return Some(fields.child(ending).into_element());
             }
             Some(
                 fields
                     .child(text(encoding).number_of_lines(1))
-                    .child(text(newline).number_of_lines(1))
+                    .child(ending)
                     .child(
                         text(language)
                             .number_of_lines(1)
@@ -5679,6 +5704,9 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let mode = s.panel.get();
     if mode.is_empty() || mode == "folder" || is_quick_panel(&mode) || find_panel::is_open(&mode) {
         return None;
+    }
+    if mode == line_endings::PANEL {
+        return Some(line_endings::panel(s));
     }
     let query = s.query;
     let close = s.clone();

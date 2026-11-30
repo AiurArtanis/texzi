@@ -111,6 +111,38 @@ fn feedback_table_sizes(doc: &nsh_base::rich_editor::model::Node) -> Vec<Vec<usi
 }
 
 #[test]
+fn rich_line_ending_conversion_keeps_the_live_selection_and_accepts_the_next_edit() {
+    use texzi_document::Eol;
+
+    runtime(|| {
+        let raw = "# Heading\r\n\r\nRich body.\n";
+        let source = NativeView::fixture(raw);
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich.clone());
+        gate.to_rich();
+        let logical = source.snapshot().unwrap().rope.to_string();
+        let position = logical.find("body").unwrap();
+        select_rich(&gate, position, position + 4);
+        let session = gate.session();
+        let range = session.state().selection().clone();
+        assert!(source.convert_line_endings(Eol::Lf).unwrap());
+        assert!(gate.rich_mode.get());
+        assert_eq!(session.state().selection(), &range);
+        gate.shell_history(true).unwrap();
+        assert_eq!(body(&source).bytes, raw.as_bytes());
+        assert_eq!(session.state().selection(), &range);
+        gate.shell_history(false).unwrap();
+
+        let mut edit = session.state().tr();
+        edit.insert_text("text", None, None);
+        session.dispatch(edit).unwrap();
+        assert_eq!(body(&source).bytes, b"# Heading\n\nRich text.\n");
+        gate.to_source();
+        assert_eq!(source.current_body().unwrap().uniform_eol(), Some(Eol::Lf));
+    });
+}
+
+#[test]
 fn feedback_table_edit_explicit_empty_cell_with_short_sibling_row() {
     runtime(|| {
         let raw = "\u{feff}| A | B | C |\r\n| --- | --- | --- |\n| apple |  | tail |\r\n| short |\n\nAdjacent paragraph.\r\n";
