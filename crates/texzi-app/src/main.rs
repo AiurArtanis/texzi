@@ -86,6 +86,29 @@ mod app {
 
     const WINDOW_TITLE: &str = "texzi — 原生编辑";
 
+    fn source_text_advance(font: &nsh_core::canvas::CanvasFont, text: &str) -> Points {
+        thread_local! {
+            static ENGINE: platform::DWriteTextEngine = platform::DWriteTextEngine::default();
+        }
+        ENGINE.with(|engine| nsh_core::canvas::measure_line(engine, font, text))
+    }
+
+    #[test]
+    fn source_text_advance_matches_the_native_canvas_width() {
+        let comparison = platform::DWriteTextEngine::default();
+        for css in ["14px monospace", "17px 'Segoe UI', sans-serif"] {
+            let font = nsh_core::canvas::CanvasFont::parse(css).unwrap();
+            for text in ["", " ", "A", "い", "字", "👩🏽‍💻", "e\u{301}", "正文 ", "مرحبا"]
+            {
+                let text = text.repeat(64);
+                assert_eq!(
+                    source_text_advance(&font, &text),
+                    nsh_core::canvas::line_metrics(&comparison, &font, &text).width
+                );
+            }
+        }
+    }
+
     pub(crate) fn rich_classes() -> nsh_base::rich_editor::view::RichEditorClasses {
         rich_classes_for_editor(false, false)
     }
@@ -163,14 +186,15 @@ mod app {
 
     #[component]
     pub fn Window() -> impl IntoElement {
-        let visuals = crate::origami::VisualPreferences::watch(WINDOW_TITLE);
-        provide_context(visuals);
         nsh_core::element::desktop::window()
             .id("main")
             .title(WINDOW_TITLE)
             .attributes(crate::origami::VisualPreferences::window_attributes())
             .default_size(size(px(960.0), px(640.0)))
-            .content(crate::app_shell::view_shell)
+            .content(|| {
+                provide_context(nsh_base::editor::EditorTextAdvance(source_text_advance));
+                crate::app_shell::view_shell()
+            })
     }
 
     pub fn run() -> std::process::ExitCode {

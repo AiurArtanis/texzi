@@ -60,13 +60,14 @@ mod settings_view;
 use crate::origami::{
     CONTROL_STATES, INPUT_FOCUS_WITHIN, border_width, center_action, color, current_color,
     font_size, form_input, input_focus, local_glass_description, local_glass_surface,
-    local_glass_surface_when, metric,
+    local_glass_surface_when, metric, shell_border, shell_divider,
 };
 const TITLE_ICON_WIDTH: f32 = 42.0;
 const TITLE_MENU_WIDTH: f32 = 50.0;
 const TITLE_SEARCH_GAP: f32 = 10.0;
 const TITLE_DRAG_MIN: f32 = 18.0;
 const SPOTLIGHT_LABEL: &str = "搜索文件、命令或设置";
+const NO_PAGED_PREVIEW: &str = "当前文档没有可用的只读分页入口。";
 
 #[derive(Clone, PartialEq)]
 struct SearchHit {
@@ -470,7 +471,14 @@ fn bind_shell_shortcuts(run: Rc<dyn Fn(&str)>) {
             KeyOptions {
                 when: nsh_core::keymap::When::Always,
                 // The workspace owns find history, including after its panel closes.
-                over_focused: matches!(id, "texzi.find.next" | "texzi.find.previous"),
+                over_focused: matches!(
+                    id,
+                    "texzi.find.next"
+                        | "texzi.find.previous"
+                        | "texzi.navigation.spotlight"
+                        | "texzi.settings.open"
+                        | "texzi.view.openPagedPreview"
+                ),
                 ..Default::default()
             },
             move |_| run(id),
@@ -535,6 +543,9 @@ struct Shell {
     quick_scope: Signal<QuickScope>,
     quick_generation: Cell<u64>,
     quick_focus_origin: Cell<Option<(u64, bool)>>,
+    quick_command: ComponentRef<nsh_base::Command>,
+    quick_input_focused: Signal<bool>,
+    quick_composing: Signal<bool>,
     open_title_menu: Signal<Option<title_menu::Selection>>,
     title_menu_target: Signal<Option<nsh_platform_windows::TextMenuTarget>>,
     title_menu_generation: Cell<u64>,
@@ -835,6 +846,9 @@ impl Shell {
             quick_scope: signal(QuickScope::All),
             quick_generation: Cell::new(0),
             quick_focus_origin: Cell::new(None),
+            quick_command: component_ref(),
+            quick_input_focused: signal(false),
+            quick_composing: signal(false),
             open_title_menu: signal(None),
             title_menu_target: signal(None),
             title_menu_generation: Cell::new(0),
@@ -901,6 +915,24 @@ impl Shell {
         s.watch_draft_close_focus();
         find_panel::install(&s);
         sidebar_search::install(&s);
+        let workspace = s.clone();
+        let previous_group = stored(None::<(Rc<Document>, bool)>);
+        effect(move || {
+            let current = if workspace.settings_active() {
+                None
+            } else {
+                workspace
+                    .current()
+                    .map(|doc| (doc, workspace.second_active.get()))
+            };
+            if let Some((previous, second)) = previous_group.replace(current.clone())
+                && !current
+                    .as_ref()
+                    .is_some_and(|(doc, group)| *group == second && Rc::ptr_eq(&previous, doc))
+            {
+                previous.gate.invalidate_implicit_table_roundtrip();
+            }
+        });
         // Notify observers must precede actual Shell bindings: NSH chooses
         // one newest match, so later registration could shadow a real command.
         let reset = s.zen_exit.clone();
@@ -916,10 +948,16 @@ impl Shell {
         let quick = s.clone();
         effect(move || {
             let root = quick.root.get();
-            if quick_lists_files(&quick.panel.get()) {
+            let panel = quick.panel.get();
+            if quick_lists_files(&panel) {
                 quick.start_quick(root);
             } else {
                 quick.cancel_quick(false);
+            }
+            if !is_quick_panel(&panel) {
+                quick.chord.set(false);
+                quick.quick_input_focused.set(false);
+                quick.quick_composing.set(false);
             }
         });
         s.add_blank();
@@ -931,6 +969,12 @@ impl Shell {
         }
         let close = s.clone();
         s.window.on_close_press(move |_| close.close_window());
+        let focus = s.clone();
+        s.window.on_focus_change(move |focused| {
+            if !focused {
+                focus.chord.set(false);
+            }
+        });
         let menus = s.clone();
         effect(move || {
             let _ = menus.active.get();
@@ -1216,6 +1260,9 @@ impl Shell {
         self.notice.set(String::new());
     }
     fn blocked(&self, id: &str) -> Option<String> {
+        if id == "texzi.view.openPagedPreview" && !large_file::current_page_available(self) {
+            return Some(NO_PAGED_PREVIEW.into());
+        }
         if matches!(
             id,
             "texzi.view.toggleFullScreen" | "texzi.view.toggleZen" | "texzi.view.exitZen"
@@ -1428,6 +1475,9 @@ impl Shell {
                     None,
                 ));
             }
+            Err(crate::editor_owner::PrepareError::BytePreview(preview)) => {
+                return Ok(self.open_byte_preview(path, Arc::new(file), preview));
+            }
             Err(e) => return Err(e.to_string()),
         };
         let source = self.owner.run(|| prepared.attach())?;
@@ -1459,6 +1509,14 @@ impl Shell {
     }
 
     fn open_dropped(self: &Rc<Self>, uris: &[String]) {
+        if self.modal.get() {
+            return;
+        }
+        if self.panel_composing() || self.current().is_some_and(|doc| doc.gate.busy()) {
+            self.notice
+                .set("请先完成或取消中文组合，再拖入文件。".into());
+            return;
+        }
         let mut folders = Vec::new();
         let mut failures = Vec::new();
         for uri in uris {
@@ -2014,9 +2072,16 @@ impl Shell {
             })
         });
     }
+    fn panel_composing(&self) -> bool {
+        let panel = self.panel.get();
+        (is_quick_panel(&panel) && self.quick_composing.get())
+            || (panel == "folder" && self.search_composing.get())
+            || (find_panel::is_open(&panel) && self.find_panel.editing())
+    }
+
     fn escape_blocked(&self) -> bool {
         self.modal.get()
-            || (self.panel.get() == "folder" && self.search_composing.get())
+            || self.panel_composing()
             || self
                 .current()
                 .is_some_and(|d| d.gate.busy() || d.controls.open())
@@ -2126,6 +2191,9 @@ impl Shell {
     }
 
     fn hide_quick(&self) {
+        self.chord.set(false);
+        self.quick_input_focused.set(false);
+        self.quick_composing.set(false);
         self.find_panel.close();
         self.zen_exit.reset();
         self.cancel_quick(false);
@@ -2161,10 +2229,11 @@ impl Shell {
     }
     fn run_checked(self: &Rc<Self>, id: &str, action: impl FnOnce(&Rc<Self>)) {
         self.zen_exit.reset();
+        self.chord.set(false);
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
             log::info!("TX_SHELL_COMMAND id={id} modal={}", self.modal.get());
         }
-        if self.modal.get() {
+        if self.modal.get() || self.panel_composing() {
             return;
         }
         if self.settings_active() && document_action(id) {
@@ -2175,12 +2244,27 @@ impl Shell {
             return;
         }
         if let Some(reason) = self.blocked(id) {
+            if id == "texzi.view.openPagedPreview" {
+                self.notice.set(reason);
+                if self.zen.get() {
+                    let notice = self.notice;
+                    self.owner.run(|| {
+                        set_timeout(std::time::Duration::from_secs(3), move || {
+                            if notice.with(|value| value == NO_PAGED_PREVIEW) {
+                                notice.set(String::new());
+                            }
+                        });
+                    });
+                }
+                return;
+            }
             self.explain("此动作暂不可用", &reason);
             return;
         }
         self.owner.run(|| action(self));
     }
     fn open_quick(self: &Rc<Self>, mode: &str) {
+        self.chord.set(false);
         if !is_quick_panel(&self.panel.get()) {
             self.quick_focus_origin
                 .set(self.current().map(|doc| (doc.id, self.second_active.get())));
@@ -2190,13 +2274,21 @@ impl Shell {
         self.palette_query.set(String::new());
         self.quick_scope.set(QuickScope::All);
         let same_mode = self.panel.get() == mode;
+        if !same_mode {
+            self.quick_input_focused.set(false);
+            self.quick_composing.set(false);
+        }
         if quick_lists_files(mode) {
             self.quick_files.set(vec![]);
             self.quick_notice.set("正在准备文件候选".into());
         }
-        self.panel.set(mode.into());
-        if same_mode && quick_lists_files(mode) {
+        if !same_mode {
+            self.panel.set(mode.into());
+        } else if quick_lists_files(mode) {
             self.start_quick(self.root.get());
+        }
+        if same_mode && let Some(api) = self.quick_command.api::<nsh_base::CommandApi>() {
+            api.focus();
         }
     }
     fn run_ready(self: &Rc<Self>, id: &str) {
@@ -2226,7 +2318,10 @@ impl Shell {
             "texzi.view.exitZen"=>self.set_zen(false),
             "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
             "texzi.commandPalette.open"=>self.open_quick("commands"),
+            "texzi.navigation.spotlight"=>self.open_quick("spotlight"),
             "texzi.navigation.quickOpen"=>self.open_quick("files"),
+            "texzi.settings.open"=>{self.settings_view.locate(settings::THEME);self.show_settings();},
+            "texzi.view.openPagedPreview"=>large_file::show_current_page(self),
             "texzi.navigation.gotoLine"=>{if let Some(doc)=self.current(){doc.gate.to_source();if doc.gate.rich_mode.get(){self.notice.set(doc.gate.status.get());return;}}self.query.set(String::new());self.panel.set("line".into());self.notice.set("转到行的范围已切换为源码".into());},
             "texzi.group.focusIndex"=>self.panel.set("groups".into()),
             "texzi.markdown.toggleSource"=>if let Some(doc)=self.current(){let target = !doc.displayed_rich(); self.request_mode(doc, target);},
@@ -2236,7 +2331,7 @@ impl Shell {
             "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get())=>find_panel::select_all(self),
             "texzi.find.selectAllMatches"=>find_panel::select_all(self),
             "texzi.appearance.light"=>self.set_theme("light"),"texzi.appearance.dark"=>self.set_theme("dark"),
-            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。编辑菜单提供查找和替换，外观菜单提供侧栏、自动换行和主题。\nCtrl+P 搜索文件，Ctrl+Shift+P 搜索命令。可搜索分屏或 Zen，亦可按 Ctrl+K Z 进入 Zen，连按两次 Esc 退出。\n文内查找：Ctrl+F 打开、F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用源码。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换源码和富文本。"),
+            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。编辑菜单提供查找和替换，外观菜单提供侧栏、自动换行和主题。\nCtrl+K 或 Ctrl+P 打开统一搜索，Ctrl+E 搜索文件，Ctrl+Shift+P 搜索命令。Ctrl+, 定位外观主题设置。Ctrl+K 打开后，空查询框可接 Ctrl+Z 进入 Zen；连按两次 Esc 退出。\n文内查找：Ctrl+F 打开、F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用源码。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换源码和富文本。"),
             "texzi.help.about"=>self.explain("关于 texzi","texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。"),
             _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
         }
@@ -2494,7 +2589,10 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.view.exitZen"
                 | "texzi.view.toggleFullScreen"
                 | "texzi.commandPalette.open"
+                | "texzi.navigation.spotlight"
                 | "texzi.navigation.quickOpen"
+                | "texzi.settings.open"
+                | "texzi.view.openPagedPreview"
                 | "texzi.navigation.gotoLine"
                 | "texzi.group.splitRight"
                 | "texzi.group.splitDown"
@@ -2581,66 +2679,23 @@ fn source_command(id: &str) -> Option<EditorCommand> {
 const CHORD_PREFIX: &str = "mod+k";
 const CHORDS: &[(&str, &str)] = &[
     ("mod+o", "texzi.folder.open"),
-    ("f", "texzi.folder.close"),
     ("mod+b", "texzi.sidebar.toggle"),
-    ("z", "texzi.view.toggleZen"),
-    ("s", "texzi.file.saveAll"),
+    ("mod+z", "texzi.view.toggleZen"),
     ("mod+\\", "texzi.group.splitDown"),
 ];
-// Installed only while the prefix is pending. Its plain second keys must be
-// commands even with a text input focused, rather than typing into the document.
-fn bind_chord_continuations(run: Rc<dyn Fn(Option<&'static str>)>) {
-    for base in "abcdefghijklmnopqrstuvwxyz0123456789"
-        .chars()
-        .map(|c| c.to_string())
-        .chain(
-            [
-                "escape",
-                "left",
-                "right",
-                "up",
-                "down",
-                "backspace",
-                "delete",
-                "enter",
-                "space",
-                "tab",
-                "f3",
-                "\\",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        )
-    {
-        for modifier in ["", "mod+", "shift+", "mod+shift+"] {
-            let stroke = format!("{modifier}{base}");
-            // Let the prefix handler start a new timer generation on a repeated Ctrl+K.
-            if stroke == CHORD_PREFIX {
-                continue;
-            }
-            let Ok(parsed) = nsh_core::keymap::Keystroke::parse_with(&stroke, apple_keys()) else {
-                continue;
-            };
-            if parsed.reserved(os()).is_some() {
-                continue;
-            }
-            let target = CHORDS
-                .iter()
-                .find(|(key, _)| *key == stroke)
-                .map(|(_, id)| *id);
-            let run = run.clone();
-            on_key_with(
-                &stroke,
-                KeyOptions {
-                    when: nsh_core::keymap::When::Always,
-                    // While the prefix is pending its continuation belongs to
-                    // the shell, including keys normally bound by the editor.
-                    over_focused: true,
-                    ..Default::default()
-                },
-                move |_| run(target),
-            );
-        }
+
+fn bind_chord_continuations(run: Rc<dyn Fn(&'static str)>) {
+    for &(stroke, id) in CHORDS {
+        let run = run.clone();
+        on_key_with(
+            stroke,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: true,
+                ..Default::default()
+            },
+            move |_| run(id),
+        );
     }
 }
 
@@ -2669,54 +2724,58 @@ fn trace_chord_shell(stage: &'static str, s: &Shell, command: Option<&'static st
 
 fn bind_chords(s: Rc<Shell>) {
     let prefix = s.clone();
-    on_key(CHORD_PREFIX, move |_| {
-        prefix.zen_exit.reset();
-        if prefix.modal.get() || prefix.current().is_some_and(|d| d.gate.busy()) {
-            trace_chord_shell("prefix_rejected", &prefix, None);
-            return;
-        }
-        prefix.chord.set(true);
-        let generation = prefix.chord_generation.get().wrapping_add(1);
-        prefix.chord_generation.set(generation);
-        prefix.notice.set("Ctrl+K：等待第二个按键…".into());
-        trace_chord_shell("prefix_begin", &prefix, None);
-        let trace_shell = Rc::downgrade(&prefix);
-        set_timeout(std::time::Duration::from_millis(1500), move || {
-            if let Some(shell) = trace_shell.upgrade()
-                && shell.chord_generation.get() == generation
-                && shell.chord.get()
+    on_key_with(
+        CHORD_PREFIX,
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: true,
+            ..Default::default()
+        },
+        move |_| {
+            if prefix.modal.get()
+                || prefix.panel_composing()
+                || prefix.open_title_menu.with(Option::is_some)
+                || prefix.current().is_some_and(|d| d.gate.busy())
             {
-                trace_chord_shell("timeout", &shell, None);
-                shell.zen_exit.reset();
-                shell.chord.set(false);
-                if shell.notice.get() == "Ctrl+K：等待第二个按键…" {
-                    shell.notice.set("Ctrl+K 组合已超时取消".into());
-                }
+                trace_chord_shell("prefix_rejected", &prefix, None);
+                return;
             }
-        });
-    });
+            prefix.zen_exit.reset();
+            prefix.open_quick("spotlight");
+            prefix.chord.set(true);
+            let generation = prefix.chord_generation.get().wrapping_add(1);
+            prefix.chord_generation.set(generation);
+            trace_chord_shell("prefix_begin", &prefix, None);
+            let shell = Rc::downgrade(&prefix);
+            set_timeout(std::time::Duration::from_millis(1500), move || {
+                if let Some(shell) = shell.upgrade()
+                    && shell.chord_generation.get() == generation
+                    && shell.chord.get()
+                {
+                    trace_chord_shell("timeout", &shell, None);
+                    shell.chord.set(false);
+                }
+            });
+        },
+    );
     effect(move || {
-        if !s.chord.get() {
+        if !s.chord.get()
+            || s.panel.get() != "spotlight"
+            || !s.quick_input_focused.get()
+            || s.quick_composing.get()
+        {
             return;
         }
         let shell = s.clone();
-        bind_chord_continuations(Rc::new(move |target| {
-            trace_chord_shell("continuation_hit", &shell, target);
-            shell.zen_exit.reset();
-            shell.chord.set(false);
-            if shell.notice.get() == "Ctrl+K：等待第二个按键…" {
-                shell.notice.set(String::new());
+        bind_chord_continuations(Rc::new(move |id| {
+            if !shell.chord.get() || shell.modal.get() || shell.quick_composing.get() {
+                return;
             }
-            if let Some(id) = target {
-                shell.run(id);
-            } else {
-                shell
-                    .notice
-                    .set("已取消：没有这个 Ctrl+K 组合，未写入正文".into());
-            }
+            trace_chord_shell("continuation_hit", &shell, Some(id));
+            shell.hide_quick();
+            shell.focus_quick_origin();
+            shell.run(id);
         }));
-        // This observes engine registration, not delivery of MountItem::Keymap
-        // to Windows. A native trace is still needed to establish that boundary.
         trace_chord_shell("continuations_registered", &s, None);
     });
 }
@@ -3442,12 +3501,12 @@ fn document_paper(
                 metric("paperRadius")
             })
         })
-        .border(move || if zen.get() { px(0.0) } else { border_width() })
+        .border(move || if zen.get() { px(0.0) } else { shell_border() })
         .border_color(move || {
             color(if !zen.get() && active() {
-                "active-paper-edge"
+                "shell-active-edge"
             } else {
-                "chrome-edge"
+                "shell-edge"
             })
         })
         .bg(|| color("paper"))
@@ -3498,7 +3557,11 @@ fn groups(s: Rc<Shell>) -> AnyElement {
 }
 
 pub fn view_shell() -> impl IntoElement {
-    render_shell(Shell::new())
+    let shell = Shell::new();
+    provide_context(crate::origami::VisualPreferences::watch(
+        shell.draft_dialog_host,
+    ));
+    render_shell(shell)
 }
 
 fn title_bar(
@@ -3523,8 +3586,8 @@ fn title_bar(
         .h(px(metric("title")))
         .flex_shrink_0()
         .pr(move || window.title_bar().right)
-        .border_b(border_width)
-        .border_color(divider)
+        .border_b(shell_border)
+        .border_color(shell_divider)
         .window_drag(true)
         .child(title_icon())
         .child(dynamic(move || {
@@ -3566,8 +3629,8 @@ fn title_bar(
                         .overflow_hidden()
                         .app_class(CONTROL_STATES)
                         .rounded(px(8.0))
-                        .border(border_width)
-                        .border_color(divider)
+                        .border(shell_border)
+                        .border_color(shell_divider)
                         .bg(move || {
                             if is_quick_panel(&panel.get()) {
                                 color("iris-soft")
@@ -3604,15 +3667,17 @@ fn title_bar(
                         ))
                         .child(when(
                             move || keycap_width.title_search_width().0 >= 240.0,
-                            || shortcut_cap("Ctrl+P"),
+                            || {
+                                shortcut_cap("Ctrl+K")
+                                    .border(shell_border)
+                                    .border_color(shell_divider)
+                            },
                         ))
                         .on_press(move |_: &()| {
                             if is_quick_panel(&search.panel.get()) {
                                 search.close_panel();
                             } else {
-                                search.run_checked("texzi.navigation.quickOpen", |shell| {
-                                    shell.open_quick("spotlight")
-                                });
+                                search.run("texzi.navigation.spotlight");
                             }
                         }),
                 ),
@@ -3740,7 +3805,7 @@ fn shell_glyph(path: &str, size: f32) -> impl IntoElement {
     svg(source).w(px(size)).h(px(size)).flex_shrink_0()
 }
 
-fn shortcut_cap(label: impl Into<SharedString>) -> impl IntoElement {
+fn shortcut_cap(label: impl Into<SharedString>) -> View {
     view()
         .h(px(18.0))
         .px(px(5.0))
@@ -3782,14 +3847,6 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     let panel = s.panel;
     let width = s.sidebar_width;
     let start = s.sidebar_drag_start;
-    let desired_width = move || {
-        let preferred = width.get();
-        if panel.get() == "folder" && preferred == metric("sidebar") {
-            258.0
-        } else {
-            preferred
-        }
-    };
     let window = s.window.clone();
     let max_width = move || {
         window.state().map_or(560.0, |state| {
@@ -3798,7 +3855,8 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
         })
     };
     let layout_max = max_width.clone();
-    let drag_max = max_width.clone();
+    let visible_width = move || width.get().min(layout_max());
+    let drag_start_width = visible_width.clone();
     view()
         .relative()
         .style_when(
@@ -3812,12 +3870,12 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     .z_index(2)
             },
         )
-        .w(move || px(desired_width().min(layout_max())))
+        .w(move || px(visible_width()))
         .max_w(relative(1.0))
         .flex_shrink_0()
         .bg(|| color("mica-sidebar"))
-        .border_r(border_width)
-        .border_color(divider)
+        .border_r(shell_border)
+        .border_color(shell_divider)
         .child(
             view()
                 .h(px(33.0))
@@ -3900,9 +3958,9 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
             nsh_base::resize_handle()
                 .edge(nsh_base::HandleEdge::Trailing)
                 .accessibility_label("调整资源管理器宽度")
-                .on_drag_start(move || start.set(desired_width().min(max_width())))
+                .on_drag_start(move || start.set(drag_start_width()))
                 .on_drag_move(move |offset: &Points| {
-                    width.set((start.get_untracked() + offset.0).clamp(160.0, drag_max()));
+                    width.set((start.get_untracked() + offset.0).clamp(160.0, max_width()));
                 }),
         )
 }
@@ -4008,10 +4066,10 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
         .group_named(TAB_CLOSE_GROUP)
         .h(px(metric("tab")))
         .rounded(px(metric("tabRadius")))
-        .border(border_width)
+        .border(shell_border)
         .border_color(move || {
             if active.get() == id && settings_tab.get() != SettingsTab::Active {
-                divider()
+                shell_divider()
             } else {
                 rgba(0).into()
             }
@@ -4223,6 +4281,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let drop_shell = s.clone();
     let zen = s.zen;
     let zen_armed = s.zen_exit.armed;
+    let zen_notice = s.notice;
     let nav_panel = s.panel;
     let workbench_focused = signal(false);
     let quick_trigger = signal(None::<Bounds<Points>>);
@@ -4319,8 +4378,8 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                             .bottom(px(metric("splitGap")))
                                             .min_h(px(0.0))
                                             .rounded(px(metric("paperRadius")))
-                                            .border(border_width)
-                                            .border_color(divider)
+                                            .border(shell_border)
+                                            .border_color(shell_divider)
                                             .bg(|| color("paper"))
                                             .overflow_hidden()
                                             .child(when(
@@ -4370,7 +4429,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             move || zen_count::footer(zen_footer.clone()),
         ))
         .child(when(
-            move || zen.get() && zen_armed.get(),
+            move || zen.get() && (zen_armed.get() || zen_notice.with(|s| s == NO_PAGED_PREVIEW)),
             move || {
                 view()
                     .absolute()
@@ -4397,11 +4456,17 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                     .text_size(px(font_size("meta")))
                                     .text_color(|| color("iris")),
                             )
-                            .child(shortcut_cap("Esc"))
+                            .child(when(move || zen_armed.get(), || shortcut_cap("Esc")))
                             .child(
-                                text(fullscreen_zen::ESC_HINT)
-                                    .text_size(px(font_size("label")))
-                                    .number_of_lines(1),
+                                text(move || {
+                                    if zen_armed.get() {
+                                        fullscreen_zen::ESC_HINT
+                                    } else {
+                                        NO_PAGED_PREVIEW
+                                    }
+                                })
+                                .text_size(px(font_size("label")))
+                                .number_of_lines(1),
                             )
                             .child(crate::origami::ribbon(
                                 view()
@@ -4568,8 +4633,8 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
         .gap(px(8.0))
         .px(px(12.0))
         .bg(|| color("mica-statusbar"))
-        .border_t(border_width)
-        .border_color(divider)
+        .border_t(shell_border)
+        .border_color(shell_divider)
         .text_color(secondary_foreground)
         .text_size(px(font_size("meta")))
         .tabular_nums()
@@ -5072,6 +5137,7 @@ impl QuickScope {
 fn spotlight_scopes(
     active: Signal<QuickScope>,
     command: nsh_core::element::ComponentRef<nsh_base::Command>,
+    chord: Signal<bool>,
 ) -> impl IntoElement {
     view()
         .flex_row()
@@ -5122,6 +5188,7 @@ fn spotlight_scopes(
                     .accessibility_label(format!("搜索范围：{label}"))
                     .child(text(label).text_size(px(font_size("meta"))))
                     .on_press(move |_: &()| {
+                        chord.set(false);
                         active.set(scope);
                         if let Some(api) = command.api::<nsh_base::CommandApi>() {
                             api.focus();
@@ -5164,16 +5231,26 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
     let query = s.palette_query;
     let scope = s.quick_scope;
     let panel = s.panel;
-    let command = component_ref::<nsh_base::Command>();
+    let command = s.quick_command;
+    let chord = s.chord;
+    let input_focused = s.quick_input_focused;
+    let composing = s.quick_composing;
     let compact = s.compact_menu();
     let files = quick_lists_files(mode);
     let spotlight = mode == "spotlight";
     let registry = (!files || spotlight)
         .then(crate::native_menu::commands)
         .unwrap_or_default();
-    let mut quick_paths: Vec<PathBuf> = vec![];
-    let file_entries = if files {
-        let docs = s.docs.get();
+    let candidates = s.clone();
+    // Background scans may add or reorder rows while the same input is
+    // focused. Give a path the same ID for this popup's lifetime.
+    let candidate_ids = stored(std::collections::HashMap::<PathBuf, usize>::new());
+    let file_candidates = computed(move || {
+        let mut quick_paths = std::collections::HashMap::<usize, PathBuf>::new();
+        if !files {
+            return (Vec::new(), quick_paths);
+        }
+        let docs = candidates.docs.get();
         let mut known = docs.iter().filter_map(|d| d.path.get()).collect::<Vec<_>>();
         let mut entries = docs
             .iter()
@@ -5193,16 +5270,19 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                 return;
             }
             known.push(path.clone());
-            let id = format!("quick:{}", quick_paths.len());
+            let id = candidate_ids.with(|ids| {
+                let next = ids.len();
+                *ids.entry(path.clone()).or_insert(next)
+            });
             let keyword = path.to_string_lossy().into_owned();
-            quick_paths.push(path);
+            quick_paths.insert(id, path);
             entries.push(
-                nsh_base::CommandItem::new(id, display)
+                nsh_base::CommandItem::new(format!("quick:{id}"), display)
                     .keywords([keyword])
                     .group(group),
             );
         };
-        for path in s.recent.get() {
+        for path in candidates.recent.get() {
             add(
                 path.clone(),
                 path.display().to_string(),
@@ -5213,8 +5293,8 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                 },
             );
         }
-        if s.quick_origin.get() == s.root.get() {
-            for file in s.quick_files.get() {
+        if candidates.quick_origin.get() == candidates.root.get() {
+            for file in candidates.quick_files.get() {
                 add(
                     file.path,
                     file.display,
@@ -5226,10 +5306,8 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                 );
             }
         }
-        entries
-    } else {
-        Vec::new()
-    };
+        (entries, quick_paths)
+    });
     let settings = if spotlight {
         settings_view::spotlight_entries().collect::<Vec<_>>()
     } else {
@@ -5252,9 +5330,11 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
         .child(
             nsh_base::command()
                 .component_ref(&command)
+                .clear_query_on_escape(!spotlight)
                 .scope_page(move || spotlight.then(|| scope.get() as u32))
                 .on_scope_page(move |backward: &bool| {
                     if panel.get_untracked() == "spotlight" {
+                        chord.set(false);
                         scope.set(scope.get_untracked().page(*backward));
                     }
                 })
@@ -5270,7 +5350,7 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                     }
                     let active = scope.get();
                     let mut items = if !spotlight || matches!(active, QuickScope::All | QuickScope::Files) {
-                        file_entries.clone()
+                        file_candidates.with(|(entries, _)| entries.clone())
                     } else {
                         Vec::new()
                     };
@@ -5318,7 +5398,7 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                         .search_prefix(view().text_color(|| color("iris")).child(shell_glyph(SEARCH_ICON, 16.0)))
                         .search_suffix(shortcut_cap("Esc"))
                 })
-                .when(spotlight, |panel| panel.after_search(spotlight_scopes(scope, command)))
+                .when(spotlight, |panel| panel.after_search(spotlight_scopes(scope, command, chord)))
                 .search_accessibility_label(match mode {
                     "spotlight" => SPOTLIGHT_LABEL,
                     "files" => "搜索文件",
@@ -5364,7 +5444,21 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                         }))
                 })
                 .empty(text("没有匹配结果").p(px(12.0)).text_color(description))
+                .on_query_focus(move |focused: &bool| {
+                    input_focused.set(*focused);
+                    if !focused {
+                        chord.set(false);
+                        composing.set(false);
+                    }
+                })
+                .on_query_composition(move |active: &bool| {
+                    composing.set(*active);
+                    if *active {
+                        chord.set(false);
+                    }
+                })
                 .on_query_change(move |q: &SharedString| {
+                    chord.set(false);
                     if let Some(command) = files.then(|| q.strip_prefix('>')).flatten() {
                         query.set(command.trim_start().to_owned());
                         search.panel.set("commands".into());
@@ -5373,17 +5467,19 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                     }
                 })
                 .on_select(move |id: &SharedString| {
-                    run.cancel_quick(false);
-                    run.panel.set(String::new());
+                    if composing.get() {
+                        return;
+                    }
+                    let selected_path = id
+                        .strip_prefix("quick:")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .and_then(|i| file_candidates.with_untracked(|(_, paths)| paths.get(&i).cloned()));
+                    run.hide_quick();
                     if let Some(id) = id.strip_prefix("file:").and_then(|s| s.parse::<u64>().ok()) {
                         run.activate_primary(id);
                         run.restore_editor_focus();
-                    } else if let Some(path) = id
-                        .strip_prefix("quick:")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|i| quick_paths.get(i))
-                    {
-                        run.open(path);
+                    } else if let Some(path) = selected_path {
+                        run.open(&path);
                         run.restore_editor_focus();
                     } else if let Some(setting) = id.strip_prefix("setting:") {
                         if let Some(setting) = settings::ENABLED.iter().copied().find(|item| *item == setting) {

@@ -308,10 +308,17 @@ impl TextMap {
             }
             before = end;
         }
-        fn inline_atoms(node: &mdast::Node, out: &mut Vec<(&'static str, Range<usize>)>) {
+        fn inline_atoms(
+            node: &mdast::Node,
+            in_table_cell: bool,
+            out: &mut Vec<(&'static str, Range<usize>)>,
+        ) {
             let kind = match node {
                 mdast::Node::Image(_) | mdast::Node::ImageReference(_) => Some("image"),
                 mdast::Node::Break(_) => Some("hardBreak"),
+                _ if in_table_cell && super::table_inline::raw_phrase(node) => {
+                    Some(super::table_inline::NODE)
+                }
                 _ => None,
             };
             if let (Some(kind), Some(p)) = (kind, node.position()) {
@@ -319,17 +326,24 @@ impl TextMap {
             }
             if let Some(children) = node.children() {
                 for child in children {
-                    inline_atoms(child, out);
+                    inline_atoms(
+                        child,
+                        in_table_cell || matches!(node, mdast::Node::TableCell(_)),
+                        out,
+                    );
                 }
             }
         }
         let inline_start = units.len();
         if !opaque {
             let mut ast_atoms = Vec::new();
-            inline_atoms(ast, &mut ast_atoms);
+            inline_atoms(ast, false, &mut ast_atoms);
             let mut rich_atoms = Vec::new();
             node.descendants(&mut |n, at, _, _| {
-                if matches!(n.ty().name(), "image" | "hardBreak") {
+                if matches!(
+                    n.ty().name(),
+                    "image" | "hardBreak" | super::table_inline::NODE
+                ) {
                     rich_atoms.push((n.ty().name().to_owned(), at + 1..at + 1 + n.node_size()));
                 }
                 true

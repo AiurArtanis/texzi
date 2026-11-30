@@ -75,6 +75,7 @@ mod window;
 mod window_close;
 mod window_state;
 
+pub use crate::app_window::node_has_mica_alt;
 pub use crate::chrome::{TextMenuTarget, finish_text_menu, focused_text_menu_target};
 pub use crate::decor::local_glass::{
     LocalGlassStyle, refresh_local_glass_pressure, set_local_glass,

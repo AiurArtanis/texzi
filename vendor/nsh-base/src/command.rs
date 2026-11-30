@@ -442,6 +442,9 @@ pub struct CommandProps {
     /// and Shift+Tab request another page. Changing the page starts the
     /// highlight at its first enabled result without changing the query.
     pub scope_page: Prop<Option<u32>>,
+    /// Escape clears a nonempty query before closing by default.
+    #[prop(default = true)]
+    pub clear_query_on_escape: Prop<bool>,
     /// The search field's placeholder.
     pub placeholder: Prop<Option<SharedString>>,
     /// The search field takes the keyboard focus once shown (`Input`'s
@@ -544,6 +547,12 @@ pub enum CommandEvent {
     /// query. Set `query` to follow it.
     #[args(query)]
     QueryChange(SharedString),
+    /// The search input gained or lost keyboard focus.
+    #[args(focused)]
+    QueryFocus(bool),
+    /// The search input began or ended IME composition.
+    #[args(composing)]
+    QueryComposition(bool),
     /// Tab requests the next scope page, Shift+Tab the previous one.
     #[args(backward)]
     ScopePage(bool),
@@ -943,7 +952,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     let field_composing = signal(false);
     let root_focused = signal(false);
     let scoped = computed(move || props.scope_page.get().is_some());
-    let composing = computed(move || scoped.get() && field_composing.get());
+    let composing = computed(move || field_composing.get());
     let focused = computed(move || {
         if props.searchable.get() {
             field_focused.get()
@@ -1050,7 +1059,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
             move |_| {
                 let has_query = props.searchable.get_untracked()
                     && untracked(|| !query_of(props.query, own_query).is_empty());
-                if has_query {
+                if has_query && props.clear_query_on_escape.get_untracked() {
                     edited("");
                 } else {
                     cx.emit(CommandEvent::Cancel);
@@ -1117,15 +1126,18 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
                         })
                         .app_class(props.search_class)
                         .inline_style(move || props.search_style.get())
-                        .on_focus(move || field_focused.set(true))
+                        .on_focus(move || {
+                            field_focused.set(true);
+                            cx.emit(CommandEvent::QueryFocus(true));
+                        })
                         .on_blur(move || {
                             field_focused.set(false);
                             field_composing.set(false);
+                            cx.emit(CommandEvent::QueryFocus(false));
                         })
-                        .when(scoped.get(), |field| {
-                            field.on_composition_change(move |event: &Composition| {
-                                field_composing.set(event.composing);
-                            })
+                        .on_composition_change(move |event: &Composition| {
+                            field_composing.set(event.composing);
+                            cx.emit(CommandEvent::QueryComposition(event.composing));
                         })
                         .on_change(move |text: &str| edited(text))
                         .on_submit(move |_: &str| {

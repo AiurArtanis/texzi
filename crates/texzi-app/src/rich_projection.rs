@@ -22,6 +22,7 @@ mod references;
 mod resources;
 mod sidebar_positions;
 mod table_header;
+mod table_inline;
 mod table_rows;
 mod table_structures;
 mod text_map;
@@ -37,6 +38,7 @@ pub fn manager() -> ExtensionManager {
         ),
         kit::table_kit(),
         frontmatter::extension(),
+        table_inline::extension(),
     ])
     .expect("fixed rich schema")
 }
@@ -193,9 +195,13 @@ impl Projection {
             if let Some(found) = block.text_map.rich_position(byte) {
                 return Some(base + found);
             }
+            let table_positions = (block.source.start..=block.source.end)
+                .contains(&byte)
+                .then(|| table_rows::empty_positions(block, &self.source))
+                .unwrap_or_default();
             if let Some((pos, _)) = list_items::empty_positions(block, &self.source)
                 .into_iter()
-                .chain(table_rows::empty_positions(block, &self.source))
+                .chain(table_positions)
                 .find(|(_, at)| *at == byte)
             {
                 return Some(base + pos);
@@ -226,6 +232,7 @@ impl Projection {
                     .chain(
                         list_items::empty_positions(block, &self.source)
                             .into_iter()
+                            .chain(table_rows::empty_positions(block, &self.source))
                             .map(|(pos, byte)| (byte, pos)),
                     )
                     .min_by_key(|(at, _)| at.abs_diff(byte));
@@ -368,6 +375,10 @@ impl Projection {
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if steps.len() == 1 {
             if let Some(step) = steps[0].as_any().downcast_ref::<ReplaceStep>() {
+                if let Some((edit, verified)) = table_inline::paste_edit(self, next, step)? {
+                    *projection = Some(verified);
+                    return Ok(vec![edit]);
+                }
                 if let Some(edit) = self.delete_opaque_block(next, step)? {
                     return Ok(vec![edit]);
                 }
@@ -410,6 +421,13 @@ impl Projection {
                     && (0..step.slice.content.child_count())
                         .all(|i| step.slice.content.child(i).is_text())
                 {
+                    if step.from == step.to
+                        && let Some((edit, verified)) =
+                            table_rows::materialize_cell(self, next, step)?
+                    {
+                        *projection = Some(verified);
+                        return Ok(vec![edit]);
+                    }
                     if let Some((edit, updated)) = plain_insert::project(self, next, step) {
                         *projection = Some(updated);
                         return Ok(vec![edit]);
@@ -669,9 +687,13 @@ impl Projection {
                 .ok_or("invalid parser byte boundary")?;
             // Unsupported syntax is represented visibly as a local source block.
             // It is never silently discarded by the Markdown importer.
-            let mut opaque = contains_opaque(child) || raw.trim_start().starts_with(":::");
+            let mut table_inline_spans = Vec::new();
+            let mut opaque = contains_opaque(child, false, &mut table_inline_spans)
+                || raw.trim_start().starts_with(":::");
             let parsed = if opaque {
                 None
+            } else if !table_inline_spans.is_empty() {
+                table_inline::import(schema, child, &source, &definitions, &table_inline_spans)
             } else if let Some(heading) = heading.as_ref() {
                 heading.import(schema, &source, &definitions)
             } else if list_items::has_empty_tasks(child) {
@@ -809,6 +831,17 @@ impl Projection {
                 return b.source_byte(&self.source, pos - base);
             }
             base += size;
+        }
+        None
+    }
+    pub(crate) fn implicit_table_boundary(&self, pos: usize) -> Option<usize> {
+        let mut base = 0;
+        for block in &self.blocks {
+            let end = base + block.node.node_size();
+            if pos < end {
+                return table_rows::implicit_boundary(block, &self.source, pos - base);
+            }
+            base = end;
         }
         None
     }
@@ -1357,7 +1390,18 @@ mod tests {
         }
     }
 }
-fn contains_opaque(n: &mdast::Node) -> bool {
+fn contains_opaque(
+    n: &mdast::Node,
+    in_table_cell: bool,
+    table_inline_spans: &mut Vec<Range<usize>>,
+) -> bool {
+    if in_table_cell && table_inline::raw_phrase(n) {
+        if let Some(position) = n.position() {
+            table_inline_spans.push(position.start.offset..position.end.offset);
+            return false;
+        }
+        return true;
+    }
     matches!(
         n,
         mdast::Node::Html(_)
@@ -1366,9 +1410,12 @@ fn contains_opaque(n: &mdast::Node) -> bool {
             | mdast::Node::Definition(_)
             | mdast::Node::FootnoteDefinition(_)
             | mdast::Node::FootnoteReference(_)
-    ) || n
-        .children()
-        .is_some_and(|xs| xs.iter().any(contains_opaque))
+    ) || n.children().is_some_and(|children| {
+        let in_table_cell = in_table_cell || matches!(n, mdast::Node::TableCell(_));
+        children
+            .iter()
+            .any(|child| contains_opaque(child, in_table_cell, table_inline_spans))
+    })
 }
 fn single_text_patch(b: &Block, next: &Node, source: &str) -> Option<(Range<usize>, String)> {
     // Descend unchanged wrappers (list/table/marks) and require exactly one

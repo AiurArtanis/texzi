@@ -121,6 +121,9 @@ static PALETTE: LazyLock<Tokens> = LazyLock::new(|| {
     }
     palette.set_color("chrome-edge", required(&palette, "seam-strong"));
     palette.set_number("workbench-border", 1.0);
+    palette.set_color("shell-edge", required(&palette, "seam-strong"));
+    palette.set_color("shell-active-edge", required(&palette, "iris-border"));
+    palette.set_number("shell-border", 1.0);
     palette.set_color("control-face", AdaptiveColor::TRANSPARENT);
     palette.set_color("control-text", required(&palette, "ink-1"));
     palette.set_color("control-disabled", required(&palette, "muted-readable"));
@@ -196,6 +199,14 @@ pub(super) fn border_width() -> Points {
     px(tokens().number("workbench-border").unwrap_or(1.0))
 }
 
+pub(super) fn shell_border() -> Points {
+    px(tokens().number("shell-border").unwrap_or(1.0))
+}
+
+pub(super) fn shell_divider() -> Hsla {
+    current_color("shell-edge")
+}
+
 /// Focus indication for a rounded field or its housing. The outline sits
 /// 1 DIP inside the edge and leaves the field's layout and text inset alone.
 pub(super) fn input_focus<S: Styled>(style: S) -> S {
@@ -236,14 +247,17 @@ pub(super) fn mica_shell<S: Styled>(style: S) -> S {
                 color("mica-shell")
             }
         })
-        .style_when(has_mica, |style| {
-            style
-                .bg_linear(deg(132.0))
-                .gradient_from(|| color("mica-wash-warm"))
-                .gradient_via(|| color("mica-wash-iris"))
-                .gradient_via_position(nsh_core::geometry::percentage(0.55))
-                .gradient_to(|| color("mica-wash-celadon"))
-        })
+        .style_when(
+            || tokens().number("shell-wash") == Some(1.0),
+            |style| {
+                style
+                    .bg_linear(deg(132.0))
+                    .gradient_from(|| color("mica-wash-warm"))
+                    .gradient_via(|| color("mica-wash-iris"))
+                    .gradient_via_position(nsh_core::geometry::percentage(0.55))
+                    .gradient_to(|| color("mica-wash-celadon"))
+            },
+        )
 }
 
 /// First, non-interactive child of a relatively positioned HUD card.
@@ -255,6 +269,23 @@ pub(super) fn local_glass_surface(radius: Points) -> View {
 pub(super) fn local_glass_surface_when(
     radius: Points,
     may_sample: impl Fn() -> bool + 'static,
+) -> View {
+    glass_surface_with_shadows(radius, may_sample, &GLASS_SHADOWS)
+}
+
+/// The embedded frontmatter card keeps the glass fill and edge without shadows.
+pub(super) fn frontmatter_glass_surface(
+    radius: Points,
+    may_sample: impl Fn() -> bool + 'static,
+) -> View {
+    static NO_SHADOWS: [Vec<BoxShadow>; 2] = [Vec::new(), Vec::new()];
+    glass_surface_with_shadows(radius, may_sample, &NO_SHADOWS)
+}
+
+fn glass_surface_with_shadows(
+    radius: Points,
+    may_sample: impl Fn() -> bool + 'static,
+    glass_shadows: &'static [Vec<BoxShadow>; 2],
 ) -> View {
     let preference = use_context::<VisualPreferences>();
     let reference = element_ref();
@@ -269,7 +300,7 @@ pub(super) fn local_glass_surface_when(
         tint: &GLASS_TINTS,
         glass_border: px(1.0),
         glass_edge: *GLASS_EDGES,
-        glass_shadows: &GLASS_SHADOWS,
+        glass_shadows,
     };
     view()
         .absolute()
@@ -334,7 +365,7 @@ pub(super) fn ribbon<S: Styled>(style: S) -> S {
 pub(super) const CONTROL_STATES: &str = "hover:bg-accent hover:text-accent-foreground active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:bg-(--control-face) disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
 
 pub(super) fn initial_tokens() -> Tokens {
-    SystemVisuals::default().palette()
+    SystemVisuals::read(false).palette()
 }
 
 pub(super) fn install() {
@@ -349,13 +380,16 @@ pub(super) fn install() {
 pub(super) struct VisualPreferences(Signal<SystemVisuals>);
 
 impl VisualPreferences {
-    pub(super) fn watch(title: &'static str) -> Self {
-        let current = signal(SystemVisuals::read(None));
+    pub(super) fn watch(root: ElementRef) -> Self {
+        let current = signal(SystemVisuals::read(false));
+        let window = nsh_core::element::desktop::current_window();
+        let visible = computed(move || window.state().is_some_and(|state| state.visible));
         let refresh = move || {
+            let node = root.node();
             spawn(async move {
                 if let Ok(observed) = run_on_main_thread(move || {
                     nsh_platform_windows::refresh_local_glass_pressure();
-                    SystemVisuals::read(Some(title))
+                    SystemVisuals::read(node.is_some_and(nsh_platform_windows::node_has_mica_alt))
                 })
                 .await
                     && current.get_untracked() != observed
@@ -364,7 +398,10 @@ impl VisualPreferences {
                 }
             });
         };
-        refresh();
+        effect(move || {
+            visible.get();
+            refresh();
+        });
         set_interval(std::time::Duration::from_secs(1), refresh);
         Self(current)
     }
@@ -378,14 +415,14 @@ impl VisualPreferences {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SystemVisuals {
-    transparency: bool,
+    transparency: Option<bool>,
     mica_applied: bool,
     high_contrast: Option<SystemColors>,
 }
 
 impl SystemVisuals {
     fn local_glass(self) -> bool {
-        self.transparency && self.high_contrast.is_none()
+        self.transparency == Some(true) && self.high_contrast.is_none()
     }
 
     fn mica(self) -> bool {
@@ -394,11 +431,17 @@ impl SystemVisuals {
 
     fn palette(self) -> Tokens {
         let mut palette = PALETTE.clone();
+        // The absence of Mica before the first show (or on Windows 10) says
+        // nothing about the user's contrast or transparency preference.
+        let solid_accessible = self.high_contrast.is_some() || self.transparency == Some(false);
+        palette.set_number("shell-wash", if solid_accessible { 0.0 } else { 1.0 });
         palette.set_number("workbench-mica", if self.mica() { 1.0 } else { 0.0 });
         if !self.mica() {
             let solid = required(&palette, "shell-solid");
-            for surface in ["mica-shell", "mica-sidebar", "mica-statusbar"] {
-                palette.set_color(surface, solid);
+            palette.set_color("mica-shell", solid);
+            if solid_accessible {
+                palette.set_color("mica-sidebar", solid);
+                palette.set_color("mica-statusbar", solid);
             }
             palette.set_color("chrome-edge", required(&palette, "ink-2"));
             palette.set_color("active-paper-edge", required(&palette, "iris"));
@@ -479,10 +522,15 @@ impl SystemVisuals {
             palette.set_color("control-text", rgb(system.button_text).into());
             palette.set_color("control-disabled", rgb(system.disabled_text).into());
         }
+        if solid_accessible {
+            palette.set_color("shell-edge", required(&palette, "chrome-edge"));
+            palette.set_color("shell-active-edge", required(&palette, "active-paper-edge"));
+            palette.set_number("shell-border", metric("highContrastBorder"));
+        }
         palette
     }
 
-    fn read(title: Option<&str>) -> Self {
+    fn read(mica_applied: bool) -> Self {
         use nsh_platform_windows::windows::{
             Win32::{
                 System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
@@ -521,15 +569,13 @@ impl SystemVisuals {
                 SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
             );
             (
-                preference.is_ok() && transparency != 0 && contrast_result.is_ok(),
+                (preference.is_ok() && contrast_result.is_ok()).then_some(transparency != 0),
                 contrast_result.is_ok() && contrast.dwFlags.contains(HCF_HIGHCONTRASTON),
             )
         };
         Self {
             transparency,
-            mica_applied: transparency
-                && !high_contrast
-                && title.is_some_and(workbench_uses_mica_alt),
+            mica_applied,
             high_contrast: high_contrast.then(SystemColors::read),
         }
     }
@@ -567,78 +613,6 @@ impl SystemColors {
             disabled_text: rgb_value(COLOR_GRAYTEXT),
         }
     }
-}
-
-fn workbench_uses_mica_alt(title: &str) -> bool {
-    use nsh_platform_windows::windows::{
-        Win32::{
-            Foundation::{HWND, LPARAM},
-            Graphics::Dwm::{DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute},
-            System::Threading::GetCurrentThreadId,
-            UI::WindowsAndMessaging::{
-                EnumThreadWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
-            },
-        },
-        core::{BOOL, w},
-    };
-
-    struct Query<'a> {
-        title: &'a [u16],
-        handle: Option<HWND>,
-    }
-
-    unsafe extern "system" fn find_visible_workbench(hwnd: HWND, data: LPARAM) -> BOOL {
-        // SAFETY: EnumThreadWindows invokes this synchronously with the live Query below.
-        let query = unsafe { &mut *(data.0 as *mut Query<'_>) };
-        let mut class = [0u16; 32];
-        let mut title = [0u16; 96];
-        // SAFETY: the calling UI thread owns hwnd and the output buffers are local.
-        let matches = unsafe {
-            IsWindowVisible(hwnd).as_bool()
-                && GetClassNameW(hwnd, &mut class) == 9
-                && &class[..9] == w!("NshWindow").as_wide()
-                && GetWindowTextW(hwnd, &mut title) as usize == query.title.len()
-                && title.get(..query.title.len()) == Some(query.title)
-        };
-        if matches {
-            query.handle = Some(hwnd);
-        }
-        BOOL::from(!matches)
-    }
-
-    let title = title.encode_utf16().collect::<Vec<_>>();
-    let mut query = Query {
-        title: &title,
-        handle: None,
-    };
-    // The platform owns one visible Texzi workbench per process. Its hidden host
-    // and any OS dialogs are excluded by the visible class and caption above.
-    // SAFETY: query outlives the synchronous enumeration on the UI thread.
-    unsafe {
-        let _ = EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(find_visible_workbench),
-            LPARAM((&mut query as *mut Query<'_>) as isize),
-        );
-    }
-    let Some(hwnd) = query.handle else {
-        return false;
-    };
-    if !nsh_platform_windows::app_window_has_transparent_composition(hwnd) {
-        return false;
-    }
-    let mut kind = 0i32;
-    // SAFETY: the query uses the visible HWND and an i32 output of the required size.
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            (&mut kind as *mut i32).cast(),
-            size_of::<i32>() as u32,
-        )
-    }
-    .is_ok()
-        && kind == 4
 }
 
 #[cfg(test)]
@@ -683,7 +657,7 @@ mod tests {
     #[test]
     fn local_glass_uses_transparency_preferences_independently_of_window_mica() {
         let local_only = SystemVisuals {
-            transparency: true,
+            transparency: Some(true),
             mica_applied: false,
             high_contrast: None,
         };
@@ -691,7 +665,7 @@ mod tests {
         assert!(!local_only.mica());
         assert!(
             !SystemVisuals {
-                transparency: false,
+                transparency: Some(false),
                 ..local_only
             }
             .local_glass()
@@ -699,15 +673,47 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_and_unsupported_backdrop_keep_the_normal_workbench_edges() {
+        let normal = SystemVisuals {
+            transparency: Some(true),
+            mica_applied: true,
+            high_contrast: None,
+        };
+        let live = normal.palette();
+        let opaque = SystemVisuals {
+            mica_applied: false,
+            ..normal
+        }
+        .palette();
+        let unknown = SystemVisuals::default().palette();
+        for palette in [&live, &opaque, &unknown] {
+            assert_eq!(palette.number("shell-border"), Some(1.0));
+            assert_eq!(palette.color("shell-edge"), live.color("seam-strong"));
+            assert_eq!(
+                palette.color("shell-active-edge"),
+                live.color("iris-border")
+            );
+            assert_eq!(palette.number("shell-wash"), Some(1.0));
+            assert_eq!(palette.color("mica-sidebar"), live.color("mica-sidebar"));
+            assert_eq!(palette.color("paper"), live.color("paper"));
+        }
+        assert_eq!(opaque.color("mica-shell"), live.color("shell-solid"));
+        assert_eq!(opaque.number("workbench-mica"), Some(0.0));
+        assert_eq!(live.number("workbench-mica"), Some(1.0));
+        // Transient or absent Mica must not change other controls' fallback.
+        assert_eq!(opaque.number("workbench-border"), Some(1.5));
+    }
+
+    #[test]
     fn windows_fallback_preserves_opaque_paper_and_system_focus_colors() {
         let mica = SystemVisuals {
-            transparency: true,
+            transparency: Some(true),
             mica_applied: true,
             high_contrast: None,
         }
         .palette();
         let solid = SystemVisuals {
-            transparency: false,
+            transparency: Some(false),
             mica_applied: true,
             high_contrast: None,
         }
@@ -722,7 +728,7 @@ mod tests {
             disabled_text: 0x887791,
         };
         let contrast = SystemVisuals {
-            transparency: true,
+            transparency: Some(true),
             mica_applied: true,
             high_contrast: Some(system),
         }
@@ -742,6 +748,18 @@ mod tests {
             Some(AdaptiveColor::rgb(0xeef0f6, 0x11141c))
         );
         assert_eq!(solid.number("workbench-border"), Some(1.5));
+        for accessible in [&solid, &contrast] {
+            assert_eq!(accessible.number("shell-border"), Some(1.5));
+            assert_eq!(accessible.number("shell-wash"), Some(0.0));
+            assert_eq!(
+                accessible.color("shell-edge"),
+                accessible.color("chrome-edge")
+            );
+            assert_eq!(
+                accessible.color("shell-active-edge"),
+                accessible.color("active-paper-edge")
+            );
+        }
         assert_eq!(contrast.color("ring"), Some(rgb(system.highlight).into()));
         assert_eq!(contrast.color("foreground"), Some(rgb(system.text).into()));
         assert_eq!(

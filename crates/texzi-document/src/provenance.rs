@@ -270,41 +270,48 @@ impl Tree {
         if cancelled() {
             return Err(crate::Error::Cancelled);
         }
-        let mut tree = Self::default();
-        let mut start = 0;
-        let mut len = 0;
-        let mut chars = source.char_indices().peekable();
-        while let Some((i, c)) = chars.next() {
-            let mut end = i + c.len_utf8();
-            if c == '\r' {
-                if chars.peek().is_some_and(|(_, c)| *c == '\n') {
-                    let (i, _) = chars.next().unwrap();
-                    end = i + 1;
-                }
-                len += 1;
+        if source.is_empty() {
+            return Ok(Self::default());
+        }
+        // Source pieces bound raw_at's scan. Build an already balanced tree
+        // in one pass, avoiding repeated persistent joins while importing.
+        const PIECE: usize = 1024;
+        fn boundary(source: &str, piece: usize) -> usize {
+            let at = source.ceil_char_boundary((piece * PIECE).min(source.len()));
+            if at > 0 && source.as_bytes().get(at - 1..=at) == Some(b"\r\n") {
+                at + 1
             } else {
-                len += c.len_utf8();
+                at
             }
-            if end - start >= 1024 || end == source.len() {
+        }
+        fn build(
+            source: &Arc<str>,
+            pieces: Range<usize>,
+            cancelled: &impl Fn() -> bool,
+        ) -> Result<Tree, crate::Error> {
+            if pieces.len() == 1 {
                 if cancelled() {
                     return Err(crate::Error::Cancelled);
                 }
-                tree = Self::join(
-                    tree,
-                    Self::leaf(Piece {
-                        len,
-                        origin: Some(OriginSpan {
-                            source: source.clone(),
-                            raw: start..end,
-                            logical_len: len,
-                        }),
+                let raw = boundary(source, pieces.start)..boundary(source, pieces.end);
+                let crlf =
+                    memchr::memmem::find_iter(&source.as_bytes()[raw.clone()], b"\r\n").count();
+                let len = raw.len() - crlf;
+                return Ok(Tree::leaf(Piece {
+                    len,
+                    origin: Some(OriginSpan {
+                        source: source.clone(),
+                        raw,
+                        logical_len: len,
                     }),
-                );
-                start = end;
-                len = 0;
+                }));
             }
+            let mid = pieces.start + pieces.len() / 2;
+            let left = build(source, pieces.start..mid, cancelled)?;
+            let right = build(source, mid..pieces.end, cancelled)?;
+            Ok(Tree::branch(left, right))
         }
-        Ok(tree)
+        build(&source, 0..source.len().div_ceil(PIECE), cancelled)
     }
     pub(crate) fn replace(&self, range: Range<usize>, inserted: usize) -> Self {
         let (left, tail) = self.split(range.start);

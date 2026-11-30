@@ -200,12 +200,50 @@ pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
     get(surface, id).map(|w| w.hwnd)
 }
 
+pub(crate) fn drop_hwnd(surface: &Surface, id: NodeId) -> Option<HWND> {
+    get(surface, id)
+        .filter(|window| !window.closed.get() && !window.hidden.get())
+        .map(|window| window.hwnd)
+}
+
 pub(crate) fn has_transparent_composition(surface: &Surface, hwnd: HWND) -> bool {
     surface.windows.try_borrow().is_ok_and(|windows| {
         windows.iter().any(|window| {
             window.hwnd == hwnd && !window.closed.get() && window.composition.is_some()
         })
     })
+}
+
+/// Whether the application window owning this mounted node has a composed
+/// swap chain and DWM's tabbed-window backdrop. Call on the UI thread.
+pub fn node_has_mica_alt(id: NodeId) -> bool {
+    use windows::Win32::Graphics::Dwm::{
+        DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute,
+    };
+
+    let Some(surface) = crate::surface::task_surface() else {
+        return false;
+    };
+    let Some(view) = surface.view(id) else {
+        return false;
+    };
+    let Some(window) = get(&surface, window_of(&surface, &view)) else {
+        return false;
+    };
+    if window.closed.get() || window.composition.is_none() {
+        return false;
+    }
+    let mut kind = 0i32;
+    // SAFETY: this live window belongs to the UI thread and kind is a writable DWORD.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            window.hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            (&mut kind as *mut i32).cast(),
+            size_of::<i32>() as u32,
+        )
+    };
+    result.is_ok() && kind == DWMSBT_TABBEDWINDOW.0
 }
 
 /// Every native window the app currently has open on `surface`.
@@ -331,6 +369,7 @@ pub(crate) fn command(
             WindowRequest::Hide => {
                 // Asked before its first show: it opens hidden.
                 window.hidden.set(true);
+                crate::file_drop::window_closing(surface, id);
                 release_owner(&window);
                 // SAFETY: a plain call on the window, alive while listed.
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
@@ -340,6 +379,7 @@ pub(crate) fn command(
                 window.hidden.set(false);
                 hold_owner(&window);
                 crate::shell::request(hwnd, request);
+                crate::file_drop::sync(surface);
             }
             request => {
                 crate::shell::request(hwnd, request);
@@ -727,6 +767,7 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     if window.closed.replace(true) {
         return;
     }
+    crate::file_drop::window_closing(surface, id);
     release_children(surface, window.hwnd, true);
     release_owner(&window);
     // SAFETY: a plain call on the window, alive while listed.
@@ -1050,6 +1091,7 @@ pub(crate) fn close_all(surface: &Surface) {
 }
 
 fn destroy(surface: &Surface, window: &AppWindow) {
+    crate::file_drop::window_closing(surface, window.id);
     // The dialogs it showed go with it, answered as dismissed.
     crate::system::window_closing(surface, window.id);
     // Its views keep their trees, but the window that showed them is gone:

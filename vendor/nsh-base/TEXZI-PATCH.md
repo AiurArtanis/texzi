@@ -4,6 +4,9 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 
 ## Source editor
 
+- Wrapped source rows collect each logical line during the sequential Rope scan. Folded and unwrapped lines only consume their byte ranges. An optional `EditorTextAdvance` context lets the Windows workbench request the canvas engine's width without also laying out unused baselines and vertical extents. Both routes use identical font, grapheme, tab and subpixel rules.
+- Lines containing only independently breaking Han characters, basic punctuation and ASCII take scalar offsets directly. Any combining mark, variation selector or other character sends the whole line through the Unicode grapheme iterator.
+
 - Word movement and double-click selection use the shared `texzi-word` grapheme classification. Whole-word find uses the same CJK, kana, Hangul and Unicode 16 word runs. Language-specific editor word characters still extend the default classification.
 
 - `EditorDecoration::outline_color` adds a pointer-transparent stroke to each displayed row of an external range. The row captures its endpoints during normal grapheme and tab layout. A zero-width range draws a narrow marker at its own position.
@@ -41,6 +44,12 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 - A selection scroll request wakes the caret reveal even when the selection stays at the same document position. This lets Ctrl+Home return to the existing caret after scrolling away.
 
 ## Reproducing checks
+
+The Command search input also reports query focus and composition transitions.
+texzi uses these to scope the four Ctrl+K continuations to the initial search
+field. The underlying editor's ordinary input shortcuts and search navigation
+keep their own routing. The texzi Core regression is
+`spotlight_k_only_arms_while_the_initial_search_input_has_focus`.
 
 The workbench opts in to first-item focus when a controlled application menu opens. Its optional popup decoration sits behind the scrollable items for both levels, so the surrounding shadow stays visible while the item list remains clipped and usable at the window edges.
 

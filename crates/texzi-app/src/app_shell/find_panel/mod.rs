@@ -236,7 +236,7 @@ impl State {
         }
         Ok(())
     }
-    fn editing(&self) -> bool {
+    pub(super) fn editing(&self) -> bool {
         self.composing_query.get() || self.composing_replacement.get()
     }
     fn metric(&self, event: &str, count: u64) {

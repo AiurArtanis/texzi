@@ -68,6 +68,12 @@ pub use touch::EditorRect;
 
 use self::controller::Ed;
 
+/// An optional width-only measurement from the host's text engine. The
+/// source editor supplies the same canvas font and repeated grapheme that
+/// its default canvas measurement uses for subpixel advances.
+#[derive(Clone, Copy)]
+pub struct EditorTextAdvance(pub fn(&nsh_core::canvas::CanvasFont, &str) -> Points);
+
 /// A code editor: syntax highlighting, line numbers, several carets,
 /// folding, soft wrap, search and replace, diagnostics and decorations,
 /// with the keys of code editors. The text is controlled (`value` and

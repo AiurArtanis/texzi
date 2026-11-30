@@ -17,7 +17,7 @@ use nsh_core::{
     element::{Environment, Root, RustCall, RustOp, ToJs, input, view},
     file_dialog::{FileRequest, OpenDialog, OpenDialogKind},
     geometry::px,
-    keymap::{KeyBinding, KeyMatch, Keymap, Keystroke, When},
+    keymap::{KeyMatch, Keymap, Keystroke},
     platform::Os,
     prelude::*,
 };
@@ -37,7 +37,6 @@ struct Probe {
     focus_events: Cell<usize>,
     input_changes: Cell<usize>,
     input_text: RefCell<String>,
-    cancellations: Cell<usize>,
     answers: Cell<usize>,
     zen: Cell<bool>,
     zen_armed: Cell<bool>,
@@ -995,7 +994,6 @@ impl Probe {
             focus_events: Cell::new(0),
             input_changes: Cell::new(0),
             input_text: RefCell::new("保留输入框正文".into()),
-            cancellations: Cell::new(0),
             answers: Cell::new(0),
             zen: Cell::new(false),
             zen_armed: Cell::new(false),
@@ -1005,6 +1003,18 @@ impl Probe {
     }
 
     fn observe_zen(self: &Rc<Self>, shell: Rc<super::Shell>) {
+        // These fixtures mount only the focused editor, without the Spotlight
+        // overlay. Enter Zen by the real command and exercise Escape routing.
+        let enter = shell.clone();
+        on_key_with(
+            "f8",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: true,
+                ..Default::default()
+            },
+            move |_| enter.run("texzi.view.toggleZen"),
+        );
         let probe = self.clone();
         effect(move || {
             probe.zen.set(shell.zen.get());
@@ -1136,13 +1146,9 @@ fn bind_fixture_shortcuts(probe: Rc<Probe>) {
                 return;
             }
             let run = run.clone();
-            bind_chord_continuations(Rc::new(move |target| {
-                // Shell.run likewise moves service creation and its await to
-                // the long-lived shell owner before this prefix is disposed.
-                owner.run(|| match target {
-                    Some(id) => run.run(id),
-                    None => run.cancellations.set(run.cancellations.get() + 1),
-                });
+            bind_chord_continuations(Rc::new(move |id| {
+                // File requests outlive the continuation's temporary owner.
+                owner.run(|| run.run(id));
                 prefix.set(false);
             }));
         });
@@ -1345,7 +1351,7 @@ fn actual_shell_ctrl_o_fires_once_in_input_and_held_repeat_emits_no_second_open_
 }
 
 #[test]
-fn real_source_f3_and_shift_f3_route_once_to_shell_and_yield_to_pending_chords() {
+fn real_source_f3_and_shift_f3_route_once_to_shell_during_the_initial_shortcut_window() {
     let focused_editor = |install_shell| {
         Harness::with_root(
             install_shell,
@@ -1372,23 +1378,16 @@ fn real_source_f3_and_shift_f3_route_once_to_shell_and_yield_to_pending_chords()
         ["texzi.find.next", "texzi.find.previous"]
     );
 
-    for key in ["f3", "shift+f3"] {
-        assert!(fixture.press("ctrl+k", false).consumed());
-        assert!(fixture.press(key, false).consumed());
-    }
-    assert_eq!(fixture.probe.cancellations.get(), 2);
     assert!(fixture.press("ctrl+k", false).consumed());
-    assert!(fixture.press("s", false).consumed());
-    assert!(fixture.press("shift+f3", false).consumed());
     assert!(fixture.press("f3", false).consumed());
+    assert!(fixture.press("shift+f3", false).consumed());
     assert_eq!(
         fixture.probe.calls.borrow().as_slice(),
         [
             "texzi.find.next",
             "texzi.find.previous",
-            "texzi.file.saveAll",
-            "texzi.find.previous",
             "texzi.find.next",
+            "texzi.find.previous",
         ]
     );
 }
@@ -1731,8 +1730,7 @@ fn zen_double_escape_reaches_the_shell_with_a_focused_source_input() {
     // Keep the core's matching in text-focus mode throughout, as on Win32
     // before its fallback can blur the input. The old Auto binding misses it.
     assert_eq!(fixture.matched("escape", false), KeyMatch::None);
-    assert!(fixture.press("ctrl+k", false).consumed());
-    assert!(fixture.press("z", false).consumed());
+    assert!(fixture.press("f8", false).consumed());
     assert!(fixture.probe.zen.get());
     assert!(matches!(
         fixture.press("escape", false),
@@ -1760,8 +1758,7 @@ fn zen_double_escape_reaches_the_shell_with_a_focused_source_input() {
         assert_eq!(selections(), expected);
         let collapse = fixture.matched("escape", false);
         assert!(matches!(collapse, KeyMatch::Fire(_)));
-        assert!(fixture.press("ctrl+k", false).consumed());
-        assert!(fixture.press("z", false).consumed());
+        assert!(fixture.press("f8", false).consumed());
         assert_eq!(fixture.press("escape", false), collapse);
         assert!(fixture.probe.zen.get());
         assert!(!fixture.probe.zen_armed.get());
@@ -1778,8 +1775,7 @@ fn zen_double_escape_reaches_the_shell_with_a_focused_source_input() {
         assert!(!fixture.probe.zen.get());
     }
 
-    assert!(fixture.press("ctrl+k", false).consumed());
-    assert!(fixture.press("z", false).consumed());
+    assert!(fixture.press("f8", false).consumed());
     assert!(fixture.press("ctrl+f", false).consumed());
     assert_eq!(fixture.press("escape", false), KeyMatch::None);
     assert!(fixture.probe.zen.get());
@@ -1820,8 +1816,7 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
     let escape = fixture.press("escape", false);
     assert!(matches!(escape, KeyMatch::Fire(_)));
     assert!(!fixture.probe.zen_armed.get());
-    assert!(fixture.press("ctrl+k", false).consumed());
-    assert!(fixture.press("z", false).consumed());
+    assert!(fixture.press("f8", false).consumed());
     assert!(fixture.probe.zen.get());
 
     assert!(fixture.press("ctrl+a", false).consumed());
@@ -1891,8 +1886,7 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
     session.update_state(state.apply(transaction).unwrap());
     fixture.flush();
     assert!(session.state().selection().is_gap_cursor());
-    assert!(fixture.press("ctrl+k", false).consumed());
-    assert!(fixture.press("z", false).consumed());
+    assert!(fixture.press("f8", false).consumed());
     assert_eq!(fixture.press("escape", false), escape);
     assert!(fixture.probe.zen_armed.get());
     assert_eq!(fixture.press("escape", false), escape);
@@ -1904,8 +1898,7 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
 fn native_format_popup_breaks_the_zen_escape_sequence() {
     let mut fixture = Harness::with_root(false, Root::new::<FocusedRichZenFixture>(|| ()));
     fixture.focus_window();
-    assert!(fixture.press("ctrl+k", false).consumed());
-    assert!(fixture.press("z", false).consumed());
+    assert!(fixture.press("f8", false).consumed());
     let escape = fixture.press("escape", false);
     assert!(fixture.probe.zen_armed.get());
 
@@ -1938,97 +1931,242 @@ fn native_format_popup_breaks_the_zen_escape_sequence() {
 }
 
 #[test]
-fn repeated_chord_prefix_reaches_the_prefix_handler_and_preserves_save_all() {
-    let mut fixture = Harness::new(true);
-    let prefix = fixture.press("ctrl+k", false);
-    assert!(matches!(prefix, KeyMatch::Fire(_)));
-    assert_eq!(fixture.press("ctrl+k", false), prefix);
-    assert!(fixture.press("s", false).consumed());
-    assert_eq!(fixture.probe.cancellations.get(), 0);
+fn spotlight_continuations_reserve_only_the_four_modified_strokes() {
+    assert!(CHORDS.contains(&("mod+z", "texzi.view.toggleZen")));
+    let (mut fixture, document, root_open) = Harness::rich(true);
+    let before = fixture.rich_audit(&document);
+    assert!(fixture.press("ctrl+k", false).consumed());
+    for bare in ["z", "f", "s"] {
+        assert!(!fixture.press(bare, false).consumed(), "{bare}");
+    }
+    assert_eq!(fixture.press("ctrl+z", true), KeyMatch::Held);
+    assert!(fixture.press("ctrl+z", false).consumed());
     assert_eq!(
         fixture.probe.calls.borrow().as_slice(),
-        ["texzi.file.saveAll"],
+        ["texzi.view.toggleZen"],
     );
-
-    assert_eq!(fixture.press("ctrl+k", false), prefix);
-    assert!(fixture.press("s", false).consumed());
-    assert_eq!(
-        fixture.probe.calls.borrow().as_slice(),
-        ["texzi.file.saveAll", "texzi.file.saveAll"],
-    );
-
-    assert_eq!(fixture.press("ctrl+k", false), prefix);
-    assert!(fixture.press("ctrl+s", false).consumed());
-    assert_eq!(fixture.probe.cancellations.get(), 1);
-    assert_eq!(fixture.probe.calls.borrow().len(), 2);
-    assert_eq!(fixture.probe.input_changes.get(), 0);
+    assert_eq!(fixture.matched("ctrl+o", false), root_open);
+    assert_eq!(fixture.rich_audit(&document), before);
 }
 
 #[test]
-fn production_plain_chord_continuations_fire_in_input_and_rich_and_cleanup_without_typing() {
-    // API-level negative control for the old default-When binding. This is not
-    // a claim that the old Windows executable was driven by this test.
-    let z = Keystroke::parse_with("z", false).unwrap();
-    let old_auto = KeyBinding::new(70_001, z, When::Auto, false);
-    assert!(!old_auto.in_text);
+fn spotlight_k_only_arms_while_the_initial_search_input_has_focus() {
+    let size = Size::new(px(960.0), px(640.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    let mut environment = Environment::default();
+    environment.os = Os::Windows;
+    environment.window = size;
+    core.set_environment(environment);
+    core.mount_root(&Root::new::<SpotlightSettingsFixture>(|| ()));
+
+    let mut keys = None;
+    let mut labels = std::collections::BTreeMap::new();
+    let mut drain = |core: &mut Core<ApproxTextEngine>| {
+        for _ in 0..5 {
+            core.run_component_tasks();
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::Keymap(map) => keys = Some(map),
+                        MountItem::ViewProps { id, props } => {
+                            if let Some(label) = props.accessibility.label {
+                                labels.insert(id, label.to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        labels.retain(|id, _| core.measure(*id).is_some());
+        (keys.clone().unwrap(), labels.clone())
+    };
+    let lookup = |keys: &Keymap, name: &str| {
+        keys.find(Keystroke::parse_with(name, false).unwrap(), true, false)
+    };
+    let key = |core: &mut Core<ApproxTextEngine>, keys: &Keymap, name: &str| {
+        let binding = lookup(keys, name).fired().expect(name);
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64)),
+        ));
+    };
+    let (keys, labels) = drain(&mut core);
+    let anchor = labels
+        .iter()
+        .find(|(_, name)| *name == super::SPOTLIGHT_LABEL)
+        .map(|(id, _)| *id)
+        .unwrap();
+    let open_file = lookup(&keys, "ctrl+o");
+    key(&mut core, &keys, "ctrl+k");
+    let (keys, labels) = drain(&mut core);
+    let input = labels
+        .iter()
+        .find(|(id, name)| **id != anchor && *name == super::SPOTLIGHT_LABEL)
+        .map(|(id, _)| *id)
+        .expect("Ctrl+K mounts Spotlight");
     assert_eq!(
-        Keymap::new(vec![old_auto]).find(z, true, false),
-        KeyMatch::None,
+        lookup(&keys, "ctrl+o"),
+        open_file,
+        "no continuation before input focus"
     );
-    assert!(CHORDS.contains(&("z", "texzi.view.toggleZen")));
-    assert!(!CHORDS.iter().any(|(stroke, _)| *stroke == "q"));
-
-    for rich in [false, true] {
-        let (mut fixture, document, root_open) = if rich {
-            let (fixture, document, root_open) = Harness::rich(true);
-            (fixture, Some(document), root_open)
-        } else {
-            let fixture = Harness::new(true);
-            let root_open = fixture.matched("ctrl+o", false);
-            (fixture, None, root_open)
-        };
-        let before = document
-            .as_ref()
-            .map(|document| fixture.rich_audit(document));
-        let input_before = fixture.probe.input_text.borrow().clone();
-        assert_eq!(fixture.matched("ctrl+o", false), root_open);
-
-        assert!(matches!(fixture.press("ctrl+k", false), KeyMatch::Fire(_)));
-        assert_eq!(fixture.matched("z", true), KeyMatch::Held);
-        let known = fixture.press("z", false);
-        assert!(matches!(known, KeyMatch::Fire(_)), "rich={rich}: {known:?}");
-        assert!(known.consumed());
-        assert_eq!(
-            fixture.probe.calls.borrow().as_slice(),
-            ["texzi.view.toggleZen"],
-        );
-        assert_eq!(fixture.probe.cancellations.get(), 0);
-        assert_eq!(fixture.matched("ctrl+o", false), root_open);
-        assert!(matches!(fixture.matched("z", false), KeyMatch::Notify(_)));
-        if let Some(document) = document.as_ref() {
-            assert_eq!(fixture.rich_audit(document), *before.as_ref().unwrap());
-        }
-
-        assert!(matches!(fixture.press("ctrl+k", false), KeyMatch::Fire(_)));
-        let unknown = fixture.press("q", false);
-        assert!(
-            matches!(unknown, KeyMatch::Fire(_)),
-            "rich={rich}: {unknown:?}",
-        );
-        assert!(unknown.consumed());
-        assert_eq!(fixture.probe.cancellations.get(), 1);
-        assert_eq!(
-            fixture.probe.calls.borrow().as_slice(),
-            ["texzi.view.toggleZen"],
-            "the unknown continuation must only cancel",
-        );
-        assert_eq!(fixture.matched("ctrl+o", false), root_open);
-        assert!(matches!(fixture.matched("q", false), KeyMatch::Notify(_)));
-        assert!(fixture.requests.is_empty());
-        assert_eq!(fixture.probe.input_changes.get(), 0);
-        assert_eq!(*fixture.probe.input_text.borrow(), input_before);
-        if let Some(document) = document.as_ref() {
-            assert_eq!(fixture.rich_audit(document), *before.as_ref().unwrap());
-        }
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    let (keys, _) = drain(&mut core);
+    assert_ne!(lookup(&keys, "ctrl+o"), open_file);
+    for bare in ["z", "f", "s"] {
+        assert!(!lookup(&keys, bare).consumed());
     }
+    assert!(core.component_event(
+        input,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: "z".into(),
+            count: 1
+        }
+    ));
+    let (keys, _) = drain(&mut core);
+    assert_eq!(lookup(&keys, "ctrl+o"), open_file, "typing disarms");
+
+    key(&mut core, &keys, "ctrl+k");
+    let (keys, _) = drain(&mut core);
+    assert_ne!(lookup(&keys, "ctrl+o"), open_file);
+    assert!(core.component_event(
+        input,
+        EventKind::CompositionChange,
+        &EventPayload::Map(vec![
+            ("composing", PayloadValue::Bool(true)),
+            ("text", PayloadValue::Str("n".into())),
+        ])
+    ));
+    let (keys, _) = drain(&mut core);
+    assert_eq!(lookup(&keys, "ctrl+o"), open_file, "IME disarms");
+    assert!(core.component_event(
+        input,
+        EventKind::CompositionChange,
+        &EventPayload::Map(vec![
+            ("composing", PayloadValue::Bool(false)),
+            ("text", PayloadValue::Str(String::new())),
+        ])
+    ));
+    let (keys, _) = drain(&mut core);
+    key(&mut core, &keys, "ctrl+k");
+    let (keys, _) = drain(&mut core);
+    assert_ne!(lookup(&keys, "ctrl+o"), open_file);
+    assert!(core.component_event(input, EventKind::Blur, &EventPayload::None));
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    let (keys, _) = drain(&mut core);
+    assert_eq!(
+        lookup(&keys, "ctrl+o"),
+        open_file,
+        "refocus leaves it disarmed"
+    );
+
+    key(&mut core, &keys, "ctrl+k");
+    let (keys, _) = drain(&mut core);
+    assert_ne!(lookup(&keys, "ctrl+o"), open_file);
+    key(&mut core, &keys, "tab");
+    let (keys, _) = drain(&mut core);
+    assert_eq!(lookup(&keys, "ctrl+o"), open_file, "changing scope disarms");
+
+    key(&mut core, &keys, "ctrl+p");
+    let (keys, _) = drain(&mut core);
+    assert_eq!(
+        lookup(&keys, "ctrl+o"),
+        open_file,
+        "Ctrl+P opens without arming"
+    );
+    assert!(core.component_event(
+        input,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: "keep this query until Escape".into(),
+            count: 1,
+        },
+    ));
+    let (keys, _) = drain(&mut core);
+    key(&mut core, &keys, "escape");
+    let (keys, _) = drain(&mut core);
+    assert!(
+        core.measure(input).is_none(),
+        "the first Escape closes Spotlight"
+    );
+
+    key(&mut core, &keys, "ctrl+,");
+    let (keys, labels) = drain(&mut core);
+    assert!(labels.values().any(|label| label == "搜索设置"));
+    assert!(labels.values().any(|label| label == "重置主题"));
+
+    let composition = |core: &mut Core<ApproxTextEngine>, input, active| {
+        assert!(core.component_event(
+            input,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(active)),
+                (
+                    "text",
+                    PayloadValue::Str(if active { "ni".into() } else { String::new() })
+                ),
+            ]),
+        ));
+    };
+    key(&mut core, &keys, "ctrl+w");
+    let (keys, _) = drain(&mut core);
+    key(&mut core, &keys, "ctrl+h");
+    let (mut keys, labels) = drain(&mut core);
+    for label in ["查找文字", "替换为"] {
+        let field = labels
+            .iter()
+            .find(|(_, name)| *name == label)
+            .map(|(id, _)| *id)
+            .unwrap();
+        composition(&mut core, field, true);
+        (keys, _) = drain(&mut core);
+        for shortcut in ["ctrl+k", "ctrl+p", "ctrl+,"] {
+            key(&mut core, &keys, shortcut);
+            let (current_keys, current_labels) = drain(&mut core);
+            keys = current_keys;
+            assert!(
+                current_labels.contains_key(&field),
+                "{label} survived {shortcut}"
+            );
+            assert!(!current_labels.values().any(|name| name == "搜索设置"));
+        }
+        composition(&mut core, field, false);
+        (keys, _) = drain(&mut core);
+    }
+
+    key(&mut core, &keys, "f1");
+    let (_, labels) = drain(&mut core);
+    let command = labels
+        .iter()
+        .find(|(_, name)| *name == "搜索命令")
+        .map(|(id, _)| *id)
+        .unwrap();
+    assert!(core.component_event(command, EventKind::Focus, &EventPayload::None));
+    composition(&mut core, command, true);
+    let (keys, _) = drain(&mut core);
+    assert!(
+        !lookup(&keys, "enter").consumed(),
+        "unscoped command preedit owns Enter"
+    );
+    assert!(core.measure(command).is_some());
+    composition(&mut core, command, false);
+    assert!(core.component_event(
+        command,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: "外观主题设置".into(),
+            count: 1,
+        }
+    ));
+    let (keys, _) = drain(&mut core);
+    key(&mut core, &keys, "enter");
+    let (_, labels) = drain(&mut core);
+    assert!(labels.values().any(|label| label == "重置主题"));
 }

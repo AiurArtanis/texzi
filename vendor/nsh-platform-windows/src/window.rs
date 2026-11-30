@@ -3001,6 +3001,97 @@ mod tests {
     }
 
     #[test]
+    fn a_held_one_shot_undo_key_cannot_undo_after_the_binding_disappears() {
+        use nsh_core::{
+            MountItem, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = crate::geom::rect(0.0, 0.0, 200.0, 150.0);
+        let hwnd = create(&surface, "NSH held shortcut test", (200, 150), None, false).unwrap();
+        for (id, y) in [(2, 0.0), (3, 52.0)] {
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id,
+                        frame: crate::geom::rect(0.0, y, 180.0, 42.0),
+                    },
+                    MountItem::Input {
+                        id,
+                        config: Box::default(),
+                    },
+                ],
+            );
+        }
+        let editor = surface.view(2).unwrap();
+        let popup = surface.view(3).unwrap();
+        crate::text_input::focus(&editor);
+        crate::text_input::insert_text(&editor, "unsaved change");
+        assert_eq!(
+            crate::text_input::current_text(&editor).as_deref(),
+            Some("unsaved change")
+        );
+        crate::text_input::focus(&popup);
+        let binding = KeyBinding::new(
+            1,
+            Keystroke::parse_with("ctrl+z", false).unwrap(),
+            When::Always,
+            false,
+        );
+        crate::keymap::set(&surface, std::sync::Arc::new(Keymap::new(vec![binding])));
+        let mut event = KeyEvent {
+            vk: 0x5a,
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+        };
+        assert!(crate::input::key(&surface, event));
+
+        // The continuation closed the popup and returned to the editor.
+        crate::keymap::set(&surface, std::sync::Arc::new(Keymap::new(vec![])));
+        crate::text_input::focus(&editor);
+        event.repeat = true;
+        assert!(crate::input::key(&surface, event));
+        assert_eq!(
+            crate::text_input::current_text(&editor).as_deref(),
+            Some("unsaved change")
+        );
+
+        event.down = false;
+        event.repeat = false;
+        crate::input::key(&surface, event);
+        event.down = true;
+        assert!(crate::input::key(&surface, event));
+        assert_eq!(
+            crate::text_input::current_text(&editor).as_deref(),
+            Some("")
+        );
+        // SAFETY: the test's own window.
+        unsafe { DestroyWindow(hwnd).unwrap() };
+        drop((editor, popup, surface));
+        crate::decor::probe::release_test_resources();
+        crate::gfx::lost();
+    }
+
+    #[test]
     fn a_paint_asked_for_while_drawing_comes() {
         if crate::gfx::get().is_err() {
             return;

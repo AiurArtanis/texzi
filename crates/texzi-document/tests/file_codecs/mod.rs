@@ -51,6 +51,35 @@ fn cancellable_import_preserves_codec_and_crlf_at_chunk_boundaries() {
 }
 
 #[test]
+fn imported_pieces_preserve_source_across_crlf_and_multibyte_boundaries() {
+    let mut raw = "x".repeat(1023);
+    raw.push_str("\r\n");
+    raw.push_str(&"y".repeat(2047 - raw.len()));
+    raw.push_str("𠀀\r甲\n丙\u{2028}丁");
+    raw.push_str(&"z".repeat(4095 - raw.len()));
+    raw.push_str("\r\n");
+    let source: Arc<str> = raw.into();
+    let mut store = Store::new(HistoryBudget::default());
+    let doc = store
+        .open_decoded_cancellable(source.clone(), format(Encoding::Utf8, false), || false)
+        .unwrap();
+    let mut raw_end = 0;
+    for (logical, span) in doc.body.origins() {
+        let span = span.unwrap();
+        assert!(Arc::ptr_eq(&span.source, &source));
+        assert_eq!(span.raw.start, raw_end);
+        raw_end = span.raw.end;
+        let piece = &source[span.raw.clone()];
+        assert_eq!(
+            doc.body.source().byte_slice(logical).to_string(),
+            piece.replace("\r\n", "\n").replace('\r', "\n")
+        );
+    }
+    assert_eq!(raw_end, source.len());
+    assert_eq!(doc.body.to_utf8(), source.as_bytes());
+}
+
+#[test]
 fn cancellation_stops_decode_and_model_build_before_registration() {
     use std::cell::Cell;
     let format = format(Encoding::Utf8, false);

@@ -99,6 +99,463 @@ fn assert_primary(source: &NativeView, original: &ExternalSelections) {
     );
 }
 
+fn feedback_table_sizes(doc: &nsh_base::rich_editor::model::Node) -> Vec<Vec<usize>> {
+    let mut sizes = Vec::new();
+    doc.descendants(&mut |node, _, _, _| {
+        if node.ty().name() == "table" {
+            sizes.push(node.content().iter().map(|row| row.child_count()).collect());
+        }
+        true
+    });
+    sizes
+}
+
+#[test]
+fn feedback_table_edit_explicit_empty_cell_with_short_sibling_row() {
+    runtime(|| {
+        let raw = "\u{feff}| A | B | C |\r\n| --- | --- | --- |\n| apple |  | tail |\r\n| short |\n\nAdjacent paragraph.\r\n";
+        let source = NativeView::fixture(raw);
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich.clone());
+        let before = body(&source);
+        let logical = source.snapshot().unwrap().rope.to_string();
+        let at = logical.find("|  | tail").unwrap() + 2;
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(
+            feedback_table_sizes(gate.session().state().doc()),
+            [vec![3, 3, 3]]
+        );
+        let projection = Projection::parse(gate.session().state().schema(), logical).unwrap();
+        let inside = projection
+            .rich_position(at)
+            .expect("explicit cell before short row");
+        select_rich(&gate, at, at);
+        assert_eq!(gate.session().state().selection().head(), inside);
+        gate.to_source();
+        assert_eq!(source.snapshot().unwrap().selections.ranges, [(at, at)]);
+        gate.source_mounted();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let mut edit = gate.session().state().tr();
+        edit.insert_text("Q", None, None);
+        gate.session().dispatch(edit).unwrap();
+        assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+        assert_eq!(
+            body(&source).bytes,
+            raw.replacen("|  | tail", "| Q | tail", 1).as_bytes()
+        );
+        assert_eq!(body(&rich).eols, before.eols);
+        gate.shell_history(true).unwrap();
+        assert_eq!(body(&source).bytes, before.bytes);
+        assert_eq!(body(&source).eols, before.eols);
+        assert_eq!(body(&source).origins, before.origins);
+    });
+}
+
+#[test]
+fn feedback_table_implicit_cell_materializes_minimal_separators_and_saves_one_undo() {
+    use std::{fs, time::SystemTime};
+
+    runtime(|| {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("texzi-table-short-{}-{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("short.md");
+        let raw = "\u{feff}| A | B | C |\r\n| --- | --- | --- |\n| apple | middle | tail |\r\n| short | \t\n\nNeighbor.\r\n";
+        fs::write(&path, raw).unwrap();
+        let io = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let source = NativeView::open_file(&path).unwrap();
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich.clone());
+        let before = body(&source);
+        let logical = source.snapshot().unwrap().rope.to_string();
+        let row_end = logical.find("| short |").unwrap() + "| short |".len();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(
+            feedback_table_sizes(gate.session().state().doc()),
+            [vec![3, 3, 3]]
+        );
+        let select_missing = || {
+            let session = gate.session();
+            let state = session.state();
+            let mut positions = Vec::new();
+            state.doc().descendants(&mut |node, at, parent, _| {
+                if node.ty().name() == "paragraph"
+                    && node.content().size() == 0
+                    && parent.is_some_and(|parent| parent.ty().name() == "tableCell")
+                {
+                    positions.push(at + 1);
+                }
+                true
+            });
+            assert_eq!(positions.len(), 2);
+            let omitted = positions[1];
+            let projection = Projection::parse(state.schema(), logical.clone()).unwrap();
+            assert!(projection.source_position(omitted).is_none());
+            let mut selection = state.tr();
+            selection.set_selection(TextSelection::create(state.doc(), omitted, None));
+            session.dispatch(selection).unwrap();
+            assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+            assert_eq!(session.state().selection().head(), omitted);
+            assert_eq!(
+                rich.snapshot().unwrap().selections.ranges,
+                [(row_end, row_end)]
+            );
+            omitted
+        };
+        let omitted = select_missing();
+        assert_eq!(body(&source), before);
+        gate.to_source();
+        assert_eq!(
+            source.snapshot().unwrap().selections.ranges,
+            [(row_end, row_end)]
+        );
+        gate.source_mounted();
+        // Moving away and back creates a new Source view epoch even when the
+        // final source byte is the same. An old virtual cell must not revive.
+        for at in [row_end - 2, row_end] {
+            let snapshot = source.snapshot().unwrap();
+            source
+                .select(
+                    snapshot.revision,
+                    snapshot.view_epoch,
+                    ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(at, at)],
+                    },
+                )
+                .unwrap();
+        }
+        gate.to_rich();
+        assert_ne!(gate.session().state().selection().head(), omitted);
+        select_missing();
+        gate.to_source();
+        gate.source_mounted();
+        gate.to_rich();
+        assert_eq!(
+            gate.session().state().selection().head(),
+            omitted,
+            "an unchanged source roundtrip returns to the same projected column"
+        );
+        let mut edit = gate.session().state().tr();
+        edit.insert_text("Q|R", None, None);
+        gate.session().dispatch(edit).unwrap();
+        assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+        let expected = raw.replacen("| short |", "| short |  | Q\\|R |", 1);
+        // NativeView's disk import stores the BOM in the encoding profile.
+        // The actual writes below still compare the complete encoded bytes.
+        let logical_expected = expected.strip_prefix('\u{feff}').unwrap();
+        assert_eq!(body(&source).bytes, logical_expected.as_bytes());
+        assert_eq!(body(&source).profile, before.profile);
+        assert_eq!(body(&source).eols, before.eols);
+        assert_eq!(body(&source).history, (1, 0));
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+        io.block_on(source.save_file(path.clone(), true, false))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+        assert!(!body(&source).dirty);
+
+        let reopened = NativeView::open_file(&path).unwrap();
+        let reopened_gate = ModeGate::new(reopened.clone(), reopened.sibling().unwrap());
+        reopened_gate.to_rich();
+        assert!(reopened_gate.rich_mode.get());
+        let reopened_state = reopened_gate.session().state();
+        assert_eq!(feedback_table_sizes(reopened_state.doc()), [vec![3, 3, 3]]);
+        assert_eq!(
+            reopened_state
+                .doc()
+                .child(0)
+                .child(2)
+                .child(2)
+                .text_content(),
+            "Q|R"
+        );
+        gate.shell_history(true).unwrap();
+        assert_eq!(body(&source).history, (0, 1));
+        assert_eq!(body(&source).bytes, before.bytes);
+        assert_eq!(body(&source).origins, before.origins);
+        io.block_on(source.save_file(path.clone(), true, false))
+            .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+        assert!(!body(&source).dirty);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    });
+}
+
+#[test]
+fn feedback_table_without_edge_pipes_keeps_its_explicit_empty_interior_cell() {
+    runtime(|| {
+        let raw = "A | B | C\r\n--- | --- | ---\nleft |  | right\r\n\r\nFence stays here.\n";
+        let source = NativeView::fixture(raw);
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich);
+        let logical = source.snapshot().unwrap().rope.to_string();
+        let at = logical.find("|  | right").unwrap() + 2;
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(
+            feedback_table_sizes(gate.session().state().doc()),
+            [vec![3, 3]]
+        );
+        select_rich(&gate, at, at);
+        let mut edit = gate.session().state().tr();
+        edit.insert_text("Q", None, None);
+        gate.session().dispatch(edit).unwrap();
+        let expected = raw.replacen("|  | right", "| Q | right", 1);
+        assert_eq!(body(&source).bytes, expected.as_bytes());
+        let reopened = Projection::parse(gate.session().state().schema(), expected).unwrap();
+        assert_eq!(feedback_table_sizes(&reopened.doc), [vec![3, 3]]);
+    });
+}
+
+#[test]
+fn feedback_table_inline_syntax_does_not_hide_neighbor_cells_or_prevent_their_edit() {
+    runtime(|| {
+        for inline in ["one<br />two", "$x^2$", "[^note]"] {
+            let raw = format!(
+                "| Label | Value |\r\n| :--- | ---: |\n| {inline} | editable |\r\n\n[^note]: Retained note.\n\n<keep>outside</keep>\r\n"
+            );
+            let source = NativeView::fixture(&raw);
+            let rich = source.sibling().unwrap();
+            let gate = ModeGate::new(source.clone(), rich);
+            let before = body(&source);
+            let logical = source.snapshot().unwrap().rope.to_string();
+            let at = logical.find("editable").unwrap();
+            gate.to_rich();
+            assert!(gate.rich_mode.get(), "{}", gate.status.get());
+            assert_eq!(
+                feedback_table_sizes(gate.session().state().doc()),
+                [vec![2, 2]],
+                "{inline}"
+            );
+            select_rich(&gate, at, at);
+            let mut edit = gate.session().state().tr();
+            edit.insert_text("Q", None, None);
+            gate.session().dispatch(edit).unwrap();
+            assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+            assert_eq!(
+                body(&source).bytes,
+                raw.replacen("editable", "Qeditable", 1).as_bytes()
+            );
+            gate.shell_history(true).unwrap();
+            assert_eq!(body(&source).bytes, before.bytes);
+            assert_eq!(body(&source).eols, before.eols);
+        }
+    });
+}
+
+#[test]
+fn feedback_table_inline_reference_label_remains_a_table_with_original_link_bytes() {
+    runtime(|| {
+        let raw = "| Label | Value |\r\n| --- | --- |\n| [x<br>y][ref] | editable |\r\n\n[ref]: https://example.invalid/item\n";
+        let source = NativeView::fixture(raw);
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        let at = source
+            .snapshot()
+            .unwrap()
+            .rope
+            .to_string()
+            .find("editable")
+            .unwrap();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let session = gate.session();
+        let state = session.state();
+        assert_eq!(feedback_table_sizes(state.doc()), [vec![2, 2]]);
+        let mut found = false;
+        state.doc().descendants(&mut |node, _, _, _| {
+            if node.ty().name() == "tableInlineSource" {
+                assert_eq!(
+                    node.attrs()
+                        .get("source")
+                        .and_then(serde_json::Value::as_str),
+                    Some("<br>")
+                );
+                assert!(node.marks().iter().any(|mark| mark.ty.name() == "link"));
+                found = true;
+            }
+            true
+        });
+        assert!(found);
+        select_rich(&gate, at, at);
+        let mut edit = session.state().tr();
+        edit.insert_text("Q", None, None);
+        session.dispatch(edit).unwrap();
+        assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+        assert_eq!(
+            body(&source).bytes,
+            raw.replacen("editable", "Qeditable", 1).as_bytes()
+        );
+    });
+}
+
+#[test]
+fn feedback_table_inline_source_keeps_literal_stars_at_the_original_punctuation_boundary() {
+    runtime(|| {
+        let raw = "| A | B |\r\n| --- | --- |\n| a*<br>*b | beside |\r\n";
+        let source = NativeView::fixture(raw);
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        let logical = source.snapshot().unwrap().rope.to_string();
+        let at = logical.find("*b").unwrap() + 1;
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let session = gate.session();
+        let state = session.state();
+        let paragraph = state.doc().child(0).child(1).child(0).child(0);
+        assert_eq!(paragraph.child_count(), 3);
+        assert_eq!(paragraph.child(0).text(), Some("a*"));
+        assert_eq!(paragraph.child(1).ty().name(), "tableInlineSource");
+        assert_eq!(paragraph.child(2).text(), Some("*b"));
+        assert!(
+            paragraph
+                .content()
+                .iter()
+                .all(|node| node.marks().is_empty())
+        );
+        select_rich(&gate, at, at);
+        let mut edit = session.state().tr();
+        edit.insert_text("Q", None, None);
+        session.dispatch(edit).unwrap();
+        assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+        assert_eq!(body(&source).bytes, raw.replacen("*b", "*Qb", 1).as_bytes());
+    });
+}
+
+#[test]
+fn feedback_table_inline_clipboard_replays_the_same_cell_content_and_source_atoms() {
+    use nsh_base::rich_editor::{
+        formats::{DomParser, DomSerializer, ParseOptions},
+        model::Slice,
+    };
+    runtime(|| {
+        let raw = "| A | B |\r\n| --- | --- |\n| one<br>two $x^2$ | editable |\r\n\nNeighbor.\n";
+        let source = NativeView::fixture(raw);
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let state = gate.session().state();
+        let paragraph = state.doc().child(0).child(1).child(0).child(0);
+        let html =
+            DomSerializer::from_schema(state.schema()).serialize_fragment(paragraph.content());
+        assert!(
+            !html.contains("<br>"),
+            "the raw token is never emitted as HTML"
+        );
+        let parsed =
+            DomParser::from_schema(state.schema()).parse_slice(&html, &ParseOptions::default());
+        assert_eq!(&parsed.content, paragraph.content());
+
+        let at = source
+            .snapshot()
+            .unwrap()
+            .rope
+            .to_string()
+            .find("editable")
+            .unwrap();
+        select_rich(&gate, at, at + "editable".len());
+        let session = gate.session();
+        let state = session.state();
+        let mut paste = state.tr();
+        paste
+            .replace(
+                state.selection().from(),
+                state.selection().to(),
+                Slice::new(parsed.content, 0, 0),
+            )
+            .unwrap();
+        session.dispatch(paste).unwrap();
+        assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+        assert_eq!(
+            body(&source).bytes,
+            raw.replacen("editable", "one<br>two $x^2$", 1).as_bytes()
+        );
+        assert_eq!(feedback_table_sizes(session.state().doc()), [vec![2, 2]]);
+        gate.shell_history(true).unwrap();
+        assert_eq!(body(&source).bytes, raw.as_bytes());
+    });
+}
+
+#[test]
+fn feedback_nested_table_explicit_empty_cell_reuses_its_own_physical_row() {
+    runtime(|| {
+        let raw =
+            "Before.\r\n\r\n> | X | Y | Z |\n> | --- | --- | --- |\r\n> | a |  | c |\n\nAfter.\r\n";
+        let source = NativeView::fixture(raw);
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        let at = source
+            .snapshot()
+            .unwrap()
+            .rope
+            .to_string()
+            .find("|  | c")
+            .unwrap()
+            + 2;
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(
+            feedback_table_sizes(gate.session().state().doc()),
+            [vec![3, 3]]
+        );
+        select_rich(&gate, at, at);
+        gate.to_source();
+        assert_eq!(source.snapshot().unwrap().selections.ranges, [(at, at)]);
+        gate.source_mounted();
+        gate.to_rich();
+        let session = gate.session();
+        let mut edit = session.state().tr();
+        edit.insert_text("Q", None, None);
+        session.dispatch(edit).unwrap();
+        assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+        assert_eq!(
+            body(&source).bytes,
+            raw.replacen("|  | c", "| Q | c", 1).as_bytes()
+        );
+        gate.shell_history(true).unwrap();
+        assert_eq!(body(&source).bytes, raw.as_bytes());
+    });
+}
+
+#[test]
+fn feedback_nested_table_preserves_visible_text_and_source_position() {
+    runtime(|| {
+        let raw = "Before.\r\n\n>   | A | B |\n>   | --- | --- |\r\n>   | in quote | editable |\n\nAfter.\n";
+        let source = NativeView::fixture(raw);
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich);
+        let at = source
+            .snapshot()
+            .unwrap()
+            .rope
+            .to_string()
+            .find("editable")
+            .unwrap();
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(
+            feedback_table_sizes(gate.session().state().doc()),
+            [vec![2, 2]]
+        );
+        select_rich(&gate, at, at);
+        let mut edit = gate.session().state().tr();
+        edit.insert_text("Q", None, None);
+        gate.session().dispatch(edit).unwrap();
+        assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+        assert_eq!(
+            body(&source).bytes,
+            raw.replacen("editable", "Qeditable", 1).as_bytes()
+        );
+    });
+}
+
 #[test]
 fn yaml_frontmatter_uses_one_protected_card_and_edits_the_real_source() {
     use crate::rich_projection::{FRONTMATTER_NODE, FrontmatterValue};

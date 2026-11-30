@@ -1968,6 +1968,10 @@ pub(crate) fn drawn_font(family: SharedString, size: Points, line_height: Points
 /// The width of a string in `font`, by the platform's text engine.
 fn measurer(font: &Font) -> Rc<dyn Fn(&str) -> Points> {
     let css = font.css();
+    if let Some(super::EditorTextAdvance(measure)) = use_context() {
+        let font = nsh_core::canvas::CanvasFont::parse(&css).unwrap_or_default();
+        return Rc::new(move |text| subpixel_width(text, |text| measure(&font, text)));
+    }
     Rc::new(move |text: &str| text_width(&css, text))
 }
 
@@ -1979,10 +1983,14 @@ const COPIES: usize = 64;
 /// alone is up to a point wider than it draws, and a row of them drifts
 /// right of the text. A short text is measured as `COPIES` copies of it.
 pub(crate) fn text_width(css: &str, text: &str) -> Points {
+    subpixel_width(text, |text| measure_text(css, text))
+}
+
+fn subpixel_width(text: &str, measure: impl FnOnce(&str) -> Points) -> Points {
     if text.is_empty() || text.len() > 8 {
-        return measure_text(css, text);
+        return measure(text);
     }
-    measure_text(css, &text.repeat(COPIES)) / COPIES as f32
+    measure(&text.repeat(COPIES)) / COPIES as f32
 }
 
 /// The app's fold range as the editor's lines.

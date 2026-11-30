@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 use texzi_document::files::{
-    Encoding,
+    BYTE_PREVIEW_BYTES, BytePreview, Encoding, is_binary_text,
     paged::{Calibration, FileSource, LinePage, LinePosition, LineReadError, PagedFile, Position},
 };
 
@@ -28,6 +28,7 @@ enum ImportState {
     Cancelling,
     Cancelled,
     LineLimit,
+    BytePreview,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +192,7 @@ pub(super) struct LargeFile {
     pub(super) restored_draft: Signal<Option<session_recovery::Draft>>,
     reader: RefCell<Option<Arc<PagedFile>>>,
     page: Signal<Option<Rc<VisiblePage>>>,
+    byte_preview: Signal<Option<Rc<BytePreview>>>,
     message: Signal<InspectorMessage>,
     reading: Signal<bool>,
     import_state: Signal<ImportState>,
@@ -201,6 +203,13 @@ pub(super) struct LargeFile {
 
 impl LargeFile {
     pub(super) fn visible_byte_position(&self) -> Option<String> {
+        if let Some(preview) = self.byte_preview.get() {
+            return Some(byte_range_label(
+                preview.start,
+                preview.start + preview.shown,
+                preview.total,
+            ));
+        }
         self.page.with(|page| {
             let data = page.as_ref()?;
             Some(byte_range_label(data.start, data.end, self.len))
@@ -240,6 +249,7 @@ impl LargeFile {
             restored_draft: signal(restored_draft),
             reader: Default::default(),
             page: signal(None),
+            byte_preview: signal(None),
             message: signal(InspectorMessage::info(if automatic {
                 "正在准备首屏…"
             } else {
@@ -267,6 +277,7 @@ impl LargeFile {
             ImportState::Cancelling => "正在取消完整加载 · 预览只读".into(),
             ImportState::Cancelled => "已取消完整加载 · 预览只读".into(),
             ImportState::LineLimit => "行数超限 · 只读分页".into(),
+            ImportState::BytePreview => "无法安全解码 · 只读字节预览".into(),
             ImportState::Idle => format!("大文件 · 只读分页 · {}", self.size_label()),
         }
     }
@@ -297,6 +308,54 @@ impl LargeFile {
         }
         self.import_state.set(ImportState::Idle);
         self.import_progress.set(None);
+    }
+
+    fn show_byte_preview(&self, preview: BytePreview) {
+        self.cancel_import();
+        self.cancel_read();
+        self.reader.borrow_mut().take();
+        self.page.set(None);
+        self.byte_preview.set(Some(Rc::new(preview)));
+        self.message.set(InspectorMessage::default());
+        self.import_state.set(ImportState::BytePreview);
+    }
+
+    fn load_byte_preview(self: &Rc<Self>, owner: Owner, start: u64) {
+        if self.reading.get() || self.byte_preview.with(Option::is_none) {
+            return;
+        }
+        let source = self.source.clone();
+        let start = byte_preview_page_start(start, source.len);
+        let generation = self.generation.get();
+        let cancel = Arc::new(AtomicBool::new(false));
+        *self.page_cancel.borrow_mut() = Some(cancel.clone());
+        self.reading.set(true);
+        self.message.set(InspectorMessage::info("正在读取字节页…"));
+        let file = self.clone();
+        owner.run(|| {
+            spawn(async move {
+                let result = blocking(move || {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::other("读取已取消"));
+                    }
+                    source.byte_preview(start)
+                })
+                .await;
+                if generation != file.generation.get() {
+                    return;
+                }
+                file.reading.set(false);
+                file.page_cancel.borrow_mut().take();
+                match result {
+                    Ok(Ok(preview)) => {
+                        file.byte_preview.set(Some(Rc::new(preview)));
+                        file.message.set(InspectorMessage::default());
+                    }
+                    Ok(Err(error)) => file.message.set(InspectorMessage::error(error.to_string())),
+                    Err(error) => file.message.set(InspectorMessage::error(error.to_string())),
+                }
+            });
+        });
     }
 
     fn mark_line_limit(self: &Rc<Self>, owner: Owner, encoding: Encoding) {
@@ -421,7 +480,8 @@ impl LargeFile {
     }
 
     fn load(self: &Rc<Self>, owner: Owner, pos: LinePosition, encoding: Option<Encoding>) {
-        if self.reading.get() {
+        let from_byte_preview = self.import_state.get() == ImportState::BytePreview;
+        if self.reading.get() || (from_byte_preview && encoding.is_none()) {
             return;
         }
         let current = self.reader.borrow().clone();
@@ -435,7 +495,9 @@ impl LargeFile {
                 ));
                 return;
             }
-            self.cancel_import();
+            if !from_byte_preview {
+                self.cancel_import();
+            }
             if self.limited_encodings.borrow().contains(&selected) {
                 self.import_state.set(ImportState::LineLimit);
             }
@@ -447,6 +509,8 @@ impl LargeFile {
         let cancel = Arc::new(AtomicBool::new(false));
         *self.page_cancel.borrow_mut() = Some(cancel.clone());
         let rows = self.rows;
+        let ordinary_source = self.restored_draft.get_untracked().is_none();
+        let first_page = self.page.with(Option::is_none) && pos == LinePosition::First;
         self.reading.set(true);
         self.message
             .set(InspectorMessage::info("正在读取请求的页面…"));
@@ -456,12 +520,36 @@ impl LargeFile {
                 let result = blocking(move || {
                     let reader = match (current, encoding) {
                         (Some(file), None) => file,
-                        _ => Arc::new(PagedFile::from_source(source, choice)?),
+                        _ if ordinary_source => {
+                            match PagedFile::for_text_preview(source.clone(), choice)? {
+                                Ok(text) => Arc::new(text),
+                                Err(preview) => return Ok(ReadPage::Bytes(preview)),
+                            }
+                        }
+                        _ => Arc::new(PagedFile::from_source(source.clone(), choice)?),
                     };
                     let page = reader
                         .read_lines(pos, rows, &cancel)
-                        .map(|page| VisiblePage::from_lines(page, &reader));
-                    Ok::<_, std::io::Error>((reader, page))
+                        .and_then(|page| {
+                            if ordinary_source && is_binary_text(&page.data.text) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "按此编码解码时文本含空字符",
+                                ).into());
+                            }
+                            Ok(VisiblePage::from_lines(page, &reader))
+                        });
+                    let preview = if ordinary_source
+                        && !from_byte_preview
+                        && first_page
+                        && matches!(&page, Err(LineReadError::File(error)) if error.kind() == std::io::ErrorKind::InvalidData)
+                    {
+                        // The full import may still identify a different valid codec.
+                        Some(source.byte_preview(0)?)
+                    } else {
+                        None
+                    };
+                    Ok::<_, std::io::Error>(ReadPage::Text(reader, page, preview))
                 })
                 .await;
                 if generation != view.generation.get() {
@@ -469,7 +557,8 @@ impl LargeFile {
                 }
                 // A first codec selection may precede the first page and its BOM detection.
                 if encoding.is_some()
-                    && let Ok(Ok((reader, _))) = &result
+                    && let Ok(Ok(ReadPage::Text(reader, page, _))) = &result
+                    && (!from_byte_preview || page.is_ok())
                 {
                     view.choice.set(Some(reader.encoding));
                     if view.limited_encodings.borrow().contains(&reader.encoding) {
@@ -480,20 +569,34 @@ impl LargeFile {
                 view.reading.set(false);
                 view.page_cancel.borrow_mut().take();
                 match result {
-                    Ok(Ok((reader, Err(LineReadError::Calibrate(target))))) => {
+                    Ok(Ok(ReadPage::Bytes(_))) if from_byte_preview => {
+                        view.message.set(InspectorMessage::error("所选编码不能安全读取原文件，已保留字节页。"));
+                    }
+                    Ok(Ok(ReadPage::Bytes(preview))) => view.show_byte_preview(preview),
+                    Ok(Ok(ReadPage::Text(reader, Err(LineReadError::Calibrate(target)), _))) => {
                         view.pending_seek.set(Some((pos, target)));
                         view.message.set(InspectorMessage::info(
                             "当前编码在请求位置的字符边界不确定，可校准后定位。",
                         ));
                         *view.reader.borrow_mut() = Some(reader);
                     }
-                    Ok(Ok((reader, Err(LineReadError::File(error))))) => {
-                        view.message.set(InspectorMessage::error(error.to_string()));
+                    Ok(Ok(ReadPage::Text(reader, Err(LineReadError::File(error)), preview))) => {
+                        let message = if let Some(preview) = preview {
+                            view.byte_preview.set(Some(Rc::new(preview)));
+                            format!("当前编码无法读取首屏，显示只读字节预览：{error}")
+                        } else {
+                            error.to_string()
+                        };
+                        view.message.set(InspectorMessage::error(message));
                         *view.reader.borrow_mut() = Some(reader);
                     }
-                    Ok(Ok((reader, Ok(page)))) => {
+                    Ok(Ok(ReadPage::Text(reader, Ok(page), _))) => {
                         *view.reader.borrow_mut() = Some(reader);
+                        view.byte_preview.set(None);
                         view.page.set(Some(Rc::new(page)));
+                        if from_byte_preview {
+                            view.import_state.set(ImportState::Idle);
+                        }
                         view.message.set(InspectorMessage::default());
                     }
                     Ok(Err(e)) => view
@@ -506,6 +609,20 @@ impl LargeFile {
             })
         });
     }
+}
+
+enum ReadPage {
+    Text(
+        Arc<PagedFile>,
+        Result<VisiblePage, LineReadError>,
+        Option<BytePreview>,
+    ),
+    Bytes(BytePreview),
+}
+
+fn byte_preview_page_start(offset: u64, len: u64) -> u64 {
+    let limit = BYTE_PREVIEW_BYTES as u64;
+    offset.min(len.saturating_sub(1)) / limit * limit
 }
 
 fn encoding_name(encoding: Encoding) -> &'static str {
@@ -531,7 +648,59 @@ pub(super) struct ImportQueue {
     active: RefCell<Option<Arc<AtomicBool>>>,
 }
 
+fn available_page(shell: &Shell) -> Option<Rc<LargeFile>> {
+    if shell.settings_active() {
+        return None;
+    }
+    shell.current()?.large.clone().filter(|file| {
+        !file.reading.get()
+            && file.import_state.get() != ImportState::BytePreview
+            && file.page.with(Option::is_none)
+    })
+}
+
+pub(super) fn current_page_available(shell: &Shell) -> bool {
+    available_page(shell).is_some()
+}
+
+pub(super) fn show_current_page(shell: &Shell) {
+    if let Some(file) = available_page(shell) {
+        file.load(shell.owner, LinePosition::First, None);
+    }
+}
+
 impl Shell {
+    pub(super) fn open_byte_preview(
+        self: &Rc<Self>,
+        path: PathBuf,
+        source: Arc<FileSource>,
+        preview: BytePreview,
+    ) -> Rc<Document> {
+        self.remember(&path);
+        let id = self.next.get();
+        self.next.set(id + 1);
+        let doc = self.owner.run(|| {
+            let file = LargeFile::new(
+                path.clone(),
+                source,
+                false,
+                None,
+                None,
+                PagingSettings::for_shell(self),
+            );
+            file.show_byte_preview(preview);
+            self.make_document(
+                id,
+                NativeView::reader_placeholder(),
+                Some(path),
+                Some(file),
+                false,
+            )
+        });
+        self.show_new(doc.clone());
+        doc
+    }
+
     pub(super) fn open_large(
         self: &Rc<Self>,
         path: PathBuf,
@@ -594,7 +763,10 @@ impl Shell {
         }
         if matches!(
             large.import_state.get(),
-            ImportState::Loading | ImportState::Cancelling | ImportState::LineLimit
+            ImportState::Loading
+                | ImportState::Cancelling
+                | ImportState::LineLimit
+                | ImportState::BytePreview
         ) {
             return;
         }
@@ -777,6 +949,9 @@ impl Shell {
                         }
                         Err(PrepareError::LineLimit(encoding)) => {
                             job.large.mark_line_limit(shell.owner, encoding)
+                        }
+                        Err(PrepareError::BytePreview(preview)) => {
+                            job.large.show_byte_preview(preview)
                         }
                         Err(PrepareError::RecoveryLimit(reason)) => {
                             // A confirmation already showing for this draft must settle
@@ -1274,6 +1449,158 @@ fn import_progress_track(progress: Signal<ImportProgress>, total: u64) -> impl I
 }
 
 pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> impl IntoElement {
+    let state = file.import_state;
+    let terminal = computed(move || state.get() == ImportState::BytePreview);
+    dynamic(move || {
+        Some(if terminal.get() {
+            byte_preview_view(
+                file.clone(),
+                shell.owner,
+                doc.body,
+                doc.reference,
+                shell.second_active,
+                true,
+            )
+            .into_element()
+        } else {
+            paged_viewer(shell.clone(), doc.clone(), file.clone()).into_element()
+        })
+    })
+}
+
+fn byte_preview_view(
+    file: Rc<LargeFile>,
+    owner: Owner,
+    body: ElementRef,
+    reference: ComponentRef<Editor>,
+    second_active: Signal<bool>,
+    show_encodings: bool,
+) -> impl IntoElement {
+    let bytes = file.byte_preview;
+    let reading = file.reading;
+    let message = file.message;
+    let offset = signal(String::new());
+    let go = {
+        let file = file.clone();
+        move || match offset.with(|value| value.trim().parse::<u64>()) {
+            Ok(at) if at < file.len => file.load_byte_preview(owner, at),
+            _ => message.set(InspectorMessage::error(
+                "请输入文件范围内的十进制字节偏移。",
+            )),
+        }
+    };
+    let submit = go.clone();
+    let jump_input = form_input()
+        .label("只读字节页偏移")
+        .w(px(125.0))
+        .placeholder("字节偏移…")
+        .value(move || offset.get())
+        .on_change(move |value: &str| offset.set(value.into()))
+        .on_submit(move |_: &str| submit());
+    let navigate = |caption, forward, at: fn(&BytePreview) -> u64| {
+        let file = file.clone();
+        action(caption, move || {
+            if let Some(target) = bytes.with(|bytes| bytes.as_deref().map(at)) {
+                file.load_byte_preview(owner, target);
+            }
+        })
+        .disabled(move || {
+            reading.get()
+                || bytes.with(|bytes| {
+                    bytes.as_deref().is_none_or(|page| {
+                        if forward {
+                            page.start + page.shown >= page.total
+                        } else {
+                            page.start == 0
+                        }
+                    })
+                })
+        })
+    };
+    let codec = |caption, encoding| {
+        let file = file.clone();
+        action(caption, move || {
+            file.load(owner, LinePosition::First, Some(encoding))
+        })
+        .disabled(move || reading.get())
+    };
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .rounded(px(metric("paperRadius")))
+        .bg(|| color("paper"))
+        .overflow_hidden()
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(8.0))
+                .p(px(10.0))
+                .child(text("无法安全解码 · 只读字节预览").label("无法安全解码 · 只读字节预览"))
+                .child(text(move || {
+                    bytes.with(|bytes| {
+                        bytes.as_deref().map_or_else(String::new, |page| {
+                            format!(
+                                "字节 [{}, {}) / {} B",
+                                page.start,
+                                page.start + page.shown,
+                                page.total
+                            )
+                        })
+                    })
+                })),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .child(navigate("首页", false, |_| 0))
+                .child(navigate("上一页", false, |page| {
+                    page.start.saturating_sub(BYTE_PREVIEW_BYTES as u64)
+                }))
+                .child(navigate("下一页", true, |page| page.start + page.shown))
+                .child(navigate("末页", true, |page| {
+                    page.total.saturating_sub(1)
+                }))
+                .child(jump_input)
+                .child(action("转到", go).disabled(move || reading.get())),
+        )
+        .child(show_encodings.then(|| {
+            view()
+                .role(AccessibilityRole::Group)
+                .label("用指定编码读取原文件")
+                .flex_row()
+                .flex_wrap()
+                .gap(px(6.0))
+                .p(px(10.0))
+                .child(codec("GB18030", Encoding::Gb18030WebEncodingRs0844))
+                .child(codec("UTF-8", Encoding::Utf8))
+                .child(codec("UTF-16 LE", Encoding::Utf16Le))
+                .child(codec("UTF-16 BE", Encoding::Utf16Be))
+                .child(text(move || message.get().text))
+        }))
+        .child(dynamic(move || {
+            bytes.get().map(|preview| {
+                nsh_base::editor::editor()
+                    .element_ref(&body)
+                    .component_ref(&reference)
+                    .default_value(Some(preview.text.clone().into()))
+                    .read_only(true)
+                    .accessibility_label("只读十六进制字节与可打印字符")
+                    .soft_wrap(false)
+                    .on_focus(move |_: &()| second_active.set(false))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .into_element()
+            })
+        }))
+}
+
+fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> impl IntoElement {
     let owner = shell.owner;
     let id = doc.id;
     let reference = doc.reference;
@@ -1281,6 +1608,8 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
     let focus = shell.second_active;
     let input = signal(String::new());
     let page = file.page;
+    let raw = file.byte_preview;
+    let has_raw = computed(move || raw.with(Option::is_some));
     let message = file.message;
     let import_state = file.import_state;
     let progress = track_import_progress(file.import_progress);
@@ -1730,7 +2059,11 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                 ),
         )
         .child(dynamic(move || {
-            let page = file.page.get()?;
+            let Some(page) = file.page.get() else {
+                return has_raw.get().then(|| {
+                    byte_preview_view(file.clone(), owner, body, reference, focus, false).into_element()
+                });
+            };
             let mut classes = nsh_base::editor::EditorClasses::default();
             classes.gutter = Some("pl-[1px] pr-0".into());
             classes.line_number = Some("text-(--muted-readable)".into());
@@ -1755,7 +2088,8 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
                     .flex_1()
                     .w_full()
                     .min_h(px(0.0))
-                    .min_w(px(0.0)),
+                    .min_w(px(0.0))
+                    .into_element(),
             )
         }))
 }
@@ -1763,6 +2097,83 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, element::Root,
+        platform::Os,
+    };
+
+    #[component]
+    fn BytePreviewDropFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        view()
+            .test_id("test.drop-byte-preview")
+            .on_file_drop(move |event: &FileDropEvent| {
+                shell.open_dropped(&event.uris);
+                let doc = shell.current().unwrap();
+                assert!(doc.name().contains("# %"));
+                assert!(!doc.editable_body_ready());
+                assert!(!doc.needs_close_confirmation());
+                let file = doc.large.as_ref().unwrap();
+                let preview = file.byte_preview.get().unwrap();
+                assert!(preview.text.starts_with("00000000  41 00 FF "));
+                assert!(shell.blocked("texzi.file.save").is_some());
+                assert!(shell.blocked("texzi.file.saveAs").is_some());
+                shell.save(false, false);
+                shell.save(false, true);
+                shell.save(true, false);
+
+                // Manual open must reuse the same existing file identity.
+                let path = doc.path.get().unwrap();
+                shell.open(&path);
+                assert_eq!(shell.current().unwrap().id, doc.id);
+            })
+    }
+
+    #[test]
+    fn dropped_local_uri_uses_the_same_read_only_document_and_preserves_bytes() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("texzi-byte-drop-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("样本 # %");
+        let bytes = b"A\x00\xff";
+        std::fs::write(&path, bytes).unwrap();
+        let uri = url::Url::from_file_path(&path).unwrap().to_string();
+        assert!(uri.contains("%23%20%25"));
+        let size = Size::new(px(960.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(nsh_core::element::Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<BytePreviewDropFixture>(|| ()));
+        let mut target: Option<NodeId> = None;
+        for _ in 0..4 {
+            core.run_component_tasks();
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::ViewProps { id, props } = item
+                        && props.test_id.as_deref() == Some("test.drop-byte-preview")
+                    {
+                        target = Some(id);
+                    }
+                }
+            }
+        }
+        assert!(core.component_event(
+            target.unwrap(),
+            EventKind::FileDrop,
+            &EventPayload::FileDrop(vec![uri]),
+        ));
+        core.run_component_tasks();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        drop(core);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn normal_open_honors_the_threshold_but_dirty_recovery_keeps_its_import_path() {

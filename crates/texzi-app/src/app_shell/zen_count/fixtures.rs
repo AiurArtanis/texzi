@@ -54,6 +54,7 @@ fn CountingWorkbench() -> impl IntoElement {
 struct Screen {
     keys: Option<Arc<Keymap>>,
     editor: Option<NodeId>,
+    spotlight: Option<NodeId>,
     footer: Option<(NodeId, String)>,
     controls: HashMap<String, NodeId>,
     published: Vec<String>,
@@ -67,6 +68,12 @@ impl Screen {
                 for item in batch.items {
                     match item {
                         MountItem::ViewProps { id, props } => {
+                            if props.accessibility.label.as_deref()
+                                == Some(crate::app_shell::SPOTLIGHT_LABEL)
+                                && props.accessibility.role != nsh_core::AccessibilityRole::Button
+                            {
+                                self.spotlight = Some(id);
+                            }
                             if let Some(label) = props.accessibility.label
                                 && matches!(label.as_ref(), "退出 Zen" | "格式命令" | "切换到源码")
                             {
@@ -116,6 +123,15 @@ impl Screen {
             &EventPayload::Value(PayloadValue::Number(binding as f64))
         ));
         self.pump(core);
+    }
+
+    fn enter_zen(&mut self, core: &mut Core<ApproxTextEngine>) {
+        self.spotlight = None;
+        self.key(core, "ctrl+k");
+        let target = self.spotlight.expect("mounted Spotlight query");
+        assert!(core.component_event(target, EventKind::Focus, &EventPayload::None));
+        self.pump(core);
+        self.key(core, "ctrl+z");
     }
 
     fn wait_for(&mut self, core: &mut Core<ApproxTextEngine>, value: &str) {
@@ -180,8 +196,7 @@ fn zen_rich_footer_keeps_each_action_and_its_focus_ring_inside_the_viewport() {
             &EventPayload::None
         ));
         screen.pump(&mut core);
-        screen.key(&mut core, "ctrl+k");
-        screen.key(&mut core, "z");
+        screen.enter_zen(&mut core);
         screen.key(&mut core, "ctrl+pagedown");
         screen.wait_for(&mut core, "1 字");
         assert!(probe.rich.get());
@@ -228,8 +243,7 @@ fn zen_footer_tracks_committed_text_undo_latest_revision_and_visible_rich_link()
     let sink = screen.editor.expect("mounted source editor input");
     assert!(core.component_event(sink, EventKind::Focus, &EventPayload::None));
     screen.pump(&mut core);
-    screen.key(&mut core, "ctrl+k");
-    screen.key(&mut core, "z");
+    screen.enter_zen(&mut core);
     screen.wait_for(&mut core, "0 字");
 
     let compose = |core: &mut Core<ApproxTextEngine>, composing: bool, text: &str| {

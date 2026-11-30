@@ -1,5 +1,7 @@
 use super::*;
-use doc::files::{Encoding, FileError, Format, LoadedBytes, save};
+use doc::files::{
+    BytePreview, Encoding, FileError, Format, LoadedBytes, is_binary_sample, is_binary_text, save,
+};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -126,6 +128,7 @@ pub(crate) fn line_limit_message() -> String {
 #[derive(Debug)]
 pub(crate) enum PrepareError {
     LineLimit(Encoding),
+    BytePreview(BytePreview),
     RecoveryLimit(String),
     Other(String),
 }
@@ -140,6 +143,7 @@ impl std::fmt::Display for PrepareError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::LineLimit(_) => f.write_str(&line_limit_message()),
+            Self::BytePreview(_) => f.write_str("无法安全解码为文本，可只读查看原始字节。"),
             Self::RecoveryLimit(message) | Self::Other(message) => f.write_str(message),
         }
     }
@@ -231,6 +235,11 @@ impl PreparedFile {
         stopped()?;
         on_stage(SourcePreparation::Decoding);
         let bytes: Arc<[u8]> = raw.into();
+        let byte_preview =
+            || PrepareError::BytePreview(BytePreview::from_prefix(&bytes, source.len));
+        if is_binary_sample(&bytes, encoding) {
+            return Err(byte_preview());
+        }
         let cancelled = || cancel.load(Ordering::Relaxed);
         let decode = |codec| LoadedBytes::decode_cancellable(bytes.clone(), codec, cancelled);
         let loaded = match decode(encoding) {
@@ -244,9 +253,18 @@ impl PreparedFile {
             }
             result => result,
         }
-        .map_err(|error| format!("{error:?}"))?;
-        let format = loaded.format();
+        .map_err(|error| match error {
+            FileError::UnsupportedBom => byte_preview(),
+            FileError::InvalidBytes | FileError::EncodingChoiceRequired if encoding.is_none() => {
+                byte_preview()
+            }
+            _ => PrepareError::Other(format!("{error:?}")),
+        })?;
         stopped()?;
+        if is_binary_text(loaded.text()) {
+            return Err(byte_preview());
+        }
+        let format = loaded.format();
         on_stage(SourcePreparation::Building);
         let mut store = doc::Store::new(doc::HistoryBudget::default());
         let snapshot = store
@@ -576,6 +594,105 @@ mod tests {
                     SourcePreparation::Reading(chunk as u64)
                 ],
             );
+        });
+    }
+
+    #[test]
+    fn arbitrary_extensions_keep_strict_editing_for_supported_encodings() {
+        with_file("arbitrary-extension", |dir, worker| {
+            let cases: &[(&str, &[u8], Encoding, &str)] = &[
+                (
+                    "无后缀 # %",
+                    "甲\r\n乙".as_bytes(),
+                    Encoding::Utf8,
+                    "甲\n乙",
+                ),
+                (
+                    "data.dat",
+                    b"\xff\xfeA\x00\r\x00\n\x00",
+                    Encoding::Utf16Le,
+                    "A\n",
+                ),
+                (
+                    "other.any",
+                    b"\xc4\xe3\xba\xc3",
+                    Encoding::GbkWebEncodingRs0844,
+                    "你好",
+                ),
+                (
+                    "compressed.zip",
+                    b"\x90\x30\x81\x30",
+                    Encoding::Gb18030WebEncodingRs0844,
+                    "\u{10000}",
+                ),
+                (
+                    "gif-notes",
+                    b"GIF89a is a format identifier\n",
+                    Encoding::Utf8,
+                    "GIF89a is a format identifier\n",
+                ),
+                (
+                    "pdf-recipe",
+                    b"%PDF-1.7 example\n1 0 obj\n",
+                    Encoding::Utf8,
+                    "%PDF-1.7 example\n1 0 obj\n",
+                ),
+                (
+                    "ansi.log",
+                    b"\x1b[32mOK\x1b[0m\x08\x0b\n",
+                    Encoding::Utf8,
+                    "\x1b[32mOK\x1b[0m\x08\x0b\n",
+                ),
+            ];
+            for &(name, bytes, codec, expected) in cases {
+                let path = dir.join(name);
+                fs::write(&path, bytes).unwrap();
+                let source = doc::files::paged::FileSource::open(&path).unwrap();
+                let prepared =
+                    PreparedFile::from_source(&source, source.len, &AtomicBool::new(false), None)
+                        .unwrap();
+                assert_eq!(prepared.files.format.encoding, codec);
+                let view = prepared.attach().unwrap();
+                assert_eq!(view.snapshot().unwrap().rope.to_string(), expected);
+                worker
+                    .block_on(view.save_file(path.clone(), true, false))
+                    .unwrap();
+                assert_eq!(fs::read(path).unwrap(), bytes);
+            }
+        });
+    }
+
+    #[test]
+    fn unsupported_malformed_and_binary_bytes_do_not_prepare_an_editable_store() {
+        with_file("unsafe-bytes", |dir, _| {
+            let mut late_nul = vec![b'a'; doc::files::BYTE_PREVIEW_BYTES + 1];
+            late_nul.push(0);
+            for bytes in [
+                b"\xff\xfe\x00\x00A\x00\x00\x00".as_slice(),
+                b"\xef\xbb\xbf\xff",
+                b"A\0B",
+                b"\x89PNG\r\n\x1a\n",
+                b"GIF89a\x01\0\x01\0\x80\0\0",
+                b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF",
+                &late_nul,
+            ] {
+                let path = dir.join("input.txt");
+                fs::write(&path, bytes).unwrap();
+                let source = doc::files::paged::FileSource::open(&path).unwrap();
+                let result =
+                    PreparedFile::from_source(&source, source.len, &AtomicBool::new(false), None);
+                let Err(PrepareError::BytePreview(preview)) = result else {
+                    panic!("unsafe bytes would reach the editor");
+                };
+                assert_eq!(preview.total, bytes.len() as u64);
+                assert_eq!(
+                    preview.shown as usize,
+                    bytes.len().min(doc::files::BYTE_PREVIEW_BYTES)
+                );
+                assert!(preview.text.starts_with("00000000  "));
+                assert!(!preview.text.contains('\0'));
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+            }
         });
     }
 

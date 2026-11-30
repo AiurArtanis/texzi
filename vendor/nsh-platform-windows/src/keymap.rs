@@ -13,11 +13,11 @@
 //! on every layout (a Cyrillic layout's keys have the US layout's codes),
 //! punctuation by the US layout's `VK_OEM_*` keys.
 
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc, sync::Arc};
 
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
-    keymap::{Key, Keymap, Keystroke, Modifiers},
+    keymap::{Key, KeyMatch, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
 use windows::Win32::UI::{
@@ -31,6 +31,18 @@ use crate::{input::KeyEvent, surface::Surface};
 #[derive(Default)]
 pub(crate) struct KeymapState {
     table: RefCell<Option<Arc<Keymap>>>,
+    held: RefCell<BTreeSet<u16>>,
+}
+
+impl KeymapState {
+    fn suppress_held(&self, event: &KeyEvent) -> bool {
+        if !event.down || !event.repeat {
+            // A fresh press also recovers if KeyUp went to another process.
+            self.held.borrow_mut().remove(&event.vk);
+            return false;
+        }
+        self.held.borrow().contains(&event.vk)
+    }
 }
 
 /// `MountItem::Keymap`: replaces the surface's table.
@@ -41,6 +53,15 @@ pub(crate) fn set(surface: &Surface, keymap: Arc<Keymap>) {
 /// Drops the table (the app stopped).
 pub(crate) fn clear(surface: &Surface) {
     surface.keymap.table.borrow_mut().take();
+    surface.keymap.held.borrow_mut().clear();
+}
+
+pub(crate) fn suppress_held(surface: &Surface, event: &KeyEvent) -> bool {
+    let suppressed = surface.keymap.suppress_held(event);
+    if suppressed && event.translated {
+        drop_char(surface);
+    }
+    suppressed
 }
 
 /// A key down: whether one of the bindings consumes it (it fired one, or,
@@ -66,6 +87,14 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let control = crate::keyboard::focused_control(surface).is_some();
     let found = table.find_at(window, keystroke, editing, control, event.repeat);
     if let Some(id) = found.fired() {
+        // A one-shot shortcut can close the field and replace its binding.
+        // Keep its physical repeats from reaching the next focused control.
+        if !event.repeat
+            && found.consumed()
+            && table.find_at(window, keystroke, editing, control, true) == KeyMatch::Held
+        {
+            surface.keymap.held.borrow_mut().insert(event.vk);
+        }
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
