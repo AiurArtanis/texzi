@@ -1,15 +1,38 @@
 # texzi
 
-Windows 原生文本和 Markdown 编辑器，支持源码和所见即所得编辑。
+<img src="docs/readme/texzi-logo.png" alt="texzi 标志" width="72" height="72">
 
-## 构建
+texzi 是 Windows 原生文本与 Markdown 编辑器。Markdown 可在源码和所见即所得之间切换，也可在分屏中对照编辑。
 
-在 Windows x64 安装 Rustup、Visual Studio C++ Build Tools 和 Windows SDK。在项目根目录运行：
+## 下载
+
+[下载最新正式版（Windows x64）](https://github.com/AiurArtanis/texzi/releases/latest)
+
+完整解压发布页中的 Windows x64 ZIP，双击 `texzi-app.exe`。发布页的 `SHA256SUMS.txt` 可用于校验下载。[Windows 运行说明](docs/WINDOWS_RUN.md)
+
+## 功能
+
+- 搜索和替换当前文档，也可在打开的文件夹中搜索。
+- 从状态栏切换当前文档的 LF 或 CRLF，保存时写入所选行尾。
+- 超出完整编辑限制的文件可通过只读分页浏览。
+
+## 实际界面（v0.3.5）
+
+**Markdown 分屏**，同一份文档的源码与富文本并排。
+
+![texzi 的 Markdown 分屏，左侧为源码，右侧为所见即所得编辑区](docs/readme/markdown-split.png)
+
+**当前文档行尾转换**，从状态栏查看和选择 LF 或 CRLF。
+
+![texzi 的行尾选择面板，列出 LF 和 CRLF](docs/readme/line-endings.png)
+
+## 从源码构建
+
+在 Windows x64 安装 Rustup、Visual Studio C++ Build Tools 和 Windows SDK。在仓库根目录运行以下 PowerShell 命令。
 
 ```powershell
-cargo build --release
+cargo build -p texzi-app --release --locked --target x86_64-pc-windows-msvc
+& .\target\x86_64-pc-windows-msvc\release\texzi-app.exe
 ```
 
-## 运行
-
-双击 `target/release/texzi-app.exe`，或在 PowerShell 运行 `./target/release/texzi-app.exe`。版本范围与验收见 [V1-SCOPE](docs/V1-SCOPE.md)。
+[贡献指南](CONTRIBUTING.md) · [Apache-2.0 许可证](LICENSE)

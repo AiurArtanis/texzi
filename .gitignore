@@ -2,3 +2,17 @@
 /dist/
 /build-evidence/
 /logging-test-evidence/
+
+# Local build and regression output
+/oracle-artifact/
+/windows-identity.json
+/startup-failure-new/
+/evidence/
+
+# Local development, independent QA and user packages
+/internal/dev/
+/internal/qa/
+/test/*/
+
+# Local one-off audit helper
+/scripts/audit-document-unsafe.py
