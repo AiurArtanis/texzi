@@ -8,16 +8,38 @@ fn normalized_len(raw: &str) -> usize {
 impl Body {
     /// EOL conversion invalidates raw spans across line breaks. The surviving
     /// noncanonical GB scalars still need their own original spellings.
-    pub(super) fn origins_after_eol_change(&self) -> Result<Tree, Error> {
+    pub(super) fn origins_after_eol_change(&self) -> Result<(Tree, usize), Error> {
         let mut aliases = crate::bulk::OriginBuilder::new();
         self.visit_aliases(0..self.len_bytes(), |at, variant| {
             aliases.copied(at, at..at + variant.utf8)
         })?;
-        Ok(Tree::projected(
-            &self.origins,
-            aliases.finish()?,
-            self.len_bytes(),
+        let map = aliases.finish()?;
+        let allocation = map.allocation();
+        Ok((
+            Tree::projected(&self.origins, map, self.len_bytes()),
+            allocation,
         ))
+    }
+    pub fn has_legacy_spelling(&self) -> bool {
+        self.legacy.is_some()
+    }
+    pub(crate) fn inherit_recovered_aliases(
+        &mut self,
+        mut original: Body,
+        aliases: Arc<crate::files::legacy_aliases::Aliases>,
+        verify: impl FnOnce(&Body) -> bool,
+    ) -> Result<(), Error> {
+        if self.text == original.text {
+            original.legacy = Some(aliases);
+            let mut candidate = self.clone();
+            candidate.origins = original.origins_after_eol_change()?.0;
+            candidate.legacy = original.legacy;
+            candidate.eol_origins_projected = true;
+            if verify(&candidate) {
+                *self = candidate;
+            }
+        }
+        Ok(())
     }
     fn visit_aliases<E>(
         &self,

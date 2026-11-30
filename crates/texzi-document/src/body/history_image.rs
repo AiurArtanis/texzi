@@ -70,6 +70,7 @@ pub(crate) struct Image {
     counts: [usize; 3],
     profile: Profile,
     topology: Topology,
+    eol_origins_projected: bool,
     legacy: Option<Arc<crate::files::legacy_aliases::Aliases>>,
 }
 impl Image {
@@ -95,6 +96,7 @@ impl Image {
             counts: body.counts,
             profile: body.profile,
             topology,
+            eol_origins_projected: body.eol_origins_projected,
             legacy: body.legacy.clone(),
         })
     }
@@ -124,6 +126,7 @@ impl Image {
             counts: self.counts,
             profile: self.profile,
             origins: self.topology.read(rest)?,
+            eol_origins_projected: self.eol_origins_projected,
             legacy: self.legacy.clone(),
         });
         let mut cache = self.cache.lock().unwrap();

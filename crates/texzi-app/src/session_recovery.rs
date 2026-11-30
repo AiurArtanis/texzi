@@ -149,6 +149,8 @@ pub(super) struct Draft {
     #[serde(flatten)]
     format: FilePreference,
     disk_sha256: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_wire_sha256: Option<[u8; 32]>,
 }
 
 impl Draft {
@@ -176,8 +178,15 @@ impl Draft {
         let original = self.verified_baseline(source, path, limit, cancel);
         let named = original.is_some();
         let (format, eol) = self.format.restore();
-        PreparedFile::from_recovery(self.text.clone(), format, eol, original, cancel)
-            .map(|prepared| (prepared, named))
+        PreparedFile::from_recovery(
+            self.text.clone(),
+            format,
+            eol,
+            original,
+            self.legacy_wire_sha256,
+            cancel,
+        )
+        .map(|prepared| (prepared, named))
     }
 }
 
@@ -196,12 +205,20 @@ struct DraftCapture {
 
 impl DraftCapture {
     fn materialize(self) -> Draft {
+        let legacy_wire_sha256 = if self.baseline.is_some() && self.body.has_legacy_spelling() {
+            texzi_document::files::encode_body(&self.body, self.format)
+                .ok()
+                .map(|wire| digest(&wire))
+        } else {
+            None
+        };
         Draft {
             text: String::from_utf8(self.body.to_utf8())
                 .expect("document recovery bytes are UTF-8")
                 .into(),
             format: FilePreference::capture(self.format, self.body.default_eol()),
             disk_sha256: self.baseline.as_deref().map(digest),
+            legacy_wire_sha256,
         }
     }
 }
@@ -1125,7 +1142,13 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
             path = None;
         }
         let (format, eol) = draft.format.restore();
-        let source = NativeView::recover_file(draft.text.clone(), format, eol, baseline)?;
+        let source = NativeView::recover_file(
+            draft.text.clone(),
+            format,
+            eol,
+            baseline,
+            draft.legacy_wire_sha256,
+        )?;
         tab.view.restore_source(&source);
         let detached = named && path.is_none();
         shell.add_with_mode(source, path, Some(tab.view.rich && !detached));
@@ -1202,6 +1225,7 @@ mod tests {
                     eol: "LF".into(),
                 },
                 disk_sha256: Some(digest(bytes)),
+                legacy_wire_sha256: None,
             }),
             blank: None,
             archived: None,

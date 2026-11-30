@@ -104,7 +104,6 @@ impl MenuGroup {
 const REMOVED_COMMANDS: &[&str] = &[
     "texzi.file.saveWithEncoding",
     "texzi.file.reopenWithEncoding",
-    "texzi.file.changeEol",
     "texzi.file.revert",
     "texzi.file.copyPath",
     "texzi.group.focusDirection",

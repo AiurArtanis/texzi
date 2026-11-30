@@ -83,6 +83,7 @@ pub struct Body {
     eols: Rope,
     counts: [usize; 3],
     origins: Tree,
+    eol_origins_projected: bool,
     pub(crate) legacy: Option<Arc<crate::files::legacy_aliases::Aliases>>,
     pub profile: Profile,
 }
@@ -169,6 +170,7 @@ impl Body {
             eols: eols.finish(),
             counts,
             origins: Tree::imported(raw, cancelled)?,
+            eol_origins_projected: false,
             legacy: None,
             profile,
         })
@@ -202,6 +204,17 @@ impl Body {
                 .line_to_byte(self.line_breaks.line_to_char(line + 1))
         };
         Some(start..end)
+    }
+    /// The actual uniform line ending, or the insertion default if no line ends yet.
+    pub fn uniform_eol(&self) -> Option<Eol> {
+        if self.eols.len_chars() == 0 {
+            return Some(self.default_eol());
+        }
+        let first = Eol::from_code(self.eols.char(0));
+        self.has_only_eol(first).then_some(first)
+    }
+    pub(crate) fn has_only_eol(&self, eol: Eol) -> bool {
+        self.counts[index(eol)] == self.eols.len_chars()
     }
     pub fn eols(&self) -> Vec<Eol> {
         self.eols.chars().map(Eol::from_code).collect()
@@ -320,13 +333,22 @@ impl Body {
                 cancelled,
             )?)
     }
-    pub(crate) fn change_eols(&mut self, eol: Eol) -> Result<(), Error> {
+    pub(crate) fn change_eols(&mut self, eol: Eol) -> Result<usize, Error> {
         let n = self.eols.len_chars();
         self.eols = Rope::from_str(&eol.code().to_string().repeat(n));
         self.counts = [0; 3];
         self.counts[index(eol)] = n;
-        self.origins = self.origins_after_eol_change()?;
-        Ok(())
+        let map_bytes = if self.eol_origins_projected {
+            0
+        } else {
+            let (origins, bytes) = self.origins_after_eol_change()?;
+            self.origins = origins;
+            self.eol_origins_projected = true;
+            bytes
+        };
+        // The text and logical-line index share their roots with the previous revision.
+        // Reserve twice the marker payload for the new EOL rope and its nodes.
+        Ok(n.saturating_mul(2).saturating_add(map_bytes))
     }
 }
 fn break_markers(text: RopeSlice<'_>) -> String {

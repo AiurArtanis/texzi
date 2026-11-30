@@ -231,6 +231,7 @@ impl Compose {
                 eols: self.codes,
                 counts: self.counts,
                 origins: Tree::projected(&base.origins, map, self.written),
+                eol_origins_projected: base.eol_origins_projected,
                 legacy: base.legacy.clone(),
                 profile: base.profile,
             },
