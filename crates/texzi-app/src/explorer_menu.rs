@@ -5,7 +5,7 @@ use std::{
     ffi::{OsStr, OsString, c_void},
     fmt, fs, io,
     os::windows::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
     ptr::{null, null_mut},
 };
 
@@ -140,6 +140,64 @@ impl ExpectedExe {
             Err(error) => Err(locate_error(error)),
         }
     }
+
+    fn shell_path(&self) -> Result<PathBuf, MenuError> {
+        let path_error =
+            |error| MenuError::new("无法启用右键入口", display_path(&self.path), error);
+        let path = ordinary_shell_path(&self.path).ok_or_else(|| {
+            path_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "程序路径无法安全转换为资源管理器可执行的普通盘符或 UNC 路径",
+            ))
+        })?;
+        if path.canonicalize().map_err(path_error)? != self.path {
+            return Err(path_error(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "资源管理器路径未指向同一程序",
+            )));
+        }
+        Ok(path)
+    }
+}
+
+fn path_prefix(path: &Path) -> Option<Prefix<'_>> {
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) if path.is_absolute() => Some(prefix.kind()),
+        _ => None,
+    }
+}
+
+fn is_ordinary_shell_exe(path: &Path) -> bool {
+    matches!(path_prefix(path), Some(Prefix::Disk(_) | Prefix::UNC(..)))
+        && path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(GUI_EXE))
+        // Rust file APIs can open an extended name that the shell would reinterpret.
+        && !path.components().any(|component| match component {
+            Component::Normal(name) => matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')),
+            Component::CurDir | Component::ParentDir => true,
+            _ => false,
+        })
+}
+
+fn ordinary_shell_path(path: &Path) -> Option<PathBuf> {
+    let path = match path_prefix(path)? {
+        Prefix::Disk(_) | Prefix::UNC(..) => path.to_owned(),
+        prefix @ (Prefix::VerbatimDisk(_) | Prefix::VerbatimUNC(..)) => {
+            let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+            let shell = if matches!(prefix, Prefix::VerbatimDisk(_)) {
+                OsString::from_wide(&wide[4..]) // Remove the four units in `\\?\`.
+            } else {
+                // Replace `\\?\UNC\` with the leading `\\` of an ordinary UNC path.
+                let mut shell = OsString::from(r"\\");
+                shell.push(OsString::from_wide(&wide[8..]));
+                shell
+            };
+            PathBuf::from(shell)
+        }
+        _ => return None,
+    };
+    is_ordinary_shell_exe(&path).then_some(path)
 }
 
 fn display_path(path: &Path) -> String {
@@ -222,8 +280,11 @@ impl Registry<'_> {
         let points_to_current = path == expected.path
             || path
                 .canonicalize()
-                .is_ok_and(|resolved| resolved == expected.path);
-        let state = match (points_to_current, expected.is_file) {
+                .is_ok_and(|resolved| resolved == expected.path)
+            // The ordinary spelling from our installer stays identifiable if the EXE is removed.
+            || (!expected.is_file && ordinary_shell_path(&expected.path).as_ref() == Some(&path));
+        let usable = expected.is_file && is_ordinary_shell_exe(&path);
+        let state = match (points_to_current, usable) {
             (true, true) => MenuEntryState::Healthy,
             (true, false) => MenuEntryState::Invalid,
             (false, _) => MenuEntryState::PathMismatch,
@@ -242,8 +303,9 @@ impl Registry<'_> {
                 io::Error::new(io::ErrorKind::NotFound, "同包中没有 texzi-app.exe 文件"),
             ));
         }
-        let icon = quoted_exe(&expected.path, ",0");
-        let command = quoted_exe(&expected.path, WORKSPACE_ARGUMENTS);
+        let shell_path = expected.shell_path()?;
+        let icon = quoted_exe(&shell_path, ",0");
+        let command = quoted_exe(&shell_path, WORKSPACE_ARGUMENTS);
         for verb in VERBS {
             let key = self.key(verb);
             let write_error = |error| MenuError::new("无法写入右键入口", key.clone(), error);
@@ -481,6 +543,12 @@ mod tests {
         let classes = format!(r"{}\Classes", scratch.key);
         let registry = Registry { classes: &classes };
         let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
+        let canonical = expected.path.to_str().unwrap();
+        let executable = canonical.strip_prefix(r"\\?\").unwrap();
+        assert_eq!(&executable[1..3], r":\");
+        assert!(executable.contains("Texzi 菜单测试-"));
+        let expected_icon = OsString::from(format!("\"{executable}\",0"));
+        let expected_command = OsString::from(format!(r#""{executable}" "--workspace" "%V\.""#));
         let sibling = format!(r"{classes}\Directory\shell\Other");
         set_string(&sibling, None, OsStr::new("neighbor")).unwrap();
 
@@ -498,11 +566,11 @@ mod tests {
             );
             assert_eq!(
                 read_string(&key, Some("Icon")).unwrap(),
-                Some(quoted_exe(&expected.path, ",0"))
+                Some(expected_icon.clone())
             );
             assert_eq!(
                 read_string(&format!(r"{key}\command"), None).unwrap(),
-                Some(quoted_exe(&expected.path, r#" "--workspace" "%V\.""#))
+                Some(expected_command.clone())
             );
         }
 
@@ -558,6 +626,131 @@ mod tests {
         drop(scratch);
         assert!(Key::open(&key).unwrap().is_none());
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn legacy_verbatim_commands_for_this_executable_need_repair() {
+        let scratch = Scratch::new();
+        let classes = format!(r"{}\Classes", scratch.key);
+        let registry = Registry { classes: &classes };
+        let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
+        let canonical = expected.path.to_str().unwrap();
+        let executable = canonical.strip_prefix(r"\\?\").unwrap();
+        let legacy = OsString::from(format!(r#""{canonical}" "--workspace" "%V\.""#));
+        let ordinary = OsString::from(format!(r#""{executable}" "--workspace" "%V\.""#));
+        for verb in VERBS {
+            let command_key = format!(r"{}\command", registry.key(verb));
+            set_string(&command_key, None, &legacy).unwrap();
+        }
+
+        let status = registry.status(&expected).unwrap();
+        assert_eq!(status.state, MenuState::Partial);
+        assert!(!status.healthy);
+        for entry in [status.folder, status.background] {
+            assert_eq!(entry.state, MenuEntryState::Invalid);
+            assert_eq!(entry.registered_exe.as_deref(), Some(executable));
+        }
+
+        assert!(registry.install(&expected).unwrap().healthy);
+        for verb in VERBS {
+            let command_key = format!(r"{}\command", registry.key(verb));
+            assert_eq!(
+                read_string(&command_key, None).unwrap(),
+                Some(ordinary.clone())
+            );
+            let key = registry.key(verb);
+            assert_eq!(
+                read_string(&key, Some("Icon")).unwrap(),
+                Some(OsString::from(format!("\"{executable}\",0")))
+            );
+        }
+    }
+
+    #[test]
+    fn shell_path_conversion_preserves_drive_unc_and_utf16() {
+        for (canonical, ordinary) in [
+            (r"\\?\D:\便携 包\texzi-app.exe", r"D:\便携 包\texzi-app.exe"),
+            (
+                r"\\?\UNC\server\share\便携 包\texzi-app.exe",
+                r"\\server\share\便携 包\texzi-app.exe",
+            ),
+        ] {
+            let canonical = Path::new(canonical);
+            let ordinary = Path::new(ordinary);
+            assert!(!is_ordinary_shell_exe(canonical));
+            assert!(is_ordinary_shell_exe(ordinary));
+            assert_eq!(
+                ordinary_shell_path(canonical).unwrap().as_os_str(),
+                ordinary.as_os_str()
+            );
+            assert_eq!(
+                ordinary_shell_path(ordinary).unwrap().as_os_str(),
+                ordinary.as_os_str()
+            );
+        }
+
+        let append_name = |prefix: &str| {
+            prefix
+                .encode_utf16()
+                .chain([0xd800])
+                .chain(r"\texzi-app.exe".encode_utf16())
+                .collect::<Vec<_>>()
+        };
+        let path_with_surrogate = PathBuf::from(OsString::from_wide(&append_name(r"\\?\D:\")));
+        let converted = ordinary_shell_path(&path_with_surrogate).unwrap();
+        assert_eq!(
+            converted.as_os_str().encode_wide().collect::<Vec<_>>(),
+            append_name(r"D:\")
+        );
+
+        for invalid in [
+            r"D:texzi-app.exe",
+            r"\texzi-app.exe",
+            r"\\.\D:\texzi-app.exe",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\texzi-app.exe",
+            r"\\?\D:\alias.\texzi-app.exe",
+        ] {
+            assert_eq!(ordinary_shell_path(Path::new(invalid)), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn missing_shell_target_at_install_leaves_existing_registrations_untouched() {
+        let scratch = Scratch::new();
+        let classes = format!(r"{}\Classes", scratch.key);
+        let registry = Registry { classes: &classes };
+        let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
+        let verb = registry.key(VERBS[0]);
+        let command = format!(r"{verb}\command");
+        set_string(&verb, None, OsStr::new("existing label")).unwrap();
+        set_string(&verb, Some("Icon"), OsStr::new("existing icon")).unwrap();
+        set_string(&command, None, OsStr::new("existing command")).unwrap();
+        fs::remove_file(scratch.directory.join(GUI_EXE)).unwrap();
+
+        let error = registry.install(&expected).unwrap_err();
+        assert_eq!(error.source.kind(), io::ErrorKind::NotFound);
+        for (key, name, value) in [
+            (&verb, None, "existing label"),
+            (&verb, Some("Icon"), "existing icon"),
+            (&command, None, "existing command"),
+        ] {
+            assert_eq!(read_string(key, name).unwrap(), Some(OsString::from(value)));
+        }
+        assert!(Key::open(&registry.key(VERBS[1])).unwrap().is_none());
+    }
+
+    #[test]
+    fn registry_write_failure_is_reported_as_an_os_error() {
+        let scratch = Scratch::new();
+        let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
+        // The native key path cannot fit in a Windows UNICODE_STRING (byte length is u16).
+        let classes = format!(r"{}\{}", scratch.key, "x".repeat(32_768));
+        let registry = Registry { classes: &classes };
+        let error = registry.install(&expected).unwrap_err();
+        assert_eq!(error.operation, "无法写入右键入口");
+        assert!(error.target.starts_with(&scratch.key));
+        assert!(error.target.ends_with(VERBS[0]));
+        assert!(error.source.raw_os_error().is_some());
     }
 
     #[test]
