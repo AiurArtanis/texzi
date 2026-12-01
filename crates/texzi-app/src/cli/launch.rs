@@ -69,7 +69,7 @@ pub(super) fn open(args: OpenArgs) -> Report {
     let mut report = Report::new("open");
     let wait = args.wait;
     let request = validate(args, &mut report);
-    if report.code != 0 {
+    if report.code == 2 {
         return report;
     }
     let binary = match std::env::current_exe() {
@@ -79,6 +79,15 @@ pub(super) fn open(args: OpenArgs) -> Report {
             return report;
         }
     };
+    if report.code != 0 {
+        // Preserve both independent diagnoses without starting a window on bad input.
+        match binary.metadata() {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => report.fail(4, "gui_launch", Some(&binary), "同包工作台不是普通文件"),
+            Err(e) => report.fail(4, "gui_launch", Some(&binary), e.to_string()),
+        }
+        return report;
+    }
     match windows::GuiProcess::spawn(&binary, &request.gui_args()) {
         Ok(child) => {
             report.data.insert("pid".into(), child.id.into());

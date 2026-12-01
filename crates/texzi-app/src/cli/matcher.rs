@@ -9,7 +9,7 @@ use std::{
 use serde_json::{Value, json};
 use texzi_search::{
     Literal, Options, Rope, Scope,
-    pcre::{Budget, RegexError, RegexQuery, RegexSubject, validate_pattern},
+    pcre::{Budget, PrefixFailure, RegexError, RegexQuery, RegexSubject, validate_pattern},
 };
 use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
 
@@ -82,9 +82,10 @@ impl Matcher {
         path: &Path,
         relative_path: &str,
         remaining: usize,
-    ) -> Result<(Vec<Value>, bool), MatchError> {
+        hits: &mut Vec<Value>,
+    ) -> Result<bool, MatchError> {
         let rope = Rope::from_str(text);
-        let (ranges, more) = match self {
+        let prefix = match self {
             Self::Literal(literal) => {
                 let mut ranges = Vec::new();
                 let stop = literal
@@ -102,7 +103,7 @@ impl Matcher {
                         },
                     )
                     .map_err(|_| RegexError::Cancelled)?;
-                (ranges, stop.is_break())
+                Ok((ranges, stop.is_break()))
             }
             Self::Regex { pattern, options } => {
                 let cancel = AtomicBool::new(false);
@@ -116,34 +117,47 @@ impl Matcher {
                     },
                     remaining,
                     &budget,
-                )?
+                )
             }
         };
         drop(rope);
-        if ranges.is_empty() {
-            return Ok((Vec::new(), more));
-        }
-        let path = path_text(path);
-        let mut cursor = LineCursor::new(text);
-        let mut hits = Vec::new();
-        hits.try_reserve_exact(ranges.len())
-            .map_err(|_| RegexError::Resource)?;
-        for range in ranges {
-            let matched = text.get(range.clone()).ok_or(RegexError::Worker)?;
-            cursor.seek(range.start)?;
-            hits.push(json!({
-                "path": path,
-                "relativePath": relative_path,
-                "line": cursor.line_number,
-                "column": cursor.column,
-                "utf16Column": cursor.utf16_column,
-                "normalizedByteRange": [range.start, range.end],
-                "matchText": matched,
-                "preview": cursor.preview(&range),
-            }));
-        }
-        Ok((hits, more))
+        publish_prefix(text, path, relative_path, prefix, hits)
     }
+}
+
+fn publish_prefix(
+    text: &str,
+    path: &Path,
+    relative_path: &str,
+    prefix: Result<(Vec<Range<usize>>, bool), PrefixFailure>,
+    hits: &mut Vec<Value>,
+) -> Result<bool, MatchError> {
+    let (ranges, outcome) = match prefix {
+        Ok((ranges, more)) => (ranges, Ok(more)),
+        Err(failure) => (failure.ranges, Err(MatchError::from(failure.error))),
+    };
+    if ranges.is_empty() {
+        return outcome;
+    }
+    let path = path_text(path);
+    let mut cursor = LineCursor::new(text);
+    hits.try_reserve(ranges.len())
+        .map_err(|_| RegexError::Resource)?;
+    for range in ranges {
+        let matched = text.get(range.clone()).ok_or(RegexError::Worker)?;
+        cursor.seek(range.start)?;
+        hits.push(json!({
+            "path": path,
+            "relativePath": relative_path,
+            "line": cursor.line_number,
+            "column": cursor.column,
+            "utf16Column": cursor.utf16_column,
+            "normalizedByteRange": [range.start, range.end],
+            "matchText": matched,
+            "preview": cursor.preview(&range),
+        }));
+    }
+    outcome
 }
 
 /// Matches arrive in source order. Segment only lines with hits and advance both
@@ -236,10 +250,37 @@ mod tests {
     }
 
     fn hits(pattern: &str, text: &str, limit: usize) -> (Vec<Value>, bool) {
-        Matcher::new(pattern, false, true, false)
+        let mut rows = Vec::new();
+        let more = Matcher::new(pattern, false, true, false)
             .unwrap()
-            .hits(text, &path(), "子目录/中文 空格.txt", limit)
-            .unwrap()
+            .hits(text, &path(), "子目录/中文 空格.txt", limit, &mut rows)
+            .unwrap();
+        (rows, more)
+    }
+
+    #[test]
+    fn timeout_keeps_current_file_rows_and_the_runtime_diagnostic() {
+        let previous = json!({"relativePath": "earlier.txt"});
+        let mut rows = vec![previous.clone()];
+        let error = publish_prefix(
+            "猫\nx",
+            &path(),
+            "中断.txt",
+            Err(PrefixFailure {
+                ranges: vec![0..3, 4..4],
+                error: RegexError::Timeout,
+            }),
+            &mut rows,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, 4);
+        assert_eq!(error.message, RegexError::Timeout.to_string());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0], previous);
+        assert_eq!(rows[1]["matchText"], "猫");
+        assert_eq!(rows[1]["relativePath"], "中断.txt");
+        assert_eq!(rows[2]["line"], 2);
+        assert_eq!(rows[2]["normalizedByteRange"], json!([4, 4]));
     }
 
     #[test]
@@ -256,7 +297,7 @@ mod tests {
             assert!(!more);
             assert_eq!(rows.len(), 1);
             let row = &rows[0];
-            assert_eq!(row["path"], path_text(&path()));
+            assert_eq!(row["path"].as_str(), path_text(&path()));
             assert_eq!(row["relativePath"], "子目录/中文 空格.txt");
             assert_eq!(row["line"], line);
             assert_eq!(row["column"], column);

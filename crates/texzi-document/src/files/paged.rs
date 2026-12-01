@@ -100,6 +100,11 @@ impl FileSource {
         self.identity == other.identity
     }
 
+    #[cfg(windows)]
+    pub(super) fn matches_handle(&self, file: &File) -> io::Result<bool> {
+        Ok(Handle::from_file(file.try_clone()?)? == self.identity)
+    }
+
     pub fn verify_path(&self, path: &Path) -> io::Result<()> {
         if Handle::from_path(path)? != self.identity {
             return Err(io::Error::other("该路径已指向另一个文件，请重新打开"));

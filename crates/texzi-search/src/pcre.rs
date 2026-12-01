@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use template::Parsed;
 use wire::{Operation, Request};
 
-pub use prefix::validate_pattern;
+pub use prefix::{PrefixFailure, validate_pattern};
 pub use template::{Piece, Replacement};
 pub use worker::worker_main;
 

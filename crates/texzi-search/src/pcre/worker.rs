@@ -147,7 +147,9 @@ impl Query {
             Operation::Prefix { limit } => {
                 let mut bytes = Vec::with_capacity(limit.min(wire::BATCH_BYTES / 8) * 8);
                 let mut observed = 0u64;
-                if !self.empty {
+                let scanned = if self.empty {
+                    Ok(())
+                } else {
                     enumerate(compiled, text, options, scope, 0, |range, _, _| {
                         observed += 1;
                         if observed > limit as u64 {
@@ -155,15 +157,20 @@ impl Query {
                         }
                         wire::push_range(&mut bytes, Some(range));
                         if bytes.len() == wire::BATCH_BYTES {
-                            wire::frame(output, wire::BATCH, &bytes)?;
+                            let sent = wire::frame(output, wire::BATCH, &bytes);
+                            // A failed write may already have sent part of this frame.
                             bytes.clear();
+                            sent?;
                         }
                         Ok(ControlFlow::Continue(()))
-                    })?;
-                }
+                    })
+                };
+                // Every buffered range came from a successful match. Deliver these
+                // before run() reports a later engine error on the same stream.
                 if !bytes.is_empty() {
                     wire::frame(output, wire::BATCH, &bytes)?;
                 }
+                scanned?;
                 wire::frame(output, wire::COUNT, &observed.to_le_bytes())?;
             }
             Operation::Search {
@@ -348,6 +355,52 @@ pub fn worker_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sends_short_prefix_before_reporting_an_engine_depth_limit() {
+        let text = "aabcdefgh";
+        let mut subject_bytes = Vec::new();
+        wire::write_subject(&mut subject_bytes, &crate::Rope::from_str(text)).unwrap();
+        let request = Request {
+            subject_len: text.len(),
+            pattern: "(*LIMIT_DEPTH=3)a|b(c(d(e(f(g(h))))))".into(),
+            options: Options {
+                case_sensitive: true,
+                whole_word: false,
+            },
+            scope: Scope::Document,
+            operation: Operation::Prefix { limit: 200 },
+        };
+        let mut output = Vec::new();
+        let (mut query, op) =
+            Query::open(request, &mut subject_bytes.as_slice(), &mut output).unwrap();
+        let error = query.execute(op, &mut output).unwrap_err();
+        assert_eq!(
+            error,
+            RegexError::EngineLimit {
+                code: pcre2_sys::PCRE2_ERROR_DEPTHLIMIT
+            }
+        );
+        wire::frame(&mut output, wire::ERROR, &wire::json(&error).unwrap()).unwrap();
+
+        let mut frames = output.as_slice();
+        let mut payload = Vec::new();
+        assert_eq!(
+            wire::next_frame(&mut frames, &mut payload).unwrap(),
+            wire::SUBJECT_READY
+        );
+        assert_eq!(
+            wire::next_frame(&mut frames, &mut payload).unwrap(),
+            wire::BATCH
+        );
+        let ranges: Vec<_> = payload
+            .chunks_exact(8)
+            .map(|pair| wire::get_range(pair, text.len()).unwrap().unwrap())
+            .collect();
+        assert_eq!(ranges, [0..1, 1..2]);
+        assert_eq!(wire::next_frame(&mut frames, &mut payload), Err(error));
+        assert!(frames.is_empty());
+    }
 
     #[test]
     fn subject_checks_declared_length_and_bytes_before_matching() {

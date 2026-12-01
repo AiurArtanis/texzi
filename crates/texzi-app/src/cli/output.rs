@@ -1,5 +1,6 @@
 use std::{
     io::{self, Write},
+    os::windows::ffi::OsStrExt,
     path::Path,
 };
 
@@ -7,8 +8,20 @@ use serde_json::{Map, Value, json};
 
 use super::args::Format;
 
-pub(super) fn path_text(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
+pub(super) fn path_text(path: &Path) -> Option<&str> {
+    path.to_str()
+}
+
+pub(super) fn file_record(path: &Path, mut row: Value) -> Value {
+    let text = path.to_str();
+    row["path"] = json!(text);
+    if text.is_none() {
+        // JSON strings cannot encode an unpaired UTF-16 unit. Keep the native
+        // spelling on diagnostics and file receipts without inventing a filename.
+        row["pathUtf16"] = json!(path.as_os_str().encode_wide().collect::<Vec<_>>());
+        row["pathDisplay"] = json!(format!("{:?}", path.as_os_str()));
+    }
+    row
 }
 
 pub(super) struct Report {
@@ -67,13 +80,16 @@ impl Report {
         message: impl Into<String>,
     ) {
         self.outcome(code, reason);
-        self.errors
-            .push(json!({"reason":reason, "path":path.map(path_text), "message":message.into()}));
+        let issue = json!({"reason":reason, "path":null, "message":message.into()});
+        self.errors.push(match path {
+            Some(path) => file_record(path, issue),
+            None => issue,
+        });
     }
 
     fn print_errors(&self, err: &mut impl Write) -> io::Result<()> {
         for issue in &self.errors {
-            if let Some(path) = issue["path"].as_str() {
+            if let Some(path) = display_path(issue) {
                 write!(err, "{path}: ")?;
             }
             writeln!(err, "{}", issue["message"].as_str().unwrap_or_default())?;
@@ -88,7 +104,10 @@ impl Report {
         err: &mut impl Write,
     ) -> io::Result<()> {
         if self.code == 2 {
-            return self.print_errors(err);
+            self.print_errors(err)?;
+            if format != Format::Ndjson {
+                return Ok(());
+            }
         }
         if let Some(bytes) = self.raw.take() {
             if self.code != 0 {
@@ -100,7 +119,12 @@ impl Report {
             self.text(out)?;
             return self.print_errors(err);
         }
-        if self.command == "open" && self.code == 3 {
+        if self.command == "open"
+            && self
+                .errors
+                .iter()
+                .any(|issue| issue["reason"] == "io_error")
+        {
             self.print_errors(err)?;
         }
         if format == Format::Ndjson {
@@ -162,21 +186,12 @@ impl Report {
             "files" | "inspect" | "eol" => {
                 if let Some(items) = d.get("files").and_then(Value::as_array) {
                     for item in items {
+                        let path = display_path(item).unwrap_or_default();
                         match self.command {
-                            "files" => writeln!(out, "{}", string(item, "path"))?,
-                            "eol" => writeln!(
-                                out,
-                                "{}\t{}",
-                                string(item, "path"),
-                                string(item, "status")
-                            )?,
+                            "files" => writeln!(out, "{path}")?,
+                            "eol" => writeln!(out, "{}\t{}", path, string(item, "status"))?,
                             _ => {
-                                write!(
-                                    out,
-                                    "{}\t{}",
-                                    string(item, "path"),
-                                    string(item, "status")
-                                )?;
+                                write!(out, "{}\t{}", path, string(item, "status"))?;
                                 for key in [
                                     "bytes",
                                     "encoding",
@@ -256,6 +271,12 @@ fn string<'a>(record: &'a Value, key: &str) -> &'a str {
     record[key].as_str().unwrap_or_default()
 }
 
+fn display_path(record: &Value) -> Option<&str> {
+    record["path"]
+        .as_str()
+        .or_else(|| record["pathDisplay"].as_str())
+}
+
 fn write_json(out: &mut impl Write, value: &impl serde::Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut *out, value)?;
     out.write_all(b"\n")
@@ -264,6 +285,26 @@ fn write_json(out: &mut impl Write, value: &impl serde::Serialize) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsed_ndjson_syntax_error_terminates_but_json_usage_errors_have_no_stdout() {
+        for format in [Format::Text, Format::Json, Format::Ndjson] {
+            let mut report = Report::new("search");
+            report.fail(2, "invalid_pattern", None, "invalid pattern");
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            report.write(format, &mut out, &mut err).unwrap();
+            assert_eq!(err, b"invalid pattern\n");
+            if format == Format::Ndjson {
+                let end: Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(end["type"], "summary");
+                assert_eq!(end["complete"], false);
+                assert_eq!(end["exitCode"], 2);
+                assert_eq!(end["errors"][0]["reason"], "invalid_pattern");
+            } else {
+                assert!(out.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn mixed_outcomes_keep_diagnostics_and_respect_documented_order() {

@@ -61,6 +61,20 @@ impl Discovery {
             .fail(3, "io_error", Some(path), error.to_string());
     }
 
+    fn reportable_path(&mut self, path: &Path) -> bool {
+        if path.to_str().is_some() {
+            return true;
+        }
+        self.io_errors += 1;
+        self.report.fail(
+            3,
+            "path_not_unicode",
+            Some(path),
+            "文件名包含无法以 Unicode 字符串回传的 UTF-16 单元。",
+        );
+        false
+    }
+
     fn truncate(&mut self, reason: &'static str) {
         if !self.limits.contains(&reason) {
             self.limits.push(reason);
@@ -83,8 +97,12 @@ impl Discovery {
         max_entries: usize,
         mut on_file: impl FnMut(&mut Self, &Path, &str, u64) -> ControlFlow<()>,
     ) {
+        if !self.reportable_path(root) {
+            return;
+        }
         let walked = quick_open::walk_files(root, max_entries, &AtomicBool::new(false), |entry| {
             match entry {
+                quick_open::WalkEntry::File { path, .. } if !self.reportable_path(path) => {}
                 quick_open::WalkEntry::File { path, bytes } => match path.strip_prefix(root) {
                     Ok(relative) => {
                         return on_file(self, path, &quick_open::relative_display(relative), bytes);
@@ -173,18 +191,16 @@ impl Search<'_> {
         text: &str,
     ) -> ControlFlow<()> {
         run.scanned_text += 1;
+        let remaining = self.max_hits - self.hits.len();
         match self
             .matcher
-            .hits(text, path, relative, self.max_hits - self.hits.len())
+            .hits(text, path, relative, remaining, self.hits)
         {
-            Ok((found, more)) => {
-                self.hits.extend(found);
-                if more {
-                    run.truncate("max_hits");
-                    return ControlFlow::Break(());
-                }
-                ControlFlow::Continue(())
+            Ok(true) => {
+                run.truncate("max_hits");
+                ControlFlow::Break(())
             }
+            Ok(false) => ControlFlow::Continue(()),
             Err(error) => {
                 run.match_error(Some(path), error);
                 ControlFlow::Break(())
@@ -289,6 +305,9 @@ fn run_search(args: &SearchArgs, run: &mut Discovery, hits: &mut Vec<Value>) {
             Err(error) => return run.io_error(path, error),
         };
         run.target(&path, "file");
+        if !run.reportable_path(&path) {
+            return;
+        }
         if args.max_entries == 0 {
             run.truncate("max_entries");
             return;

@@ -1,5 +1,7 @@
 //! Windows file writes for the editor.
+mod checked;
 use super::paged::FileSource;
+pub use checked::PostReplaceConflict;
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
@@ -13,9 +15,21 @@ use windows_sys::Win32::{
     Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW},
 };
 
+#[derive(Clone, Copy)]
+enum Commit<'a> {
+    Create,
+    Replace,
+    ReplacePinned(&'a FileSource),
+}
+
 /// When replacing an open document, expected holds its last on-disk bytes.
 pub fn write(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
-    write_validated(path, bytes, expected.is_some(), |target| {
+    let commit = if expected.is_some() {
+        Commit::Replace
+    } else {
+        Commit::Create
+    };
+    write_validated(path, bytes, commit, |target| {
         if let Some(expected) = expected
             && fs::read(target)? != expected
         {
@@ -38,7 +52,8 @@ pub fn write_from(
     source: &FileSource,
     original: &[u8],
 ) -> io::Result<()> {
-    write_validated(target, bytes, previous_target.is_some(), |target| {
+    let commit = previous_target.map_or(Commit::Create, Commit::ReplacePinned);
+    write_validated(target, bytes, commit, |target| {
         source.verify_path(source_path)?;
         if source.len != original.len() as u64 {
             return Err(io::Error::other("输入文件字节数已变更"));
@@ -62,7 +77,7 @@ pub fn write_from(
 fn write_validated(
     path: &Path,
     bytes: &[u8],
-    replace_existing: bool,
+    commit: Commit<'_>,
     validate: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let name = path
@@ -79,19 +94,34 @@ fn write_validated(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少目标目录"))?
         .canonicalize()?;
     let target = parent.join(name);
-    let (temp, mut file) = create_temp(&parent)?;
+    let (mut temp, mut file) = create_temp(&parent)?;
     let write = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     write?;
-    if replace_existing && fs::metadata(&target)?.permissions().readonly() {
+    if !matches!(commit, Commit::Create) && fs::metadata(&target)?.permissions().readonly() {
         return Err(io::Error::from_raw_os_error(5));
     }
+    let checked = match commit {
+        Commit::ReplacePinned(previous) => {
+            Some((checked::Staged::pin(&temp.path, bytes)?, previous))
+        }
+        _ => None,
+    };
     validate(&target)?;
-    if replace_existing {
-        replace(&target, &temp.0)
-    } else {
-        move_file(&temp.0, &target)
+    if matches!(commit, Commit::Create) {
+        return move_file(&temp.path, &target);
     }
+    let backup = replace_with_backup(&target, &temp.path)?;
+    if let Some((staged, previous)) = checked {
+        // The kernel consumed this name. Recovery can take time; an unrelated
+        // file subsequently created here must not be unlinked by the drop guard.
+        temp.cleanup = false;
+        return staged.confirm(&target, &backup, previous);
+    }
+    if let Err(error) = fs::remove_file(&backup) {
+        eprintln!("无法删除保存备份 {}: {error}", backup.display());
+    }
+    Ok(())
 }
 
 fn create_temp(parent: &Path) -> io::Result<(TempPath, File)> {
@@ -101,18 +131,31 @@ fn create_temp(parent: &Path) -> io::Result<(TempPath, File)> {
         let nonce = u128::from_ne_bytes(random);
         let path = parent.join(format!(".texzi-{nonce:032x}.tmp"));
         match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((TempPath(path), file)),
+            Ok(file) => {
+                return Ok((
+                    TempPath {
+                        path,
+                        cleanup: true,
+                    },
+                    file,
+                ));
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
     }
 }
 
-struct TempPath(PathBuf);
+struct TempPath {
+    path: PathBuf,
+    cleanup: bool,
+}
 
 impl Drop for TempPath {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if self.cleanup {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -131,7 +174,7 @@ fn move_file(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn replace(target: &Path, temp: &Path) -> io::Result<()> {
+fn replace_with_backup(target: &Path, temp: &Path) -> io::Result<PathBuf> {
     // ReplaceFileW can return 1177 after moving the original to the backup name.
     let mut backup_name = OsString::from(temp.as_os_str());
     backup_name.push(".bak");
@@ -157,10 +200,7 @@ fn replace(target: &Path, temp: &Path) -> io::Result<()> {
         )
     };
     if result != 0 {
-        if let Err(error) = fs::remove_file(&backup) {
-            eprintln!("无法删除保存备份 {}: {error}", backup.display());
-        }
-        return Ok(());
+        return Ok(backup);
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32)

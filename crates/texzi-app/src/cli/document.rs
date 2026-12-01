@@ -1,12 +1,16 @@
 use super::{
     args::{DocumentArgs, EolArgs, EolMode},
-    output::{Report, path_text},
+    output::{Report, file_record},
 };
 use serde_json::{Value, json};
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 use texzi_document::files::{
     Encoding, FileError,
     paged::FileSource,
+    save::PostReplaceConflict,
     scan::{LineEndings, ScanStatus},
 };
 
@@ -20,6 +24,13 @@ const MODEL_LIMIT: &str = "超出完整模型上限（256 MiB 或 2,000,000 行�
 struct Failure {
     reason: &'static str,
     message: String,
+    publication: Option<Publication>,
+}
+
+struct Publication {
+    bytes_written: usize,
+    recovery_state: &'static str,
+    recovery_path: Option<PathBuf>,
 }
 
 impl Failure {
@@ -27,12 +38,41 @@ impl Failure {
         Self {
             reason,
             message: message.into(),
+            publication: None,
+        }
+    }
+
+    fn post_replace(
+        message: String,
+        bytes_written: usize,
+        recovery_state: &'static str,
+        recovery_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            reason: "target_changed_during_replace",
+            message,
+            publication: Some(Publication {
+                bytes_written,
+                recovery_state,
+                recovery_path,
+            }),
         }
     }
 }
 
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Self {
+        if let Some(conflict) = e
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<PostReplaceConflict>())
+        {
+            return Self::post_replace(
+                conflict.to_string(),
+                conflict.bytes_written,
+                conflict.recovery_state,
+                conflict.recovery_path.clone(),
+            );
+        }
         Self::new("io_error", e.to_string())
     }
 }
@@ -84,7 +124,7 @@ fn inspect_one(path: &Path, encoding: Option<Encoding>) -> Result<Value, Failure
     let scan = source.scan_text(encoding, |_, _| {})?;
     source.verify_path(path)?;
     let mut item = json!({
-        "path": path_text(path), "status": "inspected", "bytes": source.len, "bom": scan.bom,
+        "status": "inspected", "bytes": source.len, "bom": scan.bom,
         "encoding": scan.encoding.map(encoding_name).unwrap_or("undetermined"),
         "modeEligibility": if scan.byte_preview { "byte-preview" } else { "paged-readonly" },
         "completeScan": false, "logicalLines": null, "eol": "unknown", "eolCounts": null
@@ -110,16 +150,31 @@ fn inspect_one(path: &Path, encoding: Option<Encoding>) -> Result<Value, Failure
             item["candidateEncodings"] = json!(["gbk", "gb18030", "windows-1252"]);
         }
     }
-    Ok(item)
+    Ok(file_record(path, item))
 }
 
 fn failed(report: &mut Report, path: &Path, error: Failure) -> Value {
-    let item = json!({
-        "path": path_text(path), "status": "failed",
+    let mut item = json!({
+        "status": "failed",
         "error": {"reason": error.reason, "message": error.message}
     });
+    if let Some(publication) = error.publication {
+        item["replaceCommitted"] = json!(true);
+        item["recoveryState"] = json!(publication.recovery_state);
+        item["recoveryPath"] = json!(publication.recovery_path.as_deref().and_then(Path::to_str));
+        if let Some(path) = publication
+            .recovery_path
+            .as_deref()
+            .filter(|p| p.to_str().is_none())
+        {
+            let native = file_record(path, json!({}));
+            item["recoveryPathUtf16"] = native["pathUtf16"].clone();
+            item["recoveryPathDisplay"] = native["pathDisplay"].clone();
+        }
+        item["bytesWritten"] = json!(publication.bytes_written);
+    }
     report.fail(3, error.reason, Some(path), error.message);
-    item
+    file_record(path, item)
 }
 
 pub(super) fn inspect(args: &DocumentArgs) -> Report {
@@ -149,11 +204,16 @@ pub(super) fn eol(args: &EolArgs) -> Report {
                 if let Some(bytes) = outcome.raw {
                     report.raw = Some(bytes);
                 }
-                json!({"path": path_text(path), "status": outcome.status, "bytesWritten": outcome.written, "error": null})
+                file_record(
+                    path,
+                    json!({"status": outcome.status, "bytesWritten": outcome.written, "error": null}),
+                )
             }
             Err(e) => {
                 let mut item = failed(&mut report, path, e);
-                item["bytesWritten"] = json!(0);
+                if item.get("bytesWritten").is_none() {
+                    item["bytesWritten"] = json!(0);
+                }
                 item
             }
         };

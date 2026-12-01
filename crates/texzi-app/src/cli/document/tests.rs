@@ -248,3 +248,48 @@ fn lf_budget_is_inclusive_for_inspect_and_stdout_at_the_real_threshold() {
         assert!(fs::read(path).unwrap() == raw, "stdout modified the source");
     }
 }
+
+#[test]
+fn published_conflict_receipts_reach_file_rows_and_json_errors() {
+    use crate::cli::args::Format;
+
+    let root = Fixture::new();
+    let input = root.0.join("目标.txt");
+    let backup = root.0.join("保存备份.bak");
+    for (state, location) in [
+        ("restored_to_target", Some(input.clone())),
+        ("preserved_backup", Some(backup.clone())),
+        ("location_unconfirmed", None),
+    ] {
+        let message = match &location {
+            Some(path) => format!("已发布 4 字节，恢复位置 {}", path.display()),
+            None => "已发布 4 字节，无法核实恢复位置".to_owned(),
+        };
+        let mut report = Report::new("eol");
+        let error = Failure::post_replace(message.clone(), 4, state, location.clone());
+        let file = failed(&mut report, &input, error);
+        report.data.insert("files".into(), json!([file]));
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        report.write(Format::Json, &mut out, &mut err).unwrap();
+        let json: Value = serde_json::from_slice(&out).unwrap();
+        let file = &json["files"][0];
+        assert_eq!(json["exitCode"], 3);
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["errors"][0]["message"], message);
+        assert_eq!(file["error"]["message"], message);
+        assert_eq!(file["error"]["reason"], "target_changed_during_replace");
+        assert_eq!(file["bytesWritten"], 4);
+        assert_eq!(file["replaceCommitted"], true);
+        assert_eq!(file["recoveryState"], state);
+        assert_eq!(
+            file["recoveryPath"].as_str(),
+            location.as_ref().and_then(|p| p.to_str())
+        );
+        println!("{}", String::from_utf8(out).unwrap().trim());
+    }
+    let precommit = lf(&[&input], None, EolMode::InPlace);
+    assert_eq!(precommit.code, 3);
+    assert_eq!(precommit.data["files"][0]["bytesWritten"], 0);
+    assert!(precommit.data["files"][0].get("replaceCommitted").is_none());
+}

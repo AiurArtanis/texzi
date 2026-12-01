@@ -139,6 +139,44 @@ fn files_sorts_its_collected_candidates_and_distinguishes_an_exact_fit() {
     assert_eq!(capped.data["truncationReasons"], json!(["max_files"]));
 }
 
+#[test]
+fn unpaired_native_names_never_report_a_different_file_for_goto() {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    let mut fixture = Fixture::new();
+    let normal = fixture.file("\u{fffd}.txt", b"needle");
+    let mut units = vec![0xd800];
+    units.extend(".txt".encode_utf16());
+    let other = fixture.root.join(OsString::from_wide(&units));
+    fixture.files.push(other.clone());
+    fs::write(&other, b"needle").unwrap();
+    let normal = normal.canonicalize().unwrap();
+    let native: Vec<u16> = other
+        .canonicalize()
+        .unwrap()
+        .as_os_str()
+        .encode_wide()
+        .collect();
+
+    for (report, list) in [
+        (fixture.search("needle", 20, 20), "hits"),
+        (fixture.files(20, 20), "files"),
+    ] {
+        assert_eq!(report.code, 3);
+        let mut out = Vec::new();
+        report
+            .write(crate::cli::args::Format::Json, &mut out, &mut Vec::new())
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(payload[list].as_array().unwrap().len(), 1);
+        assert_eq!(payload[list][0]["path"].as_str(), normal.to_str());
+        assert_eq!(payload["errors"][0]["reason"], "path_not_unicode");
+        assert!(payload["errors"][0]["path"].is_null());
+        assert_eq!(payload["errors"][0]["pathUtf16"], json!(native));
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn a_locked_member_outranks_truncation_and_preserves_the_known_hit() {
