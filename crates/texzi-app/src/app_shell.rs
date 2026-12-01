@@ -6,6 +6,7 @@ mod fullscreen_zen;
 mod goto_line;
 mod large_file;
 mod line_endings;
+mod save_status;
 mod sidebar_search;
 mod split_tabs;
 mod splitter;
@@ -573,6 +574,8 @@ struct Shell {
     draft_dialog_host: ElementRef,
     draft_close_focus_epoch: Cell<u64>,
     auto_saving: Signal<Option<u64>>,
+    saving_explicitly: Signal<bool>,
+    last_save_receipt: Signal<Option<save_status::SaveReceipt>>,
     split: Signal<Option<Rc<Document>>>,
     split_down: Signal<bool>,
     split_share: Signal<f32>,
@@ -879,6 +882,8 @@ impl Shell {
             draft_dialog_host: element_ref(),
             draft_close_focus_epoch: Cell::new(0),
             auto_saving: signal(None),
+            saving_explicitly: signal(false),
+            last_save_receipt: signal(None),
             split: signal(None),
             split_down: signal(false),
             split_share: signal(splitter::EQUAL_SHARE),
@@ -931,6 +936,14 @@ impl Shell {
         s.watch_draft_close_focus();
         find_panel::install(&s);
         goto_line::install(&s);
+        let title_shell = Rc::downgrade(&s);
+        effect(move || {
+            if let Some(shell) = title_shell.upgrade() {
+                let mut attributes = WindowAttributes::default();
+                attributes.title = Some(save_status::window_title(&shell).into());
+                shell.window.set(attributes);
+            }
+        });
         sidebar_search::install(&s);
         let workspace = s.clone();
         let previous_group = stored(None::<(Rc<Document>, bool)>);
@@ -1746,6 +1759,9 @@ impl Shell {
         );
     }
     fn save(self: &Rc<Self>, all: bool, save_as: bool) {
+        if self.saving_explicitly.get() {
+            return;
+        }
         let targets = if all {
             self.docs.with(|docs| {
                 docs.iter()
@@ -1774,17 +1790,28 @@ impl Shell {
             return;
         }
         let shell = self.clone();
-        self.modal.set(true);
-        spawn(async move {
-            while shell.auto_saving.get().is_some() {
-                let _ = next_frame().await;
-            }
-            let result = shell.save_documents(targets, save_as).await;
-            shell.modal.set(false);
-            if let Err(error) = result {
-                shell.explain("保存失败", &error);
-            }
+        self.saving_explicitly.set(true);
+        self.owner.run(|| {
+            spawn(async move {
+                while shell.auto_saving.get().is_some() {
+                    let _ = next_frame().await;
+                }
+                let result = shell.save_documents(targets, save_as).await;
+                shell.saving_explicitly.set(false);
+                if let Err(error) = result {
+                    shell.explain("保存失败", &error);
+                }
+            })
         });
+    }
+    async fn save_dialog<F: std::future::Future>(&self, show: impl FnOnce() -> F) -> F::Output {
+        while self.modal.get() {
+            let _ = next_frame().await;
+        }
+        self.modal.set(true);
+        let result = self.owner.run(show).await;
+        self.modal.set(false);
+        result
     }
     async fn save_documents(
         self: &Rc<Self>,
@@ -1803,29 +1830,38 @@ impl Shell {
             loop {
                 if choose_path {
                     let dialog = save_path_dialog(original.as_deref(), save_as);
-                    destination = self.owner.run(|| pick_save_path(dialog)).await?;
+                    destination = self.save_dialog(|| pick_save_path(dialog)).await?;
                     if destination.is_none() {
                         self.show_cancelled_save(saved);
                         return Ok(());
                     }
+                    self.restore_editor_focus();
                     choose_path = false;
                 }
                 let path = destination.as_ref().unwrap();
                 let replace = original.as_ref().is_some_and(|old| old == path);
-                self.restore_editor_focus();
-                self.notice.set(format!("正在保存 {}", doc.name()));
+                let pending_notice = format!("正在保存 {}", doc.name());
+                self.notice.set(pending_notice.clone());
                 match doc.source.save_file(path.clone(), replace, use_utf8).await {
-                    Ok(()) => {
+                    Ok(completion) => {
                         self.remember(path);
                         doc.path.set(Some(path.clone()));
                         doc.auto_save.after_explicit_save();
                         session_recovery::saved(self, &doc);
                         saved += 1;
-                        self.show_saved(&doc);
+                        if self.notice.with(|notice| *notice == pending_notice) {
+                            self.notice.set(String::new());
+                        }
+                        self.record_save(
+                            &doc,
+                            path,
+                            Some(completion.revision),
+                            completion.newer_edits,
+                        );
                         break;
                     }
                     Err(SaveError::Encoding) => {
-                        if !self.confirm_save_as_utf8().await? {
+                        if !self.save_dialog(|| self.confirm_save_as_utf8()).await? {
                             self.show_cancelled_save(saved);
                             return Ok(());
                         }
@@ -1833,8 +1869,7 @@ impl Shell {
                     }
                     Err(SaveError::Other(message)) => {
                         let answer = self
-                            .owner
-                            .run(|| {
+                            .save_dialog(|| {
                                 nsh_base::alert_dialog()
                                     .title("保存失败")
                                     .description(format!("{message}\n保存未完成，编辑内容仍在。"))
@@ -1882,16 +1917,20 @@ impl Shell {
             format!("已保存 {saved} 个文档，已取消剩余保存")
         });
     }
-    fn show_saved(&self, doc: &Document) {
-        let newer = if doc.source.is_dirty().unwrap_or(true) {
-            " · 仍有较新的未保存修改"
-        } else {
-            ""
-        };
-        self.notice.set(format!("已保存 {}{newer}", doc.name()));
+    fn record_save(&self, doc: &Document, path: &Path, revision: Option<u64>, newer_edits: bool) {
+        self.last_save_receipt.set(Some(save_status::SaveReceipt {
+            doc_id: doc.id,
+            saved_path: path.to_owned(),
+            saved_revision: revision,
+            newer_edits_at_completion: newer_edits,
+        }));
     }
     fn close_window(self: &Rc<Self>) {
         if self.modal.get() {
+            return;
+        }
+        if self.saving_explicitly.get() {
+            self.notice.set("保存完成后可关闭窗口".into());
             return;
         }
         if self.auto_saving.get().is_some() {
@@ -1975,6 +2014,10 @@ impl Shell {
     }
     fn close_tab(self: &Rc<Self>, id: u64) {
         if self.modal.get() {
+            return;
+        }
+        if self.saving_explicitly.get() {
+            self.notice.set("保存完成后可关闭标签".into());
             return;
         }
         if self.auto_saving.get() == Some(id) {
@@ -4259,6 +4302,7 @@ fn settings_tab_button(shell: Rc<Shell>) -> impl IntoElement {
 }
 
 fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl IntoElement {
+    let tab_name_shell = s.clone();
     let active = s.active;
     let settings_tab = s.settings_tab;
     let tab = s.clone();
@@ -4309,9 +4353,9 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                     )
                 })
                 .accessibility_label(move || {
-                    Some(SharedString::from(
-                        tab_document.with(|document| document.name()),
-                    ))
+                    Some(SharedString::from(tab_document.with(|document| {
+                        save_status::tab_accessibility_label(&tab_name_shell, document)
+                    })))
                 })
                 .selected(move || active.get() == id && settings_tab.get() != SettingsTab::Active)
                 .child(dynamic(move || {
@@ -4340,11 +4384,7 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                         ),
                 )
                 .child(when(
-                    move || {
-                        let doc = tab_document.get();
-                        doc.source.track();
-                        doc.needs_close_confirmation()
-                    },
+                    move || tab_document.with(|doc| save_status::is_dirty(doc)),
                     || {
                         view()
                             .w(px(6.0))
@@ -4740,10 +4780,6 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
     if import_complete {
         message = LARGE_IMPORT_COMPLETE.to_owned();
     }
-    let dirty = current.as_ref().is_some_and(|doc| {
-        doc.source.track();
-        doc.needs_close_confirmation()
-    });
     let large = current.as_ref().and_then(|doc| doc.large.as_ref());
     let important = |message: &str| {
         ["失败", "未能", "无法", "错误"]
@@ -4752,18 +4788,10 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
     };
     let tone = if important(&message) {
         "error-fg"
-    } else if dirty || large.is_some() {
+    } else if large.is_some() {
         "warning-fg"
-    } else if message.starts_with("已保存") {
-        "success-fg"
     } else {
         "muted-readable"
-    };
-    let message = match (dirty, message.is_empty() || message.starts_with("已保存")) {
-        (true, true) => "未保存".to_owned(),
-        (true, false) => format!("{message} · 未保存"),
-        (false, _) if message.is_empty() && large.is_none() => "就绪".to_owned(),
-        _ => message,
     };
     let message = if let Some(large) = large {
         let archived = current.as_ref().is_some_and(|doc| {
@@ -4790,9 +4818,7 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
         message
     };
     if large.is_none()
-        && !dirty
-        && !import_complete
-        && (message == "就绪" || message.starts_with("已保存"))
+        && message.is_empty()
         && let Some(scope) = find_panel::status_scope(document)
     {
         return (scope, "muted-readable");
@@ -4813,8 +4839,6 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
         if let Some(hints) = hints {
             return if important(&message) {
                 (format!("{message} · {hints}"), tone)
-            } else if dirty {
-                (format!("未保存 · {hints}"), "warning-fg")
             } else if import_complete {
                 (format!("{hints} · {LARGE_IMPORT_COMPLETE}"), "warning-fg")
             } else {
@@ -4841,30 +4865,24 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
         .text_color(secondary_foreground)
         .text_size(px(font_size("meta")))
         .tabular_nums()
-        .child(
-            view()
-                .size(px(6.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(move || {
-                    color(match status.get().1 {
-                        "muted-readable" => "success-fg",
-                        state => state,
-                    })
-                }),
-        )
-        .child(
-            text(move || status.get().0)
-                .text_color(move || color(status.get().1))
-                .flex_1()
-                .min_w(px(0.0))
-                .number_of_lines(1)
-                .text_overflow(EllipsizeMode::Tail),
-        )
+        .child(save_status::primary(shell.clone()))
+        .child(save_status::secondary(shell.clone()))
+        .child(dynamic(move || {
+            let (message, tone) = status.get();
+            (!message.is_empty()).then(|| {
+                text(message.clone())
+                    .accessible(true)
+                    .label(message)
+                    .text_color(move || color(tone))
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_overflow(EllipsizeMode::Tail)
+            })
+        }))
         .child(dynamic(move || {
             let doc = shell.selected_document()?;
             let compact = shell.compact_menu();
-            let show_optional = !compact || status.get().1 == "muted-readable";
             if doc.large.is_some() {
                 return None;
             }
@@ -4923,9 +4941,6 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
             }
             let ending = line_endings::status_button(shell.clone(), newline);
             if compact {
-                if show_optional {
-                    fields = fields.child(text(encoding).number_of_lines(1));
-                }
                 return Some(fields.child(ending).into_element());
             }
             Some(
@@ -5237,6 +5252,14 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                         let open = directory && expanded.contains(&path);
                         let kind = (!directory).then(|| file_kind(&path)).flatten();
                         let s = s.clone();
+                        let dirty_shell = s.clone();
+                        let dirty_path = path.clone();
+                        let dirty = computed(move || {
+                            !directory
+                                && save_status::opened_document(&dirty_shell, &dirty_path)
+                                    .is_some_and(|doc| save_status::is_dirty(&doc))
+                        });
+                        let accessible_name = label.clone();
                         let highlighted = s.clone();
                         let row_path = path.clone();
                         let selected = computed(move || {
@@ -5261,7 +5284,13 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                             .pr(px(8.0))
                             .rounded(px(7.0))
                             .app_class(CONTROL_STATES)
-                            .accessibility_label(label.clone())
+                            .accessibility_label(move || {
+                                Some(SharedString::from(if dirty.get() {
+                                    format!("{accessible_name}（未保存）")
+                                } else {
+                                    accessible_name.clone()
+                                }))
+                            })
                             .selected(selected)
                             .bg(move || {
                                 if selected.get() {
@@ -5308,6 +5337,16 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                                     format!("{mib:.0} MiB")
                                 })
                             }))
+                            .child(when(
+                                move || dirty.get(),
+                                || {
+                                    view()
+                                        .size(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(|| color("warning-fg"))
+                                },
+                            ))
                             .on_press(move |_: &()| {
                                 if directory {
                                     s.expanded.update(|es| {

@@ -69,6 +69,7 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let activate = shell.clone();
     let close = shell.clone();
     let closing_doc = doc.clone();
+    let naming_doc = doc.clone();
     let path = doc.path;
     let group = if second { 2 } else { 1 };
     let id = doc.id;
@@ -96,10 +97,7 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     .number_of_lines(1)
     .text_overflow(EllipsizeMode::Tail);
     let badge = when(
-        move || {
-            doc.source.track();
-            doc.needs_close_confirmation()
-        },
+        move || save_status::is_dirty(&doc),
         || {
             view()
                 .w(px(6.0))
@@ -129,12 +127,9 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         })
         .text_color(move || color(if selected() { "selected-text" } else { "ink-1" }))
         .accessibility_label(move || {
-            let name = path.with(|path| {
-                path.as_ref()
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| format!("未命名-{id}"))
-            });
-            Some(SharedString::from(format!("编辑组 {group}：{name}")))
+            Some(SharedString::from(
+                save_status::split_tab_accessibility_label(&naming_doc, group),
+            ))
         })
         .selected(selected)
         .on_press(move |_: &()| {
@@ -192,9 +187,9 @@ mod tests {
     use nsh_core::{element::Root, platform::Os};
     use std::collections::BTreeMap;
 
-    const FIRST: &str = "编辑组 1：C:\\fixture\\left\\report.md";
-    const SECOND: &str = "编辑组 2：C:\\fixture\\right\\report.md";
-    const REPLACED: &str = "编辑组 1：C:\\fixture\\left\\replaced.md";
+    const FIRST: &str = "编辑组 1：C:\\fixture\\left\\report.md（已保存）";
+    const SECOND: &str = "编辑组 2：C:\\fixture\\right\\report.md（已保存）";
+    const REPLACED: &str = "编辑组 1：C:\\fixture\\left\\replaced.md（已保存）";
     const REPLACE_DOCUMENT: &str = "replace fixture document";
 
     #[derive(Clone, Copy)]

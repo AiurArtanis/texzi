@@ -30,6 +30,8 @@ struct EditorState {
     dirty: bool,
     path: Option<PathBuf>,
     notice: String,
+    receipt: Option<save_status::SaveReceipt>,
+    active: bool,
 }
 
 thread_local! {
@@ -80,6 +82,8 @@ fn SaveOverlapFixture() -> impl IntoElement {
                             dirty: doc.source.is_dirty().unwrap(),
                             path: doc.path.get(),
                             notice: observed.notice.get(),
+                            receipt: observed.last_save_receipt.get(),
+                            active: observed.current().is_some_and(|active| active.id == doc.id),
                         }
                     })
                 })
@@ -178,6 +182,33 @@ impl Harness {
             assert!(
                 Instant::now() < deadline,
                 "expected {expected}; got {notice}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for_save(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        probe: &Probe,
+        path: &Path,
+    ) -> Vec<EditorState> {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            self.drain(core);
+            let states = self.samples(core, probe);
+            let state = states.last().unwrap();
+            if state
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.saved_path == path)
+            {
+                return states;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no receipt for {path:?}: {}",
+                state.notice
             );
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -398,13 +429,91 @@ fn source_input_during_real_menu_save_keeps_newer_revision_dirty() {
         (accepted.revision, accepted.token),
         (newer.revision, newer.token)
     );
-    assert!(accepted.dirty && accepted.notice.contains("仍有较新的未保存修改"));
+    assert!(accepted.dirty);
+    let receipt = accepted.receipt.unwrap();
+    assert_eq!(receipt.saved_path, destination);
+    assert_eq!(receipt.saved_revision, Some(n.revision.0));
+    assert!(receipt.newer_edits_at_completion);
     eprintln!(
         "save overlap: captured={:?}, newer={:?}, accepted={:?}, disk=N, dirty={}",
         n.revision, newer.revision, accepted.revision, accepted.dirty
     );
     drop(core);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn earlier_named_save_does_not_replace_the_active_same_name_documents_state() {
+    let root = std::env::temp_dir().join(format!("texzi-same-name-save-{}", std::process::id()));
+    let first = root.join("east").join("notes.txt");
+    let second = root.join("west").join("notes.txt");
+    for (path, bytes) in [(&first, b"A"), (&second, b"B")] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let (started_tx, started_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let probe = Rc::new(Probe {
+        pause: RefCell::new(Some(Box::new(move |capture| {
+            started_tx.send(capture.revision).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+        }))),
+        states: RefCell::new(Vec::new()),
+        auto_save: Some((first.clone(), "off")),
+        next_file: Some(second.clone()),
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    harness.key(&mut core, "f6");
+    harness.key(&mut core, "ctrl+pageup");
+    assert!(
+        harness
+            .samples(&mut core, &probe)
+            .iter()
+            .any(|state| { state.active && state.path.as_ref() == Some(&first) })
+    );
+    harness.change_input(&mut core, "1");
+    harness.key(&mut core, "ctrl+s");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let revision = loop {
+        harness.drain(&mut core);
+        if let Ok(revision) = started_rx.try_recv() {
+            break revision;
+        }
+        assert!(Instant::now() < deadline, "save did not reach publication");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    harness.change_input(&mut core, "2");
+    harness.key(&mut core, "ctrl+pagedown");
+    let states = harness.samples(&mut core, &probe);
+    assert!(
+        states
+            .iter()
+            .any(|state| { state.active && state.path.as_ref() == Some(&second) && !state.dirty })
+    );
+    resume_tx.send(()).unwrap();
+    let states = harness.wait_for_save(&mut core, &probe, &first);
+    let a = states
+        .iter()
+        .find(|state| state.path.as_ref() == Some(&first))
+        .unwrap();
+    let b = states
+        .iter()
+        .find(|state| state.path.as_ref() == Some(&second))
+        .unwrap();
+    assert!(!a.active && a.dirty && a.revision.0 > revision.0);
+    assert!(b.active && !b.dirty);
+    let receipt = b.receipt.as_ref().unwrap();
+    assert_eq!(receipt.saved_path, first);
+    assert_eq!(receipt.saved_revision, Some(revision.0));
+    assert!(receipt.newer_edits_at_completion);
+    assert_eq!(std::fs::read(&first).unwrap(), b"1A");
+    assert_eq!(std::fs::read(&second).unwrap(), b"B");
+    drop(core);
+    for path in [first, second] {
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
 }
 
 #[test]
@@ -438,7 +547,7 @@ fn named_auto_save_uses_the_configured_trigger_and_protects_external_changes() {
         };
         blur(&mut core, &mut harness);
         let saved = harness
-            .wait_for_notice(&mut core, &probe, "已保存 named.txt")
+            .wait_for_save(&mut core, &probe, &path)
             .pop()
             .unwrap();
         assert!(!saved.dirty);
@@ -498,7 +607,7 @@ fn leaving_a_document_by_keyboard_saves_when_the_editor_is_unmounted() {
     // The real tab-navigation route replaces the mounted editor. No native Blur is injected.
     harness.key(&mut core, "ctrl+pageup");
     let saved = harness
-        .wait_for_notice(&mut core, &probe, "已保存 named.txt")
+        .wait_for_save(&mut core, &probe, &second)
         .pop()
         .unwrap();
     assert!(!saved.dirty);
