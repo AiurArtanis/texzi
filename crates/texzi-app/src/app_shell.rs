@@ -3,6 +3,7 @@ mod draft_close;
 pub(crate) mod find_panel;
 mod frontmatter_card;
 mod fullscreen_zen;
+mod goto_line;
 mod large_file;
 mod line_endings;
 mod sidebar_search;
@@ -550,7 +551,7 @@ struct Shell {
     panel: Signal<String>,
     line_endings_target: Cell<Option<(u64, bool)>>,
     line_endings_cancel: ElementRef,
-    query: Signal<String>,
+    goto_line: goto_line::State,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
     quick_generation: Cell<u64>,
@@ -856,7 +857,7 @@ impl Shell {
             panel: signal(String::new()),
             line_endings_target: Cell::new(None),
             line_endings_cancel: element_ref(),
-            query: signal(String::new()),
+            goto_line: goto_line::State::new(),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
             quick_generation: Cell::new(0),
@@ -929,6 +930,7 @@ impl Shell {
         auto_save::install(&s);
         s.watch_draft_close_focus();
         find_panel::install(&s);
+        goto_line::install(&s);
         sidebar_search::install(&s);
         let workspace = s.clone();
         let previous_group = stored(None::<(Rc<Document>, bool)>);
@@ -2258,6 +2260,7 @@ impl Shell {
     fn panel_composing(&self) -> bool {
         let panel = self.panel.get();
         (is_quick_panel(&panel) && self.quick_composing.get())
+            || (panel == goto_line::PANEL && self.goto_line.composing())
             || (panel == "folder" && self.search_composing.get())
             || (find_panel::is_open(&panel) && self.find_panel.editing())
     }
@@ -2297,7 +2300,10 @@ impl Shell {
             self.zen_exit.escape(None, true);
             return;
         }
-        if !self.panel.get().is_empty() {
+        if self.panel.get() == goto_line::PANEL {
+            self.zen_exit.escape(None, true);
+            goto_line::escape(self);
+        } else if !self.panel.get().is_empty() {
             self.zen_exit.escape(None, true);
             self.close_panel();
         } else {
@@ -2319,11 +2325,12 @@ impl Shell {
             self.focus_quick_origin();
             return;
         }
-        let closing_find = find_panel::is_open(&panel);
+        let owned_editor_panel = find_panel::is_open(&panel) || panel == goto_line::PANEL;
         if panel == line_endings::PANEL {
             self.line_endings_target.set(None);
         }
-        let previous = closing_find.then(|| self.current()).flatten();
+        let previous = owned_editor_panel.then(|| self.current()).flatten();
+        let second = self.second_active.get();
         self.find_panel.close();
         self.zen_exit.reset();
         self.cancel_quick(false);
@@ -2337,6 +2344,7 @@ impl Shell {
                     if let Some(shell) = shell.upgrade()
                         && shell.panel.get().is_empty()
                         && !shell.modal.get()
+                        && shell.second_active.get() == second
                         && shell
                             .current()
                             .is_some_and(|current| Rc::ptr_eq(&current, &doc))
@@ -2345,7 +2353,7 @@ impl Shell {
                     }
                 })
             });
-        } else if !closing_find {
+        } else if !owned_editor_panel {
             self.restore_editor_focus();
         }
     }
@@ -2509,7 +2517,7 @@ impl Shell {
             "texzi.navigation.quickOpen"=>self.open_quick("files"),
             "texzi.settings.open"=>{self.settings_view.locate(settings::THEME);self.show_settings();},
             "texzi.view.openPagedPreview"=>large_file::show_current_page(self),
-            "texzi.navigation.gotoLine"=>{if let Some(doc)=self.current(){doc.gate.to_source();if doc.gate.rich_mode.get(){self.notice.set(doc.gate.status.get());return;}}self.query.set(String::new());self.panel.set("line".into());self.notice.set("转到行的范围已切换为源码".into());},
+            goto_line::COMMAND => goto_line::open(self),
             "texzi.group.focusIndex"=>self.panel.set("groups".into()),
             "texzi.markdown.toggleSource"=>if let Some(doc)=self.current(){let target = !doc.displayed_rich(); self.request_mode(doc, target);},
             "texzi.find.open"|"texzi.find.replaceOpen"=>find_panel::open(self,id.ends_with("replaceOpen")),
@@ -4884,10 +4892,10 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                 .items_center()
                 .min_w(px(0.0))
                 .gap(px(12.0));
-            if show_optional && let Some(position) = position {
-                fields = fields.child(text(position).number_of_lines(1));
+            if let Some(position) = position {
+                fields = fields.child(goto_line::status_button(shell.clone(), position));
             }
-            if !rich {
+            if !rich && !compact {
                 let anchor = element_ref();
                 let activate = shell.clone();
                 let label_shell = shell.clone();
@@ -5954,7 +5962,9 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     if mode == line_endings::PANEL {
         return Some(line_endings::panel(s));
     }
-    let query = s.query;
+    if mode == goto_line::PANEL {
+        return Some(goto_line::panel(s));
+    }
     let close = s.clone();
     let mut panel = view().p(px(8.0)).gap(px(8.0)).bg(frame).child(
         center_action(nsh_base::button())
@@ -5985,54 +5995,6 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
                     .on_press(move |_: &()| {
                         second.focus_group(2);
                         second.panel.set(String::new());
-                    }),
-            );
-    } else if mode == "line" {
-        let run = s.clone();
-        panel = panel
-            .child(text("源码行或行:列（从 1 开始；列按字素簇，Tab 算 1 列）"))
-            .child(
-                form_input()
-                    .value(move || query.get())
-                    .on_change(move |v: &str| query.set(v.into()))
-                    .auto_focus(true)
-                    .on_submit(move |_: &str| {
-                        let result = run
-                            .current()
-                            .ok_or("没有活动文档".to_owned())
-                            .and_then(|d| {
-                                let (line, column) = line_column(&query.get())?;
-                                d.gate.to_source();
-                                if d.gate.rich_mode.get() {
-                                    return Err(d.gate.status.get());
-                                }
-                                d.source.go_to_line_column(line, column)?;
-                                Ok(d)
-                            });
-                        match result {
-                            Ok(doc) => {
-                                let second = run.second_active.get();
-                                run.close_panel();
-                                run.notice.set("已定位源码行列".into());
-                                let shell = run.clone();
-                                run.owner.run(|| {
-                                    spawn(async move {
-                                        // The native editor consumes the external selection at commit.
-                                        let _ = next_frame().await;
-                                        if shell.second_active.get() == second
-                                            && shell
-                                                .current()
-                                                .is_some_and(|current| Rc::ptr_eq(&current, &doc))
-                                            && !doc.displayed_rich()
-                                            && let Some(api) = doc.reference.api::<EditorApi>()
-                                        {
-                                            api.reveal_primary_caret(None);
-                                        }
-                                    })
-                                });
-                            }
-                            Err(e) => run.notice.set(e),
-                        }
                     }),
             );
     }

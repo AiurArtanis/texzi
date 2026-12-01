@@ -102,17 +102,30 @@ impl NativeView {
             return Err("列号从 1 开始，按字素计数，Tab 算 1 列".into());
         }
         let s = self.snapshot()?;
-        let row = line - 1;
-        let starts = logical_lf_starts(&s);
-        let start = *starts.get(row).ok_or("行号超出文档")?;
-        let end = starts.get(row + 1).map_or(s.rope.len_bytes(), |at| at - 1);
-        let body = s.rope.byte_slice(start..end).to_string();
-        let offset = body
-            .grapheme_indices(true)
-            .map(|(at, _)| at)
-            .chain(std::iter::once(body.len()))
-            .nth(column - 1)
-            .ok_or("列号超出本行；列按字素计数，Tab 算 1 列")?;
+        let range = self
+            .current_body()
+            .and_then(|body| body.logical_line_bytes(line - 1))
+            .ok_or("行号超出文档")?;
+        let start = range.start;
+        let mut end = range.end;
+        if start < end && s.rope.byte(end - 1) == b'\n' {
+            end -= 1;
+        }
+        let row = s.rope.byte_slice(start..end);
+        let column_offset = column - 1;
+        let offset = if row.len_chars() == row.len_bytes() {
+            (column_offset <= row.len_bytes()).then_some(column_offset)
+        } else {
+            let body = row.as_str().map_or_else(
+                || std::borrow::Cow::Owned(row.to_string()),
+                std::borrow::Cow::Borrowed,
+            );
+            body.grapheme_indices(true)
+                .map(|(at, _)| at)
+                .chain(std::iter::once(body.len()))
+                .nth(column_offset)
+        }
+        .ok_or("列号超出本行；列按字素计数，Tab 算 1 列")?;
         let at = start + offset;
         self.menu_select(&s, vec![(at, at)], 0)
     }
