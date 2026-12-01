@@ -1,0 +1,606 @@
+//! Per-user registration of the two Explorer folder verbs.
+
+use serde::Serialize;
+use std::{
+    ffi::{OsStr, OsString, c_void},
+    fmt, fs, io,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+};
+
+const CLASSES: &str = r"Software\Classes";
+const VERBS: [&str; 2] = [
+    r"Directory\shell\Texzi",
+    r"Directory\Background\shell\Texzi",
+];
+const GUI_EXE: &str = "texzi-app.exe";
+const LABEL: &str = "在 Texzi 中打开";
+// Appending the dot keeps the closing quote separate from the root's backslash.
+const WORKSPACE_ARGUMENTS: &str = r#" "--workspace" "%V\.""#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuState {
+    NotInstalled,
+    Healthy,
+    Partial,
+    PathMismatch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuEntryState {
+    Missing,
+    Invalid,
+    Healthy,
+    PathMismatch,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuEntry {
+    pub state: MenuEntryState,
+    pub registered_exe: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MenuStatus {
+    pub state: MenuState,
+    pub healthy: bool,
+    pub expected_exe: String,
+    pub folder: MenuEntry,
+    pub background: MenuEntry,
+}
+
+#[derive(Debug)]
+pub struct MenuError {
+    operation: &'static str,
+    target: String,
+    source: io::Error,
+}
+
+impl MenuError {
+    fn new(operation: &'static str, target: impl Into<String>, source: io::Error) -> Self {
+        Self {
+            operation,
+            target: target.into(),
+            source,
+        }
+    }
+}
+
+impl fmt::Display for MenuError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}（{}）：{}", self.operation, self.target, self.source)
+    }
+}
+
+impl std::error::Error for MenuError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+pub fn status() -> Result<MenuStatus, MenuError> {
+    let expected = ExpectedExe::current()?;
+    Registry { classes: CLASSES }.status(&expected)
+}
+
+pub fn install() -> Result<MenuStatus, MenuError> {
+    let expected = ExpectedExe::current()?;
+    let result = Registry { classes: CLASSES }.install(&expected);
+    notify_explorer();
+    result
+}
+
+pub fn uninstall() -> Result<MenuStatus, MenuError> {
+    let expected = ExpectedExe::current()?;
+    let result = Registry { classes: CLASSES }.uninstall(&expected);
+    notify_explorer();
+    result
+}
+
+struct ExpectedExe {
+    path: PathBuf,
+    is_file: bool,
+}
+
+impl ExpectedExe {
+    fn current() -> Result<Self, MenuError> {
+        let program = std::env::current_exe()
+            .map_err(|error| MenuError::new("无法定位右键入口的程序", GUI_EXE, error))?;
+        let directory = program.parent().ok_or_else(|| {
+            MenuError::new(
+                "无法定位右键入口的程序",
+                display_path(&program),
+                io::Error::other("找不到程序所在文件夹"),
+            )
+        })?;
+        Self::in_directory(directory)
+    }
+
+    fn in_directory(directory: &Path) -> Result<Self, MenuError> {
+        let path = directory.join(GUI_EXE);
+        let locate_error =
+            |error| MenuError::new("无法定位右键入口的程序", display_path(&path), error);
+        match fs::metadata(&path) {
+            Ok(metadata) => Ok(Self {
+                path: path.canonicalize().map_err(locate_error)?,
+                is_file: metadata.is_file(),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self {
+                path: directory
+                    .canonicalize()
+                    .map_err(locate_error)?
+                    .join(GUI_EXE),
+                is_file: false,
+            }),
+            Err(error) => Err(locate_error(error)),
+        }
+    }
+}
+
+fn display_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+    }
+}
+
+fn quoted_exe(path: &Path, suffix: &str) -> OsString {
+    let mut value = OsString::from("\"");
+    value.push(path.as_os_str());
+    value.push("\"");
+    value.push(suffix);
+    value
+}
+
+fn command_exe(command: &OsStr) -> Option<PathBuf> {
+    let code_units = command.encode_wide().collect::<Vec<_>>();
+    let suffix = WORKSPACE_ARGUMENTS.encode_utf16().collect::<Vec<_>>();
+    let quote = u16::from(b'"');
+    let path = code_units
+        .strip_prefix(&[quote])?
+        .strip_suffix(suffix.as_slice())?
+        .strip_suffix(&[quote])?;
+    if path.contains(&quote) {
+        return None;
+    }
+    let path = PathBuf::from(OsString::from_wide(path));
+    (path.is_absolute() && path.file_name()?.eq_ignore_ascii_case(GUI_EXE)).then_some(path)
+}
+
+struct Registry<'a> {
+    classes: &'a str,
+}
+
+impl Registry<'_> {
+    fn key(&self, verb: &str) -> String {
+        format!(r"{}\{verb}", self.classes)
+    }
+
+    fn status(&self, expected: &ExpectedExe) -> Result<MenuStatus, MenuError> {
+        let folder = self.entry(VERBS[0], expected)?;
+        let background = self.entry(VERBS[1], expected)?;
+        let state = match (folder.state, background.state) {
+            (MenuEntryState::Missing, MenuEntryState::Missing) => MenuState::NotInstalled,
+            (MenuEntryState::Healthy, MenuEntryState::Healthy) => MenuState::Healthy,
+            (MenuEntryState::PathMismatch, _) | (_, MenuEntryState::PathMismatch) => {
+                MenuState::PathMismatch
+            }
+            _ => MenuState::Partial,
+        };
+        Ok(MenuStatus {
+            state,
+            healthy: state == MenuState::Healthy,
+            expected_exe: display_path(&expected.path),
+            folder,
+            background,
+        })
+    }
+
+    fn entry(&self, verb: &str, expected: &ExpectedExe) -> Result<MenuEntry, MenuError> {
+        let key = self.key(verb);
+        let read_error = |error| MenuError::new("无法读取右键入口", key.clone(), error);
+        if Key::open(&key).map_err(read_error)?.is_none() {
+            return Ok(MenuEntry {
+                state: MenuEntryState::Missing,
+                registered_exe: None,
+            });
+        }
+        let command = read_string(&format!(r"{key}\command"), None).map_err(read_error)?;
+        let Some(path) = command.as_deref().and_then(command_exe) else {
+            return Ok(MenuEntry {
+                state: MenuEntryState::Invalid,
+                registered_exe: None,
+            });
+        };
+        let points_to_current = path == expected.path
+            || path
+                .canonicalize()
+                .is_ok_and(|resolved| resolved == expected.path);
+        let state = match (points_to_current, expected.is_file) {
+            (true, true) => MenuEntryState::Healthy,
+            (true, false) => MenuEntryState::Invalid,
+            (false, _) => MenuEntryState::PathMismatch,
+        };
+        Ok(MenuEntry {
+            state,
+            registered_exe: Some(display_path(&path)),
+        })
+    }
+
+    fn install(&self, expected: &ExpectedExe) -> Result<MenuStatus, MenuError> {
+        if !expected.is_file {
+            return Err(MenuError::new(
+                "无法启用右键入口",
+                display_path(&expected.path),
+                io::Error::new(io::ErrorKind::NotFound, "同包中没有 texzi-app.exe 文件"),
+            ));
+        }
+        let icon = quoted_exe(&expected.path, ",0");
+        let command = quoted_exe(&expected.path, WORKSPACE_ARGUMENTS);
+        for verb in VERBS {
+            let key = self.key(verb);
+            let write_error = |error| MenuError::new("无法写入右键入口", key.clone(), error);
+            set_string(&key, None, OsStr::new(LABEL)).map_err(write_error)?;
+            set_string(&key, Some("Icon"), &icon).map_err(write_error)?;
+            set_string(&format!(r"{key}\command"), None, &command).map_err(write_error)?;
+        }
+        self.status(expected)
+    }
+
+    fn uninstall(&self, expected: &ExpectedExe) -> Result<MenuStatus, MenuError> {
+        let [folder, background] = VERBS.map(|verb| {
+            let key = self.key(verb);
+            delete_tree(&key).map_err(|error| MenuError::new("无法移除右键入口", key, error))
+        });
+        folder.and(background)?;
+        self.status(expected)
+    }
+}
+
+type Hkey = *mut c_void;
+const HKCU: Hkey = 0x8000_0001u32 as i32 as isize as Hkey;
+const KEY_QUERY_VALUE: u32 = 0x0001;
+const REG_SZ: u32 = 1;
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_PATH_NOT_FOUND: i32 = 3;
+const ERROR_MORE_DATA: i32 = 234;
+// Explorer commands fit within Windows' 32,767-unit command-line limit.
+const MAX_VALUE_BYTES: u32 = 32_767 * 2;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn RegOpenKeyExW(
+        root: Hkey,
+        subkey: *const u16,
+        options: u32,
+        access: u32,
+        result: *mut Hkey,
+    ) -> i32;
+    fn RegCloseKey(key: Hkey) -> i32;
+    fn RegQueryValueExW(
+        key: Hkey,
+        name: *const u16,
+        reserved: *mut u32,
+        kind: *mut u32,
+        data: *mut u8,
+        size: *mut u32,
+    ) -> i32;
+    fn RegSetKeyValueW(
+        root: Hkey,
+        subkey: *const u16,
+        name: *const u16,
+        kind: u32,
+        data: *const c_void,
+        size: u32,
+    ) -> i32;
+    fn RegDeleteTreeW(root: Hkey, subkey: *const u16) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHChangeNotify(event: i32, flags: u32, item1: *const c_void, item2: *const c_void);
+}
+
+fn wide_z(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(Some(0)).collect()
+}
+
+fn missing(code: i32) -> bool {
+    matches!(code, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+}
+
+struct Key(Hkey);
+
+impl Key {
+    fn open(path: &str) -> io::Result<Option<Self>> {
+        let path = wide_z(path);
+        let mut key = null_mut();
+        // SAFETY: path is NUL-terminated and key is a valid out pointer.
+        let code = unsafe { RegOpenKeyExW(HKCU, path.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) };
+        match code {
+            0 => Ok(Some(Self(key))),
+            code if missing(code) => Ok(None),
+            code => Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+
+    fn string(&self, name: Option<&str>) -> io::Result<Option<OsString>> {
+        let name = name.map(wide_z);
+        let name = name.as_ref().map_or(null(), |name| name.as_ptr());
+        let mut kind = 0;
+        let mut size = 0;
+        // SAFETY: live key and valid out pointers. A null data pointer probes the length.
+        let code =
+            unsafe { RegQueryValueExW(self.0, name, null_mut(), &mut kind, null_mut(), &mut size) };
+        if missing(code) {
+            return Ok(None);
+        }
+        if code != 0 {
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        for _ in 0..3 {
+            if kind != REG_SZ || !(2..=MAX_VALUE_BYTES).contains(&size) || size % 2 != 0 {
+                return Ok(None);
+            }
+            let mut data = vec![0u16; size as usize / 2];
+            // SAFETY: data has size bytes and remains live through the call.
+            let code = unsafe {
+                RegQueryValueExW(
+                    self.0,
+                    name,
+                    null_mut(),
+                    &mut kind,
+                    data.as_mut_ptr().cast(),
+                    &mut size,
+                )
+            };
+            match code {
+                ERROR_MORE_DATA => continue,
+                code if missing(code) => return Ok(None),
+                0 => {
+                    if kind != REG_SZ || size % 2 != 0 {
+                        return Ok(None);
+                    }
+                    data.truncate(size as usize / 2);
+                    return Ok(data
+                        .strip_suffix(&[0])
+                        .filter(|units| !units.contains(&0))
+                        .map(OsString::from_wide));
+                }
+                code => return Err(io::Error::from_raw_os_error(code)),
+            }
+        }
+        Err(io::Error::other("右键入口正在变化，请重试"))
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: this is an owned key returned by RegOpenKeyExW.
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn read_string(path: &str, name: Option<&str>) -> io::Result<Option<OsString>> {
+    match Key::open(path)? {
+        Some(key) => key.string(name),
+        None => Ok(None),
+    }
+}
+
+fn set_string(path: &str, name: Option<&str>, value: &OsStr) -> io::Result<()> {
+    let path = wide_z(path);
+    let name = name.map(wide_z);
+    let name = name.as_ref().map_or(null(), |name| name.as_ptr());
+    let data = value.encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let size = data.len().saturating_mul(2);
+    if size > MAX_VALUE_BYTES as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "右键入口命令超过 Windows 长度上限",
+        ));
+    }
+    // SAFETY: path and optional name terminate in NUL, and size is data's byte length.
+    let code = unsafe {
+        RegSetKeyValueW(
+            HKCU,
+            path.as_ptr(),
+            name,
+            REG_SZ,
+            data.as_ptr().cast(),
+            size as u32,
+        )
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+fn delete_tree(path: &str) -> io::Result<()> {
+    let path = wide_z(path);
+    // SAFETY: path is a NUL-terminated subkey below HKCU.
+    let code = unsafe { RegDeleteTreeW(HKCU, path.as_ptr()) };
+    if code == 0 || missing(code) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+fn notify_explorer() {
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0;
+    // SAFETY: this event takes neither item pointer.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, null(), null()) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct Scratch {
+        key: String,
+        directory: PathBuf,
+    }
+
+    impl Scratch {
+        fn new() -> Self {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let id = format!("{}-{}", std::process::id(), now.as_nanos());
+            let scratch = Self {
+                key: format!(r"Software\TexziTest-{id}"),
+                directory: std::env::temp_dir().join(format!("Texzi 菜单测试-{id}")),
+            };
+            fs::create_dir(&scratch.directory).unwrap();
+            fs::write(scratch.directory.join(GUI_EXE), []).unwrap();
+            scratch
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = delete_tree(&self.key);
+            let _ = fs::remove_file(self.directory.join(GUI_EXE));
+            let _ = fs::remove_dir(&self.directory);
+        }
+    }
+
+    #[test]
+    fn repairs_both_explorer_verbs_and_removes_only_owned_entries() {
+        let scratch = Scratch::new();
+        let classes = format!(r"{}\Classes", scratch.key);
+        let registry = Registry { classes: &classes };
+        let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
+        let sibling = format!(r"{classes}\Directory\shell\Other");
+        set_string(&sibling, None, OsStr::new("neighbor")).unwrap();
+
+        assert_eq!(
+            registry.status(&expected).unwrap().state,
+            MenuState::NotInstalled
+        );
+        let installed = registry.install(&expected).unwrap();
+        assert!(installed.healthy);
+        for verb in VERBS {
+            let key = registry.key(verb);
+            assert_eq!(
+                read_string(&key, None).unwrap(),
+                Some(OsString::from(LABEL))
+            );
+            assert_eq!(
+                read_string(&key, Some("Icon")).unwrap(),
+                Some(quoted_exe(&expected.path, ",0"))
+            );
+            assert_eq!(
+                read_string(&format!(r"{key}\command"), None).unwrap(),
+                Some(quoted_exe(&expected.path, r#" "--workspace" "%V\.""#))
+            );
+        }
+
+        for (missing_index, verb) in VERBS.into_iter().enumerate() {
+            delete_tree(&registry.key(verb)).unwrap();
+            let partial = registry.status(&expected).unwrap();
+            assert_eq!(partial.state, MenuState::Partial);
+            assert_eq!(
+                [partial.folder.state, partial.background.state][missing_index],
+                MenuEntryState::Missing
+            );
+            assert!(registry.install(&expected).unwrap().healthy);
+        }
+
+        let changed = format!(r"{}\command", registry.key(VERBS[1]));
+        set_string(
+            &changed,
+            None,
+            &quoted_exe(&expected.path, r#" "--workspace" "%V""#),
+        )
+        .unwrap();
+        let invalid = registry.status(&expected).unwrap();
+        assert_eq!(invalid.state, MenuState::Partial);
+        assert_eq!(invalid.background.state, MenuEntryState::Invalid);
+
+        let old = scratch.directory.join("旧 安装位置").join(GUI_EXE);
+        set_string(&changed, None, &quoted_exe(&old, WORKSPACE_ARGUMENTS)).unwrap();
+        let outdated = registry.status(&expected).unwrap();
+        assert_eq!(outdated.state, MenuState::PathMismatch);
+        assert!(!outdated.healthy);
+        assert_eq!(outdated.background.registered_exe, Some(display_path(&old)));
+        assert!(registry.install(&expected).unwrap().healthy);
+
+        fs::remove_file(scratch.directory.join(GUI_EXE)).unwrap();
+        let missing_exe = ExpectedExe::in_directory(&scratch.directory).unwrap();
+        assert_eq!(
+            registry.status(&missing_exe).unwrap().state,
+            MenuState::Partial
+        );
+        assert!(registry.install(&missing_exe).is_err());
+        for _ in 0..2 {
+            assert_eq!(
+                registry.uninstall(&missing_exe).unwrap().state,
+                MenuState::NotInstalled
+            );
+        }
+        assert_eq!(
+            read_string(&sibling, None).unwrap(),
+            Some(OsString::from("neighbor"))
+        );
+        let key = scratch.key.clone();
+        let directory = scratch.directory.clone();
+        drop(scratch);
+        assert!(Key::open(&key).unwrap().is_none());
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn workspace_template_keeps_root_and_spaced_unicode_path_as_one_argument() {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn CommandLineToArgvW(command: *const u16, count: *mut i32) -> *mut *mut u16;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(address: *mut c_void) -> *mut c_void;
+        }
+
+        let executable = Path::new(r"D:\便携 包\texzi-app.exe");
+        let template = quoted_exe(executable, WORKSPACE_ARGUMENTS);
+        for selected in [r"D:\", r"D:\中文 空格", r"\\host\share"] {
+            let expanded = template.to_str().unwrap().replace("%V", selected);
+            let line = wide_z(&expanded);
+            let mut count = 0;
+            // SAFETY: line is NUL-terminated and count is a valid out pointer.
+            let argv = unsafe { CommandLineToArgvW(line.as_ptr(), &mut count) };
+            assert!(!argv.is_null());
+            // SAFETY: CommandLineToArgvW returns count NUL-terminated UTF-16 strings.
+            let actual = unsafe {
+                let strings = std::slice::from_raw_parts(argv, count as usize);
+                let actual = strings
+                    .iter()
+                    .map(|&ptr| {
+                        let len = (0..).find(|&offset| *ptr.add(offset) == 0).unwrap();
+                        OsString::from_wide(std::slice::from_raw_parts(ptr, len))
+                    })
+                    .collect::<Vec<_>>();
+                LocalFree(argv.cast());
+                actual
+            };
+            assert_eq!(
+                actual,
+                [
+                    executable.as_os_str().to_owned(),
+                    OsString::from("--workspace"),
+                    OsString::from(format!(r"{selected}\.")),
+                ]
+            );
+        }
+    }
+}

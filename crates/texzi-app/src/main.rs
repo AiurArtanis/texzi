@@ -32,6 +32,8 @@ mod code_highlight;
 #[cfg(all(test, windows))]
 mod cross_view_history_tests;
 #[cfg(windows)]
+mod explorer_menu;
+#[cfg(windows)]
 mod native_menu;
 #[cfg(windows)]
 mod origami;
