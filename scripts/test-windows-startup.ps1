@@ -55,9 +55,9 @@ function Find-Named([string]$Name) {
     $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name)
     $workbench.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
 }
-function Invoke-Named([string]$Name) {
-    $invoke = Wait-For $Name {
-        $node = Find-Named $Name
+function Invoke-Control([string]$Description, [scriptblock]$Find) {
+    $invoke = Wait-For $Description {
+        $node = & $Find
         if (!$node -or !$node.Current.IsEnabled) { return }
         $pattern = $null
         if ($node.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref]$pattern) -and $null -ne $pattern) {
@@ -65,6 +65,9 @@ function Invoke-Named([string]$Name) {
         }
     }
     $invoke.Invoke()
+}
+function Invoke-Named([string]$Name) {
+    Invoke-Control $Name { Find-Named $Name }
 }
 function Has-Text([string]$Text) {
     $nodes = $workbench.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
@@ -88,12 +91,15 @@ function Find-OnlyEditor {
     }
     return $found
 }
-function Edit-AndWaitForSave([string]$FileName) {
+function Edit-AndWaitForSave([string]$Path) {
     # The editor's input sink can have an empty UIA Value beside the rendered text.
     # A write in the isolated fixture verifies which document the sink actually edits.
-    $editor = Wait-For "the editable body of $FileName" { Find-OnlyEditor }
+    $length = (Get-Item -LiteralPath $Path).Length
+    $editor = Wait-For "the editable body of $Path" { Find-OnlyEditor }
     $editor.SetValue('~')
-    Wait-For "the edit saved to $FileName" { Has-Text "已保存 $FileName" } | Out-Null
+    Wait-For "the edit saved to $Path" {
+        (Get-Item -LiteralPath $Path).Length -eq ($length + 1) -and (Has-Text '已保存')
+    } | Out-Null
 }
 
 $start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Exe).Path)
@@ -110,7 +116,13 @@ try {
     $editCondition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)
     $workbench = Wait-For 'a visible workbench' {
         $roots = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $mine)
-        $visible = @($roots | Where-Object { $_.Current.Name -eq 'texzi — 原生编辑' -and [TexziStartup]::Visible($_.Current.NativeWindowHandle) })
+        $searchName = [Windows.Automation.PropertyCondition]::new(
+            [Windows.Automation.AutomationElement]::NameProperty, '搜索文件、命令或设置'
+        )
+        $visible = @($roots | Where-Object {
+            [TexziStartup]::Visible($_.Current.NativeWindowHandle) -and
+            $_.FindFirst([Windows.Automation.TreeScope]::Descendants, $searchName)
+        })
         if ($visible.Count -eq 1) { $visible[0] }
     }
     $handle = [IntPtr]$workbench.Current.NativeWindowHandle
@@ -118,7 +130,7 @@ try {
     $phase = 'Markdown source and autosave'
     Invoke-Named '切换到源码'
     Wait-For 'Markdown source' { (Find-Named '返回所见即所得') -and (Has-Text 'TEXZI-STARTUP-HEADING') } | Out-Null
-    Edit-AndWaitForSave 'body.md'
+    Edit-AndWaitForSave $markdown
     $saved = [IO.File]::ReadAllText($markdown)
     if ($saved.Length -ne $markdownBody.Length + 1 -or $saved.Replace('~', '') -cne $markdownBody) {
         throw 'The Markdown source edit did not preserve the rest of the document.'
@@ -127,9 +139,13 @@ try {
     Invoke-Named '返回所见即所得'
     Wait-For 'formatted Markdown body' { (Find-Named '格式命令') -and (Has-Text 'TEXZI-STARTUP-BODY') } | Out-Null
     $phase = '20 MiB import and autosave'
-    Invoke-Named 'large.txt'
+    Invoke-Control 'the large.txt file tree item' {
+        $matches = @($workbench.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.Name -match '^large\.txt(?:$|[（\s])' })
+        if ($matches.Count -eq 1) { $matches[0] }
+    }
     Wait-For 'large-file import to finish' { (Has-Text '大文件加载完成') -and (Has-Text 'TEXZI-LARGE-BODY') } | Out-Null
-    Edit-AndWaitForSave 'large.txt'
+    Edit-AndWaitForSave $large
     $stream = [IO.File]::OpenRead($large)
     try {
         if ($stream.ReadByte() -ne [int][char]'~' -or [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) -ne $original) {

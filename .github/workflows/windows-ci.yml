@@ -35,13 +35,18 @@ jobs:
           cargo fmt --all -- --check
           cargo test --workspace --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1
           cargo build -p texzi-app --release --locked --target x86_64-pc-windows-msvc
-          python scripts/verify-windows-identity.py --exe target/x86_64-pc-windows-msvc/release/texzi-app.exe --ico crates/texzi-app/assets/app.ico --report windows-identity.json
-          Get-Content -LiteralPath windows-identity.json
           ./scripts/package-windows.ps1
-      - name: Verify the visible Windows workbench
-        timeout-minutes: 3
+      - name: Verify both entry points from the same candidate ZIP
+        timeout-minutes: 5
         shell: pwsh
-        run: ./scripts/test-windows-startup.ps1 -Exe target/x86_64-pc-windows-msvc/release/texzi-app.exe
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $archives = @(Get-ChildItem -LiteralPath dist -File -Filter 'texzi-*-win-x64.zip')
+          if ($archives.Count -ne 1) { throw 'Expected exactly one Windows candidate ZIP.' }
+          Expand-Archive -LiteralPath $archives[0].FullName -DestinationPath dist/unpacked
+          python scripts/verify-windows-identity.py --exe dist/unpacked/texzi-app.exe --cli-exe dist/unpacked/texzi.exe --ico crates/texzi-app/assets/app.ico --report windows-identity.json
+          ./scripts/test-cli-powershell.ps1 -PackageDir dist/unpacked
+          ./scripts/test-windows-startup.ps1 -Exe dist/unpacked/texzi-app.exe
       - name: Upload the verified Windows x64 candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

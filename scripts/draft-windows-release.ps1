@@ -104,7 +104,7 @@ $expectedCandidate = @{
     ApprovedZipHash = $ApprovedZipHash
 }
 $candidate = Confirm-WindowsCandidate @expectedCandidate
-Write-Host "commit=$commit ZIP SHA-256=$($candidate.ZipSha256) EXE SHA-256=$($candidate.ExeSha256)"
+Write-Host "commit=$commit ZIP SHA-256=$($candidate.ZipSha256) GUI SHA-256=$($candidate.ExeSha256) CLI SHA-256=$($candidate.CliExeSha256)"
 if ($VerifyOnly) { return }
 
 $paths = @($candidate.ZipPath, $candidate.ChecksumPath)
@@ -113,6 +113,7 @@ $identityLines = @(
     "- Commit: $commit"
     "- ZIP SHA-256: $($candidate.ZipSha256)"
     "- EXE SHA-256: $($candidate.ExeSha256)"
+    "- CLI SHA-256: $($candidate.CliExeSha256)"
     "- Build: $($run.html_url)/attempts/$RunAttempt"
 )
 $expectedDraft = @{
@@ -128,7 +129,7 @@ if ($draft) {
         gh release upload $Tag @missing --repo $repository
     }
 } else {
-    $notes = @('Windows x64 便携版。解压后运行 texzi-app.exe。', '') + $identityLines
+    $notes = @('Windows x64 便携版。解压后双击 texzi-app.exe，或在 PowerShell 中运行 texzi.exe。', '') + $identityLines
     $release = @(
         'release', 'create', $Tag, $candidate.ZipPath, $candidate.ChecksumPath,
         '--repo', $repository, '--verify-tag', '--draft', '--latest=false',
