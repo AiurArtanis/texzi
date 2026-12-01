@@ -45,11 +45,13 @@ pub(super) fn opened_document(shell: &Shell, path: &Path) -> Option<Rc<Document>
     })
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
-    a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
+pub(super) fn same_path(a: &Path, b: &Path) -> bool {
+    // The file tree already enumerates real names under the canonical root.
+    // Distinct names in a case-sensitive directory are distinct documents.
+    a == b
         || a.to_str().is_some()
             && b.to_str().is_some()
-            && display_path(a).eq_ignore_ascii_case(&display_path(b))
+            && Path::new(&display_path(a)) == Path::new(&display_path(b))
 }
 
 fn same_filename(path: &Path, other: &Path) -> bool {
@@ -285,8 +287,48 @@ mod tests {
         let outside = Path::new(r"c:\工程二\east\notes.txt");
         assert_eq!(short_with_parent(in_root, Some(root)), "east/notes.txt");
         assert_eq!(short_with_parent(outside, Some(root)), "east\\notes.txt");
-        assert!(same_path(in_root, Path::new(r"\\?\C:\工程\East\Notes.txt")));
+        assert!(same_path(in_root, Path::new(r"\\?\C:\工程\east\notes.txt")));
+        assert!(!same_path(
+            in_root,
+            Path::new(r"\\?\C:\工程\east\Notes.txt")
+        ));
         assert!(!same_path(in_root, outside));
+    }
+
+    #[component]
+    fn CaseSensitiveTreeFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        for (filename, change_format) in [("notes.txt", true), ("Notes.txt", false)] {
+            let source = NativeView::fixture("text\n");
+            if change_format {
+                assert!(
+                    source
+                        .convert_line_endings(texzi_document::Eol::CrLf)
+                        .unwrap()
+                );
+            }
+            shell.add_with_mode(
+                source,
+                Some(Path::new(r"\\?\C:\case-sensitive").join(filename)),
+                Some(false),
+            );
+        }
+        let lower = opened_document(&shell, Path::new(r"C:\case-sensitive\notes.txt")).unwrap();
+        let upper = opened_document(&shell, Path::new(r"C:\case-sensitive\Notes.txt")).unwrap();
+        assert_ne!(lower.id, upper.id);
+        assert!(is_dirty(&lower));
+        assert!(!is_dirty(&upper));
+        view()
+    }
+
+    #[test]
+    fn tree_paths_keep_case_sensitive_file_entries_distinct() {
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(500.0), px(400.0)));
+        core.mount_root(&Root::new::<CaseSensitiveTreeFixture>(|| ()));
+        for _ in 0..4 {
+            core.run_component_tasks();
+            let _ = core.commit();
+        }
     }
 
     #[component]

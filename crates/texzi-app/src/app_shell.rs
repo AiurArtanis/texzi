@@ -5305,9 +5305,7 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                             highlighted.current().is_some_and(|d| {
                                 d.path.with(|p| {
                                     p.as_ref().is_some_and(|current| {
-                                        current
-                                            .as_os_str()
-                                            .eq_ignore_ascii_case(row_path.as_os_str())
+                                        save_status::same_path(current, &row_path)
                                     })
                                 })
                             })
