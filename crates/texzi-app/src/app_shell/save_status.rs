@@ -207,13 +207,19 @@ pub(super) fn primary(shell: Rc<Shell>) -> impl IntoElement {
         };
         let full = format!("{group}{} · {state}", full_document_label(&doc));
         let caption = format!("{group}{}", document_label(&shell, &doc));
+        let caption_width = if shell.compact_menu() && shell.last_save_receipt.with(Option::is_some)
+        {
+            158.0
+        } else {
+            300.0
+        };
         Some(
             view()
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
                 .min_w(px(57.0))
-                .max_w(px(300.0))
+                .max_w(px(caption_width))
                 .flex_shrink(1.0)
                 .role(AccessibilityRole::Group)
                 .accessible(true)
@@ -459,14 +465,25 @@ mod tests {
 
     #[test]
     fn narrow_slots_keep_the_state_word_and_actions_inside_335_dip() {
-        use nsh_core::{MountItem, element::Environment, platform::Os};
+        use nsh_core::{
+            MountItem,
+            desktop::{WindowMode, WindowPlacement, WindowState},
+            element::Environment,
+            geometry::point,
+            platform::Os,
+        };
         use std::collections::BTreeMap;
 
         let size = Size::new(px(335.0), px(40.0));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size);
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
             os: Os::Windows,
             window: size,
+            window_state: Some(WindowState::new(
+                bounds,
+                WindowPlacement::new(WindowMode::Normal, bounds),
+            )),
             ..Default::default()
         });
         core.mount_root(&Root::new::<NarrowStatusFixture>(|| ()));
@@ -496,6 +513,8 @@ mod tests {
             r"最近已保存：C:\other-folder\previous-receipt.txt · 仍有较新的未保存修改";
         assert!(names.contains_key(&primary));
         assert!(names.contains_key(full_receipt));
+        let receipt = core.measure(names[full_receipt]).unwrap();
+        assert!(receipt.frame.size.width.0 >= 32.0, "{receipt:?}");
         for label in [
             "未保存",
             "转到行/列（当前：行 1，列 1）",
