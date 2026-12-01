@@ -398,7 +398,7 @@ impl NativeView {
         path: PathBuf,
         replace: bool,
         use_utf8: bool,
-    ) -> Result<(), SaveError> {
+    ) -> Result<SaveCompletion, SaveError> {
         let snapshot = {
             let mut store = self.owner.store.borrow_mut();
             let id = store.view(self.view).map_err(save_state_error)?.doc;
@@ -433,7 +433,10 @@ impl NativeView {
             });
         }
         self.notify();
-        Ok(())
+        Ok(SaveCompletion {
+            revision: snapshot.revision.0,
+            newer_edits: current.revision != snapshot.revision,
+        })
     }
 
     pub(crate) async fn write_draft_copy(
@@ -513,6 +516,11 @@ impl NativeView {
         .map_err(|error| SaveError::Other(error.to_string()))??;
         Ok((format, bytes))
     }
+}
+
+pub(crate) struct SaveCompletion {
+    pub(crate) revision: u64,
+    pub(crate) newer_edits: bool,
 }
 
 fn save_state_error(error: doc::Error) -> SaveError {

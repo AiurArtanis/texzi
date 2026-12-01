@@ -2494,6 +2494,7 @@ dependencies = [
  "unicode-script",
  "unicode-segmentation",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

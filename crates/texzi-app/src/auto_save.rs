@@ -176,19 +176,27 @@ fn schedule(shell: &Rc<Shell>, doc: &Document, generation: u64, delay: Duration)
             let Some(Target { path, .. }) = current else {
                 return;
             };
-            if shell.modal.get() || shell.auto_saving.get().is_some() {
+            if shell.modal.get()
+                || shell.saving_explicitly.get()
+                || shell.auto_saving.get().is_some()
+            {
                 schedule(&shell, &doc, generation, WAIT_FOR_SAVE);
                 return;
             }
             shell.auto_saving.set(Some(id));
             spawn(async move {
-                let saved = doc.source.save_file(path, true, false).await;
+                let saved = doc.source.save_file(path.clone(), true, false).await;
                 match saved {
-                    Ok(()) => {
+                    Ok(completion) => {
                         if !doc.source.is_dirty().unwrap_or(true) {
                             state.blurred.set(false);
                         }
-                        shell.show_saved(&doc);
+                        shell.record_save(
+                            &doc,
+                            &path,
+                            Some(completion.revision),
+                            completion.newer_edits,
+                        );
                         super::session_recovery::saved(&shell, &doc);
                     }
                     Err(error) => {

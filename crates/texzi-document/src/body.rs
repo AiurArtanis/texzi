@@ -5,6 +5,11 @@ pub(crate) mod compose;
 pub(crate) mod history_image;
 mod legacy;
 
+pub(crate) enum ImportLineBudget {
+    EditorRows(usize),
+    CliLogicalLines,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Eol {
     Lf,
@@ -99,15 +104,24 @@ impl Body {
     }
     /// Text is already decoded: a leading FEFF is content, never a BOM signature.
     pub fn import_decoded(raw: &str, profile: Profile) -> Self {
-        Self::import_cancellable(Arc::from(raw), profile, usize::MAX, &|| false)
-            .expect("uninterrupted document import")
+        Self::import_cancellable(
+            Arc::from(raw),
+            profile,
+            ImportLineBudget::EditorRows(usize::MAX),
+            &|| false,
+        )
+        .expect("uninterrupted document import")
     }
     pub(crate) fn import_cancellable(
         raw: Arc<str>,
         profile: Profile,
-        max_lines: usize,
+        budget: ImportLineBudget,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self, Error> {
+        let (max_lines, editor_rows) = match budget {
+            ImportLineBudget::EditorRows(limit) => (limit, true),
+            ImportLineBudget::CliLogicalLines => (crate::MAX_EDIT_LINES, false),
+        };
         if max_lines == 0 {
             return Err(Error::LineLimit);
         }
@@ -149,7 +163,9 @@ impl Body {
             logical.push_str(&chunk[start..]);
             let slice = RopeSlice::from(logical.as_str());
             let breaks = slice.len_lines() - 1;
-            lines += breaks;
+            // GUI row geometry counts all separators enabled in Ropey. CLI commands count
+            // only the original CRLF, CR and LF represented by one EOL code each.
+            lines += if editor_rows { breaks } else { codes.len() };
             if lines > max_lines {
                 return Err(Error::LineLimit);
             }

@@ -122,7 +122,20 @@ impl NativeView {
             .head
             .position
             .offset;
-        let (line, column) = store.snapshot(view.doc).ok()?.body.line_column(head).ok()?;
+        let snapshot = store.snapshot(view.doc).ok()?;
+        let body = &snapshot.body;
+        let (line, scalar_column) = body.line_column(head).ok()?;
+        let start = body.logical_line_bytes(line - 1)?.start;
+        let column = if head - start == scalar_column - 1 {
+            scalar_column
+        } else {
+            use unicode_segmentation::UnicodeSegmentation;
+            let prefix = body.source().byte_slice(start..head);
+            prefix.as_str().map_or_else(
+                || prefix.to_string().graphemes(true).count(),
+                |text| text.graphemes(true).count(),
+            ) + 1
+        };
         Some(format!("行 {line}，列 {column}"))
     }
     pub fn trace_state(&self, action: &str) {

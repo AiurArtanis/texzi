@@ -11,6 +11,9 @@ use nsh_core::{
 use serde_json::Value;
 use std::{path::PathBuf, rc::Rc};
 
+#[path = "settings_view/explorer_card.rs"]
+mod explorer_card;
+
 const THEME_CARD_WIDTH: f32 = 108.0;
 const THEME_CARD_GAP: f32 = 10.0;
 const THEME_OPTIONS_WIDTH: f32 = 3.0 * THEME_CARD_WIDTH + 2.0 * THEME_CARD_GAP;
@@ -831,6 +834,10 @@ pub(super) fn content(
     let search = state.clone();
     let term = computed(move || query.with(|query| query.trim().to_lowercase()));
     let results = computed(move || matching_rows(&search, &term.get()));
+    let section = state.section;
+    let show_explorer = computed(move || {
+        section.get() == "窗口与标签" && term.with(String::is_empty) && target.get().is_none()
+    });
     let retry_settings = settings.clone();
     let retry_scope = state.clone();
     view().size_full().min_h(px(0.0)).items_center().child(
@@ -979,7 +986,7 @@ pub(super) fn content(
             .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
                 let term = term.get();
                 let results = results.get();
-                if results.len() == 0 {
+                if results.len() == 0 && !show_explorer.get() {
                     return if term.is_empty() {
                         text("此分类暂未接入可调设置")
                             .text_color(secondary_foreground)
@@ -1026,7 +1033,12 @@ pub(super) fn content(
                         !term.is_empty(),
                     ));
                 }
-                list.into_element()
+                list.child(
+                    show_explorer
+                        .get()
+                        .then(|| explorer_card::ExplorerMenuCard::element(())),
+                )
+                .into_element()
             }))),
     )
 }

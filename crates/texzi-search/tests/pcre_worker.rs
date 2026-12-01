@@ -464,6 +464,45 @@ fn sidebar_previews() {
     assert!(find("(?=Cat)", 0).previews.is_empty());
 }
 
+fn cli_match_prefix() {
+    let scope = Scope::Document;
+    let query = q(r"(?=.)|\z", &scope);
+    pcre::validate_pattern(query.pattern, query.options, &Budget::new(&LIVE)).unwrap();
+    assert!(matches!(
+        pcre::validate_pattern("(", query.options, &Budget::new(&LIVE)),
+        Err(RegexError::Syntax { .. })
+    ));
+    let subject = stage("猫e\u{301}");
+    let first = |limit| {
+        subject
+            .prefix_ranges(query, limit, &Budget::new(&LIVE))
+            .unwrap()
+    };
+    assert_eq!(first(0), (vec![], true));
+    assert_eq!(first(2), (vec![0..0, 3..3], true));
+    assert_eq!(first(4), (vec![0..0, 3..3, 4..4, 6..6], false));
+    assert_eq!(
+        subject
+            .prefix_ranges(q("missing", &scope), 0, &Budget::new(&LIVE))
+            .unwrap(),
+        (vec![], false)
+    );
+    let empty = stage("");
+    assert_eq!(
+        empty
+            .prefix_ranges(q(r"\z", &scope), 1, &Budget::new(&LIVE))
+            .unwrap(),
+        (vec![0..0], false)
+    );
+    let many = stage(&"x".repeat(9000));
+    let (ranges, more) = many
+        .prefix_ranges(q(".", &scope), 8500, &Budget::new(&LIVE))
+        .unwrap();
+    assert_eq!(ranges.len(), 8500);
+    assert_eq!(ranges.last(), Some(&(8499..8500)));
+    assert!(more);
+}
+
 fn main() {
     let mode = env::args().nth(1);
     if mode.as_deref() == Some(pcre::WORKER_FLAG) {
@@ -498,6 +537,7 @@ fn main() {
     replacement();
     bounded();
     sidebar_previews();
+    cli_match_prefix();
     cancellation();
     check_cleanup("deadline", 0);
     for _ in 0..10 {

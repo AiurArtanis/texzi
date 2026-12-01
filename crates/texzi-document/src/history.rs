@@ -4,7 +4,8 @@ use crate::{
 };
 mod failure_ack;
 use crate::{
-    Body, DocId, Eol, Error, Profile, Revision, SourceByte, StateToken, coordinates::boundary,
+    Body, DocId, Eol, Error, Profile, Revision, SourceByte, StateToken, body::ImportLineBudget,
+    coordinates::boundary,
 };
 use crate::{
     BulkMap, PreparedBulk,
@@ -659,14 +660,23 @@ impl Store {
         max_lines: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<Snapshot, Error> {
+        let body = Self::loaded_body(loaded, ImportLineBudget::EditorRows(max_lines), cancelled)?;
+        let empty = body.len_bytes() == 0;
+        self.open_import(body, empty, false, None)
+    }
+    pub(crate) fn loaded_body(
+        loaded: crate::files::LoadedBytes,
+        budget: ImportLineBudget,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Body, Error> {
         let format = loaded.format();
         let legacy = crate::files::legacy_aliases::LegacyBytes::from_loaded(&loaded);
         let text = loaded.into_shared_text();
-        let mut body = Self::decoded_body(
+        let mut body = Self::decoded_body_with_budget(
             text.clone(),
             format,
             Profile::default().default_eol,
-            max_lines,
+            budget,
             &cancelled,
         )?;
         if let Some(original) = legacy {
@@ -675,13 +685,28 @@ impl Store {
                 return Err(Error::Cancelled);
             }
         }
-        self.open_import(body, text.is_empty(), false, None)
+        Ok(body)
     }
     fn decoded_body(
         text: Arc<str>,
         format: crate::files::Format,
         default_eol: Eol,
         max_lines: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Body, Error> {
+        Self::decoded_body_with_budget(
+            text,
+            format,
+            default_eol,
+            ImportLineBudget::EditorRows(max_lines),
+            cancelled,
+        )
+    }
+    fn decoded_body_with_budget(
+        text: Arc<str>,
+        format: crate::files::Format,
+        default_eol: Eol,
+        budget: ImportLineBudget,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Body, Error> {
         let profile = Profile {
@@ -693,7 +718,7 @@ impl Store {
         if !profile.valid() {
             return Err(Error::InvalidProfile);
         }
-        let body = Body::import_cancellable(text, profile, max_lines, cancelled)?;
+        let body = Body::import_cancellable(text, profile, budget, cancelled)?;
         if cancelled() {
             return Err(Error::Cancelled);
         }

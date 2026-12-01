@@ -172,6 +172,8 @@ impl Shell {
                         continue;
                     };
                     self.remember(&path);
+                    let newer = pending.draft.source.dirty_revision() != Some(written_revision);
+                    self.record_save(&pending.draft, &path, Some(written_revision), newer);
                     let location = display_path(&path);
                     if !pending.can_close_written_revision(self, written_revision) {
                         self.notice.set(format!(

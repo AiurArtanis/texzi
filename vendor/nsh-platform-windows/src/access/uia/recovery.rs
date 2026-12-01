@@ -125,6 +125,7 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                     Some(RecoveredDraftChoice::Continue) => Some("texzi.recovery.continue"),
                     Some(RecoveredDraftChoice::Discard) => Some("texzi.recovery.discard"),
                     Some(RecoveredDraftChoice::SaveAs) => Some("texzi.recovery.save-as"),
+                    Some(RecoveredDraftChoice::KeepDrafts) => Some("texzi.recovery.keep-drafts"),
                     None => None,
                 },
                 None => Some("texzi.recovery.confirm"),

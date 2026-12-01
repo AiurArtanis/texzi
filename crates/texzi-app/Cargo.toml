@@ -5,6 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+default-run = "texzi-app"
+
+[[bin]]
+name = "texzi-app"
+path = "src/main.rs"
+
+[[bin]]
+name = "texzi"
+path = "src/bin/texzi.rs"
 
 [dependencies]
 log.workspace = true
@@ -24,6 +33,7 @@ sha2 = "=0.10.9"
 unicode-properties = { version = "=0.1.5", default-features = false, features = ["general-category"] }
 unicode-script = "=0.5.9"
 url = "=2.5.8"
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tokio = { version = "=1.54.1", features = ["rt"] }

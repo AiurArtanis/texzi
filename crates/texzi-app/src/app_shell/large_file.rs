@@ -190,6 +190,7 @@ pub(super) struct LargeFile {
     len: u64,
     initial_rich: bool,
     pub(super) restored_view: Option<session_recovery::EditorView>,
+    pub(super) startup_goto: Cell<Option<(usize, usize)>>,
     pub(super) restored_draft: Signal<Option<session_recovery::Draft>>,
     reader: RefCell<Option<Arc<PagedFile>>>,
     page: Signal<Option<Rc<VisiblePage>>>,
@@ -247,6 +248,7 @@ impl LargeFile {
             len,
             initial_rich,
             restored_view,
+            startup_goto: Cell::new(None),
             restored_draft: signal(restored_draft),
             reader: Default::default(),
             page: signal(None),
@@ -909,7 +911,9 @@ impl Shell {
                         }) {
                         Ok((source, named)) => {
                             let path = named.then(|| job.large.path.clone());
-                            let start_rich = named && job.large.initial_rich;
+                            let startup_goto = job.large.startup_goto.take();
+                            let start_rich =
+                                named && job.large.initial_rich && startup_goto.is_none();
                             let restored = job.large.restored_view.as_ref();
                             if let Some(view) = restored {
                                 view.restore_source(&source);
@@ -931,6 +935,15 @@ impl Shell {
                                 }
                             });
                             session_recovery::restore_waiting_split(&shell, &doc);
+                            if let Some((line, column)) = startup_goto
+                                && let Err(error) =
+                                    shell.position_launched_document(doc.clone(), line, column)
+                                && shell
+                                    .current()
+                                    .is_some_and(|current| Rc::ptr_eq(&current, &doc))
+                            {
+                                shell.notice.set(error);
+                            }
                             if start_rich {
                                 shell.request_mode_with_position(
                                     doc.clone(),
