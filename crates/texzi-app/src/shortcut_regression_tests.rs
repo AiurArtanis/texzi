@@ -46,7 +46,7 @@ struct Probe {
 
 #[component]
 fn SavePickerFixture() -> impl IntoElement {
-    super::view_shell()
+    super::view_shell(&crate::workspace::StartupMode::RestoreAll)
 }
 
 #[component]

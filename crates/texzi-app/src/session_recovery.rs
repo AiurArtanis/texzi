@@ -2,6 +2,7 @@ use super::{Document, Shell, display_path};
 use crate::{
     editor_owner::{MAX_EDIT_BYTES, NativeView, PrepareError, PreparedFile},
     settings,
+    workspace::{NEW_WINDOW, RESUME_WINDOW, StartupMode},
 };
 use nsh_base::{
     editor::{EditorApi, ExternalDocument, ExternalSelections},
@@ -28,8 +29,6 @@ use texzi_document::{
 };
 
 const INTERVAL: Duration = Duration::from_secs(2);
-const NEW_WINDOW: &str = "--texzi-new-window";
-const RESUME_WINDOW: &str = "--texzi-restore-window=";
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct LocalPath(Vec<u16>);
@@ -631,7 +630,7 @@ pub(super) fn spawn_blank_window() -> io::Result<()> {
         .map(|_| ())
 }
 
-pub(super) fn start(shell: &Rc<Shell>) -> io::Result<()> {
+pub(super) fn start(shell: &Rc<Shell>, startup: &StartupMode) -> io::Result<()> {
     if cfg!(test) {
         return Ok(());
     }
@@ -640,17 +639,50 @@ pub(super) fn start(shell: &Rc<Shell>) -> io::Result<()> {
     };
     let directory = PathBuf::from(base).join("texzi").join("recovery");
     fs::create_dir_all(&directory)?;
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let targeted = args
-        .iter()
-        .find_map(|arg| arg.to_str()?.strip_prefix(RESUME_WINDOW))
-        .filter(|id| valid_id(id));
-    let mut queues = Vec::new();
-    if enabled(shell) && !args.iter().any(|arg| arg == NEW_WINDOW) {
-        if let Some(id) = targeted {
-            queues.push(id.to_owned());
-        } else {
-            let mut files = fs::read_dir(&directory)?
+    let RecoveryStartup {
+        disk,
+        record,
+        other_windows,
+    } = select_startup(&directory, startup, enabled(shell))?;
+    *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
+    if let Some(record) = record {
+        restore(shell, record);
+    }
+    for id in other_windows {
+        if let Err(error) = Command::new(std::env::current_exe()?)
+            .arg(format!("{RESUME_WINDOW}{id}"))
+            .spawn()
+        {
+            log::warn!("无法恢复窗口 {id}：{error}");
+        }
+    }
+    periodic(shell);
+    Ok(())
+}
+
+struct RecoveryStartup {
+    disk: Arc<Disk>,
+    record: Option<WindowRecord>,
+    other_windows: Vec<String>,
+}
+
+fn select_startup(
+    directory: &Path,
+    startup: &StartupMode,
+    recovery_enabled: bool,
+) -> io::Result<RecoveryStartup> {
+    if !recovery_enabled || matches!(startup, StartupMode::Explicit(_)) {
+        // An explicit window gets its own lease before looking at any previous window.
+        return Ok(RecoveryStartup {
+            disk: claim_new_window(directory)?,
+            record: None,
+            other_windows: Vec::new(),
+        });
+    }
+    let queues = match startup {
+        StartupMode::RestoreWindow(id) => vec![id.clone()],
+        StartupMode::RestoreAll => {
+            let mut files = fs::read_dir(directory)?
                 .filter_map(Result::ok)
                 .filter_map(|entry| {
                     let path = entry.path();
@@ -667,18 +699,19 @@ pub(super) fn start(shell: &Rc<Shell>) -> io::Result<()> {
                 })
                 .collect::<Vec<_>>();
             files.sort_unstable_by(|a, b| b.cmp(a));
-            queues.extend(files.into_iter().map(|(_, id)| id));
+            files.into_iter().map(|(_, id)| id).collect()
         }
-    }
+        StartupMode::Explicit(_) => unreachable!("explicit startup returned above"),
+    };
 
     let mut chosen = None;
     let mut other_windows = Vec::new();
     for id in queues {
-        let Some(disk) = Disk::claim(&directory, &id)? else {
+        let Some(disk) = Disk::claim(directory, &id)? else {
             continue;
         };
         match disk.read() {
-            Ok(record) if !record.tabs.is_empty() => {
+            Ok(record) if record_is_recoverable(&record) => {
                 if chosen.is_none() {
                     chosen = Some((disk, record));
                 } else {
@@ -692,34 +725,28 @@ pub(super) fn start(shell: &Rc<Shell>) -> io::Result<()> {
             Err(_) => {}
         }
     }
-    let (disk, record) = if let Some((disk, record)) = chosen {
-        (disk, Some(record))
-    } else {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let id = format!("{}-{now}", std::process::id());
-        (
-            Disk::claim(&directory, &id)?
-                .ok_or_else(|| io::Error::other("无法锁定本窗口的恢复记录"))?,
-            None,
-        )
+    let (disk, record) = match chosen {
+        Some((disk, record)) => (disk, Some(record)),
+        None => (claim_new_window(directory)?, None),
     };
-    *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
-    if let Some(record) = record {
-        restore(shell, record);
-    }
-    for id in other_windows {
-        if let Err(error) = Command::new(std::env::current_exe()?)
-            .arg(format!("{RESUME_WINDOW}{id}"))
-            .spawn()
-        {
-            log::warn!("无法恢复窗口 {id}：{error}");
-        }
-    }
-    periodic(shell);
-    Ok(())
+    Ok(RecoveryStartup {
+        disk,
+        record,
+        other_windows,
+    })
+}
+
+fn claim_new_window(directory: &Path) -> io::Result<Arc<Disk>> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let id = format!("{}-{now}", std::process::id());
+    Disk::claim(directory, &id)?.ok_or_else(|| io::Error::other("无法锁定本窗口的恢复记录"))
+}
+
+fn record_is_recoverable(record: &WindowRecord) -> bool {
+    record.folder.is_some() || !record.tabs.is_empty()
 }
 
 fn periodic(shell: &Rc<Shell>) {
@@ -799,7 +826,10 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
     }
     let record = WindowRecord {
         version: 1,
-        folder: shell.root.get().as_deref().map(LocalPath::from_path),
+        folder: shell
+            .recovery_workspace_path()
+            .as_deref()
+            .map(LocalPath::from_path),
         sidebar: shell.sidebar.get(),
         sidebar_width: shell.sidebar_width.get(),
         placement: shell.window_placement_for_recovery(),
@@ -853,7 +883,7 @@ pub(super) fn checkpoint(shell: &Rc<Shell>, force: bool) {
                     }
                 }
                 disk.update(sequence, || {
-                    Ok((!record.tabs.is_empty() || disk.path.is_file()).then_some(record))
+                    Ok((record_is_recoverable(&record) || disk.path.is_file()).then_some(record))
                 })
             })
             .await;
@@ -945,7 +975,7 @@ pub(super) fn finish(shell: &Shell, discard_dirty: bool) -> io::Result<()> {
     if enabled(shell) {
         let record = collect(shell, false).0.0;
         return session.disk.update(session.sequence.get(), || {
-            Ok((!record.tabs.is_empty() || session.disk.path.is_file()).then_some(record))
+            Ok((record_is_recoverable(&record) || session.disk.path.is_file()).then_some(record))
         });
     }
     let has_archived = session
@@ -983,15 +1013,10 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
     shell.split.set(None);
     shell.second_active.set(false);
     shell.recovery_split.borrow_mut().take();
-    if let Some(path) = record
-        .folder
-        .as_ref()
-        .map(LocalPath::to_path)
-        .filter(|path| path.is_dir())
-    {
-        shell.show_folder(path);
-    }
-    shell.sidebar.set(record.sidebar);
+    shell.restore_workspace(record.folder.as_ref().map(LocalPath::to_path));
+    shell
+        .sidebar
+        .set(record.sidebar || shell.failed_root.with(Option::is_some));
     shell
         .sidebar_width
         .set(record.sidebar_width.clamp(120.0, 520.0));
@@ -1204,6 +1229,176 @@ mod tests {
 
     thread_local! {
         static RECOVERY_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static STARTUP_ROOT_DONE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[test]
+    fn an_explicit_window_owns_its_recovery_and_never_claims_old_drafts() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("texzi-startup-{nonce}"));
+        fs::create_dir(&directory).unwrap();
+
+        let old_id = "401";
+        let old_path = directory.join("401.json");
+        let mut old = record(recovery_tab(&directory.join("A").join("old.txt"), b"A"));
+        old.folder = Some(LocalPath::from_path(&directory.join("A")));
+        let old_bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&old_path, &old_bytes).unwrap();
+
+        let startup = StartupMode::Explicit(crate::workspace::StartupLaunchRequest {
+            workspace: Some(directory.join("B")),
+            ..Default::default()
+        });
+        let current = select_startup(&directory, &startup, true).unwrap();
+        assert!(current.record.is_none());
+        assert!(current.other_windows.is_empty());
+        assert_ne!(&current.disk.path, &old_path);
+        assert!(!directory.join("401.lock").exists());
+        assert_eq!(fs::read(&old_path).unwrap(), old_bytes);
+
+        let new_id = current
+            .disk
+            .path
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut new = record(recovery_tab(&directory.join("B").join("new.txt"), b"B"));
+        new.folder = Some(LocalPath::from_path(&directory.join("B")));
+        new.tabs[0].draft.as_mut().unwrap().text = "draft of B".into();
+        current.disk.update(1, || Ok(Some(new.clone()))).unwrap();
+        drop(current);
+
+        let restarted = select_startup(&directory, &StartupMode::RestoreAll, true).unwrap();
+        let first_id = restarted.disk.path.file_stem().unwrap().to_str().unwrap();
+        let mut expected_ids = vec![old_id, &new_id];
+        let mut actual_ids = vec![first_id];
+        actual_ids.extend(restarted.other_windows.iter().map(String::as_str));
+        expected_ids.sort_unstable();
+        actual_ids.sort_unstable();
+        assert_eq!(actual_ids, expected_ids);
+        let first = restarted.record.as_ref().unwrap();
+        assert!(first == if first_id == old_id { &old } else { &new });
+        drop(restarted);
+
+        for (id, expected) in [(old_id, old), (&new_id, new)] {
+            let targeted =
+                select_startup(&directory, &StartupMode::RestoreWindow(id.to_owned()), true)
+                    .unwrap();
+            assert!(targeted.record.as_ref().is_some_and(|got| got == &expected));
+            assert!(targeted.other_windows.is_empty());
+            drop(targeted);
+            fs::remove_file(directory.join(format!("{id}.json"))).unwrap();
+            fs::remove_file(directory.join(format!("{id}.lock"))).unwrap();
+        }
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct StartupRootProps {
+        base: String,
+    }
+
+    #[component]
+    fn StartupRootFixture(props: StartupRootProps) -> impl IntoElement {
+        let base = PathBuf::from(props.base);
+        let root = base.join("中文 工程");
+        let source = root.join("坐标.txt");
+        let shell = Shell::new();
+        shell.open_launch_request(&crate::workspace::StartupLaunchRequest {
+            workspace: Some(root.clone()),
+            goto: Some(crate::workspace::GotoRequest {
+                path: source.clone(),
+                line: 1,
+                column: 3,
+            }),
+            ..Default::default()
+        });
+        let canonical_root = root.canonicalize().unwrap();
+        assert_eq!(shell.root.get().as_ref(), Some(&canonical_root));
+        assert_eq!(shell.docs.with(Vec::len), 1);
+        let doc = shell.current().unwrap();
+        assert_eq!(
+            doc.source.snapshot().unwrap().selections.ranges,
+            vec![(4, 4)]
+        );
+        assert!(!doc.displayed_rich());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "a\u{2028}b\n尾");
+
+        let unavailable = base.join("移走的根");
+        let mut saved = record(recovery_tab(&source, "a\u{2028}b\n尾".as_bytes()));
+        saved.folder = Some(LocalPath::from_path(&unavailable));
+        restore(&shell, saved);
+        assert!(shell.root.get().is_none());
+        let failure = shell.failed_root.get().unwrap();
+        assert_eq!(failure.path, unavailable);
+        assert!(failure.recovered);
+        assert_eq!(shell.recovery_workspace_path().as_ref(), Some(&unavailable));
+        let ((persisted, _), _) = collect(&shell, true);
+        assert_eq!(
+            persisted.folder.as_ref().map(LocalPath::to_path),
+            Some(unavailable.clone())
+        );
+        assert!(shell.current().unwrap().needs_close_confirmation());
+
+        fs::create_dir(&unavailable).unwrap();
+        shell.load_window_workspace(&unavailable, true);
+        assert!(shell.failed_root.get().is_none());
+        let canonical_recovered = unavailable.canonicalize().unwrap();
+        assert_eq!(shell.root.get().as_ref(), Some(&canonical_recovered));
+        assert!(shell.current().unwrap().needs_close_confirmation());
+
+        let expanded = canonical_recovered.join("保持展开");
+        shell.expanded.set(vec![expanded.clone()]);
+        shell.open_folder(&source);
+        assert_eq!(shell.root.get().as_ref(), Some(&canonical_recovered));
+        assert_eq!(shell.expanded.get(), vec![expanded]);
+        assert!(shell.current().unwrap().needs_close_confirmation());
+        STARTUP_ROOT_DONE.set(true);
+        view()
+    }
+
+    #[test]
+    fn launch_goto_and_unavailable_recovery_preserve_document_and_workspace_ownership() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("texzi-root-{nonce}"));
+        let root = base.join("中文 工程");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("坐标.txt");
+        fs::write(&source, "a\u{2028}b\n尾").unwrap();
+        let props = StartupRootProps {
+            base: base.to_str().unwrap().to_owned(),
+        };
+        let mut core = Core::new(
+            ApproxTextEngine,
+            Size {
+                width: px(800.0),
+                height: px(600.0),
+            },
+        );
+        let mut environment = Environment::default();
+        environment.os = nsh_core::platform::Os::Windows;
+        environment.window = Size {
+            width: px(800.0),
+            height: px(600.0),
+        };
+        core.set_environment(environment);
+        core.mount_root(&Root::new::<StartupRootFixture>(move || props.clone()));
+        core.run_component_tasks();
+        let _ = core.commit();
+        assert!(STARTUP_ROOT_DONE.get());
+        drop(core);
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(root).unwrap();
+        fs::remove_dir(base.join("移走的根")).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 
     pub(super) fn recovery_tab(path: &Path, bytes: &[u8]) -> Tab {

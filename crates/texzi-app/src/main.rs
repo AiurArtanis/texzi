@@ -42,6 +42,8 @@ mod settings;
 #[cfg(all(test, windows))]
 mod syntax_matrix_tests;
 #[cfg(windows)]
+mod workspace;
+#[cfg(windows)]
 mod zen_state;
 
 #[cfg(windows)]
@@ -184,20 +186,26 @@ mod app {
         classes
     }
 
+    // The native app has one immutable launch request per process.
+    static STARTUP: std::sync::OnceLock<crate::workspace::StartupMode> = std::sync::OnceLock::new();
+
     #[component]
-    pub fn Window() -> impl IntoElement {
+    fn Window() -> impl IntoElement {
         nsh_core::element::desktop::window()
             .id("main")
             .title(WINDOW_TITLE)
             .attributes(crate::origami::VisualPreferences::window_attributes())
             .default_size(size(px(960.0), px(640.0)))
-            .content(|| {
+            .content(move || {
                 provide_context(nsh_base::editor::EditorTextAdvance(source_text_advance));
-                crate::app_shell::view_shell()
+                crate::app_shell::view_shell(STARTUP.get().expect("startup request"))
             })
     }
 
-    pub fn run() -> std::process::ExitCode {
+    pub fn run(startup: crate::workspace::StartupMode) -> std::process::ExitCode {
+        STARTUP
+            .set(startup)
+            .expect("only one launch request per process");
         let mut main_window = nsh_core::desktop::MainWindowOptions::default();
         let mut title_bar = nsh_core::desktop::TitleBarOptions::default();
         title_bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
@@ -232,13 +240,23 @@ fn main() -> std::process::ExitCode {
     log::set_max_level(log::LevelFilter::Info);
     #[cfg(windows)]
     {
-        if std::env::args_os().any(|arg| arg == "--tx00-fail-window-create") {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let startup = if args.len() == 1 && args[0] == workspace::STARTUP_FAULT {
             if let Err(error) = startup_fault::arm() {
                 log::error!("Cannot arm TX00 startup fixture (not an NSH failure result): {error}");
                 return std::process::ExitCode::FAILURE;
             }
-        }
-        app::run()
+            workspace::StartupMode::RestoreAll
+        } else {
+            match workspace::parse_gui_args(args) {
+                Ok(startup) => startup,
+                Err(error) => {
+                    log::error!("{error}");
+                    return std::process::ExitCode::from(2);
+                }
+            }
+        };
+        app::run(startup)
     }
     #[cfg(not(windows))]
     {
