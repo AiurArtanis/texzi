@@ -961,7 +961,14 @@ pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
     let result = result.map_err(io::Error::other)?;
     result?;
     let (current, _) = collect(shell, true);
-    if current != signature {
+    if current.1 != signature.1
+        || !current
+            .0
+            .tabs
+            .iter()
+            .filter(|tab| tab.draft.is_some())
+            .eq(signature.0.tabs.iter().filter(|tab| tab.draft.is_some()))
+    {
         return Err(io::Error::other("快照写入期间窗口内容发生变化，请重试"));
     }
     session.archive_checkpoint(&signature.0, ArchiveState::Written);

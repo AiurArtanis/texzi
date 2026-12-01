@@ -1948,38 +1948,61 @@ impl Shell {
             return;
         }
         let s = self.clone();
-        let can_keep_drafts = session_recovery::can_keep_drafts(self);
         // ClosePress is an effect; another close request reruns that effect.
         // Its cleanup must not cancel the first pending confirmation.
+        if session_recovery::can_keep_drafts(self) {
+            let dialog = nsh_base::alert_dialog()
+                .title("关闭前保留未保存内容")
+                .description(format!(
+                    "{}\n可以将修改保留为恢复草稿，或放弃修改。",
+                    dirty.join("、")
+                ))
+                .cancel("continue", "继续编辑")
+                .destructive("discard", "放弃并关闭")
+                .action("keep-drafts", "保留草稿并关闭")
+                .close_on_escape(true);
+            await_shell_modal(
+                &self.owner,
+                self.modal.clone(),
+                || {
+                    nsh_platform_windows::show_recovered_draft_dialog(
+                        &self.draft_dialog_host,
+                        dialog,
+                        false,
+                    )
+                },
+                move |result| {
+                    use nsh_platform_windows::RecoveredDraftChoice::{Discard, KeepDrafts};
+                    match result {
+                        Ok(Some(KeepDrafts)) => s.close_with_drafts(),
+                        Ok(Some(Discard)) => s.finish_close(true),
+                        Ok(_) => s.restore_editor_focus(),
+                        Err(error) => {
+                            s.notice.set(format!("未能确认关闭窗口 · {error}"));
+                            s.restore_editor_focus();
+                        }
+                    }
+                },
+            );
+            return;
+        }
         await_shell_modal(
             &self.owner,
             self.modal.clone(),
             || {
-                let dialog = nsh_base::alert_dialog()
+                nsh_base::alert_dialog()
                     .title("关闭前保留未保存内容")
                     .description(format!(
-                        "{}\n{}",
-                        dirty.join("、"),
-                        if can_keep_drafts {
-                            "可以将修改保留为恢复草稿，或放弃修改。"
-                        } else {
-                            "关闭将丢失这些未保存的修改。"
-                        }
+                        "{}\n关闭将丢失这些未保存的修改。",
+                        dirty.join("、")
                     ))
-                    .cancel("cancel", "继续编辑");
-                let dialog = if can_keep_drafts {
-                    dialog.action("keep-drafts", "保留草稿并关闭")
-                } else {
-                    dialog
-                };
-                dialog
+                    .cancel("cancel", "继续编辑")
                     .destructive("discard", "放弃并关闭")
                     .close_on_escape(true)
                     .show()
             },
             move |result| match result.ok().and_then(|r| r.action).as_deref() {
                 Some("discard") => s.finish_close(true),
-                Some("keep-drafts") => s.close_with_drafts(),
                 _ => s.restore_editor_focus(),
             },
         );

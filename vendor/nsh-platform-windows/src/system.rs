@@ -920,6 +920,7 @@ pub enum RecoveredDraftChoice {
     Continue,
     Discard,
     SaveAs,
+    KeepDrafts,
 }
 
 /// Optional information shown above and below the recovery explanation.
@@ -965,6 +966,9 @@ impl RecoveredDraftRequest {
                 }
                 ("discard", DialogButtonStyle::Destructive) => Some(RecoveredDraftChoice::Discard),
                 ("save-as", DialogButtonStyle::Default) => Some(RecoveredDraftChoice::SaveAs),
+                ("keep-drafts", DialogButtonStyle::Default) => {
+                    Some(RecoveredDraftChoice::KeepDrafts)
+                }
                 _ => None,
             })
             .collect();
@@ -978,7 +982,10 @@ impl RecoveredDraftRequest {
         let save_as = actions
             .iter()
             .position(|a| *a == RecoveredDraftChoice::SaveAs);
-        if actions.len() != 2 + usize::from(save_as.is_some()) {
+        let keep_drafts = actions.contains(&RecoveredDraftChoice::KeepDrafts);
+        if save_as.is_some() && keep_drafts
+            || actions.len() != 2 + usize::from(save_as.is_some() || keep_drafts)
+        {
             return None;
         }
         // The stock caller may put Continue last to select it by default.
@@ -987,7 +994,7 @@ impl RecoveredDraftRequest {
         actions_and_buttons.sort_by_key(|(action, _)| match action {
             RecoveredDraftChoice::Continue => 0,
             RecoveredDraftChoice::Discard => 1,
-            RecoveredDraftChoice::SaveAs => 2,
+            RecoveredDraftChoice::SaveAs | RecoveredDraftChoice::KeepDrafts => 2,
         });
         let (actions, buttons) = actions_and_buttons.into_iter().unzip();
         Some(Self {
@@ -1013,7 +1020,7 @@ impl RecoveredDraftRequest {
 
 /// Opens texzi's recovery confirmation over the declared AppWindow which
 /// contains `host`, after the requesting engine's current mount batch.
-/// Use the `continue`, `discard` and (when available) `save-as` actions.
+/// Use `continue`, `discard`, and an optional `save-as` or `keep-drafts` action.
 /// If the host vanished or cannot show a window, the confirmation is dismissed.
 pub fn show_recovered_draft_dialog(
     host: &ElementRef,
