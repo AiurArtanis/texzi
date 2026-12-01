@@ -53,10 +53,12 @@ fn Fixture() -> impl IntoElement {
     let remember = shell.clone();
     let submit = shell.clone();
     let captured = stored(None::<Rc<Target>>);
+    let chrome_focus = shell.goto_line.chrome_focus();
     view()
         .size_full()
         .child(
             view()
+                .element_ref(&chrome_focus)
                 .flex_row()
                 .child(
                     nsh_base::button()
@@ -122,9 +124,15 @@ impl Mounted {
     }
 
     fn pump(&mut self) {
+        self.settle(true);
+    }
+
+    fn settle(&mut self, run_frames: bool) {
         for _ in 0..6 {
             self.core.run_component_tasks();
-            self.core.run_frame(Instant::now());
+            if run_frames {
+                self.core.run_frame(Instant::now());
+            }
             if let Some(batch) = self.core.commit() {
                 for item in batch.items {
                     match item {
@@ -242,6 +250,38 @@ impl Mounted {
             assert_eq!(anchor, head);
             head
         })
+    }
+}
+
+#[test]
+fn delayed_panel_focus_does_not_override_a_control_focused_in_the_same_editor_group() {
+    let mut mounted = Mounted::new();
+    for control in [ACCEPT, CANCEL] {
+        mounted.key("ctrl+g");
+        if control == ACCEPT {
+            mounted.input_event(EventKind::ChangeText, "4:9");
+        }
+        let button = mounted.node(control).unwrap();
+        assert!(
+            mounted
+                .core
+                .component_event(button, EventKind::Press, &EventPayload::None)
+        );
+        mounted.settle(false);
+        assert!(mounted.node(INPUT).is_none());
+        let outside = mounted.node(REMEMBER_FORM).unwrap();
+        mounted
+            .core
+            .set_states(outside, nsh_core::tailwind::state::FOCUSED);
+        mounted.settle(false);
+        mounted.focus.clear();
+        mounted.pump();
+        assert!(
+            mounted.focus.is_empty(),
+            "deferred focus replaced the new control"
+        );
+        mounted.core.set_states(outside, 0);
+        mounted.pump();
     }
 }
 

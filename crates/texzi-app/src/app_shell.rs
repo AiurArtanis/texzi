@@ -728,6 +728,7 @@ impl Shell {
     }
 
     fn body_focused(&self, doc: &Rc<Document>, second: bool, rich: bool) {
+        self.goto_line.advance_focus();
         let shown = if second {
             self.split.get()
         } else {
@@ -2402,6 +2403,7 @@ impl Shell {
         self.cancel_quick(false);
         self.panel.set(String::new());
         if let Some(doc) = previous {
+            let focus_epoch = self.goto_line.focus_epoch();
             self.focus_active_page();
             let shell = Rc::downgrade(self);
             self.owner.run(|| {
@@ -2410,6 +2412,8 @@ impl Shell {
                     if let Some(shell) = shell.upgrade()
                         && shell.panel.get().is_empty()
                         && !shell.modal.get()
+                        && (panel != goto_line::PANEL
+                            || shell.goto_line.focus_epoch() == focus_epoch)
                         && shell.second_active.get() == second
                         && shell
                             .current()
@@ -3838,6 +3842,7 @@ fn title_bar(
     quick_trigger: Signal<Option<Bounds<Points>>>,
     menu_bounds: Signal<Option<Bounds<Points>>>,
 ) -> impl IntoElement {
+    let focus_scope = shell.goto_line.chrome_focus();
     let window = shell.window.clone();
     let search = shell.clone();
     let width = shell.clone();
@@ -3850,6 +3855,7 @@ fn title_bar(
     let query = shell.palette_query;
     let compact_menus = computed(move || shell.compact_menu());
     view()
+        .element_ref(&focus_scope)
         .flex_row()
         .items_center()
         .h(px(metric("title")))
@@ -3973,6 +3979,7 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
     let settings = s.clone();
     let settings_selected = s.settings_tab;
     view()
+        .element_ref(&s.goto_line.chrome_focus())
         .w(px(metric("rail")))
         .flex_shrink_0()
         .items_center()
@@ -4127,6 +4134,7 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     let visible_width = move || width.get().min(layout_max());
     let drag_start_width = visible_width.clone();
     view()
+        .element_ref(&s.goto_line.chrome_focus())
         .relative()
         .style_when(
             move || compact,
@@ -4446,6 +4454,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
     let split = s.split;
     let split_tab = s.clone();
     view()
+        .element_ref(&s.goto_line.chrome_focus())
         .h(px(metric("tabTrack")))
         .flex_shrink_0()
         .items_center()
@@ -4545,6 +4554,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let status_shell = s.clone();
     let zen_footer = s.clone();
     let drop_shell = s.clone();
+    let tab_focus = s.clone();
     let zen = s.zen;
     let zen_armed = s.zen_exit.armed;
     let zen_notice = s.notice;
@@ -4564,6 +4574,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .text_size(px(font_size("bodyUI")))
         .style_when(move || zen.get(), |style| style.bg(|| color("paper")))
         .on_file_drop(move |event: &FileDropEvent| drop_shell.open_dropped(&event.uris))
+        .on_key_down(move |event: &KeyEvent| {
+            if event.key.as_ref() == "Tab" {
+                tab_focus.goto_line.advance_focus();
+            }
+        })
         .child(when(
             move || !zen.get(),
             move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
@@ -4876,6 +4891,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
     let document = shell.clone();
     let status = computed(move || workbench_status(&document));
     view()
+        .element_ref(&shell.goto_line.chrome_focus())
         .h(px(metric("status")))
         .flex_shrink_0()
         .flex_row()

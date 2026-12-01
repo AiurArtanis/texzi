@@ -677,7 +677,13 @@ mod mounted_tests {
         markdown: PathBuf,
         neighbor: PathBuf,
         edit_row: usize,
-        observed: Rc<RefCell<(Option<u64>, bool, String)>>,
+        observed: Rc<
+            RefCell<(
+                Option<u64>,
+                bool,
+                Option<super::super::save_status::SaveReceipt>,
+            )>,
+        >,
     }
 
     thread_local! {
@@ -701,7 +707,7 @@ mod mounted_tests {
             *paths.observed.borrow_mut() = (
                 probe.current().map(|document| document.id),
                 probe.settings_active(),
-                probe.notice.get(),
+                probe.last_save_receipt.get(),
             );
         });
         let session = doc.gate.session();
@@ -910,7 +916,7 @@ mod mounted_tests {
             std::fs::write(&markdown, &original).unwrap();
             std::fs::write(&neighbor, "sentinel").unwrap();
             let edit_row = usize::from(use_settings);
-            let observed = Rc::new(RefCell::new((None, false, String::new())));
+            let observed = Rc::new(RefCell::new((None, false, None)));
             PATHS.with(|paths| {
                 *paths.borrow_mut() = Some(FixturePaths {
                     markdown: markdown.clone(),
@@ -1031,7 +1037,12 @@ mod mounted_tests {
             };
             loop {
                 mounted.pump(&mut core);
-                if observed.borrow().2 == "已保存 original.md" {
+                if observed
+                    .borrow()
+                    .2
+                    .as_ref()
+                    .is_some_and(|receipt| receipt.saved_path == markdown)
+                {
                     break;
                 }
                 assert!(

@@ -3,7 +3,10 @@ use super::{
 };
 use nsh_base::editor::EditorApi;
 use nsh_core::{LiveRegion, SubmitBehavior, keymap::Keystroke, prelude::*};
-use std::rc::{Rc, Weak};
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
 
 #[cfg(test)]
 mod tests;
@@ -38,6 +41,7 @@ pub(super) struct State {
     error: Signal<Option<String>>,
     composing: Signal<bool>,
     input: ElementRef,
+    focus_epoch: Rc<Cell<u64>>,
 }
 
 impl State {
@@ -49,11 +53,27 @@ impl State {
             error: signal(None),
             composing: signal(false),
             input: element_ref(),
+            focus_epoch: Rc::new(Cell::new(0)),
         }
     }
 
     pub(super) fn composing(&self) -> bool {
         self.composing.get()
+    }
+
+    pub(super) fn focus_epoch(&self) -> u64 {
+        self.focus_epoch.get()
+    }
+
+    pub(super) fn advance_focus(&self) {
+        self.focus_epoch.set(self.focus_epoch.get().wrapping_add(1));
+    }
+
+    pub(super) fn chrome_focus(&self) -> ElementRef {
+        let scope = element_ref();
+        let epoch = self.focus_epoch.clone();
+        scope.on_focus_in(move || epoch.set(epoch.get().wrapping_add(1)));
+        scope
     }
 
     fn is_latest(&self, target: &Rc<Target>) -> bool {
