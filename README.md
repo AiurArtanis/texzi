@@ -10,6 +10,8 @@ texzi 是 Windows 原生文本与 Markdown 编辑器。Markdown 可在源码和�
 
 完整解压发布页中的 Windows x64 ZIP，双击 `texzi-app.exe`。发布页的 `SHA256SUMS.txt` 可用于校验下载。[Windows 运行说明](docs/WINDOWS_RUN.md)
 
+v0.4.0 的便携包也包含 `texzi.exe`，可在 PowerShell 中批量搜索、检查与转换行尾，并打开命中的行列位置。
+
 ## 功能
 
 - 搜索和替换当前文档，也可在打开的文件夹中搜索。
