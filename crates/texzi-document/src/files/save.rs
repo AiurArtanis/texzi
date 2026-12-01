@@ -1,4 +1,5 @@
 //! Windows file writes for the editor.
+use super::paged::FileSource;
 use std::{
     ffi::OsString,
     fs::{self, File, OpenOptions},
@@ -14,6 +15,56 @@ use windows_sys::Win32::{
 
 /// When replacing an open document, expected holds its last on-disk bytes.
 pub fn write(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
+    write_validated(path, bytes, expected.is_some(), |target| {
+        if let Some(expected) = expected
+            && fs::read(target)? != expected
+        {
+            return Err(io::Error::other(
+                "磁盘文件已被修改，请另存为以保留两份内容。",
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// CLI transforms pin the input and any pre-existing output before scanning.
+/// Recheck both paths after flushing the temporary file, immediately before commit.
+/// An initially missing destination always uses the no-overwrite move.
+pub fn write_from(
+    target: &Path,
+    bytes: &[u8],
+    previous_target: Option<&FileSource>,
+    source_path: &Path,
+    source: &FileSource,
+    original: &[u8],
+) -> io::Result<()> {
+    write_validated(target, bytes, previous_target.is_some(), |target| {
+        source.verify_path(source_path)?;
+        if source.len != original.len() as u64 {
+            return Err(io::Error::other("输入文件字节数已变更"));
+        }
+        let mut block = vec![0; super::IMPORT_CHUNK];
+        for (i, expected) in original.chunks(block.len()).enumerate() {
+            let len = expected.len();
+            source.read_at((i * block.len()) as u64, &mut block[..len])?;
+            if &block[..len] != expected {
+                return Err(io::Error::other("输入文件已被修改，请重新运行"));
+            }
+        }
+        source.verify_path(source_path)?;
+        if let Some(previous) = previous_target {
+            previous.verify_path(target)?;
+        }
+        Ok(())
+    })
+}
+
+fn write_validated(
+    path: &Path,
+    bytes: &[u8],
+    replace_existing: bool,
+    validate: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少文件名"))?;
@@ -32,15 +83,11 @@ pub fn write(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<(
     let write = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
     write?;
-    if let Some(expected) = expected {
-        if fs::metadata(&target)?.permissions().readonly() {
-            return Err(io::Error::from_raw_os_error(5));
-        }
-        if fs::read(&target)? != expected {
-            return Err(io::Error::other(
-                "磁盘文件已被修改，请另存为以保留两份内容。",
-            ));
-        }
+    if replace_existing && fs::metadata(&target)?.permissions().readonly() {
+        return Err(io::Error::from_raw_os_error(5));
+    }
+    validate(&target)?;
+    if replace_existing {
         replace(&target, &temp.0)
     } else {
         move_file(&temp.0, &target)

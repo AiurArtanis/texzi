@@ -65,7 +65,25 @@ fn invalid() -> io::Error {
 
 impl FileSource {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    /// Pin a writeback target without allowing an overlapping in-place writer.
+    /// Share delete so the same-directory atomic replacement can still commit.
+    #[cfg(windows)]
+    pub fn open_for_writeback(path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+        Self::from_file(
+            File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .open(path)?,
+        )
+    }
+
+    fn from_file(file: File) -> io::Result<Self> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
             return Err(io::Error::other("只能分页查看普通文件"));
@@ -76,6 +94,10 @@ impl FileSource {
             len: metadata.len(),
             modified: metadata.modified()?,
         })
+    }
+
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        self.identity == other.identity
     }
 
     pub fn verify_path(&self, path: &Path) -> io::Result<()> {
@@ -97,18 +119,22 @@ impl FileSource {
         self.file.lock().map_err(|_| io::Error::other("读取已中断"))
     }
 
-    fn preview_bytes(&self, start: u64) -> io::Result<Vec<u8>> {
+    pub(super) fn preview_bytes(&self, start: u64) -> io::Result<Vec<u8>> {
         let remaining = self
             .len
             .checked_sub(start)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "字节偏移超过文件末尾"))?;
         let mut bytes = vec![0; remaining.min(BYTE_PREVIEW_BYTES as u64) as usize];
+        self.read_at(start, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub(super) fn read_at(&self, start: u64, bytes: &mut [u8]) -> io::Result<()> {
         let mut file = self.lock()?;
         self.check(file.metadata()?)?;
         file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut bytes)?;
-        self.check(file.metadata()?)?;
-        Ok(bytes)
+        file.read_exact(bytes)?;
+        self.check(file.metadata()?)
     }
 
     pub fn byte_preview(&self, start: u64) -> io::Result<BytePreview> {
@@ -496,7 +522,7 @@ fn gb_width(bytes: &[u8], encoding: Encoding) -> io::Result<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::files::{Format, encode};
     use std::{
@@ -506,9 +532,9 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    pub(super) struct Fixture(pub(super) PathBuf);
+    pub(in crate::files) struct Fixture(pub(in crate::files) PathBuf);
     impl Fixture {
-        pub(super) fn new(bytes: &[u8]) -> Self {
+        pub(in crate::files) fn new(bytes: &[u8]) -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let path = std::env::temp_dir().join(format!(
                 "texzi-paged-{}-{}",

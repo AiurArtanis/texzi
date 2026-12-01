@@ -143,6 +143,29 @@ impl Query {
         let options = self.options;
         let compiled = &mut self.compiled;
         match operation {
+            Operation::Validate => wire::frame(output, wire::SUMMARY, b"null")?,
+            Operation::Prefix { limit } => {
+                let mut bytes = Vec::with_capacity(limit.min(wire::BATCH_BYTES / 8) * 8);
+                let mut observed = 0u64;
+                if !self.empty {
+                    enumerate(compiled, text, options, scope, 0, |range, _, _| {
+                        observed += 1;
+                        if observed > limit as u64 {
+                            return Ok(ControlFlow::Break(()));
+                        }
+                        wire::push_range(&mut bytes, Some(range));
+                        if bytes.len() == wire::BATCH_BYTES {
+                            wire::frame(output, wire::BATCH, &bytes)?;
+                            bytes.clear();
+                        }
+                        Ok(ControlFlow::Continue(()))
+                    })?;
+                }
+                if !bytes.is_empty() {
+                    wire::frame(output, wire::BATCH, &bytes)?;
+                }
+                wire::frame(output, wire::COUNT, &observed.to_le_bytes())?;
+            }
             Operation::Search {
                 navigation,
                 viewport,

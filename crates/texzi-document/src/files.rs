@@ -5,6 +5,7 @@ use std::sync::Arc;
 pub(crate) mod history_file;
 pub(crate) mod legacy_aliases;
 pub mod paged;
+pub mod scan;
 pub(crate) const IMPORT_CHUNK: usize = 64 * 1024;
 pub const BYTE_PREVIEW_BYTES: usize = 4096;
 #[cfg(windows)]
@@ -28,6 +29,18 @@ pub enum Encoding {
 pub struct Format {
     pub encoding: Encoding,
     pub bom: bool,
+}
+
+fn bom_signature(bytes: &[u8]) -> Option<(Encoding, usize)> {
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        Some((Encoding::Utf8, 3))
+    } else if bytes.starts_with(b"\xff\xfe") {
+        Some((Encoding::Utf16Le, 2))
+    } else if bytes.starts_with(b"\xfe\xff") {
+        Some((Encoding::Utf16Be, 2))
+    } else {
+        None
+    }
 }
 
 /// A bounded, printable representation of the original bytes for the read-only viewer.
@@ -179,20 +192,13 @@ impl LoadedBytes {
         explicit: Option<Encoding>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, FileError> {
-        let signature = if !matches!(explicit, Some(Encoding::Utf16Le | Encoding::Utf16Be))
+        if !matches!(explicit, Some(Encoding::Utf16Le | Encoding::Utf16Be))
             && (original.starts_with(&[0, 0, 0xfe, 0xff])
                 || original.starts_with(&[0xff, 0xfe, 0, 0]))
         {
             return Err(FileError::UnsupportedBom);
-        } else if original.starts_with(&[0xef, 0xbb, 0xbf]) {
-            Some((Encoding::Utf8, 3))
-        } else if original.starts_with(&[0xff, 0xfe]) {
-            Some((Encoding::Utf16Le, 2))
-        } else if original.starts_with(&[0xfe, 0xff]) {
-            Some((Encoding::Utf16Be, 2))
-        } else {
-            None
-        };
+        }
+        let signature = bom_signature(&original);
         if let (Some(wanted), Some((detected, _))) = (explicit, signature) {
             if wanted != detected {
                 return Err(FileError::BomMismatch);
@@ -252,6 +258,18 @@ impl LoadedBytes {
     }
     pub fn original(&self) -> &[u8] {
         &self.original
+    }
+
+    /// Serialize a one-shot transform using the editor's EOL and legacy-origin
+    /// logic without creating an undo group or charging an editor's history.
+    pub fn encode_with_eol(self, ending: crate::Eol) -> Result<Vec<u8>, FileError> {
+        let format = self.format;
+        let mut body =
+            Store::loaded_body(self, crate::body::ImportLineBudget::CliLogicalLines, || {
+                false
+            })?;
+        body.change_eols(ending)?;
+        encode_body(&body, format)
     }
     /// No Store mutation happens until decoding and the import precondition pass.
     pub fn attach(self, store: &mut Store) -> Result<(Snapshot, FileBinding), FileError> {
@@ -401,33 +419,7 @@ fn decode_chunks(
     let mut text = String::with_capacity(data.len());
     while !data.is_empty() {
         check()?;
-        let end = if data.len() <= IMPORT_CHUNK {
-            data.len()
-        } else {
-            match encoding {
-                Encoding::Utf8 => {
-                    let mut end = IMPORT_CHUNK;
-                    while data[end] & 0xc0 == 0x80 && IMPORT_CHUNK - end < 3 {
-                        end -= 1;
-                    }
-                    end
-                }
-                Encoding::Utf16Le | Encoding::Utf16Be => {
-                    let last = paged::unit(&data[IMPORT_CHUNK - 2..], encoding);
-                    IMPORT_CHUNK
-                        - if (0xd800..=0xdbff).contains(&last) {
-                            2
-                        } else {
-                            0
-                        }
-                }
-                Encoding::GbkWebEncodingRs0844 | Encoding::Gb18030WebEncodingRs0844 => {
-                    paged::gb_advance(data, 0, IMPORT_CHUNK, encoding)
-                        .map_err(|_| FileError::InvalidBytes)?
-                }
-                _ => IMPORT_CHUNK,
-            }
-        };
+        let end = decode_chunk_len(data, encoding)?;
         let (chunk, remaining) = data.split_at(end);
         if encoding == Encoding::Utf8 {
             text.push_str(std::str::from_utf8(chunk).map_err(|_| FileError::InvalidBytes)?);
@@ -438,6 +430,37 @@ fn decode_chunks(
     }
     check()?;
     Ok(text)
+}
+
+// Both the full loader and the bounded scanner start each chunk at a verified
+// character boundary. Up to three lookahead bytes complete a GB18030 scalar.
+fn decode_chunk_len(data: &[u8], encoding: Encoding) -> Result<usize, FileError> {
+    if data.len() <= IMPORT_CHUNK {
+        return Ok(data.len());
+    }
+    Ok(match encoding {
+        Encoding::Utf8 => {
+            let mut end = IMPORT_CHUNK;
+            while data[end] & 0xc0 == 0x80 && IMPORT_CHUNK - end < 3 {
+                end -= 1;
+            }
+            end
+        }
+        Encoding::Utf16Le | Encoding::Utf16Be => {
+            let last = paged::unit(&data[IMPORT_CHUNK - 2..], encoding);
+            IMPORT_CHUNK
+                - if (0xd800..=0xdbff).contains(&last) {
+                    2
+                } else {
+                    0
+                }
+        }
+        Encoding::GbkWebEncodingRs0844 | Encoding::Gb18030WebEncodingRs0844 => {
+            paged::gb_advance(data, 0, IMPORT_CHUNK, encoding)
+                .map_err(|_| FileError::InvalidBytes)?
+        }
+        _ => IMPORT_CHUNK,
+    })
 }
 
 fn decode(data: &[u8], e: Encoding) -> Result<String, FileError> {

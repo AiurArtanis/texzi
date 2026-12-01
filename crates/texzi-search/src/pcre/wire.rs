@@ -35,6 +35,10 @@ pub struct Request {
 
 #[derive(Serialize, Deserialize)]
 pub enum Operation {
+    Validate,
+    Prefix {
+        limit: usize,
+    },
     Search {
         navigation: Navigation,
         viewport: Range<usize>,
