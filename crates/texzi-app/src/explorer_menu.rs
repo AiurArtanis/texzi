@@ -537,15 +537,22 @@ mod tests {
         }
     }
 
+    fn expected_registry_exe(canonical: &str) -> String {
+        if let Some(network_path) = canonical.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{network_path}");
+        }
+        let drive_path = canonical.strip_prefix(r"\\?\").unwrap();
+        assert_eq!(drive_path.as_bytes().get(1..3), Some(&b":\\"[..]));
+        drive_path.to_owned()
+    }
+
     #[test]
     fn repairs_both_explorer_verbs_and_removes_only_owned_entries() {
         let scratch = Scratch::new();
         let classes = format!(r"{}\Classes", scratch.key);
         let registry = Registry { classes: &classes };
         let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
-        let canonical = expected.path.to_str().unwrap();
-        let executable = canonical.strip_prefix(r"\\?\").unwrap();
-        assert_eq!(&executable[1..3], r":\");
+        let executable = expected_registry_exe(expected.path.to_str().unwrap());
         assert!(executable.contains("Texzi 菜单测试-"));
         let expected_icon = OsString::from(format!("\"{executable}\",0"));
         let expected_command = OsString::from(format!(r#""{executable}" "--workspace" "%V\.""#));
@@ -635,7 +642,7 @@ mod tests {
         let registry = Registry { classes: &classes };
         let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
         let canonical = expected.path.to_str().unwrap();
-        let executable = canonical.strip_prefix(r"\\?\").unwrap();
+        let executable = expected_registry_exe(canonical);
         let legacy = OsString::from(format!(r#""{canonical}" "--workspace" "%V\.""#));
         let ordinary = OsString::from(format!(r#""{executable}" "--workspace" "%V\.""#));
         for verb in VERBS {
@@ -648,7 +655,7 @@ mod tests {
         assert!(!status.healthy);
         for entry in [status.folder, status.background] {
             assert_eq!(entry.state, MenuEntryState::Invalid);
-            assert_eq!(entry.registered_exe.as_deref(), Some(executable));
+            assert_eq!(entry.registered_exe.as_deref(), Some(executable.as_str()));
         }
 
         assert!(registry.install(&expected).unwrap().healthy);
