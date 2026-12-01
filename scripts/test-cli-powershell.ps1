@@ -235,11 +235,34 @@ function Assert-NoPackagedCli {
 
 function Test-Goto($Hit) {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class TexziGotoWindow {
+    [DllImport("user32.dll")] static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessageW(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
+
+    public static bool IsVisibleRootOf(IntPtr hwnd, uint pid) =>
+        IsWindow(hwnd) && IsWindowVisible(hwnd) && GetAncestor(hwnd, 2 /* GA_ROOT */) == hwnd &&
+        GetWindowThreadProcessId(hwnd, out uint owner) != 0 && owner == pid;
+
+    public static bool RequestClose(IntPtr hwnd, out int error) {
+        bool posted = PostMessageW(hwnd, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
+        error = posted ? 0 : Marshal.GetLastWin32Error();
+        return posted;
+    }
+}
+'@
     $location = "$($Hit['path']):$($Hit['line']):$($Hit['column'])"
     $opened = Read-CliJson (Invoke-Cli @('--goto', $location, '--json')) 0
     $workbench = Get-Process -Id $opened['pid'] -ErrorAction Stop
     Assert-Case ($workbench.Path -eq $gui) 'The CLI did not launch the texzi-app.exe from its own package.'
     try {
+        # Keep a handle to the CLI-launched process so its exit code remains available after WM_CLOSE.
+        $null = $workbench.Handle
         $automation = [Windows.Automation.AutomationElement]
         $byPid = [Windows.Automation.PropertyCondition]::new($automation::ProcessIdProperty, $workbench.Id)
         $byCaret = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, '转到行/列（当前：行 1，列 3）')
@@ -254,9 +277,25 @@ function Test-Goto($Hit) {
                     if (!$window.Current.IsOffscreen -and $window.Current.Name.Contains([IO.Path]::GetFileName($Hit['path'])) -and
                         $null -ne $caret -and !$caret.Current.IsOffscreen -and
                         $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $bySourceMode)) {
-                        if (!$workbench.CloseMainWindow() -or !$workbench.WaitForExit(10000) -or $workbench.ExitCode -ne 0) {
-                            throw 'The positioned workbench did not close cleanly.'
+                        $hwnd = [IntPtr]$window.Current.NativeWindowHandle
+                        $target = 'PID {0}, HWND 0x{1:X}' -f $workbench.Id, $hwnd.ToInt64()
+                        if (![TexziGotoWindow]::IsVisibleRootOf($hwnd, $workbench.Id)) {
+                            throw "The matched GoTo window ($target) is not a visible top-level window owned by the packaged workbench."
                         }
+                        Write-Host "Matched $location in source mode ($target, image $gui)."
+                        $win32Error = 0
+                        if (![TexziGotoWindow]::RequestClose($hwnd, [ref]$win32Error)) {
+                            throw "Posting WM_CLOSE to the matched workbench ($target) failed with Win32 error $win32Error."
+                        }
+                        if (!$workbench.WaitForExit(10000)) {
+                            throw "The workbench ($target) was still running 10000 ms after WM_CLOSE was posted."
+                        }
+                        $exitCode = $workbench.ExitCode
+                        if ($null -eq $exitCode) { throw "The workbench ($target) exited without an available exit code." }
+                        if ($exitCode -ne 0) {
+                            throw "The workbench ($target) exited with code $exitCode after WM_CLOSE."
+                        }
+                        Write-Host "The workbench ($target) closed normally with exit code 0."
                         return
                     }
                 }
