@@ -84,7 +84,16 @@ pub fn parse_gui_args(
             }
             let root = args
                 .next()
-                .filter(|value| !value.is_empty())
+                .filter(|value| {
+                    !value.is_empty()
+                        && !matches!(
+                            value.to_str(),
+                            Some("--" | "--workspace" | "--goto" | "-g" | NEW_WINDOW)
+                        )
+                        && !value
+                            .as_encoded_bytes()
+                            .starts_with(RESUME_WINDOW.as_bytes())
+                })
                 .ok_or_else(|| LaunchError("--workspace 需要一个文件夹路径".into()))?;
             request.workspace = Some(workspace_argument(&root));
         } else if arg == "--goto" || arg == "-g" {
@@ -344,6 +353,13 @@ mod tests {
         }
         assert!(parse(&["--texzi-restore-window=.."]).is_err());
         assert!(parse(&["--workspace", "A", "--workspace", "B"]).is_err());
+        assert_eq!(
+            parse(&["--workspace", "--goto", "notes.md:1:3"])
+                .unwrap_err()
+                .to_string(),
+            "--workspace 需要一个文件夹路径"
+        );
+        assert!(parse(&["--workspace", r".\--goto", "--", "--workspace"]).is_ok());
     }
 
     #[test]

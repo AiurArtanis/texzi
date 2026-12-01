@@ -486,6 +486,7 @@ pub(super) struct Session {
     sequence: Cell<u64>,
     last: RefCell<Option<Signature>>,
     writing: Cell<bool>,
+    closing_with_drafts: Cell<bool>,
     retained: RefCell<Vec<Tab>>,
     archives: Signal<Vec<ArchiveLocation>>,
 }
@@ -497,6 +498,7 @@ impl Session {
             sequence: Cell::new(0),
             last: RefCell::new(None),
             writing: Cell::new(false),
+            closing_with_drafts: Cell::new(false),
             retained: RefCell::new(Vec::new()),
             archives: signal(Vec::new()),
         }
@@ -859,7 +861,7 @@ pub(super) fn checkpoint(shell: &Rc<Shell>, force: bool) {
     let Some(session) = shell.session.borrow().clone() else {
         return;
     };
-    if !enabled(shell) || !force && session.writing.get() {
+    if !enabled(shell) || session.closing_with_drafts.get() || !force && session.writing.get() {
         return;
     }
     let (signature, bodies) = collect(shell, true);
@@ -875,18 +877,8 @@ pub(super) fn checkpoint(shell: &Rc<Shell>, force: bool) {
     let shell = Rc::downgrade(shell);
     owner.run(|| {
         spawn(async move {
-            let result = blocking(move || {
-                let mut record = record;
-                for (id, body) in bodies {
-                    if let Some(tab) = record.tabs.iter_mut().find(|tab| tab.id == id) {
-                        tab.draft = Some(body.materialize());
-                    }
-                }
-                disk.update(sequence, || {
-                    Ok((record_is_recoverable(&record) || disk.path.is_file()).then_some(record))
-                })
-            })
-            .await;
+            let result =
+                blocking(move || write_snapshot(&disk, sequence, record, bodies, false)).await;
             if session.sequence.get() != sequence {
                 return;
             }
@@ -911,6 +903,70 @@ pub(super) fn checkpoint(shell: &Rc<Shell>, force: bool) {
             }
         })
     });
+}
+
+fn write_snapshot(
+    disk: &Disk,
+    sequence: u64,
+    mut record: WindowRecord,
+    bodies: Vec<(u64, DraftCapture)>,
+    require_drafts: bool,
+) -> io::Result<()> {
+    for (id, body) in bodies {
+        if let Some(tab) = record.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.draft = Some(body.materialize());
+        }
+    }
+    if require_drafts && !record.tabs.iter().any(|tab| tab.draft.is_some()) {
+        return Err(io::Error::other("当前未保存内容未能进入恢复快照"));
+    }
+    disk.update(sequence, || {
+        Ok((record_is_recoverable(&record) || disk.path.is_file()).then_some(record))
+    })
+}
+
+pub(super) fn can_keep_drafts(shell: &Shell) -> bool {
+    enabled(shell) && shell.session.borrow().is_some()
+}
+
+pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
+    let session = shell
+        .session
+        .borrow()
+        .clone()
+        .filter(|_| enabled(shell))
+        .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
+    let (signature, bodies) = collect(shell, true);
+    if shell.docs.with(|docs| {
+        docs.iter().any(|doc| {
+            doc.needs_close_confirmation()
+                && !bodies.iter().any(|(id, _)| *id == doc.id)
+                && !signature
+                    .0
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == doc.id && tab.draft.is_some())
+        })
+    }) {
+        return Err(io::Error::other("有未保存的文档尚未进入恢复快照"));
+    }
+    let record = signature.0.clone();
+    let disk = session.disk.clone();
+    let sequence = session.sequence.get() + 1;
+    session.sequence.set(sequence);
+    session.closing_with_drafts.set(true);
+    let result = blocking(move || write_snapshot(&disk, sequence, record, bodies, true)).await;
+    session.closing_with_drafts.set(false);
+    session.writing.set(false);
+    let result = result.map_err(io::Error::other)?;
+    result?;
+    let (current, _) = collect(shell, true);
+    if current != signature {
+        return Err(io::Error::other("快照写入期间窗口内容发生变化，请重试"));
+    }
+    session.archive_checkpoint(&signature.0, ArchiveState::Written);
+    *session.last.borrow_mut() = Some(signature);
+    Ok(())
 }
 
 pub(super) fn saved(shell: &Rc<Shell>, doc: &Document) {

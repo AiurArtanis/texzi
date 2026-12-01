@@ -1907,31 +1907,59 @@ impl Shell {
             return;
         }
         let s = self.clone();
+        let can_keep_drafts = session_recovery::can_keep_drafts(self);
         // ClosePress is an effect; another close request reruns that effect.
         // Its cleanup must not cancel the first pending confirmation.
         await_shell_modal(
             &self.owner,
             self.modal.clone(),
             || {
-                nsh_base::alert_dialog()
+                let dialog = nsh_base::alert_dialog()
                     .title("关闭前保留未保存内容")
                     .description(format!(
-                        "{}\n关闭将丢失这些未保存的修改。",
-                        dirty.join("、")
+                        "{}\n{}",
+                        dirty.join("、"),
+                        if can_keep_drafts {
+                            "可以将修改保留为恢复草稿，或放弃修改。"
+                        } else {
+                            "关闭将丢失这些未保存的修改。"
+                        }
                     ))
-                    .cancel("cancel", "继续编辑")
+                    .cancel("cancel", "继续编辑");
+                let dialog = if can_keep_drafts {
+                    dialog.action("keep-drafts", "保留草稿并关闭")
+                } else {
+                    dialog
+                };
+                dialog
                     .destructive("discard", "放弃并关闭")
                     .close_on_escape(true)
                     .show()
             },
-            move |result| {
-                if result.is_ok_and(|r| r.action.as_deref() == Some("discard")) {
-                    s.finish_close(true);
-                } else {
-                    s.restore_editor_focus();
-                }
+            move |result| match result.ok().and_then(|r| r.action).as_deref() {
+                Some("discard") => s.finish_close(true),
+                Some("keep-drafts") => s.close_with_drafts(),
+                _ => s.restore_editor_focus(),
             },
         );
+    }
+    fn close_with_drafts(self: &Rc<Self>) {
+        let shell = self.clone();
+        self.modal.set(true);
+        self.notice.set("正在保留草稿…".into());
+        self.owner.run(|| {
+            spawn(async move {
+                let result = session_recovery::finish_retaining_drafts(&shell).await;
+                shell.modal.set(false);
+                match result {
+                    Ok(()) => shell.window.close(),
+                    Err(error) => {
+                        shell.notice.set(format!("草稿未能保留 · {error}"));
+                        shell.restore_editor_focus();
+                    }
+                }
+            })
+        });
     }
     fn finish_close(self: &Rc<Self>, discard_dirty: bool) {
         match session_recovery::finish(self, discard_dirty) {
