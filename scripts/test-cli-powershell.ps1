@@ -146,7 +146,10 @@ function Test-Search {
     } finally {
         $lock.Dispose()
     }
-    $hit
+    $sameNamePath = $one['hits'][0]['path']
+    Assert-Case ([IO.Path]::GetFileName($sameNamePath) -ceq [IO.Path]::GetFileName($hit['path']) -and
+        [IO.File]::ReadAllText($sameNamePath) -ceq 'ZZZ ZZZ') 'The negative control must be the other file with the same name.'
+    @{ Hit = $hit; SameNamePath = $sameNamePath }
 }
 
 function Assert-ModelLimit([string] $Path, [bool] $Bom) {
@@ -233,7 +236,23 @@ function Assert-NoPackagedCli {
     throw "The packaged CLI left processes running: $($remaining.Id -join ', ')."
 }
 
-function Test-Goto($Hit) {
+function New-SavedDocumentCondition([string] $DocumentPath) {
+    # save_status::primary exposes the active document's entire display path on its UIA group.
+    $verbatim = '\\?\'
+    $verbatimUnc = '\\?\UNC\'
+    if ($DocumentPath.StartsWith($verbatimUnc, [StringComparison]::Ordinal)) {
+        $DocumentPath = '\\' + $DocumentPath.Substring($verbatimUnc.Length)
+    } elseif ($DocumentPath.StartsWith($verbatim, [StringComparison]::Ordinal)) {
+        $DocumentPath = $DocumentPath.Substring($verbatim.Length)
+    }
+    $automation = [Windows.Automation.AutomationElement]
+    [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new($automation::NameProperty, "$DocumentPath · 已保存"),
+        [Windows.Automation.PropertyCondition]::new($automation::ControlTypeProperty, [Windows.Automation.ControlType]::Group),
+        [Windows.Automation.PropertyCondition]::new($automation::IsOffscreenProperty, $false))
+}
+
+function Test-Goto($Hit, [string] $OtherPath) {
     Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
     Add-Type @'
 using System;
@@ -267,6 +286,8 @@ public static class TexziGotoWindow {
         $byPid = [Windows.Automation.PropertyCondition]::new($automation::ProcessIdProperty, $workbench.Id)
         $byCaret = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, '转到行/列（当前：行 1，列 3）')
         $bySourceMode = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, '返回所见即所得')
+        $byDocument = New-SavedDocumentCondition $Hit['path']
+        $byOtherDocument = New-SavedDocumentCondition $OtherPath
         $deadline = [DateTime]::UtcNow.AddSeconds(30)
         do {
             if ($workbench.HasExited) { throw "The workbench exited with $($workbench.ExitCode) before positioning the caret." }
@@ -277,12 +298,17 @@ public static class TexziGotoWindow {
                     if (!$window.Current.IsOffscreen -and $window.Current.Name.Contains([IO.Path]::GetFileName($Hit['path'])) -and
                         $null -ne $caret -and !$caret.Current.IsOffscreen -and
                         $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $bySourceMode)) {
+                        $status = $window.FindFirst([Windows.Automation.TreeScope]::Descendants, $byDocument)
+                        if ($null -eq $status) { continue }
+                        if ($window.FindFirst([Windows.Automation.TreeScope]::Descendants, $byOtherDocument)) {
+                            throw "The workbench also reported the other same-name document as active: $OtherPath"
+                        }
                         $hwnd = [IntPtr]$window.Current.NativeWindowHandle
                         $target = 'PID {0}, HWND 0x{1:X}' -f $workbench.Id, $hwnd.ToInt64()
                         if (![TexziGotoWindow]::IsVisibleRootOf($hwnd, $workbench.Id)) {
                             throw "The matched GoTo window ($target) is not a visible top-level window owned by the packaged workbench."
                         }
-                        Write-Host "Matched $location in source mode ($target, image $gui)."
+                        Write-Host "Matched $location in source mode ($target, image $gui). Active status '$($status.Current.Name)', excluded '$OtherPath'."
                         $win32Error = 0
                         if (![TexziGotoWindow]::RequestClose($hwnd, [ref]$win32Error)) {
                             throw "Posting WM_CLOSE to the matched workbench ($target) failed with Win32 error $win32Error."
@@ -302,7 +328,7 @@ public static class TexziGotoWindow {
             } catch [System.Windows.Automation.ElementNotAvailableException] {}
             Start-Sleep -Milliseconds 100
         } while ([DateTime]::UtcNow -lt $deadline)
-        throw 'The real workbench did not show the requested file and a caret at logical 1:3.'
+        throw "The workbench did not show the active document '$($Hit['path']) in source mode at logical 1:3."
     } finally {
         if (!$workbench.HasExited) {
             $workbench.Kill()
@@ -320,7 +346,8 @@ try {
     foreach ($command in 'open', 'search', 'files', 'inspect', 'eol', 'context-menu') {
         Assert-Case ($helpText.Contains($command)) "CLI --help is missing $command."
     }
-    $hit = Test-Search
+    $searchCase = Test-Search
+    $hit = $searchCase.Hit
     Test-PowerShellPipeline $hit['path']
     Assert-NoPackagedCli
     Test-Eol
@@ -332,7 +359,9 @@ try {
     $internal = Read-CliJson (Invoke-Cli @('open', $hit['path'], '--json') (Join-Path $cliOnly 'texzi.exe')) 4
     Assert-Case ($internal['errors'].Count -gt 0) 'Missing GUI binary came back without a machine-readable error.'
 
-    Test-Goto $hit
+    Test-Goto $hit $searchCase.SameNamePath
+    $sameNameHit = @{ path = $searchCase.SameNamePath; line = $hit['line']; column = $hit['column'] }
+    Test-Goto $sameNameHit $hit['path']
     Assert-NoPackagedCli
     Write-Host 'Verified the unpacked CLI/GUI pair, search and file budgets, pure EOL bytes, encoding guards, and the actual cross-directory caret at 1:3.'
 } finally {
