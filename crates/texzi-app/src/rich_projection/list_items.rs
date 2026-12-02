@@ -168,6 +168,7 @@ pub(super) fn import_empty_tasks(
 struct ItemSource {
     prefix: Range<usize>,
     body: Range<usize>,
+    paragraph_source_end: usize,
     span: Range<usize>,
     rich: Range<usize>,
     paragraph: Range<usize>,
@@ -265,9 +266,15 @@ fn collect(
             None
         };
         let index = out.len();
+        let paragraph_source_end = item
+            .children
+            .first()
+            .and_then(mdast::Node::position)
+            .map_or(end, |position| end.max(position.end.offset));
         out.push(ItemSource {
             prefix: start..start + body,
             body: start + body..end,
+            paragraph_source_end,
             span: start..position.end.offset,
             rich: before..before + node.node_size(),
             paragraph: before + 2..before + 2 + p.content().size(),
@@ -367,7 +374,9 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
                     && step.from <= item.paragraph.end + base
                 {
                     let at = projection.source_position(step.from)?;
-                    if !item.body.contains(&at) && at != item.body.end {
+                    // A continued paragraph can span several source lines. Its
+                    // end excludes nested lists and other children of the item.
+                    if !(item.body.start..=item.paragraph_source_end).contains(&at) {
                         return None;
                     }
                     let edit = (
