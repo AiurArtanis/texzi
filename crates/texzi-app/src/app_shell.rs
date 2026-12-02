@@ -260,7 +260,29 @@ fn save_path_dialog(original: Option<&Path>, save_as: bool) -> SaveDialog {
             dialog = dialog.file_name(format!("{}-副本{extension}", stem.to_string_lossy()));
         }
     }
-    dialog
+    nsh_platform_windows::with_document_save_types(dialog)
+}
+
+async fn is_original_save_target(original: &Path, destination: &Path) -> bool {
+    if original == destination {
+        return true;
+    }
+    // Stripping a verbatim prefix is useful for display only. The two paths
+    // must also resolve to the same name under Windows before replacing it.
+    if !save_status::same_path(original, destination) {
+        return false;
+    }
+    let original = original.to_owned();
+    let destination = destination.to_owned();
+    blocking(move || {
+        original
+            .canonicalize()
+            .ok()
+            .zip(destination.canonicalize().ok())
+            .is_some_and(|(original, destination)| original == destination)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 struct Document {
@@ -1340,6 +1362,13 @@ impl Shell {
         {
             return Some("大文档已暂时关闭自动换行，设置保持原值。".into());
         }
+        if id == "texzi.markdown.toggleSource"
+            && self
+                .current()
+                .is_some_and(|doc| !doc.is_markdown() && !doc.displayed_rich())
+        {
+            return Some("当前文件不是 Markdown，已使用源码编辑。".into());
+        }
         if self.current().is_some_and(|d| d.gate.busy()) {
             return Some("请先完成或取消中文组合".into());
         }
@@ -1849,13 +1878,16 @@ impl Shell {
                     choose_path = false;
                 }
                 let path = destination.as_ref().unwrap();
-                let replace = original.as_ref().is_some_and(|old| old == path);
+                let replace = match &original {
+                    Some(old) => is_original_save_target(old, path).await,
+                    None => false,
+                };
                 let pending_notice = format!("正在保存 {}", doc.name());
                 self.notice.set(pending_notice.clone());
                 match doc.source.save_file(path.clone(), replace, use_utf8).await {
                     Ok(completion) => {
                         self.remember(path);
-                        doc.path.set(Some(path.clone()));
+                        self.bind_saved_path(&doc, path);
                         doc.auto_save.after_explicit_save();
                         session_recovery::saved(self, &doc);
                         saved += 1;
@@ -1905,6 +1937,36 @@ impl Shell {
         }
         Ok(())
     }
+
+    fn bind_saved_path(self: &Rc<Self>, doc: &Rc<Document>, path: &Path) {
+        doc.path.set(Some(path.to_owned()));
+        if is_markdown(path) {
+            return;
+        }
+        let same_document = |view: &Rc<Document>| view.id == doc.id && !Rc::ptr_eq(view, doc);
+        let sibling = self.split.get().filter(&same_document).or_else(|| {
+            self.docs
+                .with(|docs| docs.iter().find(|view| same_document(view)).cloned())
+        });
+        for view in std::iter::once(doc.clone()).chain(sibling) {
+            if !view.displayed_rich() {
+                continue;
+            }
+            let shell = self.clone();
+            self.owner.run(|| {
+                spawn(async move {
+                    // A mode change started before the save may still own the view.
+                    while view.pending_mode.get().is_some() && shell.contains_view(&view) {
+                        let _ = next_frame().await;
+                    }
+                    if !view.is_markdown() && shell.contains_view(&view) {
+                        shell.request_mode(view, false);
+                    }
+                });
+            });
+        }
+    }
+
     async fn confirm_save_as_utf8(&self) -> Result<bool, String> {
         let answer = self
             .owner
@@ -2613,31 +2675,43 @@ impl Shell {
         self.request_mode_with_position(doc, target_rich, false);
     }
 
+    fn contains_view(&self, doc: &Rc<Document>) -> bool {
+        self.docs
+            .with(|docs| docs.iter().any(|entry| Rc::ptr_eq(entry, doc)))
+            || self
+                .split
+                .with(|entry| entry.as_ref().is_some_and(|entry| Rc::ptr_eq(entry, doc)))
+    }
+
     fn request_mode_with_position(
         self: &Rc<Self>,
         doc: Rc<Document>,
         target_rich: bool,
         restore_position: bool,
     ) {
-        if target_rich && doc.source.disk_len() > large_file::SOURCE_ONLY_BYTES {
+        if target_rich
+            && (!doc.is_markdown() || doc.source.disk_len() > large_file::SOURCE_ONLY_BYTES)
+        {
             return;
         }
         if doc.pending_mode.get().is_some() || doc.gate.rich_mode.get() == target_rich {
             return;
         }
+        let retiring_rich = !target_rich && !doc.is_markdown();
         doc.pending_mode.set(Some(target_rich));
         let shell = self.clone();
         self.owner.run(|| {
             spawn(async move {
                 wait_for_editor_frame(doc.progress).await;
                 let still_open = || {
-                    shell
-                        .docs
-                        .with(|docs| docs.iter().any(|entry| Rc::ptr_eq(entry, &doc)))
-                        || shell.split.with(|entry| {
-                            entry.as_ref().is_some_and(|entry| Rc::ptr_eq(entry, &doc))
-                        })
+                    shell.contains_view(&doc)
+                        && (!target_rich || doc.is_markdown())
+                        && (!retiring_rich || !doc.is_markdown())
                 };
+                // A Save As can finish after the user has begun composing again.
+                while !target_rich && !doc.is_markdown() && doc.gate.busy() && still_open() {
+                    let _ = next_frame().await;
+                }
                 if still_open() {
                     let viewport_top = doc.viewport_caret_top();
                     let trace = std::env::var_os("TEXZI_TRACE_IME").as_deref()
@@ -2658,7 +2732,9 @@ impl Shell {
                         }
                         let active = shell
                             .current()
-                            .is_some_and(|current| Rc::ptr_eq(&current, &doc));
+                            .is_some_and(|current| Rc::ptr_eq(&current, &doc))
+                            && (!retiring_rich
+                                || !shell.modal.get() && shell.panel.get().is_empty());
                         if target_rich {
                             if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
                                 if restore_position {

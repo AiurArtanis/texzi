@@ -508,8 +508,13 @@ impl NativeView {
             if let Some(hook) = before_publish {
                 hook(&test_snapshot);
             }
-            save::write(&path, &bytes, original.as_deref())
-                .map_err(|error| SaveError::Other(error.to_string()))?;
+            save::write(&path, &bytes, original.as_deref()).map_err(|error| {
+                if !replace && error.kind() == std::io::ErrorKind::AlreadyExists {
+                    SaveError::Other("目标文件已存在。已有文件已保留，请改用新文件名。".into())
+                } else {
+                    SaveError::Other(error.to_string())
+                }
+            })?;
             Ok(bytes)
         })
         .await
@@ -1021,6 +1026,36 @@ mod tests {
             ));
             assert_eq!(fs::read(copy).unwrap(), b"outside");
             assert!(doc.is_dirty().unwrap());
+        });
+    }
+
+    #[test]
+    fn occupied_copy_preserves_file_and_draft_for_both_save_routes() {
+        with_file("occupied-copy", |dir, worker| {
+            let original = dir.join("original.md");
+            let occupied = dir.join("taken.txt");
+            fs::write(&original, b"original\r\n").unwrap();
+            fs::write(&occupied, b"outside\n").unwrap();
+            let document = NativeView::open_file(&original).unwrap();
+            append(&document, "draft");
+            let revision = document.body_snapshot().unwrap().revision.0;
+            for result in [
+                worker
+                    .block_on(document.save_file(occupied.clone(), false, false))
+                    .map(|_| ()),
+                worker
+                    .block_on(document.write_draft_copy(occupied.clone(), revision, false))
+                    .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(SaveError::Other(message)) if message.starts_with("目标文件已存在"))
+                );
+                assert!(document.is_dirty().unwrap());
+                assert_eq!(document.body_snapshot().unwrap().revision.0, revision);
+                assert_eq!(fs::read(&original).unwrap(), b"original\r\n");
+                assert_eq!(fs::read(&occupied).unwrap(), b"outside\n");
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+            }
         });
     }
 }
