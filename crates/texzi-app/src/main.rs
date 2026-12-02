@@ -139,7 +139,10 @@ mod app {
                 "heading".into(),
                 "font-semibold mt-[10px] mb-3 text-(--syn-h)".into(),
             ),
-            ("heading[level=1]".into(), "text-[26px]".into()),
+            (
+                "heading[level=1]".into(),
+                "text-[26px] leading-[40px]".into(),
+            ),
             ("heading[level=2]".into(), "text-[19px]".into()),
             ("heading[level=3]".into(), "text-xl".into()),
             ("heading[level=4]".into(), "text-lg".into()),
