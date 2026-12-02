@@ -314,12 +314,51 @@ pub fn task_item_rules(schema: &Schema) -> Vec<InputRule> {
             .is_some_and(|(_, t)| t == "x");
         Some(attrs_of("checked", Value::Bool(checked)))
     });
-    vec![wrapping_input_rule(
-        regex(r"^\s*(\[([( |x])?\])\s$"),
-        ty,
-        Some(get_attrs),
-        None,
-    )]
+    vec![
+        single_bullet_task_rule(),
+        wrapping_input_rule(regex(r"^\s*(\[([( |x])?\])\s$"), ty, Some(get_attrs), None),
+    ]
+}
+
+// After "- " the prefix is a real list item. A checkbox typed inside
+// the first paragraph must change that item, not wrap it in a nested list.
+fn single_bullet_task_rule() -> InputRule {
+    InputRule::new(regex(r"^\[([ xX])\] $"), |state, found, start, end| {
+        let at = state.doc().resolve(start).ok()?;
+        if !state.selection().empty()
+            || at.depth != 3
+            || at.parent_offset != 0
+            || at.node(1).ty().name() != "bulletList"
+            || at.node(1).child_count() != 1
+            || at.node(2).ty().name() != "listItem"
+            || at.node(2).child_count() != 1
+            || at.parent().ty().name() != "paragraph"
+        {
+            return None;
+        }
+        let mut tr = state.tr();
+        tr.delete(start, end).ok()?;
+        let at = tr.doc().resolve(start).ok()?;
+        let checked = matches!(found.group(1), Some("x" | "X"));
+        let item = state
+            .schema()
+            .node_type("taskItem")?
+            .create_checked(
+                Some(attrs_of("checked", Value::Bool(checked))),
+                at.node(2).content().clone(),
+                vec![],
+            )
+            .ok()?;
+        let list = state
+            .schema()
+            .node_type("taskList")?
+            .create_checked(None, item.into(), vec![])
+            .ok()?;
+        let span = at.before(1)..at.after(1);
+        tr.replace_with_node(span.start, span.end, list).ok()?;
+        tr.set_selection(TextSelection::create(tr.doc(), start, None));
+        Some(tr)
+    })
 }
 
 /// ```` ```lang ```` / `~~~lang` (on space or Enter): a code block.
@@ -333,7 +372,7 @@ pub fn code_block_rules(schema: &Schema) -> Vec<InputRule> {
             let get_attrs: GetAttrs =
                 Arc::new(|found| Some(attrs_of("language", fence_language(found.group(1)))));
             textblock_type_input_rule(
-                regex(&format!(r"^{fence}([a-z]+)?[\s\n]$")),
+                regex(&format!(r"^{fence}([A-Za-z0-9][A-Za-z0-9_+.#-]*)?[\s\n]$")),
                 ty.clone(),
                 Some(get_attrs),
             )

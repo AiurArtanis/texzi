@@ -15,6 +15,7 @@ mod block_styles;
 mod code_actions;
 mod frontmatter;
 mod heading_import;
+mod input_markers;
 mod list_items;
 mod local_patch;
 mod plain_insert;
@@ -475,6 +476,11 @@ impl Projection {
                     if let Some((edit, verified)) = local_patch::text_step(self, next, step) {
                         *projection = Some(verified);
                         return Ok(vec![edit]);
+                    }
+                    if let Some((edits, verified)) = local_patch::cross_mark_text(self, next, step)?
+                    {
+                        *projection = Some(verified);
+                        return Ok(edits);
                     }
                     if let (Some(a), Some(h)) = (
                         self.source_position(step.from),
