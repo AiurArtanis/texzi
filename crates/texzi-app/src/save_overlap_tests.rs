@@ -38,6 +38,7 @@ struct EditorState {
     active: bool,
     rich: bool,
     rich_focused: bool,
+    source_cursor: Option<String>,
     selections: Vec<(usize, usize)>,
 }
 
@@ -100,6 +101,7 @@ fn SaveOverlapFixture() -> impl IntoElement {
                                 .is_some_and(|active| Rc::ptr_eq(&active, doc)),
                             rich: doc.displayed_rich(),
                             rich_focused: doc.displayed_rich() && doc.gate.session().is_focused(),
+                            source_cursor: doc.source.cursor_status(),
                             selections: doc
                                 .gate
                                 .selection_view()
@@ -583,6 +585,7 @@ fn plain_text_save_as_transition(transition: SaveAsTransition) {
             shell
                 .docs
                 .update(|docs| docs.retain(|entry| entry.id == doc.id));
+            doc.source.go_to_line_column(3, 5).unwrap();
             doc.gate.to_rich();
             let close = shell.clone();
             on_key("f4", move |_| close.close_tab(doc.id));
@@ -664,7 +667,10 @@ fn plain_text_save_as_transition(transition: SaveAsTransition) {
             assert!(!harness.input_autofocus[&source_input]);
         }
         SaveAsTransition::CloseAndReopen => {
-            assert!(harness.sample(&mut core, &probe).active);
+            let state = harness.sample(&mut core, &probe);
+            assert!(state.active);
+            assert_eq!(&state.selections, &[(15, 15)]);
+            assert_eq!(state.source_cursor.as_deref(), Some("行 3，列 5"));
             assert_eq!(harness.focus, Some(source_input));
         }
     }

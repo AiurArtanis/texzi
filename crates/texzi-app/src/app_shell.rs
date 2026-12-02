@@ -1874,13 +1874,13 @@ impl Shell {
                         self.show_cancelled_save(saved);
                         return Ok(());
                     };
+                    self.restore_editor_focus();
                     // Carry the picker's proof through Retry and encoding
                     // confirmation. Only another picker response can renew it.
                     alias = match original.as_deref() {
                         Some(old) => original_save_alias(old, selected).await,
                         None => None,
                     };
-                    self.restore_editor_focus();
                     choose_path = false;
                 }
                 let path = destination.as_ref().unwrap();
