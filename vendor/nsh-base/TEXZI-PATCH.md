@@ -6,6 +6,7 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 
 - Wrapped source rows collect each logical line during the sequential Rope scan. Folded and unwrapped lines only consume their byte ranges. An optional `EditorTextAdvance` context lets the Windows workbench request the canvas engine's width without also laying out unused baselines and vertical extents. Both routes use identical font, grapheme, tab and subpixel rules.
 - Lines containing only independently breaking Han characters, basic punctuation and ASCII take scalar offsets directly. Any combining mark, variation selector or other character sends the whole line through the Unicode grapheme iterator.
+- Source soft wrap uses the plain-text break rules from [NSH #3169](https://github.com/longbridge/nsh/pull/3169) (merge `82028a9745fafddfe373ae97cf5c19328e0750bc`). ASCII neighbours retain whitespace breaks for code and URLs. On overflowing mixed rows the editor uses the locked `unicode-linebreak 0.1.5` opportunities at grapheme boundaries. Carried tabs are measured from the new row. Whitespace that would occupy a whole continuation row by itself hangs on the preceding row. The v0.7.1 editor keeps its own width cache and byte-offset mapping.
 
 - Word movement and double-click selection use the shared `texzi-word` grapheme classification. Whole-word find uses the same CJK, kana, Hangul and Unicode 16 word runs. Language-specific editor word characters still extend the default classification.
 

@@ -1395,6 +1395,7 @@ dependencies = [
  "syntect",
  "texzi-word",
  "two-face",
+ "unicode-linebreak",
  "unicode-segmentation",
  "unicode-width",
 ]

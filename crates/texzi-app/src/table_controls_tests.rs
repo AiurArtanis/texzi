@@ -444,6 +444,138 @@ fn table_cancel_header_marker_is_the_only_byte_change_and_survives_reopen_and_un
     });
 }
 
+const SHORT_NEIGHBOR_PREFIX: &str =
+    "\u{feff}Before\r\n\r\n| A | B | C |\r\n| --- | --- | --- |\n| short | still |\r\n";
+const SHORT_NEIGHBOR_SELECTED: &str = "| A2 | B\\|2 | C2 |\n";
+const SHORT_NEIGHBOR_SUFFIX: &str = "| A3 | one<br>two | C3 |\r\n\r\n<custom>\nkeep\n</custom>\r\n";
+
+#[test]
+fn table_short_neighbor_allows_inserting_below_complete_row() {
+    let expected = format!(
+        "{SHORT_NEIGHBOR_PREFIX}{SHORT_NEIGHBOR_SELECTED}|  |  |  |\r\n{SHORT_NEIGHBOR_SUFFIX}"
+    );
+    saved_row_edit_with_short_neighbor(TableAction::RowAfter, &expected);
+}
+
+#[test]
+fn table_short_neighbor_allows_deleting_complete_row() {
+    let expected = format!("{SHORT_NEIGHBOR_PREFIX}{SHORT_NEIGHBOR_SUFFIX}");
+    saved_row_edit_with_short_neighbor(TableAction::DeleteRow, &expected);
+}
+
+fn saved_row_edit_with_short_neighbor(action: TableAction, expected: &str) {
+    let original =
+        format!("{SHORT_NEIGHBOR_PREFIX}{SHORT_NEIGHBOR_SELECTED}{SHORT_NEIGHBOR_SUFFIX}");
+    verify_saved_row_edit(action, 2, &original, expected);
+}
+
+#[test]
+fn table_short_neighbor_last_row_keeps_existing_line_ending_bytes() {
+    let suffix = "\r\n<custom>\nkeep\n</custom>\r\n";
+    let original = format!("{SHORT_NEIGHBOR_PREFIX}{SHORT_NEIGHBOR_SELECTED}{suffix}");
+    let expected =
+        format!("{SHORT_NEIGHBOR_PREFIX}{SHORT_NEIGHBOR_SELECTED}|  |  |  |\r\n{suffix}");
+    verify_saved_row_edit(TableAction::RowAfter, 2, &original, &expected);
+
+    // An unterminated final row does not own the preceding short row's CRLF.
+    let selected = SHORT_NEIGHBOR_SELECTED.strip_suffix('\n').unwrap();
+    let original = format!("{SHORT_NEIGHBOR_PREFIX}{selected}");
+    verify_saved_row_edit(TableAction::DeleteRow, 2, &original, SHORT_NEIGHBOR_PREFIX);
+    let expected = format!("{SHORT_NEIGHBOR_PREFIX}{selected}\r\n|  |  |  |");
+    verify_saved_row_edit(TableAction::RowAfter, 2, &original, &expected);
+}
+
+#[test]
+fn table_short_neighbor_uses_the_selected_row_even_when_cell_contents_repeat() {
+    let duplicate = SHORT_NEIGHBOR_SELECTED.strip_suffix('\n').unwrap();
+    let original = format!(
+        "{SHORT_NEIGHBOR_PREFIX}{SHORT_NEIGHBOR_SELECTED}{duplicate}\r\n{SHORT_NEIGHBOR_SUFFIX}"
+    );
+    let inserted = format!(
+        "{SHORT_NEIGHBOR_PREFIX}{SHORT_NEIGHBOR_SELECTED}{duplicate}\r\n|  |  |  |\r\n{SHORT_NEIGHBOR_SUFFIX}"
+    );
+    verify_saved_row_edit(TableAction::RowAfter, 3, &original, &inserted);
+
+    // The two otherwise identical rows have different line ending bytes.
+    let deleted =
+        format!("{SHORT_NEIGHBOR_PREFIX}{SHORT_NEIGHBOR_SELECTED}{SHORT_NEIGHBOR_SUFFIX}");
+    verify_saved_row_edit(TableAction::DeleteRow, 3, &original, &deleted);
+}
+
+#[test]
+fn table_short_neighbor_still_guards_actions_without_complete_source_cells() {
+    runtime(|| {
+        let fixture = "| A | B |\n| --- | --- |\n| short |\n| full | keep |\n";
+        for (row, action) in [
+            (2, TableAction::ColumnBefore),
+            (2, TableAction::DeleteColumn),
+            (1, TableAction::RowAfter),
+            (1, TableAction::DeleteRow),
+            (0, TableAction::DeleteRow),
+        ] {
+            let (source, gate, controls) = setup(fixture, 0, row, 0);
+            controls.begin().unwrap();
+            let before = audit(&source);
+            let error = controls.apply(action).unwrap_err();
+            assert!(error.contains("省略单元格"), "{row} {action:?}: {error}");
+            assert_eq!(audit(&source), before);
+            assert!(gate.rich_mode.get());
+        }
+    });
+}
+
+fn verify_saved_row_edit(action: TableAction, row: usize, original: &str, expected: &str) {
+    runtime(|| {
+        struct FixtureFile(std::path::PathBuf);
+        impl Drop for FixtureFile {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+                let _ = fs::remove_dir(self.0.parent().unwrap());
+            }
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-table-short-{}-{nonce}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let fixture = FixtureFile(directory.join("short-neighbor.md"));
+        let path = &fixture.0;
+        fs::write(path, original).unwrap();
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let (source, gate, controls) =
+            setup_native(NativeView::open_file(path).unwrap(), 1, row, 1);
+        let original_doc = gate.session().state().doc().to_json();
+        apply(&controls, action);
+        let edited_doc = gate.session().state().doc().to_json();
+        assert_eq!(history(&source), (1, 0));
+        assert_eq!(fs::read(path).unwrap(), original.as_bytes());
+
+        worker
+            .block_on(source.save_file(path.clone(), true, false))
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), expected.as_bytes());
+        let (_, reopened, _) = setup_native(NativeView::open_file(path).unwrap(), 1, 1, 0);
+        assert_eq!(reopened.session().state().doc().to_json(), edited_doc);
+        drop(reopened);
+
+        gate.to_source();
+        gate.shell_history(true).unwrap();
+        assert_eq!(history(&source), (0, 1));
+        worker
+            .block_on(source.save_file(path.clone(), true, false))
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), original.as_bytes());
+        let (_, reopened, _) = setup_native(NativeView::open_file(path).unwrap(), 1, 1, 0);
+        assert_eq!(reopened.session().state().doc().to_json(), original_doc);
+    });
+}
+
 #[test]
 fn table_cancel_header_marker_scopes_only_the_exact_adjacent_top_level_table() {
     let pipe = "| H | V |\n| --- | --- |\n| A | B |\n";

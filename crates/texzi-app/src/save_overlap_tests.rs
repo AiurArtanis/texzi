@@ -8,18 +8,22 @@ use nsh_core::{
     platform::Os,
 };
 use std::{
+    collections::BTreeMap,
     sync::mpsc,
     time::{Duration, Instant},
 };
 use texzi_document::{Revision, Snapshot, StateToken};
 
 type Hook = Box<dyn FnOnce(&Snapshot) + Send>;
+type Configure = Box<dyn FnOnce(&Rc<Shell>)>;
 
+#[derive(Default)]
 struct Probe {
     pause: RefCell<Option<Hook>>,
     states: RefCell<Vec<EditorState>>,
     auto_save: Option<(PathBuf, &'static str)>,
     next_file: Option<PathBuf>,
+    configure: RefCell<Option<Configure>>,
 }
 
 #[derive(Clone)]
@@ -32,6 +36,10 @@ struct EditorState {
     notice: String,
     receipt: Option<save_status::SaveReceipt>,
     active: bool,
+    rich: bool,
+    rich_focused: bool,
+    source_cursor: Option<String>,
+    selections: Vec<(usize, usize)>,
 }
 
 thread_local! {
@@ -56,6 +64,9 @@ fn SaveOverlapFixture() -> impl IntoElement {
             next.open_canonical_file(path.clone()).unwrap()
         });
     }
+    if let Some(configure) = probe.configure.borrow_mut().take() {
+        configure(&shell);
+    }
     if let Some(pause) = probe.pause.borrow_mut().take() {
         shell
             .current()
@@ -69,8 +80,10 @@ fn SaveOverlapFixture() -> impl IntoElement {
     on_key("f9", move |_| menu.run("texzi.file.new"));
     let observed = shell.clone();
     on_key("f7", move |_| {
+        let split = observed.split.get();
         *probe.states.borrow_mut() = observed.docs.with(|docs| {
             docs.iter()
+                .chain(split.iter())
                 .map(|doc| {
                     doc.source.inspect(|store, view| {
                         let id = store.view(view).unwrap().doc;
@@ -83,7 +96,19 @@ fn SaveOverlapFixture() -> impl IntoElement {
                             path: doc.path.get(),
                             notice: observed.notice.get(),
                             receipt: observed.last_save_receipt.get(),
-                            active: observed.current().is_some_and(|active| active.id == doc.id),
+                            active: observed
+                                .current()
+                                .is_some_and(|active| Rc::ptr_eq(&active, doc)),
+                            rich: doc.displayed_rich(),
+                            rich_focused: doc.displayed_rich() && doc.gate.session().is_focused(),
+                            source_cursor: doc.source.cursor_status(),
+                            selections: doc
+                                .gate
+                                .selection_view()
+                                .snapshot()
+                                .unwrap()
+                                .selections
+                                .ranges,
                         }
                     })
                 })
@@ -99,10 +124,22 @@ struct Harness {
     source_input: Option<NodeId>,
     input_count: u32,
     focus: Option<NodeId>,
+    labels: BTreeMap<NodeId, String>,
+    input_autofocus: BTreeMap<NodeId, bool>,
     commands: Vec<Command>,
 }
 
 impl Harness {
+    fn display_frame(&mut self, core: &mut Core<ApproxTextEngine>) {
+        for task in core.take_main_thread_tasks() {
+            task.run();
+        }
+        if core.wants_frame() {
+            core.run_frame(Instant::now());
+        }
+        self.drain(core);
+    }
+
     fn drain(&mut self, core: &mut Core<ApproxTextEngine>) {
         for _ in 0..4 {
             core.run_component_tasks();
@@ -114,6 +151,23 @@ impl Harness {
                             id,
                             kind: nsh_core::ViewKind::Input,
                         } => self.source_input = Some(id),
+                        MountItem::Input { id, config } => {
+                            self.input_autofocus.insert(id, config.auto_focus);
+                        }
+                        MountItem::ViewProps { id, props } => {
+                            if let Some(label) = props.accessibility.label {
+                                self.labels.insert(id, label.to_string());
+                            }
+                        }
+                        MountItem::AccessibilityLabel { id, label } => {
+                            if let Some(label) = label {
+                                self.labels.insert(id, label.to_string());
+                            }
+                        }
+                        MountItem::Delete { id } => {
+                            self.labels.remove(&id);
+                            self.input_autofocus.remove(&id);
+                        }
                         MountItem::Command {
                             id,
                             command: Command::Focus,
@@ -223,6 +277,27 @@ impl Harness {
                     && let nsh_core::file_dialog::FileRequest::SaveDialog(dialog) = *request
                 {
                     assert_eq!(dialog.title.as_deref(), Some(title));
+                    let types = dialog
+                        .filters
+                        .iter()
+                        .map(|kind| {
+                            (
+                                kind.name.as_str(),
+                                kind.extensions
+                                    .iter()
+                                    .map(String::as_str)
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        types,
+                        [
+                            ("Markdown", vec!["md", "markdown"]),
+                            ("纯文本", vec!["txt"]),
+                            ("所有文件", vec!["*"]),
+                        ]
+                    );
                     return id;
                 }
             }
@@ -252,11 +327,9 @@ fn open_shell(probe: &Rc<Probe>) -> (tokio::runtime::Runtime, Core<ApproxTextEng
     core.mount_root(&Root::new::<SaveOverlapFixture>(|| ()));
     let mut harness = Harness::default();
     harness.drain(&mut core);
-    assert!(core.component_event(
-        harness.source_input.unwrap(),
-        EventKind::Focus,
-        &EventPayload::None
-    ));
+    if let Some(input) = harness.source_input {
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    }
     (runtime, core, harness)
 }
 
@@ -278,6 +351,7 @@ fn selector_cancel_save_all_partial_then_save_as_new_target() {
         states: RefCell::new(Vec::new()),
         auto_save: None,
         next_file: None,
+        ..Probe::default()
     });
     let (_runtime, mut core, mut harness) = open_shell(&probe);
     let answer = |core: &mut Core<ApproxTextEngine>, id, paths| {
@@ -340,6 +414,323 @@ fn selector_cancel_save_all_partial_then_save_as_new_target() {
 }
 
 #[test]
+fn save_as_updates_same_document_views_after_inflight_composition() {
+    let root = std::env::temp_dir().join(format!("texzi-save-type-split-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let original = root.join("note.markdown");
+    let copy = root.join("note-副本.txt");
+    let markdown = root.join("returned.markdown");
+    let neighbor = root.join("untouched.txt");
+    let text = "Alpha\r\n\r\n中文 Beta\nLast line";
+    let bytes = [0xff, 0xfe]
+        .into_iter()
+        .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect::<Vec<_>>();
+    std::fs::write(&original, &bytes).unwrap();
+    std::fs::write(&neighbor, b"untouched").unwrap();
+
+    let (started, publication) = mpsc::channel();
+    let (publish, resume) = mpsc::channel();
+    let source_path = original.canonicalize().unwrap();
+    let probe = Rc::new(Probe {
+        pause: RefCell::new(Some(Box::new(move |_| {
+            started.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }))),
+        configure: RefCell::new(Some(Box::new(move |shell| {
+            let doc = shell
+                .open_canonical_with_view(
+                    source_path,
+                    Some(session_recovery::EditorView::for_pending(false, None)),
+                )
+                .unwrap();
+            shell
+                .docs
+                .update(|docs| docs.retain(|entry| entry.id == doc.id));
+            let second = shell.mount_split(&doc, false).unwrap();
+            doc.source.go_to_line_column(1, 3).unwrap();
+            second.source.go_to_line_column(3, 4).unwrap();
+            doc.gate.to_rich();
+            second.gate.to_rich();
+            let start_composition = second.clone();
+            on_key("f4", move |_| {
+                start_composition.gate.selection_view().set_composing(true);
+            });
+            on_key("f5", move |_| {
+                second.gate.selection_view().set_composing(false);
+            });
+            let mode = shell.clone();
+            on_key("f2", move |_| mode.run("texzi.markdown.toggleSource"));
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    let before = harness.samples(&mut core, &probe);
+    assert_eq!(before.len(), 2);
+    assert!(before.iter().all(|view| view.rich));
+    assert_ne!(before[0].selections, before[1].selections);
+
+    let choose = |core: &mut Core<ApproxTextEngine>, picker, path: &Path| {
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            &EventPayload::file_answer(picker, vec![path.to_owned()]),
+        ));
+    };
+    harness.key(&mut core, "ctrl+shift+s");
+    let picker = harness.picker(&mut core, "另存为新文件");
+    choose(&mut core, picker, &copy);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while publication.try_recv().is_err() {
+        harness.display_frame(&mut core);
+        assert!(Instant::now() < deadline, "save did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.key(&mut core, "f4");
+    publish.send(()).unwrap();
+    let _ = harness.wait_for_save(&mut core, &probe, &copy);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        harness.display_frame(&mut core);
+        let states = harness.samples(&mut core, &probe);
+        assert!(states[1].rich, "pending IME was interrupted by Save As");
+        if !states[0].rich {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the other view did not switch");
+    }
+    harness.key(&mut core, "f5");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        harness.display_frame(&mut core);
+        let after = harness.samples(&mut core, &probe);
+        if after.iter().all(|view| !view.rich) {
+            for (view, before) in after.iter().zip(&before) {
+                assert_eq!(view.path.as_deref(), Some(copy.as_path()));
+                assert_eq!(
+                    (&view.selections, view.active),
+                    (&before.selections, before.active)
+                );
+                assert_eq!((view.revision, view.token), (before.revision, before.token));
+            }
+            break;
+        }
+        assert!(Instant::now() < deadline, "composed view did not switch");
+    }
+
+    harness.key(&mut core, "ctrl+shift+s");
+    let picker = harness.picker(&mut core, "另存为新文件");
+    choose(&mut core, picker, &markdown);
+    let _ = harness.wait_for_save(&mut core, &probe, &markdown);
+    harness.key(&mut core, "f2");
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        harness.display_frame(&mut core);
+        let states = harness.samples(&mut core, &probe);
+        if states.iter().any(|view| view.active && view.rich) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "new Markdown path did not enable rich mode"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    drop(core);
+    for path in [original, copy, markdown] {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(path).unwrap();
+    }
+    assert_eq!(std::fs::read(&neighbor).unwrap(), b"untouched");
+    std::fs::remove_file(neighbor).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+enum SaveAsTransition {
+    BodyFocused,
+    ChromeFocused,
+    CloseAndReopen,
+}
+
+fn plain_text_save_as_transition(transition: SaveAsTransition) {
+    let root = std::env::temp_dir().join(format!(
+        "texzi-save-as-transition-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let original = root.join("note.md");
+    let copy = root.join("note.txt");
+    let bytes = b"# Heading\r\n\r\nBody text\n";
+    std::fs::write(&original, bytes).unwrap();
+    let source_path = original.canonicalize().unwrap();
+    let (started, publication) = mpsc::channel();
+    let (publish, resume) = mpsc::channel();
+    let probe = Rc::new(Probe {
+        pause: RefCell::new(Some(Box::new(move |_| {
+            started.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }))),
+        configure: RefCell::new(Some(Box::new(move |shell| {
+            let doc = shell
+                .open_canonical_with_view(
+                    source_path,
+                    Some(session_recovery::EditorView::for_pending(false, None)),
+                )
+                .unwrap();
+            shell
+                .docs
+                .update(|docs| docs.retain(|entry| entry.id == doc.id));
+            doc.source.go_to_line_column(3, 5).unwrap();
+            doc.gate.to_rich();
+            let close = shell.clone();
+            on_key("f4", move |_| close.close_tab(doc.id));
+            let reopen = shell.clone();
+            on_key("f5", move |_| reopen.run("texzi.tab.reopenClosed"));
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    let rich_input = harness.source_input.unwrap();
+    assert!(harness.sample(&mut core, &probe).rich_focused);
+    harness.key(&mut core, "ctrl+shift+s");
+    let picker = harness.picker(&mut core, "另存为新文件");
+    assert!(core.component_event(
+        ROOT_ID,
+        EventKind::FileRequest,
+        &EventPayload::file_answer(picker, vec![copy.clone()]),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while publication.try_recv().is_err() {
+        harness.display_frame(&mut core);
+        assert!(Instant::now() < deadline, "save did not reach publication");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.display_frame(&mut core);
+
+    if matches!(transition, SaveAsTransition::ChromeFocused) {
+        let chrome = harness
+            .labels
+            .iter()
+            .find_map(|(id, label)| label.starts_with("转到行/列（当前：").then_some(*id))
+            .unwrap();
+        assert!(core.component_event(rich_input, EventKind::Blur, &EventPayload::None));
+        core.set_states(chrome, nsh_core::tailwind::state::FOCUSED);
+        harness.drain(&mut core);
+        assert!(!harness.sample(&mut core, &probe).rich_focused);
+        harness.focus = Some(chrome);
+    }
+    let focus_before = harness.focus;
+    publish.send(()).unwrap();
+    let saved = harness.wait_for_save(&mut core, &probe, &copy);
+    assert_eq!(saved[0].path.as_deref(), Some(copy.as_path()));
+    assert!(!saved[0].dirty);
+
+    if matches!(transition, SaveAsTransition::CloseAndReopen) {
+        assert!(saved[0].rich, "expected the frame-delayed conversion");
+        harness.key(&mut core, "f4");
+        assert!(
+            harness
+                .samples(&mut core, &probe)
+                .iter()
+                .all(|state| state.path.as_deref() != Some(copy.as_path()))
+        );
+        for _ in 0..3 {
+            harness.display_frame(&mut core);
+        }
+        harness.key(&mut core, "f5");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        harness.display_frame(&mut core);
+        let state = harness.sample(&mut core, &probe);
+        if !state.rich {
+            break;
+        }
+        assert!(Instant::now() < deadline, "plain-text document stayed rich");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..3 {
+        harness.display_frame(&mut core);
+    }
+    let source_input = harness.source_input.unwrap();
+    assert_ne!(rich_input, source_input);
+    match transition {
+        SaveAsTransition::BodyFocused => assert_eq!(harness.focus, Some(source_input)),
+        SaveAsTransition::ChromeFocused => {
+            assert_eq!(harness.focus, focus_before);
+            assert!(!harness.input_autofocus[&source_input]);
+        }
+        SaveAsTransition::CloseAndReopen => {
+            let state = harness.sample(&mut core, &probe);
+            assert!(state.active);
+            assert_eq!(&state.selections, &[(15, 15)]);
+            assert_eq!(state.source_cursor.as_deref(), Some("行 3，列 5"));
+            assert_eq!(harness.focus, Some(source_input));
+        }
+    }
+    assert_eq!(std::fs::read(&original).unwrap(), bytes);
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    drop(core);
+    std::fs::remove_file(original).unwrap();
+    std::fs::remove_file(copy).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn save_as_retiring_rich_editor_does_not_take_focus_from_status_chrome() {
+    plain_text_save_as_transition(SaveAsTransition::ChromeFocused);
+}
+
+#[test]
+fn save_as_retiring_rich_editor_transfers_its_own_focus() {
+    plain_text_save_as_transition(SaveAsTransition::BodyFocused);
+}
+
+#[test]
+fn save_as_retiring_rich_editor_can_close_before_frame_and_reopen_as_source() {
+    plain_text_save_as_transition(SaveAsTransition::CloseAndReopen);
+}
+
+#[test]
+fn save_as_original_ordinary_path_uses_checked_replacement() {
+    let root = std::env::temp_dir().join(format!("texzi-save-as-original-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let original = root.join("note.txt");
+    std::fs::write(&original, b"before").unwrap();
+    let canonical = original.canonicalize().unwrap();
+    assert_ne!(original, canonical);
+    let probe = Rc::new(Probe {
+        auto_save: Some((canonical, "off")),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    harness.change_input(&mut core, "!");
+    harness.key(&mut core, "ctrl+shift+s");
+    let picker = harness.picker(&mut core, "另存为新文件");
+    assert!(core.component_event(
+        ROOT_ID,
+        EventKind::FileRequest,
+        &EventPayload::file_answer(picker, vec![original.clone()]),
+    ));
+    let saved = harness
+        .wait_for_save(&mut core, &probe, &original)
+        .pop()
+        .unwrap();
+    assert_eq!(saved.path.as_deref(), Some(original.as_path()));
+    assert!(!saved.dirty);
+    assert_eq!(std::fs::read(&original).unwrap(), b"!before");
+    drop(core);
+    std::fs::remove_file(original).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn source_input_during_real_menu_save_keeps_newer_revision_dirty() {
     let root = std::env::temp_dir().join(format!(
         "texzi-app-save-overlap-{}-{}",
@@ -363,6 +754,7 @@ fn source_input_during_real_menu_save_keeps_newer_revision_dirty() {
         states: RefCell::new(Vec::new()),
         auto_save: None,
         next_file: None,
+        ..Probe::default()
     });
     let (_runtime, mut core, mut harness) = open_shell(&probe);
     harness.change_input(&mut core, "N");
@@ -461,6 +853,7 @@ fn earlier_named_save_does_not_replace_the_active_same_name_documents_state() {
         states: RefCell::new(Vec::new()),
         auto_save: Some((first.clone(), "off")),
         next_file: Some(second.clone()),
+        ..Probe::default()
     });
     let (_runtime, mut core, mut harness) = open_shell(&probe);
     harness.key(&mut core, "f6");
@@ -529,6 +922,7 @@ fn named_auto_save_uses_the_configured_trigger_and_protects_external_changes() {
             states: RefCell::new(Vec::new()),
             auto_save: Some((path.clone(), mode)),
             next_file: None,
+            ..Probe::default()
         });
         let (_runtime, mut core, mut harness) = open_shell(&probe);
         harness.change_input(&mut core, "!");
@@ -592,6 +986,7 @@ fn leaving_a_document_by_keyboard_saves_when_the_editor_is_unmounted() {
         states: RefCell::new(Vec::new()),
         auto_save: Some((first.clone(), "onFocusChange")),
         next_file: Some(second.clone()),
+        ..Probe::default()
     });
     let (_runtime, mut core, mut harness) = open_shell(&probe);
     harness.key(&mut core, "f6");
@@ -636,6 +1031,7 @@ fn delayed_auto_save_survives_other_tabs_and_an_edit_during_publication() {
         states: RefCell::new(Vec::new()),
         auto_save: Some((first.clone(), "afterDelay")),
         next_file: Some(second.clone()),
+        ..Probe::default()
     });
     let (_runtime, mut core, mut harness) = open_shell(&probe);
     harness.change_input(&mut core, "1");

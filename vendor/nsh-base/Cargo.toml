@@ -12,7 +12,7 @@ publish = false
 
 [features]
 default = ["editor", "highlight", "plot", "rich-editor", "term"]
-editor = ["dep:ropey", "dep:imara-diff", "dep:texzi-word"]
+editor = ["dep:ropey", "dep:imara-diff", "dep:texzi-word", "dep:unicode-linebreak"]
 rich-editor = []
 term = ["dep:vte"]
 plot = []
@@ -34,6 +34,7 @@ html5ever = { version = "0.27" }
 markup5ever_rcdom = { version = "0.3.0" }
 regex = { version = "1" }
 ropey = { version = "1.6", optional = true }
+unicode-linebreak = { version = "0.1.5", optional = true }
 unicode-segmentation = { version = "1.13" }
 imara-diff = { version = "0.2", optional = true }
 unicode-width = { version = "0.2.2" }
