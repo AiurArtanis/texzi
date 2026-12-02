@@ -12,7 +12,7 @@ use windows::{
             IFileDialog, IFileDialogEvents, IFileDialogEvents_Impl, IShellItem,
         },
     },
-    core::{HSTRING, PCWSTR, Ref, Result, implement, w},
+    core::{HSTRING, Ref, Result, implement, w},
 };
 
 fn document_filters() -> [FileFilter; 3] {
@@ -47,14 +47,6 @@ impl SaveType {
             _ => None,
         }
     }
-
-    fn default_extension(self) -> PCWSTR {
-        match self {
-            Self::Markdown => w!("md"),
-            Self::PlainText => w!("txt"),
-            Self::AllFiles => w!(""),
-        }
-    }
 }
 
 pub(super) fn initial_type(request: &SaveDialog) -> Option<SaveType> {
@@ -79,7 +71,9 @@ pub(super) fn configure_initial(
     // buffers live through these calls and the dialog copies them.
     unsafe {
         dialog.SetFileTypeIndex(initial as u32)?;
-        dialog.SetDefaultExtension(initial.default_extension())?;
+        // An empty default still enables Shell tracking for concrete types
+        // and gives *.* an empty original value to restore on every switch.
+        dialog.SetDefaultExtension(w!(""))?;
         if let Some(suggestion) = suggestion {
             dialog.SetFileName(&HSTRING::from(suggestion))?;
         }
@@ -144,15 +138,7 @@ impl IFileDialogEvents_Impl for SaveTypeEvents_Impl {
         if previous_type == selected {
             return Ok(());
         }
-        // The default set before Show lets the Shell track concrete types.
-        // Setting it again while opening can commit the old extension to a
-        // bare name before the Shell delivers the next type-change event.
-        if selected == SaveType::AllFiles || previous_type == SaveType::AllFiles {
-            // *.* otherwise restores the initial default. Its empty default
-            // also persists until a concrete type reinstates its own suffix.
-            unsafe { dialog.SetDefaultExtension(selected.default_extension())? };
-        }
-
+        // Leave the Shell's extension tracking active for the shown dialog.
         if let Some(previous) = self.suggestion.take() {
             let current = current_filename(dialog);
             if let Some(next) = replacement_suggestion(&previous, selected) {
