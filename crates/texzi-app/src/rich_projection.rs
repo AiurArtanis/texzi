@@ -14,6 +14,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod block_styles;
 mod code_actions;
 mod frontmatter;
+mod heading_deletion;
 mod heading_import;
 mod input_markers;
 mod list_items;
@@ -403,13 +404,19 @@ impl Projection {
         if let Some(edits) = list_items::transaction_edits(self, next, applied)? {
             return Ok(edits);
         }
-        if let Some(edits) = block_styles::edits(self, next)? {
-            return Ok(edits);
-        }
         if &self.doc == next {
             return Ok(vec![]);
         }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
+        if let [step] = steps.as_slice()
+            && let Some((edit, verified)) = heading_deletion::edit(self, next, step.as_ref())
+        {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
+        if let Some(edits) = block_styles::edits(self, next)? {
+            return Ok(edits);
+        }
         if steps.len() == 1 {
             if let Some(step) = steps[0].as_any().downcast_ref::<ReplaceStep>() {
                 if let Some((edit, verified)) = table_inline::paste_edit(self, next, step)? {
