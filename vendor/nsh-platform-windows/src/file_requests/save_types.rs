@@ -141,10 +141,15 @@ impl IFileDialogEvents_Impl for SaveTypeEvents_Impl {
             return Ok(());
         };
         let previous_type = self.selected.replace(selected);
-        // Switching to *.* otherwise restores the dialog's initial extension.
-        unsafe { dialog.SetDefaultExtension(selected.default_extension())? };
         if previous_type == selected {
             return Ok(());
+        }
+        // The default set before Show lets the Shell track concrete types.
+        // Setting it again while opening can commit the old extension to a
+        // bare name before the Shell delivers the next type-change event.
+        if selected == SaveType::AllFiles {
+            // *.* would otherwise restore the initial default.
+            unsafe { dialog.SetDefaultExtension(selected.default_extension())? };
         }
 
         if let Some(previous) = self.suggestion.take() {
