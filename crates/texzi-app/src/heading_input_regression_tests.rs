@@ -5,6 +5,7 @@ use nsh_base::{
     editor::ExternalDocument,
     rich_editor::state::{KeyEvent, TextSelection, Transaction, TransactionOrigin},
 };
+use nsh_core::prelude::*;
 use std::rc::Rc;
 
 const NEIGHBOR: &str = "a &amp; b \\*转义\\*";
@@ -454,4 +455,404 @@ fn enter_at_chinese_heading_end_creates_room_for_h3_before_entity_paragraph() {
         gate.session().state().doc().child(1).attrs()["level"],
         serde_json::json!(3)
     );
+}
+
+struct HeadingKeySample {
+    body: ExactBody,
+    status: String,
+    state: nsh_base::rich_editor::state::EditorState,
+    source_selection: nsh_base::editor::ExternalSelections,
+    history: (usize, usize),
+}
+
+thread_local! {
+    static HEADING_KEY_CASE: std::cell::Cell<(&'static str, &'static str)> =
+        const { std::cell::Cell::new(("", "")) };
+    static HEADING_KEY_SAMPLE: std::cell::RefCell<Option<HeadingKeySample>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[component]
+fn HeadingKeyFixture() -> impl IntoElement {
+    let (raw, clear) = HEADING_KEY_CASE.get();
+    let (source, rich, gate) = setup(raw);
+    let state = gate.session().state();
+    let mut base = 0;
+    let heading = state
+        .doc()
+        .content()
+        .iter()
+        .find(|block| {
+            if block.ty().name() == "heading" {
+                return true;
+            }
+            base += block.node_size();
+            false
+        })
+        .unwrap();
+    let start = base + 1;
+    let end = start + heading.content().size();
+    let mut select = state.tr();
+    let initial = if clear == "backspace" { end } else { start };
+    select.set_selection(TextSelection::create(
+        state.doc(),
+        if clear == "cross-block" {
+            start + 1
+        } else {
+            initial
+        },
+        match clear {
+            "selection" => Some(end),
+            "cross-block" => Some(end + 3),
+            _ => None,
+        },
+    ));
+    gate.session().dispatch(select).unwrap();
+    let session = gate.session();
+    on_key("f7", move |_| {
+        assert!(gate.session().is_focused());
+        HEADING_KEY_SAMPLE.with(|slot| {
+            slot.replace(Some(HeadingKeySample {
+                body: exact(&source),
+                state: gate.session().state(),
+                status: gate.status.get(),
+                source_selection: rich.snapshot().unwrap().selections,
+                history: depth(&source),
+            }))
+        });
+    });
+    nsh_base::rich_editor::view::rich_editor()
+        .editor(session)
+        .classes(crate::app::rich_classes())
+        .size_full()
+}
+
+#[derive(Default)]
+struct HeadingKeys {
+    input: Option<nsh_core::NodeId>,
+    keys: Option<std::sync::Arc<nsh_core::keymap::Keymap>>,
+}
+
+impl HeadingKeys {
+    fn drive(&mut self, core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>) {
+        use nsh_core::{MountItem, ViewKind};
+        for _ in 0..8 {
+            core.run_component_tasks();
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        } => self.input = Some(id),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn press(&mut self, core: &mut nsh_core::Core<nsh_core::ApproxTextEngine>, name: &str) {
+        use nsh_core::{EventKind, EventPayload, PayloadValue, ROOT_ID, keymap::Keystroke};
+        let stroke = Keystroke::parse_with(name, false).unwrap();
+        let binding = self
+            .keys
+            .as_ref()
+            .unwrap()
+            .find(stroke, true, false)
+            .fired()
+            .unwrap();
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64)),
+        ));
+        self.drive(core);
+    }
+}
+
+#[test]
+fn heading_deletion_keys_publish_the_empty_heading_boundary_transaction() {
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload,
+        element::{Environment, Root},
+        platform::Os,
+    };
+    let cases = [
+        ("start", "# 标题\n\n后文", "backspace", "backspace"),
+        (
+            "middle-prev",
+            "前文\n\n# 标题\n\n后文",
+            "backspace",
+            "backspace",
+        ),
+        ("middle-next", "前文\n\n# 标题\n\n后文", "delete", "delete"),
+        ("end", "前文\n\n# 标题", "selection", "delete"),
+        ("start-single", "# 标题\n后文", "backspace", "backspace"),
+        (
+            "middle-single",
+            "前文\n# 标题\n后文",
+            "backspace",
+            "backspace",
+        ),
+        (
+            "closing-ATX",
+            "# 标题 ###\n\n## 保留",
+            "selection",
+            "backspace",
+        ),
+        ("empty-tight-enter", "#\n\n后文", "empty", "enter"),
+        ("empty-spaced-backspace", "# \n\n后文", "empty", "backspace"),
+        ("empty-tight-delete", "#\n\n后文", "empty", "delete"),
+        ("empty-spaced-delete", "# \n\n后文", "empty", "delete"),
+        ("setext-1", "标题\n====\n\n保留", "selection", "delete"),
+        ("setext-2", "标题\n----\n\n保留", "selection", "backspace"),
+        (
+            "end-with-terminal",
+            "前文\n\n# 标题\n",
+            "selection",
+            "backspace",
+        ),
+        ("only-Backspace", "# 标题", "selection", "backspace"),
+        ("only-Delete", "# 标题", "selection", "delete"),
+        (
+            "same-adjacent",
+            "前文\n\n# \n\n#  \n\n后文",
+            "empty",
+            "backspace",
+        ),
+        (
+            "opaque-next",
+            "前文\n\n# 标题\n\n<div>原样保留</div>",
+            "selection",
+            "backspace",
+        ),
+        (
+            "cross-block",
+            "# 标题\n\n后文\n\n保留",
+            "cross-block",
+            "delete",
+        ),
+    ];
+    let expected = [
+        ("\n\n后文", 1, 0),
+        ("前文\n\n后文", 3, 6),
+        ("前文\n\n后文", 5, 8),
+        ("前文", 3, 6),
+        ("\n\n后文", 1, 0),
+        ("前文\n\n后文", 3, 6),
+        ("\n\n## 保留", 1, 0),
+        ("#\n\n\n\n后文", 3, 3),
+        ("\n\n后文", 1, 0),
+        ("后文", 1, 0),
+        ("后文", 1, 0),
+        ("保留", 1, 0),
+        ("\n\n保留", 1, 0),
+        ("前文\n", 3, 6),
+        ("", 1, 0),
+        ("", 1, 0),
+        ("前文\n\n#  \n\n后文", 3, 6),
+        ("前文\n\n<div>原样保留</div>", 3, 6),
+        ("# 标文\n\n保留", 2, 5),
+    ];
+    assert_eq!(cases.len(), expected.len());
+    let mut failed = Vec::new();
+    for ((case, raw, clear, boundary), (expected, caret, source_byte)) in
+        cases.into_iter().zip(expected)
+    {
+        let size = Size::new(px(640.0), px(450.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        let mut environment = Environment::default();
+        environment.os = Os::Windows;
+        environment.window = size;
+        core.set_environment(environment);
+        HEADING_KEY_CASE.set((raw, clear));
+        core.mount_root(&Root::new::<HeadingKeyFixture>(|| ()));
+        let mut keys = HeadingKeys::default();
+        keys.drive(&mut core);
+        assert!(core.component_event(keys.input.unwrap(), EventKind::Focus, &EventPayload::None));
+        keys.drive(&mut core);
+        let sequence = match clear {
+            "empty" | "cross-block" => vec![boundary],
+            "selection" => vec!["delete", boundary],
+            _ => vec![clear, clear, boundary],
+        };
+        let mut committed = 0;
+        for (index, name) in sequence.iter().enumerate() {
+            keys.press(&mut core, name);
+            keys.press(&mut core, "f7");
+            let actual = HEADING_KEY_SAMPLE.with(|slot| slot.borrow_mut().take().unwrap());
+            let raw = std::str::from_utf8(&actual.body.bytes).unwrap();
+            let pos = actual.state.selection().anchor();
+            let last = index + 1 == sequence.len();
+            if !(case.starts_with("only-") && last) {
+                committed += 1;
+            }
+            eprintln!(
+                "{case}/{name}: status={:?}, source={raw:?}, caret={pos}, source_selection={:?}, history={:?}",
+                actual.status, actual.source_selection, actual.history
+            );
+            if !actual.status.is_empty() {
+                failed.push(format!("{case}/{name}: {}", actual.status));
+                break;
+            }
+            assert_eq!(actual.history, (committed, 0), "{case}/{name}");
+            assert!(actual.body.dirty, "{case}/{name}");
+            let projection = Projection::parse(actual.state.schema(), raw.to_owned()).unwrap();
+            assert_eq!(&projection.doc, actual.state.doc(), "{case}/{name}");
+            assert_eq!(actual.state.selection().head(), pos, "{case}/{name}");
+            if last {
+                assert_eq!(raw, expected, "{case}");
+                assert_eq!(pos, caret, "{case}");
+                assert_eq!(
+                    actual.source_selection.ranges,
+                    [(source_byte, source_byte)],
+                    "{case}"
+                );
+            } else {
+                match case {
+                    "closing-ATX" => assert_eq!(raw, "#  ###\n\n## 保留"),
+                    "setext-1" => assert_eq!(raw, "# \n\n保留"),
+                    "setext-2" => assert_eq!(raw, "## \n\n保留"),
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+#[test]
+fn heading_deletion_preserves_disk_serialization_through_save_undo_and_reopen() {
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let io = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "texzi-heading-delete-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir(&dir).unwrap();
+    let cases = [
+        (
+            "\u{feff}前文 &amp; \\*保留\\*\r\n\r\n# \n\n后文\r\n\r\n<div>原样保留</div>",
+            "\u{feff}前文 &amp; \\*保留\\*\n\n后文\r\n\r\n<div>原样保留</div>",
+            "Backspace",
+            false,
+        ),
+        (
+            "\u{feff}# 标题 ###\r\n\r\n## 保留\n",
+            "\u{feff}#  ###\r\n\r\n## 保留\n",
+            "Delete",
+            true,
+        ),
+        (
+            "\u{feff}标题\r\n====\n\n保留\r\n",
+            "\u{feff}# \n\n保留\r\n",
+            "Delete",
+            true,
+        ),
+    ];
+    for (index, (original, expected, key, select_text)) in cases.into_iter().enumerate() {
+        let path = dir.join(format!("标题-{index}.md"));
+        fs::write(&path, original).unwrap();
+        let source = NativeView::open_file(&path).unwrap();
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source.clone(), rich.clone());
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let before = exact(&source);
+        let initial = gate.session().state();
+        let mut heading_start = 1;
+        let heading = initial
+            .doc()
+            .content()
+            .iter()
+            .find(|block| {
+                if block.ty().name() == "heading" {
+                    return true;
+                }
+                heading_start += block.node_size();
+                false
+            })
+            .unwrap();
+        let mut selection = initial.tr();
+        selection.set_selection(TextSelection::create(
+            initial.doc(),
+            heading_start,
+            select_text.then(|| heading_start + heading.content().size()),
+        ));
+        gate.session().dispatch(selection).unwrap();
+        let original_selection = rich.snapshot().unwrap().selections;
+        let state = gate.session().state();
+        let mut transaction = None;
+        assert!(state.plugins().iter().any(|plugin| plugin.handle_key_down(
+            &state,
+            &KeyEvent::new(key),
+            &mut |tr| transaction = Some(tr),
+        )));
+        gate.session().dispatch(transaction.unwrap()).unwrap();
+        assert!(
+            gate.status.get().is_empty(),
+            "{index}: {}",
+            gate.status.get()
+        );
+        assert_eq!(depth(&source), (1, 0));
+        assert!(exact(&source).dirty);
+        assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+
+        let edited = gate.session().state();
+        io.block_on(source.save_file(path.clone(), true, false))
+            .unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            expected.as_bytes(),
+            "case {index}"
+        );
+        assert!(!exact(&source).dirty);
+        let reopen = || {
+            let reopened = NativeView::open_file(&path).unwrap();
+            let gate = ModeGate::new(reopened.clone(), reopened.sibling().unwrap());
+            gate.to_rich();
+            assert!(gate.rich_mode.get(), "{}", gate.status.get());
+            gate.session().state().doc().to_json()
+        };
+        assert_eq!(reopen(), edited.doc().to_json());
+
+        gate.shell_history(true).unwrap();
+        assert_eq!(gate.session().state().doc(), initial.doc());
+        assert_eq!(rich.snapshot().unwrap().selections, original_selection);
+        assert_eq!(depth(&source), (0, 1));
+        assert_eq!(
+            exact(&source),
+            ExactBody {
+                dirty: true,
+                ..before
+            }
+        );
+        io.block_on(source.save_file(path.clone(), true, false))
+            .unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original.as_bytes(),
+            "undo case {index}"
+        );
+        assert_eq!(reopen(), initial.doc().to_json());
+        eprintln!(
+            "disk heading case {index}: save, independent reopen, single undo, resave and reopen verified"
+        );
+        fs::remove_file(&path).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
 }
