@@ -147,8 +147,9 @@ impl IFileDialogEvents_Impl for SaveTypeEvents_Impl {
         // The default set before Show lets the Shell track concrete types.
         // Setting it again while opening can commit the old extension to a
         // bare name before the Shell delivers the next type-change event.
-        if selected == SaveType::AllFiles {
-            // *.* would otherwise restore the initial default.
+        if selected == SaveType::AllFiles || previous_type == SaveType::AllFiles {
+            // *.* otherwise restores the initial default. Its empty default
+            // also persists until a concrete type reinstates its own suffix.
             unsafe { dialog.SetDefaultExtension(selected.default_extension())? };
         }
 
