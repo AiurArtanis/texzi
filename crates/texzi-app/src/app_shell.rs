@@ -263,26 +263,25 @@ fn save_path_dialog(original: Option<&Path>, save_as: bool) -> SaveDialog {
     nsh_platform_windows::with_document_save_types(dialog)
 }
 
-async fn is_original_save_target(original: &Path, destination: &Path) -> bool {
-    if original == destination {
-        return true;
-    }
+async fn original_save_alias(
+    original: &Path,
+    destination: &Path,
+) -> Option<Arc<texzi_document::files::save::OriginalSaveAlias>> {
     // Stripping a verbatim prefix is useful for display only. The two paths
-    // must also resolve to the same name under Windows before replacing it.
-    if !save_status::same_path(original, destination) {
-        return false;
+    // must also resolve to the same name and retain the same file identity.
+    if original == destination || !save_status::same_path(original, destination) {
+        return None;
     }
     let original = original.to_owned();
     let destination = destination.to_owned();
     blocking(move || {
-        original
-            .canonicalize()
+        texzi_document::files::save::OriginalSaveAlias::pin(&original, &destination)
             .ok()
-            .zip(destination.canonicalize().ok())
-            .is_some_and(|(original, destination)| original == destination)
+            .map(Arc::new)
     })
     .await
-    .unwrap_or(false)
+    .ok()
+    .flatten()
 }
 
 struct Document {
@@ -1866,25 +1865,37 @@ impl Shell {
             let mut choose_path = save_as || original.is_none();
             let mut use_utf8 = false;
             let mut destination = original.clone();
+            let mut alias = None;
             loop {
                 if choose_path {
                     let dialog = save_path_dialog(original.as_deref(), save_as);
                     destination = self.save_dialog(|| pick_save_path(dialog)).await?;
-                    if destination.is_none() {
+                    let Some(selected) = destination.as_deref() else {
                         self.show_cancelled_save(saved);
                         return Ok(());
-                    }
+                    };
+                    // Carry the picker's proof through Retry and encoding
+                    // confirmation. Only another picker response can renew it.
+                    alias = match original.as_deref() {
+                        Some(old) => original_save_alias(old, selected).await,
+                        None => None,
+                    };
                     self.restore_editor_focus();
                     choose_path = false;
                 }
                 let path = destination.as_ref().unwrap();
-                let replace = match &original {
-                    Some(old) => is_original_save_target(old, path).await,
-                    None => false,
-                };
+                let replace = original.as_deref() == Some(path.as_path());
                 let pending_notice = format!("正在保存 {}", doc.name());
                 self.notice.set(pending_notice.clone());
-                match doc.source.save_file(path.clone(), replace, use_utf8).await {
+                let result = match &alias {
+                    Some(proof) => {
+                        doc.source
+                            .save_original_alias(path.clone(), proof.clone(), use_utf8)
+                            .await
+                    }
+                    None => doc.source.save_file(path.clone(), replace, use_utf8).await,
+                };
+                match result {
                     Ok(completion) => {
                         self.remember(path);
                         self.bind_saved_path(&doc, path);
