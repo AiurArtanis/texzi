@@ -1,8 +1,8 @@
 ---
-name: "Agent 功能请求"
-about: "说明用户目标、范围和可验证的交付结果"
+name: "Agent 新功能"
+about: "描述此前做不到的事及验收标准"
 title: ""
-labels: "enhancement"
+labels: "feature"
 ---
 
 ## 目标
