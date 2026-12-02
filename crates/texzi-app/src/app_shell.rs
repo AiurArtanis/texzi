@@ -267,9 +267,9 @@ async fn original_save_alias(
     original: &Path,
     destination: &Path,
 ) -> Option<Arc<texzi_document::files::save::OriginalSaveAlias>> {
-    // Stripping a verbatim prefix is useful for display only. The two paths
-    // must also resolve to the same name and retain the same file identity.
-    if original == destination || !save_status::same_path(original, destination) {
+    // Windows may return another spelling of the same path, such as an
+    // 8.3 parent directory. Pin the original and verify its identity.
+    if original == destination {
         return None;
     }
     let original = original.to_owned();

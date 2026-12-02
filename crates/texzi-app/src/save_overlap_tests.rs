@@ -701,9 +701,15 @@ fn save_as_retiring_rich_editor_can_close_before_frame_and_reopen_as_source() {
 fn save_as_original_ordinary_path_uses_checked_replacement() {
     let root = std::env::temp_dir().join(format!("texzi-save-as-original-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
-    let original = root.join("note.txt");
-    std::fs::write(&original, b"before").unwrap();
-    let canonical = original.canonicalize().unwrap();
+    let via = root.join("via");
+    std::fs::create_dir(&via).unwrap();
+    let actual = root.join("note.txt");
+    std::fs::write(&actual, b"before").unwrap();
+    // Different parent spellings must be verified even on volumes where
+    // Windows does not generate 8.3 names.
+    let original = via.join("..").join("note.txt");
+    let canonical = actual.canonicalize().unwrap();
+    assert_eq!(original.canonicalize().unwrap(), canonical);
     assert_ne!(original, canonical);
     let probe = Rc::new(Probe {
         auto_save: Some((canonical, "off")),
@@ -724,9 +730,10 @@ fn save_as_original_ordinary_path_uses_checked_replacement() {
         .unwrap();
     assert_eq!(saved.path.as_deref(), Some(original.as_path()));
     assert!(!saved.dirty);
-    assert_eq!(std::fs::read(&original).unwrap(), b"!before");
+    assert_eq!(std::fs::read(&actual).unwrap(), b"!before");
     drop(core);
-    std::fs::remove_file(original).unwrap();
+    std::fs::remove_file(actual).unwrap();
+    std::fs::remove_dir(via).unwrap();
     std::fs::remove_dir(root).unwrap();
 }
 
