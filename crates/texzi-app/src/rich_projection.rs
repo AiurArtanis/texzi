@@ -82,6 +82,42 @@ fn parse_options() -> ParseOptions {
     options.constructs.math_text = true;
     options
 }
+
+fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
+    let ast = markdown::to_mdast(raw, &parse_options()).ok()?;
+    let [mdast::Node::Paragraph(paragraph)] = ast.children()?.as_slice() else {
+        return None;
+    };
+    let mut children = &paragraph.children;
+    let mut markers = Vec::new();
+    loop {
+        let child = children.iter().find(|child| {
+            child
+                .position()
+                .is_some_and(|span| span.start.offset < byte && byte < span.end.offset)
+        })?;
+        let allowed = match child {
+            mdast::Node::Text(_) => break,
+            mdast::Node::Emphasis(_) => ["*", "_"],
+            mdast::Node::Strong(_) => ["**", "__"],
+            _ => return None,
+        };
+        let span = child.position()?;
+        children = child.children()?;
+        let first = children.first()?.position()?;
+        let last = children.last()?.position()?;
+        let marker = raw.get(span.start.offset..first.start.offset)?;
+        if !allowed.contains(&marker) || raw.get(last.end.offset..span.end.offset)? != marker {
+            return None;
+        }
+        markers.push(marker);
+    }
+    (!markers.is_empty()).then(|| {
+        let close = markers.iter().rev().copied().collect::<String>();
+        format!("{close}\n\n{}", markers.concat())
+    })
+}
+
 fn list_content_end(node: &mdast::Node, source: &str) -> Option<usize> {
     match node {
         mdast::Node::List(list) => list
@@ -520,12 +556,27 @@ impl Projection {
         if block.opaque || byte <= block.source.start || byte >= block.source.end {
             return None;
         }
-        // An exact text-map boundary never bisects an entity or a UTF-16 scalar.
-        // Insert only the separator, with the full reparse guarding Markdown ambiguities.
-        let mut source = self.source.clone();
-        source.insert_str(byte, "\n\n");
-        let verified = Self::parse(next.ty().schema(), source).ok()?;
-        (&verified.doc == next).then(|| ((byte..byte, "\n\n".into()), verified))
+        // Insert at the exact text boundary and prove both paragraphs against
+        // the intended tree. Keep the source spelling of any enclosing marks.
+        let verify = |separator: String| {
+            let mut source = self.source.clone();
+            source.insert_str(byte, &separator);
+            let verified = Self::parse(next.ty().schema(), source).ok()?;
+            (&verified.doc == next).then_some(((byte..byte, separator), verified))
+        };
+        if let Some(plain) = verify("\n\n".into()) {
+            return Some(plain);
+        }
+        if caret.text_offset() == 0
+            || !caret
+                .marks()
+                .iter()
+                .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
+        {
+            return None;
+        }
+        let raw = self.source.get(block.source.clone())?;
+        verify(paragraph_mark_separator(raw, byte - block.source.start)?)
     }
 
     /// Only an exact, closed deletion of one parser-owned raw block enters
@@ -1062,11 +1113,20 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let path = directory.join("实体段落.md");
 
-        for entity in ["&amp;", "&#x26;", "&amp;amp;"] {
-            let raw =
-                format!("\u{feff}an A {entity} B paragraph\n\n<custom>KEEP</custom>\r\n\nAfter\n");
+        let cases = [
+            ("&amp;", ""),
+            ("&#x26;", ""),
+            ("&amp;amp;", ""),
+            ("&amp;", "**"),
+            ("&#x26;", "_"),
+            ("&amp;amp;", "__"),
+        ];
+        for (entity, marker) in cases {
+            let raw = format!(
+                "\u{feff}an A {entity} B {marker}paragraph{marker}\n\n<custom>KEEP</custom>\r\n\nAfter\n"
+            );
             let expected = format!(
-                "\u{feff}an A {entity} B para\n\ngraph\n\n<custom>KEEP</custom>\r\n\nAfter\n"
+                "\u{feff}an A {entity} B {marker}para{marker}\n\n{marker}graph{marker}\n\n<custom>KEEP</custom>\r\n\nAfter\n"
             );
             fs::write(&path, raw.as_bytes()).unwrap();
             let open = || {
@@ -1094,7 +1154,7 @@ mod tests {
             }));
             assert!(
                 gate.status.get().is_empty(),
-                "{entity}: {}",
+                "{entity}, {marker:?}: {}",
                 gate.status.get()
             );
             assert_eq!(

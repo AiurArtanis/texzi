@@ -121,17 +121,13 @@ fn source_roundtrip(source: &NativeView, gate: &ModeGate, original: &Identity, e
     );
 }
 
-#[test]
-fn list_structural_continuation_enter_preserves_neighbor_bytes_on_save_undo_and_reopen() {
+fn continuation_split_roundtrip(original: &str, expected: &str, neighbor_paragraphs: usize) {
     runtime(|| {
         use std::{
             fs,
             time::{SystemTime, UNIX_EPOCH},
         };
 
-        let original = "\u{feff}- first\r\n  continuation\n- keep\r\n\r\n<custom>KEEP</custom>\n";
-        let expected =
-            "\u{feff}- first\r\n  conti\r\n- nuation\n- keep\r\n\r\n<custom>KEEP</custom>\n";
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -150,6 +146,15 @@ fn list_structural_continuation_enter_preserves_neighbor_bytes_on_save_undo_and_
         gate.to_rich();
         assert!(gate.rich_mode.get(), "{}", gate.status.get());
         let initial = gate.session().state();
+        let neighbor = initial.doc().child(0).child(1);
+        assert_eq!(neighbor.child_count(), neighbor_paragraphs);
+        assert!(
+            neighbor
+                .content()
+                .children()
+                .iter()
+                .all(|node| node.ty().name() == "paragraph")
+        );
         let canonical = source.snapshot().unwrap().rope.to_string();
         select_byte(
             &source,
@@ -161,7 +166,7 @@ fn list_structural_continuation_enter_preserves_neighbor_bytes_on_save_undo_and_
         let list = edited.doc().child(0);
         assert_eq!(list.child_count(), 3);
         assert_eq!(list.child(1).text_content(), "nuation");
-        assert_eq!(list.child(2), initial.doc().child(0).child(1));
+        assert_eq!(list.child(2), neighbor);
         assert_eq!(edited.doc().child(1), initial.doc().child(1));
         assert_eq!(history(&source), (1, 0));
         assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
@@ -190,6 +195,24 @@ fn list_structural_continuation_enter_preserves_neighbor_bytes_on_save_undo_and_
         fs::remove_file(&path).unwrap();
         fs::remove_dir(dir).unwrap();
     });
+}
+
+#[test]
+fn list_structural_continuation_enter_preserves_neighbor_bytes_on_save_undo_and_reopen() {
+    continuation_split_roundtrip(
+        "\u{feff}- first\r\n  continuation\n- keep\r\n\r\n<custom>KEEP</custom>\n",
+        "\u{feff}- first\r\n  conti\r\n- nuation\n- keep\r\n\r\n<custom>KEEP</custom>\n",
+        1,
+    );
+}
+
+#[test]
+fn list_structural_continuation_enter_preserves_two_paragraph_neighbor() {
+    continuation_split_roundtrip(
+        "\u{feff}- first\r\n  continuation\n- keep\r\n\r\n  second paragraph\n\r\n<custom>KEEP</custom>\n",
+        "\u{feff}- first\r\n  conti\r\n- nuation\n- keep\r\n\r\n  second paragraph\n\r\n<custom>KEEP</custom>\n",
+        2,
+    );
 }
 
 #[test]
