@@ -8,6 +8,10 @@
 //! waits in it. Core requests answer as root `FileRequest` events. The
 //! recovery confirmation's save picker answers its own waiting task.
 
+mod save_types;
+
+pub use save_types::with_document_save_types;
+
 use std::{
     future::Future,
     path::{Path, PathBuf},
@@ -222,6 +226,7 @@ fn configure(
     button_label: Option<&str>,
     directory: Option<&PathBuf>,
     filters: &[FileFilter],
+    default_extension: Option<&str>,
 ) -> windows::core::Result<()> {
     // SAFETY: COM calls on a dialog of this thread; the strings outlive
     // the calls that read them (the dialog copies them).
@@ -259,9 +264,9 @@ fn configure(
                 })
                 .collect();
             dialog.SetFileTypes(&specs)?;
-            if let Some(extension) = filters[0].extensions.first() {
-                dialog.SetDefaultExtension(&HSTRING::from(extension.as_str()))?;
-            }
+        }
+        if let Some(extension) = default_extension {
+            dialog.SetDefaultExtension(&HSTRING::from(extension))?;
         }
     }
     Ok(())
@@ -336,6 +341,7 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
             request.button_label.as_deref(),
             request.directory.as_ref(),
             filters,
+            first_extension(filters),
         )?;
         if !show(&dialog, owner)? {
             return Ok(Vec::new());
@@ -364,7 +370,12 @@ fn pick_save_path_using(
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
-        if let Some(name) = &request.file_name {
+        let document_type = save_types::initial_type(request);
+        if let Some(name) = request
+            .file_name
+            .as_ref()
+            .filter(|_| document_type.is_none())
+        {
             dialog.SetFileName(&HSTRING::from(name.as_str()))?;
         }
         configure(
@@ -373,15 +384,34 @@ fn pick_save_path_using(
             request.button_label.as_deref(),
             request.directory.as_ref(),
             &request.filters,
+            if document_type.is_none() {
+                first_extension(&request.filters)
+            } else {
+                None
+            },
         )?;
+        if let Some(initial) = document_type {
+            save_types::configure_initial(&dialog, initial, request.file_name.as_deref())?;
+        }
         let Some(owner) = owner() else {
             return Ok(None);
         };
-        if !show(&dialog, owner)? {
+        let cookie = document_type
+            .map(|initial| save_types::advise(&dialog, initial, request.file_name.clone()))
+            .transpose()?;
+        let showed = show(&dialog, owner);
+        if let Some(cookie) = cookie {
+            dialog.Unadvise(cookie)?;
+        }
+        if !showed? {
             return Ok(None);
         }
         item_path(&dialog.GetResult()?)
     }
+}
+
+fn first_extension(filters: &[FileFilter]) -> Option<&str> {
+    filters.first()?.extensions.first().map(String::as_str)
 }
 
 /// Opens `path` with its default app (its `open` verb).

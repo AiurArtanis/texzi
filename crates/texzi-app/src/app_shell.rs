@@ -260,7 +260,28 @@ fn save_path_dialog(original: Option<&Path>, save_as: bool) -> SaveDialog {
             dialog = dialog.file_name(format!("{}-副本{extension}", stem.to_string_lossy()));
         }
     }
-    dialog
+    nsh_platform_windows::with_document_save_types(dialog)
+}
+
+async fn original_save_alias(
+    original: &Path,
+    destination: &Path,
+) -> Option<Arc<texzi_document::files::save::OriginalSaveAlias>> {
+    // Windows may return another spelling of the same path, such as an
+    // 8.3 parent directory. Pin the original and verify its identity.
+    if original == destination {
+        return None;
+    }
+    let original = original.to_owned();
+    let destination = destination.to_owned();
+    blocking(move || {
+        texzi_document::files::save::OriginalSaveAlias::pin(&original, &destination)
+            .ok()
+            .map(Arc::new)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 struct Document {
@@ -935,6 +956,15 @@ impl Shell {
         effect(move || set_color_scheme(theme.get()));
         auto_save::install(&s);
         s.watch_draft_close_focus();
+        let split = s.split.clone();
+        let notice = s.notice.clone();
+        effect(move || {
+            if split.with(Option::is_none)
+                && untracked(|| notice.with(|message| message == SAME_DOCUMENT_SPLIT_NOTICE))
+            {
+                notice.set(String::new());
+            }
+        });
         find_panel::install(&s);
         goto_line::install(&s);
         let title_shell = Rc::downgrade(&s);
@@ -1330,6 +1360,13 @@ impl Shell {
             && self.current().is_some_and(|doc| doc.source_wrap_limited())
         {
             return Some("大文档已暂时关闭自动换行，设置保持原值。".into());
+        }
+        if id == "texzi.markdown.toggleSource"
+            && self
+                .current()
+                .is_some_and(|doc| !doc.is_markdown() && !doc.displayed_rich())
+        {
+            return Some("当前文件不是 Markdown，已使用源码编辑。".into());
         }
         if self.current().is_some_and(|d| d.gate.busy()) {
             return Some("请先完成或取消中文组合".into());
@@ -1828,25 +1865,40 @@ impl Shell {
             let mut choose_path = save_as || original.is_none();
             let mut use_utf8 = false;
             let mut destination = original.clone();
+            let mut alias = None;
             loop {
                 if choose_path {
                     let dialog = save_path_dialog(original.as_deref(), save_as);
                     destination = self.save_dialog(|| pick_save_path(dialog)).await?;
-                    if destination.is_none() {
+                    let Some(selected) = destination.as_deref() else {
                         self.show_cancelled_save(saved);
                         return Ok(());
-                    }
+                    };
                     self.restore_editor_focus();
+                    // Carry the picker's proof through Retry and encoding
+                    // confirmation. Only another picker response can renew it.
+                    alias = match original.as_deref() {
+                        Some(old) => original_save_alias(old, selected).await,
+                        None => None,
+                    };
                     choose_path = false;
                 }
                 let path = destination.as_ref().unwrap();
-                let replace = original.as_ref().is_some_and(|old| old == path);
+                let replace = original.as_deref() == Some(path.as_path());
                 let pending_notice = format!("正在保存 {}", doc.name());
                 self.notice.set(pending_notice.clone());
-                match doc.source.save_file(path.clone(), replace, use_utf8).await {
+                let result = match &alias {
+                    Some(proof) => {
+                        doc.source
+                            .save_original_alias(path.clone(), proof.clone(), use_utf8)
+                            .await
+                    }
+                    None => doc.source.save_file(path.clone(), replace, use_utf8).await,
+                };
+                match result {
                     Ok(completion) => {
                         self.remember(path);
-                        doc.path.set(Some(path.clone()));
+                        self.bind_saved_path(&doc, path);
                         doc.auto_save.after_explicit_save();
                         session_recovery::saved(self, &doc);
                         saved += 1;
@@ -1896,6 +1948,36 @@ impl Shell {
         }
         Ok(())
     }
+
+    fn bind_saved_path(self: &Rc<Self>, doc: &Rc<Document>, path: &Path) {
+        doc.path.set(Some(path.to_owned()));
+        if is_markdown(path) {
+            return;
+        }
+        let same_document = |view: &Rc<Document>| view.id == doc.id && !Rc::ptr_eq(view, doc);
+        let sibling = self.split.get().filter(&same_document).or_else(|| {
+            self.docs
+                .with(|docs| docs.iter().find(|view| same_document(view)).cloned())
+        });
+        for view in std::iter::once(doc.clone()).chain(sibling) {
+            if !view.displayed_rich() {
+                continue;
+            }
+            let shell = self.clone();
+            self.owner.run(|| {
+                spawn(async move {
+                    // A mode change started before the save may still own the view.
+                    while view.pending_mode.get().is_some() && shell.contains_view(&view) {
+                        let _ = next_frame().await;
+                    }
+                    if !view.is_markdown() && shell.contains_view(&view) {
+                        shell.request_mode(view, false);
+                    }
+                });
+            });
+        }
+    }
+
     async fn confirm_save_as_utf8(&self) -> Result<bool, String> {
         let answer = self
             .owner
@@ -2102,6 +2184,26 @@ impl Shell {
             session_recovery::checkpoint(self, true);
         }
     }
+
+    fn reopen_closed_tab(self: &Rc<Self>) {
+        let closed = self.closed.borrow_mut().pop();
+        match closed {
+            Some(ClosedTab::Document(doc)) => {
+                // Save As can bind a plain-text path just before the tab closes.
+                // The retained editor can reconcile its selection before mounting.
+                if !doc.is_markdown() && doc.displayed_rich() {
+                    doc.gate.to_source();
+                }
+                let id = doc.id;
+                self.docs.update(|docs| docs.push(doc));
+                self.activate_primary(id);
+                self.restore_editor_focus();
+            }
+            Some(ClosedTab::File(path)) => self.open(&path),
+            None => self.notice.set("没有已关闭标签".into()),
+        }
+    }
+
     fn remove(&self, id: u64) {
         self.remove_with_reopen(id, None);
     }
@@ -2223,8 +2325,7 @@ impl Shell {
         if self.mount_split(&doc, down).is_some() {
             self.recovery_split.borrow_mut().take();
             self.second_active.set(true);
-            self.notice
-                .set("同一文档已拆分为两个独立视图，共享正文与撤销历史".into());
+            self.notice.set(SAME_DOCUMENT_SPLIT_NOTICE.into());
         }
     }
 
@@ -2576,7 +2677,7 @@ impl Shell {
             "texzi.window.new"=>match session_recovery::spawn_blank_window(){Ok(())=>self.notice.set("已启动新的 texzi 窗口".into()),Err(e)=>self.explain("新建窗口失败",&e.to_string())},
             "texzi.group.splitRight"|"texzi.group.splitDown"=>self.split_editor(id.ends_with("Down")),
             "texzi.group.joinAll"=>{self.leave_second_group();self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());},
-            "texzi.tab.reopenClosed"=>{let doc=self.closed.borrow_mut().pop();match doc{Some(ClosedTab::Document(doc))=>{let id=doc.id;self.docs.update(|ds|ds.push(doc));self.activate_primary(id);self.restore_editor_focus();},Some(ClosedTab::File(path))=>self.open(&path),None=>self.notice.set("没有已关闭标签".into())}},
+            "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
             "texzi.sidebar.toggle"=>self.drawer().update(|v|*v=!*v),"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前源码视图：自动换行已开启"}else{"当前源码视图：自动换行已关闭"}.into());},
             "texzi.view.toggleZen"=>self.set_zen(!self.zen.get()),
@@ -2605,32 +2706,47 @@ impl Shell {
         self.request_mode_with_position(doc, target_rich, false);
     }
 
+    fn contains_view(&self, doc: &Rc<Document>) -> bool {
+        self.docs
+            .with(|docs| docs.iter().any(|entry| Rc::ptr_eq(entry, doc)))
+            || self
+                .split
+                .with(|entry| entry.as_ref().is_some_and(|entry| Rc::ptr_eq(entry, doc)))
+    }
+
     fn request_mode_with_position(
         self: &Rc<Self>,
         doc: Rc<Document>,
         target_rich: bool,
         restore_position: bool,
     ) {
-        if target_rich && doc.source.disk_len() > large_file::SOURCE_ONLY_BYTES {
+        if target_rich
+            && (!doc.is_markdown() || doc.source.disk_len() > large_file::SOURCE_ONLY_BYTES)
+        {
             return;
         }
         if doc.pending_mode.get().is_some() || doc.gate.rich_mode.get() == target_rich {
             return;
         }
+        let retiring_rich = !target_rich && !doc.is_markdown();
         doc.pending_mode.set(Some(target_rich));
         let shell = self.clone();
         self.owner.run(|| {
             spawn(async move {
                 wait_for_editor_frame(doc.progress).await;
                 let still_open = || {
-                    shell
-                        .docs
-                        .with(|docs| docs.iter().any(|entry| Rc::ptr_eq(entry, &doc)))
-                        || shell.split.with(|entry| {
-                            entry.as_ref().is_some_and(|entry| Rc::ptr_eq(entry, &doc))
-                        })
+                    shell.contains_view(&doc)
+                        && (!target_rich || doc.is_markdown())
+                        && (!retiring_rich || !doc.is_markdown())
                 };
+                // A Save As can finish after the user has begun composing again.
+                while !target_rich && !doc.is_markdown() && doc.gate.busy() && still_open() {
+                    let _ = next_frame().await;
+                }
                 if still_open() {
+                    let retiring_focus =
+                        (retiring_rich && doc.displayed_rich() && doc.gate.session().is_focused())
+                            .then(|| shell.goto_line.focus_epoch());
                     let viewport_top = doc.viewport_caret_top();
                     let trace = std::env::var_os("TEXZI_TRACE_IME").as_deref()
                         == Some(std::ffi::OsStr::new("1"));
@@ -2650,7 +2766,11 @@ impl Shell {
                         }
                         let active = shell
                             .current()
-                            .is_some_and(|current| Rc::ptr_eq(&current, &doc));
+                            .is_some_and(|current| Rc::ptr_eq(&current, &doc))
+                            && (!retiring_rich
+                                || retiring_focus == Some(shell.goto_line.focus_epoch())
+                                    && !shell.modal.get()
+                                    && shell.panel.get().is_empty());
                         if target_rich {
                             if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
                                 if restore_position {
@@ -3298,6 +3418,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let font_shell = font_shell.clone();
                 let focus_shell = source_focus_shell.clone();
                 let focus_doc = source_focus_doc.clone();
+                let retiring_rich = focus_doc.pending_mode.get_untracked() == Some(false)
+                    && !untracked(|| focus_doc.is_markdown());
                 let blur_shell = focus_shell.clone();
                 let blur_doc = focus_doc.clone();
                 let lines_shell = lines_shell.clone();
@@ -3351,7 +3473,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         find_panel::source_viewport(&find_scroll, &scroll_doc, *range);
                     })
                     .auto_focus(move || {
-                        settings_tab.get() != SettingsTab::Active && source_focus.get() == second
+                        // An automatic mode change transfers focus explicitly
+                        // after verifying that the rich view still owned it.
+                        !retiring_rich
+                            && settings_tab.get() != SettingsTab::Active
+                            && source_focus.get() == second
                     })
                     .on_focus(move |_: &()| focus_shell.body_focused(&focus_doc, second, false))
                     .on_blur(move |_: &()| blur_shell.body_blurred(&blur_doc, second, false))
@@ -4799,6 +4925,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
 const LARGE_SOURCE_NO_HIGHLIGHT: &str = "大文件 · 无高亮";
 const LARGE_SOURCE_NO_WRAP: &str = "已暂停自动换行";
 const LARGE_IMPORT_COMPLETE: &str = "大文件加载完成 · 可编辑";
+const SAME_DOCUMENT_SPLIT_NOTICE: &str = "同一文档已拆分为两个独立视图，共享正文与撤销历史";
 
 fn source_protection(doc: &Document) -> (bool, bool) {
     doc.source.track();

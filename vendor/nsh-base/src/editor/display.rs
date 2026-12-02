@@ -18,7 +18,7 @@ use std::{
 use nsh_core::geometry::Points;
 use ropey::Rope;
 use rustc_hash::FxHashMap;
-use unicode_segmentation::{GraphemeIndices, UnicodeSegmentation};
+use unicode_segmentation::{GraphemeCursor, GraphemeIndices, UnicodeSegmentation};
 
 use super::{
     buffer::{Buffer, LineSpan},
@@ -767,9 +767,10 @@ impl<'a> LineRanges<'a> {
 }
 
 /// Soft-wraps one line (`text`, at byte `start` of the text) at `width`:
-/// after whitespace when the row would overflow, else between graphemes;
-/// whitespace never wraps (it hangs past the edge). Continuation rows start
-/// at the line's indentation unless that is over half the width.
+/// at whitespace between ASCII characters and at Unicode break opportunities
+/// elsewhere. If no opportunity fits, break before the overflowing grapheme.
+/// Whitespace hangs past the edge. Continuation rows start at the line's
+/// indentation unless that is over half the width.
 fn wrap_line(
     metrics: &Metrics,
     width: Points,
@@ -800,18 +801,39 @@ fn wrap_line(
     let mut row_indent = 0.0;
     let mut available = width;
     let mut x = 0.0;
-    // Where the row may break: after the last whitespace, and the x there.
+    let ascii = text.is_ascii();
+    // ASCII rows remember whitespace as they go. A mixed line that fits
+    // never needs the Unicode line-break pass.
     let mut break_at: Option<(usize, f32)> = None;
     for (at, grapheme) in graphemes(text) {
         let blank = grapheme.chars().all(char::is_whitespace);
         let advance = metrics.advance(grapheme, x);
         while !blank && at > row_start && x + advance > available {
-            let (end, end_x) = match break_at {
-                Some((offset, offset_x)) if offset > row_start => (offset, offset_x),
-                _ => (at, x),
+            let found = if ascii {
+                break_at
+                    .filter(|&(offset, _)| offset > row_start)
+                    .map(|(offset, offset_x)| (offset, offset_x, x - offset_x))
+            } else {
+                last_wrap_break(text, row_start, lead, at).map(|offset| {
+                    let tail = &text[offset..at];
+                    // Carried tabs advance from the continuation's own tab stops.
+                    let tail_x = metrics.run_width(tail);
+                    if tail_x + advance > width - indent && tail.chars().all(char::is_whitespace) {
+                        // Moving just these blanks would immediately wrap them
+                        // again into an empty visual row. Keep them hanging.
+                        return (at, x, 0.0);
+                    }
+                    let end_x = if tail.contains('\t') {
+                        metrics.run_width(&text[row_start..offset])
+                    } else {
+                        x - tail_x
+                    };
+                    (offset, end_x, tail_x)
+                })
             };
+            let (end, end_x, tail_x) = found.unwrap_or((at, x, 0.0));
             push(row_start..end, row_indent, end_x);
-            x -= end_x;
+            x = tail_x;
             row_start = end;
             row_indent = indent;
             available = width - indent;
@@ -819,11 +841,64 @@ fn wrap_line(
         }
         x += advance;
         // The indentation is no place to break: a row of only it is no use.
-        if blank && at + grapheme.len() > lead {
+        if ascii && blank && at + grapheme.len() > lead {
             break_at = Some((at + grapheme.len(), x));
         }
     }
     push(row_start..text.len(), row_indent, x);
+}
+
+/// The last eligible byte boundary at or before the overflowing grapheme.
+/// Walk back one UAX #14 safe span at a time. Each span starts with enough
+/// context to decide its interior; its first boundary belongs to the prior
+/// span. Bound the lookbehind for pathological runs without a safe restart.
+fn last_wrap_break(text: &str, row_start: usize, lead: usize, overflow: usize) -> Option<usize> {
+    const BREAK_CONTEXT: usize = 64;
+    let floor = row_start.max(lead);
+    if overflow <= floor {
+        return None;
+    }
+    let mut context = row_start.saturating_sub(BREAK_CONTEXT);
+    while !text.is_char_boundary(context) {
+        context -= 1;
+    }
+    let bytes = text.as_bytes();
+    let ascii_pair = |offset: usize| bytes[offset - 1].is_ascii() && bytes[offset].is_ascii();
+    let row = &text[row_start..];
+    let mut bound = overflow;
+    loop {
+        // Include the following scalar so that the iterator doesn't treat
+        // the candidate as the unconditional end-of-text break.
+        let end = bound + text[bound..].chars().next()?.len_utf8();
+        let (before, span) = unicode_linebreak::split_at_safe(&text[context..end]);
+        let span_start = context + before.len();
+        let start = if before.is_empty() {
+            span_start
+        } else {
+            span_start + span.chars().next()?.len_utf8()
+        };
+        let after = start.max(floor);
+        let unicode = unicode_linebreak::linebreaks(span)
+            .map(|(offset, _)| span_start + offset)
+            .take_while(|&offset| offset <= bound)
+            .filter(|&offset| {
+                offset > after
+                    && !ascii_pair(offset)
+                    && (offset == overflow
+                        || GraphemeCursor::new(offset - row_start, row.len(), true)
+                            .is_boundary(row, 0)
+                            .unwrap_or(false))
+            })
+            .last();
+        let space = (after + 1..=bound)
+            .rev()
+            .find(|&offset| ascii_pair(offset) && char::from(bytes[offset - 1]).is_whitespace());
+        let found = unicode.max(space);
+        if found.is_some() || start <= floor || before.is_empty() {
+            return found;
+        }
+        bound = start;
+    }
 }
 
 /// Widths in the editor's font, measured once per char (or grapheme of
@@ -1178,6 +1253,154 @@ mod tests {
         assert_eq!(ranges(&map), vec![0..6, 6..9]);
         assert_eq!(map.x_of(&buffer, 3), px(20.0));
         assert_eq!(map.offset_at(&buffer, 0, px(25.0)), 3);
+    }
+
+    #[test]
+    fn mixed_numbered_paragraph_uses_the_last_cjk_break_that_fits() {
+        use super::super::{
+            commands::{Command, EditOptions, Editing},
+            language::PLAIN_TEXT,
+            types::Selection,
+        };
+        let text =
+            "2. 把顶部的富文本按钮（例如这里）和源码切换按钮做成一个悬浮吸顶工具栏，并逐项展示。";
+        let mut buffer = Buffer::new(text);
+        for (width, first) in [(130.0, "2. 把顶部的富"), (240.0, "2. 把顶部的富文本按钮")]
+        {
+            let map = map(&buffer, Some(width), Vec::new());
+            assert_eq!(&text[map.row(0).range.clone()], first, "width {width}");
+            let snapshot = buffer.snapshot();
+            let layout = map.layout(&snapshot);
+            let mut selections = Selections::single(Selection::caret(0));
+            let mut editor = Editing {
+                buffer: &mut buffer,
+                selections: &mut selections,
+                language: &PLAIN_TEXT,
+                options: &EditOptions::default(),
+                layout: &layout,
+                page_rows: 3,
+            };
+            editor.run(Command::Down { select: true });
+            assert_eq!(editor.selections.primary().range(), 0..first.len());
+            editor.run(Command::Up { select: false });
+            assert_eq!(editor.selections.primary().head, 0);
+            assert_eq!(buffer.line_count(), 1);
+            for (i, row) in map.rows.iter().enumerate() {
+                assert_eq!((row.line, row.first), (0, i == 0));
+            }
+            for (offset, _) in text.grapheme_indices(true) {
+                let (row, x) = map.locate(&buffer, offset);
+                assert_eq!(map.offset_at(&buffer, row, x), offset);
+            }
+            assert_eq!(buffer.text().as_bytes(), text.as_bytes());
+        }
+    }
+
+    #[test]
+    fn unicode_line_breaks_respect_punctuation_clusters_and_ascii_code() {
+        let cases: &[(&str, f32, &[&str])] = &[
+            ("中文，字。", 50.0, &["中", "文，", "字。"]),
+            ("说「你好」吧", 40.0, &["说", "「你", "好」", "吧"]),
+            ("ちょっと待って", 35.0, &["ちょっ", "と", "待っ", "て"]),
+            ("a Mac上没", 60.0, &["a Mac", "上没"]),
+            ("中😀🏻文", 50.0, &["中😀🏻", "文"]),
+            ("中 \u{301}文，", 70.0, &["中 \u{301}", "文，"]),
+            ("A 中\u{a0}文X", 50.0, &["A ", "中\u{a0}文", "X"]),
+            ("한국어 문장입니다", 50.0, &["한국어 문", "장입니다"]),
+            ("中👨‍👩‍👧文", 40.0, &["中", "👨‍👩‍👧", "文"]),
+            ("中 https://a/b-c", 80.0, &["中 ", "https://", "a/b-c"]),
+            ("注 if !done", 60.0, &["注 if ", "!done"]),
+            ("well-known", 70.0, &["well-kn", "own"]),
+            ("，，，，", 50.0, &["，，", "，，"]),
+            ("中中 \t，a", 70.0, &["中中 ", "\t，a"]),
+        ];
+        for &(text, width, expected) in cases {
+            let buffer = Buffer::new(text);
+            let map = map(&buffer, Some(width), Vec::new());
+            let rows: Vec<_> = map
+                .rows
+                .iter()
+                .map(|row| &text[row.range.clone()])
+                .collect();
+            assert_eq!(rows, expected, "{text:?} at {width}");
+            for (row, width) in map.rows.iter().zip(map.widths.borrow().iter()) {
+                assert_eq!(
+                    *width,
+                    row.indent.0 + map.metrics.run_width(&text[row.range.clone()])
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hanging_tabs_before_punctuation_never_form_their_own_visual_row() {
+        let text = "中 \t，ab";
+        let buffer = Buffer::new(text);
+        for width in [40.0, 50.0] {
+            let map = map(&buffer, Some(width), Vec::new());
+            let rows: Vec<_> = map.rows.iter().map(|r| &text[r.range.clone()]).collect();
+            assert_eq!(rows, ["中 \t", "，ab"], "width {width}");
+            for (row, measured) in map.rows.iter().zip(map.widths.borrow().iter()) {
+                assert_eq!(*measured, map.metrics.run_width(&text[row.range.clone()]));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "opt-in DisplayMap reflow timings"]
+    fn profile_source_reflow() {
+        for (name, unit, lines) in [
+            ("fitting", "日常记录 alpha beta 分组。\n", 52_000),
+            (
+                "mixed",
+                "2. 逐项检查中文标点（包括这里）和 English、URL https://example.test/a-b，并显示结果。\n",
+                24_000,
+            ),
+            ("long-line", "中ab，字文 ", 180_000),
+            (
+                "ascii",
+                "    let result = get_example(a) != other; // https://some.test/a-b\n",
+                32_000,
+            ),
+        ] {
+            profile_one_document(name, &unit.repeat(lines));
+        }
+        if let Some(path) = std::env::var_os("TEXZI_WRAP_BENCH_FILE") {
+            let local = std::fs::read_to_string(path).expect("read UTF-8 benchmark input");
+            profile_one_document("local", &local);
+        }
+    }
+
+    fn profile_one_document(name: &str, text: &str) {
+        let buffer = Buffer::new(text.strip_prefix('\u{feff}').unwrap_or(text));
+        let calls = Rc::new(Cell::new(0));
+        let measured = calls.clone();
+        let base = measure();
+        let mut map = DisplayMap::new(
+            Rc::new(move |g| {
+                measured.set(measured.get() + 1);
+                base(g)
+            }),
+            4,
+        );
+        let mut cached = None;
+        for width in [320.0, 240.0, 320.0] {
+            map.set_wrap_width(Some(px(width)));
+            let start = std::time::Instant::now();
+            map.rebuild(&buffer);
+            let elapsed = start.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(map.rows.last().unwrap().range.end, buffer.len());
+            if let Some(count) = cached {
+                assert_eq!(calls.get(), count);
+            }
+            cached = Some(calls.get());
+            println!(
+                "{name} bytes={} width={width} rows={} measured={} ms={elapsed:.2}",
+                text.len(),
+                map.row_count(),
+                calls.get()
+            );
+        }
     }
 
     #[test]

@@ -168,6 +168,7 @@ pub(super) fn import_empty_tasks(
 struct ItemSource {
     prefix: Range<usize>,
     body: Range<usize>,
+    paragraph_source_end: usize,
     span: Range<usize>,
     rich: Range<usize>,
     paragraph: Range<usize>,
@@ -182,12 +183,19 @@ fn list_name(node: &Node) -> bool {
     matches!(node.ty().name(), "bulletList" | "orderedList" | "taskList")
 }
 
+#[derive(Clone, Copy)]
+enum LaterParagraphs {
+    Reject,
+    Allow,
+}
+
 fn collect(
     ast: &mdast::List,
     list: &Node,
     base: usize,
     parent: Option<usize>,
     source: &str,
+    later_paragraphs: LaterParagraphs,
     out: &mut Vec<ItemSource>,
 ) -> Option<()> {
     if !list_name(list) || ast.children.len() != list.child_count() {
@@ -265,9 +273,15 @@ fn collect(
             None
         };
         let index = out.len();
+        let paragraph_source_end = item
+            .children
+            .first()
+            .and_then(mdast::Node::position)
+            .map_or(end, |position| end.max(position.end.offset));
         out.push(ItemSource {
             prefix: start..start + body,
             body: start + body..end,
+            paragraph_source_end,
             span: start..position.end.offset,
             rich: before..before + node.node_size(),
             paragraph: before + 2..before + 2 + p.content().size(),
@@ -279,11 +293,25 @@ fn collect(
         });
         let mut child_base = before + 1 + p.node_size();
         for (j, child) in item.children.iter().enumerate().skip(1) {
-            let mdast::Node::List(nested) = child else {
-                return None;
-            };
-            collect(nested, node.child(j), child_base, Some(index), source, out)?;
-            child_base += node.child(j).node_size();
+            let rich_child = node.child(j);
+            match child {
+                mdast::Node::List(nested) => {
+                    collect(
+                        nested,
+                        rich_child,
+                        child_base,
+                        Some(index),
+                        source,
+                        later_paragraphs,
+                        out,
+                    )?;
+                }
+                mdast::Node::Paragraph(_)
+                    if matches!(later_paragraphs, LaterParagraphs::Allow)
+                        && rich_child.ty().name() == "paragraph" => {}
+                _ => return None,
+            }
+            child_base += rich_child.node_size();
         }
         previous = Some(index);
         before += node.node_size();
@@ -291,7 +319,11 @@ fn collect(
     Some(())
 }
 
-fn item_sources(block: &Block, source: &str) -> Option<Vec<ItemSource>> {
+fn item_sources(
+    block: &Block,
+    source: &str,
+    later_paragraphs: LaterParagraphs,
+) -> Option<Vec<ItemSource>> {
     if block.opaque || !list_name(&block.node) {
         return None;
     }
@@ -305,12 +337,20 @@ fn item_sources(block: &Block, source: &str) -> Option<Vec<ItemSource>> {
         return None;
     };
     let mut result = Vec::new();
-    collect(list, &block.node, 0, None, source, &mut result)?;
+    collect(
+        list,
+        &block.node,
+        0,
+        None,
+        source,
+        later_paragraphs,
+        &mut result,
+    )?;
     Some(result)
 }
 
 pub(super) fn empty_positions(block: &Block, source: &str) -> Vec<(usize, usize)> {
-    item_sources(block, source)
+    item_sources(block, source, LaterParagraphs::Reject)
         .unwrap_or_default()
         .into_iter()
         .filter(|item| item.paragraph.is_empty() && item.body.is_empty())
@@ -361,13 +401,17 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
     }
     let mut base = 0;
     for block in &projection.blocks {
-        if let Some(items) = item_sources(block, &projection.source) {
+        // Splitting the first paragraph leaves the remaining structure in
+        // place or lets the whole-tree check reject a changed interpretation.
+        if let Some(items) = item_sources(block, &projection.source, LaterParagraphs::Allow) {
             for item in items {
                 if item.paragraph.start + base <= step.from
                     && step.from <= item.paragraph.end + base
                 {
                     let at = projection.source_position(step.from)?;
-                    if !item.body.contains(&at) && at != item.body.end {
+                    // A continued paragraph can span several source lines. Its
+                    // end excludes nested lists and other children of the item.
+                    if !(item.body.start..=item.paragraph_source_end).contains(&at) {
                         return None;
                     }
                     let edit = (
@@ -486,7 +530,7 @@ pub(super) fn transaction_edits(
         if list_name(&block.node) && from < end && to > base {
             in_list = true;
         }
-        let Some(items) = item_sources(block, &projection.source) else {
+        let Some(items) = item_sources(block, &projection.source, LaterParagraphs::Reject) else {
             base = end;
             continue;
         };

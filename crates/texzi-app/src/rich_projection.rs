@@ -82,6 +82,42 @@ fn parse_options() -> ParseOptions {
     options.constructs.math_text = true;
     options
 }
+
+fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
+    let ast = markdown::to_mdast(raw, &parse_options()).ok()?;
+    let [mdast::Node::Paragraph(paragraph)] = ast.children()?.as_slice() else {
+        return None;
+    };
+    let mut children = &paragraph.children;
+    let mut markers = Vec::new();
+    loop {
+        let child = children.iter().find(|child| {
+            child
+                .position()
+                .is_some_and(|span| span.start.offset < byte && byte < span.end.offset)
+        })?;
+        let allowed = match child {
+            mdast::Node::Text(_) => break,
+            mdast::Node::Emphasis(_) => ["*", "_"],
+            mdast::Node::Strong(_) => ["**", "__"],
+            _ => return None,
+        };
+        let span = child.position()?;
+        children = child.children()?;
+        let first = children.first()?.position()?;
+        let last = children.last()?.position()?;
+        let marker = raw.get(span.start.offset..first.start.offset)?;
+        if !allowed.contains(&marker) || raw.get(last.end.offset..span.end.offset)? != marker {
+            return None;
+        }
+        markers.push(marker);
+    }
+    (!markers.is_empty()).then(|| {
+        let close = markers.iter().rev().copied().collect::<String>();
+        format!("{close}\n\n{}", markers.concat())
+    })
+}
+
 fn list_content_end(node: &mdast::Node, source: &str) -> Option<usize> {
     match node {
         mdast::Node::List(list) => list
@@ -382,6 +418,10 @@ impl Projection {
                 if let Some(edit) = self.delete_opaque_block(next, step)? {
                     return Ok(vec![edit]);
                 }
+                if let Some((edit, verified)) = self.paragraph_split_edit(next, step) {
+                    *projection = Some(verified);
+                    return Ok(vec![edit]);
+                }
                 if let Some((range, text)) = table_rows::append_edit(self, next, step)? {
                     let mut raw = self.source.clone();
                     raw.replace_range(range.clone(), &text);
@@ -495,6 +535,50 @@ impl Projection {
         }
         self.source_edits(next)
     }
+    fn paragraph_split_edit(&self, next: &Node, step: &ReplaceStep) -> Option<(SourceEdit, Self)> {
+        if !step.structure
+            || step.from != step.to
+            || step.slice.open_start != 1
+            || step.slice.open_end != 1
+        {
+            return None;
+        }
+        let caret = self.doc.resolve(step.from).ok()?;
+        if caret.depth != 1
+            || caret.parent().ty().name() != "paragraph"
+            || caret.parent_offset == 0
+            || caret.parent_offset == caret.parent().content().size()
+        {
+            return None;
+        }
+        let block = self.blocks.get(caret.index(0))?;
+        let byte = self.source_position(step.from)?;
+        if block.opaque || byte <= block.source.start || byte >= block.source.end {
+            return None;
+        }
+        // Insert at the exact text boundary and prove both paragraphs against
+        // the intended tree. Keep the source spelling of any enclosing marks.
+        let verify = |separator: String| {
+            let mut source = self.source.clone();
+            source.insert_str(byte, &separator);
+            let verified = Self::parse(next.ty().schema(), source).ok()?;
+            (&verified.doc == next).then_some(((byte..byte, separator), verified))
+        };
+        if let Some(plain) = verify("\n\n".into()) {
+            return Some(plain);
+        }
+        if caret.text_offset() == 0
+            || !caret
+                .marks()
+                .iter()
+                .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
+        {
+            return None;
+        }
+        let raw = self.source.get(block.source.clone())?;
+        verify(paragraph_mark_separator(raw, byte - block.source.start)?)
+    }
+
     /// Only an exact, closed deletion of one parser-owned raw block enters
     /// this seam. Remove separator trivia only when the complete projection
     /// requires it; retained bytes never pass through a serializer or diff.
@@ -1003,6 +1087,126 @@ mod tests {
         }
         raw
     }
+    #[test]
+    fn entity_paragraph_enter_preserves_source_spelling_on_save_undo_and_reopen() {
+        use crate::{editor_owner::NativeView, rich_owner::ModeGate};
+        use nsh_base::{
+            editor::ExternalDocument,
+            rich_editor::state::{KeyEvent, TextSelection},
+        };
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let io = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-entity-split-{}-{nonce}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("实体段落.md");
+
+        let cases = [
+            ("&amp;", ""),
+            ("&#x26;", ""),
+            ("&amp;amp;", ""),
+            ("&amp;", "**"),
+            ("&#x26;", "_"),
+            ("&amp;amp;", "__"),
+        ];
+        for (entity, marker) in cases {
+            let raw = format!(
+                "\u{feff}an A {entity} B {marker}paragraph{marker}\n\n<custom>KEEP</custom>\r\n\nAfter\n"
+            );
+            let expected = format!(
+                "\u{feff}an A {entity} B {marker}para{marker}\n\n{marker}graph{marker}\n\n<custom>KEEP</custom>\r\n\nAfter\n"
+            );
+            fs::write(&path, raw.as_bytes()).unwrap();
+            let open = || {
+                let source = NativeView::open_file(&path).unwrap();
+                let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+                gate.to_rich();
+                assert!(gate.rich_mode.get(), "{}", gate.status.get());
+                (source, gate)
+            };
+            let (source, gate) = open();
+            let session = gate.session();
+            let state = session.state();
+            let canonical = source.snapshot().unwrap().rope.to_string();
+            let mapped = Projection::parse(state.schema(), canonical.clone()).unwrap();
+            let byte = canonical.find("paragraph").unwrap() + "para".len();
+            let pos = mapped.rich_position(byte).unwrap();
+            let mut select = state.tr();
+            select.set_selection(TextSelection::create(state.doc(), pos, None));
+            session.dispatch(select).unwrap();
+            let state = session.state();
+            assert!(state.plugins().iter().any(|plugin| {
+                plugin.handle_key_down(&state, &KeyEvent::new("Enter"), &mut |tr| {
+                    session.dispatch(tr).unwrap();
+                })
+            }));
+            assert!(
+                gate.status.get().is_empty(),
+                "{entity}, {marker:?}: {}",
+                gate.status.get()
+            );
+            assert_eq!(
+                session.state().doc().child_count(),
+                state.doc().child_count() + 1
+            );
+            assert_eq!(session.state().doc().child(2), state.doc().child(1));
+            assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+            assert!(source.is_dirty().unwrap());
+            io.block_on(source.save_file(path.clone(), true, false))
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+            assert_eq!(
+                open().1.session().state().doc().to_json(),
+                session.state().doc().to_json()
+            );
+
+            gate.shell_history(true).unwrap();
+            assert_eq!(session.state().doc(), state.doc());
+            io.block_on(source.save_file(path.clone(), true, false))
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+            assert_eq!(
+                open().1.session().state().doc().to_json(),
+                state.doc().to_json()
+            );
+        }
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn entity_paragraph_split_rejects_a_separator_that_changes_the_block_kind() {
+        let manager = manager();
+        for right in ["---", "# stays a paragraph"] {
+            let source = format!("A &amp; B{right}\n\n<custom>KEEP</custom>\n");
+            let projection = Projection::parse(manager.schema(), source.clone()).unwrap();
+            let byte = source.find(right).unwrap();
+            let caret = projection.rich_position(byte).unwrap();
+            let state = EditorState::create(
+                EditorStateConfig::new(manager.schema().clone()).doc(projection.doc.clone()),
+            )
+            .unwrap();
+            let mut tr = state.tr();
+            tr.split(caret, 1, None).unwrap();
+            let (next, applied) = state.apply_transaction(tr).unwrap();
+            assert_eq!(next.doc().child(1).ty().name(), "paragraph");
+            assert!(projection.transaction_edits(next.doc(), &applied).is_err());
+            assert_eq!(projection.source, source);
+        }
+    }
+
     #[test]
     fn plain_insert_reuses_verified_source_and_positions() {
         let m = manager();

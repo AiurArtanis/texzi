@@ -19,7 +19,37 @@ use windows_sys::Win32::{
 enum Commit<'a> {
     Create,
     Replace,
-    ReplacePinned(&'a FileSource),
+    ReplacePinned {
+        previous: &'a FileSource,
+        canonical_target: Option<&'a Path>,
+    },
+}
+
+/// The existing original behind two proven Windows spellings of one path.
+pub struct OriginalSaveAlias {
+    canonical: PathBuf,
+    previous: FileSource,
+}
+
+impl OriginalSaveAlias {
+    pub fn pin(original: &Path, selected: &Path) -> io::Result<Self> {
+        let canonical = original.canonicalize()?;
+        let previous = FileSource::open_for_writeback(original)?;
+        let alias = Self {
+            canonical,
+            previous,
+        };
+        alias.verify(original)?;
+        alias.verify(selected)?;
+        Ok(alias)
+    }
+
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        if path.canonicalize()? != self.canonical {
+            return Err(alias_changed());
+        }
+        self.previous.verify_path(path)
+    }
 }
 
 /// When replacing an open document, expected holds its last on-disk bytes.
@@ -41,6 +71,32 @@ pub fn write(path: &Path, bytes: &[u8], expected: Option<&[u8]>) -> io::Result<(
     })
 }
 
+/// Replace only the original file pinned when the picker returned this spelling.
+pub fn write_original_alias(
+    path: &Path,
+    bytes: &[u8],
+    expected: &[u8],
+    alias: &OriginalSaveAlias,
+) -> io::Result<()> {
+    let commit = Commit::ReplacePinned {
+        previous: &alias.previous,
+        canonical_target: Some(&alias.canonical),
+    };
+    write_validated(path, bytes, commit, |target| {
+        // Read the pinned file, so a transient pathname occupant cannot pass
+        // the original-byte check on behalf of another file.
+        if alias.previous.len != expected.len() as u64
+            || !contents_match(&alias.previous, expected)?
+        {
+            return Err(io::Error::other(
+                "磁盘文件已被修改，请另存为以保留两份内容。",
+            ));
+        }
+        alias.verify(path)?;
+        alias.verify(target)
+    })
+}
+
 /// CLI transforms pin the input and any pre-existing output before scanning.
 /// Recheck both paths after flushing the temporary file, immediately before commit.
 /// An initially missing destination always uses the no-overwrite move.
@@ -52,19 +108,17 @@ pub fn write_from(
     source: &FileSource,
     original: &[u8],
 ) -> io::Result<()> {
-    let commit = previous_target.map_or(Commit::Create, Commit::ReplacePinned);
+    let commit = previous_target.map_or(Commit::Create, |previous| Commit::ReplacePinned {
+        previous,
+        canonical_target: None,
+    });
     write_validated(target, bytes, commit, |target| {
         source.verify_path(source_path)?;
         if source.len != original.len() as u64 {
             return Err(io::Error::other("输入文件字节数已变更"));
         }
-        let mut block = vec![0; super::IMPORT_CHUNK];
-        for (i, expected) in original.chunks(block.len()).enumerate() {
-            let len = expected.len();
-            source.read_at((i * block.len()) as u64, &mut block[..len])?;
-            if &block[..len] != expected {
-                return Err(io::Error::other("输入文件已被修改，请重新运行"));
-            }
+        if !contents_match(source, original)? {
+            return Err(io::Error::other("输入文件已被修改，请重新运行"));
         }
         source.verify_path(source_path)?;
         if let Some(previous) = previous_target {
@@ -72,6 +126,22 @@ pub fn write_from(
         }
         Ok(())
     })
+}
+
+fn contents_match(source: &FileSource, expected: &[u8]) -> io::Result<bool> {
+    let mut block = vec![0; super::IMPORT_CHUNK];
+    for (i, expected) in expected.chunks(block.len()).enumerate() {
+        let len = expected.len();
+        source.read_at((i * block.len()) as u64, &mut block[..len])?;
+        if &block[..len] != expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn alias_changed() -> io::Error {
+    io::Error::other("选择的路径已不再指向原文件，请重新选择保存位置。")
 }
 
 fn write_validated(
@@ -94,6 +164,14 @@ fn write_validated(
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少目标目录"))?
         .canonicalize()?;
     let target = parent.join(name);
+    if let Commit::ReplacePinned {
+        canonical_target: Some(canonical),
+        ..
+    } = commit
+        && target != canonical
+    {
+        return Err(alias_changed());
+    }
     let (mut temp, mut file) = create_temp(&parent)?;
     let write = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
@@ -102,7 +180,7 @@ fn write_validated(
         return Err(io::Error::from_raw_os_error(5));
     }
     let checked = match commit {
-        Commit::ReplacePinned(previous) => {
+        Commit::ReplacePinned { previous, .. } => {
             Some((checked::Staged::pin(&temp.path, bytes)?, previous))
         }
         _ => None,

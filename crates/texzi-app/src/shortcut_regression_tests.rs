@@ -177,6 +177,116 @@ fn document_navigation_leaves_settings_without_mutating_retained_editors() {
     }
 }
 
+thread_local! {
+    static SPLIT_NOTICE_SHELL: RefCell<Option<Rc<super::Shell>>> = const { RefCell::new(None) };
+}
+
+#[component]
+fn SplitNoticeFixture() -> impl IntoElement {
+    let shell = super::Shell::new();
+    let source = NativeView::fixture("one\ntwo\n");
+    let path = std::path::PathBuf::from(r"C:\texzi-test\split-notice.txt");
+    let doc = shell.add_with_mode(source.clone(), Some(path.clone()), Some(false));
+    shell.record_save(&doc, &path, Some(0), false);
+    assert!(
+        source
+            .convert_line_endings(texzi_document::Eol::CrLf)
+            .unwrap()
+    );
+    SPLIT_NOTICE_SHELL.set(Some(shell));
+    view()
+}
+
+#[test]
+fn same_document_split_notice_ends_with_its_group_without_disturbing_saved_state() {
+    const LATER_NOTICE: &str = "另一项操作未能保存";
+    let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+    core.set_environment(Environment {
+        os: Os::Windows,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<SplitNoticeFixture>(|| ()));
+    core.run_component_tasks();
+    let _ = core.commit();
+    let shell = SPLIT_NOTICE_SHELL.take().unwrap();
+
+    fn step<R: 'static>(
+        core: &mut Core<ApproxTextEngine>,
+        shell: &Rc<super::Shell>,
+        action: impl FnOnce(&Rc<super::Shell>) -> R + 'static,
+    ) -> R {
+        let shell = shell.clone();
+        let action = RefCell::new(Some(action));
+        let result = Rc::new(RefCell::new(None));
+        let output = result.clone();
+        core.apply(Op::Rust(RustOp {
+            call: 81_038,
+            run: RustCall::Op(Box::new(move |_| {
+                *output.borrow_mut() = Some(action.borrow_mut().take().unwrap()(&shell));
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .unwrap();
+        core.run_component_tasks();
+        let _ = core.commit();
+        result.take().expect("split fixture action completed")
+    }
+
+    for route in 0..4 {
+        let split_notice = step(&mut core, &shell, move |shell| {
+            let first = shell.primary().unwrap();
+            first.source.go_to_line_column(1, 2).unwrap();
+            shell.split_editor(false);
+            let split_notice = super::workbench_status(shell).0;
+            let second = shell.split.get().unwrap();
+            second.source.go_to_line_column(2, 2).unwrap();
+            match route {
+                0 => shell.split.set(None),
+                1 => shell.leave_second_group(),
+                2 => shell.close_tab(first.id),
+                _ => {
+                    shell.leave_second_group();
+                    shell.notice.set(LATER_NOTICE.into());
+                }
+            }
+            split_notice
+        });
+        assert!(split_notice.starts_with("同一文档已拆分"));
+        let (single, doc_id, primary, position, receipt, status, notice) =
+            step(&mut core, &shell, |shell| {
+                let current = shell.current().unwrap();
+                (
+                    shell.split.get().is_none(),
+                    current.id,
+                    super::save_status::state_label(&current),
+                    current.source.cursor_status(),
+                    shell.last_save_receipt.get().unwrap(),
+                    super::workbench_status(shell).0,
+                    shell.notice.get(),
+                )
+            });
+        assert!(single);
+        assert_eq!(primary, "未保存");
+        assert_eq!(
+            position.as_deref(),
+            Some(if route == 2 {
+                "行 2，列 2"
+            } else {
+                "行 1，列 2"
+            })
+        );
+        assert_eq!(receipt.doc_id, doc_id);
+        assert_eq!(receipt.saved_revision, Some(0));
+        assert_eq!(
+            receipt.saved_path,
+            std::path::Path::new(r"C:\texzi-test\split-notice.txt")
+        );
+        let expected_notice = if route == 3 { LATER_NOTICE } else { "" };
+        assert_eq!(status, expected_notice);
+        assert_eq!(notice, expected_notice);
+    }
+}
+
 #[component]
 fn LargeImportStatusFixture() -> impl IntoElement {
     use texzi_document::{

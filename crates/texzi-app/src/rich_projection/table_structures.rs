@@ -114,7 +114,7 @@ struct SourceTable {
     columns: usize,
 }
 impl SourceTable {
-    fn parse(block: &Block, source: &str) -> Result<Self, String> {
+    fn parse(block: &Block, source: &str, local_row: Option<usize>) -> Result<Self, String> {
         let body = block.table_source_span(source);
         let raw = source.get(body.clone()).ok_or("表格原文范围无效")?;
         if raw.contains('\r') {
@@ -130,12 +130,18 @@ impl SourceTable {
             return Err("表格行列数与原文不一致".into());
         }
         let mut rows = Vec::new();
-        for row in &table.children {
+        for (index, row) in table.children.iter().enumerate() {
             let mdast::Node::TableRow(row) = row else {
                 return Err("表格行语法无效".into());
             };
             let p = row.position.as_ref().ok_or("表格行缺少原文范围")?;
-            if row.children.len() != columns || p.start.line != p.end.line {
+            let source_columns = row.children.len();
+            // Row-local edits can leave a short data row untouched. The selected
+            // row, header and column operations still require real source cells.
+            let allows_omissions = index > 0 && local_row.is_some_and(|target| target != index);
+            if p.start.line != p.end.line
+                || source_columns != columns && (!allows_omissions || source_columns > columns)
+            {
                 return Err("该表格含省略单元格，暂不能局部保真编辑；原文未变".into());
             }
             let start = body.start + p.start.offset;
@@ -149,7 +155,11 @@ impl SourceTable {
             {
                 return Err("表格行不能绑定到独立原文行，原文未变".into());
             }
-            rows.push(SourceRow::parse(source, line_start..line_end, columns)?);
+            rows.push(SourceRow::parse(
+                source,
+                line_start..line_end,
+                source_columns,
+            )?);
         }
         let header = rows.first().ok_or("表格没有表头")?;
         let separator_start = header.range.end + 1;
@@ -221,10 +231,16 @@ impl SourceTable {
                 rows[row + 1].range.start..rows[row + 1].range.start,
                 format!("{empty_row}\n"),
             )],
-            TableAction::RowAfter => vec![(
-                rows[row].range.end..rows[row].range.end,
-                format!("\n{empty_row}"),
-            )],
+            TableAction::RowAfter => {
+                let end = rows[row].range.end;
+                if source.as_bytes().get(end) == Some(&b'\n') {
+                    // The following LF belongs to the preexisting row.
+                    let at = end + 1;
+                    vec![(at..at, format!("{empty_row}\n"))]
+                } else {
+                    vec![(end..end, format!("\n{empty_row}"))]
+                }
+            }
             TableAction::DeleteRow if row == 0 => vec![
                 (
                     rows[0].range.clone(),
@@ -232,7 +248,11 @@ impl SourceTable {
                 ),
                 self.remove_row(source, 1),
             ],
-            TableAction::DeleteRow => vec![self.remove_row(source, row)],
+            TableAction::DeleteRow => {
+                let line = &rows[row].range;
+                let end = line.end + usize::from(source.as_bytes().get(line.end) == Some(&b'\n'));
+                vec![(line.start..end, String::new())]
+            }
             TableAction::ColumnBefore | TableAction::ColumnAfter => {
                 let at = column + usize::from(action == TableAction::ColumnAfter);
                 rows.iter()
@@ -308,7 +328,7 @@ fn marker_core(source: &str, range: &Range<usize>) -> Result<Range<usize>, Strin
 }
 
 pub(super) fn has_exact_rows(block: &Block, source: &str) -> bool {
-    SourceTable::parse(block, source).is_ok()
+    SourceTable::parse(block, source, None).is_ok()
 }
 
 pub(super) fn transaction_edits(
@@ -373,7 +393,12 @@ pub(super) fn transaction_edits(
             vec![(block.source.clone(), "\n\n".into())],
         ]
     } else if node.ty().name() == "table" {
-        let table = SourceTable::parse(block, &projection.source)?;
+        let local_row = match action {
+            TableAction::RowAfter => Some(row),
+            TableAction::RowBefore | TableAction::DeleteRow if row > 0 => Some(row),
+            _ => None,
+        };
+        let table = SourceTable::parse(block, &projection.source, local_row)?;
         vec![table.edits(
             &projection.source,
             row,
