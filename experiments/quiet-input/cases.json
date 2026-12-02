@@ -1,0 +1,20 @@
+[
+  {"id":"H1-05a","source":"#|\n\n后文","key":"Enter","expected":"#\n\n\n\n后文","neighbor":"后文","quietAnchor":""},
+  {"id":"H1-05b","source":"# |\n\n后文","key":"Enter","expected":"# \n\n\n\n后文","neighbor":"后文","quietAnchor":""},
+  {"id":"H1-08","source":"# |\n\n后文","key":"commit","text":"制","expected":"# 制\n\n后文","neighbor":"后文","quietAnchor":""},
+  {"id":"H1-08-bare","source":"#|\n\n后文","key":"commit","text":"制","expected":"# 制\n\n后文","neighbor":"后文","quietAnchor":""},
+  {"id":"M-02","source":"+ 原项\n  续|行\n+ 保留","key":"Enter","expected":"+ 原项\n  续\n+ 行\n+ 保留","neighbor":"+ 保留","quietAnchor":"续"},
+  {"id":"M-01","source":"# 标题\n\nan A &amp; B para|graph","key":"Enter","expected":"# 标题\n\nan A &amp; B para\n\ngraph","neighbor":"# 标题","quietAnchor":"para"},
+  {"id":"P-01","source":"前‹选中›后\n\n保留 &amp; A","key":"paste","text":"中英 English","expected":"前中英 English后\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietAnchor":"前","quietSelection":"选中"},
+  {"id":"M-05","source":"```rust\nlet|;\n```\n\n保留 &amp; A","key":"paste","text":"\n    # 中文\n    return","expected":"```rust\nlet\n    # 中文\n    return;\n```\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietAnchor":"let","kind":"codeBlock"},
+  {"id":"T-quote","source":"|正文\n\n保留 &amp; A","type":"> ","key":"type","kind":"blockquote","expected":"> 正文\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietStart":true},
+  {"id":"T-heading","source":"|正文\n\n保留 &amp; A","type":"# ","key":"type","kind":"heading","expected":"# 正文\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietStart":true},
+  {"id":"T-list","source":"|正文\n\n保留 &amp; A","type":"- ","key":"type","kind":"bulletList","expected":"- 正文\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietStart":true},
+  {"id":"T-task","source":"|正文\n\n保留 &amp; A","type":"[ ] ","key":"type","kind":"taskList","expected":"- [ ] 正文\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietStart":true},
+  {"id":"T-fence-cpp","source":"|正文\n\n保留 &amp; A","type":"```c++","key":"Enter","kind":"codeBlock","expected":"```c++\n正文\n```\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietStart":true},
+  {"id":"B-heading","source":"# 标题|\n\n保留 &amp; A","key":"Backspace","expected":"# 标\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietAnchor":"标题"},
+  {"id":"T-heading-entity","source":"|中 &amp; **文** [标签](local.md)\n\n保留 &amp; A","type":"## ","key":"type","kind":"heading","expected":"## 中 &amp; **文** [标签](local.md)\n\n保留 &amp; A","neighbor":"&amp; **文** [标签](local.md)","quietStart":true},
+  {"id":"N-code","source":"~~~rust\n|正文\n~~~\n\n保留 &amp; A","type":"# ","key":"type","kind":"codeBlock","expected":"~~~rust\n# 正文\n~~~\n\n保留 &amp; A","neighbor":"保留 &amp; A","quietStart":true},
+  {"id":"T-GFM","source":"|正文\n\n保留 &amp; A","type":"- [ ] ","key":"type","kind":"taskList","expected":"- [ ] 正文\n\n保留 &amp; A","firstUndoKind":"bulletList","firstUndoText":"[ ] 正文","neighbor":"保留 &amp; A","quietStart":true},
+  {"id":"M-04","source":"正文 **粗‹体** [链›接](https://example.com/a(b))\n\n保留","key":"paste","text":"新","expected":"正文 **粗新**[接](https://example.com/a(b))\n\n保留","neighbor":"接](https://example.com/a(b))","quietAnchor":"粗","quietSelection":"体 链"}
+]
