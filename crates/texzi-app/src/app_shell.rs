@@ -935,6 +935,15 @@ impl Shell {
         effect(move || set_color_scheme(theme.get()));
         auto_save::install(&s);
         s.watch_draft_close_focus();
+        let split = s.split.clone();
+        let notice = s.notice.clone();
+        effect(move || {
+            if split.with(Option::is_none)
+                && untracked(|| notice.with(|message| message == SAME_DOCUMENT_SPLIT_NOTICE))
+            {
+                notice.set(String::new());
+            }
+        });
         find_panel::install(&s);
         goto_line::install(&s);
         let title_shell = Rc::downgrade(&s);
@@ -2223,8 +2232,7 @@ impl Shell {
         if self.mount_split(&doc, down).is_some() {
             self.recovery_split.borrow_mut().take();
             self.second_active.set(true);
-            self.notice
-                .set("同一文档已拆分为两个独立视图，共享正文与撤销历史".into());
+            self.notice.set(SAME_DOCUMENT_SPLIT_NOTICE.into());
         }
     }
 
@@ -4799,6 +4807,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
 const LARGE_SOURCE_NO_HIGHLIGHT: &str = "大文件 · 无高亮";
 const LARGE_SOURCE_NO_WRAP: &str = "已暂停自动换行";
 const LARGE_IMPORT_COMPLETE: &str = "大文件加载完成 · 可编辑";
+const SAME_DOCUMENT_SPLIT_NOTICE: &str = "同一文档已拆分为两个独立视图，共享正文与撤销历史";
 
 fn source_protection(doc: &Document) -> (bool, bool) {
     doc.source.track();
