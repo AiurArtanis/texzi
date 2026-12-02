@@ -9,12 +9,8 @@ permissions:
 
 jobs:
   system-font:
-    runs-on: ${{ matrix.image }}
+    runs-on: windows-2022
     timeout-minutes: 8
-    strategy:
-      fail-fast: false
-      matrix:
-        image: [windows-2022, windows-2025]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -23,10 +19,13 @@ jobs:
       - name: Probe system DirectWrite font fallback
         shell: pwsh
         run: ./.github/diagnostics/font45/run.ps1
+      - name: Observe the released workbench through Agent Desktop
+        shell: pwsh
+        run: ./.github/diagnostics/font45/run-official.ps1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: font45-${{ matrix.image }}-${{ github.sha }}
+          name: font45-official-windows-2022-${{ github.sha }}
           path: font45-evidence/
           if-no-files-found: warn
           retention-days: 14
