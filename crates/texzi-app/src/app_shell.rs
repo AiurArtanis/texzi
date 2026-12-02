@@ -2173,6 +2173,26 @@ impl Shell {
             session_recovery::checkpoint(self, true);
         }
     }
+
+    fn reopen_closed_tab(self: &Rc<Self>) {
+        let closed = self.closed.borrow_mut().pop();
+        match closed {
+            Some(ClosedTab::Document(doc)) => {
+                // Save As can bind a plain-text path just before the tab closes.
+                // The retained editor can reconcile its selection before mounting.
+                if !doc.is_markdown() && doc.displayed_rich() {
+                    doc.gate.to_source();
+                }
+                let id = doc.id;
+                self.docs.update(|docs| docs.push(doc));
+                self.activate_primary(id);
+                self.restore_editor_focus();
+            }
+            Some(ClosedTab::File(path)) => self.open(&path),
+            None => self.notice.set("没有已关闭标签".into()),
+        }
+    }
+
     fn remove(&self, id: u64) {
         self.remove_with_reopen(id, None);
     }
@@ -2646,7 +2666,7 @@ impl Shell {
             "texzi.window.new"=>match session_recovery::spawn_blank_window(){Ok(())=>self.notice.set("已启动新的 texzi 窗口".into()),Err(e)=>self.explain("新建窗口失败",&e.to_string())},
             "texzi.group.splitRight"|"texzi.group.splitDown"=>self.split_editor(id.ends_with("Down")),
             "texzi.group.joinAll"=>{self.leave_second_group();self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());},
-            "texzi.tab.reopenClosed"=>{let doc=self.closed.borrow_mut().pop();match doc{Some(ClosedTab::Document(doc))=>{let id=doc.id;self.docs.update(|ds|ds.push(doc));self.activate_primary(id);self.restore_editor_focus();},Some(ClosedTab::File(path))=>self.open(&path),None=>self.notice.set("没有已关闭标签".into())}},
+            "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
             "texzi.sidebar.toggle"=>self.drawer().update(|v|*v=!*v),"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前源码视图：自动换行已开启"}else{"当前源码视图：自动换行已关闭"}.into());},
             "texzi.view.toggleZen"=>self.set_zen(!self.zen.get()),
@@ -2713,6 +2733,9 @@ impl Shell {
                     let _ = next_frame().await;
                 }
                 if still_open() {
+                    let retiring_focus =
+                        (retiring_rich && doc.displayed_rich() && doc.gate.session().is_focused())
+                            .then(|| shell.goto_line.focus_epoch());
                     let viewport_top = doc.viewport_caret_top();
                     let trace = std::env::var_os("TEXZI_TRACE_IME").as_deref()
                         == Some(std::ffi::OsStr::new("1"));
@@ -2734,7 +2757,9 @@ impl Shell {
                             .current()
                             .is_some_and(|current| Rc::ptr_eq(&current, &doc))
                             && (!retiring_rich
-                                || !shell.modal.get() && shell.panel.get().is_empty());
+                                || retiring_focus == Some(shell.goto_line.focus_epoch())
+                                    && !shell.modal.get()
+                                    && shell.panel.get().is_empty());
                         if target_rich {
                             if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
                                 if restore_position {
@@ -3382,6 +3407,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let font_shell = font_shell.clone();
                 let focus_shell = source_focus_shell.clone();
                 let focus_doc = source_focus_doc.clone();
+                let retiring_rich = focus_doc.pending_mode.get_untracked() == Some(false)
+                    && !untracked(|| focus_doc.is_markdown());
                 let blur_shell = focus_shell.clone();
                 let blur_doc = focus_doc.clone();
                 let lines_shell = lines_shell.clone();
@@ -3435,7 +3462,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         find_panel::source_viewport(&find_scroll, &scroll_doc, *range);
                     })
                     .auto_focus(move || {
-                        settings_tab.get() != SettingsTab::Active && source_focus.get() == second
+                        // An automatic mode change transfers focus explicitly
+                        // after verifying that the rich view still owned it.
+                        !retiring_rich
+                            && settings_tab.get() != SettingsTab::Active
+                            && source_focus.get() == second
                     })
                     .on_focus(move |_: &()| focus_shell.body_focused(&focus_doc, second, false))
                     .on_blur(move |_: &()| blur_shell.body_blurred(&blur_doc, second, false))

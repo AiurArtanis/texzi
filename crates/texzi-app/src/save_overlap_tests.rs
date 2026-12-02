@@ -8,6 +8,7 @@ use nsh_core::{
     platform::Os,
 };
 use std::{
+    collections::BTreeMap,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -36,6 +37,7 @@ struct EditorState {
     receipt: Option<save_status::SaveReceipt>,
     active: bool,
     rich: bool,
+    rich_focused: bool,
     selections: Vec<(usize, usize)>,
 }
 
@@ -97,6 +99,7 @@ fn SaveOverlapFixture() -> impl IntoElement {
                                 .current()
                                 .is_some_and(|active| Rc::ptr_eq(&active, doc)),
                             rich: doc.displayed_rich(),
+                            rich_focused: doc.displayed_rich() && doc.gate.session().is_focused(),
                             selections: doc
                                 .gate
                                 .selection_view()
@@ -119,6 +122,8 @@ struct Harness {
     source_input: Option<NodeId>,
     input_count: u32,
     focus: Option<NodeId>,
+    labels: BTreeMap<NodeId, String>,
+    input_autofocus: BTreeMap<NodeId, bool>,
     commands: Vec<Command>,
 }
 
@@ -144,6 +149,23 @@ impl Harness {
                             id,
                             kind: nsh_core::ViewKind::Input,
                         } => self.source_input = Some(id),
+                        MountItem::Input { id, config } => {
+                            self.input_autofocus.insert(id, config.auto_focus);
+                        }
+                        MountItem::ViewProps { id, props } => {
+                            if let Some(label) = props.accessibility.label {
+                                self.labels.insert(id, label.to_string());
+                            }
+                        }
+                        MountItem::AccessibilityLabel { id, label } => {
+                            if let Some(label) = label {
+                                self.labels.insert(id, label.to_string());
+                            }
+                        }
+                        MountItem::Delete { id } => {
+                            self.labels.remove(&id);
+                            self.input_autofocus.remove(&id);
+                        }
                         MountItem::Command {
                             id,
                             command: Command::Focus,
@@ -521,6 +543,152 @@ fn save_as_updates_same_document_views_after_inflight_composition() {
     assert_eq!(std::fs::read(&neighbor).unwrap(), b"untouched");
     std::fs::remove_file(neighbor).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+enum SaveAsTransition {
+    BodyFocused,
+    ChromeFocused,
+    CloseAndReopen,
+}
+
+fn plain_text_save_as_transition(transition: SaveAsTransition) {
+    let root = std::env::temp_dir().join(format!(
+        "texzi-save-as-transition-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let original = root.join("note.md");
+    let copy = root.join("note.txt");
+    let bytes = b"# Heading\r\n\r\nBody text\n";
+    std::fs::write(&original, bytes).unwrap();
+    let source_path = original.canonicalize().unwrap();
+    let (started, publication) = mpsc::channel();
+    let (publish, resume) = mpsc::channel();
+    let probe = Rc::new(Probe {
+        pause: RefCell::new(Some(Box::new(move |_| {
+            started.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }))),
+        configure: RefCell::new(Some(Box::new(move |shell| {
+            let doc = shell
+                .open_canonical_with_view(
+                    source_path,
+                    Some(session_recovery::EditorView::for_pending(false, None)),
+                )
+                .unwrap();
+            shell
+                .docs
+                .update(|docs| docs.retain(|entry| entry.id == doc.id));
+            doc.gate.to_rich();
+            let close = shell.clone();
+            on_key("f4", move |_| close.close_tab(doc.id));
+            let reopen = shell.clone();
+            on_key("f5", move |_| reopen.run("texzi.tab.reopenClosed"));
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    let rich_input = harness.source_input.unwrap();
+    assert!(harness.sample(&mut core, &probe).rich_focused);
+    harness.key(&mut core, "ctrl+shift+s");
+    let picker = harness.picker(&mut core, "另存为新文件");
+    assert!(core.component_event(
+        ROOT_ID,
+        EventKind::FileRequest,
+        &EventPayload::file_answer(picker, vec![copy.clone()]),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while publication.try_recv().is_err() {
+        harness.display_frame(&mut core);
+        assert!(Instant::now() < deadline, "save did not reach publication");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.display_frame(&mut core);
+
+    if matches!(transition, SaveAsTransition::ChromeFocused) {
+        let chrome = harness
+            .labels
+            .iter()
+            .find_map(|(id, label)| label.starts_with("转到行/列（当前：").then_some(*id))
+            .unwrap();
+        assert!(core.component_event(rich_input, EventKind::Blur, &EventPayload::None));
+        core.set_states(chrome, nsh_core::tailwind::state::FOCUSED);
+        harness.drain(&mut core);
+        assert!(!harness.sample(&mut core, &probe).rich_focused);
+        harness.focus = Some(chrome);
+    }
+    let focus_before = harness.focus;
+    publish.send(()).unwrap();
+    let saved = harness.wait_for_save(&mut core, &probe, &copy);
+    assert_eq!(saved[0].path.as_deref(), Some(copy.as_path()));
+    assert!(!saved[0].dirty);
+
+    if matches!(transition, SaveAsTransition::CloseAndReopen) {
+        assert!(saved[0].rich, "expected the frame-delayed conversion");
+        harness.key(&mut core, "f4");
+        assert!(
+            harness
+                .samples(&mut core, &probe)
+                .iter()
+                .all(|state| state.path.as_deref() != Some(copy.as_path()))
+        );
+        for _ in 0..3 {
+            harness.display_frame(&mut core);
+        }
+        harness.key(&mut core, "f5");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        harness.display_frame(&mut core);
+        let state = harness.sample(&mut core, &probe);
+        if !state.rich {
+            break;
+        }
+        assert!(Instant::now() < deadline, "plain-text document stayed rich");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..3 {
+        harness.display_frame(&mut core);
+    }
+    let source_input = harness.source_input.unwrap();
+    assert_ne!(rich_input, source_input);
+    match transition {
+        SaveAsTransition::BodyFocused => assert_eq!(harness.focus, Some(source_input)),
+        SaveAsTransition::ChromeFocused => {
+            assert_eq!(harness.focus, focus_before);
+            assert!(!harness.input_autofocus[&source_input]);
+        }
+        SaveAsTransition::CloseAndReopen => {
+            assert!(harness.sample(&mut core, &probe).active);
+            assert_eq!(harness.focus, Some(source_input));
+        }
+    }
+    assert_eq!(std::fs::read(&original).unwrap(), bytes);
+    assert_eq!(std::fs::read(&copy).unwrap(), bytes);
+    drop(core);
+    std::fs::remove_file(original).unwrap();
+    std::fs::remove_file(copy).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn save_as_retiring_rich_editor_does_not_take_focus_from_status_chrome() {
+    plain_text_save_as_transition(SaveAsTransition::ChromeFocused);
+}
+
+#[test]
+fn save_as_retiring_rich_editor_transfers_its_own_focus() {
+    plain_text_save_as_transition(SaveAsTransition::BodyFocused);
+}
+
+#[test]
+fn save_as_retiring_rich_editor_can_close_before_frame_and_reopen_as_source() {
+    plain_text_save_as_transition(SaveAsTransition::CloseAndReopen);
 }
 
 #[test]
