@@ -2727,7 +2727,7 @@ impl Shell {
             "texzi.commandPalette.open"=>self.open_quick("commands"),
             "texzi.navigation.spotlight"=>self.open_quick("spotlight"),
             "texzi.navigation.quickOpen"=>self.open_quick("files"),
-            "texzi.settings.open"=>{self.settings_view.locate(settings::THEME);self.show_settings();},
+            "texzi.settings.open"=>{self.settings_view.open_appearance();self.show_settings();},
             "texzi.view.openPagedPreview"=>large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
             text_transform_panel::COMMAND => text_transform_panel::open(self),

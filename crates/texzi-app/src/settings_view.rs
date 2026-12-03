@@ -119,6 +119,16 @@ impl SettingsView {
         self.query.set(id.into());
     }
 
+    pub(super) fn open_appearance(&self) {
+        self.section.set(
+            settings::definition(settings::THEME)["category"]
+                .as_str()
+                .unwrap(),
+        );
+        self.target.set(Some(settings::THEME));
+        self.query.set(String::new());
+    }
+
     pub(super) fn focus(&self) {
         if self.target.get_untracked().is_some() && self.field.node().is_some() {
             self.field.focus();
@@ -720,6 +730,8 @@ fn reset_action(
         .child(text("重置此项").text_size(px(11.0)))
 }
 
+pub(super) const APPEARANCE_RESET_LABEL: &str = "恢复默认（柔光缎带 · 跟随系统）";
+
 fn reset_appearance_action(
     settings: Rc<settings::Settings>,
     state: Rc<SettingsView>,
@@ -731,12 +743,13 @@ fn reset_appearance_action(
         .rounded(px(5.0))
         .app_class(CONTROL_STATES)
         .text_color(secondary_foreground)
+        .accessibility_label(APPEARANCE_RESET_LABEL)
         .on_press(move |_: &()| {
             if selected_root(&state, root).is_none() {
                 settings.reset_appearance();
             }
         })
-        .child(text("恢复默认（柔光缎带 · 跟随系统）").text_size(px(11.0)))
+        .child(text(APPEARANCE_RESET_LABEL).text_size(px(11.0)))
 }
 
 fn row(

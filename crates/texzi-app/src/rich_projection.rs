@@ -8,7 +8,7 @@ use nsh_base::rich_editor::{
     transform::ReplaceStep,
 };
 use serde_json::json;
-use std::ops::Range;
+use std::{cell::OnceCell, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod block_styles;
@@ -72,6 +72,7 @@ pub struct Projection {
     pub source: String,
     pub doc: Node,
     pub blocks: Vec<Block>,
+    resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
 }
 type SourceEdit = (Range<usize>, String);
 fn message(e: impl std::fmt::Display) -> String {
@@ -921,6 +922,7 @@ impl Projection {
             source,
             doc,
             blocks,
+            resources: OnceCell::new(),
         })
     }
     /// Strict mapping of text leaves and block edges; no UTF16/byte coercion.

@@ -660,16 +660,25 @@ impl Projection {
         let byte = self
             .source_position(rich)
             .ok_or("请先把光标放入链接文字或选择图片")?;
-        let tree = super::import_format()
-            .parse_mdast(&self.source, &parse_options())
-            .map_err(message)?;
-        let mut defs = Vec::new();
-        definitions(&tree, &mut defs);
-        let mut all = Vec::new();
-        targets(&tree, &defs, &mut all);
-        all.into_iter()
+        // The source is immutable within a projection. Multiple link hints
+        // and property lookups share a single parse of its resource spans.
+        let entries = self.resources.get_or_init(|| {
+            let tree = super::import_format()
+                .parse_mdast(&self.source, &parse_options())
+                .map_err(message)?;
+            let mut defs = Vec::new();
+            definitions(&tree, &mut defs);
+            let mut all = Vec::new();
+            targets(&tree, &defs, &mut all);
+            Ok(all)
+        });
+        entries
+            .as_ref()
+            .map_err(Clone::clone)?
+            .iter()
             .filter(|t| t.kind == kind && byte >= t.source.start && byte <= t.source.end)
             .min_by_key(|t| t.source.len())
+            .cloned()
             .ok_or_else(|| "请先把光标放入链接文字或选择图片".into())
     }
     pub fn resource_transaction(

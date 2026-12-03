@@ -645,7 +645,8 @@ fn spotlight_search_keeps_result_domains_distinct_and_opens_the_actual_setting()
     let settings = drain(&mut core);
     assert!(labelled(&settings, "搜索设置").is_some());
     assert!(labelled(&settings, "主题").is_some());
-    assert!(labelled(&settings, "重置主题").is_some());
+    assert!(labelled(&settings, "跟随系统").is_some());
+    assert!(labelled(&settings, "柔光缎带").is_none());
     assert!(labelled(&settings, "重置字体大小").is_none());
     assert!(labelled(&settings, "1 项匹配").is_some());
     let search = labelled(&settings, "搜索设置").unwrap();
@@ -2213,7 +2214,13 @@ fn spotlight_k_only_arms_while_the_initial_search_input_has_focus() {
     key(&mut core, &keys, "ctrl+,");
     let (keys, labels) = drain(&mut core);
     assert!(labels.values().any(|label| label == "搜索设置"));
-    assert!(labels.values().any(|label| label == "重置主题"));
+    assert!(labels.values().any(|label| label == "跟随系统"));
+    assert!(labels.values().any(|label| label == "柔光缎带"));
+    assert!(
+        labels
+            .values()
+            .any(|label| label == super::settings_view::APPEARANCE_RESET_LABEL)
+    );
 
     let composition = |core: &mut Core<ApproxTextEngine>, input, active| {
         assert!(core.component_event(

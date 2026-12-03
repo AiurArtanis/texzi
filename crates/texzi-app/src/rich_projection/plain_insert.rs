@@ -128,6 +128,7 @@ pub(super) fn project(
             source,
             doc: next.clone(),
             blocks,
+            resources: Default::default(),
         },
     ))
 }
