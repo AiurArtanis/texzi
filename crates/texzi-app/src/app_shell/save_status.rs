@@ -427,13 +427,19 @@ mod tests {
 
     const LONG_NAME: &str = "这是一份用于验证窄窗状态栏仍能保留写盘操作与状态字样的长文件名.txt";
 
+    #[derive(Clone, PartialEq, Props)]
+    struct NarrowStatusProps {
+        multi_selection: bool,
+    }
+
     #[component]
-    fn NarrowStatusFixture() -> impl IntoElement {
+    fn NarrowStatusFixture(props: NarrowStatusProps) -> impl IntoElement {
         use super::super::{goto_line, line_endings};
+        use nsh_base::editor::{ExternalDocument, ExternalSelections};
 
         let shell = Shell::new();
         let doc = shell.add_with_mode(
-            NativeView::fixture("A\n"),
+            NativeView::fixture("river river river\n"),
             Some(PathBuf::from(r"C:\workspace").join(LONG_NAME)),
             Some(false),
         );
@@ -442,6 +448,19 @@ mod tests {
                 .convert_line_endings(texzi_document::Eol::CrLf)
                 .unwrap()
         );
+        if props.multi_selection {
+            let snapshot = doc.source.snapshot().unwrap();
+            doc.source
+                .select(
+                    snapshot.revision,
+                    snapshot.view_epoch,
+                    ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(0, 5), (6, 11), (12, 17)],
+                    },
+                )
+                .unwrap();
+        }
         shell.last_save_receipt.set(Some(SaveReceipt {
             doc_id: 100,
             saved_path: r"C:\other-folder\previous-receipt.txt".into(),
@@ -456,7 +475,10 @@ mod tests {
             .px(px(12.0))
             .child(primary(shell.clone()))
             .child(secondary(shell.clone()))
-            .child(goto_line::status_button(shell.clone(), "行 1，列 1".into()))
+            .child(goto_line::status_button(
+                shell.clone(),
+                doc.source.cursor_feedback(None).unwrap(),
+            ))
             .child(line_endings::status_button(
                 shell,
                 Some(texzi_document::Eol::CrLf),
@@ -465,6 +487,12 @@ mod tests {
 
     #[test]
     fn narrow_slots_keep_the_state_word_and_actions_inside_335_dip() {
+        for multi_selection in [false, true] {
+            check_narrow_slots(multi_selection);
+        }
+    }
+
+    fn check_narrow_slots(multi_selection: bool) {
         use nsh_core::{
             MountItem,
             desktop::{WindowMode, WindowPlacement, WindowState},
@@ -486,7 +514,9 @@ mod tests {
             )),
             ..Default::default()
         });
-        core.mount_root(&Root::new::<NarrowStatusFixture>(|| ()));
+        core.mount_root(&Root::new::<NarrowStatusFixture>(move || {
+            NarrowStatusProps { multi_selection }
+        }));
         let mut names = BTreeMap::new();
         for _ in 0..6 {
             core.run_component_tasks();
@@ -514,12 +544,15 @@ mod tests {
         assert!(names.contains_key(&primary));
         assert!(names.contains_key(full_receipt));
         let receipt = core.measure(names[full_receipt]).unwrap();
-        assert!(receipt.frame.size.width.0 >= 32.0, "{receipt:?}");
-        for label in [
-            "未保存",
-            "转到行/列（当前：行 1，列 1）",
-            "转换换行符（当前：CRLF）",
-        ] {
+        // The longer multi-selection caption has priority over the tail of a receipt.
+        let receipt_min = if multi_selection { 24.0 } else { 32.0 };
+        assert!(receipt.frame.size.width.0 >= receipt_min, "{receipt:?}");
+        let cursor = if multi_selection {
+            "3 个光标，共选中 15 个字符"
+        } else {
+            "转到行/列（当前：行 1，列 1）"
+        };
+        for label in ["未保存", cursor, "转换换行符（当前：CRLF）"] {
             let node = names
                 .get(label)
                 .unwrap_or_else(|| panic!("{label} must be mounted"));

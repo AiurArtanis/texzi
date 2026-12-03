@@ -1,4 +1,7 @@
-use super::{CARD_RADIUS, CONTROL_STATES, border_width, center_action, color, divider};
+use super::{
+    CARD_RADIUS, CONTROL_STATES, border_width, center_action, color, quiet_control_edge,
+    quiet_divider_color, recessed_surface,
+};
 use crate::explorer_menu::{self, MenuEntry, MenuEntryState, MenuStatus};
 use nsh_core::{element::desktop::current_window, prelude::*};
 
@@ -55,8 +58,8 @@ fn action(label: &'static str, on_press: impl Fn() + 'static) -> nsh_base::Butto
         .px(px(9.0))
         .rounded(px(6.0))
         .border(border_width)
-        .border_color(divider)
-        .bg(|| color("control-face"))
+        .border_color(quiet_control_edge)
+        .bg(recessed_surface)
         .child(text(label))
         .on_press(move |_: &()| on_press())
 }
@@ -105,12 +108,16 @@ pub(super) fn ExplorerMenuCard() -> impl IntoElement {
         }
     });
     view()
-        .p(px(12.0))
+        .px(px(12.0))
+        .py(px(20.0))
         .gap(px(7.0))
-        .rounded(px(CARD_RADIUS))
         .border(border_width)
-        .border_color(divider)
-        .bg(|| color("paper"))
+        .border_color(quiet_control_edge)
+        .border_b_color(quiet_divider_color)
+        .style_when(
+            || border_width().0 > 1.0,
+            |style| style.rounded(px(CARD_RADIUS)).bg(recessed_surface),
+        )
         .child(text("资源管理器右键入口").font_weight(FontWeight::SEMIBOLD))
         .child(
             text("为当前 Windows 用户添加「在 Texzi 中打开」，支持文件夹和文件夹空白处。")

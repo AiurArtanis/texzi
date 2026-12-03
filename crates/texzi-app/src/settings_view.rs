@@ -1,4 +1,7 @@
-use super::{CHEVRON_DOWN_ICON, SEARCH_ICON, divider, frame, secondary_foreground, shell_glyph};
+use super::{
+    CHEVRON_DOWN_ICON, SEARCH_ICON, quiet_control_edge, quiet_divider_color, recessed_surface,
+    secondary_foreground, shell_glyph,
+};
 use crate::origami::{
     CONTROL_STATES, border_width, center_action, color, font_size, input_focus, metric,
 };
@@ -155,27 +158,32 @@ fn segment_panel() -> View {
         .p(px(3.0))
         .rounded(px(9.0))
         .border(border_width)
-        .border_color(divider)
-        .bg(|| color("paper-subtle"))
+        .border_color(quiet_control_edge)
+        .bg(recessed_surface)
 }
 
 fn choice_control(selected: impl Fn() -> bool + Clone + 'static) -> nsh_base::ButtonElement {
     let fill = selected.clone();
     let ink = selected.clone();
-    let edge = selected.clone();
+    let shadow = selected.clone();
     center_action(nsh_base::button())
         .h(px(25.0))
         .px(px(11.0))
         .app_class(CONTROL_STATES)
         .rounded(px(6.5))
         .border(border_width)
-        .border_color(move || {
-            color(if edge() {
-                "seam-strong"
-            } else {
-                "control-face"
-            })
-        })
+        .border_color(quiet_control_edge)
+        .style_when(
+            move || shadow() && border_width().0 <= 1.0,
+            |style| {
+                style.shadow([nsh_core::BoxShadow {
+                    offset_y: px(1.0),
+                    blur: px(2.0),
+                    color: nsh_core::Color(0x00000012),
+                    ..Default::default()
+                }])
+            },
+        )
         .bg(move || {
             color(if fill() {
                 "tab-active-bg"
@@ -205,7 +213,8 @@ fn theme_choice(
     selected: impl Fn() -> bool + Clone + 'static,
 ) -> nsh_base::ButtonElement {
     let chosen = selected.clone();
-    let ring = selected.clone();
+    let width = selected.clone();
+    let checked = selected.clone();
     let light = crate::origami::sample_color("paper-subtle").light;
     let dark = crate::origami::sample_color("paper").dark;
     let (preview, caption) = match mode {
@@ -225,17 +234,20 @@ fn theme_choice(
         .selected(selected)
         .app_class(CONTROL_STATES)
         .rounded(px(10.0))
-        .bg(|| color("paper"))
+        .bg(recessed_surface)
         .text_color(|| color("ink-1"))
         .w(px(THEME_CARD_WIDTH))
         .max_w(relative(1.0))
         .h(px(86.0))
         .p(px(7.0))
         .gap(px(6.0))
-        .border(border_width)
-        .border_color(move || color(if chosen() { "iris" } else { "chrome-edge" }))
-        .style_when(ring, |style| {
-            style.outline(px(3.0)).outline_color(|| color("iris-soft"))
+        .border(move || if width() { px(2.0) } else { border_width() })
+        .border_color(move || {
+            if chosen() {
+                color("iris")
+            } else {
+                quiet_control_edge()
+            }
         })
         .accessibility_label(label)
         .child(
@@ -246,7 +258,7 @@ fn theme_choice(
                 .flex_shrink_0()
                 .rounded(px(6.0))
                 .border(border_width)
-                .border_color(|| color("seam"))
+                .border_color(quiet_control_edge)
                 .child(crate::origami::ribbon(
                     view()
                         .absolute()
@@ -255,7 +267,22 @@ fn theme_choice(
                         .bottom(px(7.0))
                         .h(px(3.0))
                         .rounded_full(),
-                )),
+                ))
+                .child(when(checked, || {
+                    view()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .w(px(17.0))
+                        .h(px(17.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(|| color("iris"))
+                        .text_color(|| color("on-primary"))
+                        .accessible(false)
+                        .child(text("✓").text_size(px(11.0)))
+                })),
         )
         .child(
             text(caption)
@@ -318,8 +345,9 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             .w_full()
             .flex_shrink_0()
             .justify_center()
+            .bg(|| color("mica-sidebar"))
             .border_b(border_width)
-            .border_color(divider)
+            .border_color(quiet_divider_color)
             .child(scroll().horizontal().child(categories))
     } else {
         view()
@@ -328,7 +356,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             .min_h(px(0.0))
             .bg(|| color("mica-sidebar"))
             .border_r(border_width)
-            .border_color(divider)
+            .border_color(quiet_divider_color)
             .child(
                 text("设置分类")
                     .pt(px(12.0))
@@ -433,9 +461,9 @@ fn control(
             }))
             .max_w(relative(1.0))
             .px(px(8.0))
-            .bg(frame)
+            .bg(recessed_surface)
             .border(border_width)
-            .border_color(divider)
+            .border_color(quiet_control_edge)
             .rounded(px(7.0))
             .focus(input_focus)
             .label(spec["name"].as_str().unwrap())
@@ -592,8 +620,8 @@ fn encoding_picker(
                         .app_class(CONTROL_STATES)
                         .rounded(px(8.0))
                         .border(border_width)
-                        .border_color(|| color("iris-border"))
-                        .bg(|| color("paper"))
+                        .border_color(quiet_control_edge)
+                        .bg(recessed_surface)
                         .child(
                             text(move || {
                                 let value = selected.get();
@@ -626,13 +654,6 @@ fn encoding_picker(
                 choice_control(move || selected.get().as_ref() == value)
                     .h(px(24.0))
                     .px(px(5.0))
-                    .border_color(move || {
-                        color(if selected.get().as_ref() == value {
-                            "iris-border"
-                        } else {
-                            "seam"
-                        })
-                    })
                     .child(text(label).text_size(px(11.0)))
                     .on_press(move |_: &()| choose(value))
             }),
@@ -709,11 +730,13 @@ fn row(
     view()
         .w_full()
         .px(move || px(if narrow.get() { 12.0 } else { 18.0 }))
-        .py(move || px(if narrow.get() { 12.0 } else { 16.0 }))
-        .rounded(px(CARD_RADIUS))
-        .bg(frame)
+        .py(move || px(if narrow.get() { 14.0 } else { 20.0 }))
         .border(border_width)
-        .border_color(|| color("seam"))
+        .border_color(quiet_control_edge)
+        .border_b_color(quiet_divider_color)
+        .style_when(|| border_width().0 > 1.0, |style| {
+            style.rounded(px(CARD_RADIUS)).bg(recessed_surface)
+        })
         .flex_row()
         .gap(move || px(if narrow.get() { 10.0 } else { 24.0 }))
         .items_start()
@@ -854,7 +877,7 @@ pub(super) fn content(
                 view()
                     .pb(px(16.0))
                     .border_b(border_width)
-                    .border_color(|| color("seam"))
+                    .border_color(quiet_divider_color)
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -903,15 +926,9 @@ pub(super) fn content(
                             .gap(px(7.0))
                             .px(px(10.0))
                             .rounded(px(9.0))
-                            .bg(frame)
+                            .bg(recessed_surface)
                             .border(border_width)
-                            .border_color(move || {
-                                color(if term.get().is_empty() {
-                                    "chrome-edge"
-                                } else {
-                                    "iris-border"
-                                })
-                            })
+                            .border_color(quiet_control_edge)
                             .style_when(move || narrow.get(), |style| style.w_full())
                             .focus_within(input_focus)
                             .child(shell_glyph(SEARCH_ICON, 14.0))
@@ -943,7 +960,7 @@ pub(super) fn content(
                                         .rounded_full()
                                         .bg(|| color("celadon-soft"))
                                         .border(border_width)
-                                        .border_color(|| color("celadon-border"))
+                                        .border_color(quiet_control_edge)
                                         .child(
                                             text(move || {
                                                 results.with(|results| {
@@ -961,7 +978,9 @@ pub(super) fn content(
             )
             .child(when(
                 move || notice.get().is_some(),
-                move || text(move || notice.get().unwrap_or_default()),
+                move || {
+                    text(move || notice.get().unwrap_or_default()).text_color(|| color("error-fg"))
+                },
             ))
             .child(dynamic(move || {
                 let scope = selected_root(&retry_scope, root);
@@ -1005,7 +1024,7 @@ pub(super) fn content(
                                 .py(px(10.0))
                                 .gap(px(12.0))
                                 .border_b(border_width)
-                                .border_color(divider)
+                                .border_color(quiet_divider_color)
                                 .style_when(move || narrow.get(), |style| style.flex_col())
                                 .child(
                                     view().flex_1().child(text(binding.name.clone())).child(
@@ -1022,7 +1041,13 @@ pub(super) fn content(
                 let SettingsRows::Fields(selected) = results else {
                     unreachable!()
                 };
-                let mut list = view().gap(px(10.0));
+                let mut list = view().gap(move || {
+                    if border_width().0 > 1.0 {
+                        px(10.0)
+                    } else {
+                        px(0.0)
+                    }
+                });
                 for id in selected {
                     list = list.child(row(
                         settings.clone(),

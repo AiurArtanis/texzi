@@ -84,6 +84,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
             let r_comp = st.composing_replacement;
             let mode = s.panel;
             let status = st.status;
+            let invalid = computed(move || status.with(|status| invalid_search_pattern(status)));
             let edit = s.clone();
             let preedit = s.clone();
             let submit = s.clone();
@@ -134,9 +135,30 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .min_w(px(0.0))
                         .gap(px(4.0))
                         .px(px(5.0))
-                        .bg(|| color("paper"))
-                        .border(border_width)
-                        .border_color(divider)
+                        .bg(recessed_surface)
+                        .border(move || {
+                            if invalid.get() {
+                                px(1.5)
+                            } else {
+                                border_width()
+                            }
+                        })
+                        .border_color(move || {
+                            if invalid.get() {
+                                color("error-fg")
+                            } else {
+                                quiet_control_edge()
+                            }
+                        })
+                        .hover(move |style| {
+                            style.border_color(move || {
+                                if invalid.get() {
+                                    color("error-fg")
+                                } else {
+                                    quiet_divider_color()
+                                }
+                            })
+                        })
                         .rounded(px(7.0))
                         .style_when(move || query_focused.get(), input_focus)
                         .child(
@@ -264,9 +286,10 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                     .max_w(relative(1.0))
                                     .h(px(29.0))
                                     .px(px(7.0))
-                                    .bg(|| color("paper"))
+                                    .bg(recessed_surface)
                                     .border(border_width)
-                                    .border_color(divider)
+                                    .border_color(quiet_control_edge)
+                                    .hover(|style| style.border_color(quiet_divider_color))
                                     .rounded(px(7.0))
                                     .focus(input_focus)
                                     .placeholder_color(secondary_foreground)
@@ -324,9 +347,26 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 .child(when(
                     move || is_message(&status.get()),
                     move || {
-                        text(move || status.get())
+                        view()
+                            .flex_row()
+                            .gap(px(4.0))
                             .text_size(px(11.0))
-                            .text_color(foreground)
+                            .text_color(move || {
+                                if invalid.get() {
+                                    color("error-fg")
+                                } else {
+                                    color("ink-1")
+                                }
+                            })
+                            .child(when(
+                                move || invalid.get(),
+                                || {
+                                    text("!")
+                                        .accessible(false)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                },
+                            ))
+                            .child(text(move || status.get()).flex_1().min_w(px(0.0)))
                     },
                 ));
             view()
@@ -403,17 +443,11 @@ fn replace_button(
             color(if primary && !disabled.get() {
                 "iris"
             } else {
-                "paper"
+                "paper-subtle"
             })
         })
         .border(border_width)
-        .border_color(move || {
-            color(if primary && !disabled.get() {
-                "iris"
-            } else {
-                "chrome-edge"
-            })
-        })
+        .border_color(quiet_control_edge)
         .text_color(move || {
             color(if disabled.get() {
                 "control-disabled"
@@ -424,15 +458,25 @@ fn replace_button(
             })
         })
         .hover(move |style| {
-            if primary {
-                style
-                    .bg(|| color("iris"))
-                    .text_color(|| color("on-primary"))
-            } else {
-                style
-                    .bg(|| color("pill-hover"))
-                    .text_color(|| color("accent-foreground"))
-            }
+            style
+                .bg(move || {
+                    color(if disabled.get() {
+                        "paper-subtle"
+                    } else if primary {
+                        "iris"
+                    } else {
+                        "pill-hover"
+                    })
+                })
+                .text_color(move || {
+                    color(if disabled.get() {
+                        "control-disabled"
+                    } else if primary {
+                        "on-primary"
+                    } else {
+                        "accent-foreground"
+                    })
+                })
         })
         .app_class(
             "focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
@@ -474,7 +518,13 @@ fn toggle(
         .h(px(19.0))
         .rounded(px(5.0))
         .border(border_width)
-        .border_color(move || color(if flag.get() { "iris-border" } else { "seam" }))
+        .border_color(move || {
+            if flag.get() && border_width().0 <= 1.0 {
+                color("iris-border")
+            } else {
+                quiet_control_edge()
+            }
+        })
         .selected(move || flag.get())
         .disabled(move || which == Toggle::Selection && !flag.get() && !available.get())
         .accessibility_hint(if which == Toggle::Selection {
@@ -484,7 +534,7 @@ fn toggle(
         })
         .bg(move || {
             if flag.get() {
-                color("pill-active")
+                color("selected-bg")
             } else {
                 AdaptiveColor::TRANSPARENT
             }

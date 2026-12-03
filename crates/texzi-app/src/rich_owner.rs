@@ -1,7 +1,7 @@
 //! UI-thread dispatcher: rich states are projections, never a second history.
 mod find;
 use crate::{
-    editor_owner::NativeView,
+    editor_owner::{CursorFeedback, NativeView},
     rich_projection::{FrontmatterField, Projection, manager},
 };
 pub(crate) use find::RenderedText;
@@ -267,6 +267,7 @@ impl RichOwner {
         if edits.is_empty() && old.doc() != next.doc() {
             return Err("该结构变更不能映射到原文，已保留原状态".into());
         }
+        let mut refresh_mapped_cursor = false;
         if !edits.is_empty() {
             if !selection_matches(&p, &old, &current.selections) {
                 return Err("当前选区尚未同步到原文，请切到源码编辑；原文未变".into());
@@ -420,8 +421,15 @@ impl RichOwner {
                 },
             )?;
             self.epoch.set(selected.view_epoch);
+        } else {
+            // A rich boundary can change without moving the mapped source
+            // selection. Publish the visible selection after the session commit.
+            refresh_mapped_cursor = old.selection() != next.selection();
         }
         session.commit(next, &applied);
+        if refresh_mapped_cursor {
+            self.native.notify_cursor_selection();
+        }
         self.status.set(String::new());
         Ok(())
     }
@@ -760,6 +768,28 @@ impl ModeGate {
     }
     pub(crate) fn rich_cursor_status(&self) -> Option<String> {
         self.rich.cursor_status()
+    }
+    pub(crate) fn rich_cursor_feedback(&self) -> Option<CursorFeedback> {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        owner.revision.get();
+        let state = owner.session.state();
+        let selected = state
+            .selection()
+            .ranges()
+            .iter()
+            .filter(|range| range.from.pos < range.to.pos)
+            .map(|range| {
+                state
+                    .doc()
+                    .text_between(range.from.pos, range.to.pos, Some("\n"), None)
+                    .graphemes(true)
+                    .count()
+            })
+            .sum();
+        self.rich.cursor_feedback(Some(selected))
     }
     pub(crate) fn visible_text_root(
         &self,

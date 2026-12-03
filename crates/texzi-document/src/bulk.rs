@@ -57,6 +57,12 @@ pub struct PreparedBulk {
     pub(crate) cancelled: Arc<AtomicBool>,
     pub(crate) change: Option<PreparedChange>,
 }
+impl PreparedBulk {
+    /// Whether the preparation changes the original serialization.
+    pub fn has_changes(&self) -> bool {
+        self.change.is_some()
+    }
+}
 pub(crate) struct PreparedChange {
     pub(crate) body: Arc<Body>,
     pub(crate) roots: HistoryRoots,

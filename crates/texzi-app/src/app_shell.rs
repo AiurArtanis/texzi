@@ -14,6 +14,7 @@ mod splitter;
 mod spotlight_tests;
 mod table_hud;
 mod title_menu;
+mod toolbox;
 mod zen_count;
 use crate::editor_owner::SaveError;
 use crate::native_menu::{MenuGroup, SHELL_SHORTCUTS};
@@ -566,6 +567,7 @@ struct Shell {
     root: Signal<Option<PathBuf>>,
     failed_root: Signal<Option<WorkspaceIssue>>,
     sidebar: Signal<bool>,
+    toolbox_open: Signal<bool>,
     sidebar_width: Signal<f32>,
     compact_drawer: Signal<bool>,
     sidebar_drag_start: Signal<f32>,
@@ -875,6 +877,7 @@ impl Shell {
             root: signal(None),
             failed_root: signal(None),
             sidebar: signal(true),
+            toolbox_open: signal(false),
             sidebar_width: signal(metric("sidebar")),
             compact_drawer: signal(false),
             sidebar_drag_start: signal(232.0),
@@ -1043,6 +1046,7 @@ impl Shell {
                 Rc::new(move |id| run.run(id)),
                 |id| menus.blocked(id),
                 menus.chord.get(),
+                menus.zen.get(),
             );
         });
         bind_chords(s.clone());
@@ -1182,6 +1186,11 @@ impl Shell {
     }
 
     fn toggle_files(self: &Rc<Self>) {
+        if self.toolbox_open.get_untracked() {
+            self.toolbox_open.set(false);
+            self.drawer().set(true);
+            return;
+        }
         if self.panel.get() == "folder" {
             self.close_panel();
             self.drawer().set(true);
@@ -1191,6 +1200,10 @@ impl Shell {
         } else {
             self.run("texzi.sidebar.toggle");
         }
+    }
+
+    fn toolbox_visible(&self) -> bool {
+        self.toolbox_open.get() && !self.zen.get() && !self.settings_active()
     }
 
     fn show_title_menu(self: &Rc<Self>, group: Option<MenuGroup>) {
@@ -1209,8 +1222,10 @@ impl Shell {
         let blocked = |id: &str| self.blocked(id);
         let pending = self.chord.get();
         let mut entries = match group {
-            Some(group) => crate::native_menu::entries(group.commands(), &run, &blocked, pending),
-            None => crate::native_menu::groups(&run, &blocked, pending),
+            Some(group) => {
+                crate::native_menu::entries(group, &run, &blocked, pending, self.zen.get())
+            }
+            None => crate::native_menu::groups(&run, &blocked, pending, self.zen.get()),
         };
         if group.is_none() && self.compact_menu() {
             use nsh_core::element::desktop::MenuItem;
@@ -2474,6 +2489,8 @@ impl Shell {
         } else if !self.panel.get().is_empty() {
             self.zen_exit.escape(None, true);
             self.close_panel();
+        } else if self.toolbox_visible() {
+            self.dismiss_toolbox();
         } else {
             let stamp = self.zen.get().then(|| self.zen_stamp()).flatten();
             match self.zen_exit.escape(stamp, false) {
@@ -2666,7 +2683,7 @@ impl Shell {
             return;
         }
         match id {
-            "texzi.find.inFolder"=>{self.drawer().set(true); self.panel.set("folder".into());},
+            "texzi.find.inFolder"=>{self.toolbox_open.set(false); self.drawer().set(true); self.panel.set("folder".into());},
             "texzi.file.new"=>self.add_blank(),"texzi.file.open"=>self.pick(false),"texzi.folder.open"=>self.pick(true),
             "texzi.file.save" => self.save(false,false),
             "texzi.file.saveAs" => self.save(false,true),
@@ -2679,7 +2696,7 @@ impl Shell {
             "texzi.group.joinAll"=>{self.leave_second_group();self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());},
             "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
-            "texzi.sidebar.toggle"=>self.drawer().update(|v|*v=!*v),"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前源码视图：自动换行已开启"}else{"当前源码视图：自动换行已关闭"}.into());},
+            "texzi.sidebar.toggle"=>if self.toolbox_visible(){self.dismiss_toolbox()}else{self.drawer().update(|v|*v=!*v)},"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前源码视图：自动换行已开启"}else{"当前源码视图：自动换行已关闭"}.into());},
             "texzi.view.toggleZen"=>self.set_zen(!self.zen.get()),
             "texzi.view.exitZen"=>self.set_zen(false),
             "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
@@ -2697,7 +2714,7 @@ impl Shell {
             "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get())=>find_panel::select_all(self),
             "texzi.find.selectAllMatches"=>find_panel::select_all(self),
             "texzi.appearance.light"=>self.set_theme("light"),"texzi.appearance.dark"=>self.set_theme("dark"),
-            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。编辑菜单提供查找和替换，外观菜单提供侧栏、自动换行和主题。\nCtrl+K 或 Ctrl+P 打开统一搜索，Ctrl+E 搜索文件，Ctrl+Shift+P 搜索命令。Ctrl+, 定位外观主题设置。Ctrl+K 打开后，空查询框可接 Ctrl+Z 进入 Zen；连按两次 Esc 退出。\n文内查找：Ctrl+F 打开、F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用源码。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换源码和富文本。"),
+            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑、查找和替换。外观菜单提供侧栏、自动换行和主题，模式菜单可切换专注模式。\nCtrl+K 或 Ctrl+P 打开统一搜索，Ctrl+E 搜索文件，Ctrl+Shift+P 搜索命令。Ctrl+, 定位外观主题设置。Ctrl+K 打开后，空查询框可接 Ctrl+Z 进入 Zen；连按两次 Esc 退出。\n文内查找：Ctrl+F 打开、F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用源码。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换源码和富文本。"),
             "texzi.help.about"=>self.explain("关于 texzi","texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。"),
             _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
         }
@@ -4103,6 +4120,8 @@ fn title_icon() -> impl IntoElement {
 fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
     let files = s.clone();
     let search = s.clone();
+    let toolbox = s.clone();
+    let toolbox_selection = s.clone();
     let settings = s.clone();
     let settings_selected = s.settings_tab;
     view()
@@ -4115,9 +4134,15 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
         .child(activity_icon(
             FILES_ICON,
             "资源管理器",
+            34.0,
             {
                 let s = s.clone();
-                move || !s.settings_active() && s.drawer().get() && s.panel.get() != "folder"
+                move || {
+                    !s.settings_active()
+                        && s.drawer().get()
+                        && s.panel.get() != "folder"
+                        && !s.toolbox_visible()
+                }
             },
             move || files.toggle_files(),
         ))
@@ -4132,14 +4157,23 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
             activity_icon(
                 SEARCH_ICON,
                 label,
+                34.0,
                 move || panel.get() == "folder",
                 move || search.run("texzi.find.inFolder"),
             )
         }))
+        .child(activity_icon(
+            TOOLBOX_ICON,
+            "文字工具箱",
+            32.0,
+            move || toolbox_selection.toolbox_visible(),
+            move || toolbox.toggle_toolbox(),
+        ))
         .child(view().flex_1().min_h(px(0.0)))
         .child(activity_icon(
             SETTINGS_ICON,
             "设置",
+            34.0,
             move || settings_selected.get() == SettingsTab::Active,
             move || settings.show_settings(),
         ))
@@ -4148,6 +4182,7 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
 fn activity_icon(
     path: &'static str,
     label: &'static str,
+    target_size: f32,
     selected: impl Fn() -> bool + Clone + 'static,
     activate: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -4160,7 +4195,7 @@ fn activity_icon(
         .items_center()
         .justify_center()
         .child(
-            icon_button(path, label, 34.0, metric("railIcon"))
+            icon_button(path, label, target_size, metric("railIcon"))
                 .bg(move || {
                     if surface() {
                         selected_surface()
@@ -4194,6 +4229,7 @@ const FOLDER_ICON: &str = "M3 6h7l2 3h9v10H3z";
 const SPLIT_ICON: &str = "M3 5h18v14H3zM12 5v14";
 const FILES_ICON: &str = "M7 5V3h8l4 4v12h-2M15 3v5h4M5 7h10v14H5z";
 const SEARCH_ICON: &str = "M15.5 15.5L21 21M17.5 10.5a7 7 0 1 1-14 0 7 7 0 0 1 14 0";
+const TOOLBOX_ICON: &str = "M3 8h18v12H3zM8 8V4h8v4M3 13h18M10 12v3h4v-3";
 const SETTINGS_ICON: &str = "M10 3h4l.5 2.5 2 .9 2.2-1.3 2.2 2.2-1.3 2.2.9 2L23 12l-2.5.5-.9 2 1.3 2.2-2.2 2.2-2.2-1.3-2 .9L14 21h-4l-.5-2.5-2-.9-2.2 1.3-2.2-2.2 1.3-2.2-.9-2L1 12l2.5-.5.9-2-1.3-2.2 2.2-2.2 2.2 1.3 2-.9L10 3zM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0";
 const CLOSE_ICON: &str = "M6 6l12 12M18 6L6 18";
 const FORMAT_ICON: &str = "M3 18l5-12 5 12M5 14h6M16 8h5M16 12h5M16 16h5";
@@ -4246,6 +4282,7 @@ fn icon_button(
 
 fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     let close = s.clone();
+    let header = s.clone();
     let sidebar_root = s.root;
     let panel = s.panel;
     let width = s.sidebar_width;
@@ -4296,6 +4333,8 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                             } else {
                                 "当前文件搜索"
                             }
+                        } else if header.toolbox_visible() {
+                            "文字工具箱"
                         } else {
                             "资源管理器"
                         }
@@ -4307,13 +4346,16 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                 .child(dynamic(move || {
                     let searching_folder = panel.get() == "folder";
                     let close = close.clone();
-                    (compact || searching_folder).then(|| {
+                    let toolbox = close.toolbox_visible();
+                    (compact || searching_folder || toolbox).then(|| {
                         let label = if searching_folder {
                             if sidebar_root.with(Option::is_some) {
                                 "关闭文件夹搜索"
                             } else {
                                 "关闭当前文件搜索"
                             }
+                        } else if toolbox {
+                            "关闭文字工具箱"
                         } else {
                             "关闭资源管理器"
                         };
@@ -4336,6 +4378,8 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                                 move |_: &()| {
                                     if searching_folder {
                                         close.close_panel();
+                                    } else if toolbox {
+                                        close.dismiss_toolbox();
                                     } else {
                                         close.compact_drawer.set(false);
                                         close.restore_editor_focus();
@@ -4348,6 +4392,8 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
         .child(dynamic(move || {
             if panel.get() == "folder" {
                 folder_search_panel(s.clone()).into_element()
+            } else if s.toolbox_visible() {
+                toolbox::panel(s.clone())
             } else {
                 view()
                     .flex_1()
@@ -4725,6 +4771,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         move || {
                             !s.compact_menu()
                                 && (nav_panel.get() == "folder"
+                                    || s.toolbox_visible()
                                     || (s.sidebar.get() && !zen.get() && !s.settings_active()))
                         }
                     },
@@ -4820,6 +4867,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         move || {
                             shell.compact_menu()
                                 && (nav_panel.get() == "folder"
+                                    || shell.toolbox_visible()
                                     || (shell.compact_drawer.get()
                                         && !zen.get()
                                         && !shell.settings_active()))
@@ -5055,9 +5103,9 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
             }
             let rich = doc.displayed_rich();
             let position = if rich {
-                doc.gate.rich_cursor_status()
+                doc.gate.rich_cursor_feedback()
             } else {
-                doc.source.cursor_status()
+                doc.source.cursor_feedback(None)
             };
             let (encoding, newline) = doc.source.file_status()?;
             let language = if rich {
@@ -5076,7 +5124,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .min_w(px(0.0))
-                .gap(px(12.0));
+                .gap(px(if compact { 4.0 } else { 12.0 }));
             if let Some(position) = position {
                 fields = fields.child(goto_line::status_button(shell.clone(), position));
             }
@@ -5108,7 +5156,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
             }
             let ending = line_endings::status_button(shell.clone(), newline);
             if compact {
-                return Some(fields.child(ending).into_element());
+                return Some(fields.flex_shrink_0().child(ending).into_element());
             }
             Some(
                 fields
@@ -5617,6 +5665,47 @@ impl QuickScope {
     }
 }
 
+// Reserve the old insets so focus, hover, and selection can change the
+// painted edge without moving controls inside a narrow panel.
+fn quiet_control_edge() -> AdaptiveColor {
+    if border_width().0 > 1.0 {
+        color("ink-2")
+    } else {
+        AdaptiveColor::TRANSPARENT
+    }
+}
+
+fn quiet_divider_color() -> AdaptiveColor {
+    if border_width().0 > 1.0 {
+        color("ink-2")
+    } else {
+        nsh_core::element::tokens()
+            .color("divider-hairline")
+            .unwrap_or_else(|| color("seam"))
+    }
+}
+
+fn recessed_surface() -> AdaptiveColor {
+    if border_width().0 > 1.0 {
+        color("paper-subtle")
+    } else {
+        nsh_core::element::tokens()
+            .color("surface-recessed")
+            .unwrap_or_else(|| color("paper-subtle"))
+    }
+}
+
+fn invalid_search_pattern(message: &str) -> bool {
+    // RegexError::Syntax is presented in the existing search-status text.
+    message.starts_with("正则表达式在字节 ")
+}
+
+fn spotlight_shortcut_cap(label: impl Into<SharedString>, spotlight: bool) -> View {
+    shortcut_cap(label).when(spotlight, |cap| {
+        cap.border_color(quiet_control_edge).bg(recessed_surface)
+    })
+}
+
 fn spotlight_scopes(
     active: Signal<QuickScope>,
     command: nsh_core::element::ComponentRef<nsh_base::Command>,
@@ -5629,7 +5718,7 @@ fn spotlight_scopes(
         .pt(px(4.0))
         .pb(px(6.0))
         .border_b(border_width)
-        .border_color(divider)
+        .border_color(quiet_divider_color)
         .gap(px(4.0))
         .children(
             [
@@ -5645,16 +5734,10 @@ fn spotlight_scopes(
                     .px(px(10.0))
                     .rounded_full()
                     .border(border_width)
-                    .border_color(move || {
-                        if active.get() == scope {
-                            color("iris-border")
-                        } else {
-                            rgba(0).into()
-                        }
-                    })
+                    .border_color(quiet_control_edge)
                     .bg(move || {
                         if active.get() == scope {
-                            selected_surface()
+                            current_color("pill-active")
                         } else {
                             rgba(0).into()
                         }
@@ -5867,19 +5950,22 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                 .search_class("h-8 flex-1 min-w-0")
                 .search_bar_class(INPUT_FOCUS_WITHIN)
                 .search_bar_style(move |s| {
-                    s.h(px(44.0))
+                    let s = s.h(px(44.0))
                         .flex_row()
                         .items_center()
                         .px(px(if compact { 2.0 } else { 12.0 }))
                         .gap(px(8.0))
-                        .rounded(px(12.0))
-                        .border_b(border_width)
-                        .border_color(divider)
+                        .rounded(px(12.0));
+                    if spotlight {
+                        s
+                    } else {
+                        s.border_b(border_width).border_color(divider)
+                    }
                 })
                 .when(!compact, |command| {
                     command
                         .search_prefix(view().text_color(|| color("iris")).child(shell_glyph(SEARCH_ICON, 16.0)))
-                        .search_suffix(shortcut_cap("Esc"))
+                        .search_suffix(spotlight_shortcut_cap("Esc", spotlight))
                 })
                 .when(spotlight, |panel| panel.after_search(spotlight_scopes(scope, command, chord)))
                 .search_accessibility_label(match mode {
@@ -5888,7 +5974,11 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                     _ => "搜索命令",
                 })
                 .list_class("max-h-64")
-                .item_class("focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)")
+                .item_class(if spotlight {
+                    "border-l-2 border-l-transparent focus:border-l-primary focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)"
+                } else {
+                    "focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)"
+                })
                 .item_style(|s| s.mx(px(6.0)).px(px(8.0)).py(px(6.0)).rounded(px(8.0)))
                 .group_style(|s| s.px(px(12.0)).py(px(4.0)).text_size(px(font_size("meta")))
                     .font_weight(FontWeight::SEMIBOLD).text_color(description))
@@ -5906,7 +5996,7 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                     };
                     let caps = entry.shortcut.as_ref().map(|keys| {
                         keys.split(" / ").take(3)
-                            .map(|key| shortcut_cap(key.to_owned()))
+                            .map(|key| spotlight_shortcut_cap(key.to_owned(), spotlight))
                             .collect::<Vec<_>>()
                     }).unwrap_or_default();
                     let label = entry.label.clone();
@@ -5989,7 +6079,9 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                 .px(px(12.0))
                 .py(px(6.0))
                 .border_t(border_width)
-                .border_color(divider)
+                .border_color(move || {
+                    if spotlight { quiet_control_edge() } else { color("chrome-edge") }
+                })
                 .child(view().flex_row().flex_wrap().items_center().justify_between().gap(px(4.0))
                     .child(spotlight.then(|| {
                         text(move || result_count.get().map_or_else(String::new, |count| {
@@ -6067,18 +6159,6 @@ fn scan_detail_button(label: &'static str, expanded: Signal<bool>) -> impl IntoE
             .text_size(px(font_size("meta"))),
         )
         .on_press(move |_: &()| expanded.update(|open| *open = !*open))
-}
-
-fn folder_search_button(label: &'static str) -> nsh_base::ButtonElement {
-    center_action(nsh_base::button())
-        .h(px(22.0))
-        .px(px(7.0))
-        .rounded(px(6.0))
-        .border(border_width)
-        .border_color(divider)
-        .bg(|| color("paper"))
-        .app_class(CONTROL_STATES)
-        .child(text(label).text_size(px(font_size("meta"))))
 }
 
 fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {

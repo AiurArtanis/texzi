@@ -79,6 +79,7 @@ mod table_controls_tests;
 mod table_navigation;
 #[cfg(all(test, windows))]
 mod table_navigation_tests;
+mod text_transforms;
 
 #[cfg(windows)]
 mod app {

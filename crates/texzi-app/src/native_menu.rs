@@ -37,29 +37,48 @@ pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
 ];
 pub(super) const MENU_KEY: &str = "f10";
 
+pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
+    ("撤销与重做", &["texzi.edit.undo", "texzi.edit.redo"]),
+    (
+        "剪贴板与选区",
+        &[
+            "texzi.edit.cut",
+            "texzi.edit.copy",
+            "texzi.edit.paste",
+            "texzi.edit.selectAll",
+        ],
+    ),
+    (
+        "文内查找替换",
+        &["texzi.find.open", "texzi.find.replaceOpen"],
+    ),
+];
+pub(super) const ZEN_COMMAND: &str = "texzi.view.toggleZen";
+pub(super) const PLANNED_MODES: &[&str] = &["打字机模式", "聚光灯模式", "安静模式"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuGroup {
     File,
-    Edit,
     Appearance,
+    Mode,
 }
 
 impl MenuGroup {
-    pub(super) const ALL: [Self; 3] = [Self::File, Self::Edit, Self::Appearance];
+    pub(super) const ALL: [Self; 3] = [Self::File, Self::Appearance, Self::Mode];
 
     pub(super) fn shortcut(self) -> &'static str {
         match self {
             Self::File => "alt+f",
-            Self::Edit => "alt+e",
             Self::Appearance => "alt+v",
+            Self::Mode => "alt+m",
         }
     }
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::File => "文件(&F)",
-            Self::Edit => "编辑(&E)",
             Self::Appearance => "外观(&V)",
+            Self::Mode => "模式(&M)",
         }
     }
 
@@ -78,18 +97,6 @@ impl MenuGroup {
                 "texzi.file.saveAs",
                 "texzi.tab.close",
             ],
-            Self::Edit => &[
-                "texzi.edit.undo",
-                "texzi.edit.redo",
-                "",
-                "texzi.edit.cut",
-                "texzi.edit.copy",
-                "texzi.edit.paste",
-                "texzi.edit.selectAll",
-                "",
-                "texzi.find.open",
-                "texzi.find.replaceOpen",
-            ],
             Self::Appearance => &[
                 "texzi.sidebar.toggle",
                 "texzi.editor.toggleWrap",
@@ -97,6 +104,7 @@ impl MenuGroup {
                 "texzi.appearance.light",
                 "texzi.appearance.dark",
             ],
+            Self::Mode => &[ZEN_COMMAND],
         }
     }
 }
@@ -163,7 +171,10 @@ pub fn commands() -> Vec<Command> {
         let keys: &[&str] = match command.id.as_str() {
             "texzi.navigation.spotlight" => &["Ctrl+K", "Ctrl+P"],
             "texzi.navigation.quickOpen" => &["Ctrl+E"],
-            "texzi.view.toggleZen" => &["Ctrl+K Ctrl+Z"],
+            ZEN_COMMAND => {
+                command.name = "专注模式".into();
+                &["Ctrl+K Ctrl+Z"]
+            }
             "texzi.view.openPagedPreview" => &["Alt+P"],
             "texzi.file.saveAll" | "texzi.folder.close" => &[],
             "texzi.settings.open" => {
@@ -227,41 +238,45 @@ pub fn install(
     run: Rc<dyn Fn(&str)>,
     blocked: impl Fn(&str) -> Option<String>,
     chord_pending: bool,
+    zen_active: bool,
 ) {
-    set_application_menu(groups(&run, &blocked, chord_pending));
+    set_application_menu(groups(&run, &blocked, chord_pending, zen_active));
 }
 
 pub(super) fn groups(
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
     chord_pending: bool,
+    zen_active: bool,
 ) -> Vec<MenuItem> {
     MenuGroup::ALL
         .into_iter()
         .map(|group| {
             MenuItem::submenu(
                 group.label(),
-                entries(group.commands(), run, blocked, chord_pending),
+                entries(group, run, blocked, chord_pending, zen_active),
             )
         })
         .collect()
 }
 
 pub(super) fn entries(
-    ids: &[&str],
+    group: MenuGroup,
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
     chord_pending: bool,
+    zen_active: bool,
 ) -> Vec<MenuItem> {
     let commands = commands();
     let mut entries = Vec::new();
     let mut separator = false;
-    for &id in ids {
+    for &id in group.commands() {
         if id.is_empty() {
             separator = !entries.is_empty();
             continue;
         }
-        if blocked(id).is_some() {
+        let unavailable = blocked(id).is_some();
+        if unavailable && id != ZEN_COMMAND {
             continue;
         }
         if std::mem::take(&mut separator) {
@@ -289,7 +304,17 @@ pub(super) fn entries(
             // that the native single-stroke matcher implements the chord.
             item = item.label(format!("{}\t{chord}", command.name));
         }
+        if id == ZEN_COMMAND {
+            item = item.checked(zen_active).disabled(unavailable);
+        }
         entries.push(item);
+    }
+    if group == MenuGroup::Mode {
+        entries.extend(
+            PLANNED_MODES
+                .iter()
+                .map(|name| MenuItem::new(format!("{name} · 即将上线")).disabled(true)),
+        );
     }
     entries
 }
@@ -340,7 +365,7 @@ mod tests {
     #[test]
     fn every_native_menu_entry_resolves_and_its_accelerator_parses() {
         let commands = commands();
-        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 8, 4]) {
+        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 4, 1]) {
             let items = group.commands().iter().filter(|id| !id.is_empty());
             assert_eq!(items.clone().count(), expected_count, "{}", group.label());
             for id in items {
@@ -395,17 +420,29 @@ mod tests {
         assert_eq!(keys("texzi.view.toggleZen"), ["Ctrl+K Ctrl+Z"]);
         assert!(keys("texzi.file.saveAll").is_empty());
         assert!(keys("texzi.folder.close").is_empty());
-        assert!(
-            MenuGroup::Edit
-                .commands()
-                .contains(&"texzi.find.replaceOpen")
+        assert_eq!(
+            TOOLBOX_GROUPS
+                .iter()
+                .flat_map(|(_, ids)| ids.iter().copied())
+                .collect::<Vec<_>>(),
+            [
+                "texzi.edit.undo",
+                "texzi.edit.redo",
+                "texzi.edit.cut",
+                "texzi.edit.copy",
+                "texzi.edit.paste",
+                "texzi.edit.selectAll",
+                "texzi.find.open",
+                "texzi.find.replaceOpen",
+            ]
         );
+        assert!(PLANNED_MODES.iter().all(|name| {
+            commands
+                .iter()
+                .all(|command| command.name.as_str() != *name)
+        }));
         assert!(SHELL_SHORTCUTS.contains(&("mod+h", "texzi.find.replaceOpen")));
-        for id in [
-            "texzi.file.saveAll",
-            "texzi.view.toggleZen",
-            "texzi.help.guide",
-        ] {
+        for id in ["texzi.file.saveAll", "texzi.help.guide"] {
             assert!(commands.iter().any(|command| command.id == id));
             assert!(
                 MenuGroup::ALL
@@ -416,7 +453,8 @@ mod tests {
         let strokes = application_shortcuts();
         for (key, expected) in [
             ("alt+f", true),
-            ("alt+e", true),
+            ("alt+e", false),
+            ("alt+m", true),
             ("alt+v", true),
             ("alt+s", false),
             ("alt+g", false),
