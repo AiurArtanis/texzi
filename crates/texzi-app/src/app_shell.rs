@@ -4748,7 +4748,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         }
     });
     let panels = s.clone();
-    let language = s.clone();
     let quick = s.clone();
     let status_shell = s.clone();
     let zen_footer = s.clone();
@@ -4986,7 +4985,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     )
             },
         ))
-        .child(language_picker::panel(language))
         .child(dynamic(move || {
             let mode = quick.panel.get();
             if !is_quick_panel(&mode) {
