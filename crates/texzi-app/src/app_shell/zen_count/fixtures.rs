@@ -58,6 +58,8 @@ struct Screen {
     spotlight: Option<NodeId>,
     footer: Option<(NodeId, String)>,
     controls: HashMap<String, NodeId>,
+    focus: Vec<NodeId>,
+    input_updates: HashMap<NodeId, String>,
     published: Vec<String>,
 }
 
@@ -78,13 +80,22 @@ impl Screen {
                             if let Some(label) = props.accessibility.label
                                 && matches!(
                                     label.as_ref(),
-                                    "退出 Zen" | "格式命令" | "切换到纯文本"
+                                    "退出 Zen"
+                                        | "格式命令"
+                                        | "切换到纯文本"
+                                        | "查找文字"
+                                        | "替换为"
+                                        | "关闭文内查找"
                                 )
                             {
                                 self.controls.insert(label.to_string(), id);
                             }
                         }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::Command {
+                            id,
+                            command: Command::Focus,
+                        } => self.focus.push(id),
                         MountItem::Command {
                             id: ROOT_ID,
                             command: Command::Desktop(command),
@@ -99,6 +110,9 @@ impl Screen {
                         }
                         MountItem::Input { id, config } if config.multiline => {
                             self.editor = Some(id)
+                        }
+                        MountItem::InputValue { id, text, .. } => {
+                            self.input_updates.insert(id, text);
                         }
                         MountItem::Text { id, text, .. } => {
                             let value = text.text.as_str();
@@ -116,6 +130,7 @@ impl Screen {
                                 self.footer = None;
                             }
                             self.controls.retain(|_, node| *node != id);
+                            self.input_updates.remove(&id);
                         }
                         _ => {}
                     }
@@ -162,6 +177,17 @@ impl Screen {
             core.measure(target).is_none(),
             "Zen dismisses the search layer"
         );
+    }
+
+    fn focus_input(&mut self, core: &mut Core<ApproxTextEngine>, id: NodeId) {
+        core.set_states(id, nsh_core::tailwind::state::FOCUSED);
+        core.component_event(id, EventKind::Focus, &EventPayload::None);
+        self.pump(core);
+    }
+
+    fn display_frame(&mut self, core: &mut Core<ApproxTextEngine>) {
+        core.run_frame(Instant::now());
+        self.pump(core);
     }
 
     fn wait_for(&mut self, core: &mut Core<ApproxTextEngine>, value: &str) {
@@ -363,4 +389,122 @@ fn zen_footer_tracks_committed_text_undo_latest_revision_and_visible_rich_link()
     assert_eq!(after_exit.revision, before_exit.revision);
     assert_eq!(after_exit.rope.to_string(), "一二三四");
     assert_eq!(after_exit.selections, before_exit.selections);
+}
+
+#[test]
+fn zen_keeps_mounted_find_and_replace_inputs_focused() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    for (hotkey, label) in [("ctrl+f", "查找文字"), ("ctrl+h", "替换为")] {
+        let (mut core, mut screen, _) =
+            mount_counting_workbench(&runtime, Size::new(px(960.0), px(640.0)));
+        screen.key(&mut core, hotkey);
+        let field = screen.controls[label];
+        screen.focus_input(&mut core, field);
+        let content = "当前搜索";
+        core.input_changed(field, content, 1);
+        assert!(core.component_event(
+            field,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: content.into(),
+                count: 1
+            },
+        ));
+        screen.display_frame(&mut core);
+        screen.input_updates.remove(&field);
+        for enter in [true, false] {
+            screen.focus.clear();
+            screen.toggle_zen(&mut core);
+            screen.display_frame(&mut core);
+            assert_eq!(screen.footer.is_some(), enter);
+            assert_eq!(
+                screen.controls.get(label),
+                Some(&field),
+                "{label} stays mounted"
+            );
+            assert!(core.measure(field).is_some());
+            assert!(
+                screen
+                    .input_updates
+                    .get(&field)
+                    .is_none_or(|text| text == content)
+            );
+            assert!(
+                screen.focus.is_empty(),
+                "Zen redirected focus from {label}: {:?}",
+                screen.focus
+            );
+        }
+    }
+}
+
+#[test]
+fn zen_leaves_a_find_panel_opened_during_zen_and_respects_new_focus_intent() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let (mut core, mut screen, probe) =
+        mount_counting_workbench(&runtime, Size::new(px(960.0), px(640.0)));
+    screen.key(&mut core, "ctrl+\\");
+    assert!(probe.second.get());
+
+    screen.toggle_zen(&mut core);
+    screen.key(&mut core, "ctrl+f");
+    let query = screen.controls["查找文字"];
+    screen.focus_input(&mut core, query);
+    screen.focus.clear();
+    screen.display_frame(&mut core);
+    assert!(
+        screen.focus.is_empty(),
+        "opening find superseded deferred body focus"
+    );
+
+    screen.toggle_zen(&mut core);
+    screen.display_frame(&mut core);
+    assert_eq!(screen.controls.get("查找文字"), Some(&query));
+    assert!(screen.focus.is_empty());
+    assert!(probe.second.get());
+
+    // The open panel can also coexist with an active editor caret.
+    core.set_states(query, 0);
+    core.component_event(query, EventKind::Blur, &EventPayload::None);
+    let editor = screen.editor.unwrap();
+    screen.focus_input(&mut core, editor);
+    screen.focus.clear();
+    screen.toggle_zen(&mut core);
+    screen.display_frame(&mut core);
+    assert_eq!(screen.controls.get("查找文字"), Some(&query));
+    assert!(
+        screen.focus.is_empty(),
+        "Zen did not redirect the existing editor focus"
+    );
+
+    screen.toggle_zen(&mut core);
+    screen.key(&mut core, "ctrl+1");
+    screen.focus.clear();
+    screen.display_frame(&mut core);
+    assert!(!probe.second.get());
+    assert!(!screen.controls.contains_key("查找文字"));
+    assert!(
+        screen.focus.is_empty(),
+        "Zen did not refocus after switching groups"
+    );
+
+    screen.toggle_zen(&mut core);
+    screen.key(&mut core, "ctrl+f");
+    let dismissed = screen.controls["查找文字"];
+    screen.focus_input(&mut core, dismissed);
+    screen.toggle_zen(&mut core);
+    let close = screen.controls["关闭文内查找"];
+    assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
+    screen.display_frame(&mut core);
+    assert!(core.measure(dismissed).is_none());
+    assert!(
+        !screen.focus.contains(&dismissed),
+        "Zen did not reopen a dismissed search input"
+    );
 }

@@ -151,7 +151,10 @@ impl Shell {
     }
 
     fn apply_zen_view(self: &Rc<Self>, enter: bool) {
-        if enter && !self.panel.get_untracked().is_empty() {
+        // The in-document panel is mounted under the editor and survives a
+        // Zen layout change. Leave focus with its current owner.
+        let keep_find = find_panel::owns_open_panel(self);
+        if enter && !keep_find && !self.panel.get_untracked().is_empty() {
             self.close_panel();
         }
         self.zen_exit.reset();
@@ -159,9 +162,18 @@ impl Shell {
         if self.notice.get_untracked() == ESC_HINT {
             self.notice.set(String::new());
         }
-        if self.window.state().is_none_or(|state| state.focused) {
+        let refocus = (!keep_find
+            && !self.modal.get()
+            && self.window.state().is_none_or(|state| state.focused))
+        .then(|| {
             self.focus_active_page();
-        }
+            (
+                self.current(),
+                self.second_active.get(),
+                self.panel.get(),
+                self.goto_line.focus_epoch(),
+            )
+        });
         let queued = self.zen_window.queued_toggle.replace(false);
         let scrolls = if enter {
             Vec::new()
@@ -175,7 +187,15 @@ impl Shell {
                 let Some(shell) = shell.upgrade() else {
                     return;
                 };
-                if shell.window.state().is_none_or(|state| state.focused) {
+                if let Some((doc, second, panel, focus_epoch)) = refocus
+                    && shell.zen.get() == enter
+                    && !shell.modal.get()
+                    && shell.panel.get() == panel
+                    && shell.second_active.get() == second
+                    && shell.current().as_ref().map(Rc::as_ptr) == doc.as_ref().map(Rc::as_ptr)
+                    && shell.goto_line.focus_epoch() == focus_epoch
+                    && shell.window.state().is_none_or(|state| state.focused)
+                {
                     shell.focus_active_page();
                 }
                 if !shell.zen.get() {

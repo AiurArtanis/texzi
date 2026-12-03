@@ -259,6 +259,10 @@ impl State {
 pub(super) fn is_open(mode: &str) -> bool {
     matches!(mode, "find" | "replace")
 }
+pub(super) fn owns_open_panel(s: &Shell) -> bool {
+    is_open(&s.panel.get()) && s.current().is_some_and(|doc| bound(s, &doc))
+}
+
 fn bound(s: &Shell, doc: &Rc<Document>) -> bool {
     s.current().is_some_and(|current| Rc::ptr_eq(&current, doc))
         && s.find_panel
