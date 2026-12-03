@@ -1,4 +1,7 @@
 //! Verified local rewrites. Every candidate must reparse to the requested tree.
+#[cfg(test)]
+mod cross_mark_tests;
+
 use super::{Block, Projection, SourceEdit};
 use nsh_base::rich_editor::{
     model::{Mark, Node},
@@ -204,9 +207,72 @@ struct Verify<'a> {
     next: &'a Node,
 }
 
+/// Remove the syntax of fully selected inline nodes along with their text.
+/// Delimiters of partially selected nodes and their destinations remain verbatim.
+fn include_selected_wrappers(source: &str, runs: &mut Vec<Range<usize>>) -> Result<(), String> {
+    use markdown::mdast;
+
+    fn visit(
+        node: &mdast::Node,
+        selected: &Range<usize>,
+        visible: &[Range<usize>],
+        out: &mut Vec<Range<usize>>,
+    ) {
+        let Some(p) = node.position() else { return };
+        let span = p.start.offset..p.end.offset;
+        if span.end <= selected.start || span.start >= selected.end {
+            return;
+        }
+        if selected.start <= span.start
+            && span.end <= selected.end
+            && matches!(
+                node,
+                mdast::Node::Strong(_)
+                    | mdast::Node::Emphasis(_)
+                    | mdast::Node::Delete(_)
+                    | mdast::Node::InlineCode(_)
+                    | mdast::Node::Link(_)
+                    | mdast::Node::LinkReference(_)
+            )
+        {
+            // Do not delete a pre-existing invisible link merely because a selection straddles it.
+            let i = visible.partition_point(|r| r.end <= span.start);
+            if visible.get(i).is_some_and(|r| r.start < span.end) {
+                out.push(span);
+                return;
+            }
+        }
+        if let Some(children) = node.children() {
+            for child in children {
+                visit(child, selected, visible, out);
+            }
+        }
+    }
+
+    if runs.len() < 2 {
+        return Ok(());
+    }
+    let selected = runs[0].start..runs.last().unwrap().end;
+    let ast = super::parse_import_gfm(source).map_err(super::message)?;
+    let mut wrappers = Vec::new();
+    visit(&ast, &selected, runs, &mut wrappers);
+    if !wrappers.is_empty() {
+        runs.extend(wrappers);
+        runs.sort_unstable_by_key(|r| r.start);
+        runs.dedup_by(|later, earlier| {
+            if later.start <= earlier.end {
+                earlier.end = earlier.end.max(later.end);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    Ok(())
+}
+
 /// Both endpoints are inside surviving inline leaves with different marks.
-/// Delete only selected text tokens. Keep the intervening Markdown delimiters
-/// and the untouched link destination in the existing document's byte spans.
+/// Preserve their original delimiters while dropping fully selected markup.
 pub(super) fn cross_mark_text(
     p: &Projection,
     next: &Node,
@@ -259,6 +325,7 @@ pub(super) fn cross_mark_text(
         cursor = unit.rich.end;
     }
     if cursor == end && !runs.is_empty() && runs.windows(2).all(|r| r[0].end <= r[1].start) {
+        include_selected_wrappers(&p.source, &mut runs)?;
         let inserted: String = (0..step.slice.content.child_count())
             .filter_map(|i| step.slice.content.child(i).text())
             .collect();
