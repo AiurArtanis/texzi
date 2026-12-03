@@ -1,4 +1,7 @@
 //! Runs the mounted Windows keymap and input sink against the real Store.
+#[path = "rich_edit_fidelity_tests/mapped_edits.rs"]
+mod mapped_edits;
+
 use super::*;
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, PasteEvent, PayloadValue,

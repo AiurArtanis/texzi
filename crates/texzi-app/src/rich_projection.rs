@@ -1728,6 +1728,20 @@ fn fenced_content_start(b: &Block, text: &str, source: &str) -> Option<usize> {
     let at = raw.find('\n')? + 1;
     (raw.get(at..at + text.len()) == Some(text)).then_some(at)
 }
+fn top_level_fence_indent(source: &str, marker: usize) -> usize {
+    let Some((before, after)) = source.split_at_checked(marker) else {
+        return 0;
+    };
+    if !after.starts_with("```") && !after.starts_with("~~~") {
+        return 0;
+    }
+    let indent = before.rsplit('\n').next().unwrap_or("");
+    if indent.len() <= 3 && indent.bytes().all(|b| b == b' ') {
+        indent.len()
+    } else {
+        0
+    }
+}
 fn raw_text_start(b: &Block, text: &str, source: &str) -> Option<usize> {
     if let Some(at) = fenced_content_start(b, text, source) {
         return Some(at);
