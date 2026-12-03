@@ -3383,7 +3383,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let focus_shell = rich_focus_shell.clone();
                 let focus_doc = rich_focus_doc.clone();
                 let editing_focus = focus_doc.editing_focus;
-                let pending_mode = focus_doc.pending_mode;
+                let switching_mode = focus_doc.pending_mode.get_untracked().is_some();
                 cleanup(move || {
                     if editing_focus.get_untracked() == Some(true) {
                         editing_focus.set(None);
@@ -3455,7 +3455,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .auto_focus(move || {
                                         settings_tab.get() != SettingsTab::Active
                                             && rich_focus.get() == second
-                                            && pending_mode.get().is_none()
+                                            && !switching_mode
                                     })
                                     .viewport_layer(table.layer(focus))
                                     .on_unhandled_escape(move |_: &()| {
@@ -3481,7 +3481,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let focus_doc = source_focus_doc.clone();
                 let laid_out = focus_doc.source_editor_laid_out;
                 let editing_focus = focus_doc.editing_focus;
-                let pending_mode = focus_doc.pending_mode;
+                let switching_mode = focus_doc.pending_mode.get_untracked().is_some();
                 cleanup(move || {
                     laid_out.set(false);
                     if editing_focus.get_untracked() == Some(false) {
@@ -3533,7 +3533,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .auto_focus(move || {
                         // An automatic mode change transfers focus explicitly
                         // after verifying that the rich view still owned it.
-                        pending_mode.get().is_none()
+                        !switching_mode
                             && settings_tab.get() != SettingsTab::Active
                             && source_focus.get() == second
                     })
@@ -3841,6 +3841,7 @@ fn mode_button(
                 })
                 .on_press(move |_: &()| {
                     if doc.displayed_rich() != rich {
+                        shell.leave_editor_document(Some(doc.id));
                         shell.second_active.set(second);
                         shell.choose_editor_mode(doc.clone(), rich);
                     }
@@ -3895,6 +3896,7 @@ fn mode_button(
                             && disabled.source.disk_len() > large_file::SOURCE_ONLY_BYTES)
                 })
                 .on_press(move |_: &()| {
+                    shell.leave_editor_document(Some(doc.id));
                     shell.second_active.set(second);
                     shell.choose_editor_mode(doc.clone(), !doc.displayed_rich());
                 }),
@@ -4732,6 +4734,8 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let preferences_page = s.clone();
     let settings_tab = s.settings_tab;
     let narrow = signal(false);
+    let stack_settings_categories = signal(false);
+    let settings_size = signal(None::<Size<Points>>);
     let editor_width = signal(None::<Points>);
     let layout = s.clone();
     let compact_menus = stored(layout.compact_menu());
@@ -4744,12 +4748,12 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         {
             title_menu::dismiss(&layout);
         }
-        let categories = if width < metric("settingsStackBelow") {
-            0.0
-        } else {
-            metric("sidebar")
-        };
-        narrow.set(width - categories - metric("rail") < metric("settingsStackBelow"));
+        if settings_tab.get() == SettingsTab::Active {
+            let stacked = width < metric("settingsStackBelow");
+            stack_settings_categories.set(stacked);
+            let categories = if stacked { 0.0 } else { metric("sidebar") };
+            narrow.set(width - categories - metric("rail") < metric("settingsStackBelow"));
+        }
     });
     let panels = s.clone();
     let language = s.clone();
@@ -4854,14 +4858,39 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                 .child(when(
                                     move || settings_tab.get() != SettingsTab::Closed,
                                     move || {
-                                        let compact = preferences_page.clone();
                                         let categories = preferences_page.settings_view.clone();
+                                        // The document layout has different sidebars. Keep the last
+                                        // settings viewport while hidden so it cannot clamp the scroll.
+                                        let retained_size = move || {
+                                            (settings_tab.get() == SettingsTab::Inactive)
+                                                .then(|| settings_size.get())
+                                                .flatten()
+                                        };
                                         view()
                                             .absolute()
                                             .top(px(metric("splitGap")))
                                             .left(px(metric("splitGap")))
                                             .right(px(metric("splitGap")))
                                             .bottom(px(metric("splitGap")))
+                                            .w(move || {
+                                                retained_size()
+                                                    .map_or(Length::from(auto()), |size| {
+                                                        size.width.into()
+                                                    })
+                                            })
+                                            .h(move || {
+                                                retained_size()
+                                                    .map_or(Length::from(auto()), |size| {
+                                                        size.height.into()
+                                                    })
+                                            })
+                                            .on_layout(move |bounds: &Bounds<Points>| {
+                                                if settings_tab.get_untracked()
+                                                    == SettingsTab::Active
+                                                {
+                                                    settings_size.set(Some(bounds.size));
+                                                }
+                                            })
                                             .min_h(px(0.0))
                                             .rounded(px(metric("paperRadius")))
                                             .style_when(
@@ -4872,15 +4901,9 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                             .border_color(shell_divider)
                                             .bg(|| color("paper"))
                                             .overflow_hidden()
-                                            .child(when(
-                                                move || {
-                                                    compact.content_width()
-                                                        < metric("settingsStackBelow")
-                                                },
-                                                move || {
-                                                    settings_view::sidebar(categories.clone(), true)
-                                                },
-                                            ))
+                                            .child(when(stack_settings_categories, move || {
+                                                settings_view::sidebar(categories.clone(), true)
+                                            }))
                                             .child(settings_view::content(
                                                 preferences_page.settings.clone(),
                                                 preferences_page.settings_view.clone(),

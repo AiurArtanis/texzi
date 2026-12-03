@@ -118,6 +118,7 @@ struct Mounted {
     keys: Option<Arc<Keymap>>,
     change_count: u32,
     settings_scroll: Option<NodeId>,
+    scroll_content: HashMap<NodeId, Size<Points>>,
     focus_commands: Vec<NodeId>,
     rich: Option<RichLayout>,
     plain_font: Option<f32>,
@@ -147,6 +148,7 @@ impl Mounted {
             keys: None,
             change_count: 0,
             settings_scroll: None,
+            scroll_content: HashMap::new(),
             focus_commands: Vec::new(),
             rich: None,
             plain_font: None,
@@ -168,6 +170,9 @@ impl Mounted {
                         } => {
                             self.focus_commands.push(id);
                         }
+                        MountItem::ScrollContent { id, size } => {
+                            self.scroll_content.insert(id, size);
+                        }
                         MountItem::ViewProps { id, props } => {
                             if props.test_id.as_deref() == Some("texzi.settings.scroll") {
                                 self.settings_scroll = Some(id);
@@ -178,6 +183,7 @@ impl Mounted {
                         }
                         MountItem::Delete { id } => {
                             self.labels.remove(&id);
+                            self.scroll_content.remove(&id);
                             if self.settings_scroll == Some(id) {
                                 self.settings_scroll = None;
                             }
@@ -421,25 +427,54 @@ fn switching_out_keeps_the_settings_scroller_until_the_tab_is_closed() {
 
 #[test]
 fn returning_to_settings_keeps_the_scroll_position_after_an_appearance_deep_link() {
+    use nsh_core::desktop::{WindowMode, WindowPlacement, WindowState};
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let _runtime = runtime.enter();
-    let mut mounted = Mounted::new(480.0, 1.5);
+    let mut mounted = Mounted::new(760.0, 1.5);
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(760.0), px(440.0)),
+    };
+    let mut window = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+    window.visible = true;
+    window.focused = true;
+    mounted.core.set_environment(Environment {
+        window: bounds.size,
+        window_state: Some(window),
+        pixel_ratio: 1.5,
+        dark: true,
+        os: Os::Windows,
+        ..Default::default()
+    });
+    mounted.core.set_viewport(bounds.size);
+    mounted.pump();
+    mounted.key("ctrl+[");
     mounted.key("ctrl+,");
     mounted.next_display_frame();
     let scroller = mounted.settings_scroll.unwrap();
     let theme = mounted.labeled("主题");
     assert_eq!(mounted.focus_commands.last(), Some(&theme));
+    let content = mounted.scroll_content[&scroller];
+    let visible = mounted.core.measure(scroller).unwrap().frame.size;
+    let bottom = (content.height.0 - visible.height.0).max(0.0);
     mounted
         .core
-        .set_scroll_offset(scroller, point(px(0.0), px(300.0)), 0);
+        .set_scroll_offset(scroller, point(px(0.0), px(bottom)), 0);
     mounted.pump();
     let anchor = mounted.core.measure(theme).unwrap();
     let viewport = mounted.core.measure(scroller).unwrap();
-    assert!(anchor.page.y.0 + anchor.frame.size.height.0 < viewport.page.y.0);
+    assert!(
+        anchor.page.y.0 + anchor.frame.size.height.0 < viewport.page.y.0,
+        "theme should be entirely above the viewport at offset {bottom}; theme {anchor:?}, viewport {viewport:?}"
+    );
 
     mounted.press(&mounted.plain_tab());
+    mounted.next_display_frame();
+    assert_eq!(mounted.scroll_content[&scroller], content);
+    assert_eq!(mounted.core.measure(scroller).unwrap().frame.size, visible);
     mounted.focus_commands.clear();
     mounted.press("设置标签");
     assert_eq!(mounted.settings_scroll, Some(scroller));

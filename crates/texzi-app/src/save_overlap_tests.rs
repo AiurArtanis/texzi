@@ -1101,6 +1101,87 @@ fn mode_controls_keep_focus_autosave_for_a_real_document_leave() {
 }
 
 #[test]
+fn a_mode_button_in_the_other_group_preserves_real_focus_autosave() {
+    let root =
+        std::env::temp_dir().join(format!("texzi-mode-autosave-group-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let first = root.join("left.md");
+    let second = root.join("right.md");
+    std::fs::write(&first, b"left\r\n").unwrap();
+    std::fs::write(&second, b"right\n").unwrap();
+    let right_file = second.clone();
+    let probe = Rc::new(Probe {
+        auto_save: Some((first.clone(), "onFocusChange")),
+        configure: RefCell::new(Some(Box::new(move |shell| {
+            let left = shell.current().unwrap();
+            left.gate.to_source();
+            let old = left.source.snapshot().unwrap();
+            left.source
+                .edit(
+                    old.revision,
+                    old.view_epoch,
+                    vec![(0..0, "!".into())],
+                    old.selections,
+                    nsh_base::editor::ExternalEditKind::Typing,
+                )
+                .unwrap();
+            shell.open_canonical_file(right_file).unwrap();
+            let right = shell.current().unwrap();
+            right.gate.to_source();
+            shell.mount_split(&right, false).unwrap();
+            shell.activate_primary(left.id);
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    let id = |harness: &Harness, wanted: &str| {
+        harness
+            .labels
+            .iter()
+            .find(|(_, name)| name.as_str() == wanted)
+            .map(|(&id, _)| id)
+            .unwrap()
+    };
+    let language = id(&harness, "选择语言模式（当前：Markdown · 纯文本）");
+    assert!(core.component_event(language, EventKind::Press, &EventPayload::None));
+    harness.display_frame(&mut core);
+    let search = id(&harness, "筛选语言模式");
+    core.set_states(search, FOCUSED);
+    core.component_event(search, EventKind::Focus, &EventPayload::None);
+    harness.display_frame(&mut core);
+    assert_eq!(std::fs::read(&first).unwrap(), b"left\r\n");
+    let modes: Vec<_> = harness
+        .labels
+        .iter()
+        .filter(|(_, name)| name.as_str() == "切换到富文本")
+        .filter_map(|(&id, _)| core.measure(id).map(|m| (id, m.page.x.0)))
+        .collect();
+    assert_eq!(modes.len(), 2);
+    let right_mode = modes.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+    core.set_states(search, 0);
+    core.component_event(search, EventKind::Blur, &EventPayload::None);
+    core.set_states(right_mode, FOCUSED);
+    core.component_event(right_mode, EventKind::Focus, &EventPayload::None);
+    harness.display_frame(&mut core);
+    assert!(core.component_event(right_mode, EventKind::Press, &EventPayload::None));
+    let windows = harness.wait_for_save(&mut core, &probe, &first);
+    assert_eq!(
+        windows
+            .iter()
+            .find(|window| window.active)
+            .unwrap()
+            .path
+            .as_ref(),
+        Some(&second)
+    );
+    assert_eq!(std::fs::read(&first).unwrap(), b"!left\r\n");
+    assert_eq!(std::fs::read(&second).unwrap(), b"right\n");
+    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(second).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn delayed_auto_save_survives_other_tabs_and_an_edit_during_publication() {
     let root = std::env::temp_dir().join(format!("texzi-auto-save-overlap-{}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
