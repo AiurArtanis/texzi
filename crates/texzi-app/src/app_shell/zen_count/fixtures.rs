@@ -76,7 +76,10 @@ impl Screen {
                                 self.spotlight = Some(id);
                             }
                             if let Some(label) = props.accessibility.label
-                                && matches!(label.as_ref(), "退出 Zen" | "格式命令" | "切换到源码")
+                                && matches!(
+                                    label.as_ref(),
+                                    "退出 Zen" | "格式命令" | "切换到纯文本"
+                                )
                             {
                                 self.controls.insert(label.to_string(), id);
                             }
@@ -224,7 +227,7 @@ fn zen_rich_footer_keeps_each_action_and_its_focus_ring_inside_the_viewport() {
         screen.wait_for(&mut core, "1 字");
         assert!(probe.rich.get());
 
-        let controls = ["格式命令", "切换到源码", "退出 Zen"].map(|label| {
+        let controls = ["格式命令", "切换到纯文本", "退出 Zen"].map(|label| {
             let id = screen.controls[label];
             let bounds = core.measure(id).expect("mounted footer control");
             assert!(bounds.frame.size.width.0 > 0.0 && bounds.frame.size.height.0 > 0.0);

@@ -1103,16 +1103,6 @@ impl Shell {
             );
         }
         title_menu::bind_group_navigation(s.clone());
-        let source_sidebar = s.clone();
-        effect(move || {
-            if source_sidebar
-                .current()
-                .is_some_and(|d| !d.gate.rich_mode.get())
-            {
-                let s = source_sidebar.clone();
-                on_key("mod+b", move |_| s.run("texzi.sidebar.toggle"));
-            }
-        });
         for index in 1..=8u8 {
             let s = s.clone();
             on_key(&format!("mod+{index}"), move |_| {
@@ -2574,6 +2564,11 @@ impl Shell {
             self.line_endings_target.set(None);
         }
         let previous = owned_editor_panel.then(|| self.current()).flatten();
+        if panel == language_picker::PANEL
+            && let Some(doc) = &previous
+        {
+            doc.auto_save.finish_control_interaction();
+        }
         let second = self.second_active.get();
         self.find_panel.close();
         self.zen_exit.reset();
@@ -3712,9 +3707,14 @@ fn mode_button(
     second: bool,
     labelled: Option<Memo<bool>>,
 ) -> View {
+    let pending = doc.pending_mode;
+    let focus = doc
+        .auto_save
+        .control_focus(move || pending.get_untracked().is_some());
     if let Some(labelled) = labelled {
         let material = shell.clone();
         return view()
+            .element_ref(&focus)
             .test_id("texzi.editor.mode-toggle")
             .relative()
             .w(move || px(mode_capsule_width(labelled.get())))
@@ -3805,6 +3805,7 @@ fn mode_button(
     let backdrop = doc.clone();
     let label = doc.clone();
     view()
+        .element_ref(&focus)
         .test_id("texzi.editor.mode-toggle")
         .relative()
         .w(px(64.0))
@@ -6217,8 +6218,10 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
 
 fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let mode = s.panel.get();
-    if matches!(mode.as_str(), "" | "folder" | text_transform_panel::PANEL)
-        || is_quick_panel(&mode)
+    if matches!(
+        mode.as_str(),
+        "" | "folder" | text_transform_panel::PANEL | language_picker::PANEL
+    ) || is_quick_panel(&mode)
         || find_panel::is_open(&mode)
     {
         return None;

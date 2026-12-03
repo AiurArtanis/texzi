@@ -747,7 +747,7 @@ fn spotlight_and_find_have_material_priority_over_both_mounted_mode_buttons() {
         if let Some(batch) = core.commit() {
             for item in batch.items {
                 if let MountItem::ViewProps { id, props } = item
-                    && props.accessibility.label.as_deref() == Some("切换到源码")
+                    && props.accessibility.label.as_deref() == Some("切换到纯文本")
                 {
                     ids.insert(id);
                 }

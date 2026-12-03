@@ -279,7 +279,7 @@
       "WYSIWYG/源码局部命令",
       "窗口命令"
     ],
-    "chords": "空格分隔顺序按键；每一步独立记录修饰键。Ctrl+K后1.5秒建议超时；Esc取消。未匹配第二键不写入正文并提示无此组合。",
+    "chords": "Ctrl+K 立即打开统一搜索；其他工作台快捷键直接执行。专注模式可连续两次按 Esc 退出。",
     "customBindings": "用户重绑优先于同上下文默认；上下文重叠的重复键必须显式选择替换或取消，不能静默覆盖；系统保留键不可绑定。",
     "wysiwyg": "WYSIWYG首版为单主选区。多光标、矩形选择和按源码行操作通过原位切源码执行，保留源码锚点；建议边界写入PRD。",
     "findScopes": "WYSIWYG普通查找是可见正文；启用正则、替换或选择全部匹配时先切源码、说明范围变化并重算。部分匹配=全字关闭。",
@@ -547,9 +547,7 @@
       "id": "texzi.file.copyPath",
       "name": "复制完整路径",
       "category": "文件",
-      "defaultKeys": [
-        "Ctrl+K P"
-      ],
+      "defaultKeys": [],
       "context": "windowFocus && !modalOpen && !imeComposing && fileBacked",
       "behavior": "复制磁盘绝对路径；未命名文档禁用。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
@@ -564,20 +562,13 @@
       "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K P",
-          "when": "windowFocus && !modalOpen && !imeComposing && fileBacked"
-        }
-      ]
+      "bindings": []
     },
     {
       "id": "texzi.file.revealInExplorer",
       "name": "在Windows资源管理器中显示",
       "category": "文件",
-      "defaultKeys": [
-        "Ctrl+K R"
-      ],
+      "defaultKeys": [],
       "context": "windowFocus && !modalOpen && !imeComposing && fileBacked",
       "behavior": "用Shell打开所在目录并选中文件。与应用内文件树定位不同。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
@@ -592,12 +583,7 @@
       "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K R",
-          "when": "windowFocus && !modalOpen && !imeComposing && fileBacked"
-        }
-      ]
+      "bindings": []
     },
     {
       "id": "texzi.window.new",
@@ -2223,9 +2209,7 @@
       "id": "texzi.multicursor.skipNext",
       "name": "跳过当前匹配选择下一个",
       "category": "多光标",
-      "defaultKeys": [
-        "Ctrl+K Ctrl+D"
-      ],
+      "defaultKeys": [],
       "context": "sourceEditorFocus && !imeComposing",
       "behavior": "移动最后添加的选区到下一个相同文本，其他选区不变。",
       "markdownBehavior": "WYSIWYG执行时先原位切换源码，映射主选区/视口后执行；模式切换不进入撤销栈。",
@@ -2240,12 +2224,7 @@
       "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K Ctrl+D",
-          "when": "editorFocus && !imeComposing"
-        }
-      ],
+      "bindings": [],
       "executionContext": "sourceEditorFocus && !imeComposing",
       "invocationContext": "editorFocus && !imeComposing",
       "viewTransition": {
@@ -3093,9 +3072,7 @@
       "id": "texzi.tab.closeAll",
       "name": "关闭窗口所有标签",
       "category": "标签",
-      "defaultKeys": [
-        "Ctrl+K Ctrl+W"
-      ],
+      "defaultKeys": [],
       "context": "windowFocus && !modalOpen && !imeComposing",
       "behavior": "关闭当前窗口所有组中的标签；不影响其他原生窗口。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
@@ -3110,12 +3087,7 @@
       "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K Ctrl+W",
-          "when": "windowFocus && !modalOpen && !imeComposing"
-        }
-      ]
+      "bindings": []
     },
     {
       "id": "texzi.tab.reopenClosed",
@@ -3149,9 +3121,7 @@
       "id": "texzi.tab.keepOpen",
       "name": "将预览标签转为常驻",
       "category": "标签",
-      "defaultKeys": [
-        "Ctrl+K Enter"
-      ],
+      "defaultKeys": [],
       "context": "windowFocus && !modalOpen && !imeComposing && previewTab",
       "behavior": "取消预览复用标记；与固定到标签栏左侧的“固定”不同。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
@@ -3166,20 +3136,13 @@
       "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K Enter",
-          "when": "windowFocus && !modalOpen && !imeComposing && previewTab"
-        }
-      ]
+      "bindings": []
     },
     {
       "id": "texzi.tab.pin",
       "name": "固定/取消固定标签",
       "category": "标签",
-      "defaultKeys": [
-        "Ctrl+K Shift+Enter"
-      ],
+      "defaultKeys": [],
       "context": "windowFocus && !modalOpen && !imeComposing && activeEditor",
       "behavior": "切换标签固定状态，固定标签置于组内左侧。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
@@ -3194,12 +3157,7 @@
       "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K Shift+Enter",
-          "when": "windowFocus && !modalOpen && !imeComposing && activeEditor"
-        }
-      ]
+      "bindings": []
     },
     {
       "id": "texzi.tab.next",
@@ -3610,12 +3568,7 @@
       "id": "texzi.group.focusDirection",
       "name": "聚焦相邻编辑组",
       "category": "分屏分窗",
-      "defaultKeys": [
-        "Ctrl+K Ctrl+Left",
-        "Ctrl+K Ctrl+Right",
-        "Ctrl+K Ctrl+Up",
-        "Ctrl+K Ctrl+Down"
-      ],
+      "defaultKeys": [],
       "context": "windowFocus && !modalOpen && !imeComposing",
       "behavior": "按空间方向寻找相邻组；没有邻居时保持原组。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
@@ -3633,30 +3586,13 @@
       "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K Ctrl+Left",
-          "when": "windowFocus && !modalOpen && !imeComposing"
-        },
-        {
-          "key": "Ctrl+K Ctrl+Right",
-          "when": "windowFocus && !modalOpen && !imeComposing"
-        },
-        {
-          "key": "Ctrl+K Ctrl+Up",
-          "when": "windowFocus && !modalOpen && !imeComposing"
-        },
-        {
-          "key": "Ctrl+K Ctrl+Down",
-          "when": "windowFocus && !modalOpen && !imeComposing"
-        }
-      ],
+      "bindings": [],
       "variants": [
         {
           "args": {
             "direction": "left"
           },
-          "defaultKey": "Ctrl+K Ctrl+Left",
+          "defaultKey": null,
           "vsCodeId": "workbench.action.focusLeftGroup",
           "name": "左侧组",
           "verification": "verified_source",
@@ -3668,7 +3604,7 @@
           "args": {
             "direction": "right"
           },
-          "defaultKey": "Ctrl+K Ctrl+Right",
+          "defaultKey": null,
           "vsCodeId": "workbench.action.focusRightGroup",
           "name": "右侧组",
           "verification": "verified_source",
@@ -3680,7 +3616,7 @@
           "args": {
             "direction": "up"
           },
-          "defaultKey": "Ctrl+K Ctrl+Up",
+          "defaultKey": null,
           "vsCodeId": "workbench.action.focusAboveGroup",
           "name": "上方组",
           "verification": "verified_source",
@@ -3692,7 +3628,7 @@
           "args": {
             "direction": "down"
           },
-          "defaultKey": "Ctrl+K Ctrl+Down",
+          "defaultKey": null,
           "vsCodeId": "workbench.action.focusBelowGroup",
           "name": "下方组",
           "verification": "verified_source",
@@ -3744,9 +3680,7 @@
       "id": "texzi.tab.copyToNewWindow",
       "name": "在新窗口打开同一文档",
       "category": "分屏分窗",
-      "defaultKeys": [
-        "Ctrl+K O"
-      ],
+      "defaultKeys": [],
       "context": "windowFocus && !modalOpen && !imeComposing && activeEditor",
       "behavior": "新窗口新建同一文档的视图，原窗口保留；不是复制为新文件。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
@@ -3758,15 +3692,10 @@
       "sourceIds": [
         "GROUPS"
       ],
-      "conflictHandling": "第二段是O；Ctrl+K Ctrl+O是打开文件夹。",
+      "conflictHandling": "可通过命令面板执行。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K O",
-          "when": "windowFocus && !modalOpen && !imeComposing && activeEditor"
-        }
-      ]
+      "bindings": []
     },
     {
       "id": "texzi.sidebar.toggle",
@@ -4004,9 +3933,7 @@
       "id": "texzi.file.changeLanguage",
       "name": "更改语言高亮模式",
       "category": "界面",
-      "defaultKeys": [
-        "Ctrl+K M"
-      ],
+      "defaultKeys": [],
       "context": "windowFocus && !modalOpen && !imeComposing && activeEditor",
       "behavior": "切换当前文档语言标记，只影响高亮/Markdown视图可用性，不转换文件。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
@@ -4021,12 +3948,7 @@
       "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+K M",
-          "when": "windowFocus && !modalOpen && !imeComposing && activeEditor"
-        }
-      ]
+      "bindings": []
     },
     {
       "id": "texzi.markdown.toggleSource",
@@ -4073,7 +3995,7 @@
       "vsCodeKeys": [],
       "verification": "texzi_proposed",
       "sourceIds": [],
-      "conflictHandling": "覆盖此上下文中的侧栏Ctrl+B；侧栏可用Ctrl+K Ctrl+B。",
+      "conflictHandling": "富文本正文使用 Ctrl+B 加粗；侧栏使用 Ctrl+[。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
       "bindings": [
@@ -4119,7 +4041,7 @@
       "vsCodeKeys": [],
       "verification": "texzi_proposed",
       "sourceIds": [],
-      "conflictHandling": "不占用Ctrl+K前缀；默认未绑定。",
+      "conflictHandling": "默认未绑定，可通过命令面板执行。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
       "bindings": []

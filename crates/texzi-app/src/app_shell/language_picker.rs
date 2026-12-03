@@ -83,21 +83,28 @@ fn label(doc: &Document) -> String {
 
 pub(super) fn status_button(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
     let name = label(&doc);
+    let description = format!("选择语言模式（当前：{name}）");
     let compact = shell.compact_menu();
     let trigger = shell.language_picker.trigger;
+    let panel = shell.panel;
+    let focus = doc
+        .auto_save
+        .control_focus(move || panel.get_untracked() == PANEL);
     center_action(nsh_base::button())
+        .element_ref(&focus)
         .h(px(20.0))
         .px(px(if compact { 3.0 } else { 5.0 }))
         .flex_shrink_0()
         .app_class(CONTROL_STATES)
         .rounded(px(4.0))
         .disabled(shell.settings_active() || !doc.editable_body_ready())
-        .accessibility_label(format!("选择语言模式（当前：{name}）"))
+        .accessibility_label(description.clone())
         .on_layout(move |bounds: &Bounds<Points>| trigger.set(Some(*bounds)))
         .child(
             text(if compact { "Aa".to_owned() } else { name })
                 .number_of_lines(1)
-                .text_color(|| color("iris")),
+                .text_color(|| color("iris"))
+                .tooltip(nsh_base::tooltip().child(text(description))),
         )
         .on_press(move |_: &()| open(&shell, &doc))
 }
@@ -148,11 +155,21 @@ fn apply(shell: &Rc<Shell>, target: &Rc<Target>, mode: LanguageMode) {
     let Some(doc) = target.active_document(shell) else {
         return;
     };
-    let views = [shell.primary(), shell.split.get()];
-    let siblings = views.into_iter().flatten().filter(|view| view.id == doc.id);
+    let primary = shell.primary();
+    let split = shell.split.get();
+    let mut related = shell.docs.with(|docs| {
+        docs.iter()
+            .filter(|view| view.id == doc.id)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    if let Some(view) = split.as_ref().filter(|view| view.id == doc.id)
+        && !related.iter().any(|other| Rc::ptr_eq(view, other))
+    {
+        related.push(view.clone());
+    }
     let markdown = doc.path.with(|path| mode.effective(path.as_deref()))
         == Some(super::source_highlight::MARKDOWN);
-    let related: Vec<_> = siblings.collect();
     if related
         .iter()
         .any(|pane| pane.gate.busy() || pane.pending_mode.get().is_some())
@@ -161,27 +178,33 @@ fn apply(shell: &Rc<Shell>, target: &Rc<Target>, mode: LanguageMode) {
         return;
     }
 
-    // The rich editor already writes through the same source model. Transfer
-    // each visible selection before publishing a mode without a rich view.
+    // Transfer each pane's selection before disabling its rich view, including
+    // tabs kept in the background while a sibling is active.
     batch(|| {
         for pane in related
             .into_iter()
             .filter(|pane| !markdown && pane.displayed_rich())
         {
-            let top = pane.viewport_caret_top();
+            let visible = primary
+                .iter()
+                .chain(&split)
+                .any(|view| Rc::ptr_eq(view, &pane));
+            let top = visible.then(|| pane.viewport_caret_top());
             pane.gate.to_source();
             if pane.displayed_rich() {
                 shell.notice.set(pane.gate.status.get());
                 return;
             }
-            spawn(async move {
-                wait_for_editor_frame(pane.body).await;
-                if !pane.displayed_rich()
-                    && let Some(editor) = pane.reference.api::<EditorApi>()
-                {
-                    editor.reveal_primary_caret(top);
-                }
-            });
+            if let Some(top) = top {
+                spawn(async move {
+                    wait_for_editor_frame(pane.body).await;
+                    if !pane.displayed_rich()
+                        && let Some(editor) = pane.reference.api::<EditorApi>()
+                    {
+                        editor.reveal_primary_caret(top);
+                    }
+                });
+            }
         }
         doc.language_mode.set(mode);
         shell.close_panel();
@@ -217,6 +240,10 @@ pub(super) fn panel(shell: Rc<Shell>) -> impl IntoElement {
         }
         let target = shell.language_picker.target.get()?;
         let doc = target.active_document(&shell)?;
+        let panel = shell.panel;
+        let focus = doc
+            .auto_save
+            .control_focus(move || panel.get_untracked() == PANEL);
         let cancel = shell.clone();
         let close = shell.clone();
         let outside = shell.clone();
@@ -242,6 +269,7 @@ pub(super) fn panel(shell: Rc<Shell>) -> impl IntoElement {
                 })
                 .child(
                     view()
+                        .element_ref(&focus)
                         .relative()
                         .role(AccessibilityRole::Group)
                         .label("当前文档语言模式")
@@ -277,11 +305,29 @@ pub(super) fn panel(shell: Rc<Shell>) -> impl IntoElement {
                                 .search_class("h-8 flex-1 min-w-0")
                                 .search_bar_class(INPUT_FOCUS_WITHIN)
                                 .list_class("max-h-64")
+                                .item_class(
+                                    "focus:bg-sidebar-accent focus:text-sidebar-accent-foreground",
+                                )
+                                .item_style(|style| {
+                                    style.mx(px(6.0)).px(px(8.0)).py(px(6.0)).rounded(px(8.0))
+                                })
+                                .render_item(|entry: &nsh_base::CommandEntry| {
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .w_full()
+                                        .child(text(entry.label.clone()))
+                                        .child(entry.checked.then(|| {
+                                            text("✓").text_color(|| color("iris")).accessible(false)
+                                        }))
+                                })
                                 .on_query_focus(move |focused: &bool| {
                                     if *focused
-                                        && !highlighted.replace(true)
+                                        && !highlighted.get()
                                         && let Some(api) = command.api::<nsh_base::CommandApi>()
                                     {
+                                        highlighted.replace(true);
                                         api.highlight(initial.into());
                                     }
                                 })
@@ -312,8 +358,9 @@ mod tests {
     use crate::editor_owner::NativeView;
     use nsh_base::editor::{ExternalDocument, ExternalEditKind, ExternalSelections};
     use nsh_core::{
-        ApproxTextEngine, Core, Size,
+        ApproxTextEngine, Core, MountItem, PayloadValue, ROOT_ID, Size,
         element::{Environment, Root},
+        keymap::Keystroke,
         platform::Os,
     };
     use std::{cell::Cell, path::Path};
@@ -385,9 +432,14 @@ mod tests {
         doc.gate.to_rich();
         right.gate.to_rich();
         assert!(doc.displayed_rich() && right.displayed_rich());
+        shell.activate_primary(other.id);
+        assert!(Rc::ptr_eq(&shell.primary().unwrap(), &other));
         shell.focus_group(2);
         select_mode(&shell, &right, LanguageMode::PlainText);
+        shell.activate_primary(doc.id);
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc));
         assert_eq!(doc.language_mode.get(), LanguageMode::PlainText);
+        assert_eq!(doc.source_syntax(), "plaintext");
         assert_eq!(right.source_syntax(), "plaintext");
         assert!(!doc.displayed_rich() && !right.displayed_rich());
         assert_eq!(doc.source.snapshot().unwrap().selections.ranges, [(5, 7)]);
@@ -396,6 +448,8 @@ mod tests {
         assert_eq!(edited.revision, after.revision);
         assert_eq!(edited.body.to_utf8(), after.body.to_utf8());
         assert_eq!(file_status, right.source.file_status());
+
+        shell.focus_group(2);
 
         assert!(
             shell
@@ -466,6 +520,74 @@ mod tests {
         assert!(
             COMPLETED.replace(false),
             "the language fixture must execute every assertion"
+        );
+    }
+
+    #[component]
+    fn ModeKeyFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        let doc = shell.add_with_mode(
+            NativeView::fixture("# heading\n"),
+            Some(r"C:\texzi-test\key.md".into()),
+            Some(false),
+        );
+        shell.body_focused(&doc, false, false);
+        view().label(move || {
+            if doc.pending_mode.get() == Some(true) || doc.displayed_rich() {
+                "富文本已请求"
+            } else {
+                "纯文本活动"
+            }
+        })
+    }
+
+    #[test]
+    fn source_body_ctrl_e_dispatches_once_and_ctrl_b_has_no_shell_binding() {
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<ModeKeyFixture>(|| ()));
+        core.run_component_tasks();
+        let keys = core
+            .commit()
+            .unwrap()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Keymap(keys) => Some(keys),
+                _ => None,
+            })
+            .expect("Shell registers the focused Markdown keymap");
+        let ctrl_b = Keystroke::parse_with("ctrl+b", false).unwrap();
+        assert!(!keys.find(ctrl_b, false, false).consumed());
+        assert!(!keys.find(ctrl_b, true, false).consumed());
+        let ctrl_e = Keystroke::parse_with("ctrl+e", false).unwrap();
+        let mode = keys.find(ctrl_e, true, false).fired().unwrap();
+        assert!(keys.find(ctrl_e, true, true).fired().is_none());
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(mode as f64)),
+        ));
+        core.run_component_tasks();
+        assert!(
+            core.commit()
+                .unwrap()
+                .items
+                .into_iter()
+                .any(|item| match item {
+                    MountItem::ViewProps { props, .. } =>
+                        props.accessibility.label.as_deref() == Some("富文本已请求"),
+                    MountItem::AccessibilityLabel { label, .. } =>
+                        label.as_deref() == Some("富文本已请求"),
+                    _ => false,
+                })
         );
     }
 }
