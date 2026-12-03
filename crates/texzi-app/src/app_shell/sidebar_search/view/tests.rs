@@ -10,7 +10,9 @@ use std::collections::HashMap;
 const FIELD: &str = "搜索当前文件";
 const CLEAR: &str = "清空搜索文字";
 const SELECTION: &str = "在选区中查找";
-const ACTIONS: [&str; 5] = ["区分大小写", "整词", "正则表达式", SELECTION, "搜索"];
+const SUBMIT: &str = "搜索";
+const CANCEL: &str = "取消搜索";
+const OPTIONS: [&str; 4] = ["区分大小写", "整词", "正则表达式", SELECTION];
 
 #[component]
 fn SidebarFixture() -> impl IntoElement {
@@ -53,7 +55,9 @@ fn settle(core: &mut Core<ApproxTextEngine>, names: &mut HashMap<String, NodeId>
                     MountItem::Input { id, config } => {
                         names.insert(config.placeholder, id);
                     }
-                    MountItem::Text { id, text, .. } => {
+                    MountItem::Text { id, text, .. }
+                        if !matches!(text.text.as_str(), SUBMIT | CANCEL) =>
+                    {
                         names.entry(text.text.clone()).or_insert(id);
                     }
                     MountItem::Delete { id } => names.retain(|_, node| *node != id),
@@ -77,6 +81,7 @@ fn edges(rect: Measurement) -> (f32, f32, f32, f32) {
 
 #[test]
 fn sidebar_search_controls_leave_the_query_its_own_row_and_keep_a_real_selection_scope() {
+    let wrap_width = 160.0;
     let size = |width| Size::new(px(width), px(430.0));
     let mut core = Core::new(ApproxTextEngine, size(228.0));
     core.set_environment(Environment {
@@ -94,7 +99,7 @@ fn sidebar_search_controls_leave_the_query_its_own_row_and_keep_a_real_selection
     // of the unselected third line.
     assert!(names.contains_key("限定选区（2 行）"));
 
-    for width in [228.0, 320.0, 335.0, 160.0] {
+    for width in [228.0, 320.0, 335.0, wrap_width] {
         core.set_viewport(size(width));
         settle(&mut core, &mut names);
         assert_eq!((names[FIELD], names[CLEAR]), (query, clear));
@@ -111,9 +116,19 @@ fn sidebar_search_controls_leave_the_query_its_own_row_and_keep_a_real_selection
                 "{label}"
             );
         }
+        // The real worker can still be running after the scope change, so
+        // measure the accessible action that currently owns the right slot.
+        let action = match (names.contains_key(SUBMIT), names.contains_key(CANCEL)) {
+            (true, false) => SUBMIT,
+            (false, true) => CANCEL,
+            state => panic!("expected exactly one search action at {width} DIP, got {state:?}"),
+        };
         let mut placed = Vec::new();
-        for label in ACTIONS {
-            let (left, top, right, lower) = edges(core.measure(names[label]).unwrap());
+        for label in OPTIONS.into_iter().chain([action]) {
+            let node = names
+                .get(label)
+                .unwrap_or_else(|| panic!("missing accessible control {label} at {width} DIP"));
+            let (left, top, right, lower) = edges(core.measure(*node).unwrap());
             assert!(
                 left >= 8.75 && right <= width - 8.75 && top >= bottom,
                 "{label} at {width}"
@@ -126,7 +141,7 @@ fn sidebar_search_controls_leave_the_query_its_own_row_and_keep_a_real_selection
             }
             placed.push((left, top, right, lower));
         }
-        if width == 160.0 {
+        if width == wrap_width {
             assert!(placed[4].1 >= placed[0].3, "the primary action must wrap");
         }
     }
@@ -136,4 +151,10 @@ fn sidebar_search_controls_leave_the_query_its_own_row_and_keep_a_real_selection
     assert_eq!(names[FIELD], query);
     assert!(!names.contains_key(CLEAR));
     assert!(names.contains_key(QUERY_PROMPT));
+    assert!(!names.contains_key(CANCEL));
+    let submit = core.measure(names[SUBMIT]).expect("idle search button");
+    let (left, top, right, _) = edges(submit);
+    assert!(
+        left >= 8.75 && right <= wrap_width - 8.75 && top >= edges(core.measure(query).unwrap()).3
+    );
 }
