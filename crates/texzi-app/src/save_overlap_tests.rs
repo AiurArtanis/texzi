@@ -6,6 +6,7 @@ use nsh_core::{
     element::{Environment, Root},
     keymap::{Keymap, Keystroke},
     platform::Os,
+    tailwind::state::FOCUSED,
 };
 use std::{
     collections::BTreeMap,
@@ -1018,6 +1019,166 @@ fn leaving_a_document_by_keyboard_saves_when_the_editor_is_unmounted() {
     std::fs::remove_file(first).unwrap();
     std::fs::remove_file(second).unwrap();
     std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn mode_controls_keep_focus_autosave_for_a_real_document_leave() {
+    let directory =
+        std::env::temp_dir().join(format!("texzi-mode-autosave-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("notes.md");
+    let neighbor = directory.join("neighbor.txt");
+    std::fs::write(&path, b"original\r\n").unwrap();
+    std::fs::write(&neighbor, b"neighbor\n").unwrap();
+    let probe = Rc::new(Probe {
+        auto_save: Some((path.clone(), "onFocusChange")),
+        next_file: Some(neighbor.clone()),
+        configure: RefCell::new(Some(Box::new(|shell| {
+            shell.current().unwrap().gate.to_source();
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    let source = harness.source_input.unwrap();
+    core.set_states(source, FOCUSED);
+    harness.drain(&mut core);
+    harness.change_input(&mut core, "!");
+    let edited = harness.sample(&mut core, &probe).bytes;
+    assert_eq!(edited, b"!original\r\n");
+
+    let label_id = |harness: &Harness, label: &str| {
+        harness
+            .labels
+            .iter()
+            .find(|(_, value)| value.as_str() == label)
+            .map(|(&id, _)| id)
+            .unwrap()
+    };
+    let settle = |core: &mut Core<ApproxTextEngine>, harness: &mut Harness, step: &str| {
+        let until = Instant::now() + Duration::from_millis(220);
+        while Instant::now() < until {
+            harness.display_frame(core);
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"original\r\n", "{step}");
+        let state = harness.sample(core, &probe);
+        assert!(state.dirty && state.receipt.is_none(), "{step}");
+    };
+    let transfer_focus = |core: &mut Core<ApproxTextEngine>, from, to| {
+        core.set_states(from, 0);
+        core.component_event(from, EventKind::Blur, &EventPayload::None);
+        core.set_states(to, FOCUSED);
+        core.component_event(to, EventKind::Focus, &EventPayload::None);
+    };
+    let language = label_id(&harness, "选择语言模式（当前：Markdown · 纯文本）");
+    transfer_focus(&mut core, source, language);
+    settle(&mut core, &mut harness, "held language button");
+    assert!(core.component_event(language, EventKind::Press, &EventPayload::None));
+    settle(&mut core, &mut harness, "opened language panel");
+    let search = label_id(&harness, "筛选语言模式");
+    transfer_focus(&mut core, language, search);
+    settle(&mut core, &mut harness, "language search focus");
+    let cancel = label_id(&harness, "取消语言选择");
+    assert!(core.component_event(cancel, EventKind::Press, &EventPayload::None));
+    transfer_focus(&mut core, search, source);
+    settle(&mut core, &mut harness, "cancelled language selection");
+
+    let mode = label_id(&harness, "切换到富文本");
+    transfer_focus(&mut core, source, mode);
+    settle(&mut core, &mut harness, "held mode button");
+    assert!(core.component_event(mode, EventKind::Press, &EventPayload::None));
+    settle(&mut core, &mut harness, "switched editor mode");
+    assert!(harness.sample(&mut core, &probe).rich);
+
+    harness.key(&mut core, "f6");
+    let states = harness.wait_for_save(&mut core, &probe, &path);
+    assert!(states.last().unwrap().active);
+    assert_eq!(std::fs::read(&path).unwrap(), edited);
+    assert_eq!(std::fs::read(&neighbor).unwrap(), b"neighbor\n");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(neighbor).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn a_mode_button_in_the_other_group_preserves_real_focus_autosave() {
+    let root =
+        std::env::temp_dir().join(format!("texzi-mode-autosave-group-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let first = root.join("left.md");
+    let second = root.join("right.md");
+    std::fs::write(&first, b"left\r\n").unwrap();
+    std::fs::write(&second, b"right\n").unwrap();
+    let right_file = second.clone();
+    let probe = Rc::new(Probe {
+        auto_save: Some((first.clone(), "onFocusChange")),
+        configure: RefCell::new(Some(Box::new(move |shell| {
+            let left = shell.current().unwrap();
+            left.gate.to_source();
+            let old = left.source.snapshot().unwrap();
+            left.source
+                .edit(
+                    old.revision,
+                    old.view_epoch,
+                    vec![(0..0, "!".into())],
+                    old.selections,
+                    nsh_base::editor::ExternalEditKind::Typing,
+                )
+                .unwrap();
+            shell.open_canonical_file(right_file).unwrap();
+            let right = shell.current().unwrap();
+            right.gate.to_source();
+            shell.mount_split(&right, false).unwrap();
+            shell.activate_primary(left.id);
+        }))),
+        ..Probe::default()
+    });
+    let (_runtime, mut core, mut harness) = open_shell(&probe);
+    let id = |harness: &Harness, wanted: &str| {
+        harness
+            .labels
+            .iter()
+            .find(|(_, name)| name.as_str() == wanted)
+            .map(|(&id, _)| id)
+            .unwrap()
+    };
+    let language = id(&harness, "选择语言模式（当前：Markdown · 纯文本）");
+    assert!(core.component_event(language, EventKind::Press, &EventPayload::None));
+    harness.display_frame(&mut core);
+    let search = id(&harness, "筛选语言模式");
+    core.set_states(search, FOCUSED);
+    core.component_event(search, EventKind::Focus, &EventPayload::None);
+    harness.display_frame(&mut core);
+    assert_eq!(std::fs::read(&first).unwrap(), b"left\r\n");
+    let modes: Vec<_> = harness
+        .labels
+        .iter()
+        .filter(|(_, name)| name.as_str() == "切换到富文本")
+        .filter_map(|(&id, _)| core.measure(id).map(|m| (id, m.page.x.0)))
+        .collect();
+    assert_eq!(modes.len(), 2);
+    let right_mode = modes.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0;
+    core.set_states(search, 0);
+    core.component_event(search, EventKind::Blur, &EventPayload::None);
+    core.set_states(right_mode, FOCUSED);
+    core.component_event(right_mode, EventKind::Focus, &EventPayload::None);
+    harness.display_frame(&mut core);
+    assert!(core.component_event(right_mode, EventKind::Press, &EventPayload::None));
+    let windows = harness.wait_for_save(&mut core, &probe, &first);
+    assert_eq!(
+        windows
+            .iter()
+            .find(|window| window.active)
+            .unwrap()
+            .path
+            .as_ref(),
+        Some(&second)
+    );
+    assert_eq!(std::fs::read(&first).unwrap(), b"!left\r\n");
+    assert_eq!(std::fs::read(&second).unwrap(), b"right\n");
+    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(second).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 #[test]

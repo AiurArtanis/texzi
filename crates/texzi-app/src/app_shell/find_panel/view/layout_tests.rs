@@ -89,6 +89,60 @@ fn center_y(rect: Measurement) -> f32 {
 }
 
 #[test]
+fn find_option_shows_only_selected_edge_in_glass_and_keeps_solid_fallback() {
+    let ink = nsh_core::Color(0x343434ff);
+    let selected = nsh_core::Color(0x7670c8ff);
+    for width in [1.0, 1.5] {
+        let size = Size::new(px(1125.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        let mut env = Environment::default();
+        env.os = Os::Windows;
+        core.set_environment(env);
+        let mut tokens = nsh_base::tokens_of(None).unwrap();
+        tokens.set_number("workbench-border", width);
+        tokens.set_color("ink-2", ink.into());
+        tokens.set_color("iris-border", selected.into());
+        core.set_tokens(tokens);
+        core.mount_root(&Root::new::<SplitFindFixture>(|| ()));
+
+        let mut toggle = None;
+        let mut styles = HashMap::new();
+        let mut settle = |core: &mut Core<ApproxTextEngine>| {
+            for _ in 0..4 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        match item {
+                            MountItem::ViewProps { id, props }
+                                if props.accessibility.label.as_deref() == Some("区分大小写") =>
+                            {
+                                toggle = Some(id);
+                            }
+                            MountItem::ViewStyle { id, style } => {
+                                styles.insert(id, style.borders);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let node = toggle.expect("the real find toggle mounts");
+            (node, styles[&node])
+        };
+        let (node, idle) = settle(&mut core);
+        if width == 1.5 {
+            assert_eq!(idle.uniform(), Some((px(1.5), ink)));
+        } else {
+            assert!(!idle.is_visible());
+        }
+        assert!(core.component_event(node, EventKind::Press, &EventPayload::None));
+        let (_, active) = settle(&mut core);
+        let edge = if width == 1.5 { ink } else { selected };
+        assert_eq!(active.uniform(), Some((px(width), edge)));
+    }
+}
+
+#[test]
 fn find_overlay_wraps_in_160_dip_group_and_preserves_mounted_inputs_and_controls() {
     let size = |width| Size {
         width: px(width),

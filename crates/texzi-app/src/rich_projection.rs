@@ -8,7 +8,7 @@ use nsh_base::rich_editor::{
     transform::ReplaceStep,
 };
 use serde_json::json;
-use std::ops::Range;
+use std::{cell::OnceCell, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod block_styles;
@@ -17,7 +17,9 @@ mod fenced_input;
 mod frontmatter;
 mod heading_deletion;
 mod heading_import;
+mod heading_spaces;
 mod input_markers;
+pub(crate) use heading_spaces::GeneratedSpaces;
 mod list_items;
 mod local_patch;
 mod plain_insert;
@@ -74,6 +76,8 @@ pub struct Projection {
     pub source: String,
     pub doc: Node,
     pub blocks: Vec<Block>,
+    resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
+    pub(crate) generated_spaces: GeneratedSpaces,
 }
 type SourceEdit = (Range<usize>, String);
 fn message(e: impl std::fmt::Display) -> String {
@@ -86,8 +90,16 @@ fn parse_options() -> ParseOptions {
     options
 }
 
+fn import_format() -> MarkdownFormat {
+    MarkdownFormat::default().keep_bare_web_urls_as_text()
+}
+
+fn parse_import_gfm(input: &str) -> Result<mdast::Node, markdown::message::Message> {
+    import_format().parse_mdast(input, &ParseOptions::gfm())
+}
+
 fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
-    let ast = markdown::to_mdast(raw, &parse_options()).ok()?;
+    let ast = import_format().parse_mdast(raw, &parse_options()).ok()?;
     let [mdast::Node::Paragraph(paragraph)] = ast.children()?.as_slice() else {
         return None;
     };
@@ -410,10 +422,10 @@ impl Projection {
         }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if let [step] = steps.as_slice()
-            && let Some((edit, verified)) = heading_deletion::edit(self, next, step.as_ref())
+            && let Some((edits, verified)) = heading_deletion::edit(self, next, step.as_ref())
         {
             *projection = Some(verified);
-            return Ok(vec![edit]);
+            return Ok(edits);
         }
         if let Some(edits) = block_styles::edits(self, next)? {
             return Ok(edits);
@@ -711,7 +723,7 @@ impl Projection {
                 && before.contains('\n')
                 && (before[old.clone()].contains('\n') || text[new.clone()].contains('\n'))
             {
-                return Err("该多行块的换行暂不能保真修改，请切到源码编辑；原文未变".into());
+                return Err("该多行块的换行暂不能保真修改，请切换到纯文本后编辑；原文未变".into());
             }
             edits.push((
                 range.start + old.start..range.start + old.end,
@@ -732,7 +744,9 @@ impl Projection {
             .and_then(|_| frontmatter::read(&source));
         let mut options = parse_options();
         options.constructs.frontmatter = header.is_some();
-        let mut tree = markdown::to_mdast(&source, &options).map_err(message)?;
+        let mut tree = import_format()
+            .parse_mdast(&source, &options)
+            .map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
         list_items::recognize_empty_tasks(&mut tree, &source);
         let mut blocks = Vec::new();
@@ -807,7 +821,7 @@ impl Projection {
                 list_items::import_empty_tasks(schema, child, &source, &definitions)
             } else {
                 references::import_source(child, &source, &definitions)
-                    .and_then(|input| MarkdownFormat::default().parse(schema, &input).ok())
+                    .and_then(|input| import_format().parse(schema, &input).ok())
             };
             let mut node = match parsed.filter(|d| d.child_count() == 1) {
                 Some(d) => d.child(0).clone(),
@@ -924,6 +938,8 @@ impl Projection {
             source,
             doc,
             blocks,
+            resources: OnceCell::new(),
+            generated_spaces: Default::default(),
         })
     }
     /// Strict mapping of text leaves and block edges; no UTF16/byte coercion.
@@ -976,7 +992,7 @@ impl Projection {
                 || new_end - first != 1
                 || next.child(first).ty().name() != "codeBlock"
             {
-                return Err("该操作跨越未知语法；请切换源码编辑此范围".into());
+                return Err("该操作跨越未知语法；请切换到纯文本后编辑此范围".into());
             }
             return Ok(Some((
                 self.blocks[first].source.clone(),
@@ -1034,7 +1050,7 @@ impl Projection {
             .chars()
             .any(|c| c == '\\' || c == '&')
         {
-            return Err("此块的转义或实体暂不能保真改写，请切到源码编辑；原文未变".into());
+            return Err("此块的转义或实体暂不能保真改写，请切换到纯文本后编辑；原文未变".into());
         }
         let mut pieces = Vec::new();
         for i in first..new_end {
@@ -1703,6 +1719,20 @@ fn fenced_content_start(b: &Block, text: &str, source: &str) -> Option<usize> {
     let at = raw.find('\n')? + 1;
     (raw.get(at..at + text.len()) == Some(text)).then_some(at)
 }
+fn top_level_fence_indent(source: &str, marker: usize) -> usize {
+    let Some((before, after)) = source.split_at_checked(marker) else {
+        return 0;
+    };
+    if !after.starts_with("```") && !after.starts_with("~~~") {
+        return 0;
+    }
+    let indent = before.rsplit('\n').next().unwrap_or("");
+    if indent.len() <= 3 && indent.bytes().all(|b| b == b' ') {
+        indent.len()
+    } else {
+        0
+    }
+}
 fn raw_text_start(b: &Block, text: &str, source: &str) -> Option<usize> {
     if let Some(at) = fenced_content_start(b, text, source) {
         return Some(at);
@@ -1796,7 +1826,7 @@ fn task_toggle_patch(
         }
     }
     let raw = &source[b.source.clone()];
-    let ast = markdown::to_mdast(raw, &ParseOptions::gfm()).map_err(message)?;
+    let ast = parse_import_gfm(raw).map_err(message)?;
     let mut items = Vec::new();
     tasks(&ast, &mut items);
     let &(start, done) = items

@@ -1,6 +1,6 @@
 //! Bind visible text to parser-owned source spans, including escapes/entities.
 //! Text identity comes from AST order, never from a substring search.
-use markdown::{ParseOptions, mdast};
+use markdown::mdast;
 use nsh_base::rich_editor::model::Node;
 use std::ops::Range;
 
@@ -22,7 +22,7 @@ struct Atom {
 }
 
 fn entity(raw: &str) -> Option<String> {
-    let ast = markdown::to_mdast(raw, &ParseOptions::gfm()).ok()?;
+    let ast = super::parse_import_gfm(raw).ok()?;
     let [mdast::Node::Paragraph(p)] = ast.children()?.as_slice() else {
         return None;
     };
@@ -116,6 +116,41 @@ fn decoded_atom(
     })
 }
 
+/// Remove only the indentation owned by the opening fence. Spaces beyond
+/// that indentation are real code, even on lines with identical text.
+fn indented_fence_atom(body: &str, value: &str, start: usize, indent: usize) -> Option<Atom> {
+    let mut lines = value.split_inclusive('\n');
+    let mut units = Vec::new();
+    let (mut source_at, mut visible_at) = (start, 0);
+    for line in body.split_inclusive('\n') {
+        // mdast's terminal LF can be followed by a physical line that contains
+        // only the opening fence's indentation. That line owns no glyph.
+        let expected = lines.next().unwrap_or_default();
+        let skip = line.bytes().take(indent).take_while(|b| *b == b' ').count();
+        let content = &line[skip..];
+        if content != expected
+            && content
+                .strip_suffix("\r\n")
+                .zip(expected.strip_suffix('\n'))
+                .is_none_or(|(a, b)| a != b)
+        {
+            return None;
+        }
+        let atom = decoded_atom(content, expected, source_at + skip, true, false)?;
+        units.extend(
+            atom.units
+                .into_iter()
+                .map(|(range, source)| (visible_at + range.start..visible_at + range.end, source)),
+        );
+        visible_at += expected.len();
+        source_at += line.len();
+    }
+    lines.next().is_none().then(|| Atom {
+        text: value.to_owned(),
+        units,
+    })
+}
+
 fn atoms(node: &mdast::Node, source: &str, out: &mut Vec<Atom>, in_table_cell: bool) -> Option<()> {
     let p = node.position();
     let atom = match node {
@@ -176,7 +211,15 @@ fn atoms(node: &mdast::Node, source: &str, out: &mut Vec<Atom>, in_table_cell: b
                 let body = raw.get(body_start..body_end.max(body_start))?;
                 let body = body.strip_suffix('\r').unwrap_or(body);
                 let at = p.start.offset + body_start;
-                Some(decoded_atom(body, &c.value, at, true, false)?)
+                let indent = super::top_level_fence_indent(source, p.start.offset);
+                if indent == 0 {
+                    Some(decoded_atom(body, &c.value, at, true, false)?)
+                } else {
+                    Some(
+                        indented_fence_atom(body, &c.value, at, indent)
+                            .or_else(|| decoded_atom(body, &c.value, at, true, false))?,
+                    )
+                }
             } else {
                 // Indented code owns only the content after each line's
                 // indentation. Bind lines independently to retain indentation.
@@ -383,6 +426,35 @@ impl TextMap {
             }
         }
         out
+    }
+
+    /// The actual rendered character at a UTF-16 offset, without choosing
+    /// either side's source boundary when two resources touch.
+    pub(super) fn unit_at(&self, rich: usize) -> Option<&Unit> {
+        let (text, atoms) = self.units.split_at(self.inline_start);
+        [text, atoms].into_iter().find_map(|run| {
+            let i = run.partition_point(|unit| unit.rich.end <= rich);
+            run.get(i).filter(|unit| unit.rich.contains(&rich))
+        })
+    }
+
+    pub(super) fn rich_span_of_source(&self, source: &Range<usize>) -> Option<Range<usize>> {
+        let (text, atoms) = self.units.split_at(self.inline_start);
+        let mut first = usize::MAX;
+        let mut end = 0;
+        for run in [text, atoms] {
+            let i = run.partition_point(|unit| unit.source.end <= source.start);
+            for unit in run[i..]
+                .iter()
+                .take_while(|unit| unit.source.start < source.end)
+            {
+                if unit.source.start >= source.start && unit.source.end <= source.end {
+                    first = first.min(unit.rich.start);
+                    end = end.max(unit.rich.end);
+                }
+            }
+        }
+        (first < end).then_some(first..end)
     }
 
     pub fn rich_position(&self, source: usize) -> Option<usize> {

@@ -2,7 +2,7 @@
 //! event. Original source and source coordinates never pass through an escape.
 use markdown::{mdast, unist::Position};
 use nsh_base::rich_editor::{
-    formats::{DocFormat, MarkdownFormat},
+    formats::DocFormat,
     model::{Node, Schema},
 };
 
@@ -77,7 +77,7 @@ impl HeadingImport {
         // body prefix. It is decoded by the normal inline reader, not stripped
         // by a global text search. SourceMap still consumes self.ast + source.
         input.insert(relative, '\\');
-        let imported = MarkdownFormat::default().parse(schema, &input).ok()?;
+        let imported = super::import_format().parse(schema, &input).ok()?;
         if imported.child_count() != 1 || imported.child(0).ty().name() != "heading" {
             return None;
         }

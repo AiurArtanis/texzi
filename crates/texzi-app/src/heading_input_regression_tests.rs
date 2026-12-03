@@ -8,6 +8,9 @@ use nsh_base::{
 use nsh_core::prelude::*;
 use std::rc::Rc;
 
+#[path = "rich_edit_fidelity_tests.rs"]
+mod rich_edit_fidelity;
+
 const NEIGHBOR: &str = "a &amp; b \\*转义\\*";
 const ORIGINAL: &str = "# 中文标题\na &amp; b \\*转义\\*";
 

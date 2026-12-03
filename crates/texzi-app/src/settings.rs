@@ -1,3 +1,4 @@
+use crate::origami::PaletteId;
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -13,6 +14,7 @@ use std::{
 };
 
 pub const THEME: &str = "appearance.theme";
+pub const PALETTE: &str = "appearance.palette";
 pub const FONT_FAMILY: &str = "editor.fontFamily";
 pub const FONT_SIZE: &str = "editor.fontSize";
 pub const LINE_NUMBERS: &str = "editor.lineNumbers";
@@ -32,6 +34,7 @@ pub const PAGED_PREVIEW_LINES: &str = "performance.pagedPreviewLines";
 
 pub const ENABLED: &[&str] = &[
     THEME,
+    PALETTE,
     FONT_FAMILY,
     FONT_SIZE,
     WRAP_TEXT,
@@ -51,6 +54,23 @@ pub const ENABLED: &[&str] = &[
 ];
 
 pub fn definition(id: &str) -> &'static Value {
+    if id == PALETTE {
+        static PALETTE_DEFINITION: OnceLock<Value> = OnceLock::new();
+        return PALETTE_DEFINITION.get_or_init(|| {
+            let options = PaletteId::ALL.map(|id| json!({"value": id.key(), "label": id.label()}));
+            json!({
+                "id": PALETTE,
+                "category": "外观",
+                "name": "主题配色",
+                "description": "为浅色和深色外观选择一套配色。",
+                "type": "enum",
+                "options": options,
+                "default": PaletteId::default().key(),
+                "apply": "立即生效",
+                "scope": ["user"]
+            })
+        });
+    }
     // Product limits may be stricter than the suggested values in the original design.
     static PAGING: OnceLock<Value> = OnceLock::new();
     if matches!(id, HUGE_FILE_THRESHOLD | PAGED_PREVIEW_LINES) {
@@ -200,7 +220,7 @@ fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>)
     Ok(())
 }
 
-fn write(path: &Path, id: &str, root: Option<&Path>, value: Option<Value>) -> io::Result<Value> {
+fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<Value> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let directory = path.parent().expect("settings path has a parent");
     fs::create_dir_all(directory)?;
@@ -212,7 +232,7 @@ fn write(path: &Path, id: &str, root: Option<&Path>, value: Option<Value>) -> io
         .open(directory.join("settings.lock"))?;
     lock.lock()?;
     let mut data = read(path)?;
-    change(&mut data, id, root, value)?;
+    edit(&mut data)?;
     let temporary = directory.join(format!(
         "settings-{}-{}.tmp",
         std::process::id(),
@@ -241,6 +261,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workbench_palette_roundtrips_independently_of_legacy_appearance_mode() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-palette-prefs-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        for mode in ["system", "light", "dark"] {
+            let legacy = json!({"version": 1, "user": {(THEME): mode, "future.pref": true}});
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let preferences = Settings::with_path(Some(path.clone()));
+            assert_eq!(preferences.effective(THEME, None), (json!(mode), "用户"));
+            assert_eq!(preferences.palette(), PaletteId::SoftRibbon);
+            assert!(!preferences.apply(PALETTE, None, Some(json!("unknown"))));
+            assert!(!preferences.apply(
+                PALETTE,
+                Some(Path::new(r"C:\work")),
+                Some(json!("mist-white"))
+            ));
+            assert_eq!(read(&path).unwrap(), legacy);
+
+            for id in PaletteId::ALL {
+                assert!(preferences.apply(PALETTE, None, Some(json!(id.key()))));
+                let reopened = Settings::with_path(Some(path.clone()));
+                assert_eq!(reopened.palette(), id);
+                assert_eq!(reopened.effective(THEME, None), (json!(mode), "用户"));
+            }
+            let alternate = if mode == "dark" { "light" } else { "dark" };
+            assert!(preferences.apply(THEME, None, Some(json!(alternate))));
+            let reopened = Settings::with_path(Some(path.clone()));
+            assert_eq!(reopened.effective(THEME, None), (json!(alternate), "用户"));
+            assert_eq!(reopened.palette(), PaletteId::MistWhite);
+            assert!(preferences.apply(THEME, None, Some(json!(mode))));
+            assert!(preferences.apply(PALETTE, None, None));
+            assert_eq!(preferences.palette(), PaletteId::SoftRibbon);
+            assert_eq!(read(&path).unwrap()["user"], legacy["user"]);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn resets_both_workbench_appearance_keys_in_one_settings_write() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-appearance-reset-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let lock = directory.join("settings.lock");
+        let mut previous = json!({
+            "version": 1,
+            "user": {(THEME): "dark", (PALETTE): "autumn-glow", (TAB_SIZE): 6},
+            "folders": {"workspace": {(FONT_SIZE): 20}}
+        });
+        fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
+        let preferences = Settings::with_path(Some(path.clone()));
+        fs::create_dir(&lock).unwrap();
+        assert!(!preferences.reset_appearance());
+        assert_eq!(preferences.effective(THEME, None).0, json!("dark"));
+        assert_eq!(preferences.palette(), PaletteId::AutumnGlow);
+        assert!(preferences.error.get().is_some());
+        assert_eq!(read(&path).unwrap(), previous);
+        fs::remove_dir(&lock).unwrap();
+
+        assert!(preferences.reset_appearance());
+        assert!(preferences.error.get().is_none());
+        let reopened = Settings::with_path(Some(path.clone()));
+        assert_eq!(reopened.effective(THEME, None), (json!("system"), "默认"));
+        assert_eq!(reopened.palette(), PaletteId::SoftRibbon);
+        previous["user"] = json!({(TAB_SIZE): 6});
+        assert_eq!(read(&path).unwrap(), previous);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&lock).unwrap();
+        fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
     fn effective_preferences_keep_valid_lower_scopes_and_their_defaults() {
         let root = Path::new(r"C:\work");
         let mut data = empty();
@@ -263,9 +362,9 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let path = directory.join("settings.json");
         fs::write(&path, br#"{"user":{"future.preference":1},"folders":{}}"#).unwrap();
-        write(&path, THEME, None, Some(json!("dark"))).unwrap();
-        write(&path, FONT_SIZE, None, Some(json!(19))).unwrap();
-        let data = write(&path, THEME, None, None).unwrap();
+        write(&path, |data| change(data, THEME, None, Some(json!("dark")))).unwrap();
+        write(&path, |data| change(data, FONT_SIZE, None, Some(json!(19)))).unwrap();
+        let data = write(&path, |data| change(data, THEME, None, None)).unwrap();
         assert_eq!(
             data["user"],
             json!({"future.preference": 1, "editor.fontSize": 19})
@@ -460,6 +559,37 @@ impl Settings {
         self.data.with(|data| effective(data, id, root))
     }
 
+    pub(super) fn palette(&self) -> PaletteId {
+        self.effective(PALETTE, None)
+            .0
+            .as_str()
+            .map(PaletteId::from_key)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn reset_appearance(&self) -> bool {
+        match self.write_settings(|data| {
+            change(data, THEME, None, None)?;
+            change(data, PALETTE, None, None)
+        }) {
+            Ok(data) => {
+                self.pending.update(|pending| {
+                    pending.retain(|entry| {
+                        entry.root.is_some() || !matches!(entry.id.as_str(), THEME | PALETTE)
+                    });
+                });
+                self.data.set(data);
+                self.error.set(None);
+                true
+            }
+            Err(error) => {
+                self.error
+                    .set(Some(format!("未能恢复默认外观：{error}。请重试。")));
+                false
+            }
+        }
+    }
+
     pub fn pending_for_scope(&self, root: Option<&Path>) -> Vec<PendingWrite> {
         self.pending.with(|pending| {
             pending
@@ -498,17 +628,7 @@ impl Settings {
             self.error.set(Some(format!("{name}：{instruction}")));
             return false;
         }
-        let result = match &self.path {
-            Some(path) => write(path, id, root, value.clone()),
-            None if cfg!(test) => {
-                let mut data = self.data.get();
-                change(&mut data, id, root, value.clone()).map(|()| data)
-            }
-            None => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "未找到本机应用数据目录",
-            )),
-        };
+        let result = self.write_settings(|data| change(data, id, root, value.clone()));
         self.pending.update(|pending| {
             pending.retain(|entry| entry.id != id || entry.root.as_deref() != root);
             if result.is_err() {
@@ -530,6 +650,20 @@ impl Settings {
                     .set(Some(format!("设置未保存：{error}。请重试。")));
                 false
             }
+        }
+    }
+
+    fn write_settings(&self, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<Value> {
+        match &self.path {
+            Some(path) => write(path, edit),
+            None if cfg!(test) => {
+                let mut data = self.data.get();
+                edit(&mut data).map(|()| data)
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "未找到本机应用数据目录",
+            )),
         }
     }
 }

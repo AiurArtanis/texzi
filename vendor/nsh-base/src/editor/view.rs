@@ -1154,7 +1154,15 @@ fn row_view(
             ed.text_rev.get();
             ed.hl_rev.get();
             ed.marks_rev.get();
-            ed.st.borrow().row_content(row())
+            let selected_keyword_ink = nsh_core::element::tokens()
+                .color("editor-syntax-selected-keyword")
+                .is_some();
+            if selected_keyword_ink {
+                ed.sel_rev.get();
+            }
+            ed.st
+                .borrow()
+                .row_content_for_palette(row(), selected_keyword_ink)
         })
     };
     let indent = {
@@ -1280,10 +1288,13 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
             let mut el = text(span.text);
             if let Some(token) = span.token {
                 *el.style() = token.style();
-                if let Some(color) = palette
-                    .as_ref()
-                    .and_then(|palette| token.editor_color(palette))
-                {
+                if let Some(color) = palette.as_ref().and_then(|palette| {
+                    if span.selected_keyword {
+                        palette.color("editor-syntax-selected-keyword")
+                    } else {
+                        token.editor_color(palette)
+                    }
+                }) {
                     el = el.text_color(color);
                 }
             }

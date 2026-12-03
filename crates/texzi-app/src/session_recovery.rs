@@ -123,7 +123,7 @@ impl EditorView {
     }
 }
 
-fn scroll_position(doc: &Document) -> Option<(f32, f32)> {
+pub(super) fn scroll_position(doc: &Document) -> Option<(f32, f32)> {
     if doc.displayed_rich() {
         doc.rich_reference
             .api::<RichEditorApi>()

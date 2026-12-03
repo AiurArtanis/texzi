@@ -128,15 +128,15 @@ try {
     $handle = [IntPtr]$workbench.Current.NativeWindowHandle
     Wait-For 'the workbench search' { Find-Named '搜索文件、命令或设置' } | Out-Null
     $phase = 'Markdown source and autosave'
-    Invoke-Named '切换到源码'
-    Wait-For 'Markdown source' { (Find-Named '返回所见即所得') -and (Has-Text 'TEXZI-STARTUP-HEADING') } | Out-Null
+    Invoke-Named '切换到纯文本'
+    Wait-For 'Markdown source' { (Find-Named '切换到富文本') -and (Has-Text 'TEXZI-STARTUP-HEADING') } | Out-Null
     Edit-AndWaitForSave $markdown
     $saved = [IO.File]::ReadAllText($markdown)
     if ($saved.Length -ne $markdownBody.Length + 1 -or $saved.Replace('~', '') -cne $markdownBody) {
         throw 'The Markdown source edit did not preserve the rest of the document.'
     }
     $phase = 'formatted Markdown'
-    Invoke-Named '返回所见即所得'
+    Invoke-Named '切换到富文本'
     Wait-For 'formatted Markdown body' { (Find-Named '格式命令') -and (Has-Text 'TEXZI-STARTUP-BODY') } | Out-Null
     $phase = '20 MiB import and autosave'
     Invoke-Control 'the large.txt file tree item' {

@@ -84,6 +84,7 @@ impl Token {
             Self::Attr => "editor-syntax-attribute",
             Self::Built => "editor-syntax-built-in",
             Self::Macro => "editor-syntax-macro",
+            Self::Deletion => "editor-syntax-deletion",
             Self::Bold | Self::Italic => "editor-syntax-emphasis",
             Self::MarkdownQuote => "editor-syntax-quote",
             _ => return None,

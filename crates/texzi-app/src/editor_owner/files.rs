@@ -383,9 +383,11 @@ impl NativeView {
             }
             let mut profile = snapshot.body.profile;
             profile.default_eol = ending;
-            store
+            let receipt = store
                 .set_serialization(id, snapshot.revision, profile, Some(ending))
-                .map_err(err)?
+                .map_err(err)?;
+            self.carry_serialized_spaces(&store, snapshot.token, &receipt);
+            receipt
         };
         if receipt.changed {
             self.advance_search_scopes(&receipt);

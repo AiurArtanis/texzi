@@ -4,7 +4,7 @@ use nsh_base::rich_editor::{
     model::{Mark, Node},
     transform::ReplaceStep,
 };
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 fn escaped(text: &str) -> String {
     let mut out = String::new();
@@ -85,23 +85,118 @@ pub(super) fn text_step(
     }
     let starts = candidates(p, step.from);
     let ends = candidates(p, step.to);
-    for inserted in inline_spellings(&text) {
+    let needs_heading_spelling = !text.is_empty()
+        && (text.contains([' ', '\t']) || !p.generated_spaces.is_empty())
+        && (0..step.slice.content.child_count())
+            .all(|i| step.slice.content.child(i).marks().is_empty());
+    let heading = needs_heading_spelling
+        .then(|| {
+            let a = p.doc.resolve(step.from).ok()?;
+            let z = p.doc.resolve(step.to).ok()?;
+            (a.parent().ty().name() == "heading" && a.same_parent(&z)).then(|| {
+                (
+                    a.parent_offset == 0,
+                    z.parent_offset == z.parent().content().size(),
+                )
+            })
+        })
+        .flatten();
+    let [literal, escaped, encoded] = inline_spellings(&text);
+    let edges = [false, true].into_iter().filter_map(|escape| {
+        let bounds = heading?;
+        if escape && !text.bytes().any(|b| b.is_ascii_punctuation()) {
+            return None;
+        }
+        super::heading_spaces::edge_spelling(&text, bounds, escape)
+    });
+    let spellings = [(literal, Vec::new()), (escaped, Vec::new())]
+        .into_iter()
+        .chain(edges)
+        .chain(std::iter::once_with(|| {
+            // The general encoder escapes all literal ASCII punctuation, so
+            // these tokens can only have come from its input spaces.
+            let offsets = if heading.is_some() {
+                encoded
+                    .match_indices(super::heading_spaces::ENTITY)
+                    .map(|(at, _)| at)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (encoded, offsets)
+        }));
+    for (inserted, generated) in spellings {
         for &a in &starts {
             for &z in &ends {
                 if a > z || (step.from == step.to && a != z) {
                     continue;
                 }
-                let mut raw = p.source.clone();
-                raw.replace_range(a..z, &inserted);
-                if let Ok(projected) = Projection::parse(next.ty().schema(), raw)
-                    && &projected.doc == next
+                let (left, right) = heading
+                    .map(|_| p.generated_spaces.adjacent(a..z))
+                    .unwrap_or_default();
+                // Try literalizing both witnessed edges first. An edge that
+                // still needs its entity must pass through verbatim.
+                let counts = |n| std::iter::once(n).chain((n != 0).then_some(0));
+                for (before, after) in counts(left).flat_map(|l| counts(right).map(move |r| (l, r)))
                 {
-                    return Some(((a..z, inserted), projected));
+                    let width = super::heading_spaces::ENTITY.len();
+                    let range = a - before * width..z + after * width;
+                    let replacement = if before == 0 && after == 0 {
+                        Cow::Borrowed(inserted.as_str())
+                    } else {
+                        let mut literal = " ".repeat(before);
+                        literal.push_str(&inserted);
+                        literal.extend(std::iter::repeat_n(' ', after));
+                        Cow::Owned(literal)
+                    };
+                    let mut raw = p.source.clone();
+                    raw.replace_range(range.clone(), &replacement);
+                    if let Ok(mut projected) = Projection::parse(next.ty().schema(), raw)
+                        && &projected.doc == next
+                    {
+                        if !generated.is_empty() {
+                            projected
+                                .generated_spaces
+                                .record_inserted(range.start + before, &generated);
+                        }
+                        return Some(((range, replacement.into_owned()), projected));
+                    }
                 }
             }
         }
     }
-    None
+    fenced_line_start(p, next, step, &text)
+}
+
+/// A code line may have less indentation than its opening fence. Typing a
+/// leading space there first needs the missing syntax indentation. The usual
+/// literal edit already ran and the entire proposed document must still match.
+fn fenced_line_start(
+    p: &Projection,
+    next: &Node,
+    step: &ReplaceStep,
+    text: &str,
+) -> Option<(SourceEdit, Projection)> {
+    if step.from != step.to || !text.starts_with([' ', '\t']) {
+        return None;
+    }
+    let pos = p.doc.resolve(step.from).ok()?;
+    let block = p.blocks.get(pos.index(0))?;
+    if pos.depth != 1 || block.opaque || block.node.ty().name() != "codeBlock" {
+        return None;
+    }
+    let indent = super::top_level_fence_indent(&p.source, block.source.start);
+    let at = p.source_position(step.from)?;
+    let before = p.source.get(block.source.start..at)?;
+    let (_, prefix) = before.rsplit_once('\n')?;
+    if prefix.len() >= indent || !prefix.bytes().all(|b| b == b' ') {
+        return None;
+    }
+    let replacement = " ".repeat(indent - prefix.len()) + text;
+    let mut raw = p.source.clone();
+    raw.insert_str(at, &replacement);
+    let projected = Projection::parse(next.ty().schema(), raw).ok()?;
+    (&projected.doc == next).then_some(((at..at, replacement), projected))
 }
 
 struct Verify<'a> {
@@ -421,11 +516,7 @@ fn inline_code(
     }
     let old_text = old.text()?;
     let new_text = new.text()?;
-    let ast = markdown::to_mdast(
-        source.get(block.source.clone())?,
-        &markdown::ParseOptions::gfm(),
-    )
-    .ok()?;
+    let ast = super::parse_import_gfm(source.get(block.source.clone())?).ok()?;
     fn spans<'a>(node: &'a markdown::mdast::Node, out: &mut Vec<&'a markdown::mdast::InlineCode>) {
         if let markdown::mdast::Node::InlineCode(code) = node {
             out.push(code);
@@ -520,11 +611,7 @@ fn image(
     let [(pos, node)] = changes.as_slice() else {
         return None;
     };
-    let ast = markdown::to_mdast(
-        source.get(block.source.clone())?,
-        &markdown::ParseOptions::gfm(),
-    )
-    .ok()?;
+    let ast = super::parse_import_gfm(source.get(block.source.clone())?).ok()?;
     fn images<'a>(node: &'a markdown::mdast::Node, out: &mut Vec<&'a markdown::mdast::Image>) {
         if let markdown::mdast::Node::Image(image) = node {
             out.push(image);

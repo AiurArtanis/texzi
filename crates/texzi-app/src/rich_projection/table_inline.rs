@@ -3,7 +3,7 @@ use super::{Projection, SourceEdit, local_patch, references};
 use markdown::mdast;
 use nsh_base::rich_editor::{
     extensions::Extension,
-    formats::{DocFormat, MarkdownFormat},
+    formats::DocFormat,
     model::{
         AttrParse, AttrSpec, Attrs, DomOutputSpec, Fragment, Node, NodeSpec, ParseRule, Schema,
         TextRender,
@@ -147,7 +147,7 @@ pub(super) fn import(
         .map(|(i, range)| (range.clone(), format!("{PREFIX}{i}{SUFFIX}")))
         .collect();
     let input = references::import_with_source_edits(ast, source, definitions, edits)?;
-    let imported = MarkdownFormat::default().parse(schema, &input).ok()?;
+    let imported = super::import_format().parse(schema, &input).ok()?;
     let mut seen = vec![false; spans.len()];
     let root = restore(schema, &imported, source, spans, &mut seen)?;
     if !seen.into_iter().all(|found| found) || root.len() != 1 {

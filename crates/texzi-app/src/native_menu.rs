@@ -7,16 +7,14 @@ use std::rc::Rc;
 
 pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
     ("mod+o", "texzi.file.open"),
+    ("mod+shift+o", "texzi.folder.open"),
     ("mod+s", "texzi.file.save"),
     ("mod+shift+s", "texzi.file.saveAs"),
     ("f3", "texzi.find.next"),
     ("shift+f3", "texzi.find.previous"),
     ("mod+shift+w", "texzi.window.close"),
     ("mod+shift+n", "texzi.window.new"),
-    ("f1", "texzi.commandPalette.open"),
-    ("mod+shift+p", "texzi.commandPalette.open"),
-    ("mod+e", "texzi.navigation.quickOpen"),
-    ("mod+p", "texzi.navigation.spotlight"),
+    ("mod+k", "texzi.navigation.spotlight"),
     ("mod+,", "texzi.settings.open"),
     ("alt+p", "texzi.view.openPagedPreview"),
     ("mod+f4", "texzi.tab.close"),
@@ -28,6 +26,8 @@ pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
     ("shift+alt+down", "texzi.edit.copyLineDown"),
     ("mod+shift+f", "texzi.find.inFolder"),
     ("mod+\\", "texzi.group.splitRight"),
+    ("mod+shift+\\", "texzi.group.splitDown"),
+    ("mod+[", "texzi.sidebar.toggle"),
     ("mod+g", "texzi.navigation.gotoLine"),
     ("mod+pagedown", "texzi.tab.next"),
     ("mod+pageup", "texzi.tab.previous"),
@@ -37,29 +37,49 @@ pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
 ];
 pub(super) const MENU_KEY: &str = "f10";
 
+pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
+    ("撤销与重做", &["texzi.edit.undo", "texzi.edit.redo"]),
+    (
+        "剪贴板与选区",
+        &[
+            "texzi.edit.cut",
+            "texzi.edit.copy",
+            "texzi.edit.paste",
+            "texzi.edit.selectAll",
+        ],
+    ),
+    (
+        "文内查找替换",
+        &["texzi.find.open", "texzi.find.replaceOpen"],
+    ),
+];
+pub(super) const ZEN_STROKE: &str = "f11";
+pub(super) const ZEN_COMMAND: &str = "texzi.view.toggleZen";
+pub(super) const PLANNED_MODES: &[&str] = &["打字机模式", "聚光灯模式", "安静模式"];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuGroup {
     File,
-    Edit,
     Appearance,
+    Mode,
 }
 
 impl MenuGroup {
-    pub(super) const ALL: [Self; 3] = [Self::File, Self::Edit, Self::Appearance];
+    pub(super) const ALL: [Self; 3] = [Self::File, Self::Appearance, Self::Mode];
 
     pub(super) fn shortcut(self) -> &'static str {
         match self {
             Self::File => "alt+f",
-            Self::Edit => "alt+e",
             Self::Appearance => "alt+v",
+            Self::Mode => "alt+m",
         }
     }
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::File => "文件(&F)",
-            Self::Edit => "编辑(&E)",
             Self::Appearance => "外观(&V)",
+            Self::Mode => "模式(&M)",
         }
     }
 
@@ -78,18 +98,6 @@ impl MenuGroup {
                 "texzi.file.saveAs",
                 "texzi.tab.close",
             ],
-            Self::Edit => &[
-                "texzi.edit.undo",
-                "texzi.edit.redo",
-                "",
-                "texzi.edit.cut",
-                "texzi.edit.copy",
-                "texzi.edit.paste",
-                "texzi.edit.selectAll",
-                "",
-                "texzi.find.open",
-                "texzi.find.replaceOpen",
-            ],
             Self::Appearance => &[
                 "texzi.sidebar.toggle",
                 "texzi.editor.toggleWrap",
@@ -97,6 +105,7 @@ impl MenuGroup {
                 "texzi.appearance.light",
                 "texzi.appearance.dark",
             ],
+            Self::Mode => &[ZEN_COMMAND],
         }
     }
 }
@@ -119,6 +128,7 @@ pub struct Command {
     pub id: String,
     pub name: String,
     pub group: String,
+    pub keywords: Vec<String>,
     pub keys: Vec<String>,
 }
 
@@ -135,6 +145,12 @@ pub fn commands() -> Vec<Command> {
             id: c["id"].as_str().unwrap().into(),
             name: c["name"].as_str().unwrap().into(),
             group: c["category"].as_str().unwrap().into(),
+            keywords: c["keywords"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|keyword| keyword.as_str().map(str::to_owned))
+                .collect(),
             keys: c["defaultKeys"]
                 .as_array()
                 .unwrap()
@@ -156,23 +172,56 @@ pub fn commands() -> Vec<Command> {
             id: id.into(),
             name: name.into(),
             group: "帮助与外观".into(),
+            keywords: Vec::new(),
             keys: vec![],
         });
     }
+    commands.extend([
+        Command {
+            id: "texzi.text.transform".into(),
+            name: "文本处理：预览批量更改".into(),
+            group: "文本处理".into(),
+            keywords: Vec::new(),
+            keys: vec![],
+        },
+        Command {
+            id: crate::rich_links::OPEN_COMMAND.into(),
+            name: "打开当前链接".into(),
+            group: "富文本".into(),
+            keywords: Vec::new(),
+            keys: vec!["Ctrl+Enter".into()],
+        },
+    ]);
     for command in &mut commands {
-        let keys: &[&str] = match command.id.as_str() {
-            "texzi.navigation.spotlight" => &["Ctrl+K", "Ctrl+P"],
-            "texzi.navigation.quickOpen" => &["Ctrl+E"],
-            "texzi.view.toggleZen" => &["Ctrl+K Ctrl+Z"],
-            "texzi.view.openPagedPreview" => &["Alt+P"],
-            "texzi.file.saveAll" | "texzi.folder.close" => &[],
-            "texzi.settings.open" => {
-                command.name = "外观主题设置".into();
-                &["Ctrl+,"]
+        match command.id.as_str() {
+            ZEN_COMMAND => command.name = "专注模式".into(),
+            "texzi.sidebar.toggle" => command.name = "显示／隐藏侧边栏".into(),
+            "texzi.markdown.toggleSource" => command.name = "切换富文本／纯文本".into(),
+            "texzi.settings.open" => command.name = "外观主题设置".into(),
+            _ => {}
+        }
+        match command.id.as_str() {
+            "texzi.navigation.spotlight"
+            | "texzi.folder.open"
+            | "texzi.sidebar.toggle"
+            | "texzi.group.splitDown"
+            | "texzi.view.openPagedPreview"
+            | "texzi.settings.open" => {
+                command.keys = SHELL_SHORTCUTS
+                    .iter()
+                    .filter(|(_, id)| *id == command.id.as_str())
+                    .map(|(stroke, _)| shortcut_label(stroke))
+                    .collect();
             }
-            _ => continue,
-        };
-        command.keys = keys.iter().map(|key| (*key).to_owned()).collect();
+            ZEN_COMMAND => command.keys = vec![shortcut_label(ZEN_STROKE)],
+            "texzi.markdown.toggleSource" => command.keys = vec!["Ctrl+E".into()],
+            "texzi.navigation.quickOpen"
+            | "texzi.commandPalette.open"
+            | "texzi.view.toggleFullScreen"
+            | "texzi.file.saveAll"
+            | "texzi.folder.close" => command.keys.clear(),
+            _ => {}
+        }
     }
     commands
 }
@@ -189,16 +238,26 @@ pub fn role(id: &str) -> Option<MenuRole> {
     })
 }
 
+pub(super) fn shortcut_label(stroke: &str) -> String {
+    stroke
+        .split('+')
+        .map(|part| match part {
+            "mod" | "ctrl" => "Ctrl".into(),
+            "alt" => "Alt".into(),
+            "shift" => "Shift".into(),
+            value => value.to_ascii_uppercase(),
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn key(text: &str) -> Option<String> {
-    // Native accelerators are single strokes. Chords are registered once in
-    // the application keymap, preserving the second stroke's modifiers.
     (!text.contains(' ') && !text.contains("Drag"))
         .then(|| text.to_ascii_lowercase().replace("ctrl", "mod"))
 }
 
 pub(super) fn displayed_key(command: &Command) -> Option<&str> {
     match command.id.as_str() {
-        "texzi.sidebar.toggle" => Some("Ctrl+K Ctrl+B"),
         "texzi.group.focusIndex" => Some("Ctrl+1 / Ctrl+2"),
         _ => command.keys.first().map(String::as_str),
     }
@@ -214,8 +273,8 @@ pub fn application_shortcuts() -> Vec<nsh_core::prelude::SharedString> {
             .iter()
             .map(|(stroke, _)| (*stroke).to_owned()),
     );
-    shortcuts.insert("mod+k".to_owned());
     shortcuts.insert(MENU_KEY.to_owned());
+    shortcuts.insert(ZEN_STROKE.to_owned());
     shortcuts.extend(MenuGroup::ALL.map(|group| group.shortcut().to_owned()));
     for index in 1..=8 {
         shortcuts.insert(format!("mod+{index}"));
@@ -223,45 +282,37 @@ pub fn application_shortcuts() -> Vec<nsh_core::prelude::SharedString> {
     shortcuts.into_iter().map(Into::into).collect()
 }
 
-pub fn install(
-    run: Rc<dyn Fn(&str)>,
-    blocked: impl Fn(&str) -> Option<String>,
-    chord_pending: bool,
-) {
-    set_application_menu(groups(&run, &blocked, chord_pending));
+pub fn install(run: Rc<dyn Fn(&str)>, blocked: impl Fn(&str) -> Option<String>, zen_active: bool) {
+    set_application_menu(groups(&run, &blocked, zen_active));
 }
 
 pub(super) fn groups(
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
-    chord_pending: bool,
+    zen_active: bool,
 ) -> Vec<MenuItem> {
     MenuGroup::ALL
         .into_iter()
-        .map(|group| {
-            MenuItem::submenu(
-                group.label(),
-                entries(group.commands(), run, blocked, chord_pending),
-            )
-        })
+        .map(|group| MenuItem::submenu(group.label(), entries(group, run, blocked, zen_active)))
         .collect()
 }
 
 pub(super) fn entries(
-    ids: &[&str],
+    group: MenuGroup,
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
-    chord_pending: bool,
+    zen_active: bool,
 ) -> Vec<MenuItem> {
     let commands = commands();
     let mut entries = Vec::new();
     let mut separator = false;
-    for &id in ids {
+    for &id in group.commands() {
         if id.is_empty() {
             separator = !entries.is_empty();
             continue;
         }
-        if blocked(id).is_some() {
+        let unavailable = blocked(id).is_some();
+        if unavailable && id != ZEN_COMMAND {
             continue;
         }
         if std::mem::take(&mut separator) {
@@ -271,8 +322,6 @@ pub(super) fn entries(
             .iter()
             .find(|c| c.id == id)
             .unwrap_or_else(|| panic!("unknown menu command: {id}"));
-        // Ctrl+B belongs to bold in rich text. The shared native menu cannot
-        // install a context-free accelerator that steals it before the editor.
         let displayed_key = displayed_key(command);
         let mut item = match role(id) {
             Some(role) => MenuItem::role(role).label(command.name.clone()),
@@ -282,14 +331,22 @@ pub(super) fn entries(
                 MenuItem::new(command.name.clone()).on_select(move || run(&id))
             }
         };
-        if let Some(shortcut) = displayed_key.and_then(key).filter(|_| !chord_pending) {
+        if let Some(shortcut) = displayed_key.and_then(key) {
             item = item.shortcut(&shortcut);
-        } else if let Some(chord) = displayed_key {
-            // A tab separates the native accelerator column without claiming
-            // that the native single-stroke matcher implements the chord.
-            item = item.label(format!("{}\t{chord}", command.name));
+        } else if let Some(label) = displayed_key {
+            item = item.label(format!("{}\t{label}", command.name));
+        }
+        if id == ZEN_COMMAND {
+            item = item.checked(zen_active).disabled(unavailable);
         }
         entries.push(item);
+    }
+    if group == MenuGroup::Mode {
+        entries.extend(
+            PLANNED_MODES
+                .iter()
+                .map(|name| MenuItem::new(format!("{name} · 即将上线")).disabled(true)),
+        );
     }
     entries
 }
@@ -297,6 +354,46 @@ pub(super) fn entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbench_shortcuts_use_the_final_single_strokes() {
+        let required = [
+            ("mod+k", "texzi.navigation.spotlight", "Ctrl+K"),
+            ("mod+shift+o", "texzi.folder.open", "Ctrl+Shift+O"),
+            ("mod+[", "texzi.sidebar.toggle", "Ctrl+["),
+            ("mod+shift+\\", "texzi.group.splitDown", "Ctrl+Shift+\\"),
+        ];
+        let commands = commands();
+        for (key, id, label) in required {
+            assert!(
+                SHELL_SHORTCUTS.contains(&(key, id)),
+                "{key} must route to {id}"
+            );
+            let command = commands.iter().find(|command| command.id == id).unwrap();
+            assert_eq!(command.keys, [label]);
+            assert_eq!(displayed_key(command), Some(label));
+        }
+        // The Windows platform reserves F11 in the generic keymap. Its
+        // enabled native menu action is the sole accelerator for Zen.
+        let zen = commands
+            .iter()
+            .find(|command| command.id == ZEN_COMMAND)
+            .unwrap();
+        assert_eq!(zen.name, "专注模式");
+        assert_eq!(displayed_key(zen), Some("F11"));
+        assert!(role(ZEN_COMMAND).is_none());
+        for obsolete in ["f11", "f1", "mod+shift+p", "mod+p", "mod+e"] {
+            assert!(!SHELL_SHORTCUTS.iter().any(|(key, _)| *key == obsolete));
+        }
+        for id in [
+            "texzi.commandPalette.open",
+            "texzi.navigation.quickOpen",
+            "texzi.view.toggleFullScreen",
+        ] {
+            let command = commands.iter().find(|command| command.id == id).unwrap();
+            assert!(command.keys.is_empty(), "old shortcut for {id}");
+        }
+    }
     #[test]
     fn application_shortcuts_keep_window_commands_and_leave_text_roles_to_the_editor() {
         use nsh_core::keymap::Keystroke;
@@ -306,16 +403,28 @@ mod tests {
             .collect();
         let contains = |s| strokes.contains(&Keystroke::parse_with(s, false).unwrap());
         for global in [
-            "ctrl+o", "ctrl+e", "ctrl+k", "ctrl+1", "ctrl+8", "f1", "ctrl+f4", "f10", "alt+f",
+            "ctrl+o",
+            "ctrl+shift+o",
+            "ctrl+k",
+            "ctrl+[",
+            "f11",
+            "ctrl+shift+\\",
+            "ctrl+1",
+            "ctrl+8",
+            "ctrl+f4",
+            "f10",
+            "alt+f",
         ] {
             assert!(
                 contains(global),
                 "window command {global} must remain reachable in rich text"
             );
         }
-        // Ctrl+E is the product's global Quick Open alias. Inline code is
-        // deliberately Unassigned in COMMANDS, despite NSH's default binding.
         for editor in [
+            "ctrl+e",
+            "ctrl+p",
+            "ctrl+shift+p",
+            "f1",
             "ctrl+b",
             "ctrl+i",
             "ctrl+z",
@@ -340,7 +449,7 @@ mod tests {
     #[test]
     fn every_native_menu_entry_resolves_and_its_accelerator_parses() {
         let commands = commands();
-        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 8, 4]) {
+        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 4, 1]) {
             let items = group.commands().iter().filter(|id| !id.is_empty());
             assert_eq!(items.clone().count(), expected_count, "{}", group.label());
             for id in items {
@@ -369,9 +478,7 @@ mod tests {
                 .all(|command| !REMOVED_COMMANDS.contains(&command.id.as_str()))
         );
         for (key, id) in [
-            ("mod+shift+p", "texzi.commandPalette.open"),
-            ("mod+p", "texzi.navigation.spotlight"),
-            ("mod+e", "texzi.navigation.quickOpen"),
+            ("mod+k", "texzi.navigation.spotlight"),
             ("mod+,", "texzi.settings.open"),
             ("alt+p", "texzi.view.openPagedPreview"),
         ] {
@@ -391,21 +498,32 @@ mod tests {
                 .keys
                 .as_slice()
         };
-        assert_eq!(keys("texzi.navigation.spotlight"), ["Ctrl+K", "Ctrl+P"]);
-        assert_eq!(keys("texzi.view.toggleZen"), ["Ctrl+K Ctrl+Z"]);
+        assert_eq!(keys("texzi.markdown.toggleSource"), ["Ctrl+E"]);
         assert!(keys("texzi.file.saveAll").is_empty());
         assert!(keys("texzi.folder.close").is_empty());
-        assert!(
-            MenuGroup::Edit
-                .commands()
-                .contains(&"texzi.find.replaceOpen")
+        assert_eq!(
+            TOOLBOX_GROUPS
+                .iter()
+                .flat_map(|(_, ids)| ids.iter().copied())
+                .collect::<Vec<_>>(),
+            [
+                "texzi.edit.undo",
+                "texzi.edit.redo",
+                "texzi.edit.cut",
+                "texzi.edit.copy",
+                "texzi.edit.paste",
+                "texzi.edit.selectAll",
+                "texzi.find.open",
+                "texzi.find.replaceOpen",
+            ]
         );
+        assert!(PLANNED_MODES.iter().all(|name| {
+            commands
+                .iter()
+                .all(|command| command.name.as_str() != *name)
+        }));
         assert!(SHELL_SHORTCUTS.contains(&("mod+h", "texzi.find.replaceOpen")));
-        for id in [
-            "texzi.file.saveAll",
-            "texzi.view.toggleZen",
-            "texzi.help.guide",
-        ] {
+        for id in ["texzi.file.saveAll", "texzi.help.guide"] {
             assert!(commands.iter().any(|command| command.id == id));
             assert!(
                 MenuGroup::ALL
@@ -416,7 +534,8 @@ mod tests {
         let strokes = application_shortcuts();
         for (key, expected) in [
             ("alt+f", true),
-            ("alt+e", true),
+            ("alt+e", false),
+            ("alt+m", true),
             ("alt+v", true),
             ("alt+s", false),
             ("alt+g", false),

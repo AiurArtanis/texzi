@@ -3,10 +3,13 @@ use nsh_base::editor::*;
 use nsh_core::prelude::*;
 use std::{cell::RefCell, ops::Range, rc::Rc, time::Instant};
 use texzi_document as doc;
+use texzi_search::Rope;
+use unicode_segmentation::UnicodeSegmentation;
 
 mod cold_history;
 mod commands;
 mod files;
+mod heading_spaces;
 mod search;
 pub(crate) use files::SaveError;
 pub(crate) use files::{
@@ -17,6 +20,7 @@ pub(crate) use search::SearchScope;
 pub struct Owner {
     loading_history: std::cell::Cell<bool>,
     search_scopes: search::ScopeRegistry,
+    heading_spaces: heading_spaces::History,
     store: RefCell<doc::Store>,
     changed: Signal<u64>,
     clock: Instant,
@@ -29,6 +33,78 @@ pub struct NativeView {
     composing: Signal<bool>,
     selection_changed: Signal<u64>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CursorPosition {
+    LineColumn { line: usize, column: usize },
+    Multiple(usize),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CursorFeedback {
+    position: CursorPosition,
+    selected: usize,
+}
+
+impl CursorFeedback {
+    pub(crate) fn caption(self, compact: bool) -> String {
+        let selected = self.selected;
+        match self.position {
+            CursorPosition::LineColumn { line, column } if selected == 0 => {
+                format!("行 {line}，列 {column}")
+            }
+            CursorPosition::LineColumn { line, column } if compact => {
+                format!("{line}:{column} · 选{selected}")
+            }
+            CursorPosition::LineColumn { line, column } => {
+                format!("行 {line}，列 {column}（已选 {selected}）")
+            }
+            CursorPosition::Multiple(count) if compact && selected == 0 => format!("{count} 光标"),
+            CursorPosition::Multiple(count) if compact => format!("{count} 光标·选{selected}"),
+            CursorPosition::Multiple(count) if selected == 0 => format!("{count} 个光标"),
+            CursorPosition::Multiple(count) => format!("{count} 个光标（已选 {selected}）"),
+        }
+    }
+
+    pub(crate) fn accessibility_label(self) -> String {
+        let selected = self.selected;
+        match self.position {
+            CursorPosition::LineColumn { line, column } if selected == 0 => {
+                format!("转到行/列（当前：行 {line}，列 {column}）")
+            }
+            CursorPosition::LineColumn { line, column } => {
+                format!("转到行/列（当前：行 {line}，列 {column}，已选中 {selected} 个字符）")
+            }
+            CursorPosition::Multiple(count) if selected == 0 => {
+                format!("{count} 个光标（无选中字符）")
+            }
+            CursorPosition::Multiple(count) => format!("{count} 个光标，共选中 {selected} 个字符"),
+        }
+    }
+}
+
+fn grapheme_count(rope: &Rope, range: Range<usize>) -> usize {
+    let selected = rope.byte_slice(range);
+    // Store normalizes all line endings to LF, so every ASCII byte is a grapheme.
+    if selected.chunks().all(str::is_ascii) {
+        return selected.len_bytes();
+    }
+    // LF has a Unicode grapheme boundary on both sides. Keep each line
+    // intact across Rope leaves so its RI, ZWJ and Indic context is preserved.
+    selected
+        .lines()
+        .map(|line| {
+            if line.chunks().all(str::is_ascii) {
+                return line.len_bytes();
+            }
+            line.as_str().map_or_else(
+                || line.to_string().graphemes(true).count(),
+                |text| text.graphemes(true).count(),
+            )
+        })
+        .sum()
+}
+
 impl NativeView {
     #[cfg(test)]
     pub fn from_text(raw: &str) -> Rc<Self> {
@@ -57,6 +133,7 @@ impl NativeView {
             owner: Rc::new(Owner {
                 loading_history: std::cell::Cell::new(false),
                 search_scopes: RefCell::default(),
+                heading_spaces: RefCell::default(),
                 store: RefCell::new(store),
                 changed: signal(0),
                 clock: Instant::now(),
@@ -107,36 +184,72 @@ impl NativeView {
             )
         })
     }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        self.track();
+        self.selection_changed.get();
+        self.owner.store.borrow().view(self.view).is_ok_and(|view| {
+            view.selection
+                .selections
+                .iter()
+                .any(|selection| !selection.range().is_empty())
+        })
+    }
+
     pub(crate) fn cursor_status(&self) -> Option<String> {
+        Some(self.cursor_feedback(Some(0))?.caption(false))
+    }
+
+    /// Rich selections supply a count from the displayed document because
+    /// their mapped source spans can include hidden Markdown punctuation.
+    pub(crate) fn cursor_feedback(
+        &self,
+        visible_selected: Option<usize>,
+    ) -> Option<CursorFeedback> {
         self.track();
         self.selection_changed.get();
         let store = self.owner.store.borrow();
         let view = store.view(self.view).ok()?;
-        if view.selection.selections.len() > 1 {
-            return Some(format!("{} 个光标", view.selection.selections.len()));
+        let selection = &view.selection;
+        let snapshot = store.snapshot(view.doc).ok()?;
+        let body = &snapshot.body;
+        let selected = visible_selected.unwrap_or_else(|| {
+            selection
+                .selections
+                .iter()
+                .map(doc::Selection::range)
+                .filter(|range| !range.is_empty())
+                .map(|range| grapheme_count(body.source(), range))
+                .sum()
+        });
+        if selection.selections.len() > 1 {
+            return Some(CursorFeedback {
+                position: CursorPosition::Multiple(selection.selections.len()),
+                selected,
+            });
         }
-        let head = view
-            .selection
+        let head = selection
             .selections
-            .get(view.selection.primary)?
+            .get(selection.primary)?
             .head
             .position
             .offset;
-        let snapshot = store.snapshot(view.doc).ok()?;
-        let body = &snapshot.body;
         let (line, scalar_column) = body.line_column(head).ok()?;
         let start = body.logical_line_bytes(line - 1)?.start;
         let column = if head - start == scalar_column - 1 {
             scalar_column
         } else {
-            use unicode_segmentation::UnicodeSegmentation;
-            let prefix = body.source().byte_slice(start..head);
-            prefix.as_str().map_or_else(
-                || prefix.to_string().graphemes(true).count(),
-                |text| text.graphemes(true).count(),
-            ) + 1
+            grapheme_count(body.source(), start..head) + 1
         };
-        Some(format!("行 {line}，列 {column}"))
+        Some(CursorFeedback {
+            position: CursorPosition::LineColumn { line, column },
+            selected,
+        })
+    }
+
+    pub(crate) fn notify_cursor_selection(&self) {
+        self.selection_changed
+            .update(|value| *value = value.wrapping_add(1));
     }
     pub fn trace_state(&self, action: &str) {
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -289,7 +402,12 @@ impl ExternalDocument for NativeView {
                 tick,
             )
             .map_err(err)?;
+        let previous_spaces = self.heading_spaces_in(&store, revision);
         let r = store.submit_view(plan).map_err(err)?;
+        if r.changed && !previous_spaces.is_empty() && !r.forward.is_empty() {
+            let surviving = previous_spaces.after_source_edit(&r);
+            self.record_spaces_at(&store, &r.snapshot, &surviving);
+        }
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
             log::info!(
                 "TX04_IME_OWNER action=submit kind={:?} previous={} revision={} bytes={}",
@@ -358,8 +476,7 @@ impl ExternalDocument for NativeView {
         let snapshot = self.read(&store);
         drop(store);
         if changed {
-            self.selection_changed
-                .update(|value| *value = value.wrapping_add(1));
+            self.notify_cursor_selection();
         }
         snapshot
     }
@@ -381,5 +498,75 @@ impl ExternalDocument for NativeView {
     }
     fn notify(&self) {
         self.owner.changed.update(|x| *x = x.wrapping_add(1));
+    }
+}
+
+#[cfg(test)]
+mod cursor_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn cursor_feedback_counts_disjoint_selections_and_restores_the_total_on_undo() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let source = NativeView::fixture("river\r\nriver\nriver\n折光云母e\u{301}👩🏽‍💻");
+        let select = |ranges| {
+            let now = source.snapshot().unwrap();
+            source
+                .select(
+                    now.revision,
+                    now.view_epoch,
+                    ExternalSelections { ranges, primary: 0 },
+                )
+                .unwrap()
+        };
+        let status = || source.cursor_feedback(None).unwrap();
+        assert!(!source.has_selection());
+        select(vec![(0, 5), (6, 11), (12, 17)]);
+        assert!(source.has_selection());
+        assert_eq!(status().caption(false), "3 个光标（已选 15）");
+        assert_eq!(status().caption(true), "3 光标·选15");
+
+        let mixed = select(vec![(5, 0), (6, 11), (12, 12)]);
+        assert_eq!(status().accessibility_label(), "3 个光标，共选中 10 个字符");
+        source
+            .edit(
+                mixed.revision,
+                mixed.view_epoch,
+                vec![(0..5, "R".into()), (6..11, "R".into())],
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(1, 1), (3, 3), (4, 4)],
+                },
+                ExternalEditKind::Other,
+            )
+            .unwrap();
+        assert!(!source.has_selection());
+        assert_eq!(status().caption(true), "3 光标");
+        assert_eq!(status().accessibility_label(), "3 个光标（无选中字符）");
+        source.undo_redo(true).unwrap();
+        assert_eq!(status().selected, 10);
+        assert_eq!(source.snapshot().unwrap().selections, mixed.selections);
+
+        select(vec![(0, 6)]);
+        assert_eq!(status().caption(false), "行 2，列 1（已选 6）");
+        select(vec![(11, 12)]);
+        assert_eq!(status().selected, 1);
+        let last = "river\nriver\nriver\n".len();
+        select(vec![(last, mixed.rope.len_bytes())]);
+        assert_eq!(status().selected, 6);
+    }
+
+    #[test]
+    fn rope_selection_graphemes_match_contiguous_unicode_across_leaves() {
+        let sample = "A河e\u{301}👩🏽‍💻🇨🇳🇵🇱क्\u{0937}\n".repeat(320);
+        let rope = Rope::from_str(&sample);
+        assert!(rope.chunks().count() > 1);
+        for range in [0..sample.len(), 1..sample.len() - 1] {
+            assert_eq!(
+                grapheme_count(&rope, range.clone()),
+                sample[range].graphemes(true).count()
+            );
+        }
     }
 }

@@ -1,6 +1,10 @@
-use super::{CHEVRON_DOWN_ICON, SEARCH_ICON, divider, frame, secondary_foreground, shell_glyph};
+use super::{
+    CHEVRON_DOWN_ICON, SEARCH_ICON, quiet_control_edge, quiet_divider_color, recessed_surface,
+    secondary_foreground, shell_glyph,
+};
 use crate::origami::{
-    CONTROL_STATES, border_width, center_action, color, font_size, input_focus, metric,
+    CONTROL_STATES, PaletteId, border_width, center_action, color, font_size, input_focus, metric,
+    palette_ribbon, palette_sample,
 };
 use crate::{native_menu, settings};
 use nsh_core::{
@@ -14,9 +18,9 @@ use std::{path::PathBuf, rc::Rc};
 #[path = "settings_view/explorer_card.rs"]
 mod explorer_card;
 
-const THEME_CARD_WIDTH: f32 = 108.0;
-const THEME_CARD_GAP: f32 = 10.0;
-const THEME_OPTIONS_WIDTH: f32 = 3.0 * THEME_CARD_WIDTH + 2.0 * THEME_CARD_GAP;
+const PALETTE_CARD_WIDTH: f32 = 100.0;
+const PALETTE_CARD_GAP: f32 = 10.0;
+const PALETTE_OPTIONS_WIDTH: f32 = 5.0 * PALETTE_CARD_WIDTH + 4.0 * PALETTE_CARD_GAP;
 const CARD_RADIUS: f32 = 11.0;
 
 const CATEGORIES: &[&str] = &[
@@ -30,6 +34,7 @@ const CATEGORIES: &[&str] = &[
 ];
 const COMMON: &[&str] = &[
     settings::THEME,
+    settings::PALETTE,
     settings::FONT_FAMILY,
     settings::FONT_SIZE,
     settings::WRAP_TEXT,
@@ -52,38 +57,45 @@ pub(super) struct SettingsView {
     query: Signal<String>,
     folder_scope: Signal<bool>,
     target: Signal<Option<&'static str>>,
+    font_size_draft: Signal<Option<FieldDraft>>,
     field: ElementRef,
     pub search: ElementRef,
+    composing_input: Signal<Option<&'static str>>,
     bindings: Vec<Binding>,
 }
 
 impl SettingsView {
-    pub fn new(chords: &'static [(&'static str, &'static str)]) -> Self {
+    pub fn new() -> Self {
         let names = native_menu::commands();
         let rows = native_menu::SHELL_SHORTCUTS
             .iter()
             .map(|&(key, id)| {
                 (
-                    pretty_key(key),
+                    native_menu::shortcut_label(key),
                     id,
                     "窗口快捷键",
                     "窗口聚焦，模态与组字优先",
                 )
             })
             .chain([(
-                pretty_key(super::CHORD_PREFIX),
-                "texzi.navigation.spotlight",
+                native_menu::shortcut_label(native_menu::ZEN_STROKE),
+                native_menu::ZEN_COMMAND,
                 "窗口快捷键",
-                "打开全部并聚焦查询",
+                "窗口聚焦，模态与组字优先",
             )])
-            .chain(chords.iter().map(|&(key, id)| {
-                (
-                    format!("Ctrl+K {}", pretty_key(key)),
-                    id,
-                    "窗口续键",
-                    "Ctrl+K 唤起的全部范围，空查询框实焦且在 1.5 秒内",
-                )
-            }));
+            .chain(
+                names
+                    .iter()
+                    .find(|command| command.id == "texzi.markdown.toggleSource")
+                    .and_then(|command| {
+                        Some((
+                            command.keys.first()?.clone(),
+                            "texzi.markdown.toggleSource",
+                            "编辑器快捷键",
+                            "活动 Markdown 正文，模态与组字优先",
+                        ))
+                    }),
+            );
         let bindings = rows
             .filter_map(|(key, id, source, context)| {
                 let name = names.iter().find(|command| command.id == id)?.name.clone();
@@ -101,8 +113,10 @@ impl SettingsView {
             query: signal(String::new()),
             folder_scope: signal(false),
             target: signal(None),
+            font_size_draft: signal(None),
             field: element_ref(),
             search: element_ref(),
+            composing_input: signal(None),
             bindings,
         }
     }
@@ -114,12 +128,47 @@ impl SettingsView {
         self.query.set(id.into());
     }
 
+    pub(super) fn open_appearance(&self) {
+        self.section.set(
+            settings::definition(settings::THEME)["category"]
+                .as_str()
+                .unwrap(),
+        );
+        self.target.set(Some(settings::THEME));
+        self.query.set(String::new());
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        self.composing_input.get().is_some()
+    }
+
     pub(super) fn focus(&self) {
+        self.search.focus();
+    }
+
+    pub(super) fn focus_target(&self) {
         if self.target.get_untracked().is_some() && self.field.node().is_some() {
             self.field.focus();
         } else {
-            self.search.focus();
+            self.focus();
         }
+    }
+
+    pub(super) fn commit_font_size(
+        &self,
+        settings: &settings::Settings,
+        root: Signal<Option<PathBuf>>,
+    ) {
+        commit_field(
+            settings,
+            settings::FONT_SIZE,
+            selected_root(self, root).as_deref(),
+            self.font_size_draft,
+        );
+    }
+
+    pub(super) fn discard_font_size_draft(&self) {
+        self.font_size_draft.set(None);
     }
 }
 
@@ -132,17 +181,14 @@ pub(super) fn spotlight_entries() -> impl Iterator<Item = nsh_base::CommandItem>
     })
 }
 
-fn pretty_key(stroke: &str) -> String {
-    stroke
-        .split('+')
-        .map(|part| match part {
-            "mod" | "ctrl" => "Ctrl".into(),
-            "alt" => "Alt".into(),
-            "shift" => "Shift".into(),
-            value => value.to_ascii_uppercase(),
-        })
-        .collect::<Vec<_>>()
-        .join("+")
+const SEARCH_INPUT: &str = "search";
+
+fn update_composition(input: Signal<Option<&'static str>>, id: &'static str, composing: bool) {
+    if composing {
+        input.set(Some(id));
+    } else if input.get_untracked() == Some(id) {
+        input.set(None);
+    }
 }
 
 fn segment_panel() -> View {
@@ -155,27 +201,32 @@ fn segment_panel() -> View {
         .p(px(3.0))
         .rounded(px(9.0))
         .border(border_width)
-        .border_color(divider)
-        .bg(|| color("paper-subtle"))
+        .border_color(quiet_control_edge)
+        .bg(recessed_surface)
 }
 
 fn choice_control(selected: impl Fn() -> bool + Clone + 'static) -> nsh_base::ButtonElement {
     let fill = selected.clone();
     let ink = selected.clone();
-    let edge = selected.clone();
+    let shadow = selected.clone();
     center_action(nsh_base::button())
         .h(px(25.0))
         .px(px(11.0))
         .app_class(CONTROL_STATES)
         .rounded(px(6.5))
         .border(border_width)
-        .border_color(move || {
-            color(if edge() {
-                "seam-strong"
-            } else {
-                "control-face"
-            })
-        })
+        .border_color(quiet_control_edge)
+        .style_when(
+            move || shadow() && border_width().0 <= 1.0,
+            |style| {
+                style.shadow([nsh_core::BoxShadow {
+                    offset_y: px(1.0),
+                    blur: px(2.0),
+                    color: nsh_core::Color(0x00000012),
+                    ..Default::default()
+                }])
+            },
+        )
         .bg(move || {
             color(if fill() {
                 "tab-active-bg"
@@ -199,55 +250,59 @@ fn choice(
     )
 }
 
-fn theme_choice(
-    label: &'static str,
-    mode: &str,
+fn palette_choice(
+    palette: PaletteId,
     selected: impl Fn() -> bool + Clone + 'static,
-) -> nsh_base::ButtonElement {
+) -> nsh_base::RadioElement {
     let chosen = selected.clone();
-    let ring = selected.clone();
-    let light = crate::origami::sample_color("paper-subtle").light;
-    let dark = crate::origami::sample_color("paper").dark;
-    let (preview, caption) = match mode {
-        "light" => (view().bg(light), "浅色云母"),
-        "dark" => (view().bg(dark), "深色折光"),
-        _ => (
-            view()
-                .bg_linear(deg(110.0))
-                .gradient_from(light)
-                .gradient_from_position(nsh_core::geometry::percentage(0.5))
-                .gradient_to(dark)
-                .gradient_to_position(nsh_core::geometry::percentage(0.5)),
-            label,
-        ),
-    };
-    center_action(nsh_base::button())
-        .selected(selected)
+    let width = selected.clone();
+    let checked = selected.clone();
+    let paper = palette_sample(palette, "paper");
+    let midpoint = nsh_core::geometry::percentage(0.5);
+    center_action(nsh_base::radio())
+        .checked(selected)
         .app_class(CONTROL_STATES)
         .rounded(px(10.0))
-        .bg(|| color("paper"))
+        .bg(recessed_surface)
         .text_color(|| color("ink-1"))
-        .w(px(THEME_CARD_WIDTH))
+        .w(px(PALETTE_CARD_WIDTH))
         .max_w(relative(1.0))
         .h(px(86.0))
         .p(px(7.0))
         .gap(px(6.0))
-        .border(border_width)
-        .border_color(move || color(if chosen() { "iris" } else { "chrome-edge" }))
-        .style_when(ring, |style| {
-            style.outline(px(3.0)).outline_color(|| color("iris-soft"))
+        .border(move || if width() { px(2.0) } else { border_width() })
+        .border_color(move || {
+            if chosen() {
+                color("iris")
+            } else {
+                quiet_control_edge()
+            }
         })
-        .accessibility_label(label)
+        .accessibility_label(palette.label())
         .child(
-            preview
+            view()
+                .bg_linear(deg(110.0))
+                .gradient_from(paper.light)
+                .gradient_from_position(midpoint)
+                .gradient_to(paper.dark)
+                .gradient_to_position(midpoint)
                 .relative()
                 .w_full()
                 .h(px(48.0))
                 .flex_shrink_0()
                 .rounded(px(6.0))
                 .border(border_width)
-                .border_color(|| color("seam"))
-                .child(crate::origami::ribbon(
+                .border_color(quiet_control_edge)
+                .child(
+                    image(crate::palette_icons::badge(palette))
+                        .absolute()
+                        .left(px(8.0))
+                        .top(px(3.0))
+                        .w(px(31.0))
+                        .h(px(31.0))
+                        .accessible(false),
+                )
+                .child(palette_ribbon(
                     view()
                         .absolute()
                         .left(px(8.0))
@@ -255,13 +310,56 @@ fn theme_choice(
                         .bottom(px(7.0))
                         .h(px(3.0))
                         .rounded_full(),
-                )),
+                    palette,
+                ))
+                .child(when(checked, || {
+                    view()
+                        .absolute()
+                        .top(px(4.0))
+                        .right(px(4.0))
+                        .w(px(17.0))
+                        .h(px(17.0))
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(|| color("iris"))
+                        .text_color(|| color("on-primary"))
+                        .accessible(false)
+                        .child(text("✓").text_size(px(11.0)))
+                })),
         )
         .child(
-            text(caption)
+            text(palette.label())
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD),
         )
+}
+
+fn palette_choices(
+    settings: Rc<settings::Settings>,
+    state: Rc<SettingsView>,
+    root: Signal<Option<PathBuf>>,
+) -> impl IntoElement {
+    let read = settings.clone();
+    let selected = computed(move || read.palette());
+    nsh_base::radio_group()
+        .accessibility_label("主题配色")
+        .w_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .flex_wrap()
+        .gap(px(PALETTE_CARD_GAP))
+        .children(PaletteId::ALL.into_iter().map(|palette| {
+            let apply = settings.clone();
+            let scope = state.clone();
+            palette_choice(palette, move || selected.get() == palette).on_change(move |_: &bool| {
+                apply.apply(
+                    settings::PALETTE,
+                    selected_root(&scope, root).as_deref(),
+                    Some(palette.key().into()),
+                );
+            })
+        }))
 }
 
 pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElement {
@@ -318,8 +416,9 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             .w_full()
             .flex_shrink_0()
             .justify_center()
+            .bg(|| color("mica-sidebar"))
             .border_b(border_width)
-            .border_color(divider)
+            .border_color(quiet_divider_color)
             .child(scroll().horizontal().child(categories))
     } else {
         view()
@@ -328,7 +427,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             .min_h(px(0.0))
             .bg(|| color("mica-sidebar"))
             .border_r(border_width)
-            .border_color(divider)
+            .border_color(quiet_divider_color)
             .child(
                 text("设置分类")
                     .pt(px(12.0))
@@ -393,6 +492,9 @@ fn control(
     root: Signal<Option<PathBuf>>,
 ) -> AnyElement {
     let spec = settings::definition(id);
+    if id == settings::PALETTE {
+        return palette_choices(settings, state, root).into_element();
+    }
     if id == settings::DEFAULT_ENCODING {
         return dynamic(move || {
             let scope = selected_root(&state, root);
@@ -406,7 +508,13 @@ fn control(
         .into_element();
     }
     if matches!(spec["type"].as_str(), Some("integer" | "string")) {
-        let draft = signal(None::<FieldDraft>);
+        let draft = if id == settings::FONT_SIZE {
+            state.font_size_draft
+        } else {
+            signal(None)
+        };
+        let composing = state.composing_input;
+        cleanup(move || update_composition(composing, id, false));
         let show = settings.clone();
         let show_scope = state.clone();
         let edit_scope = state.clone();
@@ -433,9 +541,9 @@ fn control(
             }))
             .max_w(relative(1.0))
             .px(px(8.0))
-            .bg(frame)
+            .bg(recessed_surface)
             .border(border_width)
-            .border_color(divider)
+            .border_color(quiet_control_edge)
             .rounded(px(7.0))
             .focus(input_focus)
             .label(spec["name"].as_str().unwrap())
@@ -461,16 +569,17 @@ fn control(
                     draft.text = value.into();
                 })
             })
+            .on_composition_change(move |event: &Composition| {
+                update_composition(composing, id, event.composing)
+            })
             .on_submit(move |_: &str| commit())
-            .on_blur(move |_: &()| blur())
+            .on_blur(move |_: &()| {
+                update_composition(composing, id, false);
+                blur();
+            })
             .into_element();
     }
-    let choices = if id == settings::THEME {
-        view().flex_row().flex_wrap().gap(px(THEME_CARD_GAP))
-    } else {
-        segment_panel()
-    };
-    choices
+    segment_panel()
         .children(
             spec["options"]
                 .as_array()
@@ -500,18 +609,15 @@ fn control(
                             .0
                             == selected
                     };
-                    let button = if id == settings::THEME {
-                        theme_choice(label, value.as_str().unwrap_or_default(), is_selected)
-                    } else {
-                        choice(caption, is_selected).accessibility_label(label)
-                    };
-                    button.on_press(move |_: &()| {
-                        apply.apply(
-                            id,
-                            selected_root(&apply_scope, root).as_deref(),
-                            Some(value.clone()),
-                        );
-                    })
+                    choice(caption, is_selected)
+                        .accessibility_label(label)
+                        .on_press(move |_: &()| {
+                            apply.apply(
+                                id,
+                                selected_root(&apply_scope, root).as_deref(),
+                                Some(value.clone()),
+                            );
+                        })
                 }),
         )
         .into_element()
@@ -592,8 +698,8 @@ fn encoding_picker(
                         .app_class(CONTROL_STATES)
                         .rounded(px(8.0))
                         .border(border_width)
-                        .border_color(|| color("iris-border"))
-                        .bg(|| color("paper"))
+                        .border_color(quiet_control_edge)
+                        .bg(recessed_surface)
                         .child(
                             text(move || {
                                 let value = selected.get();
@@ -626,13 +732,6 @@ fn encoding_picker(
                 choice_control(move || selected.get().as_ref() == value)
                     .h(px(24.0))
                     .px(px(5.0))
-                    .border_color(move || {
-                        color(if selected.get().as_ref() == value {
-                            "iris-border"
-                        } else {
-                            "seam"
-                        })
-                    })
                     .child(text(label).text_size(px(11.0)))
                     .on_press(move |_: &()| choose(value))
             }),
@@ -642,7 +741,7 @@ fn encoding_picker(
 fn setting_description(id: &str) -> &'static str {
     match id {
         settings::THEME => {
-            "选择浅色云母、深色折光或跟随 Windows 系统。系统开启高对比度时，texzi 会使用系统提供的窗口、文字和选中颜色。"
+            "跟随 Windows 系统明暗，或固定使用浅色或深色。系统高对比度优先使用系统颜色。"
         }
         settings::AUTO_SAVE => {
             "关闭时只在显式保存时写原文件。未命名文档进入安全恢复区，不自动选择磁盘路径。"
@@ -669,9 +768,35 @@ fn reset_action(
         .text_color(secondary_foreground)
         .accessibility_label(format!("重置{name}"))
         .on_press(move |_: &()| {
-            settings.apply(id, selected_root(&state, root).as_deref(), None);
+            if settings.apply(id, selected_root(&state, root).as_deref(), None)
+                && id == settings::FONT_SIZE
+            {
+                state.discard_font_size_draft();
+            }
         })
         .child(text("重置此项").text_size(px(11.0)))
+}
+
+pub(super) const APPEARANCE_RESET_LABEL: &str = "恢复默认（柔光缎带 · 跟随系统）";
+
+fn reset_appearance_action(
+    settings: Rc<settings::Settings>,
+    state: Rc<SettingsView>,
+    root: Signal<Option<PathBuf>>,
+) -> nsh_base::ButtonElement {
+    center_action(nsh_base::button())
+        .min_h(px(25.0))
+        .px(px(7.0))
+        .rounded(px(5.0))
+        .app_class(CONTROL_STATES)
+        .text_color(secondary_foreground)
+        .accessibility_label(APPEARANCE_RESET_LABEL)
+        .on_press(move |_: &()| {
+            if selected_root(&state, root).is_none() {
+                settings.reset_appearance();
+            }
+        })
+        .child(text(APPEARANCE_RESET_LABEL).text_size(px(11.0)))
 }
 
 fn row(
@@ -697,23 +822,27 @@ fn row(
         id,
         settings::DEFAULT_EOL | settings::AUTO_SAVE | settings::RESTORE
     );
+    let palette_row = id == settings::PALETTE;
     let reset = settings.clone();
     let reset_scope = state.clone();
     let font = settings.clone();
     let font_scope = state.clone();
     let control_width = match id {
-        settings::THEME | settings::DEFAULT_ENCODING => THEME_OPTIONS_WIDTH,
+        settings::PALETTE => PALETTE_OPTIONS_WIDTH,
+        settings::DEFAULT_ENCODING => 344.0,
         settings::AUTO_SAVE => 280.0,
         _ => 240.0,
     };
     view()
         .w_full()
         .px(move || px(if narrow.get() { 12.0 } else { 18.0 }))
-        .py(move || px(if narrow.get() { 12.0 } else { 16.0 }))
-        .rounded(px(CARD_RADIUS))
-        .bg(frame)
+        .py(move || px(if narrow.get() { 14.0 } else { 20.0 }))
         .border(border_width)
-        .border_color(|| color("seam"))
+        .border_color(quiet_control_edge)
+        .border_b_color(quiet_divider_color)
+        .style_when(|| border_width().0 > 1.0, |style| {
+            style.rounded(px(CARD_RADIUS)).bg(recessed_surface)
+        })
         .flex_row()
         .gap(move || px(if narrow.get() { 10.0 } else { 24.0 }))
         .items_start()
@@ -725,7 +854,7 @@ fn row(
                 .label(spec["name"].as_str().unwrap())
                 .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
         })
-        .style_when(move || narrow.get(), |style| style.flex_col())
+        .style_when(move || palette_row || narrow.get(), |style| style.flex_col())
         .style_when(move || inline_reset && !narrow.get(), |style| {
             style.min_h(px(75.0))
         })
@@ -734,7 +863,7 @@ fn row(
                 .flex_1()
                 .min_w(px(0.0))
                 .max_w(px(480.0))
-                .style_when(move || narrow.get(), |style| style.flex_none().basis(auto()).w_full())
+                .style_when(move || palette_row || narrow.get(), |style| style.flex_none().basis(auto()).w_full())
                 .gap(px(4.0))
                 .child(
                     view()
@@ -743,7 +872,7 @@ fn row(
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            text(spec["name"].as_str().unwrap())
+                            text(if id == settings::THEME { "外观模式" } else { spec["name"].as_str().unwrap() })
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
@@ -811,11 +940,12 @@ fn row(
                     .max_w(relative(1.0))
                     .flex_shrink_0()
                     .items_end()
-                    .style_when(move || narrow.get(), |style| style.items_start())
+                    .style_when(move || palette_row || narrow.get(), |style| style.items_start())
                     .child(control(settings.clone(), id, state.clone(), root))
-                    .child((!inline_reset).then(|| {
+                    .child((!inline_reset && !matches!(id, settings::THEME | settings::PALETTE)).then(|| {
                         reset_action(settings.clone(), id, state.clone(), root)
                     }))
+                    .child(palette_row.then(|| reset_appearance_action(settings.clone(), state.clone(), root)))
             }),
         )
 }
@@ -829,6 +959,8 @@ pub(super) fn content(
     let query = state.query;
     let folder = state.folder_scope;
     let target = state.target;
+    let composing = state.composing_input;
+    cleanup(move || update_composition(composing, SEARCH_INPUT, false));
     let notice = settings.error;
     let rows = state.clone();
     let search = state.clone();
@@ -840,6 +972,7 @@ pub(super) fn content(
     });
     let retry_settings = settings.clone();
     let retry_scope = state.clone();
+    let page = scroll().test_id("texzi.settings.scroll");
     view().size_full().min_h(px(0.0)).items_center().child(
         view()
             .w_full()
@@ -854,7 +987,7 @@ pub(super) fn content(
                 view()
                     .pb(px(16.0))
                     .border_b(border_width)
-                    .border_color(|| color("seam"))
+                    .border_color(quiet_divider_color)
                     .flex_row()
                     .items_center()
                     .justify_between()
@@ -903,15 +1036,9 @@ pub(super) fn content(
                             .gap(px(7.0))
                             .px(px(10.0))
                             .rounded(px(9.0))
-                            .bg(frame)
+                            .bg(recessed_surface)
                             .border(border_width)
-                            .border_color(move || {
-                                color(if term.get().is_empty() {
-                                    "chrome-edge"
-                                } else {
-                                    "iris-border"
-                                })
-                            })
+                            .border_color(quiet_control_edge)
                             .style_when(move || narrow.get(), |style| style.w_full())
                             .focus_within(input_focus)
                             .child(shell_glyph(SEARCH_ICON, 14.0))
@@ -929,6 +1056,12 @@ pub(super) fn content(
                                     )
                                     .text_size(px(12.5))
                                     .value(move || query.get())
+                                    .on_composition_change(move |event: &Composition| {
+                                        update_composition(composing, SEARCH_INPUT, event.composing)
+                                    })
+                                    .on_blur(move |_: &()| {
+                                        update_composition(composing, SEARCH_INPUT, false)
+                                    })
                                     .on_change(move |value: &str| {
                                         target.set(None);
                                         query.set(value.into());
@@ -943,7 +1076,7 @@ pub(super) fn content(
                                         .rounded_full()
                                         .bg(|| color("celadon-soft"))
                                         .border(border_width)
-                                        .border_color(|| color("celadon-border"))
+                                        .border_color(quiet_control_edge)
                                         .child(
                                             text(move || {
                                                 results.with(|results| {
@@ -961,7 +1094,9 @@ pub(super) fn content(
             )
             .child(when(
                 move || notice.get().is_some(),
-                move || text(move || notice.get().unwrap_or_default()),
+                move || {
+                    text(move || notice.get().unwrap_or_default()).text_color(|| color("error-fg"))
+                },
             ))
             .child(dynamic(move || {
                 let scope = selected_root(&retry_scope, root);
@@ -983,7 +1118,7 @@ pub(super) fn content(
                         }))
                 })
             }))
-            .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
+            .child(page.flex_1().min_h(px(0.0)).child(dynamic(move || {
                 let term = term.get();
                 let results = results.get();
                 if results.len() == 0 && !show_explorer.get() {
@@ -1005,7 +1140,7 @@ pub(super) fn content(
                                 .py(px(10.0))
                                 .gap(px(12.0))
                                 .border_b(border_width)
-                                .border_color(divider)
+                                .border_color(quiet_divider_color)
                                 .style_when(move || narrow.get(), |style| style.flex_col())
                                 .child(
                                     view().flex_1().child(text(binding.name.clone())).child(
@@ -1022,7 +1157,13 @@ pub(super) fn content(
                 let SettingsRows::Fields(selected) = results else {
                     unreachable!()
                 };
-                let mut list = view().gap(px(10.0));
+                let mut list = view().gap(move || {
+                    if border_width().0 > 1.0 {
+                        px(10.0)
+                    } else {
+                        px(0.0)
+                    }
+                });
                 for id in selected {
                     list = list.child(row(
                         settings.clone(),
@@ -1059,7 +1200,9 @@ impl SettingsRows {
 }
 
 fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
-    if let Some(id) = state.target.get() {
+    if let Some(id) = state.target.get()
+        && !term.is_empty()
+    {
         return SettingsRows::Fields(vec![id]);
     }
     let category = state.section.get();
@@ -1132,13 +1275,31 @@ mod tests {
         narrow: bool,
     }
 
+    #[derive(Clone, PartialEq, Props)]
+    struct AppearanceLayoutProps {
+        narrow: bool,
+        setting: String,
+    }
+
     #[component]
-    fn ThemeLayoutFixture(props: SettingsLayoutProps) -> impl IntoElement {
+    fn AppearanceLayoutFixture(props: AppearanceLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
-        let view = Rc::new(SettingsView::new(&[]));
-        view.query.set(settings::THEME.into());
+        let state = Rc::new(SettingsView::new());
+        state.query.set(props.setting);
         let root = signal(Some(PathBuf::from(r"C:\texzi-test\settings-layout")));
-        content(settings, view, root, signal(props.narrow))
+        let categories = (!props.narrow).then(|| sidebar(state.clone(), false));
+        view()
+            .size_full()
+            .flex_row()
+            .child((!props.narrow).then(|| view().w(px(metric("rail"))).flex_shrink_0()))
+            .child(categories)
+            .child(
+                view()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .px(px(metric("splitGap") + 1.5))
+                    .child(content(settings, state, root, signal(props.narrow))),
+            )
     }
 
     #[test]
@@ -1150,15 +1311,23 @@ mod tests {
         };
         use std::collections::BTreeMap;
 
-        for (width, narrow) in [(1034.0, false), (335.0, true)] {
+        for (width, narrow, setting) in [
+            (960.0, false, settings::PALETTE),
+            (335.0, true, settings::PALETTE),
+            (960.0, false, settings::THEME),
+            (335.0, true, settings::THEME),
+        ] {
             let size = Size::new(px(width), px(680.0));
             let mut core = Core::new(ApproxTextEngine, size);
             let mut environment = Environment::default();
             environment.os = Os::Windows;
             environment.window = size;
             core.set_environment(environment);
-            core.mount_root(&Root::new::<ThemeLayoutFixture>(move || {
-                SettingsLayoutProps { narrow }
+            core.mount_root(&Root::new::<AppearanceLayoutFixture>(move || {
+                AppearanceLayoutProps {
+                    narrow,
+                    setting: setting.into(),
+                }
             }));
 
             let mut labels = BTreeMap::new();
@@ -1203,22 +1372,35 @@ mod tests {
                 count.page.y.0 + count.frame.size.height.0
                     <= search.page.y.0 + search.frame.size.height.0
             );
-            let theme_cards = ["跟随系统", "浅色", "深色"].map(measure);
-            for card in &theme_cards {
-                assert_eq!(card.frame.size.width, px(THEME_CARD_WIDTH));
-                assert!(card.page.x.0 >= 0.0 && card.page.x.0 + card.frame.size.width.0 <= width);
-            }
             if narrow {
                 assert!(search.page.y.0 >= scope.page.y.0 + scope.frame.size.height.0);
-                assert!(theme_cards[2].page.y.0 > theme_cards[0].page.y.0);
             } else {
                 let search_center = search.page.y.0 + search.frame.size.height.0 / 2.0;
                 let scope_center = scope.page.y.0 + scope.frame.size.height.0 / 2.0;
                 assert!((search_center - scope_center).abs() <= 1.0);
+            }
+            if setting == settings::PALETTE {
+                let cards = PaletteId::ALL.map(|palette| measure(palette.label()));
+                for card in &cards {
+                    assert_eq!(card.frame.size.width, px(PALETTE_CARD_WIDTH));
+                    assert!(
+                        card.page.x.0 >= 0.0 && card.page.x.0 + card.frame.size.width.0 <= width
+                    );
+                }
+                if narrow {
+                    assert_eq!(cards[0].page.y, cards[1].page.y);
+                    assert!(cards[2].page.y.0 > cards[1].page.y.0);
+                    assert_eq!(cards[2].page.y, cards[3].page.y);
+                    assert!(cards[4].page.y.0 > cards[3].page.y.0);
+                } else {
+                    assert!(cards.iter().all(|card| card.page.y == cards[0].page.y));
+                }
+            } else {
+                let modes = ["跟随系统", "浅色", "深色"].map(measure);
+                assert!(modes.iter().all(|mode| mode.page.y == modes[0].page.y));
                 assert!(
-                    theme_cards
-                        .iter()
-                        .all(|card| card.page.y == theme_cards[0].page.y)
+                    modes.iter().all(|mode| mode.page.x.0 >= 0.0
+                        && mode.page.x.0 + mode.frame.size.width.0 <= width)
                 );
             }
         }
@@ -1228,7 +1410,7 @@ mod tests {
     fn DraftScopeFixture() -> impl IntoElement {
         let preferences = settings::Settings::new();
         let old_root = PathBuf::from(r"C:\texzi-test\original-folder");
-        let view = SettingsView::new(&[]);
+        let view = SettingsView::new();
         view.folder_scope.set(true);
         let root = signal(Some(old_root.clone()));
         let draft = signal(Some(FieldDraft {
@@ -1284,7 +1466,7 @@ mod tests {
     #[component]
     fn DefaultEncodingFixture(props: SettingsLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
-        let view = Rc::new(SettingsView::new(&[]));
+        let view = Rc::new(SettingsView::new());
         view.locate(settings::DEFAULT_ENCODING);
         content(settings, view, signal(None), signal(props.narrow))
     }

@@ -144,6 +144,9 @@ pub struct AppOptions {
     pub icon: Option<PathBuf>,
     /// The initial window size in points.
     pub size: (i32, i32),
+    /// Enables the standalone host's default F11 full-screen shortcut.
+    /// Apps that own full screen in their declared workbench can turn it off.
+    pub host_full_screen_shortcut: bool,
     /// A see-through window (Electron's, Tauri's and winit's
     /// `transparent`): where the app draws nothing (no root background),
     /// the desktop shows, and translucent colors blend with it. The
@@ -238,6 +241,7 @@ impl Default for AppOptions {
             title: "nsh".to_owned(),
             icon: None,
             size: (1200, 800),
+            host_full_screen_shortcut: true,
             transparent: false,
             skip_taskbar: false,
             components: Default::default(),
@@ -760,7 +764,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     }
     crate::system::environment_applied(view.surface());
     crate::linking::attach(view.surface());
-    install_shortcuts(&view);
+    install_shortcuts(&view, options.host_full_screen_shortcut);
     view.place_main_window(&launch, kept);
     // The host never shows: the app opens the windows it declares.
     if !held && launch.visible_at_launch() {
@@ -824,7 +828,10 @@ fn content_size(hwnd: HWND) -> Option<Size<nsh_core::Points>> {
 
 /// The standalone app's window shortcuts: F11 toggles full screen, as in
 /// Windows' own apps (Alt+F4, which closes the window, is the system's).
-fn install_shortcuts(view: &AppView) {
+fn install_shortcuts(view: &AppView, host_full_screen_shortcut: bool) {
+    if !host_full_screen_shortcut {
+        return;
+    }
     const VK_F11: u16 = 0x7A;
     let hwnd = view.hwnd();
     view.surface()

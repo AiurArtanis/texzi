@@ -1,7 +1,8 @@
 //! UI-thread dispatcher: rich states are projections, never a second history.
 mod find;
 use crate::{
-    editor_owner::NativeView,
+    editor_owner::{CursorFeedback, NativeView},
+    rich_links::{self, LinkTarget},
     rich_projection::{FrontmatterField, Projection, manager},
 };
 pub(crate) use find::RenderedText;
@@ -10,6 +11,7 @@ use nsh_base::{
     rich_editor::{
         commands::BoxCommand,
         extensions::{ExtensionManager, keymap::keymap},
+        model::Node,
         state::{
             EditorState, EditorStateConfig, NodeSelection, Selection, TextSelection, Transaction,
             TransactionOrigin,
@@ -64,11 +66,12 @@ impl RichOwner {
         status: Signal<String>,
         s: ExternalSnapshot,
         m: ExtensionManager,
-        p: Projection,
+        mut p: Projection,
     ) -> Result<Rc<Self>, String> {
+        p.generated_spaces = native.generated_heading_spaces(s.revision);
         if std::env::var_os("TEXZI_T05_FAIL_PREPARE").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
-            return Err("测试故障：富文本投影准备失败，已保留源码视图".into());
+            return Err("测试故障：富文本投影准备失败，已保留纯文本视图".into());
         }
         let id = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -110,12 +113,27 @@ impl RichOwner {
             }
             enter_table(state, dispatch)
         });
-        let mut plugins = vec![keymap(vec![
-            ("Enter".into(), table_enter),
-            ("Mod-z".into(), undo),
-            ("Mod-y".into(), redo.clone()),
-            ("Mod-Shift-z".into(), redo),
-        ])];
+        let mut plugins = vec![
+            rich_links::plugin(
+                move |link| {
+                    owner(id).is_some_and(|owner| match owner.open_link(link) {
+                        Ok(()) => true,
+                        Err(message) => {
+                            owner.status.set(message);
+                            false
+                        }
+                    })
+                },
+                move |link| owner(id).is_some_and(|owner| owner.link_address(link).is_ok()),
+                move |doc, pos, target| owner(id)?.link_from_source(doc, pos, target),
+            ),
+            keymap(vec![
+                ("Enter".into(), table_enter),
+                ("Mod-z".into(), undo),
+                ("Mod-y".into(), redo.clone()),
+                ("Mod-Shift-z".into(), redo),
+            ]),
+        ];
         plugins.extend(m.plugins_for_external_history());
         plugins.push(crate::code_highlight::plugin());
         let mut config = EditorStateConfig::new(m.schema().clone())
@@ -184,9 +202,10 @@ impl RichOwner {
             return Ok(());
         }
         let previous = self.session.state();
-        let projected = Projection::parse(previous.schema(), current.rope.to_string())?;
+        let mut projected = Projection::parse(previous.schema(), current.rope.to_string())?;
+        projected.generated_spaces = self.native.generated_heading_spaces(current.revision);
         let selection = mode_selection(&projected, &current.selections)
-            .ok_or("更新后的正文位置不能映射，原文仍可从源码访问")?;
+            .ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
         let next = EditorState::create(
             EditorStateConfig::new(previous.schema().clone())
                 .doc(projected.doc.clone())
@@ -211,6 +230,11 @@ impl RichOwner {
         {
             return false;
         }
+        drop(projection);
+        if self.revision.get_untracked() != current.revision {
+            self.projection.borrow_mut().generated_spaces =
+                self.native.generated_heading_spaces(current.revision);
+        }
         self.revision.set(current.revision);
         self.epoch.set(current.view_epoch);
         self.status.set(String::new());
@@ -218,6 +242,36 @@ impl RichOwner {
     }
     pub fn session(&self) -> EditorSession {
         self.session.clone()
+    }
+
+    fn link_address<'a>(&self, target: &'a LinkTarget) -> Result<&'a str, String> {
+        target.validated_url().map_err(|error| error.to_string())
+    }
+
+    fn link_from_source(&self, doc: &Node, pos: usize, target: LinkTarget) -> Option<LinkTarget> {
+        self.projection
+            .try_borrow()
+            .ok()?
+            .link_from_source(doc, pos, target)
+    }
+
+    fn open_link(&self, target: &LinkTarget) -> Result<(), String> {
+        if self.native.is_composing() || self.session.composing() {
+            return Err("请先完成或取消中文组合".into());
+        }
+        let address = self.link_address(target)?;
+        let answer = nsh_core::element::open_url(address);
+        let id = self.id;
+        let previous = self.status.get_untracked();
+        spawn(async move {
+            if !answer.await
+                && let Some(owner) = owner(id)
+                && owner.status.get_untracked() == previous
+            {
+                owner.status.set("未能在默认浏览器中打开链接".into());
+            }
+        });
+        Ok(())
     }
     fn activate(&self) -> Result<(), String> {
         let current = self.native.snapshot()?;
@@ -230,9 +284,9 @@ impl RichOwner {
         let p = self.projection.borrow();
         let selection = state.selection();
         let a = selection_source_point(&p, selection.anchor(), selection.empty())
-            .ok_or("该段初始位置暂不能映射，请继续在源码编辑")?;
+            .ok_or("该段初始位置暂不能映射，请在纯文本视图继续编辑")?;
         let h = selection_source_point(&p, selection.head(), selection.empty())
-            .ok_or("该段初始位置暂不能映射，请继续在源码编辑")?;
+            .ok_or("该段初始位置暂不能映射，请在纯文本视图继续编辑")?;
         let selected = self.native.select(
             current.revision,
             current.view_epoch,
@@ -249,7 +303,7 @@ impl RichOwner {
         if current.revision != self.revision.get_untracked()
             || current.view_epoch != self.epoch.get()
         {
-            return Err("富文本视图版本已过期，请切回源码后重新打开富文本".into());
+            return Err("富文本视图版本已过期，请切换到纯文本，再重新打开富文本".into());
         }
         let old = session.state();
         self.projection.borrow().inherit_replacement_link(&mut tr)?;
@@ -257,7 +311,7 @@ impl RichOwner {
         let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         let p = self.projection.borrow();
         if old.doc() != &p.doc {
-            return Err("富文本视图已过期，请切回源码后重新打开富文本".into());
+            return Err("富文本视图已过期，请切换到纯文本，再重新打开富文本".into());
         }
         if !p.verified_resource_transaction(next.doc(), &applied)? {
             protect_raw_blocks(&p, &applied)?;
@@ -272,9 +326,10 @@ impl RichOwner {
         if edits.is_empty() && old.doc() != next.doc() {
             return Err("该结构变更不能映射到原文，已保留原状态".into());
         }
+        let mut refresh_mapped_cursor = false;
         if !edits.is_empty() {
             if !selection_matches(&p, &old, &current.selections) {
-                return Err("当前选区尚未同步到原文，请切到源码编辑；原文未变".into());
+                return Err("当前选区尚未同步到原文，请切换到纯文本后编辑；原文未变".into());
             }
             let mut projected = if let Some(verified) = verified_projection {
                 verified
@@ -286,15 +341,16 @@ impl RichOwner {
                 Projection::parse(next.schema(), raw)?
             };
             if &projected.doc != next.doc() {
-                return Err("该富文本操作不能保真往返；请在源码中编辑此结构".into());
+                return Err("该富文本操作不能保真往返；请在纯文本视图编辑此结构".into());
             }
+            projected.carry_generated_spaces(&p, &edits);
             let input_caret = edited_caret(&projected, &next, &edits);
             let mut a = input_caret
                 .or_else(|| projected.source_position(next.selection().anchor()))
-                .ok_or("选区起点暂不能保真映射，请切到源码编辑此范围")?;
+                .ok_or("选区起点暂不能保真映射，请切换到纯文本后编辑此范围")?;
             let mut h = input_caret
                 .or_else(|| projected.source_position(next.selection().head()))
-                .ok_or("选区终点暂不能保真映射，请切到源码编辑此范围")?;
+                .ok_or("选区终点暂不能保真映射，请切换到纯文本后编辑此范围")?;
             let kind = if applied.iter().any(|t| t.get_meta("composition").is_some()) {
                 ExternalEditKind::ImeCommit
             } else if applied
@@ -332,8 +388,9 @@ impl RichOwner {
                     for (range, text) in input_edits.iter().rev() {
                         typed_raw.replace_range(range.clone(), text);
                     }
-                    let typed_projection = Projection::parse(next.schema(), typed_raw)?;
-                    let (format_edits, final_projection) =
+                    let mut typed_projection = Projection::parse(next.schema(), typed_raw)?;
+                    typed_projection.carry_generated_spaces(&p, &input_edits);
+                    let (format_edits, mut final_projection) =
                         match typed_projection.input_marker_edits(next.doc()) {
                             Some(verified) => verified,
                             None => {
@@ -377,6 +434,10 @@ impl RichOwner {
                         ExternalEditKind::Typing,
                     )?;
                     current = accepted.snapshot;
+                    self.native.record_heading_spaces(
+                        current.revision,
+                        &typed_projection.generated_spaces,
+                    );
                     self.native.fence();
                     // Test-only observation of the actual accepted typing
                     // state, before the separate formatting transaction.
@@ -384,9 +445,10 @@ impl RichOwner {
                     if let Some(observe) = self.input_rule_checkpoint.borrow().as_ref() {
                         observe(&self.native);
                     }
-                    typed_fallback = Some((typed_state, typed_applied, typed_projection));
-                    projected = final_projection;
                     edits = format_edits;
+                    final_projection.carry_generated_spaces(&typed_projection, &edits);
+                    projected = final_projection;
+                    typed_fallback = Some((typed_state, typed_applied, typed_projection));
                 }
             }
             let update_result = self.native.edit(
@@ -414,6 +476,8 @@ impl RichOwner {
                     return Err(error);
                 }
             };
+            self.native
+                .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
             self.epoch.set(update.snapshot.view_epoch);
             drop(p);
             *self.projection.borrow_mut() = projected;
@@ -434,8 +498,15 @@ impl RichOwner {
                 },
             )?;
             self.epoch.set(selected.view_epoch);
+        } else {
+            // A rich boundary can change without moving the mapped source
+            // selection. Publish the visible selection after the session commit.
+            refresh_mapped_cursor = old.selection() != next.selection();
         }
         session.commit(next, &applied);
+        if refresh_mapped_cursor {
+            self.native.notify_cursor_selection();
+        }
         self.status.set(String::new());
         Ok(())
     }
@@ -451,7 +522,7 @@ impl RichOwner {
         };
         if !selection_matches(&p, &state, &current.selections) {
             self.status
-                .set("当前选区尚未同步到原文，请切到源码撤销或重做".into());
+                .set("当前选区尚未同步到原文，请切换到纯文本后撤销或重做".into());
             return;
         }
         drop(p);
@@ -467,16 +538,20 @@ impl RichOwner {
                     return;
                 }
                 let state = self.session.state();
-                match Projection::parse(state.schema(), u.snapshot.rope.to_string()).and_then(|p| {
-                    let mut config = EditorStateConfig::new(state.schema().clone())
-                        .doc(p.doc.clone())
-                        .plugins(state.plugins().to_vec());
-                    if let Some(selection) = restored_selection(&p, &u.snapshot.selections) {
-                        config = config.selection(selection);
-                    }
-                    let new = EditorState::create(config).map_err(|e| e.to_string())?;
-                    Ok((p, new))
-                }) {
+                match Projection::parse(state.schema(), u.snapshot.rope.to_string()).and_then(
+                    |mut p| {
+                        p.generated_spaces =
+                            self.native.generated_heading_spaces(u.snapshot.revision);
+                        let mut config = EditorStateConfig::new(state.schema().clone())
+                            .doc(p.doc.clone())
+                            .plugins(state.plugins().to_vec());
+                        if let Some(selection) = restored_selection(&p, &u.snapshot.selections) {
+                            config = config.selection(selection);
+                        }
+                        let new = EditorState::create(config).map_err(|e| e.to_string())?;
+                        Ok((p, new))
+                    },
+                ) {
                     Ok((p, new)) => {
                         self.epoch.set(u.snapshot.view_epoch);
                         *self.projection.borrow_mut() = p;
@@ -498,7 +573,7 @@ impl RichOwner {
                         match selection {
                             Ok(()) => self.status.set(String::new()),
                             Err(error) => self.status.set(format!(
-                                "撤销/重做已完成；无法恢复视图位置，请在源码中继续编辑：{error}"
+                                "撤销/重做已完成；无法恢复视图位置，请在纯文本视图继续编辑：{error}"
                             )),
                         }
                     }
@@ -775,6 +850,28 @@ impl ModeGate {
     pub(crate) fn rich_cursor_status(&self) -> Option<String> {
         self.rich.cursor_status()
     }
+    pub(crate) fn rich_cursor_feedback(&self) -> Option<CursorFeedback> {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let active = self.active.borrow();
+        let owner = active.as_ref()?;
+        owner.revision.get();
+        let state = owner.session.state();
+        let selected = state
+            .selection()
+            .ranges()
+            .iter()
+            .filter(|range| range.from.pos < range.to.pos)
+            .map(|range| {
+                state
+                    .doc()
+                    .text_between(range.from.pos, range.to.pos, Some("\n"), None)
+                    .graphemes(true)
+                    .count()
+            })
+            .sum();
+        self.rich.cursor_feedback(Some(selected))
+    }
     pub(crate) fn visible_text_root(
         &self,
         revision: u64,
@@ -1026,7 +1123,7 @@ impl ModeGate {
             });
             cell.map(|saved| TextSelection::create(state.doc(), saved.rich_cell, None))
                 .or_else(|| mode_selection(&projection, &origin.selections))
-                .ok_or("当前源码位置不能映射到正文，已保留源码模式")?
+                .ok_or("当前源码位置不能映射到正文，已保留纯文本视图")?
         };
         let selection = (destination.anchor(), destination.head());
         let mut tr = state.tr();
@@ -1180,7 +1277,7 @@ impl ModeGate {
         *self.implicit_table_roundtrip.borrow_mut() = hint;
         self.rich_mode.set(false);
         self.status.set(if invalidated {
-            "原多选已因正文或光标变化失效，已按当前选区返回源码".into()
+            "原多选已因正文或光标变化失效，已按当前选区返回纯文本视图".into()
         } else {
             String::new()
         });
@@ -1208,6 +1305,41 @@ impl ModeGate {
             self.source.undo_redo(undo)?;
         }
         Ok(())
+    }
+
+    fn selected_link(&self) -> Result<(Rc<RichOwner>, LinkTarget), String> {
+        self.rich.track_selection();
+        let active = self.active.borrow().as_ref().cloned();
+        let owner = active
+            .filter(|_| self.rich_mode.get())
+            .ok_or("请先切换到富文本")?;
+        let state = owner.session.state();
+        let cursor = state.selection().cursor().ok_or("请将光标放在链接内")?;
+        let target = rich_links::resolved_target(state.doc(), cursor.pos, &|doc, pos, target| {
+            owner.link_from_source(doc, pos, target)
+        })
+        .ok_or("请将光标放在链接内")?;
+        Ok((owner, target))
+    }
+
+    pub(crate) fn current_link_block_reason(&self) -> Option<String> {
+        self.selected_link()
+            .and_then(|(owner, target)| owner.link_address(&target).map(drop))
+            .err()
+    }
+
+    pub(crate) fn current_link_hint(&self) -> Option<String> {
+        let (owner, target) = self.selected_link().ok()?;
+        if owner.native.is_composing() || owner.session.composing() {
+            return None;
+        }
+        owner.link_address(&target).ok()?;
+        Some(target.accessible_name())
+    }
+
+    pub(crate) fn open_current_link(&self) -> Result<(), String> {
+        let (owner, target) = self.selected_link()?;
+        owner.open_link(&target)
     }
     pub fn source_mounted(&self) {
         self.active.borrow_mut().take();
@@ -3041,7 +3173,7 @@ mod tests {
             input();
             assert_eq!(
                 owner.status.get(),
-                "当前选区尚未同步到原文，请切到源码编辑；原文未变",
+                "当前选区尚未同步到原文，请切换到纯文本后编辑；原文未变",
             );
             assert_eq!(audit(&source), acknowledged_source);
             assert_eq!(audit(&rich), acknowledged_rich);

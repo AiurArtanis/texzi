@@ -36,6 +36,10 @@ mod native_menu;
 #[cfg(windows)]
 mod origami;
 #[cfg(windows)]
+mod palette_icons;
+#[cfg(windows)]
+mod rich_links;
+#[cfg(windows)]
 mod settings;
 #[cfg(all(test, windows))]
 mod syntax_matrix_tests;
@@ -81,6 +85,7 @@ mod table_controls_tests;
 mod table_navigation;
 #[cfg(all(test, windows))]
 mod table_navigation_tests;
+mod text_transforms;
 
 #[cfg(windows)]
 mod app {
@@ -112,45 +117,70 @@ mod app {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rich_classes() -> nsh_base::rich_editor::view::RichEditorClasses {
-        rich_classes_for_editor(false, false)
+        rich_classes_for_editor(false, false, crate::origami::font_size("richBody"))
     }
 
     pub(crate) fn rich_classes_for_editor(
         wide: bool,
         zen: bool,
+        body_size: f32,
     ) -> nsh_base::rich_editor::view::RichEditorClasses {
         use std::collections::BTreeMap;
         let mut classes = nsh_base::rich_editor::view::RichEditorClasses::default();
-        classes.content = Some(
-            if zen {
-                "p-0 text-[15px] leading-[26px]"
-            } else if wide {
-                "px-[44px] pt-[24px] pb-8 text-[15px] leading-[26px]"
-            } else {
-                "p-4 text-[15px] leading-[26px]"
-            }
-            .into(),
-        );
-        classes.image_paragraph = Some(
-            "max-w-[340px] min-h-[59px] justify-center rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] mt-[23px] text-[12px] text-(--ink-2)".into(),
-        );
+        let default_body_size = crate::origami::font_size("richBody");
+        let scale = body_size / default_body_size;
+        let typography = |size, leading, style| {
+            format!(
+                "text-[{:.2}px] leading-[{:.2}px] {style}",
+                size * scale,
+                leading * scale
+            )
+        };
+        let size_only = |size, style| format!("text-[{:.2}px] {style}", size * scale);
+        let inset = if zen {
+            "p-0"
+        } else if wide {
+            "px-[44px] pt-[24px] pb-8"
+        } else {
+            "p-4"
+        };
+        classes.content = Some(typography(default_body_size, 26.0, inset).into());
+        classes.image_paragraph = Some(size_only(
+            12.0,
+            "max-w-[340px] min-h-[59px] justify-center rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] mt-[23px] text-(--ink-2)",
+        ).into());
         classes.nodes = Some(BTreeMap::from([
             ("paragraph".into(), "mb-[10px]".into()),
-            (
-                "heading".into(),
-                "font-semibold mt-[10px] mb-3 text-(--syn-h)".into(),
-            ),
+            ("heading".into(), "font-semibold".into()),
             (
                 "heading[level=1]".into(),
-                "text-[26px] leading-[40px]".into(),
+                typography(26.0, 40.0, "mt-[10px] mb-[12px] text-(--syn-h1)"),
             ),
-            ("heading[level=2]".into(), "text-[19px]".into()),
-            ("heading[level=3]".into(), "text-xl".into()),
-            ("heading[level=4]".into(), "text-lg".into()),
+            (
+                "heading[level=2]".into(),
+                typography(21.0, 32.0, "mt-[14px] mb-[10px] text-(--syn-h2)"),
+            ),
+            (
+                "heading[level=3]".into(),
+                typography(18.0, 28.0, "mt-[12px] mb-[8px] text-(--syn-h3)"),
+            ),
+            (
+                "heading[level=4]".into(),
+                typography(16.0, 26.0, "mt-[10px] mb-[6px] text-(--syn-h4)"),
+            ),
+            (
+                "heading[level=5]".into(),
+                typography(15.0, 26.0, "mt-[8px] mb-[4px] text-(--syn-h5)"),
+            ),
+            (
+                "heading[level=6]".into(),
+                typography(14.0, 24.0, "mt-[8px] mb-[4px] tracking-[0.02em] text-(--syn-h6)"),
+            ),
             (
                 "codeBlock".into(),
-                "font-mono text-[13px] leading-[21px] max-w-[732px] rounded-lg bg-muted border border-(--chrome-edge) px-[14px] py-[10px] my-[6px]".into(),
+                typography(13.0, 21.0, "font-mono max-w-[732px] rounded-lg bg-muted border border-(--chrome-edge) px-[14px] py-[10px] my-[6px]"),
             ),
             (
                 "blockquote".into(),
@@ -168,11 +198,11 @@ mod app {
             ),
             (
                 "tableCell".into(),
-                "text-[14px] border-border px-[14px] py-1".into(),
+                size_only(14.0, "border-border px-[14px] py-1"),
             ),
             (
                 "tableHeader".into(),
-                "font-semibold text-[14px] bg-muted border-border px-[14px] py-1".into(),
+                size_only(14.0, "font-semibold bg-muted border-border px-[14px] py-1"),
             ),
         ]));
         classes.marks = Some(BTreeMap::from([
@@ -225,6 +255,7 @@ mod app {
                 title: WINDOW_TITLE.to_owned(),
                 app_id: "dev.texzi.tx00".to_owned(),
                 size: (960, 640),
+                host_full_screen_shortcut: false,
                 ..Default::default()
             },
         )

@@ -1,9 +1,9 @@
 //! List key bindings expressed as AST-bound source-prefix edits.
 //! Every candidate must reproduce the complete projected tree.
 use super::{Block, Projection};
-use markdown::{ParseOptions, mdast};
+use markdown::mdast;
 use nsh_base::rich_editor::{
-    formats::{DocFormat, MarkdownFormat},
+    formats::DocFormat,
     model::{Fragment, Node, Schema},
     state::Transaction,
     transform::{ReplaceAroundStep, ReplaceStep},
@@ -148,12 +148,14 @@ pub(super) fn import_empty_tasks(
         input.get(relative..relative)?;
         input.insert_str(relative, EMPTY_TASK_IMPORT);
     }
-    let tree = markdown::to_mdast(&input, &super::parse_options()).ok()?;
+    let tree = super::import_format()
+        .parse_mdast(&input, &super::parse_options())
+        .ok()?;
     let [import_ast] = tree.children()?.as_slice() else {
         return None;
     };
     let input = super::references::import_source(import_ast, &input, definitions)?;
-    let imported = MarkdownFormat::default().parse(schema, &input).ok()?;
+    let imported = super::import_format().parse(schema, &input).ok()?;
     if imported.child_count() != 1 {
         return None;
     }
@@ -327,7 +329,7 @@ fn item_sources(
     if block.opaque || !list_name(&block.node) {
         return None;
     }
-    let mut tree = markdown::to_mdast(source, &ParseOptions::gfm()).ok()?;
+    let mut tree = super::parse_import_gfm(source).ok()?;
     recognize_empty_tasks(&mut tree, source);
     let ast = tree.children()?.iter().find(|n| {
         n.position()
