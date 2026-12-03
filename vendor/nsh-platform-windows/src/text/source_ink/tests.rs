@@ -1,5 +1,112 @@
 use super::*;
 
+#[test]
+fn wavy_and_dashed_decoration_pixels_keep_their_phase_across_han_clusters() {
+    use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U;
+    let gfx = crate::gfx::get().expect("Direct2D device");
+    let res = resources(&gfx).unwrap();
+    let engine = DWriteTextEngine::new(ui_family());
+    let transform = Matrix3x2 {
+        M11: 1.0,
+        M22: 1.0,
+        ..Default::default()
+    };
+    // SAFETY: all targets and the private context belong to the same device.
+    unsafe {
+        let dc = gfx
+            .device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .unwrap();
+        let brush = dc
+            .CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)
+            .unwrap();
+        let original = rendering_params(HWND::default()).unwrap();
+        let Some(unfitted) = res.source_params.unfitted(&original) else {
+            eprintln!("System smoothing has no applicable natural symmetric mode");
+            return;
+        };
+        let text = "制，度。制";
+        let ranges = han_ranges(text);
+        let ink = Foreground {
+            original: original.clone(),
+            unfitted,
+            scale: 1.,
+            ranges: &ranges,
+        };
+        dc.SetDpi(96., 96.);
+        dc.SetTransform(&transform);
+        dc.SetTextRenderingParams(&original);
+        let painter = Painter {
+            dc: &dc,
+            brush: &brush,
+            res: &res,
+            transform,
+            scale: 1.,
+            px: 1.,
+        };
+        for pattern in [DecorationStyle::Dashed, DecorationStyle::Wavy] {
+            let mut s = ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new("Microsoft YaHei")),
+                font_size: px(15.8),
+                color: Color::rgba(0, 0, 0, 0),
+                decoration_color: Some(Color::BLACK),
+                decoration_style: pattern,
+                ..Default::default()
+            };
+            s.decoration.underline = true;
+            let mut styled = AttributedText::default();
+            styled.push(text, s);
+            let prepared = engine.prepare(&styled);
+            let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+            let layout = layout.downcast::<WinLayout>().unwrap();
+            if !layout.runs.iter().any(|r| eligible(r, 1.)) {
+                eprintln!("No regular Microsoft YaHei glyphs in the installed collection");
+                return;
+            }
+            assert!(
+                layout.runs.iter().any(|r| r
+                    .indices
+                    .windows(2)
+                    .any(|w| contains(&ranges, w[0]) != contains(&ranges, w[1]))),
+                "fixture must split a shaped run"
+            );
+            let render = |active| {
+                let bmp = crate::render::target_bitmap(&dc, (110, 40), 1.).unwrap();
+                dc.SetTarget(&bmp);
+                dc.BeginDraw();
+                dc.Clear(Some(&crate::render::color_f(Color::rgba(
+                    255, 255, 255, 255,
+                ))));
+                painter.paint(&styled, layout, 7.3, 5., None, active);
+                dc.EndDraw(None, None).unwrap();
+                dc.SetTarget(None);
+                crate::render::read_back(
+                    &dc,
+                    &bmp,
+                    D2D_RECT_U {
+                        left: 0,
+                        top: 0,
+                        right: 110,
+                        bottom: 40,
+                    },
+                )
+                .unwrap()
+                .data
+            };
+            let old = render(None);
+            let new = render(Some(&ink));
+            assert!(
+                old.iter().any(|&channel| channel < 128),
+                "decoration must contribute visible ink"
+            );
+            assert!(
+                old == new,
+                "{pattern:?} changed across a glyph rasterization boundary"
+            );
+        }
+    }
+}
+
 #[cfg(feature = "editor")]
 #[test]
 fn only_the_document_native_id_and_han_cluster_starts_opt_in() {

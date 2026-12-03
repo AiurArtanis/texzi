@@ -1133,18 +1133,11 @@ fn bracket_rects(ed: Ed) -> impl IntoElement {
 /// The rows of text in view.
 fn rows(ed: Ed, lh: impl Fn() -> Points + Clone + 'static) -> impl IntoElement {
     let list = visible_rows(ed.clone());
-    let props = ed.props;
-    let policy = computed(move || props.preserve_small_han_strokes.get());
-    dynamic(move || {
-        let document_ink = policy.get();
-        let ed = ed.clone();
-        let lh = lh.clone();
-        each(
-            list,
-            |slot: &(usize, usize)| slot.0,
-            move |slot, _| row_view(ed.clone(), slot, lh.clone(), document_ink),
-        )
-    })
+    each(
+        list,
+        |slot: &(usize, usize)| slot.0,
+        move |slot, _| row_view(ed.clone(), slot, lh.clone()),
+    )
 }
 
 /// The display row in `slot`.
@@ -1152,7 +1145,6 @@ fn row_view(
     ed: Ed,
     slot: ReadSignal<(usize, usize)>,
     lh: impl Fn() -> Points + Clone + 'static,
-    document_ink: bool,
 ) -> impl IntoElement {
     let props = ed.props;
     let row = move || slot.get().1;
@@ -1225,7 +1217,7 @@ fn row_view(
         });
     let span_ed = ed.clone();
     let mut row_text = text("");
-    if document_ink {
+    if props.preserve_small_han_strokes.get_untracked() {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_ROW: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ROW.fetch_add(1, Ordering::Relaxed);

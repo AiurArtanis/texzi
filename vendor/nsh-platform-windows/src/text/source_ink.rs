@@ -208,8 +208,29 @@ impl<'a> Foreground<'a> {
         eligible(run, self.scale).then_some(self)
     }
 
-    pub(super) fn contains(&self, cluster_start: u32) -> bool {
-        contains(self.ranges, cluster_start)
+    pub(super) fn draw_span(
+        &self,
+        dc: &ID2D1DeviceContext,
+        run: &Run,
+        span: Range<usize>,
+        draw: impl Fn(Range<usize>, f32),
+    ) {
+        let mut first = span.start;
+        let mut displacement = 0.0;
+        while first < span.end {
+            let unfitted = contains(self.ranges, run.indices[first]);
+            let mut end = first + 1;
+            while end < span.end && contains(self.ranges, run.indices[end]) == unfitted {
+                end += 1;
+            }
+            if unfitted {
+                self.draw(dc, || draw(first..end, displacement));
+            } else {
+                draw(first..end, displacement);
+            }
+            displacement += run.advances[first..end].iter().sum::<f32>();
+            first = end;
+        }
     }
 
     pub(super) fn draw(&self, dc: &ID2D1DeviceContext, draw: impl FnOnce()) {

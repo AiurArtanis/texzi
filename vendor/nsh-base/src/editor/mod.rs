@@ -112,7 +112,7 @@ pub struct EditorProps {
     #[prop(default)]
     pub anchor_wrap_reflow: Prop<bool>,
     /// Opt this editor's document rows into the native small-Han raster correction.
-    /// A change (e.g. Save As) rebinds the visible row views.
+    /// This construction option applies to the editor role, independent of its file name.
     #[prop(default)]
     pub preserve_small_han_strokes: Prop<bool>,
     /// The gutter's line numbers (default true).

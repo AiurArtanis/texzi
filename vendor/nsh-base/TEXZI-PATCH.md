@@ -5,9 +5,9 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 ## Source editor
 
 - The optional `preserve_small_han_strokes` property marks visible document
-  row text with a unique native ID for the Windows painter. A Save As that
-  changes the eligible document type rebinds the visible rows. Accessibility
-  IDs and the selection, hit-test and layout paths keep their existing roles.
+  row text with a unique native ID for the Windows painter. The document
+  body keeps this role across Save As. Accessibility IDs and the selection,
+  hit-test and layout paths keep their existing roles.
 
 - Wrapped source rows collect each logical line during the sequential Rope scan. Folded and unwrapped lines only consume their byte ranges. An optional `EditorTextAdvance` context lets the Windows workbench request the canvas engine's width without also laying out unused baselines and vertical extents. Both routes use identical font, grapheme, tab and subpixel rules.
 - Lines containing only independently breaking Han characters, basic punctuation and ASCII take scalar offsets directly. Any combining mark, variation selector or other character sends the whole line through the Unicode grapheme iterator.

@@ -2744,12 +2744,8 @@ impl Painter<'_> {
             let mut i = 0;
             while i < n {
                 let span = span_at(&text.spans, run.indices[i]);
-                let unfitted = source.filter(|ink| ink.contains(run.indices[i]));
                 let mut j = i + 1;
-                while j < n
-                    && span_at(&text.spans, run.indices[j]) == span
-                    && source.is_none_or(|ink| ink.contains(run.indices[j]) == unfitted.is_some())
-                {
+                while j < n && span_at(&text.spans, run.indices[j]) == span {
                     j += 1;
                 }
                 let s = text.spans.get(span).map_or(&default, |s| &s.style);
@@ -2762,24 +2758,31 @@ impl Painter<'_> {
                     i = j;
                     continue;
                 }
-                let draw = || {
+                let draw = |range: std::ops::Range<usize>, displacement: f32| {
+                    let x = if rtl {
+                        origin - displacement
+                    } else {
+                        origin + displacement
+                    };
                     self.glyphs(
                         &run.font.face.0,
                         run.font.size,
-                        &run.glyphs[i..j],
-                        &run.advances[i..j],
-                        &run.offsets[i..j],
+                        &run.glyphs[range.clone()],
+                        &run.advances[range.clone()],
+                        &run.offsets[range],
                         run.bidi,
-                        ox + origin,
+                        ox + x,
                         baseline,
                         over.unwrap_or(s.color),
                     )
                 };
-                if let Some(ink) = unfitted {
-                    ink.draw(self.dc, draw);
+                if let Some(ink) = source {
+                    ink.draw_span(self.dc, run, i..j, draw);
                 } else {
-                    draw();
+                    draw(i..j, 0.0);
                 }
+                // Decorations span the entire style range, including script
+                // boundaries. In particular a dashed or wavy line keeps its phase.
                 let left = if rtl { origin - w } else { origin };
                 self.decorate(s, &run.font, ox + left, w, baseline, over);
                 pen += w;
