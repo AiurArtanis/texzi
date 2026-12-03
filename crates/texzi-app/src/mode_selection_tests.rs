@@ -111,6 +111,63 @@ fn feedback_table_sizes(doc: &nsh_base::rich_editor::model::Node) -> Vec<Vec<usi
 }
 
 #[test]
+fn ordinary_mode_switch_is_silent_and_preserves_the_file_and_undo_step() {
+    use std::{fs, time::SystemTime};
+
+    runtime(|| {
+        let raw = "\u{feff}# Title\r\n\r\nKeep &amp; neighbor.\n";
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "texzi-mode-roundtrip-{}-{nonce}.md",
+            std::process::id()
+        ));
+        fs::write(&path, raw).unwrap();
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        let source = NativeView::open_file(&path).unwrap();
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        let clean = body(&source);
+        for dirty in [false, true] {
+            if dirty {
+                let snapshot = source.snapshot().unwrap();
+                source
+                    .edit(
+                        snapshot.revision,
+                        snapshot.view_epoch,
+                        vec![(2..2, "New ".into())],
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(6, 6)],
+                        },
+                        ExternalEditKind::Typing,
+                    )
+                    .unwrap();
+            }
+            let before = body(&source);
+            assert_eq!(before.dirty, dirty);
+            gate.to_rich();
+            assert!(gate.rich_mode.get(), "{}", gate.status.get());
+            assert!(gate.status.get().is_empty());
+            gate.to_source();
+            gate.source_mounted();
+            assert!(!gate.rich_mode.get());
+            assert!(gate.status.get().is_empty());
+            assert_eq!(body(&source), before);
+            assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
+        }
+        gate.shell_history(true).unwrap();
+        let restored = body(&source);
+        assert_eq!(restored.bytes, clean.bytes);
+        assert!(!restored.dirty);
+        assert_eq!(restored.history, (0, 1));
+        fs::remove_file(path).unwrap();
+    });
+}
+
+#[test]
 fn rich_line_ending_conversion_keeps_the_live_selection_and_accepts_the_next_edit() {
     use texzi_document::Eol;
 

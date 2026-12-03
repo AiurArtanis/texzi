@@ -1,13 +1,16 @@
 //! An editor language override belongs to the live document and is shared by its panes.
 use super::{
-    CONTROL_STATES, Document, INPUT_FOCUS_WITHIN, Shell, center_action, color, font_size,
-    local_glass_surface, source_highlight::LanguageMode, wait_for_editor_frame,
+    CONTROL_STATES, Document, INPUT_FOCUS_WITHIN, STATUS_INSET, Shell, center_action, color,
+    font_size, local_glass_surface, metric, source_highlight::LanguageMode, wait_for_editor_frame,
 };
 use nsh_base::{CommandItem, editor::EditorApi};
 use nsh_core::{AccessibilityRole, prelude::*};
 use std::rc::{Rc, Weak};
 
 pub(super) const PANEL: &str = "language-mode";
+const HEADER_HEIGHT: f32 = 28.0;
+const FILTER_HEIGHT: f32 = 32.0;
+const PANEL_PADDING_BOTTOM: f32 = 6.0;
 
 struct Target {
     document: Weak<Document>,
@@ -96,7 +99,7 @@ pub(super) fn status_button(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoEle
         .px(px(if compact { 3.0 } else { 5.0 }))
         .flex_shrink_0()
         .app_class(CONTROL_STATES)
-        .rounded(px(4.0))
+        .rounded_full()
         .disabled(shell.settings_active() || !doc.editable_body_ready())
         .accessibility_label(description.clone())
         .on_layout(move |bounds: &Bounds<Points>| trigger.set(Some(*bounds)))
@@ -250,16 +253,18 @@ pub(super) fn panel(shell: Rc<Shell>) -> impl IntoElement {
         let composing = shell.language_picker.composing;
         let trigger = shell.language_picker.trigger;
         let choose = shell.clone();
-        let width = shell.clone();
+        let layout = shell.clone();
+        let window = shell.window.clone();
+        let bottom = metric("status") + 6.0;
         let command = component_ref::<nsh_base::Command>();
         let initial = doc.language_mode.get_untracked().id();
         let highlighted = stored(false);
         Some(
             overlay()
                 .absolute()
-                .bottom(px(34.0))
-                .right(px(12.0))
-                .w(move || px((width.content_width() - 24.0).clamp(0.0, 340.0)))
+                .bottom(px(bottom))
+                .right(px(STATUS_INSET))
+                .w(move || px((layout.content_width() - 2.0 * STATUS_INSET).clamp(0.0, 340.0)))
                 .z_index(3)
                 .window_drag(false)
                 .on_press_outside(move |point: &Point<Points>| {
@@ -274,12 +279,14 @@ pub(super) fn panel(shell: Rc<Shell>) -> impl IntoElement {
                         .role(AccessibilityRole::Group)
                         .label("当前文档语言模式")
                         .accessible(true)
+                        .pb(px(PANEL_PADDING_BOTTOM))
                         .child(local_glass_surface(px(12.0)))
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .h(px(HEADER_HEIGHT))
                                 .px(px(10.0))
                                 .pt(px(6.0))
                                 .child(text("选择语言模式").text_size(px(font_size("label"))))
@@ -302,9 +309,28 @@ pub(super) fn panel(shell: Rc<Shell>) -> impl IntoElement {
                                 .placeholder("筛选语言模式…")
                                 .search_accessibility_label("筛选语言模式")
                                 .accessibility_label("语言模式")
-                                .search_class("h-8 flex-1 min-w-0")
+                                .search_class("h-8 flex-1 min-w-0 p-0 border-0 bg-transparent")
                                 .search_bar_class(INPUT_FOCUS_WITHIN)
-                                .list_class("max-h-64")
+                                .search_bar_style(|style| {
+                                    style
+                                        .h(px(FILTER_HEIGHT))
+                                        .flex_row()
+                                        .items_center()
+                                        .mx(px(6.0))
+                                        .px(px(8.0))
+                                        .rounded(px(7.0))
+                                })
+                                .list_style(move |style| {
+                                    let height = window
+                                        .state()
+                                        .map_or(600.0, |state| state.content_bounds.size.height.0);
+                                    let used = bottom
+                                        + STATUS_INSET
+                                        + HEADER_HEIGHT
+                                        + FILTER_HEIGHT
+                                        + PANEL_PADDING_BOTTOM;
+                                    style.max_h(px((height - used).clamp(0.0, 256.0)))
+                                })
                                 .item_class(
                                     "focus:bg-sidebar-accent focus:text-sidebar-accent-foreground",
                                 )
@@ -342,7 +368,10 @@ pub(super) fn panel(shell: Rc<Shell>) -> impl IntoElement {
                                 })
                                 .empty(
                                     text("没有匹配的语言模式")
-                                        .p(px(8.0))
+                                        .accessible(true)
+                                        .label("没有匹配的语言模式")
+                                        .px(px(14.0))
+                                        .py(px(8.0))
                                         .text_size(px(font_size("meta"))),
                                 ),
                         ),
@@ -521,6 +550,89 @@ mod tests {
             COMPLETED.replace(false),
             "the language fixture must execute every assertion"
         );
+    }
+
+    #[component]
+    fn LanguagePanelLayoutFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        let doc = shell.add_with_mode(
+            NativeView::fixture("sample\n"),
+            Some(r"C:\texzi-test\layout.txt".into()),
+            Some(false),
+        );
+        open(&shell, &doc);
+        view()
+            .relative()
+            .size_full()
+            .flex_col()
+            .justify_end()
+            .child(super::super::status_bar(shell.clone()))
+            .child(panel(shell))
+    }
+
+    #[test]
+    fn language_panel_and_field_stay_in_the_client_area() {
+        use nsh_core::{
+            desktop::{WindowMode, WindowPlacement, WindowState},
+            geometry::point,
+        };
+
+        for (width, height) in [(960.0, 600.0), (335.0, 210.0)] {
+            let size = Size::new(px(width), px(height));
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size);
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window: size,
+                window_state: Some(WindowState::new(
+                    bounds,
+                    WindowPlacement::new(WindowMode::Normal, bounds),
+                )),
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<LanguagePanelLayoutFixture>(|| ()));
+            let (mut trigger, mut popup, mut filter) = (None, None, None);
+            for _ in 0..6 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        match item {
+                            MountItem::ViewProps { id, props, .. } => {
+                                match props.accessibility.label.as_deref() {
+                                    Some("选择语言模式（当前：纯文本）") => {
+                                        trigger = Some(id)
+                                    }
+                                    Some("当前文档语言模式") => popup = Some(id),
+                                    _ => {}
+                                }
+                            }
+                            MountItem::Input { id, config }
+                                if config.placeholder == "筛选语言模式…" =>
+                            {
+                                assert!(config.auto_focus);
+                                filter = Some(id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let trigger = core.measure(trigger.expect("language trigger")).unwrap();
+            let popup = core.measure(popup.expect("language popup")).unwrap();
+            let filter = core.measure(filter.expect("language filter")).unwrap();
+            let popup_right = popup.page.x.0 + popup.frame.size.width.0;
+            let trigger_right = trigger.page.x.0 + trigger.frame.size.width.0;
+            assert!(
+                (popup_right - trigger_right).abs() < 0.1,
+                "{popup:?} {trigger:?}"
+            );
+            assert!(popup.page.y.0 >= STATUS_INSET - 0.1, "{popup:?}");
+            assert!(popup.page.y.0 + popup.frame.size.height.0 < trigger.page.y.0);
+            assert!(
+                (filter.page.x.0 - popup.page.x.0 - 14.0).abs() < 0.1,
+                "{popup:?} {filter:?}"
+            );
+        }
     }
 
     #[component]
