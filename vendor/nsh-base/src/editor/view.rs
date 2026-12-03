@@ -1216,8 +1216,15 @@ fn row_view(
             }
         });
     let span_ed = ed.clone();
+    let mut row_text = text("");
+    if props.preserve_small_han_strokes.get_untracked() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ROW: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ROW.fetch_add(1, Ordering::Relaxed);
+        row_text = row_text.native_id(&format!("{}{id}", super::DOCUMENT_ROW_NATIVE_PREFIX));
+    }
     line.child(
-        text("")
+        row_text
             .absolute()
             .top_0()
             .left(move || Length::from(indent()))
