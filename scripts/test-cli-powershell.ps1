@@ -285,7 +285,7 @@ public static class TexziGotoWindow {
         $automation = [Windows.Automation.AutomationElement]
         $byPid = [Windows.Automation.PropertyCondition]::new($automation::ProcessIdProperty, $workbench.Id)
         $byCaret = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, '转到行/列（当前：行 1，列 3）')
-        $bySourceMode = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, '返回所见即所得')
+        $bySourceMode = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, '切换到富文本')
         $byDocument = New-SavedDocumentCondition $Hit['path']
         $byOtherDocument = New-SavedDocumentCondition $OtherPath
         $deadline = [DateTime]::UtcNow.AddSeconds(30)

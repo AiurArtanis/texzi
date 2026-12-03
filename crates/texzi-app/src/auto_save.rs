@@ -26,6 +26,7 @@ struct Target {
 
 pub(super) struct State {
     focused_editor: Cell<Option<(bool, bool)>>,
+    focused_control: RefCell<Option<Rc<()>>>,
     blurred: Signal<bool>,
     paused: Signal<bool>,
     restored_revision: Cell<Option<u64>>,
@@ -37,6 +38,7 @@ impl State {
     pub(super) fn new() -> Self {
         Self {
             focused_editor: Cell::new(None),
+            focused_control: RefCell::new(None),
             blurred: signal(false),
             paused: signal(false),
             restored_revision: Cell::new(None),
@@ -46,6 +48,7 @@ impl State {
     }
 
     pub(super) fn focus_editor(&self, second: bool, rich: bool) {
+        self.focused_control.borrow_mut().take();
         self.focused_editor.set(Some((second, rich)));
         self.blurred.set(false);
     }
@@ -57,8 +60,45 @@ impl State {
     }
 
     pub(super) fn leave_document(&self) {
-        if self.focused_editor.take().is_some() {
+        let had_editor = self.focused_editor.take().is_some();
+        let had_control = self.focused_control.borrow_mut().take().is_some();
+        if had_editor || had_control {
             self.blurred.set(true);
+        }
+    }
+
+    pub(super) fn control_focus(
+        self: &Rc<Self>,
+        transitioning: impl Fn() -> bool + 'static,
+    ) -> ElementRef {
+        let reference = element_ref();
+        let token = Rc::new(());
+        let enter = self.clone();
+        let active = token.clone();
+        // Pointer and Tab assign focus before the button's eventual Press.
+        // Taking ownership on focus makes a hold on the control safe too.
+        reference.on_focus_in(move || {
+            enter.focused_editor.set(None);
+            enter.focused_control.replace(Some(active.clone()));
+            enter.blurred.set(false);
+        });
+        let leave = self.clone();
+        reference.on_focus_out(move || {
+            let owns_focus = leave
+                .focused_control
+                .borrow()
+                .as_ref()
+                .is_some_and(|focused| Rc::ptr_eq(focused, &token));
+            if owns_focus && !transitioning() {
+                leave.leave_document();
+            }
+        });
+        reference
+    }
+
+    pub(super) fn finish_control_interaction(&self) {
+        if self.focused_control.borrow_mut().take().is_some() {
+            self.blurred.set(false);
         }
     }
 

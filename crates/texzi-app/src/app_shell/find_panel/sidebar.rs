@@ -247,6 +247,41 @@ pub(in crate::app_shell) fn sidebar_scope(s: &Shell) -> (bool, bool, String) {
     )
 }
 
+pub(in crate::app_shell) fn sidebar_scope_lines(s: &Shell) -> Option<usize> {
+    let st = &s.find_panel;
+    if !st.scoped.get() || !showing(s) {
+        return None;
+    }
+    let doc = target(s)?;
+    // Refresh invalidates the marks when the frozen ranges or revision change.
+    st.marks_rev.get();
+    let (snapshot, _) = doc.source.search_snapshot().ok()?;
+    let mut lines = st
+        .scope
+        .borrow()
+        .as_ref()?
+        .borrow()
+        .ranges(snapshot.revision)
+        .ok()?
+        .into_iter()
+        .map(|range| {
+            let (first, _) = snapshot.body.line_column(range.start).ok()?;
+            let (last, column) = snapshot.body.line_column(range.end).ok()?;
+            Some((first, last - usize::from(column == 1)))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    lines.sort_unstable();
+    let (mut count, mut covered) = (0, 0);
+    for (first, last) in lines {
+        let first = first.max(covered + 1);
+        if first <= last {
+            count += last - first + 1;
+            covered = last;
+        }
+    }
+    (count != 0).then_some(count)
+}
+
 pub(in crate::app_shell) fn sidebar_pending(s: &Shell) -> (bool, String) {
     (s.find_panel.busy.get(), s.find_panel.status.get())
 }

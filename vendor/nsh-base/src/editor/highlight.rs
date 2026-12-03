@@ -213,7 +213,7 @@ pub(crate) struct Highlighter {
     /// None for the original, document-wide highlighting mode.
     window: Option<Arc<[Range<usize>]>>,
     window_guessed: bool,
-    unknown_from: Option<usize>,
+    pub(crate) unknown_from: Option<usize>,
     /// `None` while a [`Job`] has it.
     parser: Option<Box<dyn EditorHighlighter>>,
     /// The edits made while a job had the parser, in order: given to it

@@ -91,5 +91,11 @@ pub(super) fn import_with_source_edits(
     }
     let p = node.position()?;
     walk(node, source, definitions, &mut edits)?;
-    overlay(source, p.start.offset..p.end.offset, edits)
+    // mdast starts a fenced code span at the marker. The original opening
+    // indentation still controls how much of each body line Markdown strips.
+    let mut start = p.start.offset;
+    if matches!(node, mdast::Node::Code(_)) {
+        start -= super::top_level_fence_indent(source, start);
+    }
+    overlay(source, start..p.end.offset, edits)
 }

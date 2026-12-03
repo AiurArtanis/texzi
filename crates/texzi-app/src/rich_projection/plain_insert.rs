@@ -1,10 +1,6 @@
 use super::{Projection, SourceEdit, parse_options, text_map::TextMap};
 use markdown::mdast;
-use nsh_base::rich_editor::{
-    formats::{DocFormat, MarkdownFormat},
-    model::Node,
-    transform::ReplaceStep,
-};
+use nsh_base::rich_editor::{formats::DocFormat, model::Node, transform::ReplaceStep};
 
 fn literal_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_control())
@@ -83,7 +79,9 @@ pub(super) fn project(
     }
     let mut paragraph = raw.to_owned();
     paragraph.insert_str(local, text);
-    let ast = markdown::to_mdast(&paragraph, &parse_options()).ok()?;
+    let ast = super::import_format()
+        .parse_mdast(&paragraph, &parse_options())
+        .ok()?;
     let [plain @ mdast::Node::Paragraph(_)] = ast.children()?.as_slice() else {
         return None;
     };
@@ -91,7 +89,7 @@ pub(super) fn project(
     if position.start.offset != 0 || position.end.offset != paragraph.len() {
         return None;
     }
-    let imported = MarkdownFormat::default()
+    let imported = super::import_format()
         .parse(next.ty().schema(), &paragraph)
         .ok()?;
     if imported.child_count() != 1
@@ -130,6 +128,8 @@ pub(super) fn project(
             source,
             doc: next.clone(),
             blocks,
+            resources: Default::default(),
+            generated_spaces: Default::default(),
         },
     ))
 }

@@ -85,7 +85,14 @@ pub(crate) fn key_table() -> Vec<KeySpec> {
     };
     for (name, key, repeat) in NAMED {
         for m in &combos {
-            push(keystroke(*m, name), event(key, *m, apple), *repeat, false);
+            // Ctrl+Enter can open a link. A held key should only activate it once.
+            let open_link = *key == "Enter" && m.ctrl && !m.alt && !m.shift && !m.cmd;
+            push(
+                keystroke(*m, name),
+                event(key, *m, apple),
+                *repeat && !open_link,
+                false,
+            );
         }
     }
     for c in CHARS.chars() {

@@ -1,4 +1,4 @@
-//! Source edits for deleting or demoting empty top-level headings. Each
+//! Source edits for joining adjacent headings and deleting or demoting empty ones. Each
 //! candidate is anchored to the old step range and reparsed in context.
 use super::{Block, Projection, SourceEdit};
 use nsh_base::rich_editor::{
@@ -11,19 +11,126 @@ pub(super) fn edit(
     projection: &Projection,
     next: &Node,
     step: &dyn Step,
-) -> Option<(SourceEdit, Projection)> {
-    if let Some(step) = step.as_any().downcast_ref::<ReplaceStep>() {
+) -> Option<(Vec<SourceEdit>, Projection)> {
+    let (edit, parsed) = if let Some(step) = step.as_any().downcast_ref::<ReplaceStep>() {
         if step.slice.size() != 0 {
             return None;
         }
         if projection.blocks.len() == next.child_count() + 1 {
+            if let Some(joined) = join(projection, next, step) {
+                return Some(joined);
+            }
             remove(projection, next, step)
         } else {
             clear_setext(projection, next, step)
         }
     } else {
         demote(projection, next, step.as_any().downcast_ref()?)
+    }?;
+    Some((vec![edit], parsed))
+}
+
+/// A structural Backspace or Delete joins the second heading's inline content
+/// to the first heading. Keep both bodies as written and retain the surviving
+/// heading's own closing hashes or Setext underline.
+fn join(
+    projection: &Projection,
+    next: &Node,
+    step: &ReplaceStep,
+) -> Option<(Vec<SourceEdit>, Projection)> {
+    if !step.structure || step.to.checked_sub(step.from) != Some(2) {
+        return None;
     }
+    let left_pos = projection.doc.resolve(step.from).ok()?;
+    let right_pos = projection.doc.resolve(step.to).ok()?;
+    let index = left_pos.index(0);
+    if left_pos.depth != 1
+        || right_pos.depth != 1
+        || right_pos.index(0) != index + 1
+        || right_pos.parent_offset != 0
+    {
+        return None;
+    }
+    let left = projection.blocks.get(index)?;
+    let right = projection.blocks.get(index + 1)?;
+    if left.node.ty().name() != "heading"
+        || right.node.ty().name() != "heading"
+        || left_pos.parent_offset != left.node.content().size()
+        || !left.node.same_markup(next.child(index))
+    {
+        return None;
+    }
+    let source = &projection.source;
+    let gap = source.get(left.source.end..right.source.start)?;
+    if !gap.contains('\n')
+        || !gap
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return None;
+    }
+    let body = |block: &Block| {
+        let raw = source.get(block.source.clone())?;
+        let ast = super::parse_import_gfm(raw).ok()?;
+        let [markdown::mdast::Node::Heading(heading)] = ast.children()?.as_slice() else {
+            return None;
+        };
+        let first = heading.children.first()?;
+        let last = heading.children.last()?;
+        let start = first.position()?.start.offset;
+        let end = last.position()?.end.offset;
+        Some((
+            block.source.start + start..block.source.start + end,
+            emphasis_delimiter(raw, first, true),
+            emphasis_delimiter(raw, last, false),
+        ))
+    };
+    let (left_body, _, left_mark) = body(left)?;
+    let (right_body, right_mark, _) = body(right)?;
+    let closing = source.get(left_body.end..left.source.end)?;
+    let suffix = right_body.end..right.source.end;
+    let verify = |seam: Range<usize>| {
+        let mut edits = vec![(seam, String::new())];
+        if source.get(suffix.clone())? != closing {
+            edits.push((suffix.clone(), closing.to_owned()));
+        }
+        let mut raw = source.clone();
+        for (range, text) in edits.iter().rev() {
+            raw.replace_range(range.clone(), text);
+        }
+        let parsed = Projection::parse(next.ty().schema(), raw).ok()?;
+        (&parsed.doc == next).then_some((edits, parsed))
+    };
+    if let Some(joined) = verify(left_body.end..right_body.start) {
+        return Some(joined);
+    }
+    // The rich join merges adjacent equal marks. Their original close/open
+    // pair can form a different CommonMark delimiter run after joining.
+    let mark = left_mark?;
+    if right_mark? != mark {
+        return None;
+    }
+    verify(left_body.end - mark.len()..right_body.start + mark.len())
+}
+
+fn emphasis_delimiter<'a>(
+    raw: &'a str,
+    node: &markdown::mdast::Node,
+    opening: bool,
+) -> Option<&'a str> {
+    let width = match node {
+        markdown::mdast::Node::Emphasis(_) => 1,
+        markdown::mdast::Node::Strong(_) => 2,
+        _ => return None,
+    };
+    let pos = node.position()?;
+    let at = if opening {
+        pos.start.offset
+    } else {
+        pos.end.offset.checked_sub(width)?
+    };
+    let mark = raw.get(at..at + width)?;
+    matches!(mark, "*" | "_" | "**" | "__").then_some(mark)
 }
 
 fn remove(

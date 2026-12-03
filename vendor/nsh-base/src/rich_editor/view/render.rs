@@ -10,7 +10,7 @@
 //! attachments in it), a node view's element where the app renders nodes
 //! of a type itself.
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use nsh_core::{
     PropertyValue, StyleDecl, StyleKey,
@@ -121,6 +121,8 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                     // views dismiss it on a tap otherwise).
                     .keyboard_taps(KeyboardTaps::Always)
                     .on_scroll(move |e: &ScrollEvent| {
+                        scroll_rv.cancel_completed_click();
+                        scroll_rv.clear_link_hover();
                         scroll_rv.scroll_y.set(e.offset.y);
                         scroll_rv.scrolled.set(e.offset.y);
                         scroll_rv.viewport.set(e.size);
@@ -153,7 +155,10 @@ fn content(rv: Rv) -> impl IntoElement {
     let desktop = is_desktop();
     let (down, tap, mov, up, end) = (rv.clone(), rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let (long, lift, armed, sweep) = (rv.clone(), rv.clone(), rv.clone(), rv.clone());
+    let mouse_up = rv.clone();
     let over = rv.clone();
+    let leave = rv.clone();
+    let link_cursor = rv.link_cursor;
     let hovered = rv.hovered_table_cell;
     let dropped = rv.clone();
     let claim = rv.clone();
@@ -169,6 +174,7 @@ fn content(rv: Rv) -> impl IntoElement {
             .relative()
             .min_h(relative(1.0))
             .cursor(Cursor::Text)
+            .style_when(move || link_cursor.get(), |s| s.cursor(Cursor::Pointer))
             // The presses below are the pointer's: a press focuses the
             // sink, which takes the keys and is the editor's one stop of
             // Tab, not this box.
@@ -179,11 +185,15 @@ fn content(rv: Rv) -> impl IntoElement {
     .on(EventKind::PressDown, move |p: &EventPayload| {
         match (desktop, p) {
             // A checkbox's press is its own: the caret stays where it is.
-            (true, EventPayload::Press(e)) if !down.on_checkbox(e.position) => {
-                down.press(e.position, e.page_position, e.modifiers, e.clicks.max(1))
-            }
+            (true, EventPayload::Press(e)) if !down.on_checkbox(e.position) => down.press(
+                e.position,
+                e.page_position,
+                e.modifiers,
+                e.clicks.max(1),
+                true,
+            ),
             (false, _) => down.touch_down(),
-            _ => {}
+            _ => down.cancel_completed_click(),
         }
     })
     // Text dragged in from another app or view goes in where it is let go
@@ -198,9 +208,13 @@ fn content(rv: Rv) -> impl IntoElement {
         if let EventPayload::Mouse(e) = p {
             over.note_pointer(e.position, e.page_position);
             over.clear_table_hover_outside(e.position);
+            if desktop {
+                over.hover_link(e.position, e.modifiers, e.pressed_button.is_some());
+            }
         }
     })
     .on_mouse_leave(move |_: &MouseEvent| {
+        leave.clear_link_hover();
         if hovered.get_untracked().is_some() {
             hovered.set(None);
         }
@@ -213,6 +227,20 @@ fn content(rv: Rv) -> impl IntoElement {
             tap.tap(e.position, e.page_position, e.modifiers, e.clicks.max(1));
         }
     })
+    .on(EventKind::MouseUp, move |p: &EventPayload| {
+        if desktop && let EventPayload::Mouse(event) = p {
+            mouse_up.mouse_release(event);
+        }
+    })
+    .on(EventKind::PressUp, move |_: &EventPayload| {
+        if desktop {
+            // This also fires for a cancelled press. A real desktop MouseUp
+            // was reported first; cancellation alone must never activate.
+            lift.cancel_completed_click();
+        } else {
+            lift.touch_up();
+        }
+    })
     // A long press selects the word under the finger (touch screens; the
     // mouse drags instead).
     .when(!desktop, |v| {
@@ -221,7 +249,6 @@ fn content(rv: Rv) -> impl IntoElement {
                 long.long_press(e.position, e.page_position);
             }
         })
-        .on(EventKind::PressUp, move |_: &EventPayload| lift.touch_up())
     })
     // The mouse selects as it drags; a finger scrolls, unless a long press
     // armed its sweep, which selects by words.
@@ -1274,6 +1301,36 @@ fn class_of(attrs: &std::collections::BTreeMap<String, Value>) -> Option<String>
         .map(str::to_owned)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct DecorationLink {
+    href: SharedString,
+    title: Option<SharedString>,
+    label: Option<SharedString>,
+}
+
+impl DecorationLink {
+    fn from_attrs(attrs: &std::collections::BTreeMap<String, Value>) -> Option<Self> {
+        let attr = |key| {
+            attrs
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| SharedString::from(value.to_owned()))
+        };
+        Some(Self {
+            href: attr("data-link-href")?,
+            title: attr("data-link-title"),
+            label: attr("aria-label"),
+        })
+    }
+}
+
+struct InlineStyle {
+    range: Range<usize>,
+    class: Option<String>,
+    link: Option<DecorationLink>,
+}
+
 /// A piece of a textblock's text.
 #[derive(Debug, Clone, PartialEq)]
 enum Piece {
@@ -1282,6 +1339,7 @@ enum Piece {
         text: String,
         marks: Vec<Mark>,
         classes: Vec<String>,
+        link: Option<DecorationLink>,
     },
     /// An inline leaf node at `offset` of the content, drawn as `text`
     /// where it has one ([`Rv::leaf_text`]).
@@ -1320,7 +1378,7 @@ fn inline_of(
     let end = start + size;
     // Where inline decorations start and end, and widgets sit.
     let mut cuts: Vec<usize> = Vec::new();
-    let mut inline: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let mut inline = Vec::new();
     // A widget's class, or the composition's text.
     let mut widgets: Vec<(usize, i32, Result<Option<String>, String>)> = Vec::new();
     for d in decorations {
@@ -1330,7 +1388,11 @@ fn inline_of(
             {
                 let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
                 cuts.extend([a, b]);
-                inline.push((a, b, class_of(attrs)));
+                inline.push(InlineStyle {
+                    range: a..b,
+                    class: class_of(attrs),
+                    link: DecorationLink::from_attrs(attrs),
+                });
             }
             DecorationKind::Widget { side, .. } if d.from >= start && d.from <= end => {
                 let at = d.from - start;
@@ -1406,11 +1468,22 @@ fn inline_of(
                     } else {
                         utf16_slice(text, from - offset, to - offset).to_owned()
                     };
-                    let classes = inline
+                    let mut covering = inline
                         .iter()
-                        .filter(|(a, b, _)| *a <= from && *b >= to)
-                        .filter_map(|(_, _, c)| c.clone())
+                        .filter(|style| style.range.start <= from && style.range.end >= to);
+                    let classes = covering
+                        .clone()
+                        .filter_map(|style| style.class.clone())
                         .collect();
+                    let link = covering.find_map(|style| {
+                        let mut link = style.link.clone()?;
+                        // A URL can cross styled pieces. Announce it only at
+                        // the start while each visible piece remains hoverable.
+                        if from != style.range.start {
+                            link.label = None;
+                        }
+                        Some(link)
+                    });
                     let n = (to - from) as u32;
                     out.map.runs.push(Run {
                         doc: from,
@@ -1424,6 +1497,7 @@ fn inline_of(
                         text: piece,
                         marks: child.marks().to_vec(),
                         classes,
+                        link,
                     });
                     from = to;
                 }
@@ -1647,6 +1721,7 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                 text: t,
                 marks,
                 classes,
+                link,
             } => {
                 if let Some((mark, view)) = marks
                     .iter()
@@ -1662,16 +1737,28 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                 // caret, select and open the link (`handleClickLink`). An
                 // app's `MarkView` of a mark here renders the piece itself,
                 // above, and owns its hint.
-                let hint = (!crate::terminal::is_terminal())
-                    .then(|| link_destination(&marks))
-                    .flatten()
-                    .map(|(href, title)| {
+                let explicit = link_destination(&marks);
+                let label = link.as_ref().and_then(|link| link.label.clone());
+                let hint = if crate::terminal::is_terminal() {
+                    None
+                } else if let Some(DecorationLink { href, title, .. }) = link {
+                    Some(
+                        link_hint(
+                            move || Some(href.clone()),
+                            move || title.clone(),
+                            HintAt::CompactPointer,
+                        )
+                        .hint(Duration::from_millis(180)),
+                    )
+                } else {
+                    explicit.map(|(href, title)| {
                         link_hint(
                             move || Some(href.clone()),
                             move || title.clone(),
                             HintAt::Pointer,
                         )
-                    });
+                    })
+                };
                 text(t)
                     .app_class(move || {
                         props.classes.with(|c| {
@@ -1692,6 +1779,7 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                             parts::merge(&list)
                         })
                     })
+                    .when_some(label, |t, label| t.accessible(true).label(label))
                     .when_some(hint, |t, hint| t.child(hint))
                     .into_element()
             }
@@ -2181,6 +2269,8 @@ fn sink(rv: Rv) -> impl IntoElement {
     );
     let menu = rv.clone();
     let moved = rv.clone();
+    let modifier_down = rv.clone();
+    let modifier_up = rv.clone();
     let value = rv.sink_value;
     input()
         .element_ref(&rv.input)
@@ -2221,6 +2311,18 @@ fn sink(rv: Rv) -> impl IntoElement {
             composition.composition_changed(c.composing, &c.text)
         })
         .on_key_press(move |k: &str| key.sink_key(k))
+        .on_key_down(move |event: &KeyEvent| {
+            modifier_down.cancel_completed_click();
+            if matches!(event.key.as_ref(), "Control" | "Alt" | "Shift" | "Meta") {
+                modifier_down.refresh_link_hover(event.modifiers);
+            }
+        })
+        .on_key_up(move |event: &KeyEvent| {
+            modifier_up.cancel_completed_click();
+            if matches!(event.key.as_ref(), "Control" | "Alt" | "Shift" | "Meta") {
+                modifier_up.refresh_link_hover(event.modifiers);
+            }
+        })
         .on_paste(move |p: &PasteEvent| paste.paste_event(p))
         // The touch selection's edit menu, which the sink opens.
         .on(EventKind::EditAction, move |p: &EventPayload| {
@@ -2432,6 +2534,54 @@ mod tests {
         // Position 4 (offset 3) is after the widget that sticks before it.
         assert_eq!(inline.map.to_text(3), 4);
         assert_eq!(inline.map.len, 6);
+    }
+
+    #[test]
+    fn decorated_link_hints_follow_utf16_pieces_without_repeating_the_label() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type":"doc", "content":[
+                {"type":"paragraph", "content":[
+                    {"type":"text", "text":"甲💡a"},
+                    {"type":"text", "text":"bc", "marks":[{"type":"bold"}]},
+                    {"type":"text", "text":"，"}
+                ]}
+            ]}))
+            .unwrap();
+        let decoration = Decoration::inline(
+            4,
+            7,
+            [
+                ("class".into(), json!("link-style")),
+                ("data-link-href".into(), json!("https://test.invalid/abc")),
+                ("data-link-title".into(), json!("Ctrl + 单击打开")),
+                ("aria-label".into(), json!("自动链接：abc")),
+            ]
+            .into(),
+        );
+        let inline = inline_of(doc.child(0), 1, &[decoration], None, |_| None);
+        let [prefix, first, second, suffix] = inline.pieces.as_slice() else {
+            panic!("expected an intact prefix and suffix with two link pieces");
+        };
+        assert!(matches!(prefix, Piece::Text { link: None, .. }));
+        assert!(matches!(suffix, Piece::Text { link: None, .. }));
+        let inspect = |piece: &Piece| {
+            let Piece::Text {
+                link: Some(link),
+                classes,
+                ..
+            } = piece
+            else {
+                panic!("the link missing from its rendered range");
+            };
+            assert_eq!(classes, &["link-style"]);
+            assert_eq!(link.href, "https://test.invalid/abc");
+            assert_eq!(link.title.as_deref(), Some("Ctrl + 单击打开"));
+            link.label.clone()
+        };
+        assert_eq!(inspect(first).as_deref(), Some("自动链接：abc"));
+        assert!(inspect(second).is_none());
+        assert_eq!(inline.map.len, 7);
     }
 
     #[test]

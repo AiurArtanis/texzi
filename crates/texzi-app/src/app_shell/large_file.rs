@@ -204,6 +204,10 @@ pub(super) struct LargeFile {
 }
 
 impl LargeFile {
+    pub(super) fn has_visible_preview(&self) -> bool {
+        self.page.with(Option::is_some) || self.byte_preview.with(Option::is_some)
+    }
+
     pub(super) fn visible_byte_position(&self) -> Option<String> {
         if let Some(preview) = self.byte_preview.get() {
             return Some(byte_range_label(

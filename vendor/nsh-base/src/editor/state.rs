@@ -57,6 +57,7 @@ impl Font {
 pub(crate) struct Span {
     pub(crate) text: String,
     pub(crate) token: Option<Token>,
+    pub(crate) selected_keyword: bool,
     /// The decorations over it (indexes into the editor's decorations).
     pub(crate) decorations: Vec<usize>,
     /// The diagnostics over it: their tags (faded, struck through) and
@@ -808,7 +809,16 @@ impl State {
     }
 
     /// The content of display row `row`.
+    #[cfg(test)]
     pub(crate) fn row_content(&self, row: usize) -> RowContent {
+        self.row_content_for_palette(row, false)
+    }
+
+    pub(crate) fn row_content_for_palette(
+        &self,
+        row: usize,
+        selected_keyword_ink: bool,
+    ) -> RowContent {
         if row >= self.display.row_count() {
             return RowContent::default();
         }
@@ -869,6 +879,23 @@ impl State {
             cuts.push(r.start);
             cuts.push(r.end);
         }
+        let selections = if selected_keyword_ink
+            && (tokens.iter().any(|(_, token)| *token == Token::Keyword)
+                || decorations.iter().any(|(index, _)| {
+                    self.decoration_items[self.decorations[*index].item].token
+                        == Some(super::EditorToken::Keyword)
+                })) {
+            let all = self.selections.all();
+            let start = all.partition_point(|selection| selection.range().end <= info.range.start);
+            let end = all.partition_point(|selection| selection.range().start < info.range.end);
+            &all[start..end.max(start)]
+        } else {
+            &[]
+        };
+        for selection in selections.iter().filter(|selection| !selection.is_empty()) {
+            let range = selection.range();
+            cuts.extend([range.start, range.end]);
+        }
         cuts.retain(|c| *c >= info.range.start && *c <= info.range.end);
         cuts.sort_unstable();
         cuts.dedup();
@@ -909,6 +936,13 @@ impl State {
                 .filter(|(_, r)| r.start <= start && r.end >= end)
                 .map(|(i, _)| self.decorations[*i].item)
                 .collect();
+            let selected_keyword = token == Some(Token::Keyword)
+                && selections
+                    .get(selections.partition_point(|selection| selection.range().end <= start))
+                    .is_some_and(|selection| {
+                        let range = selection.range();
+                        range.start <= start && end <= range.end
+                    });
             let tags = tagged
                 .iter()
                 .filter(|(_, r)| r.start <= start && r.end >= end)
@@ -916,6 +950,7 @@ impl State {
             match spans.last_mut() {
                 Some(last)
                     if last.token == token
+                        && last.selected_keyword == selected_keyword
                         && last.decorations == decorations
                         && last.tags == tags =>
                 {
@@ -924,6 +959,7 @@ impl State {
                 _ => spans.push(Span {
                     text,
                     token,
+                    selected_keyword,
                     decorations,
                     tags,
                 }),
@@ -1860,6 +1896,24 @@ mod tests {
             st.row_content(st.display.line_row(1)).outlines,
             [(px(16.)..px(19.), color)]
         );
+    }
+
+    #[test]
+    fn optional_selected_keyword_style_splits_at_the_real_selection_edge() {
+        let mut st = state("let x = 1;");
+        let keyword = EditorDecoration {
+            token: Some(super::super::EditorToken::Keyword),
+            ..decoration(0, 0, 3)
+        };
+        decorate(&mut st, vec![keyword]);
+        st.selections = Selections::single(Selection::new(1, 5));
+        let spans = st.row_content_for_palette(0, true).spans;
+        assert_eq!(spans[0].text, "l");
+        assert!(!spans[0].selected_keyword);
+        assert_eq!(spans[1].text, "et");
+        assert!(spans[1].selected_keyword);
+        assert!(spans[2..].iter().all(|span| !span.selected_keyword));
+        assert_eq!(st.row_content(0).spans[0].text, "let");
     }
 
     #[test]

@@ -809,6 +809,20 @@ impl Store {
         let d = self.docs.get(&doc).ok_or(Error::InvalidDoc)?;
         Ok((d.undo.len(), d.redo.len()))
     }
+    /// State identities reachable in this open document, including backed
+    /// history roots. Enumerating them neither loads nor pins a document body.
+    pub fn retained_state_tokens(
+        &self,
+        doc: DocId,
+    ) -> Result<impl Iterator<Item = StateToken> + '_, Error> {
+        let d = self.docs.get(&doc).ok_or(Error::InvalidDoc)?;
+        Ok(std::iter::once(d.current.token).chain(
+            d.undo
+                .iter()
+                .chain(&d.redo)
+                .flat_map(|entry| [entry.old, entry.new]),
+        ))
+    }
     pub fn history_charge(&self) -> usize {
         self.charge
     }

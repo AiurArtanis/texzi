@@ -176,7 +176,7 @@ impl Index {
         cancel: Arc<AtomicBool>,
     ) -> Result<(u64, PreparedBulk), String> {
         if !matches!(self.subject.text, Text::Source(_)) {
-            return Err("替换需要源码模式".into());
+            return Err("替换需要纯文本视图".into());
         }
         let mut plan = PreparedBulkBuilder::new(snapshot, cancel.clone());
         let count = match &self.matcher {

@@ -131,12 +131,36 @@ impl MarkdownNames {
 pub struct MarkdownFormat {
     /// The schema's names for Markdown's constructs.
     pub names: MarkdownNames,
+    keep_bare_web_urls_as_text: bool,
 }
 
 impl MarkdownFormat {
     /// A format with the schema's own names.
     pub fn new(names: MarkdownNames) -> Self {
-        Self { names }
+        Self {
+            names,
+            ..Self::default()
+        }
+    }
+
+    /// Leaves GFM literal HTTP(S) URLs as text. GFM's other literal links and
+    /// CommonMark's explicit link forms retain their original parser marks.
+    pub fn keep_bare_web_urls_as_text(mut self) -> Self {
+        self.keep_bare_web_urls_as_text = true;
+        self
+    }
+
+    /// Reads the source tree with the same literal-link semantics as the importer.
+    pub fn parse_mdast(
+        &self,
+        input: &str,
+        options: &markdown::ParseOptions,
+    ) -> Result<mdast::Node, markdown::message::Message> {
+        let mut ast = markdown::to_mdast(input, options)?;
+        if self.keep_bare_web_urls_as_text && (input.contains("://") || input.contains('[')) {
+            bare_web_links_as_text(&mut ast, input, false);
+        }
+        Ok(ast)
     }
 
     /// The node and mark types in `doc` that Markdown cannot express, by
@@ -186,7 +210,8 @@ impl DocFormat for MarkdownFormat {
     type Error = FormatError;
 
     fn parse(&self, schema: &Schema, input: &str) -> Result<Node, FormatError> {
-        let root = markdown::to_mdast(input, &markdown::ParseOptions::gfm())
+        let root = self
+            .parse_mdast(input, &markdown::ParseOptions::gfm())
             .map(Mdast)
             .map_err(|e| FormatError::Markdown(e.to_string()))?;
         let reader = Reader {
@@ -221,6 +246,37 @@ impl DocFormat for MarkdownFormat {
         // collapses, so no schema is lossless.
         let _ = schema;
         false
+    }
+}
+
+fn bare_web_links_as_text(node: &mut mdast::Node, input: &str, inside_link: bool) {
+    if let mdast::Node::Link(link) = node
+        && let Some(position) = &link.position
+        && let [mdast::Node::Text(text)] = link.children.as_slice()
+        && let Some(raw) = input.get(position.start.offset..position.end.offset)
+        && !raw.starts_with(['[', '<'])
+        && (inside_link
+            || ["http://", "https://"].into_iter().any(|prefix| {
+                raw.get(..prefix.len())
+                    .is_some_and(|beginning| beginning.eq_ignore_ascii_case(prefix))
+            }))
+    {
+        // The GFM literal and its rendered text own the same raw span. An
+        // explicit bracket link or angle autolink begins at its delimiter.
+        // A literal inside a bracket link is its label, irrespective of the
+        // protocol GFM would otherwise infer for the label alone.
+        *node = mdast::Node::Text(mdast::Text {
+            value: text.value.clone(),
+            position: Some(position.clone()),
+        });
+        return;
+    }
+    let inside_link =
+        inside_link || matches!(node, mdast::Node::Link(_) | mdast::Node::LinkReference(_));
+    if let Some(children) = node.children_mut() {
+        for child in children {
+            bare_web_links_as_text(child, input, inside_link);
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 use super::{
     CONTROL_STATES, Document, Shell, center_action, color, form_input, frame, line_column,
 };
+use crate::editor_owner::CursorFeedback;
 use nsh_base::editor::EditorApi;
 use nsh_core::{LiveRegion, SubmitBehavior, keymap::Keystroke, prelude::*};
 use std::{
@@ -101,7 +102,7 @@ pub(super) fn install(shell: &Rc<Shell>) {
     });
 }
 
-pub(super) fn status_button(shell: Rc<Shell>, position: String) -> nsh_base::ButtonElement {
+pub(super) fn status_button(shell: Rc<Shell>, position: CursorFeedback) -> nsh_base::ButtonElement {
     center_action(nsh_base::button())
         .h(px(20.0))
         .px(px(4.0))
@@ -109,8 +110,8 @@ pub(super) fn status_button(shell: Rc<Shell>, position: String) -> nsh_base::But
         .rounded(px(4.0))
         .app_class(CONTROL_STATES)
         .disabled(shell.settings_active())
-        .accessibility_label(format!("转到行/列（当前：{position}）"))
-        .child(text(position).number_of_lines(1))
+        .accessibility_label(position.accessibility_label())
+        .child(text(position.caption(shell.compact_menu())).number_of_lines(1))
         .on_press(move |_: &()| shell.run(COMMAND))
 }
 

@@ -300,6 +300,7 @@ fn separator() -> impl IntoElement {
 fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
     let files = shell.clone();
     let search = shell.clone();
+    let toolbox = shell.clone();
     let settings = shell.clone();
     menu_surface()
         .children(MenuGroup::ALL.into_iter().map(|group| {
@@ -332,6 +333,11 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
             }),
         )
         .child(compact.then(|| {
+            item("文字工具箱", None, false, true, move || {
+                toolbox.toggle_toolbox()
+            })
+        }))
+        .child(compact.then(|| {
             item("设置", None, false, true, move || {
                 settings.show_settings()
             })
@@ -341,6 +347,52 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
 
 fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
     let commands = crate::native_menu::commands();
+    if group == MenuGroup::Mode {
+        let command = commands
+            .iter()
+            .find(|c| c.id == crate::native_menu::ZEN_COMMAND)
+            .expect("focus-mode command");
+        let selected = shell.zen;
+        let unavailable = shell.blocked(crate::native_menu::ZEN_COMMAND);
+        return menu_surface()
+            .child(
+                nsh_base::menu_item()
+                    .accessibility_label(command.name.clone())
+                    .accessibility_description(unavailable.clone().map(SharedString::from))
+                    .checked(move || Some(selected.get()))
+                    .disabled(unavailable.is_some())
+                    .rounded(px(7.0))
+                    .app_class(CONTROL_STATES)
+                    .child(
+                        row()
+                            .child(when(move || selected.get(), || text("✓")))
+                            .child(row_label(command.name.clone()))
+                            .child(
+                                text(
+                                    crate::native_menu::displayed_key(command)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                )
+                                .text_size(px(10.0)),
+                            ),
+                    )
+                    .on_select(move |_: &()| shell.run(crate::native_menu::ZEN_COMMAND)),
+            )
+            .children(crate::native_menu::PLANNED_MODES.iter().map(|&name| {
+                nsh_base::menu_item()
+                    .accessibility_label(name)
+                    .accessibility_description("即将上线")
+                    .disabled(true)
+                    .rounded(px(7.0))
+                    .app_class(CONTROL_STATES)
+                    .child(
+                        row()
+                            .child(row_label(name))
+                            .child(text("即将上线").text_size(px(10.0))),
+                    )
+            }))
+            .into_element();
+    }
     let mut items = Vec::new();
     let mut separator_pending = false;
     for &id in group.commands() {

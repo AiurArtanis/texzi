@@ -7,12 +7,14 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
+    ops::Range,
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
 use nsh_core::{
+    input::PRESS_SLOP,
     keymap::{Keystroke, Modifiers, When},
     prelude::*,
 };
@@ -148,6 +150,92 @@ struct Drag {
     blocks: bool,
 }
 
+/// The pointer's original gesture stays available to the normal drag route
+/// if it leaves the native press slop. Until then the caret stays in place.
+struct CompletedClick {
+    doc: Node,
+    revision: u64,
+    selection: Selection,
+    plugin: Plugin,
+    range: Range<usize>,
+    press: PointerPress,
+    read_only: bool,
+}
+
+struct PointerPress {
+    at: Point<Points>,
+    page: Point<Points>,
+    hit: Hit,
+    modifiers: Modifiers,
+}
+
+impl CompletedClick {
+    fn arm(
+        state: &EditorState,
+        event: &ClickEvent,
+        press: PointerPress,
+        on_text_range: &dyn Fn(usize, usize) -> bool,
+    ) -> Option<Self> {
+        let Hit::Text(pos, _) = press.hit else {
+            return None;
+        };
+        let (plugin, range) = state.plugins().iter().find_map(|plugin| {
+            let range = plugin.completed_click_target(state, pos, event, on_text_range)?;
+            on_text_range(range.start, range.end).then_some((plugin.clone(), range))
+        })?;
+        Some(Self {
+            doc: state.doc().clone(),
+            revision: state.revision(),
+            selection: state.selection().clone(),
+            plugin,
+            range,
+            press,
+            read_only: event.read_only,
+        })
+    }
+
+    fn within_slop(&self, page: Point<Points>) -> bool {
+        (page.x - self.press.page.x)
+            .0
+            .hypot((page.y - self.press.page.y).0)
+            <= PRESS_SLOP.0
+    }
+
+    fn take_drag(pending: &mut Option<Self>, page: Point<Points>) -> Option<Self> {
+        pending.take_if(|click| !click.within_slop(page))
+    }
+
+    fn current(&self, state: &EditorState, read_only: bool) -> bool {
+        self.read_only == read_only
+            && self.doc.ptr_eq(state.doc())
+            && self.revision == state.revision()
+            && &self.selection == state.selection()
+            && state.plugins().iter().any(|p| Arc::ptr_eq(p, &self.plugin))
+    }
+
+    fn finish(
+        self,
+        state: &EditorState,
+        pos: usize,
+        page: Point<Points>,
+        event: &ClickEvent,
+        on_text_range: &dyn Fn(usize, usize) -> bool,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) {
+        if self.within_slop(page)
+            && self.current(state, event.read_only)
+            && on_text_range(self.range.start, self.range.end)
+            && self
+                .plugin
+                .completed_click_target(state, pos, event, on_text_range)
+                == Some(self.range.clone())
+        {
+            self.plugin
+                .handle_completed_click(state, self.range, dispatch);
+        }
+    }
+}
+
 /// What a drag that started inside the selection carries
 /// (prosemirror-view's `Dragging`).
 #[derive(Debug, Clone)]
@@ -219,6 +307,7 @@ pub(crate) struct Rv {
     sink: Rc<RefCell<Sink>>,
     next_composition: Rc<Cell<i64>>,
     drag: Rc<RefCell<Option<Drag>>>,
+    completed_click: Rc<RefCell<Option<CompletedClick>>>,
     /// Pastes waiting for the app's JS paste hooks, in order (text, HTML).
     pastes: Rc<RefCell<VecDeque<(String, String)>>>,
     /// A task is pasting the waiting pastes.
@@ -227,6 +316,8 @@ pub(crate) struct Rv {
     /// content, and the scroll offset then: how a drag the app starts
     /// from a page point (a drag handle's) maps into the content.
     pointer: Rc<Cell<Option<PageOffset>>>,
+    link_point: Rc<Cell<Option<Point<Points>>>>,
+    pub(crate) link_cursor: Signal<bool>,
     /// A [`Rv::place`] measurement is in flight.
     placing: Rc<Cell<bool>>,
     /// Where a drag that moves the selection would drop it (the drop
@@ -313,9 +404,12 @@ impl Rv {
             sink: Rc::default(),
             next_composition: Rc::new(Cell::new(1)),
             drag: Rc::default(),
+            completed_click: Rc::default(),
             pastes: Rc::default(),
             pasting: Rc::default(),
             pointer: Rc::default(),
+            link_point: Rc::default(),
+            link_cursor: signal(false),
             placing: Rc::default(),
             drop_at: signal(None),
             goal_x: Rc::default(),
@@ -399,7 +493,9 @@ impl Rv {
             scrolled: self.scrolled.clone(),
         }));
         let session = self.session.clone();
+        let completed_click = self.completed_click.clone();
         cleanup(move || {
+            completed_click.borrow_mut().take();
             session.unsubscribe(id);
             session.unsubscribe(hook);
             session.unsubscribe(geometry);
@@ -505,6 +601,12 @@ impl Rv {
             rv.props.focus_mode.get();
             untracked(|| rv.sync_active_blocks());
         });
+        let rv = self.clone();
+        effect(move || {
+            rv.props.editable.get();
+            rv.props.focus_mode.get();
+            rv.cancel_completed_click();
+        });
         // Native layout reports many block/text frames in one commit. Apps
         // need a settled size, not an event per paragraph: the change is
         // reported once a frame, and only when the size differs from the
@@ -541,6 +643,8 @@ impl Rv {
         let old = std::mem::replace(&mut *self.st.borrow_mut(), state.clone());
         let doc_changed = !old.doc().ptr_eq(state.doc());
         if doc_changed {
+            self.cancel_completed_click();
+            self.clear_link_hover();
             self.sync_tree(&state);
             self.doc_rev.update(|r| *r += 1);
         }
@@ -1197,6 +1301,9 @@ impl Rv {
     /// shows at the caret, the document waits for the commit (one
     /// transaction, grouped in the history with the composition's).
     pub(crate) fn composition_changed(&self, composing: bool, text: &str) {
+        if composing {
+            self.cancel_completed_click();
+        }
         let (held, changed) = {
             let mut sink = self.sink.borrow_mut();
             let changed = sink.composing != composing;
@@ -1250,6 +1357,7 @@ impl Rv {
 
     /// caret movement.
     pub(crate) fn key(&self, event: &KeyEvent) {
+        self.cancel_completed_click();
         if self.sink.borrow().composing {
             return;
         }
@@ -2068,7 +2176,9 @@ impl Rv {
         page: Point<Points>,
         modifiers: Modifiers,
         clicks: u32,
+        await_mouse_release: bool,
     ) {
+        self.cancel_completed_click();
         self.focus();
         self.goal_x.set(None);
         // A table's handle or grip: resizing, or selecting and moving a
@@ -2097,15 +2207,7 @@ impl Rv {
         };
         let state = self.session.state();
         let doc = state.doc().clone();
-        let click = ClickEvent {
-            button: 0,
-            mod_key,
-            ctrl: modifiers.ctrl,
-            alt: modifiers.alt,
-            shift: modifiers.shift,
-            meta: modifiers.cmd,
-            read_only: !self.editable(),
-        };
+        let click = self.primary_click(modifiers);
         let pos = match hit {
             Hit::Text(pos, _) | Hit::Node(pos) => pos,
         };
@@ -2122,10 +2224,45 @@ impl Rv {
                 return;
             }
         }
-        if self.click_hooks(&state, pos, &click, clicks) {
+        let on_text_range = |from, to| {
+            matches!(hit, Hit::Text(..)) && self.pointer_on_text_range(&doc, at, from, to)
+        };
+        if self.click_hooks(&state, pos, &click, clicks, &on_text_range) {
             return;
         }
         self.note_pointer(at, page);
+        if await_mouse_release
+            && clicks == 1
+            && !self.session.composing()
+            && self.drag.borrow().is_none()
+            && let Some(target) = CompletedClick::arm(
+                &state,
+                &click,
+                PointerPress {
+                    at,
+                    page,
+                    hit,
+                    modifiers,
+                },
+                &on_text_range,
+            )
+        {
+            self.completed_click.replace(Some(target));
+            return;
+        }
+        self.start_pointer_gesture(&state, at, page, modifiers, clicks, hit);
+    }
+
+    fn start_pointer_gesture(
+        &self,
+        state: &EditorState,
+        at: Point<Points>,
+        page: Point<Points>,
+        modifiers: Modifiers,
+        clicks: u32,
+        hit: Hit,
+    ) {
+        let doc = state.doc();
         let shift = Point::new(at.x - page.x, at.y - page.y);
         let scroll = self.scroll_y.get_untracked();
         // A press inside the selection (or on a draggable node) may drag
@@ -2134,7 +2271,7 @@ impl Rv {
         if clicks == 1
             && !modifiers.shift
             && self.editable()
-            && let Some((selection, click_sel)) = self.drag_source(&state, hit)
+            && let Some((selection, click_sel)) = self.drag_source(state, hit)
         {
             if !selection.eq(state.selection()) {
                 self.set_pointer_selection(selection.clone(), false);
@@ -2167,7 +2304,7 @@ impl Rv {
             && NodeSelection::is_selectable(&node)
             && table_role(node.ty()).is_none()
         {
-            self.set_pointer_selection(NodeSelection::create(&doc, p), false);
+            self.set_pointer_selection(NodeSelection::create(doc, p), false);
             return;
         }
         let selection = match (hit, clicks) {
@@ -2176,7 +2313,7 @@ impl Rv {
                 if !NodeSelection::is_selectable(&node) {
                     return;
                 }
-                NodeSelection::create(&doc, p)
+                NodeSelection::create(doc, p)
             }
             (Hit::Text(p, side), 1) => {
                 let Ok(head) = doc.resolve(p) else { return };
@@ -2184,13 +2321,13 @@ impl Rv {
                     let Ok(anchor) = doc.resolve(state.selection().anchor()) else {
                         return;
                     };
-                    self.between(&state, &anchor, &head)
+                    self.between(state, &anchor, &head)
                 } else {
                     TextSelection::with_affinity(head.clone(), head, side).into()
                 }
             }
-            (Hit::Text(p, _), 2) => match word_at(&doc, p) {
-                Some((a, b)) => TextSelection::create(&doc, a, Some(b)),
+            (Hit::Text(p, _), 2) => match word_at(doc, p) {
+                Some((a, b)) => TextSelection::create(doc, a, Some(b)),
                 None => return,
             },
             (Hit::Text(p, _), _) => {
@@ -2198,7 +2335,7 @@ impl Rv {
                 if r.depth == 0 {
                     return;
                 }
-                TextSelection::create(&doc, r.start(r.depth), Some(r.end(r.depth)))
+                TextSelection::create(doc, r.start(r.depth), Some(r.end(r.depth)))
             }
         };
         let anchor = selection.anchor();
@@ -2208,8 +2345,60 @@ impl Rv {
             shift,
             scroll,
             moving: None,
-            blocks: mod_key,
+            blocks: if apple_keys() {
+                modifiers.cmd
+            } else {
+                modifiers.ctrl
+            },
         });
+    }
+
+    fn primary_click(&self, modifiers: Modifiers) -> ClickEvent {
+        ClickEvent {
+            button: 0,
+            mod_key: if apple_keys() {
+                modifiers.cmd
+            } else {
+                modifiers.ctrl
+            },
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+            meta: modifiers.cmd,
+            read_only: !self.editable(),
+        }
+    }
+
+    pub(crate) fn cancel_completed_click(&self) {
+        self.completed_click.borrow_mut().take();
+    }
+
+    pub(crate) fn mouse_release(&self, event: &MouseEvent) {
+        let Some(pending) = self.completed_click.take() else {
+            return;
+        };
+        if event.button != Some(nsh_core::MouseButton::Left)
+            || !self.focused.get_untracked()
+            || self.session.composing()
+        {
+            return;
+        }
+        let Some(Hit::Text(pos, _)) = self.hit(event.position) else {
+            return;
+        };
+        let state = self.session.state();
+        let mut transactions = Vec::new();
+        pending.finish(
+            &state,
+            pos,
+            event.page_position,
+            &self.primary_click(event.modifiers),
+            &|from, to| self.pointer_on_text_range(state.doc(), event.position, from, to),
+            &mut |transaction| transactions.push(transaction),
+        );
+        for transaction in transactions {
+            self.dispatch(transaction);
+        }
     }
 
     /// What a press at `hit` drags, if it starts a drag of the selection:
@@ -2310,6 +2499,7 @@ impl Rv {
         pos: usize,
         click: &ClickEvent,
         clicks: u32,
+        on_text_range: &dyn Fn(usize, usize) -> bool,
     ) -> bool {
         let Ok(r) = state.doc().resolve(pos) else {
             return false;
@@ -2335,10 +2525,52 @@ impl Rv {
             }
         }
         self.some_hook(state, |p, d| match clicks {
-            1 => p.handle_click(state, pos, click, d),
+            1 => p.handle_precise_click(state, pos, click, on_text_range, d),
             2 => p.handle_double_click(state, pos, click, d),
             _ => p.handle_triple_click(state, pos, click, d),
         })
+    }
+
+    fn pointer_on_text_range(
+        &self,
+        doc: &Node,
+        point: Point<Points>,
+        from: usize,
+        to: usize,
+    ) -> bool {
+        if from >= to || !self.session.state().doc().ptr_eq(doc) {
+            return false;
+        }
+        let (Ok(start), Ok(end)) = (doc.resolve(from), doc.resolve(to)) else {
+            return false;
+        };
+        if !start.parent().is_textblock() || !start.same_parent(&end) {
+            return false;
+        }
+        let geo = self.geo.borrow();
+        // The approximate, evenly spaced fallback is useful for caret
+        // placement but cannot safely hit-test a link in proportional text.
+        if !geo
+            .text_at(from)
+            .and_then(|id| geo.texts.get(&id))
+            .is_some_and(|text| text.geometry.is_some())
+        {
+            return false;
+        }
+        let tree = self.tree.borrow();
+        // The editor can measure text in the horizontally clipped part of a
+        // table. A hit is allowed only in each containing table's visible box.
+        if (1..=start.depth)
+            .filter(|&depth| is_table(start.node(depth)))
+            .filter_map(|depth| tree.id_at(start.before(depth)))
+            .filter_map(|id| geo.table_viewport(id))
+            .any(|bounds| !bounds.contains(&point))
+        {
+            return false;
+        }
+        geo.range_rects(from, to)
+            .into_iter()
+            .any(|bounds| bounds.contains(&point))
     }
 
     /// The selection a pointer makes from `anchor` to `head`: a plugin's,
@@ -2368,6 +2600,41 @@ impl Rv {
             Point::new(at.x - page.x, at.y - page.y),
             self.scroll_y.get_untracked(),
         )));
+    }
+
+    fn set_link_cursor(&self, link: bool) {
+        if self.link_cursor.get_untracked() != link {
+            self.link_cursor.set(link);
+        }
+    }
+
+    pub(crate) fn clear_link_hover(&self) {
+        self.link_point.set(None);
+        self.set_link_cursor(false);
+    }
+
+    pub(crate) fn refresh_link_hover(&self, modifiers: Modifiers) {
+        if let Some(at) = self.link_point.get() {
+            self.hover_link(at, modifiers, false);
+        }
+    }
+
+    pub(crate) fn hover_link(&self, at: Point<Points>, modifiers: Modifiers, dragging: bool) {
+        self.link_point.set((!dragging).then_some(at));
+        let eligible = modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.cmd;
+        let link = !dragging
+            && eligible
+            && self.composition.get_untracked().is_none()
+            && self.hit(at).is_some_and(|hit| {
+                let Hit::Text(pos, _) = hit else { return false };
+                let state = self.session.state();
+                state.plugins().iter().any(|plugin| {
+                    plugin.shows_link_cursor(&state, pos, &|from, to| {
+                        self.pointer_on_text_range(state.doc(), at, from, to)
+                    })
+                })
+            });
+        self.set_link_cursor(link);
     }
 
     /// The content point less the root view's point now: the offset the
@@ -2497,6 +2764,22 @@ impl Rv {
 
     /// The pointer dragged to `page` (root): the selection extends there.
     pub(crate) fn drag_to(&self, page: Point<Points>) {
+        let deferred = {
+            let mut pending = self.completed_click.borrow_mut();
+            let deferred = CompletedClick::take_drag(&mut pending, page);
+            if pending.is_some() {
+                return;
+            }
+            deferred
+        };
+        if let Some(deferred) = deferred {
+            let state = self.session.state();
+            if !deferred.current(&state, !self.editable()) {
+                return;
+            }
+            let press = deferred.press;
+            self.start_pointer_gesture(&state, press.at, press.page, press.modifiers, 1, press.hit);
+        }
         if self.table_dragging() {
             return self.table_drag_to(page);
         }
@@ -2663,6 +2946,7 @@ impl Rv {
     /// The press ended: a drag that moves the selection drops it where
     /// the drop cursor is, or selects as a press when it never moved.
     pub(crate) fn release(&self) {
+        self.cancel_completed_click();
         if self.table_dragging() {
             return self.table_release();
         }
@@ -2852,6 +3136,7 @@ impl Rv {
     }
 
     pub(crate) fn blur(&self) {
+        self.cancel_completed_click();
         self.input.blur();
     }
 
@@ -2867,6 +3152,8 @@ impl Rv {
             RichEditorEvent::Blur
         });
         if !focused {
+            self.cancel_completed_click();
+            self.clear_link_hover();
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
             self.close_edit_menu();
@@ -3560,6 +3847,132 @@ mod tests {
     }
 
     #[test]
+    fn a_completed_click_arms_without_opening_and_a_drag_cannot_rearm_on_return() {
+        use crate::rich_editor::state::PluginSpec;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Probe(Arc<AtomicUsize>);
+
+        impl PluginSpec for Probe {
+            fn completed_click_target(
+                &self,
+                _: &EditorState,
+                pos: usize,
+                event: &ClickEvent,
+                ink: &dyn Fn(usize, usize) -> bool,
+            ) -> Option<Range<usize>> {
+                let range = if pos < 4 { 2..4 } else { 4..6 };
+                (event.ctrl && range.contains(&pos) && ink(range.start, range.end)).then_some(range)
+            }
+
+            fn handle_completed_click(
+                &self,
+                _: &EditorState,
+                _: Range<usize>,
+                _: &mut dyn FnMut(Transaction),
+            ) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                true
+            }
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let probe: Plugin = Arc::new(Probe(count.clone()));
+        let doc = state_of(serde_json::json!({"type":"doc", "content":[para("aa bb")]}))
+            .doc()
+            .clone();
+        let state = EditorState::create(
+            EditorStateConfig::new(doc.schema().clone())
+                .doc(doc.clone())
+                .plugins(vec![probe.clone()]),
+        )
+        .unwrap();
+        let event = ClickEvent {
+            ctrl: true,
+            ..ClickEvent::default()
+        };
+        let start = point(px(4.), px(5.));
+        let arm = |event: &ClickEvent| {
+            CompletedClick::arm(
+                &state,
+                event,
+                PointerPress {
+                    at: start,
+                    page: start,
+                    hit: Hit::Text(2, Affinity::Downstream),
+                    modifiers: Modifiers::default(),
+                },
+                &|from, to| from == 2 && to == 4,
+            )
+        };
+        let mut write = |_: Transaction| panic!("link gesture must not dispatch");
+        assert!(arm(&ClickEvent::default()).is_none());
+        let mut pending = arm(&event);
+        assert!(pending.is_some());
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        assert!(CompletedClick::take_drag(&mut pending, point(px(10.), px(11.))).is_none());
+        let drag = CompletedClick::take_drag(&mut pending, point(px(12.), px(13.))).unwrap();
+        assert_eq!(drag.press.page, start);
+        assert_eq!(drag.press.hit, Hit::Text(2, Affinity::Downstream));
+        assert!(
+            pending.take().is_none(),
+            "the captured drag consumes the click even on return"
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+
+        arm(&event)
+            .unwrap()
+            .finish(&state, 4, start, &event, &|_, _| true, &mut write);
+        arm(&event)
+            .unwrap()
+            .finish(&state, 2, start, &event, &|_, _| false, &mut write);
+        arm(&event).unwrap().finish(
+            &state,
+            2,
+            start,
+            &ClickEvent::default(),
+            &|_, _| true,
+            &mut write,
+        );
+        let other_doc = state_of(serde_json::json!({"type":"doc", "content":[para("aa bb")]}))
+            .doc()
+            .clone();
+        let other_state = EditorState::create(
+            EditorStateConfig::new(doc.schema().clone())
+                .doc(other_doc)
+                .plugins(vec![probe]),
+        )
+        .unwrap();
+        arm(&event)
+            .unwrap()
+            .finish(&other_state, 2, start, &event, &|_, _| true, &mut write);
+        let mut selected = state.tr();
+        selected.set_selection(TextSelection::create(state.doc(), 3, None));
+        let changed = state.apply(selected).unwrap();
+        assert!(changed.doc().ptr_eq(state.doc()));
+        arm(&event)
+            .unwrap()
+            .finish(&changed, 2, start, &event, &|_, _| true, &mut write);
+        let mut select_back = changed.tr();
+        select_back.set_selection(state.selection().clone());
+        let restored = changed.apply(select_back).unwrap();
+        assert_eq!(restored.selection(), state.selection());
+        arm(&event)
+            .unwrap()
+            .finish(&restored, 2, start, &event, &|_, _| true, &mut write);
+        assert_eq!(count.load(Ordering::Relaxed), 0);
+        arm(&event).unwrap().finish(
+            &state,
+            3,
+            start,
+            &event,
+            &|from, to| from == 2 && to == 4,
+            &mut write,
+        );
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn a_drop_moves_the_selection_and_selects_it() {
         let state =
             state_of(serde_json::json!({"type": "doc", "content": [para("abcd"), para("xy")]}));
@@ -3618,6 +4031,58 @@ mod tests {
     #[test]
     fn words_skip_punctuation() {
         assert_eq!(word_bounds("hi, you"), [(0, 2), (4, 7)]);
+    }
+
+    #[test]
+    fn a_caret_hit_outside_the_rendered_text_range_does_not_hit_the_link() {
+        use super::super::geometry::{InlineMap, Run, TextGeo};
+        use nsh_core::TextLine;
+
+        let mut geo = Geometry::default();
+        let frame = Bounds::new(Point::default(), Size::new(px(200.), px(60.)));
+        geo.frames.insert(1, (Some(DOC), frame));
+        geo.texts.insert(
+            1,
+            TextGeo {
+                start: 1,
+                map: InlineMap {
+                    runs: vec![Run {
+                        doc: 0,
+                        doc_len: 4,
+                        text: 0,
+                        text_len: 4,
+                        side: 0,
+                    }],
+                    size: 4,
+                    len: 4,
+                },
+                lines: vec![TextLine {
+                    start: 0,
+                    end: 4,
+                    text: "abcd".into(),
+                    width: px(40.),
+                    height: px(20.),
+                    ..Default::default()
+                }],
+                frame,
+                ..Default::default()
+            },
+        );
+        // The last glyph and whitespace to its right can share the same
+        // nearest caret, but only the actual character range can open.
+        let last_glyph = Point::new(px(39.), px(10.));
+        let beyond = Point::new(px(90.), px(10.));
+        assert!(matches!(geo.hit(last_glyph), Some(Hit::Text(5, _))));
+        assert!(matches!(geo.hit(beyond), Some(Hit::Text(5, _))));
+        let bounds = geo.range_rects(2, 5);
+        assert!(bounds.iter().any(|r| r.contains(&last_glyph)));
+        for point in [
+            beyond,
+            Point::new(px(8.), px(10.)),
+            Point::new(px(39.), px(24.)),
+        ] {
+            assert!(!bounds.iter().any(|r| r.contains(&point)));
+        }
     }
 
     #[test]

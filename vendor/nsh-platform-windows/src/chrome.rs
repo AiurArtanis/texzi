@@ -2339,6 +2339,22 @@ pub fn focused_text_menu_target(host: nsh_core::NodeId) -> Option<TextMenuTarget
     })
 }
 
+/// Captures a text-menu receiver only inside the specified workbench editor.
+pub fn focused_text_menu_target_in(
+    host: nsh_core::NodeId,
+    editor: nsh_core::NodeId,
+) -> Option<TextMenuTarget> {
+    let target = focused_text_menu_target(host)?;
+    let surface = crate::surface::task_surface()?;
+    let mut view = surface.view(target.receiver)?;
+    loop {
+        if view.id() == editor {
+            return Some(target);
+        }
+        view = view.parent_view()?;
+    }
+}
+
 /// Returns focus to the original live receiver, or invokes a role once focus is back there.
 pub fn finish_text_menu(target: TextMenuTarget, role: Option<MenuRole>) -> bool {
     let Some(surface) = crate::surface::task_surface() else {
@@ -2607,6 +2623,11 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     };
     match found {
         Some((id, role)) => {
+            // Let an app's F11 action replace the standalone full-screen key
+            // with the same one-toggle-per-press behavior.
+            if event.repeat && pressed.key == Key::F(11) {
+                return true;
+            }
             choose(surface, id, role, None);
             true
         }

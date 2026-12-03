@@ -1,6 +1,6 @@
 use super::*;
 use crate::{app_shell::render_shell, editor_owner::NativeView};
-use nsh_base::editor::ExternalDocument;
+use nsh_base::editor::{ExternalDocument, ExternalSelections};
 use nsh_core::{
     ApproxTextEngine, Command, Core, MountItem, NodeId, PayloadValue, ROOT_ID,
     desktop::{WindowMode, WindowPlacement, WindowState},
@@ -18,6 +18,8 @@ const SELECT_FIRST: &str = "fixture group 1";
 const SELECT_SECOND: &str = "fixture group 2";
 const REMEMBER_FORM: &str = "fixture capture callback";
 const STALE_SUBMIT: &str = "fixture dispatch captured callback";
+const PREPARE_SELECTIONS: &str = "fixture set each group selection";
+const OPEN_TOOLBOX: &str = "fixture open active editor toolbox";
 const BODY: &str =
     "a\u{2028}b\n第二行\n第三行\n\t顶e\u{301}👍🏽尾abcdef\n5\n6\n7\n8\n9\n10\n11\n12\n13";
 
@@ -42,6 +44,8 @@ fn Fixture() -> impl IntoElement {
     shell.add(source.clone(), None);
     let doc = shell.current().unwrap();
     let sibling = shell.mount_split(&doc, false).unwrap();
+    let prepare = source.clone();
+    let prepare_sibling = sibling.source.clone();
     SOURCES.with(|sources| {
         *sources.borrow_mut() = Some(Sources {
             primary: source,
@@ -52,6 +56,7 @@ fn Fixture() -> impl IntoElement {
     let second = shell.clone();
     let remember = shell.clone();
     let submit = shell.clone();
+    let toolbar = shell.clone();
     let captured = stored(None::<Rc<Target>>);
     let chrome_focus = shell.goto_line.chrome_focus();
     view()
@@ -69,6 +74,34 @@ fn Fixture() -> impl IntoElement {
                     nsh_base::button()
                         .accessibility_label(SELECT_SECOND)
                         .on_press(move |_: &()| second.focus_group(2)),
+                )
+                .child(
+                    nsh_base::button()
+                        .accessibility_label(OPEN_TOOLBOX)
+                        .on_press(move |_: &()| toolbar.toggle_toolbox()),
+                )
+                .child(
+                    nsh_base::button()
+                        .accessibility_label(PREPARE_SELECTIONS)
+                        .on_press(move |_: &()| {
+                            let start = BODY.find('顶').unwrap();
+                            let end = BODY.find('尾').unwrap();
+                            for (view, ranges) in [
+                                (
+                                    &prepare,
+                                    vec![(0, 1), (start, end), (BODY.len(), BODY.len())],
+                                ),
+                                (&prepare_sibling, vec![(end, start)]),
+                            ] {
+                                let snapshot = view.snapshot().unwrap();
+                                view.select(
+                                    snapshot.revision,
+                                    snapshot.view_epoch,
+                                    ExternalSelections { primary: 0, ranges },
+                                )
+                                .unwrap();
+                            }
+                        }),
                 )
                 .child(
                     nsh_base::button()
@@ -93,12 +126,17 @@ struct Mounted {
     labels: BTreeMap<NodeId, String>,
     keys: Option<Arc<Keymap>>,
     focus: Vec<NodeId>,
+    autofocus: Vec<NodeId>,
     source: Option<Sources>,
 }
 
 impl Mounted {
     fn new() -> Self {
-        let size = Size::new(px(335.0), px(630.0));
+        Self::with_width(335.0)
+    }
+
+    fn with_width(width: f32) -> Self {
+        let size = Size::new(px(width), px(630.0));
         let mut core = Core::new(ApproxTextEngine, size);
         let mut environment = Environment::default();
         environment.os = Os::Windows;
@@ -115,6 +153,7 @@ impl Mounted {
             labels: BTreeMap::new(),
             keys: None,
             focus: Vec::new(),
+            autofocus: Vec::new(),
             source: None,
         };
         this.pump();
@@ -159,6 +198,9 @@ impl Mounted {
                             id,
                             command: Command::Focus,
                         } => self.focus.push(id),
+                        MountItem::Input { id, config } if config.auto_focus => {
+                            self.autofocus.push(id);
+                        }
                         _ => {}
                     }
                 }
@@ -251,6 +293,116 @@ impl Mounted {
             head
         })
     }
+}
+
+#[test]
+fn narrow_cursor_feedback_follows_the_selected_editor_group() {
+    let mut mounted = Mounted::new();
+    mounted.click(PREPARE_SELECTIONS);
+    let first = "3 个光标，共选中 4 个字符";
+    assert!(mounted.node(first).is_some());
+    assert!(mounted.node("3 光标·选4").is_some());
+
+    mounted.click(SELECT_SECOND);
+    assert!(mounted.node(first).is_none());
+    let second = "转到行/列（当前：行 4，列 2，已选中 3 个字符）";
+    assert!(mounted.node(second).is_some());
+    assert!(mounted.node("4:2 · 选3").is_some());
+
+    mounted.click(SELECT_FIRST);
+    assert!(mounted.node(second).is_none());
+    assert!(mounted.node(first).is_some());
+}
+
+#[test]
+fn toolbox_routes_find_to_the_active_group_without_stealing_focus_when_the_overlay_changes() {
+    for width in [335.0, 960.0] {
+        let mut mounted = Mounted::with_width(width);
+        mounted.click(SELECT_SECOND);
+        let carets = mounted.carets();
+        mounted.click(OPEN_TOOLBOX);
+        assert!(mounted.node("关闭文字工具箱").is_some());
+        for name in ["撤销与重做", "剪贴板与选区", "文内查找替换"] {
+            assert!(mounted.node(name).is_some(), "missing toolbox group {name}");
+        }
+        let undo = mounted.node("撤销").expect("toolbox undo");
+        mounted.autofocus.clear();
+        mounted.focus.clear();
+        mounted.click("查找");
+        assert_eq!(mounted.node("撤销"), (width == 960.0).then_some(undo));
+        let input = mounted.node("查找文字").expect("active group find input");
+        assert!(mounted.autofocus.contains(&input));
+        assert!(!mounted.focus.contains(&undo));
+        mounted.focus.clear();
+        mounted.key("escape");
+        assert!(mounted.node("查找文字").is_none());
+        assert_eq!(mounted.node("撤销"), (width == 960.0).then_some(undo));
+        assert!(!mounted.focus.contains(&undo));
+        assert_eq!(mounted.carets(), carets);
+    }
+}
+
+#[test]
+fn toolbox_undo_and_redo_use_the_mounted_active_document_history() {
+    let bytes = |view: &NativeView| {
+        view.inspect(|store, id| {
+            store
+                .snapshot(store.view(id).unwrap().doc)
+                .unwrap()
+                .body
+                .to_utf8()
+        })
+    };
+    for width in [335.0, 960.0] {
+        let mut mounted = Mounted::with_width(width);
+        mounted.click(SELECT_SECOND);
+        let (source, sibling) = mounted
+            .source
+            .as_ref()
+            .map(|views| (views.primary.clone(), views.secondary.clone()))
+            .unwrap();
+        let crlf = BODY.replace('\n', "\r\n");
+        assert_eq!(bytes(&source), crlf.as_bytes());
+        mounted.click(OPEN_TOOLBOX);
+        mounted.click("撤销");
+        assert_eq!(bytes(&source), BODY.as_bytes());
+        assert_eq!(bytes(&sibling), BODY.as_bytes());
+        if width == 335.0 {
+            mounted.click(OPEN_TOOLBOX);
+        }
+        mounted.click("重做");
+        assert_eq!(bytes(&source), crlf.as_bytes());
+        assert_eq!(bytes(&sibling), crlf.as_bytes());
+    }
+}
+
+#[test]
+fn rich_cursor_feedback_counts_rendered_characters_and_hard_breaks() {
+    use crate::rich_owner::ModeGate;
+    use nsh_base::rich_editor::state::TextSelection;
+
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let source = NativeView::fixture("**河e\u{301}** [猫](https://example.test)  \r\n👩🏽‍💻");
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    let session = gate.session();
+    let state = session.state();
+    let mut transaction = state.tr();
+    transaction.set_selection(TextSelection::create(
+        state.doc(),
+        1,
+        Some(state.doc().content().size() - 1),
+    ));
+    session.dispatch(transaction).unwrap();
+    assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+    assert!(
+        gate.rich_cursor_feedback()
+            .unwrap()
+            .accessibility_label()
+            .contains("已选中 6 个字符")
+    );
 }
 
 #[test]

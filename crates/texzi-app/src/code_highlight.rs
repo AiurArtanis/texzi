@@ -56,6 +56,7 @@ enum Kind {
     Keyword,
     Function,
     Macro,
+    Type,
     String,
     Number,
     Comment,
@@ -68,6 +69,7 @@ impl Kind {
             Self::Keyword => "keyword",
             Self::Function => "function",
             Self::Macro => "macro",
+            Self::Type => "type",
             Self::String => "string",
             Self::Number => "number",
             Self::Comment => "comment",
@@ -75,17 +77,15 @@ impl Kind {
             Self::Literal => "literal",
         }
     }
-    // NSH tailwind::parse supports these stock palette utilities and dark:
-    // variants. RichEditor consumes only the decoration's `class` attribute.
     fn class(self) -> &'static str {
         match self {
-            Self::Keyword => "text-violet-700 dark:text-violet-300",
-            Self::Function => "text-blue-700 dark:text-sky-300",
-            Self::Macro => "text-purple-700 dark:text-purple-300",
-            Self::String => "text-emerald-700 dark:text-emerald-300",
-            Self::Number | Self::Literal => "text-amber-800 dark:text-amber-300",
-            Self::Comment => "text-slate-600 dark:text-slate-400",
-            Self::Key => "text-sky-700 dark:text-sky-300",
+            Self::Keyword => "text-(--syn-kw)",
+            Self::Function | Self::Key => "text-(--syn-fn)",
+            Self::Macro => "text-(--syn-mac)",
+            Self::Type => "text-(--syn-type)",
+            Self::String => "text-(--syn-str)",
+            Self::Number | Self::Literal => "text-(--number-readable)",
+            Self::Comment => "text-(--comment-readable)",
         }
     }
 }
@@ -397,6 +397,7 @@ fn tokenize(text: &str, language: Language, deadline: Option<Instant>) -> Option
                 Some(Kind::Keyword)
             } else if language == Language::Rust {
                 rust_name(&mut c, expected_function)
+                    .or_else(|| rust_type(word).then_some(Kind::Type))
             } else {
                 None
             }
@@ -423,6 +424,36 @@ fn tokenize(text: &str, language: Language, deadline: Option<Instant>) -> Option
     } else {
         Some(spans)
     }
+}
+
+fn rust_type(word: &str) -> bool {
+    matches!(
+        word,
+        "bool"
+            | "char"
+            | "str"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "f128"
+            | "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+    )
 }
 
 fn code_text(node: &Node) -> Option<&str> {
@@ -713,11 +744,14 @@ mod tests {
     #[test]
     fn decoration_color_classes_are_understood_and_change_colors_in_both_native_appearances() {
         use nsh_core::tailwind::{self, ClassEnvironment, ClassProps, Context, Theme};
-        let theme = Theme::default();
+        let palette = crate::origami::initial_tokens();
+        let mut theme = Theme::default();
+        theme.set_tokens(&palette);
         for kind in [
             Kind::Keyword,
             Kind::Function,
             Kind::Macro,
+            Kind::Type,
             Kind::String,
             Kind::Number,
             Kind::Comment,
@@ -731,7 +765,12 @@ mod tests {
                 kind,
                 list.unknown()
             );
-            let mut colors = Vec::new();
+            let token = kind
+                .class()
+                .trim_start_matches("text-(--")
+                .trim_end_matches(')');
+            let expected = palette.color(token).expect(token);
+            assert_ne!(expected.light, expected.dark);
             for dark in [false, true] {
                 let mut style = nsh_core::Style::default();
                 let mut props = ClassProps::default();
@@ -748,10 +787,11 @@ mod tests {
                     group: &group,
                 };
                 list.apply(&cx, &theme, &mut style, &mut props, |_| {});
-                assert!(style.text.color.is_some());
-                colors.push(style.text.color);
+                assert_eq!(
+                    style.text.color,
+                    Some((if dark { expected.dark } else { expected.light }).into())
+                );
             }
-            assert_ne!(colors[0], colors[1]);
         }
     }
 

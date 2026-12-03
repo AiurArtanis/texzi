@@ -56,6 +56,8 @@ pub(crate) enum HintAt {
     /// Below where the pointer came over the link, clear of the cursor (a
     /// link of a text: a span, whose lines the core has no frame of).
     Pointer,
+    /// The application has its own compact link preview and full accessible name.
+    CompactPointer,
 }
 
 /// The hint of a link to `href`, titled `title` (both tracked: a change
@@ -66,6 +68,7 @@ pub(crate) fn link_hint(
     title: impl Fn() -> Option<SharedString> + Clone + 'static,
     at: HintAt,
 ) -> Overlay {
+    let compact = at == HintAt::CompactPointer;
     let shown = move || href().and_then(|href| hint_url(&href, URL_CHARS));
     let open = shown.clone();
     let head = shown.clone();
@@ -73,7 +76,7 @@ pub(crate) fn link_hint(
     let (placement, offset) = match at {
         HintAt::Link => (Placement::Bottom, px(4.0)),
         // Below the cursor's arrow, as the systems' tooltips are.
-        HintAt::Pointer => (Placement::Bottom, px(20.0)),
+        HintAt::Pointer | HintAt::CompactPointer => (Placement::Bottom, px(20.0)),
     };
     let title = move || title().filter(|t| !t.trim().is_empty());
     let has_title = title.clone();
@@ -88,6 +91,7 @@ pub(crate) fn link_hint(
         .child(
             view()
                 .select_none()
+                .when(compact, |v| v.max_w(px(320.0)))
                 .px(px(8.0))
                 .py(px(6.0))
                 .gap_1()
@@ -98,7 +102,7 @@ pub(crate) fn link_hint(
                 .shadow_md()
                 .child(
                     text(move || title().unwrap_or_default())
-                        .max_w(px(TITLE_WIDTH))
+                        .max_w(px(if compact { 302.0 } else { TITLE_WIDTH }))
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(move || theme().popover_foreground)
@@ -116,6 +120,9 @@ pub(crate) fn link_hint(
                             // Scheme, host and port: never shrinks or wraps.
                             text(move || head().map(|(head, _)| head).unwrap_or_default())
                                 .flex_shrink_0()
+                                .when(compact, |t| {
+                                    t.max_w(px(302.0)).text_overflow(EllipsizeMode::Middle)
+                                })
                                 .number_of_lines(1u32)
                                 .writing_direction(WritingDirection::Ltr)
                                 .text_xs()
