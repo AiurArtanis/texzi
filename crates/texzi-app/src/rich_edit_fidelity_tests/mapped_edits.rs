@@ -120,6 +120,48 @@ case!(
     "X",
     "前\n\n  ```Rust Meta\n  abc\n    abXc\n  ```\n\n尾"
 );
+case!(
+    c01_trailing_indent,
+    "  ~~~Rust Meta\n  a‹›bc\n  \n  ~~~",
+    "type",
+    "X",
+    "  ~~~Rust Meta\n  aXbc\n  \n  ~~~"
+);
+case!(
+    c01_trailing_authored_indent,
+    "  ~~~Rust Meta\n  a‹›bc\n    \n  ~~~",
+    "type",
+    "X",
+    "  ~~~Rust Meta\n  aXbc\n    \n  ~~~"
+);
+case!(
+    c01_leading_code_space,
+    "  ~~~Rust Meta\n‹›abc\n  ~~~",
+    "type",
+    " ",
+    "  ~~~Rust Meta\n   abc\n  ~~~"
+);
+case!(
+    c01_leading_code_tab,
+    "  ~~~Rust Meta\n‹›abc\n  ~~~",
+    "paste",
+    "\t",
+    "  ~~~Rust Meta\n  \tabc\n  ~~~"
+);
+case!(
+    h03_adjacent_emphasis,
+    "# &amp;*甲*\n\n## *‹›乙*二",
+    "backspace",
+    "",
+    "# &amp;*甲乙*二"
+);
+case!(
+    h03_distinct_marks,
+    "# &amp;*甲*\n\n## `‹›乙`二",
+    "backspace",
+    "",
+    "# &amp;*甲*`乙`二"
+);
 
 #[test]
 fn n01_opaque_mixed_list_keeps_its_local_editor_and_bytes() {

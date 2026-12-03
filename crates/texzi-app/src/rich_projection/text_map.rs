@@ -123,7 +123,9 @@ fn indented_fence_atom(body: &str, value: &str, start: usize, indent: usize) -> 
     let mut units = Vec::new();
     let (mut source_at, mut visible_at) = (start, 0);
     for line in body.split_inclusive('\n') {
-        let expected = lines.next()?;
+        // mdast's terminal LF can be followed by a physical line that contains
+        // only the opening fence's indentation. That line owns no glyph.
+        let expected = lines.next().unwrap_or_default();
         let skip = line.bytes().take(indent).take_while(|b| *b == b' ').count();
         let content = &line[skip..];
         if content != expected

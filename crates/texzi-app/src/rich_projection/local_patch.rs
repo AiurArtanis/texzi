@@ -126,7 +126,38 @@ pub(super) fn text_step(
             }
         }
     }
-    None
+    fenced_line_start(p, next, step, &text)
+}
+
+/// A code line may have less indentation than its opening fence. Typing a
+/// leading space there first needs the missing syntax indentation. The usual
+/// literal edit already ran and the entire proposed document must still match.
+fn fenced_line_start(
+    p: &Projection,
+    next: &Node,
+    step: &ReplaceStep,
+    text: &str,
+) -> Option<(SourceEdit, Projection)> {
+    if step.from != step.to || !text.starts_with([' ', '\t']) {
+        return None;
+    }
+    let pos = p.doc.resolve(step.from).ok()?;
+    let block = p.blocks.get(pos.index(0))?;
+    if pos.depth != 1 || block.opaque || block.node.ty().name() != "codeBlock" {
+        return None;
+    }
+    let indent = super::top_level_fence_indent(&p.source, block.source.start);
+    let at = p.source_position(step.from)?;
+    let before = p.source.get(block.source.start..at)?;
+    let (_, prefix) = before.rsplit_once('\n')?;
+    if prefix.len() >= indent || !prefix.bytes().all(|b| b == b' ') {
+        return None;
+    }
+    let replacement = " ".repeat(indent - prefix.len()) + text;
+    let mut raw = p.source.clone();
+    raw.insert_str(at, &replacement);
+    let projected = Projection::parse(next.ty().schema(), raw).ok()?;
+    (&projected.doc == next).then_some(((at..at, replacement), projected))
 }
 
 struct Verify<'a> {

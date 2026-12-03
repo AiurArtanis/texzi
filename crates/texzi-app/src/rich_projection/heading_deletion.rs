@@ -70,28 +70,67 @@ fn join(
         return None;
     }
     let body = |block: &Block| {
-        let ast = super::parse_import_gfm(source.get(block.source.clone())?).ok()?;
+        let raw = source.get(block.source.clone())?;
+        let ast = super::parse_import_gfm(raw).ok()?;
         let [markdown::mdast::Node::Heading(heading)] = ast.children()?.as_slice() else {
             return None;
         };
-        let start = heading.children.first()?.position()?.start.offset;
-        let end = heading.children.last()?.position()?.end.offset;
-        Some(block.source.start + start..block.source.start + end)
+        let first = heading.children.first()?;
+        let last = heading.children.last()?;
+        let start = first.position()?.start.offset;
+        let end = last.position()?.end.offset;
+        Some((
+            block.source.start + start..block.source.start + end,
+            emphasis_delimiter(raw, first, true),
+            emphasis_delimiter(raw, last, false),
+        ))
     };
-    let left_body = body(left)?;
-    let right_body = body(right)?;
+    let (left_body, _, left_mark) = body(left)?;
+    let (right_body, right_mark, _) = body(right)?;
     let closing = source.get(left_body.end..left.source.end)?;
-    let mut edits = vec![(left_body.end..right_body.start, String::new())];
     let suffix = right_body.end..right.source.end;
-    if source.get(suffix.clone())? != closing {
-        edits.push((suffix, closing.to_owned()));
+    let verify = |seam: Range<usize>| {
+        let mut edits = vec![(seam, String::new())];
+        if source.get(suffix.clone())? != closing {
+            edits.push((suffix.clone(), closing.to_owned()));
+        }
+        let mut raw = source.clone();
+        for (range, text) in edits.iter().rev() {
+            raw.replace_range(range.clone(), text);
+        }
+        let parsed = Projection::parse(next.ty().schema(), raw).ok()?;
+        (&parsed.doc == next).then_some((edits, parsed))
+    };
+    if let Some(joined) = verify(left_body.end..right_body.start) {
+        return Some(joined);
     }
-    let mut raw = source.clone();
-    for (range, text) in edits.iter().rev() {
-        raw.replace_range(range.clone(), text);
+    // The rich join merges adjacent equal marks. Their original close/open
+    // pair can form a different CommonMark delimiter run after joining.
+    let mark = left_mark?;
+    if right_mark? != mark {
+        return None;
     }
-    let parsed = Projection::parse(next.ty().schema(), raw).ok()?;
-    (&parsed.doc == next).then_some((edits, parsed))
+    verify(left_body.end - mark.len()..right_body.start + mark.len())
+}
+
+fn emphasis_delimiter<'a>(
+    raw: &'a str,
+    node: &markdown::mdast::Node,
+    opening: bool,
+) -> Option<&'a str> {
+    let width = match node {
+        markdown::mdast::Node::Emphasis(_) => 1,
+        markdown::mdast::Node::Strong(_) => 2,
+        _ => return None,
+    };
+    let pos = node.position()?;
+    let at = if opening {
+        pos.start.offset
+    } else {
+        pos.end.offset.checked_sub(width)?
+    };
+    let mark = raw.get(at..at + width)?;
+    matches!(mark, "*" | "_" | "**" | "__").then_some(mark)
 }
 
 fn remove(
