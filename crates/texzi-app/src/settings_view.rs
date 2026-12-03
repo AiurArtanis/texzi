@@ -57,6 +57,7 @@ pub(super) struct SettingsView {
     query: Signal<String>,
     folder_scope: Signal<bool>,
     target: Signal<Option<&'static str>>,
+    font_size_draft: Signal<Option<FieldDraft>>,
     field: ElementRef,
     pub search: ElementRef,
     bindings: Vec<Binding>,
@@ -111,6 +112,7 @@ impl SettingsView {
             query: signal(String::new()),
             folder_scope: signal(false),
             target: signal(None),
+            font_size_draft: signal(None),
             field: element_ref(),
             search: element_ref(),
             bindings,
@@ -140,6 +142,23 @@ impl SettingsView {
         } else {
             self.search.focus();
         }
+    }
+
+    pub(super) fn commit_font_size(
+        &self,
+        settings: &settings::Settings,
+        root: Signal<Option<PathBuf>>,
+    ) {
+        commit_field(
+            settings,
+            settings::FONT_SIZE,
+            selected_root(self, root).as_deref(),
+            self.font_size_draft,
+        );
+    }
+
+    pub(super) fn discard_font_size_draft(&self) {
+        self.font_size_draft.set(None);
     }
 }
 
@@ -469,7 +488,11 @@ fn control(
         .into_element();
     }
     if matches!(spec["type"].as_str(), Some("integer" | "string")) {
-        let draft = signal(None::<FieldDraft>);
+        let draft = if id == settings::FONT_SIZE {
+            state.font_size_draft
+        } else {
+            signal(None)
+        };
         let show = settings.clone();
         let show_scope = state.clone();
         let edit_scope = state.clone();
@@ -717,7 +740,11 @@ fn reset_action(
         .text_color(secondary_foreground)
         .accessibility_label(format!("重置{name}"))
         .on_press(move |_: &()| {
-            settings.apply(id, selected_root(&state, root).as_deref(), None);
+            if settings.apply(id, selected_root(&state, root).as_deref(), None)
+                && id == settings::FONT_SIZE
+            {
+                state.discard_font_size_draft();
+            }
         })
         .child(text("重置此项").text_size(px(11.0)))
 }
@@ -915,6 +942,7 @@ pub(super) fn content(
     });
     let retry_settings = settings.clone();
     let retry_scope = state.clone();
+    let page = scroll().test_id("texzi.settings.scroll");
     view().size_full().min_h(px(0.0)).items_center().child(
         view()
             .w_full()
@@ -1054,7 +1082,7 @@ pub(super) fn content(
                         }))
                 })
             }))
-            .child(scroll().flex_1().min_h(px(0.0)).child(dynamic(move || {
+            .child(page.flex_1().min_h(px(0.0)).child(dynamic(move || {
                 let term = term.get();
                 let results = results.get();
                 if results.len() == 0 && !show_explorer.get() {

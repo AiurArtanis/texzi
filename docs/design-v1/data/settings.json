@@ -108,8 +108,8 @@
     {
       "id": "editor.fontSize",
       "category": "编辑器",
-      "name": "源码与代码字号",
-      "description": "只改变纯文本、代码和Markdown源码区域字号。",
+      "name": "编辑器字号",
+      "description": "设置后统一调整纯文本、代码及 Markdown 富文本。恢复默认后，纯文本为 16 DIP，富文本为 15 DIP。",
       "type": "integer",
       "options": [],
       "default": 16,

@@ -1,0 +1,407 @@
+use super::*;
+use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection};
+use nsh_core::{
+    Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, ROOT_ID, TextEngine,
+    element::{Environment, JsEvent, Root},
+    keymap::{Keymap, Keystroke},
+    platform::{Appearance, Os},
+};
+use nsh_platform_windows::DWriteTextEngine;
+use std::collections::HashMap;
+
+const PREFIX: &str = "字体探针 ABC ";
+const SUFFIX: &str = "探针收尾";
+const PLAIN_BODY: &str = "纯文本 ABC 探针";
+
+fn body() -> String {
+    format!("{PREFIX}{}{SUFFIX}", "中英 mixed 字体 ".repeat(18))
+}
+
+#[derive(Debug)]
+struct Carets {
+    source_rows: usize,
+    source_line_height: f32,
+    source_caret_y: f32,
+    rich_caret_y: f32,
+}
+
+thread_local! {
+    static CARETS: RefCell<Option<Carets>> = const { RefCell::new(None) };
+    static TEXT_ENGINE: DWriteTextEngine = DWriteTextEngine::default();
+}
+
+#[component]
+fn FeedbackFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    shell
+        .root
+        .set(Some(PathBuf::from(r"C:\texzi-test\font-scope")));
+    shell.add_with_mode(
+        NativeView::fixture(PLAIN_BODY),
+        Some(PathBuf::from("plain.txt")),
+        Some(false),
+    );
+    let rich = shell.add_with_mode(
+        NativeView::fixture(&body()),
+        Some(PathBuf::from("type.md")),
+        Some(true),
+    );
+    let source = shell.mount_split(&rich, false).unwrap();
+    let caret_source = source.clone();
+    let caret_rich = rich.clone();
+    let initial_source = source.source.snapshot().unwrap();
+    let initial_rich = rich.source.snapshot().unwrap();
+    let probe = move |_: &()| {
+        let api = caret_source.reference.api::<EditorApi>().unwrap();
+        let range = EditorRange::new(
+            EditorPosition::new(0, 0),
+            EditorPosition::new(0, body().encode_utf16().count() as u32),
+        );
+        let rows = api.range_bounds(range);
+        let caret = api.caret_bounds().unwrap();
+        assert_eq!(
+            api.selections(),
+            [EditorSelection::caret(EditorPosition::new(0, 70))]
+        );
+        let rich_api = caret_rich.rich_reference.api::<RichEditorApi>().unwrap();
+        assert_eq!(rich_api.selection().head, 71);
+        let sample = Carets {
+            source_rows: rows.len(),
+            source_line_height: rows[0].bounds.size.height.0,
+            source_caret_y: caret.bounds.origin.y.0 + api.scroll_offset().y.0,
+            rich_caret_y: rich_api.viewport_caret_top().unwrap() + rich_api.scroll_top(),
+        };
+        let after_source = caret_source.source.snapshot().unwrap();
+        let after_rich = caret_rich.source.snapshot().unwrap();
+        assert_eq!(after_source.revision, initial_source.revision);
+        assert_eq!(after_rich.revision, initial_rich.revision);
+        CARETS.set(Some(sample));
+    };
+    let select_rich = move |_: &()| {
+        rich.rich_reference
+            .api::<RichEditorApi>()
+            .unwrap()
+            .set_selection(71, 71);
+        source
+            .reference
+            .api::<EditorApi>()
+            .unwrap()
+            .set_selections(vec![EditorSelection::caret(EditorPosition::new(0, 70))]);
+    };
+    view()
+        .size_full()
+        .child(render_shell(shell))
+        .child(
+            nsh_base::button()
+                .absolute()
+                .accessibility_label("test.carets")
+                .on_press(probe),
+        )
+        .child(
+            nsh_base::button()
+                .absolute()
+                .accessibility_label("test.rich.select")
+                .on_press(select_rich),
+        )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RichLayout {
+    font: f32,
+    line_height: f32,
+    rows: usize,
+}
+
+struct Mounted {
+    core: Core<DWriteTextEngine>,
+    labels: HashMap<NodeId, String>,
+    keys: Option<Arc<Keymap>>,
+    change_count: u32,
+    settings_scroll: Option<NodeId>,
+    rich: Option<RichLayout>,
+    plain_font: Option<f32>,
+}
+
+impl Mounted {
+    fn new(width: f32, dpi: f32) -> Self {
+        let window = size(px(width), px(620.0));
+        let mut core = Core::new(DWriteTextEngine::default(), window);
+        let dark = dpi > 1.0;
+        core.set_appearance(if dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        });
+        core.set_environment(Environment {
+            window,
+            os: Os::Windows,
+            pixel_ratio: dpi,
+            dark,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<FeedbackFixture>(|| ()));
+        let mut mounted = Self {
+            core,
+            labels: HashMap::new(),
+            keys: None,
+            change_count: 0,
+            settings_scroll: None,
+            rich: None,
+            plain_font: None,
+        };
+        mounted.pump();
+        mounted
+    }
+
+    fn pump(&mut self) {
+        for _ in 0..8 {
+            self.core.run_component_tasks();
+            if let Some(batch) = self.core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::ViewProps { id, props } => {
+                            if props.test_id.as_deref() == Some("texzi.settings.scroll") {
+                                self.settings_scroll = Some(id);
+                            }
+                            if let Some(label) = props.accessibility.label.as_ref() {
+                                self.labels.insert(id, label.to_string());
+                            }
+                        }
+                        MountItem::Delete { id } => {
+                            self.labels.remove(&id);
+                            if self.settings_scroll == Some(id) {
+                                self.settings_scroll = None;
+                            }
+                        }
+                        MountItem::Text { text, .. } if text.text == PLAIN_BODY => {
+                            self.plain_font = text.spans.first().map(|span| span.style.font_size.0);
+                        }
+                        MountItem::Text { text, layout, .. }
+                            if text.text.starts_with(PREFIX) && text.text.ends_with(SUFFIX) =>
+                        {
+                            TEXT_ENGINE.with(|engine| {
+                                let lines = engine.lines(&layout);
+                                if let (Some(span), Some(line)) =
+                                    (text.spans.first(), lines.first())
+                                {
+                                    self.rich = Some(RichLayout {
+                                        font: span.style.font_size.0,
+                                        line_height: line.height.0,
+                                        rows: lines.len(),
+                                    });
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut events = Vec::new();
+            self.core.take_events(&mut events);
+            for event in events {
+                match event {
+                    JsEvent::Event(id, kind, payload) => {
+                        self.core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => self.core.component_layout(host, id, &listener, frame),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn labeled(&self, label: &str) -> NodeId {
+        self.labels
+            .iter()
+            .find_map(|(&id, name)| (name == label).then_some(id))
+            .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    fn plain_tab(&self) -> String {
+        self.labels
+            .values()
+            .find(|name| name.starts_with("plain.txt（"))
+            .unwrap()
+            .clone()
+    }
+
+    fn press(&mut self, label: &str) {
+        let id = self.labeled(label);
+        assert!(
+            self.core
+                .component_event(id, EventKind::Press, &EventPayload::None)
+        );
+        self.pump();
+    }
+
+    fn key(&mut self, key: &str) {
+        let stroke = Keystroke::parse_with(key, false).unwrap();
+        let binding = self
+            .keys
+            .as_ref()
+            .unwrap()
+            .find(stroke, false, false)
+            .fired()
+            .unwrap();
+        assert!(self.core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64))
+        ));
+        self.pump();
+    }
+
+    fn carets(&mut self) -> Carets {
+        self.press("test.carets");
+        CARETS.take().unwrap()
+    }
+
+    fn draft_size(&mut self, scope: &str, value: &str) -> (NodeId, EventPayload) {
+        self.press("设置");
+        self.press(scope);
+        let name = settings::definition(settings::FONT_SIZE)["name"]
+            .as_str()
+            .unwrap();
+        let field = self.labeled(name);
+        self.change_count += 1;
+        let value = EventPayload::Text {
+            text: value.into(),
+            count: self.change_count,
+        };
+        let before = self.rich;
+        assert!(
+            self.core
+                .component_event(field, EventKind::ChangeText, &value)
+        );
+        self.pump();
+        assert_eq!(self.rich, before, "a draft is not yet a preference change");
+        (field, value)
+    }
+
+    fn commit_size(&mut self, scope: &str, value: &str, commit: EventKind) {
+        let (field, value) = self.draft_size(scope, value);
+        let payload = if commit == EventKind::Blur {
+            EventPayload::None
+        } else {
+            value
+        };
+        assert!(self.core.component_event(field, commit, &payload));
+        self.pump();
+        self.press("设置");
+    }
+
+    fn reset_size(&mut self, scope: &str) {
+        self.press("设置");
+        self.press(scope);
+        let name = settings::definition(settings::FONT_SIZE)["name"]
+            .as_str()
+            .unwrap();
+        self.press(&format!("重置{name}"));
+        self.press("设置");
+    }
+}
+
+#[test]
+fn applying_font_size_reflows_the_live_rich_and_source_split() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    for dpi in [1.0, 1.5] {
+        let mut mounted = Mounted::new(860.0, dpi);
+        mounted.press("test.rich.select");
+        let default_carets = mounted.carets();
+        mounted.commit_size("用户", "12", EventKind::SubmitEditing);
+        let small = mounted.rich.unwrap();
+        let small_carets = mounted.carets();
+        mounted.commit_size("用户", "24", EventKind::Blur);
+        let large = mounted.rich.unwrap();
+        let large_carets = mounted.carets();
+        eprintln!("DPR {dpi}: {small:?} / {small_carets:?} -> {large:?} / {large_carets:?}");
+        assert_eq!((small.font, large.font), (12.0, 24.0));
+        assert!(large.line_height > small.line_height);
+        assert!(large.rows > small.rows, "{small:?} -> {large:?}");
+        assert!(large_carets.source_rows > small_carets.source_rows);
+        assert!(large_carets.source_line_height > small_carets.source_line_height);
+        assert!(large_carets.source_caret_y > small_carets.source_caret_y);
+        assert!(large_carets.rich_caret_y > small_carets.rich_caret_y);
+        mounted.commit_size("当前文件夹", "18", EventKind::SubmitEditing);
+        assert_eq!(mounted.rich.unwrap().font, 18.0);
+        let folder = mounted.carets();
+        mounted.commit_size("用户", "12", EventKind::SubmitEditing);
+        assert_eq!(mounted.rich.unwrap().font, 18.0);
+        assert_eq!(
+            mounted.carets().source_line_height,
+            folder.source_line_height
+        );
+        mounted.reset_size("当前文件夹");
+        assert_eq!(mounted.rich.unwrap().font, 12.0);
+        assert_eq!(
+            mounted.carets().source_line_height,
+            small_carets.source_line_height
+        );
+        mounted.draft_size("用户", "20");
+        let primary_tab = mounted
+            .labels
+            .values()
+            .find(|name| name.starts_with("编辑组 1：") && name.contains("type.md"))
+            .unwrap()
+            .clone();
+        mounted.press(&primary_tab);
+        assert_eq!(mounted.rich.unwrap().font, 20.0);
+        mounted.draft_size("用户", "22");
+        mounted.key("ctrl+pageup");
+        assert_eq!(mounted.rich.unwrap().font, 22.0);
+        mounted.press(&mounted.plain_tab());
+        assert_eq!(mounted.plain_font, Some(22.0));
+        mounted.press(&primary_tab);
+        mounted.draft_size("用户", "2");
+        mounted.key("ctrl+pageup");
+        assert_eq!(mounted.rich.unwrap().font, 22.0);
+        mounted.reset_size("用户");
+        assert_eq!(mounted.rich.unwrap().font, font_size("richBody"));
+        assert_eq!(
+            mounted.carets().source_line_height,
+            default_carets.source_line_height
+        );
+    }
+}
+
+#[test]
+fn switching_out_keeps_the_settings_scroller_until_the_tab_is_closed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let mut mounted = Mounted::new(840.0, 1.5);
+    mounted.press("设置");
+    let original = mounted.settings_scroll.unwrap();
+    let font = mounted.labeled("源码与代码字体");
+    let initial_y = mounted.core.measure(font).unwrap().page.y.0;
+    mounted
+        .core
+        .set_scroll_offset(original, point(px(0.0), px(110.0)), 0);
+    mounted.pump();
+    let scrolled_y = mounted.core.measure(font).unwrap().page.y.0;
+    assert!((initial_y - scrolled_y - 110.0).abs() < 0.01);
+    mounted.press(&mounted.plain_tab());
+    mounted.press("设置标签");
+    assert_eq!(mounted.settings_scroll, Some(original));
+    assert!((mounted.core.measure(font).unwrap().page.y.0 - scrolled_y).abs() < 0.01);
+    mounted.key("ctrl+pagedown");
+    mounted.press("设置标签");
+    assert!((mounted.core.measure(font).unwrap().page.y.0 - scrolled_y).abs() < 0.01);
+    mounted.core.set_viewport(size(px(470.0), px(540.0)));
+    mounted.pump();
+    assert_eq!(mounted.settings_scroll, Some(original));
+    mounted.press("关闭设置标签");
+    assert_eq!(mounted.settings_scroll, None);
+    mounted.press("设置");
+    assert_ne!(mounted.settings_scroll.unwrap(), original);
+}

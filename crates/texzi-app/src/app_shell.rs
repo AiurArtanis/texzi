@@ -8,6 +8,8 @@ mod language_picker;
 mod large_file;
 mod line_endings;
 mod save_status;
+#[cfg(test)]
+mod settings_feedback_tests;
 mod sidebar_search;
 #[path = "source_highlight.rs"]
 mod source_highlight;
@@ -715,6 +717,13 @@ impl Shell {
 
     fn dismiss_settings(self: &Rc<Self>, close: bool) {
         let active = self.settings_active();
+        if active {
+            self.settings_view
+                .commit_font_size(&self.settings, self.root);
+        }
+        if close {
+            self.settings_view.discard_font_size_draft();
+        }
         self.settings_tab.set(if close {
             SettingsTab::Closed
         } else {
@@ -727,6 +736,9 @@ impl Shell {
 
     fn show_documents(&self) {
         if self.settings_active() {
+            // Changing tabs can leave the numeric input without delivering Blur.
+            self.settings_view
+                .commit_font_size(&self.settings, self.root);
             self.settings_tab.set(SettingsTab::Inactive);
         }
     }
@@ -843,6 +855,17 @@ impl Shell {
         self.preference(settings::FONT_SIZE).as_u64().unwrap() as f32
     }
 
+    fn rich_body_font_size(&self) -> f32 {
+        let (size, scope) = self
+            .settings
+            .effective(settings::FONT_SIZE, self.root.get().as_deref());
+        if scope == "默认" {
+            font_size("richBody")
+        } else {
+            size.as_u64().unwrap() as f32
+        }
+    }
+
     fn source_font_family(&self) -> String {
         let family = self.preference(settings::FONT_FAMILY);
         settings::source_font_stack(family.as_str().unwrap())
@@ -850,7 +873,7 @@ impl Shell {
 
     fn zen_reading_width(&self, rich: bool) -> Points {
         let (family, size) = if rich {
-            ("system-ui".to_owned(), font_size("richBody"))
+            ("system-ui".to_owned(), self.rich_body_font_size())
         } else {
             (self.source_font_family(), self.source_font_size())
         };
@@ -3353,6 +3376,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 crate::raw_block_controls::provide(rich.clone(), controls_owner, focus.clone());
                 let table = table_hud::TableHud::new(escape.clone(), focus_doc.clone(), second);
                 let rich_escape = table.clone();
+                let typography = controls_shell.clone();
                 // Use the native view that owns the editor and its viewport tools.
                 let focus_scope = element_ref();
                 focus_scope.on_focus_in(move || focus_shell.body_focused(&focus_doc, second, true));
@@ -3397,6 +3421,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                         crate::app::rich_classes_for_editor(
                                             wide_paper.get(),
                                             zen.get(),
+                                            typography.rich_body_font_size(),
                                         )
                                     })
                                     .table_display_width(move || table_display_width.get())
@@ -4798,8 +4823,9 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                         )
                                         .child(dynamic(move || groups(content.clone()))),
                                 )
+                                // Keep the native scroller alive until the settings tab closes.
                                 .child(when(
-                                    move || settings_tab.get() == SettingsTab::Active,
+                                    move || settings_tab.get() != SettingsTab::Closed,
                                     move || {
                                         let compact = preferences_page.clone();
                                         let categories = preferences_page.settings_view.clone();
@@ -4811,6 +4837,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                             .bottom(px(metric("splitGap")))
                                             .min_h(px(0.0))
                                             .rounded(px(metric("paperRadius")))
+                                            .style_when(
+                                                move || settings_tab.get() != SettingsTab::Active,
+                                                |style| style.invisible(),
+                                            )
                                             .border(shell_border)
                                             .border_color(shell_divider)
                                             .bg(|| color("paper"))
