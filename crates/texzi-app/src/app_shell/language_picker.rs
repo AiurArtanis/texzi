@@ -337,6 +337,9 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                                 .search_accessibility_label("筛选语言模式")
                                 .accessibility_label("语言模式")
                                 .search_class("h-full flex-1 min-w-0 p-0 border-0 bg-transparent")
+                                .search_style(|style| {
+                                    style.placeholder_color(|| color("muted-readable"))
+                                })
                                 .search_bar_class(INPUT_FOCUS_WITHIN)
                                 .search_bar_style(move |style| {
                                     style
@@ -600,6 +603,7 @@ mod tests {
             desktop::{WindowMode, WindowPlacement, WindowState},
             geometry::point,
         };
+        const PIXEL_RATIO: f32 = 1.25;
 
         for (width, height, no_results) in [
             (958.4, 638.4, false),
@@ -612,6 +616,7 @@ mod tests {
             let mut core = Core::new(ApproxTextEngine, size);
             core.set_environment(Environment {
                 os: Os::Windows,
+                pixel_ratio: PIXEL_RATIO,
                 window: size,
                 window_state: Some(WindowState::new(
                     bounds,
@@ -621,6 +626,7 @@ mod tests {
             });
             core.mount_root(&Root::new::<LanguagePanelLayoutFixture>(|| ()));
             let (mut trigger, mut popup, mut filter, mut empty) = (None, None, None, None);
+            let mut portal = None;
             let (mut opened, mut typed) = (false, false);
             for _ in 0..9 {
                 core.run_component_tasks();
@@ -628,6 +634,9 @@ mod tests {
                     for item in batch.items {
                         match item {
                             MountItem::ViewProps { id, props, .. } => {
+                                if let Some(anchor) = props.overlay_anchor {
+                                    portal = Some((id, anchor));
+                                }
                                 match props.accessibility.label.as_deref() {
                                     Some("选择语言模式（当前：纯文本）") => {
                                         trigger = Some(id)
@@ -640,6 +649,7 @@ mod tests {
                                 if config.placeholder == "筛选语言模式…" =>
                             {
                                 assert!(config.auto_focus);
+                                assert!(config.placeholder_color.is_some());
                                 filter = Some(id);
                             }
                             MountItem::Text { id, text, .. }
@@ -670,14 +680,21 @@ mod tests {
                     typed = true;
                 }
             }
-            let trigger = core.measure(trigger.expect("language trigger")).unwrap();
+            let trigger_id = trigger.expect("language trigger");
+            let trigger = core.measure(trigger_id).unwrap();
             let popup = core.measure(popup.expect("language popup")).unwrap();
             let filter = core.measure(filter.expect("language filter")).unwrap();
+            let (portal_id, anchor) = portal.expect("placed language overlay");
+            let portal = core.measure(portal_id).expect("language overlay frame");
+            assert_eq!(anchor.node, Some(trigger_id));
+            assert_eq!(anchor.bounds.origin, trigger.page);
             let popup_right = popup.page.x.0 + popup.frame.size.width.0;
             let trigger_right = trigger.page.x.0 + trigger.frame.size.width.0;
+            let outer_right = portal.page.x.0 + portal.frame.size.width.0;
+            assert!((outer_right - popup_right).abs() < 0.1);
             assert!(
                 (popup_right - trigger_right).abs() < 0.1,
-                "{popup:?} {trigger:?}"
+                "group {popup:?}, overlay {portal:?}, trigger {trigger:?}, anchor {anchor:?}"
             );
             assert!(
                 popup.page.y.0 >= metric("title") + PANEL_GAP - 0.1,
@@ -685,7 +702,7 @@ mod tests {
             );
             assert!(popup.page.y.0 + popup.frame.size.height.0 < trigger.page.y.0);
             assert!(
-                (filter.page.x.0 - popup.page.x.0 - 14.0).abs() < 0.1,
+                (filter.page.x.0 - popup.page.x.0 - 14.0).abs() <= PIXEL_RATIO.recip(),
                 "{popup:?} {filter:?}"
             );
             if no_results {
