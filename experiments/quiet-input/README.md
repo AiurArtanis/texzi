@@ -1,5 +1,7 @@
 # Quiet Markdown input experiment
 
+The [v0.4.3 comparison and v0.5.0 integration boundaries](v050-sync.md) cover heading limits and literal closing fences inside code.
+
 The shared cases in [cases.json](cases.json) exercise opening Markdown, placing a caret or selection, editing, saving, reopening and undoing. The two runners use the same source bytes in both LF and CRLF. The `|` and `‹…›` characters in the case definitions mark caret and selection positions. They are removed before creating the files.
 
 ## Texzi on Windows x64

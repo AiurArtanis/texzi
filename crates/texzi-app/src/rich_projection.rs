@@ -13,6 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod block_styles;
 mod code_actions;
+mod fenced_input;
 mod frontmatter;
 mod heading_deletion;
 mod heading_import;
@@ -504,6 +505,12 @@ impl Projection {
                                     .is_ok_and(|p| &p.doc == next)
                             {
                                 return Ok(vec![(a..h, text)]);
+                            }
+                            if let Some((edits, verified)) =
+                                fenced_input::widen(self, next, step, a..h, &text)
+                            {
+                                *projection = Some(verified);
+                                return Ok(edits);
                             }
                             if step.from == step.to && !text.is_empty() {
                                 let mut base = 0;
@@ -1679,30 +1686,7 @@ fn adjacent_empty_fence_at(b: &Block, source: &str) -> Option<usize> {
     if raw.contains('\r') || closing.contains('\n') {
         return None;
     }
-    let indent = opening.bytes().take_while(|b| *b == b' ').count();
-    let marker = *opening.as_bytes().get(indent)?;
-    if indent > 3 || !matches!(marker, b'`' | b'~') {
-        return None;
-    }
-    let run = opening.as_bytes()[indent..]
-        .iter()
-        .take_while(|b| **b == marker)
-        .count();
-    let close_indent = closing.bytes().take_while(|b| *b == b' ').count();
-    let close_run = closing.as_bytes()[close_indent..]
-        .iter()
-        .take_while(|b| **b == marker)
-        .count();
-    if run < 3
-        || close_indent > 3
-        || close_run < run
-        || !closing.as_bytes()[close_indent + close_run..]
-            .iter()
-            .all(|b| matches!(*b, b' ' | b'\t'))
-    {
-        return None;
-    }
-    Some(b.source.start + opening.len() + 1)
+    fenced_input::is_pair(opening, closing).then_some(b.source.start + opening.len() + 1)
 }
 
 fn fenced_content_start(b: &Block, text: &str, source: &str) -> Option<usize> {
