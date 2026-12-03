@@ -11,7 +11,7 @@ use crate::editor_owner::SearchScope;
 use jobs::{Index, Pattern, Scan, Subject};
 pub(super) use sidebar::{
     sidebar_cancel, sidebar_composition, sidebar_pending, sidebar_query_changed, sidebar_rows,
-    sidebar_scope, sidebar_submit, sidebar_toggle,
+    sidebar_scope, sidebar_scope_lines, sidebar_submit, sidebar_toggle,
 };
 use std::{
     ops::Range,
@@ -866,12 +866,12 @@ fn present(s: &Rc<Shell>, doc: &Rc<Document>, hit: Option<Hit>, wrapped: bool, n
     let total = index.results.total;
     let message = if sidebar::showing(s) {
         match total {
-            0 => format!("{scope} · 0 处，无匹配"),
+            0 => "未找到匹配内容".into(),
             n if n > texzi_search::MAX_PREVIEWS as u64 => format!(
-                "{scope} · 第 {pos}/{n} 处 · 列出前 {} 处{wrap}",
+                "找到 {n} 处匹配（当前第 {pos} 处） · 列出前 {} 处{wrap}",
                 texzi_search::MAX_PREVIEWS
             ),
-            _ => format!("{scope} · 第 {pos}/{total} 处{wrap}"),
+            _ => format!("找到 {total} 处匹配（当前第 {pos} 处）{wrap}"),
         }
     } else {
         format!("{scope} · {pos}/{total}{wrap}")
