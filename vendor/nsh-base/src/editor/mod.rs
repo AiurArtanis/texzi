@@ -74,6 +74,10 @@ use self::controller::Ed;
 #[derive(Clone, Copy)]
 pub struct EditorTextAdvance(pub fn(&nsh_core::canvas::CanvasFont, &str) -> Points);
 
+/// Identifies the mounted foreground text of an opted-in document row to the
+/// native painter. Each live row has its own ID, independent of accessibility.
+pub const DOCUMENT_ROW_NATIVE_PREFIX: &str = "texzi.editor.document-ink.";
+
 /// A code editor: syntax highlighting, line numbers, several carets,
 /// folding, soft wrap, search and replace, diagnostics and decorations,
 /// with the keys of code editors. The text is controlled (`value` and
@@ -107,6 +111,10 @@ pub struct EditorProps {
     /// Keep the same source position at the top when wrapping is recalculated.
     #[prop(default)]
     pub anchor_wrap_reflow: Prop<bool>,
+    /// Opt this editor's document rows into the native small-Han raster correction.
+    /// A change (e.g. Save As) rebinds the visible row views.
+    #[prop(default)]
+    pub preserve_small_han_strokes: Prop<bool>,
     /// The gutter's line numbers (default true).
     #[prop(default = true)]
     pub line_numbers: Prop<bool>,

@@ -2,6 +2,14 @@
 
 The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23a9c1c72605c7ee46204f57f3e8e6/crates/nsh-platform-windows). `UPSTREAM-MANIFEST.json` records SHA-256 for the original source files. The upstream crate manifest and Apache-2.0 license are retained. The workspace resolves this adapter through its pinned NSH dependency graph.
 
+## Text drawing
+
+- Opted-in editor row foregrounds draw Han clusters of the actual regular
+  Microsoft YaHei face with grid fitting disabled at a rounded 16 device
+  pixels per em. The painter uses the current axis-aligned uniform transform
+  and DPI, preserves the monitor smoothing parameters, and restores the target
+  after the cluster. The regression is `text::source_ink::tests`.
+
 ## Input and menus
 
 - `richedit.rs` and `text_input.rs` schedule a deduplicated preedit observation when Windows TSF updates display text or caret geometry during composition. The host callback schedules work. The native field reads the composed span after the callback and publishes changes once. The v0.7.1 end/start ordering, programmatic-edit guard, and transparent glyph compositing remain active.

@@ -1,0 +1,217 @@
+use super::*;
+
+#[cfg(feature = "editor")]
+#[test]
+fn only_the_document_native_id_and_han_cluster_starts_opt_in() {
+    let prefix = nsh_base::editor::DOCUMENT_ROW_NATIVE_PREFIX;
+    assert!(document_row(Some(&format!("{prefix}12"))));
+    for id in [
+        None,
+        Some(prefix),
+        Some("texzi.settings"),
+        Some(&format!("{prefix}12x")),
+    ] {
+        assert!(!document_row(id));
+    }
+    let ranges = han_ranges("A制\u{fe00}度，𠀀B🙂");
+    assert_eq!(ranges, [1..2, 3..4, 5..7]);
+    // A cluster can emit several glyphs. The recorder assigns them all the
+    // same original UTF-16 start, including base + variation selector.
+    let starts = [0, 1, 1, 3, 4, 5, 7, 8];
+    assert_eq!(
+        starts.map(|i| contains(&ranges, i)),
+        [false, true, true, true, false, true, false, false]
+    );
+}
+
+#[test]
+fn device_size_tracks_dpi_and_uniform_scale_at_the_measured_limits() {
+    let m = Matrix3x2 {
+        M11: 1.0,
+        M22: 1.0,
+        M31: 0.25,
+        M32: 1.5,
+        ..Default::default()
+    };
+    for (dpi, em, expected) in [
+        (96., 15.4375, false),
+        (96., 15.5, true),
+        (96., 16.4375, true),
+        (96., 16.5, false),
+        (120., 13., true),
+        (144., 10.5, true),
+        (144., 11., false),
+    ] {
+        assert_eq!(
+            affected_size(em, device_scale(dpi, dpi, &m).unwrap()),
+            expected
+        );
+    }
+    let scaled = Matrix3x2 {
+        M11: 1.25,
+        M22: 1.25,
+        ..m
+    };
+    assert!(affected_size(13., device_scale(96., 96., &scaled).unwrap()));
+    assert!(device_scale(96., 120., &m).is_none());
+    for bypass in [
+        Matrix3x2 { M12: 0.1, ..m },
+        Matrix3x2 { M11: 0.5, ..m },
+        Matrix3x2 { M22: -1., ..m },
+    ] {
+        assert!(device_scale(96., 96., &bypass).is_none());
+    }
+}
+
+#[test]
+fn regular_yahei_outline_keeps_the_strokes_above_the_horizontal_bar() {
+    use windows::{
+        Win32::{
+            Foundation::RECT,
+            Graphics::DirectWrite::{
+                DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                DWRITE_TEXTURE_ALIASED_1x1,
+            },
+        },
+        core::w,
+    };
+    let factory = crate::gfx::dwrite();
+    // SAFETY: the face and local glyph data remain live throughout both
+    // read-only analyses; the glyph run borrows the face like Painter::glyphs.
+    unsafe {
+        let mut collection = None;
+        factory
+            .GetSystemFontCollection(&mut collection, false)
+            .unwrap();
+        let collection = collection.unwrap();
+        let (mut index, mut found) = (0, BOOL(0));
+        collection
+            .FindFamilyName(w!("Microsoft YaHei"), &mut index, &mut found)
+            .unwrap();
+        if !found.as_bool() {
+            eprintln!("Microsoft YaHei is not installed");
+            return;
+        }
+        let family = collection.GetFontFamily(index).unwrap();
+        let face = |weight| {
+            family
+                .GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)
+                .unwrap()
+                .CreateFontFace()
+                .unwrap()
+        };
+        let regular = face(DWRITE_FONT_WEIGHT_NORMAL);
+        assert!(yahei_regular(&regular));
+        assert!(!yahei_regular(&face(DWRITE_FONT_WEIGHT_BOLD)));
+        let mut glyph = 0;
+        regular
+            .GetGlyphIndices(&('制' as u32), 1, &mut glyph)
+            .unwrap();
+        assert_ne!(glyph, 0);
+        let advance = 16.0;
+        let run = DWRITE_GLYPH_RUN {
+            fontFace: std::mem::transmute_copy(&regular),
+            fontEmSize: 16.,
+            glyphCount: 1,
+            glyphIndices: &glyph,
+            glyphAdvances: &advance,
+            ..Default::default()
+        };
+        let protrusion = |grid| {
+            let analysis = factory
+                .CreateGlyphRunAnalysis(
+                    &run,
+                    None,
+                    DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                    grid,
+                    DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                    16.,
+                    32.,
+                )
+                .unwrap();
+            let mut pixels = [0u8; 64 * 64];
+            analysis
+                .CreateAlphaTexture(
+                    DWRITE_TEXTURE_ALIASED_1x1,
+                    &RECT {
+                        left: 0,
+                        top: 0,
+                        right: 64,
+                        bottom: 64,
+                    },
+                    &mut pixels,
+                )
+                .unwrap();
+            let top = pixels
+                .chunks_exact(64)
+                .position(|row| row.iter().any(|&v| v > 60))
+                .unwrap();
+            let bar = pixels
+                .chunks_exact(64)
+                .position(|row| row.windows(5).any(|w| w.iter().all(|&v| v > 80)))
+                .unwrap();
+            bar - top
+        };
+        let old = protrusion(DWRITE_GRID_FIT_MODE_DEFAULT);
+        let corrected = protrusion(DWRITE_GRID_FIT_MODE_DISABLED);
+        eprintln!("g{} at 16 ppem: upper rows {old} -> {corrected}", glyph);
+        assert!(
+            corrected >= 2,
+            "outline lost upper strokes: {old} -> {corrected}"
+        );
+    }
+}
+
+#[test]
+fn a_foreground_draw_restores_the_exact_original_monitor_parameters() {
+    use windows::Win32::Graphics::DirectWrite::DWRITE_PIXEL_GEOMETRY_RGB;
+    let gfx = crate::gfx::get().expect("Direct2D device");
+    let factory = crate::gfx::dwrite();
+    // SAFETY: the live factory and device own their respective COM objects.
+    unsafe {
+        let original: IDWriteRenderingParams = factory
+            .CreateCustomRenderingParams(
+                2.1,
+                0.65,
+                0.4,
+                0.87,
+                DWRITE_PIXEL_GEOMETRY_RGB,
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+                DWRITE_GRID_FIT_MODE_DEFAULT,
+            )
+            .unwrap()
+            .into();
+        let cache = ParamsCache::default();
+        let clone = cache.unfitted(&original).unwrap();
+        assert_eq!(cache.unfitted(&original).unwrap(), clone);
+        let p = clone.cast::<IDWriteRenderingParams2>().unwrap();
+        assert_eq!(p.GetGridFitMode(), DWRITE_GRID_FIT_MODE_DISABLED);
+        assert_eq!(p.GetRenderingMode(), original.GetRenderingMode());
+        assert_eq!(p.GetGamma(), original.GetGamma());
+        assert_eq!(p.GetEnhancedContrast(), original.GetEnhancedContrast());
+        assert_eq!(
+            p.GetGrayscaleEnhancedContrast(),
+            original
+                .cast::<IDWriteRenderingParams2>()
+                .unwrap()
+                .GetGrayscaleEnhancedContrast()
+        );
+        assert_eq!(p.GetClearTypeLevel(), original.GetClearTypeLevel());
+        assert_eq!(p.GetPixelGeometry(), original.GetPixelGeometry());
+        assert!(cache.unfitted(&clone).is_none());
+        let prior = gfx.dc.GetTextRenderingParams().ok();
+        gfx.dc.SetTextRenderingParams(&original);
+        let ink = Foreground {
+            original: original.clone(),
+            unfitted: clone.clone(),
+            scale: 1.0,
+            ranges: &[],
+        };
+        ink.draw(&gfx.dc, || {
+            assert_eq!(gfx.dc.GetTextRenderingParams().unwrap(), clone)
+        });
+        assert_eq!(gfx.dc.GetTextRenderingParams().unwrap(), original);
+        gfx.dc.SetTextRenderingParams(prior.as_ref());
+    }
+}

@@ -24,6 +24,8 @@
 //! text that only differs in its colors
 //! (`TextEngine::draws_colors_from_text`).
 
+mod source_ink;
+
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
@@ -617,6 +619,8 @@ struct Face {
 #[derive(Debug)]
 struct FontInfo {
     face: Shared<IDWriteFontFace>,
+    /// Queried once, only if a document row reaches the affected device size.
+    yahei_regular: std::sync::OnceLock<bool>,
     /// Em size (points).
     size: f32,
     /// Top of the underline above the baseline, and its thickness.
@@ -1606,6 +1610,7 @@ impl DWriteTextEngine {
         let metrics = Metrics::of(&m);
         let info = Arc::new(FontInfo {
             face: Shared(face.clone()),
+            yahei_regular: Default::default(),
             size,
             underline: (
                 f32::from(m.underlinePosition) * scale,
@@ -2303,6 +2308,8 @@ pub(crate) struct DrawnText {
     pub(crate) layout: TextLayout,
     /// Where the layout goes inside the view.
     pub(crate) content: Bounds<Points>,
+    /// Original UTF-16 ranges, computed only for opted-in source rows.
+    han_ranges: std::cell::OnceCell<Vec<std::ops::Range<u32>>>,
     /// The selection of selectable text, kept across new content.
     selection: Option<Rc<Selection>>,
     /// The part of a selectable view's selection in this text (UTF-16,
@@ -2349,6 +2356,7 @@ pub(crate) fn set(
         None => None,
     };
     view.state_mut().text = Some(DrawnText {
+        han_ranges: Default::default(),
         text: text.clone(),
         layout: layout.clone(),
         content,
@@ -2500,6 +2508,7 @@ fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
 /// Device resources text drawing shares (per device).
 struct Resources {
     generation: u64,
+    source_params: source_ink::ParamsCache,
     /// Dashes, round dots, square dots, round caps (wavy lines).
     dashed: ID2D1StrokeStyle1,
     dots: ID2D1StrokeStyle1,
@@ -2550,6 +2559,7 @@ fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
             unsafe { recorder.CreateSolidColorBrush(&crate::render::color_f(Color::BLACK), None)? };
         Ok(Resources {
             generation,
+            source_params: Default::default(),
             dashed: stroke(D2D1_CAP_STYLE_FLAT, Some(&[3.0, 2.0]))?,
             dots: stroke(D2D1_CAP_STYLE_ROUND, Some(&[0.0, 2.0]))?,
             square_dots: stroke(D2D1_CAP_STYLE_FLAT, Some(&[1.0, 1.0]))?,
@@ -2661,6 +2671,7 @@ impl Painter<'_> {
         ox: f32,
         oy: f32,
         over: Option<Color>,
+        source: Option<&source_ink::Foreground<'_>>,
     ) {
         let default = ResolvedTextStyle::default();
         let style = |index: u32| {
@@ -2728,12 +2739,17 @@ impl Painter<'_> {
                 }
                 continue;
             }
+            let source = source.and_then(|ink| ink.for_run(run));
             let mut pen = 0.0;
             let mut i = 0;
             while i < n {
                 let span = span_at(&text.spans, run.indices[i]);
+                let unfitted = source.filter(|ink| ink.contains(run.indices[i]));
                 let mut j = i + 1;
-                while j < n && span_at(&text.spans, run.indices[j]) == span {
+                while j < n
+                    && span_at(&text.spans, run.indices[j]) == span
+                    && source.is_none_or(|ink| ink.contains(run.indices[j]) == unfitted.is_some())
+                {
                     j += 1;
                 }
                 let s = text.spans.get(span).map_or(&default, |s| &s.style);
@@ -2746,17 +2762,24 @@ impl Painter<'_> {
                     i = j;
                     continue;
                 }
-                self.glyphs(
-                    &run.font.face.0,
-                    run.font.size,
-                    &run.glyphs[i..j],
-                    &run.advances[i..j],
-                    &run.offsets[i..j],
-                    run.bidi,
-                    ox + origin,
-                    baseline,
-                    over.unwrap_or(s.color),
-                );
+                let draw = || {
+                    self.glyphs(
+                        &run.font.face.0,
+                        run.font.size,
+                        &run.glyphs[i..j],
+                        &run.advances[i..j],
+                        &run.offsets[i..j],
+                        run.bidi,
+                        ox + origin,
+                        baseline,
+                        over.unwrap_or(s.color),
+                    )
+                };
+                if let Some(ink) = unfitted {
+                    ink.draw(self.dc, draw);
+                } else {
+                    draw();
+                }
                 let left = if rtl { origin - w } else { origin };
                 self.decorate(s, &run.font, ox + left, w, baseline, over);
                 pen += w;
@@ -2933,6 +2956,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
                 ox + shadow.offset_x.0,
                 oy + shadow.offset_y.0,
                 Some(shadow.color),
+                None,
             );
         } else {
             draw_shadow(cx, &res, drawn, layout, shadow);
@@ -2944,7 +2968,8 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         .anim
         .color
         .or_else(|| state.live.as_ref()?.text_color());
-    painter.paint(&drawn.text, layout, ox, oy, color);
+    let source = source_ink::Foreground::for_row(&painter, state, drawn, layout);
+    painter.paint(&drawn.text, layout, ox, oy, color, source.as_ref());
 }
 
 /// Draws a blurred text shadow from a cached glyph recording through
@@ -2987,6 +3012,7 @@ fn draw_shadow(
                     drawn.content.origin.x.0,
                     drawn.content.origin.y.0,
                     Some(Color::BLACK),
+                    None,
                 );
                 let ended = res.recorder.EndDraw(None, None);
                 res.recorder.SetTarget(None);
@@ -4794,7 +4820,7 @@ mod tests {
                         scale,
                         px: 1.0 / scale,
                     };
-                    painter.paint(&t, l, 0.0, 0.0, None);
+                    painter.paint(&t, l, 0.0, 0.0, None, None);
                     gfx.dc.EndDraw(None, None).unwrap();
                     gfx.dc.SetTarget(None);
                     let read = gfx
