@@ -1,8 +1,21 @@
 use super::*;
 
+// The app owns these caches for the lifetime of its UI thread. A Rust test
+// thread has no message loop and must release GPU resources before Windows
+// begins thread-local destruction under its loader lock.
+struct TestDevice;
+
+impl Drop for TestDevice {
+    fn drop(&mut self) {
+        RESOURCES.with_borrow_mut(Option::take);
+        crate::gfx::lost();
+    }
+}
+
 #[test]
 fn wavy_and_dashed_decoration_pixels_keep_their_phase_across_han_clusters() {
     use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U;
+    let _device_lifetime = TestDevice;
     let gfx = crate::gfx::get().expect("Direct2D device");
     let res = resources(&gfx).unwrap();
     let engine = DWriteTextEngine::new(ui_family());
@@ -64,20 +77,20 @@ fn wavy_and_dashed_decoration_pixels_keep_their_phase_across_han_clusters() {
                 return;
             }
             assert!(
-                layout.runs.iter().any(|r| r
-                    .indices
-                    .windows(2)
-                    .any(|w| contains(&ranges, w[0]) != contains(&ranges, w[1]))),
-                "fixture must split a shaped run"
+                layout.runs.iter().any(|r| eligible(r, 1.)
+                    && r.indices
+                        .windows(2)
+                        .any(|w| contains(&ranges, w[0]) != contains(&ranges, w[1]))),
+                "fixture must split an eligible YaHei shaped run"
             );
-            let render = |active| {
+            let render = |spans: &AttributedText, active| {
                 let bmp = crate::render::target_bitmap(&dc, (110, 40), 1.).unwrap();
                 dc.SetTarget(&bmp);
                 dc.BeginDraw();
                 dc.Clear(Some(&crate::render::color_f(Color::rgba(
                     255, 255, 255, 255,
                 ))));
-                painter.paint(&styled, layout, 7.3, 5., None, active);
+                painter.paint(spans, layout, 7.3, 5., None, active);
                 dc.EndDraw(None, None).unwrap();
                 dc.SetTarget(None);
                 crate::render::read_back(
@@ -93,8 +106,29 @@ fn wavy_and_dashed_decoration_pixels_keep_their_phase_across_han_clusters() {
                 .unwrap()
                 .data
             };
-            let old = render(None);
-            let new = render(Some(&ink));
+            let old = render(&styled, None);
+            let new = render(&styled, Some(&ink));
+            // Use the same shaped glyphs and colors, with a distinct span
+            // at each script boundary, to positively detect a phase restart.
+            let mut fragmented = AttributedText::default();
+            for ch in text.chars() {
+                let mut fragment = s;
+                if ch.script() != Script::Han {
+                    fragment.font_size = px(16.01);
+                }
+                fragmented.push(ch.encode_utf8(&mut [0; 4]), fragment);
+            }
+            let restarted = render(&fragmented, None);
+            let phase_diff = old
+                .chunks_exact(4)
+                .zip(restarted.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            eprintln!("{pattern:?}: {phase_diff} pixels distinguish a restarted decoration");
+            assert!(
+                phase_diff > 0,
+                "negative control must restart visible decoration"
+            );
             assert!(
                 old.iter().any(|&channel| channel < 128),
                 "decoration must contribute visible ink"
@@ -273,6 +307,7 @@ fn regular_yahei_outline_keeps_the_strokes_above_the_horizontal_bar() {
 #[test]
 fn a_foreground_draw_restores_the_exact_original_monitor_parameters() {
     use windows::Win32::Graphics::DirectWrite::DWRITE_PIXEL_GEOMETRY_RGB;
+    let _device_lifetime = TestDevice;
     let gfx = crate::gfx::get().expect("Direct2D device");
     let factory = crate::gfx::dwrite();
     // SAFETY: the live factory and device own their respective COM objects.
