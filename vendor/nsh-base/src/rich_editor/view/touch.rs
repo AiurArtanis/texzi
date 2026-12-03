@@ -287,7 +287,7 @@ impl Rv {
         let double = self.touch.tap_at(page);
         if clicks >= 2 || double {
             self.touch.forget_tap();
-            self.press(at, page, modifiers, clicks.max(2));
+            self.press(at, page, modifiers, clicks.max(2), false);
             self.take_touch_selection();
             return;
         }
@@ -310,7 +310,7 @@ impl Rv {
         };
         let open = self.touch.inner.borrow().menu != Menu::Closed;
         self.close_edit_menu();
-        self.press(at, page, modifiers, 1);
+        self.press(at, page, modifiers, 1, false);
         // A tap on the caret toggles its menu, as UIKit's text views do.
         let state = self.session.state();
         let s = state.selection();

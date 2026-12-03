@@ -309,18 +309,28 @@ where
         Some(decorations)
     }
 
-    fn handle_precise_click(
+    fn completed_click_target(
         &self,
         state: &EditorState,
         pos: usize,
         event: &ClickEvent,
         on_text_range: &dyn Fn(usize, usize) -> bool,
+    ) -> Option<Range<usize>> {
+        if event.button != 0 || !event.ctrl || event.alt || event.shift || event.meta {
+            return None;
+        }
+        precise_target(state.doc(), pos, on_text_range).map(|link| link.range)
+    }
+
+    fn handle_completed_click(
+        &self,
+        state: &EditorState,
+        range: Range<usize>,
         _: &mut dyn FnMut(Transaction),
     ) -> bool {
-        if event.button != 0 || !event.ctrl || event.alt || event.shift || event.meta {
-            return false;
-        }
-        precise_target(state.doc(), pos, on_text_range).is_some_and(|link| (self.open)(&link))
+        target_at(state.doc(), range.start)
+            .filter(|link| link.range == range)
+            .is_some_and(|link| (self.open)(&link))
     }
 
     fn shows_link_cursor(

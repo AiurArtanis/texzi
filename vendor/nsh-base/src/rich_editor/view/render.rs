@@ -121,6 +121,7 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                     // views dismiss it on a tap otherwise).
                     .keyboard_taps(KeyboardTaps::Always)
                     .on_scroll(move |e: &ScrollEvent| {
+                        scroll_rv.cancel_completed_click();
                         scroll_rv.clear_link_hover();
                         scroll_rv.scroll_y.set(e.offset.y);
                         scroll_rv.scrolled.set(e.offset.y);
@@ -154,6 +155,7 @@ fn content(rv: Rv) -> impl IntoElement {
     let desktop = is_desktop();
     let (down, tap, mov, up, end) = (rv.clone(), rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let (long, lift, armed, sweep) = (rv.clone(), rv.clone(), rv.clone(), rv.clone());
+    let mouse_up = rv.clone();
     let over = rv.clone();
     let leave = rv.clone();
     let link_cursor = rv.link_cursor;
@@ -183,11 +185,15 @@ fn content(rv: Rv) -> impl IntoElement {
     .on(EventKind::PressDown, move |p: &EventPayload| {
         match (desktop, p) {
             // A checkbox's press is its own: the caret stays where it is.
-            (true, EventPayload::Press(e)) if !down.on_checkbox(e.position) => {
-                down.press(e.position, e.page_position, e.modifiers, e.clicks.max(1))
-            }
+            (true, EventPayload::Press(e)) if !down.on_checkbox(e.position) => down.press(
+                e.position,
+                e.page_position,
+                e.modifiers,
+                e.clicks.max(1),
+                true,
+            ),
             (false, _) => down.touch_down(),
-            _ => {}
+            _ => down.cancel_completed_click(),
         }
     })
     // Text dragged in from another app or view goes in where it is let go
@@ -221,6 +227,20 @@ fn content(rv: Rv) -> impl IntoElement {
             tap.tap(e.position, e.page_position, e.modifiers, e.clicks.max(1));
         }
     })
+    .on(EventKind::MouseUp, move |p: &EventPayload| {
+        if desktop && let EventPayload::Mouse(event) = p {
+            mouse_up.mouse_release(event);
+        }
+    })
+    .on(EventKind::PressUp, move |_: &EventPayload| {
+        if desktop {
+            // This also fires for a cancelled press. A real desktop MouseUp
+            // was reported first; cancellation alone must never activate.
+            lift.cancel_completed_click();
+        } else {
+            lift.touch_up();
+        }
+    })
     // A long press selects the word under the finger (touch screens; the
     // mouse drags instead).
     .when(!desktop, |v| {
@@ -229,7 +249,6 @@ fn content(rv: Rv) -> impl IntoElement {
                 long.long_press(e.position, e.page_position);
             }
         })
-        .on(EventKind::PressUp, move |_: &EventPayload| lift.touch_up())
     })
     // The mouse selects as it drags; a finger scrolls, unless a long press
     // armed its sweep, which selects by words.
@@ -2293,11 +2312,13 @@ fn sink(rv: Rv) -> impl IntoElement {
         })
         .on_key_press(move |k: &str| key.sink_key(k))
         .on_key_down(move |event: &KeyEvent| {
+            modifier_down.cancel_completed_click();
             if matches!(event.key.as_ref(), "Control" | "Alt" | "Shift" | "Meta") {
                 modifier_down.refresh_link_hover(event.modifiers);
             }
         })
         .on_key_up(move |event: &KeyEvent| {
+            modifier_up.cancel_completed_click();
             if matches!(event.key.as_ref(), "Control" | "Alt" | "Shift" | "Meta") {
                 modifier_up.refresh_link_hover(event.modifiers);
             }

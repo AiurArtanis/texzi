@@ -285,6 +285,32 @@ pub trait PluginSpec: Send + Sync {
         self.handle_click(state, pos, event, dispatch)
     }
 
+    /// Arms a completed single click on this rendered UTF-16 range. The
+    /// returned range is a target identity, so this hook has no side effects.
+    /// The view waits for the primary pointer's release before acting on it.
+    fn completed_click_target(
+        &self,
+        state: &EditorState,
+        pos: usize,
+        event: &ClickEvent,
+        on_text_range: &dyn Fn(usize, usize) -> bool,
+    ) -> Option<std::ops::Range<usize>> {
+        let _ = (state, pos, event, on_text_range);
+        None
+    }
+
+    /// Handles a release on the same target returned by
+    /// [`PluginSpec::completed_click_target`] from this pointer's press.
+    fn handle_completed_click(
+        &self,
+        state: &EditorState,
+        range: std::ops::Range<usize>,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        let _ = (state, range, dispatch);
+        false
+    }
+
     /// Whether a modifier-held pointer is over an actionable text range.
     /// Like a precise press, it can test actual text boxes from the view.
     fn shows_link_cursor(

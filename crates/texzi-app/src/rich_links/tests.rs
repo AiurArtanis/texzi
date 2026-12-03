@@ -211,14 +211,26 @@ fn only_deliberate_gestures_open_and_the_plugin_never_dispatches() {
     assert!(plugin.shows_link_cursor(&state, 5, &ink));
     assert!(!plugin.shows_link_cursor(&state, 5, &|_, _| false));
     assert!(!plugin.shows_link_cursor(&state, 2, &ink));
-    assert!(!plugin.handle_precise_click(&state, 5, &click, &ink, &mut never_edit));
+    assert_eq!(plugin.completed_click_target(&state, 5, &click, &ink), None);
     click.ctrl = true;
-    assert!(!plugin.handle_precise_click(&state, 2, &click, &ink, &mut never_edit));
-    assert!(!plugin.handle_precise_click(&state, 5, &click, &|_, _| false, &mut never_edit));
-    assert!(plugin.handle_precise_click(&state, 5, &click, &ink, &mut never_edit));
-    assert!(plugin.handle_precise_click(&state, 21, &click, &ink, &mut never_edit));
-    click.shift = true;
     assert!(!plugin.handle_precise_click(&state, 5, &click, &ink, &mut never_edit));
+    assert_eq!(plugin.completed_click_target(&state, 2, &click, &ink), None);
+    assert_eq!(
+        plugin.completed_click_target(&state, 5, &click, &|_, _| false),
+        None
+    );
+    let range = plugin
+        .completed_click_target(&state, 5, &click, &ink)
+        .unwrap();
+    assert_eq!(
+        plugin.completed_click_target(&state, 21, &click, &ink),
+        Some(range.clone())
+    );
+    assert!(opened.lock().unwrap().is_empty());
+    assert!(!plugin.handle_completed_click(&state, 4..21, &mut never_edit));
+    assert!(plugin.handle_completed_click(&state, range, &mut never_edit));
+    click.shift = true;
+    assert_eq!(plugin.completed_click_target(&state, 5, &click, &ink), None);
 
     let mut key = KeyEvent::new("Enter");
     assert!(!plugin.handle_key_down(&state, &key, &mut never_edit));
@@ -226,11 +238,7 @@ fn only_deliberate_gestures_open_and_the_plugin_never_dispatches() {
     assert!(plugin.handle_key_down(&state, &key, &mut never_edit));
     assert_eq!(
         *opened.lock().unwrap(),
-        [
-            "https://open.test/",
-            "https://open.test/",
-            "https://open.test/"
-        ]
+        ["https://open.test/", "https://open.test/"]
     );
     assert!(state.doc().ptr_eq(&doc));
     assert_eq!(state.selection().head(), 5);
