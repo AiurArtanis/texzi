@@ -1,8 +1,8 @@
 //! An editor language override belongs to the live document and is shared by its panes.
 use super::{
     CONTROL_STATES, Document, INPUT_FOCUS_WITHIN, STATUS_INSET, Shell, center_action, color,
-    font_size, local_glass_surface, metric, secondary_foreground, source_highlight::LanguageMode,
-    wait_for_editor_frame,
+    font_size, local_glass_description, local_glass_surface, metric,
+    source_highlight::LanguageMode, wait_for_editor_frame,
 };
 use nsh_base::{CommandItem, editor::EditorApi};
 use nsh_core::{
@@ -288,6 +288,7 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
         let command = component_ref::<nsh_base::Command>();
         let initial = doc.language_mode.get_untracked().id();
         let highlighted = stored(false);
+        let description = local_glass_description("muted-readable");
         Some(
             overlay()
                 .anchor(&trigger)
@@ -315,14 +316,18 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                                 .h(move || px(header()))
                                 .px(px(10.0))
                                 .pt(move || px(if compact() { 0.0 } else { 6.0 }))
-                                .child(text("选择语言模式").text_size(px(font_size("label"))))
+                                .child(
+                                    text("选择语言模式")
+                                        .text_size(px(font_size("label")))
+                                        .text_color(description),
+                                )
                                 .child(
                                     center_action(nsh_base::button())
                                         .h(move || px(if compact() { 20.0 } else { 22.0 }))
                                         .px(px(6.0))
                                         .app_class(CONTROL_STATES)
                                         .accessibility_label("取消语言选择")
-                                        .child(text("取消"))
+                                        .child(text("取消").text_color(description))
                                         .on_press(move |_: &()| escape(&close)),
                                 ),
                         )
@@ -337,9 +342,7 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                                 .search_accessibility_label("筛选语言模式")
                                 .accessibility_label("语言模式")
                                 .search_class("h-full flex-1 min-w-0 p-0 border-0 bg-transparent")
-                                .search_style(|style| {
-                                    style.placeholder_color(|| color("muted-readable"))
-                                })
+                                .search_style(move |style| style.placeholder_color(description))
                                 .search_bar_class(INPUT_FOCUS_WITHIN)
                                 .search_bar_style(move |style| {
                                     style
@@ -399,7 +402,7 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                                         .child(
                                             text("没有匹配的语言模式")
                                                 .text_size(px(font_size("meta")))
-                                                .text_color(secondary_foreground)
+                                                .text_color(description)
                                                 .accessibility_live_region(|| LiveRegion::Polite),
                                         ),
                                 ),
