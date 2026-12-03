@@ -331,6 +331,7 @@ impl RichOwner {
             if &projected.doc != next.doc() {
                 return Err("该富文本操作不能保真往返；请在源码中编辑此结构".into());
             }
+            projected.carry_generated_spaces(&p, &edits);
             let input_caret = edited_caret(&projected, &next, &edits);
             let mut a = input_caret
                 .or_else(|| projected.source_position(next.selection().anchor()))
@@ -375,13 +376,14 @@ impl RichOwner {
                     for (range, text) in input_edits.iter().rev() {
                         typed_raw.replace_range(range.clone(), text);
                     }
-                    let typed_projection = Projection::parse(next.schema(), typed_raw)?;
+                    let mut typed_projection = Projection::parse(next.schema(), typed_raw)?;
+                    typed_projection.carry_generated_spaces(&p, &input_edits);
                     let (range, text) = typed_projection
                         .patch(next.doc())?
                         .ok_or("输入规则没有可提交的格式变化")?;
                     let mut final_raw = typed_projection.source.clone();
                     final_raw.replace_range(range.clone(), &text);
-                    let final_projection = Projection::parse(next.schema(), final_raw)?;
+                    let mut final_projection = Projection::parse(next.schema(), final_raw)?;
                     if final_projection.doc != *next.doc() {
                         return Err("输入规则不能保真往返，原文未变".into());
                     }
@@ -418,9 +420,10 @@ impl RichOwner {
                     if let Some(observe) = self.input_rule_checkpoint.borrow().as_ref() {
                         observe(&self.native);
                     }
-                    typed_fallback = Some((typed_state, typed_applied, typed_projection));
-                    projected = final_projection;
                     edits = vec![(range, text)];
+                    final_projection.carry_generated_spaces(&typed_projection, &edits);
+                    projected = final_projection;
+                    typed_fallback = Some((typed_state, typed_applied, typed_projection));
                 }
             }
             let update_result = self.native.edit(

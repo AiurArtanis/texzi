@@ -16,6 +16,7 @@ mod code_actions;
 mod frontmatter;
 mod heading_deletion;
 mod heading_import;
+mod heading_spaces;
 mod list_items;
 mod local_patch;
 mod plain_insert;
@@ -73,6 +74,7 @@ pub struct Projection {
     pub doc: Node,
     pub blocks: Vec<Block>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
+    generated_spaces: heading_spaces::GeneratedSpaces,
 }
 type SourceEdit = (Range<usize>, String);
 fn message(e: impl std::fmt::Display) -> String {
@@ -417,10 +419,10 @@ impl Projection {
         }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if let [step] = steps.as_slice()
-            && let Some((edit, verified)) = heading_deletion::edit(self, next, step.as_ref())
+            && let Some((edits, verified)) = heading_deletion::edit(self, next, step.as_ref())
         {
             *projection = Some(verified);
-            return Ok(vec![edit]);
+            return Ok(edits);
         }
         if let Some(edits) = block_styles::edits(self, next)? {
             return Ok(edits);
@@ -923,6 +925,7 @@ impl Projection {
             doc,
             blocks,
             resources: OnceCell::new(),
+            generated_spaces: Default::default(),
         })
     }
     /// Strict mapping of text leaves and block edges; no UTF16/byte coercion.

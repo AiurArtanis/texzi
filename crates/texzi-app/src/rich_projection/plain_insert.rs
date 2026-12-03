@@ -129,6 +129,7 @@ pub(super) fn project(
             doc: next.clone(),
             blocks,
             resources: Default::default(),
+            generated_spaces: Default::default(),
         },
     ))
 }

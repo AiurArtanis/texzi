@@ -4,7 +4,7 @@ use nsh_base::rich_editor::{
     model::{Mark, Node},
     transform::ReplaceStep,
 };
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 fn escaped(text: &str) -> String {
     let mut out = String::new();
@@ -85,18 +85,43 @@ pub(super) fn text_step(
     }
     let starts = candidates(p, step.from);
     let ends = candidates(p, step.to);
-    for inserted in inline_spellings(&text) {
+    let plain_heading = step.from == step.to
+        && (text.contains(' ') || !p.generated_spaces.is_empty())
+        && (0..step.slice.content.child_count())
+            .all(|i| step.slice.content.child(i).marks().is_empty())
+        && p.doc
+            .resolve(step.from)
+            .is_ok_and(|at| at.parent().ty().name() == "heading");
+    let [literal, escaped, encoded] = inline_spellings(&text);
+    for (inserted, encoded_spaces) in [(literal, false), (escaped, false), (encoded, true)] {
         for &a in &starts {
             for &z in &ends {
                 if a > z || (step.from == step.to && a != z) {
                     continue;
                 }
-                let mut raw = p.source.clone();
-                raw.replace_range(a..z, &inserted);
-                if let Ok(projected) = Projection::parse(next.ty().schema(), raw)
-                    && &projected.doc == next
-                {
-                    return Some(((a..z, inserted), projected));
+                let pending = plain_heading
+                    .then(|| p.generated_spaces.adjacent(a))
+                    .flatten();
+                for (start, spaces) in pending.into_iter().chain(std::iter::once((a, 0))) {
+                    let replacement = if spaces == 0 {
+                        Cow::Borrowed(inserted.as_str())
+                    } else {
+                        let mut literal = " ".repeat(spaces);
+                        literal.push_str(&inserted);
+                        Cow::Owned(literal)
+                    };
+                    let mut raw = p.source.clone();
+                    raw.replace_range(start..z, &replacement);
+                    if let Ok(mut projected) = Projection::parse(next.ty().schema(), raw)
+                        && &projected.doc == next
+                    {
+                        if plain_heading && encoded_spaces {
+                            projected
+                                .generated_spaces
+                                .record_encoded(start + spaces, &inserted);
+                        }
+                        return Some(((start..z, replacement.into_owned()), projected));
+                    }
                 }
             }
         }
