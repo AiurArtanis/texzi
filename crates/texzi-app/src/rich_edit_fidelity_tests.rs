@@ -1,6 +1,8 @@
 //! Runs the mounted Windows keymap and input sink against the real Store.
 #[path = "rich_edit_fidelity_tests/mapped_edits.rs"]
 mod mapped_edits;
+#[path = "rich_edit_fidelity_tests/source_states.rs"]
+mod source_states;
 
 use super::*;
 use nsh_core::{

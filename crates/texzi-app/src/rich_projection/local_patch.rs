@@ -131,26 +131,35 @@ pub(super) fn text_step(
                 if a > z || (step.from == step.to && a != z) {
                     continue;
                 }
-                let pending = heading.and_then(|_| p.generated_spaces.adjacent(a));
-                for (start, spaces) in pending.into_iter().chain(std::iter::once((a, 0))) {
-                    let replacement = if spaces == 0 {
+                let (left, right) = heading
+                    .map(|_| p.generated_spaces.adjacent(a..z))
+                    .unwrap_or_default();
+                // Try literalizing both witnessed edges first. An edge that
+                // still needs its entity must pass through verbatim.
+                let counts = |n| std::iter::once(n).chain((n != 0).then_some(0));
+                for (before, after) in counts(left).flat_map(|l| counts(right).map(move |r| (l, r)))
+                {
+                    let width = super::heading_spaces::ENTITY.len();
+                    let range = a - before * width..z + after * width;
+                    let replacement = if before == 0 && after == 0 {
                         Cow::Borrowed(inserted.as_str())
                     } else {
-                        let mut literal = " ".repeat(spaces);
+                        let mut literal = " ".repeat(before);
                         literal.push_str(&inserted);
+                        literal.extend(std::iter::repeat_n(' ', after));
                         Cow::Owned(literal)
                     };
                     let mut raw = p.source.clone();
-                    raw.replace_range(start..z, &replacement);
+                    raw.replace_range(range.clone(), &replacement);
                     if let Ok(mut projected) = Projection::parse(next.ty().schema(), raw)
                         && &projected.doc == next
                     {
                         if !generated.is_empty() {
                             projected
                                 .generated_spaces
-                                .record_inserted(start + spaces, &generated);
+                                .record_inserted(range.start + before, &generated);
                         }
-                        return Some(((start..z, replacement.into_owned()), projected));
+                        return Some(((range, replacement.into_owned()), projected));
                     }
                 }
             }

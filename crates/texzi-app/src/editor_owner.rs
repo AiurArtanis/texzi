@@ -402,7 +402,12 @@ impl ExternalDocument for NativeView {
                 tick,
             )
             .map_err(err)?;
+        let previous_spaces = self.heading_spaces_in(&store, revision);
         let r = store.submit_view(plan).map_err(err)?;
+        if r.changed && !previous_spaces.is_empty() && !r.forward.is_empty() {
+            let surviving = previous_spaces.after_source_edit(&r);
+            self.record_spaces_at(&store, &r.snapshot, &surviving);
+        }
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
             log::info!(
                 "TX04_IME_OWNER action=submit kind={:?} previous={} revision={} bytes={}",

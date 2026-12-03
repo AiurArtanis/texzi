@@ -1,9 +1,9 @@
-//! A trailing visible space in an ATX heading needs an entity to survive a
+//! An outer visible space in an ATX heading can need an entity to survive a
 //! CommonMark parse. Remember only entities written by this rich projection.
 //! When further typing makes that space interior, the next verified edit can
 //! spell it literally. An unrecognized Store state starts with none.
 use super::{Projection, SourceEdit};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 pub(super) const ENTITY: &str = "&#32;";
 
@@ -52,40 +52,55 @@ impl GeneratedSpaces {
         self.0.is_none()
     }
 
-    pub(super) fn adjacent(&self, end: usize) -> Option<(usize, usize)> {
+    /// Counts of consecutive witnessed entities touching either end of an edit.
+    pub(super) fn adjacent(&self, edit: Range<usize>) -> (usize, usize) {
         let offsets = self.offsets();
-        let mut index = offsets
-            .binary_search(&end.checked_sub(ENTITY.len())?)
-            .ok()?;
-        let mut start = offsets[index];
-        while index > 0 && offsets[index - 1] + ENTITY.len() == start {
-            index -= 1;
-            start = offsets[index];
+        let left = offsets.partition_point(|&p| p < edit.start);
+        let mut start = edit.start;
+        for &p in offsets[..left].iter().rev() {
+            if p + ENTITY.len() != start {
+                break;
+            }
+            start = p;
         }
-        Some((start, (end - start) / ENTITY.len()))
+        let right = left + offsets[left..].partition_point(|&p| p < edit.end);
+        let mut end = edit.end;
+        for &p in &offsets[right..] {
+            if p != end {
+                break;
+            }
+            end += ENTITY.len();
+        }
+        (
+            (edit.start - start) / ENTITY.len(),
+            (end - edit.end) / ENTITY.len(),
+        )
     }
 
     pub(super) fn record_inserted(&mut self, at: usize, offsets: &[usize]) {
         let offsets: Vec<_> = offsets.iter().map(|offset| at + offset).collect();
         self.0 = (!offsets.is_empty()).then(|| offsets.into());
     }
-}
 
-impl Projection {
-    /// Source edits are ordered and refer to the old revision. Retain a
-    /// witness only when the complete token survives at the mapped offset.
-    pub(crate) fn carry_generated_spaces(&mut self, old: &Self, edits: &[SourceEdit]) {
-        if old.generated_spaces.is_empty() {
-            return;
+    /// Edits use ordered byte ranges in the previous source. Both the entire
+    /// original interval and its spelling at the new offset must survive.
+    fn remap<'a>(
+        &self,
+        new_spaces: &Self,
+        edits: impl Iterator<Item = (&'a Range<usize>, usize)>,
+        matches_at: impl Fn(Range<usize>) -> bool,
+    ) -> Self {
+        if self.is_empty() {
+            return new_spaces.clone();
         }
-        let mut merged = self.generated_spaces.offsets().to_vec();
-        let mut edits = edits.iter().peekable();
+        let mut merged = new_spaces.offsets().to_vec();
+        let mut edits = edits.peekable();
         let (mut removed, mut inserted) = (0, 0);
-        for &start in old.generated_spaces.offsets() {
+        for &start in self.offsets() {
             while edits.peek().is_some_and(|(range, _)| range.end <= start) {
-                let (range, text) = edits.next().unwrap();
+                let (range, len) = edits.next().unwrap();
                 removed += range.len();
-                inserted += text.len();
+                inserted += len;
             }
             if edits
                 .peek()
@@ -94,16 +109,37 @@ impl Projection {
                 continue;
             }
             let mapped = start - removed + inserted;
-            if self.source.get(mapped..mapped + ENTITY.len()) == Some(ENTITY) {
+            if matches_at(mapped..mapped + ENTITY.len()) {
                 merged.push(mapped);
             }
         }
-        merged.sort_unstable();
-        merged.dedup();
-        self.generated_spaces = if merged == old.generated_spaces.offsets() {
-            old.generated_spaces.clone()
+        if !new_spaces.is_empty() {
+            merged.sort_unstable();
+            merged.dedup();
+        }
+        if merged == self.offsets() {
+            self.clone()
         } else {
-            GeneratedSpaces((!merged.is_empty()).then(|| merged.into()))
-        };
+            Self((!merged.is_empty()).then(|| merged.into()))
+        }
+    }
+
+    pub(crate) fn after_source_edit(&self, receipt: &texzi_document::Receipt) -> Self {
+        let rope = receipt.snapshot.body.source();
+        self.remap(
+            &Self::default(),
+            receipt.forward.iter().map(|d| (&d.range, d.text.len())),
+            |range| rope.get_byte_slice(range).is_some_and(|s| s == ENTITY),
+        )
+    }
+}
+
+impl Projection {
+    pub(crate) fn carry_generated_spaces(&mut self, old: &Self, edits: &[SourceEdit]) {
+        self.generated_spaces = old.generated_spaces.remap(
+            &self.generated_spaces,
+            edits.iter().map(|(r, text)| (r, text.len())),
+            |range| self.source.get(range) == Some(ENTITY),
+        );
     }
 }
