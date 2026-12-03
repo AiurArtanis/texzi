@@ -113,8 +113,11 @@ fn copying_a_formula_between_wiki_and_note_keeps_only_its_source() {
 #[component]
 fn WikiWorkbench() -> impl IntoElement {
     let source = FILE.with(|f| NativeView::open_file(&f.borrow()).unwrap());
-    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
-    gate.bind_pdf_document_path(signal(FILE.with(|f| Some(f.borrow().clone()))));
+    let gate = ModeGate::new_with_document_path(
+        source.clone(),
+        source.sibling().unwrap(),
+        signal(FILE.with(|f| Some(f.borrow().clone()))),
+    );
     gate.to_rich();
     GATE.with(|g| *g.borrow_mut() = Some(gate.clone()));
     view()

@@ -1,3 +1,4 @@
+pub use crate::bulk::reorder::SourceSwap;
 use crate::{
     ActiveSaveState, BaselineKind, BaselineState, FileAttention, GlobalMetadata, HistoryGroupId,
     HistoryObservation, MergeObservation, SaveObservation, SaveResult, SaveTerminal, Unimplemented,
@@ -1068,6 +1069,20 @@ impl Store {
         moving: Range<usize>,
         neighbor: Range<usize>,
     ) -> Result<Receipt, Error> {
+        self.move_source_block(
+            id,
+            revision,
+            epoch,
+            SourceSwap::reindent(moving, neighbor, &[], 0)?,
+        )
+    }
+    pub fn move_source_block(
+        &mut self,
+        id: ViewId,
+        revision: Revision,
+        epoch: u64,
+        swap: SourceSwap,
+    ) -> Result<Receipt, Error> {
         let doc = self.view(id)?.doc;
         self.observed_write(doc, |store| {
             let view = store.view(id)?;
@@ -1081,23 +1096,14 @@ impl Store {
             if view.mode != crate::ModeTag::Rich {
                 return Err(Error::InvalidView);
             }
-            let swap = crate::bulk::reorder::SourceSwap::new(&s, moving.clone(), neighbor)?;
             let mut selection = view.selection.clone();
             let next_revision = Revision(revision.0.checked_add(1).ok_or(Error::CounterExhausted)?);
             for pair in &mut selection.selections {
                 for point in [&mut pair.anchor, &mut pair.head] {
                     let offset = point.position.offset;
-                    if !(moving.start..=moving.end).contains(&offset) {
-                        return Err(Error::InvalidSelection);
-                    }
-                    // An endpoint at the exact end belongs to the selected block,
-                    // even when this view's ordinary insert affinity is After.
-                    let affinity = if offset == moving.end {
-                        crate::Affinity::Before
-                    } else {
-                        crate::Affinity::After
-                    };
-                    point.position.offset = swap.map_offset(offset, affinity);
+                    point.position.offset = swap
+                        .selected_offset(offset)
+                        .ok_or(Error::InvalidSelection)?;
                     point.position.revision = next_revision;
                 }
             }

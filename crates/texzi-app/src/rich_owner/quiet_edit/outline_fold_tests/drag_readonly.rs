@@ -144,7 +144,7 @@ fn hover(w: &mut Mounted, label: &str) -> Option<u32> {
     None
 }
 
-fn touch(
+pub(super) fn touch(
     w: &mut Mounted,
     grip: u32,
     phase: nsh_core::TouchPhase,
@@ -497,5 +497,6 @@ fn empty_plus_requests_only_insertion_and_targets_the_existing_blank() {
     }
 }
 
+mod pointer_contract;
 mod sections;
 mod targets;

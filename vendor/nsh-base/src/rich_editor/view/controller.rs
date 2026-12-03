@@ -663,10 +663,10 @@ impl Rv {
         if selection_changed {
             if self.props.outline_folding.get_untracked() {
                 let selection = state.selection();
-                // A NodeSelection ends just outside its node. Its far edge can
-                // equal the beginning of a folded section that is not selected.
+                // Selecting a block reveals its own row. Its end can either
+                // touch the next hidden section or enclose its own folded rows.
                 let head = if selection.as_node().is_some() {
-                    selection.to().saturating_sub(1)
+                    selection.from()
                 } else {
                     selection.head()
                 };
@@ -2266,7 +2266,7 @@ impl Rv {
             && clicks == 1
             && let Some(target) = self.table_target(at)
         {
-            self.start_table_drag(target, at, page);
+            self.start_table_drag(target, at, page, modifiers.shift);
             return;
         }
         let Some(hit) = self.hit(at) else { return };
@@ -2989,6 +2989,32 @@ impl Rv {
             let Ok(rp) = doc.resolve(b_pos) else {
                 continue;
             };
+            // The right side of a list item's own text row enters its child
+            // list, matching Quiet's FirstChild drop zone. Child rows use their
+            // own geometry and a closed item cannot receive a hidden drop.
+            if self.props.block_drag_handles.get_untracked()
+                && matches!(node.ty().name(), "listItem" | "taskItem")
+                && matches!(b.node.ty().name(), "listItem" | "taskItem")
+                && let Some(first) = b.node.first_child()
+                && let Some(id) = tree.id_at(b_pos + 1)
+                && let Some(top) = geo.origin(id)
+                && let Some((_, row)) = geo.frames.get(&id)
+                && at.y >= top.y + row.size.height * 0.5
+                && at.y < top.y + row.size.height
+            {
+                if at.x > origin.x + px(36.) && self.fold_button(b.id) != Some(true) {
+                    return Some(b_pos + 1 + first.node_size());
+                }
+                // The last child's left gutter drops beside its parent,
+                // including when this was its only child.
+                if at.x < origin.x - px(5.)
+                    && rp.depth >= 2
+                    && rp.index(rp.depth) + 1 == rp.parent().child_count()
+                    && matches!(rp.node(rp.depth - 1).ty().name(), "listItem" | "taskItem")
+                {
+                    return Some(rp.after(rp.depth - 1));
+                }
+            }
             let index = rp.index(rp.depth);
             // A node the parent takes wrapped goes there too (a list item
             // dropped between paragraphs lands in a list of its own).
@@ -3737,6 +3763,9 @@ pub(crate) fn drop_transaction(
     moved: bool,
     source: Option<(usize, usize)>,
 ) -> Option<Transaction> {
+    if moved && source.is_some_and(|(from, to)| from < insert && insert < to) {
+        return None;
+    }
     let mut tr = state.tr();
     // The parent the moved block leaves, which wraps it again where the
     // drop's place takes it only wrapped (an item dropped out of its list).
@@ -3782,6 +3811,17 @@ pub(crate) fn drop_transaction(
     let at = tr.doc().resolve(pos).ok()?;
     let selection = match &single {
         Some(node)
+            if moved
+                && source.is_some()
+                && slice.content.child_count() == 1
+                && matches!(node.ty().name(), "bulletList" | "taskList" | "orderedList")
+                && node
+                    .first_child()
+                    .is_some_and(|item| item.ptr_eq(slice.content.child(0))) =>
+        {
+            NodeSelection::create(tr.doc(), pos + 1)
+        }
+        Some(node)
             if (NodeSelection::is_selectable(node) || (moved && source.is_some()))
                 && at.node_after().is_some_and(|n| n.same_markup(node)) =>
         {
@@ -3799,6 +3839,7 @@ pub(crate) fn drop_transaction(
     tr.set_selection(selection);
     if moved && source.is_some() {
         tr.set_meta("nshBlockHandleDrop", Value::Bool(true));
+        tr.set_meta("nshBlockInsertTarget", Value::from(insert));
     }
     tr.set_origin(TransactionOrigin::Drop);
     tr.set_meta("uiEvent", Value::from("drop"));

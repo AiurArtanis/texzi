@@ -25,6 +25,7 @@ mod heading_import;
 mod heading_spaces;
 mod input_markers;
 pub(crate) use heading_spaces::GeneratedSpaces;
+pub(crate) mod image_width;
 mod list_items;
 mod local_patch;
 #[path = "markdown_wiki.rs"]
@@ -45,6 +46,7 @@ mod text_map;
 mod underline;
 pub(crate) mod wiki_images;
 mod wiki_projection;
+pub(crate) mod wiki_transfer;
 
 pub(crate) use frontmatter::{FRONTMATTER_NODE, FrontmatterField, FrontmatterValue};
 pub use resources::{ResourceKind, ResourceTarget, ResourceValues};
@@ -444,6 +446,10 @@ impl Projection {
         applied: &[Transaction],
         projection: &mut Option<Self>,
     ) -> Result<Vec<SourceEdit>, String> {
+        if let Some((edit, verified)) = image_width::verify(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if let Some((edit, verified)) = equations::verify(self, next, applied)? {
             *projection = Some(verified);
             return Ok(vec![edit]);
@@ -451,6 +457,10 @@ impl Projection {
         if let Some((edits, verified)) = folded_edits::verified(self, next, applied)? {
             *projection = Some(verified);
             return Ok(edits);
+        }
+        if let Some((edit, verified)) = wiki_transfer::verified(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
         }
         if let Some((edit, verified)) = selected_blocks::edit(self, next, applied)? {
             *projection = Some(verified);
@@ -480,6 +490,11 @@ impl Projection {
             return Ok(edits);
         }
         if let Some(edits) = resources::transaction_edits(self, next, applied)? {
+            return Ok(edits);
+        }
+        if let Some((edits, verified)) = table_structures::grip_move::verified(self, next, applied)?
+        {
+            *projection = Some(verified);
             return Ok(edits);
         }
         if let Some((edits, verified)) = table_clear::verified(self, next, applied)? {

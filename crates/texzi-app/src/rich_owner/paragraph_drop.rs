@@ -117,9 +117,23 @@ impl RichOwner {
         let size = (src..src + length)
             .map(|i| before.parent().child(i).node_size())
             .sum::<usize>();
-        let insert_at = next.selection().from();
-        if step(delete) != Some((start, start + size, 0))
-            || step(insert) != Some((insert_at, insert_at, size))
+        let (df, dt, deleted_content) = step(delete).ok_or(UNSAFE)?;
+        let (insert_at, insert_end, insert_size) = step(insert).ok_or(UNSAFE)?;
+        let list_item =
+            length == 1 && matches!(old_node.node().ty().name(), "listItem" | "taskItem");
+        let empty_list = list_item
+            && before.depth > 0
+            && before.parent().child_count() == 1
+            && df + 1 == start
+            && dt == start + size + 1;
+        let wrapped = list_item
+            && next.selection().from() == insert_at + 1
+            && insert_size == size + 2
+            && after.parent().child_count() == 1;
+        if deleted_content != 0
+            || (!empty_list && (df, dt) != (start, start + size))
+            || insert_end != insert_at
+            || (!wrapped && (next.selection().from() != insert_at || insert_size != size))
         {
             return unsupported();
         }
@@ -127,37 +141,68 @@ impl RichOwner {
         if old.doc() != &p.doc || !selection_matches(&p, old, &current.selections) {
             return Err(UNSAFE.into());
         }
-        let (moved, neighbor) = if parent != path(after) {
-            // A move between authored lists can carry a complete physical line,
-            // including its own EOL. Never reindent or invent a list marker.
-            if length != 1
-                || !matches!(old_node.node().ty().name(), "listItem" | "taskItem")
-                || before.parent().ty() != after.parent().ty()
-            {
+        let plan = if parent != path(after) || empty_list || wrapped {
+            if !list_item || before.parent().ty() != after.parent().ty() {
                 return unsupported();
             }
-            let original_at = if insert_at >= start {
-                insert_at + size
-            } else {
-                insert_at
-            };
-            let destination = old.doc().resolve(original_at).map_err(|_| UNSAFE)?;
-            let target_path = path(&destination);
-            if parent.len() != target_path.len()
-                || destination.parent().ty() != before.parent().ty()
-            {
+            let origin = tr
+                .get_meta("nshBlockInsertTarget")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or(UNSAFE)?;
+            if delete.get_map().map(origin, 1) != insert_at {
                 return unsupported();
             }
+            let target = old.doc().resolve(origin).map_err(|_| UNSAFE)?;
+            let mut target_path = path(&target);
             let source_spans = p.handle_sibling_spans(&parent).ok_or(UNSAFE)?;
-            let target_spans = p.handle_sibling_spans(&target_path).ok_or(UNSAFE)?;
             let item = source_spans.get(src).ok_or(UNSAFE)?;
-            cross_list_lines(
-                &p.source,
-                item,
-                &target_spans,
-                destination.index(destination.depth),
-            )
-            .ok_or(UNSAFE)?
+            let (moved, neighbor, target_indent) = if wrapped {
+                if !matches!(target.parent().ty().name(), "listItem" | "taskItem")
+                    || target.parent().child_count() != 1
+                    || target.index(target.depth) != 1
+                {
+                    return unsupported();
+                }
+                let i = target_path.pop().ok_or(UNSAFE)?;
+                let spans = p.handle_sibling_spans(&target_path).ok_or(UNSAFE)?;
+                let leaf = spans.get(i).ok_or(UNSAFE)?;
+                let (_, width) = list_indent(&p.source, leaf.start).ok_or(UNSAFE)?;
+                let (a, b) = cross_list_lines(&p.source, item, std::slice::from_ref(leaf), 1)
+                    .ok_or(UNSAFE)?;
+                (a, b, width)
+            } else {
+                if target.parent().ty() != before.parent().ty() {
+                    return unsupported();
+                }
+                let spans = p.handle_sibling_spans(&target_path).ok_or(UNSAFE)?;
+                let i = target.index(target.depth);
+                let exemplar = spans.get(i).or_else(|| spans.last()).ok_or(UNSAFE)?;
+                let padding = list_indent(&p.source, exemplar.start).ok_or(UNSAFE)?.0;
+                let (a, b) = cross_list_lines(&p.source, item, &spans, i).ok_or(UNSAFE)?;
+                (a, b, padding)
+            };
+            let (old_indent, _) = list_indent(&p.source, item.start).ok_or(UNSAFE)?;
+            let delta = target_indent as isize - old_indent as isize;
+            let mut lines = Vec::new();
+            if delta != 0 {
+                let mut at = item.start;
+                for line in p.source[item.clone()].split_inclusive('\n') {
+                    if !line.bytes().all(|c| matches!(c, b' ' | b'\t' | b'\n')) {
+                        if !line
+                            .as_bytes()
+                            .get(..old_indent)
+                            .is_some_and(|s| s.iter().all(|&c| c == b' '))
+                        {
+                            return unsupported();
+                        }
+                        lines.push(at);
+                    }
+                    at += line.len();
+                }
+            }
+            texzi_document::SourceSwap::reindent(moved, neighbor, &lines, delta)
+                .map_err(|_| UNSAFE)?
         } else {
             let lo = src.min(dst);
             let hi = src.max(dst) + length - 1;
@@ -192,48 +237,26 @@ impl RichOwner {
             } else {
                 spans[0].start..spans[src - lo - 1].end
             };
-            (moved, neighbor)
+            texzi_document::SourceSwap::reindent(moved, neighbor, &[], 0).map_err(|_| UNSAFE)?
         };
-        let down = moved.start < neighbor.start;
-        let (l, r) = if down {
-            (&moved, &neighbor)
-        } else {
-            (&neighbor, &moved)
-        };
-        let mut raw = String::with_capacity(p.source.len());
-        for range in [
-            0..l.start,
-            r.clone(),
-            l.end..r.start,
-            l.clone(),
-            r.end..p.source.len(),
-        ] {
-            raw.push_str(&p.source[range]);
-        }
+        let raw = plan.preview(&p.source).ok_or(UNSAFE)?;
         let mut verified = Projection::parse_live(next.doc(), raw)?;
         if verified.doc != *next.doc() {
             return Err(UNSAFE.into());
         }
-        let moved_to = if down { r.end - moved.len() } else { l.start };
         let mut selected = current.selections.clone();
         for (anchor, head) in &mut selected.ranges {
             for byte in [anchor, head] {
-                if !(moved.start..=moved.end).contains(byte) {
-                    return Err(UNSAFE.into());
-                }
-                *byte = moved_to + (*byte - moved.start);
+                *byte = plan.selected_offset(*byte).ok_or(UNSAFE)?;
             }
         }
         if !selection_matches(&verified, next, &selected) {
             return Err(UNSAFE.into());
         }
         drop(p);
-        let applied = self.native.transpose_source_blocks(
-            current.revision,
-            current.view_epoch,
-            moved,
-            neighbor,
-        )?;
+        let applied = self
+            .native
+            .move_source_block(current.revision, current.view_epoch, plan)?;
         verified.generated_spaces = self
             .native
             .generated_heading_spaces(applied.snapshot.revision);
@@ -274,7 +297,9 @@ fn cross_list_lines(
         };
         (before(item.start)?..item.end, boundary)
     };
-    let neighbor = if moved.end < boundary {
+    let neighbor = if boundary == moved.start || boundary == moved.end {
+        moved.end..moved.end
+    } else if moved.end < boundary {
         moved.end..boundary
     } else if boundary < moved.start {
         boundary..moved.start
@@ -282,4 +307,24 @@ fn cross_list_lines(
         return None;
     };
     Some((moved, neighbor))
+}
+
+/// Read the physical marker and content columns; a task checkbox is content.
+fn list_indent(source: &str, start: usize) -> Option<(usize, usize)> {
+    let line = source.get(start..)?.split('\n').next()?.as_bytes();
+    let indent = line.iter().take_while(|&&c| c == b' ').count();
+    let tail = line.get(indent..)?;
+    let marker = if matches!(tail.first()?, b'-' | b'+' | b'*') {
+        1
+    } else {
+        let n = tail.iter().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=9).contains(&n) || !matches!(tail.get(n)?, b'.' | b')') {
+            return None;
+        }
+        n + 1
+    };
+    let spaces = tail[marker..].iter().take_while(|&&c| c == b' ').count();
+    (1..=4)
+        .contains(&spaces)
+        .then_some((indent, indent + marker + spaces))
 }

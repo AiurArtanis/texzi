@@ -1115,33 +1115,59 @@ fn closed_span(map: &TableMap, index: usize, axis: Axis) -> Option<(usize, usize
     }
 }
 
-// Where each line goes when the span `from` moves next to the span
-// `target` (after it when moving down or right): the old index of each
-// new line.
-fn moved_order(len: usize, from: (usize, usize), target: (usize, usize)) -> Vec<usize> {
-    let (a, b) = from;
-    let (c, d) = target;
-    let mut order: Vec<usize> = Vec::with_capacity(len);
-    if c >= b {
-        order.extend(0..a);
-        order.extend(b..d);
-        order.extend(a..b);
-        order.extend(d..len);
-    } else {
-        order.extend(0..c);
-        order.extend(a..b);
-        order.extend(c..a);
-        order.extend(b..len);
+/// Metadata emitted by a table grip. The source owner uses this range to
+/// preserve Markdown spelling even when two rendered cells compare equal.
+pub const TABLE_GRIP_MOVE: &str = "nsh.tableGripMove";
+
+/// The lines the user picked and the destination boundary before removal.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct TableGripMove {
+    pub table: usize,
+    pub columns: bool,
+    pub first: usize,
+    pub end: usize,
+    pub boundary: usize,
+}
+impl TableGripMove {
+    /// For each new slot, the previous slot that now occupies it.
+    pub fn order(&self, size: usize) -> Option<Vec<usize>> {
+        let (a, b, d) = (self.first, self.end, self.boundary);
+        if a >= b || b > size || d > size || (a..=b).contains(&d) {
+            return None;
+        }
+        let mut order: Vec<_> = (0..size).collect();
+        if d < a {
+            order[d..b].rotate_right(b - a);
+        } else {
+            order[a..d].rotate_left(b - a);
+        }
+        Some(order)
     }
-    order
 }
 
-/// Moves row `from` of the table at `table` (the one around the selection
-/// when none) to where row `to` is (`moveTableRow`). A row with cells
-/// spanning into others moves with them, and lands before or after the
-/// rows spanning with `to`; refused when `to` is among the rows moving.
-/// With `select`, the moved rows are selected.
+/// A grip moves the complete selection only when the picked slot belongs to it.
+pub(crate) fn move_table_grip(table: usize, from: usize, to: usize, axis: Axis) -> BoxCommand {
+    move_lines(Some(table), from, to, true, axis, true)
+}
+
+/// Moves a row and any other rows joined to it by a spanning cell.
 pub fn move_table_row(table: Option<usize>, from: usize, to: usize, select: bool) -> BoxCommand {
+    move_lines(table, from, to, select, Axis::Vertical, false)
+}
+
+/// Moves a column and any other columns joined to it by a spanning cell.
+pub fn move_table_column(table: Option<usize>, from: usize, to: usize, select: bool) -> BoxCommand {
+    move_lines(table, from, to, select, Axis::Horizontal, false)
+}
+
+fn move_lines(
+    table: Option<usize>,
+    from: usize,
+    to: usize,
+    select: bool,
+    axis: Axis,
+    grip: bool,
+) -> BoxCommand {
     command(move |state, dispatch| {
         let Some(found) = table_or_selected(state, table) else {
             return false;
@@ -1150,90 +1176,99 @@ pub fn move_table_row(table: Option<usize>, from: usize, to: usize, select: bool
         if !map.problems.is_empty() {
             return false;
         }
-        let (Some(origin), Some(target)) = (
-            closed_span(&map, from, Axis::Vertical),
-            closed_span(&map, to, Axis::Vertical),
-        ) else {
+        let (Some(mut origin), Some(target)) =
+            (closed_span(&map, from, axis), closed_span(&map, to, axis))
+        else {
             return false;
+        };
+        let selection = state
+            .selection()
+            .as_custom::<CellSelection>()
+            .and_then(|s| s.grip_lines(found.pos, axis))
+            .map(|(_, lines)| lines)
+            .filter(|lines| lines.contains(&from) && (grip || select && lines.len() > 1));
+        let move_selection = grip || selection.is_some();
+        if let Some(selected) = selection {
+            // A selected edge may cross a spanning cell in a rich table.
+            let (Some(leading), Some(trailing)) = (
+                closed_span(&map, selected.start, axis),
+                closed_span(&map, selected.end - 1, axis),
+            ) else {
+                return false;
+            };
+            origin = (leading.0, trailing.1);
+        }
+        let columns = axis == Axis::Horizontal;
+        let movement = TableGripMove {
+            table: found.pos,
+            columns,
+            first: origin.0,
+            end: origin.1,
+            boundary: if to < origin.0 { target.0 } else { target.1 },
         };
         if (origin.0..origin.1).contains(&to) {
             return false;
         }
-        let order = moved_order(map.height, origin, target);
-        let rows: Vec<Node> = order.iter().map(|&i| found.node.child(i).clone()).collect();
+        let Some(order) = movement.order(if columns { map.width } else { map.height }) else {
+            return false;
+        };
+        let rows = if columns {
+            reordered_columns(&found.node, &map, &order)
+        } else {
+            order.iter().map(|&i| found.node.child(i).clone()).collect()
+        };
         let new_table = found.node.copy(Fragment::from(rows));
-        let first = order.iter().position(|&i| i == origin.0).unwrap_or(0);
-        let count = origin.1 - origin.0;
-        replace_table(state, dispatch, &found, new_table, select, |map| {
-            let last = (first + count - 1).min(map.height - 1);
-            (
-                map.map[first * map.width],
-                map.map[last * map.width + map.width - 1],
-                Axis::Vertical,
-            )
-        })
+        let first = order
+            .iter()
+            .position(|&i| i == origin.0)
+            .expect("permutation contains origin");
+        let last = first + origin.1 - origin.0 - 1;
+        replace_table(
+            state,
+            dispatch,
+            &found,
+            new_table,
+            select,
+            move_selection.then_some(movement),
+            |map| {
+                if columns {
+                    (
+                        map.map[first],
+                        map.map[(map.height - 1) * map.width + last],
+                        axis,
+                    )
+                } else {
+                    (
+                        map.map[first * map.width],
+                        map.map[last * map.width + map.width - 1],
+                        axis,
+                    )
+                }
+            },
+        )
     })
 }
 
-/// Moves column `from` of the table at `table` (the one around the
-/// selection when none) to where column `to` is (`moveTableColumn`), as
-/// [`move_table_row`] moves rows: columns with cells spanning into
-/// others move with them.
-pub fn move_table_column(table: Option<usize>, from: usize, to: usize, select: bool) -> BoxCommand {
-    command(move |state, dispatch| {
-        let Some(found) = table_or_selected(state, table) else {
-            return false;
-        };
-        let map = TableMap::get(&found.node);
-        if !map.problems.is_empty() {
-            return false;
+fn reordered_columns(table: &Node, map: &TableMap, order: &[usize]) -> Vec<Node> {
+    let mut new_index = vec![0; map.width];
+    for (new, &old) in order.iter().enumerate() {
+        new_index[old] = new;
+    }
+    let mut rows: Vec<Vec<(usize, Node)>> = vec![Vec::new(); map.height];
+    for (pos, rect) in map.cells() {
+        if let Some(cell) = table.node_at(pos) {
+            rows[rect.top].push((new_index[rect.left], cell));
         }
-        let (Some(origin), Some(target)) = (
-            closed_span(&map, from, Axis::Horizontal),
-            closed_span(&map, to, Axis::Horizontal),
-        ) else {
-            return false;
-        };
-        if (origin.0..origin.1).contains(&to) {
-            return false;
-        }
-        let order = moved_order(map.width, origin, target);
-        // Each column's new index.
-        let mut new_index = vec![0; map.width];
-        for (new, &old) in order.iter().enumerate() {
-            new_index[old] = new;
-        }
-        // Every cell keeps its row and moves with its first column; no
-        // cell crosses the moved spans' edges, so its columns stay
-        // together.
-        let mut rows: Vec<Vec<(usize, Node)>> = vec![Vec::new(); map.height];
-        for (pos, rect) in map.cells() {
-            if let Some(cell) = found.node.node_at(pos) {
-                rows[rect.top].push((new_index[rect.left], cell));
-            }
-        }
-        let rows: Vec<Node> = rows
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut cells)| {
-                crate::sort::sort_by_key(&mut cells, |(col, _)| *col);
-                found.node.child(i).copy(Fragment::from(
-                    cells.into_iter().map(|(_, c)| c).collect::<Vec<_>>(),
-                ))
-            })
-            .collect();
-        let new_table = found.node.copy(Fragment::from(rows));
-        let first = order.iter().position(|&i| i == origin.0).unwrap_or(0);
-        let count = origin.1 - origin.0;
-        replace_table(state, dispatch, &found, new_table, select, |map| {
-            let last = (first + count - 1).min(map.width - 1);
-            (
-                map.map[first],
-                map.map[(map.height - 1) * map.width + last],
-                Axis::Horizontal,
-            )
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, mut cells)| {
+            crate::sort::sort_by_key(&mut cells, |(col, _)| *col);
+            table.child(i).copy(Fragment::from(
+                cells.into_iter().map(|(_, cell)| cell).collect::<Vec<_>>(),
+            ))
         })
-    })
+        .collect()
 }
 
 // Replaces a table with its rearranged copy, selecting the moved rows or
@@ -1244,9 +1279,13 @@ fn replace_table(
     found: &FoundTable,
     new_table: Node,
     select: bool,
+    movement: Option<TableGripMove>,
     cells: impl FnOnce(&TableMap) -> (usize, usize, Axis),
 ) -> bool {
     with_tr(state, dispatch, |tr| {
+        if let Some(movement) = movement {
+            tr.set_meta(TABLE_GRIP_MOVE, serde_json::json!(movement));
+        }
         let end = found.pos + found.node.node_size();
         if tr
             .replace_with(found.pos, end, Fragment::from(vec![new_table.clone()]))

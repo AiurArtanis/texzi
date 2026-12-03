@@ -27,7 +27,9 @@ use std::{
 };
 
 mod drag_readonly;
+mod table_group_move;
 mod wiki_picture_tests;
+mod wiki_transfer;
 
 type Sources = (Rc<NativeView>, [Rc<ModeGate>; 2]);
 type Action = Box<dyn FnOnce(&Sources)>;

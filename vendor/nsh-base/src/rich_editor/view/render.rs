@@ -1973,7 +1973,7 @@ fn leaf(
             });
         }
         cleanup(move || live.set(false));
-        let cx = NodeViewCx::new(
+        let mut cx = NodeViewCx::new(
             rv.session.clone(),
             get_pos,
             signal(node.clone()).read_only(),
@@ -1982,6 +1982,17 @@ fn leaf(
             None,
         )
         .rendered_at(rv.cx.__host(), key, rv.doc_rev.read_only());
+        if node.ty().name() == "image" {
+            let rv = rv.clone();
+            cx.column_width = Some(computed(move || {
+                rv.layout_rev.get();
+                let viewport = rv.viewport.get().width;
+                let geo = rv.geo.borrow();
+                geo.texts
+                    .get(&block_id)
+                    .map_or(viewport, |text| text.frame.size.width.min(viewport))
+            }));
+        }
         let el = view.create(&cx, &node);
         cleanup(move || view.destroy());
         // DirectWrite sizes the inline wrapper. Its child's style does not

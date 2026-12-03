@@ -24,6 +24,24 @@ The syntax survey reports exact outcomes, rejected edits with unchanged state, u
 
 The harness delivers focused key commands, text, paste and composition events through NSH Core. Native keyboard dispatch, installed Windows IMEs, the OS clipboard, pointer targeting and time to display require their own app-level checks. The matrix excludes the `pointer-edit` action.
 
+### Reproduce source-preservation regressions
+
+Run these commands at the same repository root. Each filter runs named Windows component tests against the real editor and Store.
+
+| What the check exercises | Cargo test filter |
+| --- | --- |
+| Enter and Shift+Enter inside a Wiki alias, exact authored link spelling after save and Undo/Redo, Markdown clipboard payload | `wiki_projection::spelling_tests` |
+| Ordinary rich copy into a second document, including a partial Wiki alias and an explicitly authored link with the same destination | `wiki_transfer` |
+| Resizing an existing or unsized regular or Wiki image, preserving the original PNG, authored title, height and neighboring images across Undo and Redo | `image_width` |
+| A named document's ordinary, reference and Wiki PDF links, including a changed document path | `wiki::tests::relative_pdf` |
+| Rendering relative Wiki images from two directories and dragging two image tokens without changing their spelling | `wiki_picture_tests` |
+| Ctrl+drag to select complete blocks in either direction, add a paragraph at a valid gap, or reuse an existing trailing paragraph | `drag_readonly::pointer_contract` |
+| Moving a folded section or a list item between lists and preserving source bytes | `drag_readonly::sections` |
+| Moving selected whole table rows or columns in both directions, including authored cell padding, header markers, primary cell and undo history | `table_group_move` |
+| Undoing a rectangle replacement and immediately editing the original cell selection again | `undo_after_typing_over_cells` |
+
+For example, run `cargo test --locked -j1 -p texzi-app --bin texzi-app wiki_projection::spelling_tests -- --test-threads=1 --nocapture`. Check that Cargo reports at least one test run. The PDF fixture uses real local files and intercepts the platform open request inside the test Core. The image and drag fixtures use local bitmap decoding and mounted component geometry. Native-window pointer delivery and the system PDF viewer require separate evidence.
+
 ## Historical experiment and timing
 
 The released **v0.5.0-exp** used editing rules written in Texzi. At that revision Quiet ran as an external comparison. The [25 historical scenarios](cases.json) and [v0.4.3 comparison](v050-sync.md) retain their original revisions and expected outputs. A `|` or `‹…›` in that historical corpus marks the caret or selection. The runner removes those markers before creating a file.

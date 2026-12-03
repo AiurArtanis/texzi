@@ -146,12 +146,34 @@ impl PluginSpec for QuietClipboard {
         }
     }
 
+    fn transform_copied(&self, state: &EditorState, slice: Slice) -> Slice {
+        let owner = super::owner(self.owner);
+        crate::rich_projection::wiki_transfer::copy(state, slice, |at| {
+            let owner = owner.as_ref()?;
+            let projection = owner.projection.borrow();
+            let (_, link) = projection.wiki_at(state.doc(), at)?;
+            Some(link)
+        })
+    }
+
     fn handle_paste(
         &self,
         state: &EditorState,
         slice: &Slice,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
+        if let Some(result) = crate::rich_projection::wiki_transfer::paste(state, slice) {
+            if let Some(owner) = super::owner(self.owner)
+                && !owner.session.composing()
+                && !owner.native.is_composing()
+            {
+                match result {
+                    Ok(tr) => dispatch(tr),
+                    Err(error) => owner.status.set(error),
+                }
+            }
+            return true;
+        }
         if slice.content.size() == 0 && nsh_base::rich_editor::tables::is_in_table(state) {
             // A refused clipboard parser cannot turn an empty slice into a delete.
             return true;

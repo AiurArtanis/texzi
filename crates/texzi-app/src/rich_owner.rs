@@ -88,6 +88,7 @@ impl Drop for RichOwner {
         });
     }
 }
+pub(crate) mod image_resize;
 fn owner(id: u64) -> Option<Rc<RichOwner>> {
     OWNERS.with(|x| x.borrow().get(&id).and_then(Weak::upgrade))
 }
@@ -622,6 +623,11 @@ impl RichOwner {
                 }
             };
             if let Some((token, cells)) = previous_cells {
+                self.record_selected_cells(token, cells);
+            }
+            // A table move can finish with a different cell rectangle. Redo needs
+            // its own witness just as Undo needs the rectangle before the edit.
+            if let Some((token, cells)) = self.selected_cells_checkpoint(next.selection()) {
                 self.record_selected_cells(token, cells);
             }
             self.record_literal_notes(&projected.literal_footnotes);

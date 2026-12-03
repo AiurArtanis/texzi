@@ -94,3 +94,9 @@ On an empty editable top-level paragraph the control displays a plus. It puts th
 List and quote children may have their own grip. Table cell content and callout internals never get one. A handle drop retains its whole-node selection and an origin marker so a source-owning editor can verify the exact sibling permutation.
 
 A closed top-level heading grip moves its complete sibling section. Its node selection ends at the hidden boundary without expanding it. The source-owning editor validates the complete section, original node identities and Markdown source before publishing the transaction.
+
+A list-item grip dropped on the lower, indented side of another item’s own text row can enter its child list. The left gutter of a last child can promote it alongside its parent. The drop carries its original target position and selects the moved item inside a newly required list wrapper. Folded items and a moved block’s own subtree cannot receive this first-child drop.
+
+A table grip retains a selection covering complete rows or columns when pressed inside it. Shift-click extends that selection. A drop and a selecting move-row/column command within a grouped selection carry the picked range and destination so Markdown owners can move the authored cell spellings and delimiters in one transaction. Non-selecting index commands retain their original semantics.
+
+An inline image with a registered NodeView caps its intrinsic attachment width at the measured text column and editor viewport. Resizing a pane changes image geometry without modifying its Markdown width or undo history.

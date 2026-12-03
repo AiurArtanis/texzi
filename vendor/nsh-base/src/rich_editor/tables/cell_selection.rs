@@ -117,6 +117,28 @@ impl CellSelection {
         (map, start, rect)
     }
 
+    /// Anchor line and full selected range for a grip of this exact table.
+    pub(crate) fn grip_lines(
+        &self,
+        table: usize,
+        axis: super::Axis,
+    ) -> Option<(usize, std::ops::Range<usize>)> {
+        let (map, start, rect) = self.rect();
+        if start.checked_sub(1)? != table {
+            return None;
+        }
+        let anchor = map.try_find_cell(self.anchor_cell.pos - start)?;
+        match axis {
+            super::Axis::Horizontal if rect.top == 0 && rect.bottom == map.height => {
+                Some((anchor.left, rect.left..rect.right))
+            }
+            super::Axis::Vertical if rect.left == 0 && rect.right == map.width => {
+                Some((anchor.top, rect.top..rect.bottom))
+            }
+            _ => None,
+        }
+    }
+
     /// The table the cells are in.
     pub fn table(&self) -> Node {
         table_of(&self.anchor_cell).0

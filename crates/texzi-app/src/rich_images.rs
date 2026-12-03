@@ -1,6 +1,8 @@
 //! Application-owned image presentation. Loading/selection is local viewing
 //! state; document image attributes remain untouched in the shared Store.
+mod resize;
 use crate::origami::{border_width, center_action, color, font_size};
+use crate::rich_owner::image_resize;
 use nsh_base::rich_editor::{
     model::Node,
     state::NodeSelection,
@@ -131,6 +133,7 @@ pub fn select_image(session: &EditorSession, pos: usize) -> Result<(), String> {
 }
 
 struct ImageNodeView {
+    owner_id: Option<u64>,
     document: Option<PathBuf>,
 }
 impl NodeView for ImageNodeView {
@@ -140,7 +143,7 @@ impl NodeView for ImageNodeView {
             .get(crate::rich_projection::wiki_images::SPELLING)
             .and_then(serde_json::Value::as_str)
         {
-            return wiki_picture(cx, node, raw, self.document.as_deref());
+            return wiki_picture(cx, node, raw, self.document.as_deref(), self.owner_id);
         }
         let attr = |name: &str| {
             node.attrs()
@@ -157,6 +160,12 @@ impl NodeView for ImageNodeView {
         let source = display.resolved.clone();
         let accessible = display.alt.clone();
         let selected = cx.selected();
+        let declared = self
+            .owner_id
+            .and_then(|id| image_resize::width(id, cx.pos()?))
+            .flatten()
+            .map(|w| w as f32);
+        let loaded = signal(false);
         let shares_paragraph_card = cx.pos().is_some_and(|position| {
             let state = cx.session.state();
             state.doc().resolve(position).is_ok_and(|resolved| {
@@ -164,8 +173,14 @@ impl NodeView for ImageNodeView {
                     && RichEditorClasses::is_image_paragraph(resolved.parent())
             })
         });
-        let thumbnail_only =
-            move || shares_paragraph_card && !selected.get() && notice.with(String::is_empty);
+        let preview = signal(None::<f32>);
+        let column = cx.inline_image_column_width();
+        let thumbnail_only = move || {
+            declared.is_none()
+                && shares_paragraph_card
+                && !selected.get()
+                && notice.with(String::is_empty)
+        };
         let address = if display.original.is_empty() {
             "（无地址）"
         } else {
@@ -182,7 +197,17 @@ impl NodeView for ImageNodeView {
             "重试加载"
         };
         view()
-            .w(move || px(if thumbnail_only() { 32.0 } else { 340.0 }))
+            .w(move || {
+                let desired = if thumbnail_only() {
+                    32.0
+                } else {
+                    preview
+                        .get()
+                        .or(declared)
+                        .map_or(340.0, |w| (w + 28.).max(340.))
+                };
+                column.map_or(px(desired), |limit| px(desired).min(limit.get()))
+            })
             .max_w(relative(1.0))
             .mb(px(if shares_paragraph_card { 0.0 } else { 16.0 }))
             .p(px(1.0))
@@ -221,38 +246,59 @@ impl NodeView for ImageNodeView {
                     .role(AccessibilityRole::Button)
                     .label(edit_label)
                     .app_class(crate::origami::CONTROL_STATES)
-                    .child(dynamic(move || {
-                        if !requested.get() || failed.get() {
-                            return None;
-                        }
-                        let src = source.clone()?;
-                        let alt = accessible.clone();
-                        let key = generation.get();
-                        Some(
-                            image(src)
-                                .key(format!("preview-{key}"))
-                                .object_fit(ResizeMode::Contain)
-                                .label(alt)
-                                .w(move || px(if selected.get() { size.get().0 } else { 28.0 }))
-                                .h(move || px(if selected.get() { size.get().1 } else { 28.0 }))
-                                .max_w(relative(1.0))
-                                .flex_shrink_0()
-                                .rounded(px(6.0))
-                                .on_load(move |actual: &Size<DevicePixels>| {
-                                    size.set(preview_size(
-                                        actual.width.0 as f32,
-                                        actual.height.0 as f32,
-                                    ));
-                                    failed.set(false);
-                                    notice.set(String::new());
-                                })
-                                .on_error(move |error: &str| {
-                                    failed.set(true);
-                                    notice.set(format!("图片暂不能显示：{error}"));
-                                })
-                                .into_element(),
-                        )
-                    }))
+                    .child(resize::frame(
+                        cx,
+                        self.owner_id,
+                        size,
+                        loaded,
+                        declared.is_none(),
+                        preview,
+                        dynamic(move || {
+                            if !requested.get() || failed.get() {
+                                return None;
+                            }
+                            let src = source.clone()?;
+                            let alt = accessible.clone();
+                            let key = generation.get();
+                            Some(
+                                image(src)
+                                    .key(format!("preview-{key}"))
+                                    .object_fit(ResizeMode::Contain)
+                                    .label(alt)
+                                    .w(relative(1.0))
+                                    .aspect_ratio(move || {
+                                        if declared.is_some() || selected.get() {
+                                            size.get().0 / size.get().1
+                                        } else {
+                                            1.0
+                                        }
+                                    })
+                                    .max_w(relative(1.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.0))
+                                    .on_load(move |actual: &Size<DevicePixels>| {
+                                        let (w, h) =
+                                            (actual.width.0 as f32, actual.height.0 as f32);
+                                        size.set(match declared {
+                                            Some(width) if w > 0. && h > 0. => {
+                                                (width, width * h / w)
+                                            }
+                                            _ => preview_size(w, h),
+                                        });
+                                        loaded.set(w > 0. && h > 0.);
+                                        failed.set(false);
+                                        notice.set(String::new());
+                                    })
+                                    .on_error(move |error: &str| {
+                                        loaded.set(false);
+                                        failed.set(true);
+                                        notice.set(format!("图片暂不能显示：{error}"));
+                                    })
+                                    .into_element(),
+                            )
+                        })
+                        .into_element(),
+                    ))
                     .child(when(
                         move || !thumbnail_only(),
                         move || {
@@ -304,7 +350,13 @@ impl NodeView for ImageNodeView {
     }
 }
 
-fn wiki_picture(cx: &NodeViewCx, node: &Node, raw: &str, document: Option<&Path>) -> AnyElement {
+fn wiki_picture(
+    cx: &NodeViewCx,
+    node: &Node,
+    raw: &str,
+    document: Option<&Path>,
+    owner_id: Option<u64>,
+) -> AnyElement {
     let spelling = raw.to_owned();
     let Some((picture, width)) = crate::rich_projection::wiki_images::asset(node, document) else {
         return text(spelling).into_element();
@@ -317,6 +369,7 @@ fn wiki_picture(cx: &NodeViewCx, node: &Node, raw: &str, document: Option<&Path>
         .to_owned();
     let failed = signal(false);
     let size = signal((width.unwrap_or(240.), 1.5));
+    let loaded = signal(false);
     let get_pos = cx.get_pos();
     let session = cx.session.clone();
     let payload = signal::<Option<Arc<str>>>(None);
@@ -335,28 +388,38 @@ fn wiki_picture(cx: &NodeViewCx, node: &Node, raw: &str, document: Option<&Path>
                 let _ = select_image(&session, pos);
             }
         })
-        .child(dynamic(move || {
-            if failed.get() {
-                return text(spelling.clone()).into_element();
-            }
-            let Some(uri) = payload.get() else {
-                return text(spelling.clone()).into_element();
-            };
-            image(nsh_core::element::ImageSrc::from(uri))
-                .object_fit(ResizeMode::Contain)
-                .label(name.clone())
-                .w(move || px(size.get().0))
-                .max_w(relative(1.))
-                .aspect_ratio(move || size.get().1)
-                .on_load(move |actual: &Size<DevicePixels>| {
-                    let (w, h) = (actual.width.0 as f32, actual.height.0 as f32);
-                    if w > 0. && h > 0. {
-                        size.set((width.unwrap_or(w), w / h));
-                    }
-                })
-                .on_error(move |_: &str| failed.set(true))
-                .into_element()
-        }))
+        .child(resize::frame(
+            cx,
+            owner_id,
+            size,
+            loaded,
+            false,
+            signal(None),
+            dynamic(move || {
+                if failed.get() {
+                    return text(spelling.clone()).into_element();
+                }
+                let Some(uri) = payload.get() else {
+                    return text(spelling.clone()).into_element();
+                };
+                image(nsh_core::element::ImageSrc::from(uri))
+                    .object_fit(ResizeMode::Contain)
+                    .label(name.clone())
+                    .w(relative(1.0))
+                    .max_w(relative(1.))
+                    .aspect_ratio(move || size.get().1)
+                    .on_load(move |actual: &Size<DevicePixels>| {
+                        let (w, h) = (actual.width.0 as f32, actual.height.0 as f32);
+                        if w > 0. && h > 0. {
+                            size.set((width.unwrap_or(w), w / h));
+                            loaded.set(true);
+                        }
+                    })
+                    .on_error(move |_: &str| failed.set(true))
+                    .into_element()
+            })
+            .into_element(),
+        ))
         .into_element()
 }
 
@@ -367,6 +430,7 @@ pub fn install(session: &EditorSession, document_path: Option<PathBuf>) {
     views.insert(
         "image",
         Arc::new(ImageNodeView {
+            owner_id: image_resize::session_owner(session),
             document: document_path,
         }),
     );

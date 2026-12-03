@@ -10,6 +10,7 @@ use nsh_base::rich_editor::{
 use std::ops::Range;
 
 type SourceEdit = (Range<usize>, String);
+pub(super) mod grip_move;
 mod matrix;
 pub(super) use matrix::matrix_edits;
 

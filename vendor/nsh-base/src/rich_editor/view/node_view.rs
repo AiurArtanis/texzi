@@ -46,6 +46,7 @@ pub struct NodeViewCx {
     selected: ReadSignal<bool>,
     decorations: ReadSignal<Vec<Decoration>>,
     content: RefCell<Option<AnyElement>>,
+    pub(crate) column_width: Option<Memo<Points>>,
     /// The editor's component host and the element's key among the
     /// editor's node views (stable while the node stays where it is in
     /// its block): where an app's JS node view renders.
@@ -79,6 +80,7 @@ impl NodeViewCx {
             selected,
             decorations,
             content: RefCell::new(content),
+            column_width: None,
             at: (0, SharedString::default()),
             moves: None,
         }
@@ -116,6 +118,12 @@ impl NodeViewCx {
     /// Whether a node selection holds the node.
     pub fn selected(&self) -> ReadSignal<bool> {
         self.selected
+    }
+
+    /// The available width of the text column containing an inline image.
+    /// Inline attachments have an intrinsic measurement pass with no percentage basis.
+    pub fn inline_image_column_width(&self) -> Option<Memo<Points>> {
+        self.column_width
     }
 
     /// The decorations over the node.

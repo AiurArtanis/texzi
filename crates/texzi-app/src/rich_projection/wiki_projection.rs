@@ -13,7 +13,7 @@ use nsh_base::rich_editor::{
 };
 use std::ops::Range;
 
-const FROM_WIKI: &str = "texziAuthoredWiki";
+pub(super) const FROM_WIKI: &str = "texziAuthoredWiki";
 
 pub(super) fn extension() -> Extension {
     Extension::new("texziWikiSpelling").add_global_attributes(|_| {
@@ -23,7 +23,10 @@ pub(super) fn extension() -> Extension {
         attr.parse_html = Some(AttrParse::Skip);
         vec![GlobalAttributes::new(
             vec!["link".into()],
-            vec![(FROM_WIKI.into(), attr)],
+            vec![
+                (FROM_WIKI.into(), attr),
+                super::wiki_transfer::clipboard_attr(),
+            ],
         )]
     })
 }
