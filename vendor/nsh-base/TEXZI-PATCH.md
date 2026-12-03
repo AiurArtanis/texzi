@@ -65,7 +65,7 @@ The workbench opts in to first-item focus when a controlled application menu ope
 
 The source editor can separately color Markdown quote and emphasis tokens from the built-in grammar. The code block view retains its existing bold and italic styles.
 
-On the Quiet input experiment branch, the rich fence input rule accepts single ASCII language identifiers such as `c++`, `c#` and `objective-c`. Inside a top-level bullet list with a single paragraph in a single item, typing the complete checkbox and its space can promote that bullet to a task. Both rules were implemented locally. The application verifies the source projection and owns undo.
+Texzi's rich fence input rule accepts single ASCII language identifiers such as `c++`, `c#` and `objective-c`. Inside a top-level bullet list with a single paragraph in a single item, typing the complete checkbox and its space can promote that bullet to a task. Both rules originated in Texzi's Quiet input experiment. The application verifies the source projection and owns undo.
 
 The application can style an editable paragraph that begins with an image and has following inline content as one card. Its unselected leading image uses the text layout's middle attachment alignment. A read-only page can set the width of its fold markers independently of its line height. Ordinary editor defaults still apply without these options.
 
