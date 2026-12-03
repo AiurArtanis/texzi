@@ -2623,6 +2623,11 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     };
     match found {
         Some((id, role)) => {
+            // Let an app's F11 action replace the standalone full-screen key
+            // with the same one-toggle-per-press behavior.
+            if event.repeat && pressed.key == Key::F(11) {
+                return true;
+            }
             choose(surface, id, role, None);
             true
         }

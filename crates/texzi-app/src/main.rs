@@ -252,6 +252,7 @@ mod app {
                 title: WINDOW_TITLE.to_owned(),
                 app_id: "dev.texzi.tx00".to_owned(),
                 size: (960, 640),
+                host_full_screen_shortcut: false,
                 ..Default::default()
             },
         )

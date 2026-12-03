@@ -1383,6 +1383,13 @@ impl Shell {
         }
         self.notice.set(String::new());
     }
+    fn settings_blocks_command(&self, id: &str) -> bool {
+        self.settings_active()
+            && document_action(id)
+            && !(id == crate::native_menu::ZEN_COMMAND
+                && (self.zen.get() || self.zen_window.changing.get()))
+    }
+
     fn blocked(&self, id: &str) -> Option<String> {
         if id == text_transform_panel::COMMAND {
             return text_transform_panel::command_block_reason(self);
@@ -1390,17 +1397,15 @@ impl Shell {
         if id == "texzi.view.openPagedPreview" && !large_file::current_page_available(self) {
             return Some(NO_PAGED_PREVIEW.into());
         }
-        if matches!(
-            id,
-            "texzi.view.toggleFullScreen" | "texzi.view.toggleZen" | "texzi.view.exitZen"
-        ) && self.zen_window.changing.get()
+        if matches!(id, "texzi.view.toggleFullScreen" | "texzi.view.exitZen")
+            && self.zen_window.changing.get()
         {
             return Some("正在切换全屏 Zen。".into());
         }
         if id == "texzi.view.toggleFullScreen" && self.zen.get() {
             return Some("请先退出全屏 Zen。".into());
         }
-        if self.settings_active() && document_action(id) {
+        if self.settings_blocks_command(id) {
             return Some("请先切回文档".into());
         }
         if self.current().is_some_and(|doc| !doc.editable_body_ready())
@@ -2694,7 +2699,7 @@ impl Shell {
         if self.modal.get() || self.panel_composing() {
             return;
         }
-        if self.settings_active() && document_action(id) {
+        if self.settings_blocks_command(id) {
             return;
         }
         if self.current().is_some_and(|d| d.gate.busy()) {
@@ -2771,7 +2776,7 @@ impl Shell {
             "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
             "texzi.sidebar.toggle"=>if self.toolbox_visible(){self.dismiss_toolbox()}else{self.drawer().update(|v|*v=!*v)},"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前纯文本视图：自动换行已开启"}else{"当前纯文本视图：自动换行已关闭"}.into());},
-            "texzi.view.toggleZen"=>self.set_zen(!self.zen.get()),
+            "texzi.view.toggleZen"=>self.toggle_zen(),
             "texzi.view.exitZen"=>self.set_zen(false),
             "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
             "texzi.commandPalette.open"=>self.open_quick("commands"),
