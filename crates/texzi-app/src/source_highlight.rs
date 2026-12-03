@@ -11,6 +11,91 @@ pub(super) struct SourceLanguage {
     pub(super) highlight_language: &'static str,
 }
 
+pub(super) const MARKDOWN: SourceLanguage = language("Markdown", "MD", "markdown");
+
+const fn language(
+    label: &'static str,
+    badge: &'static str,
+    highlight_language: &'static str,
+) -> SourceLanguage {
+    SourceLanguage {
+        label,
+        badge,
+        highlight_language,
+    }
+}
+
+const LANGUAGES: &[(&[&str], SourceLanguage)] = &[
+    (&["md", "markdown"], MARKDOWN),
+    (&["rs"], language("Rust", "RS", "rust")),
+    (&["json", "jsonc"], language("JSON", "JSON", "json")),
+    (&["toml"], language("TOML", "TOML", "toml")),
+    (&["yaml", "yml"], language("YAML", "YAML", "yaml")),
+    (&["ini", "cfg", "env"], language("INI", "INI", "ini")),
+    (
+        &["js", "mjs", "cjs"],
+        language("JavaScript", "JS", "javascript"),
+    ),
+    (&["jsx"], language("JavaScript", "JS", "jsx")),
+    (&["ts"], language("TypeScript", "TS", "typescript")),
+    (&["tsx"], language("TypeScript", "TS", "tsx")),
+    (&["html", "htm"], language("HTML", "HTML", "html")),
+    (&["xml", "svg"], language("HTML", "HTML", "xml")),
+    (&["css"], language("CSS", "CSS", "css")),
+    (&["py"], language("Python", "PY", "python")),
+    (&["sh", "bash"], language("Shell", "SH", "shell")),
+    (&["ps1"], language("PowerShell", "PS1", "powershell")),
+    (&["c", "h"], language("C", "C", "c")),
+    (&["cpp", "hpp", "cc"], language("C++", "CPP", "cpp")),
+    (&["sql"], language("SQL", "SQL", "sql")),
+    (&["go"], language("Go", "GO", "go")),
+];
+
+impl SourceLanguage {
+    pub(super) fn choice_label(self) -> &'static str {
+        match self.highlight_language {
+            "jsx" => "JavaScript (JSX)",
+            "tsx" => "TypeScript (TSX)",
+            "xml" => "XML / SVG",
+            _ => self.label,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LanguageMode {
+    #[default]
+    Automatic,
+    PlainText,
+    Override(SourceLanguage),
+}
+
+impl LanguageMode {
+    pub(super) fn effective(self, path: Option<&Path>) -> Option<SourceLanguage> {
+        match self {
+            Self::Automatic => path.and_then(identify),
+            Self::PlainText => None,
+            Self::Override(language) => Some(language),
+        }
+    }
+
+    pub(super) fn choices() -> impl Iterator<Item = Self> {
+        [Self::Automatic, Self::PlainText].into_iter().chain(
+            LANGUAGES
+                .iter()
+                .map(|(_, language)| Self::Override(*language)),
+        )
+    }
+
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Automatic => "auto",
+            Self::PlainText => "plaintext",
+            Self::Override(language) => language.highlight_language,
+        }
+    }
+}
+
 pub(super) fn identify(path: &Path) -> Option<SourceLanguage> {
     let name = path.file_name()?;
     let extension = if name.eq_ignore_ascii_case(".env") {
@@ -18,33 +103,11 @@ pub(super) fn identify(path: &Path) -> Option<SourceLanguage> {
     } else {
         path.extension()?.to_str()?
     };
-    let (label, badge, highlight_language) = match extension.to_ascii_lowercase().as_str() {
-        "md" | "markdown" => ("Markdown", "MD", "markdown"),
-        "rs" => ("Rust", "RS", "rust"),
-        "json" | "jsonc" => ("JSON", "JSON", "json"),
-        "toml" => ("TOML", "TOML", "toml"),
-        "yaml" | "yml" => ("YAML", "YAML", "yaml"),
-        "ini" | "cfg" | "env" => ("INI", "INI", "ini"),
-        "js" | "mjs" | "cjs" => ("JavaScript", "JS", "javascript"),
-        "jsx" => ("JavaScript", "JS", "jsx"),
-        "ts" => ("TypeScript", "TS", "typescript"),
-        "tsx" => ("TypeScript", "TS", "tsx"),
-        "html" | "htm" => ("HTML", "HTML", "html"),
-        "xml" | "svg" => ("HTML", "HTML", "xml"),
-        "css" => ("CSS", "CSS", "css"),
-        "py" => ("Python", "PY", "python"),
-        "sh" | "bash" => ("Shell", "SH", "shell"),
-        "ps1" => ("PowerShell", "PS1", "powershell"),
-        "c" | "h" => ("C", "C", "c"),
-        "cpp" | "hpp" | "cc" => ("C++", "CPP", "cpp"),
-        "sql" => ("SQL", "SQL", "sql"),
-        "go" => ("Go", "GO", "go"),
-        _ => return None,
-    };
-    Some(SourceLanguage {
-        label,
-        badge,
-        highlight_language,
+    LANGUAGES.iter().find_map(|(extensions, language)| {
+        extensions
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+            .then_some(*language)
     })
 }
 
@@ -110,5 +173,23 @@ mod tests {
         assert!(eligible_size(limit, limit as usize));
         assert!(!eligible_size(limit + 1, 0));
         assert!(!eligible_size(0, limit as usize + 1));
+    }
+
+    #[test]
+    fn manual_modes_are_distinct_from_path_detection_and_can_return_to_automatic() {
+        let path = Path::new("view.tsx");
+        let known = identify(path).unwrap();
+        let choices: Vec<_> = LanguageMode::choices().collect();
+        assert_eq!(choices[0], LanguageMode::Automatic);
+        assert_eq!(choices[1], LanguageMode::PlainText);
+        assert!(choices.contains(&LanguageMode::Override(known)));
+        assert_eq!(LanguageMode::Automatic.effective(Some(path)), Some(known));
+        assert_eq!(LanguageMode::PlainText.effective(Some(path)), None);
+        assert_eq!(
+            LanguageMode::Override(MARKDOWN).effective(None),
+            Some(MARKDOWN)
+        );
+        let ids: std::collections::HashSet<_> = choices.iter().map(|mode| mode.id()).collect();
+        assert_eq!(ids.len(), choices.len());
     }
 }

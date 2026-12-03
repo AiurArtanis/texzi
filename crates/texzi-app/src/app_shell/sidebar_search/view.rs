@@ -180,7 +180,7 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
                                 if root.with(Option::is_some) {
                                     "搜索当前文件夹内受支持的 UTF-8 文本。"
                                 } else {
-                                    "默认搜索整个文档。在正文选择文字后，可按「选区」限定范围。富文本开启正则会切到源码。"
+                                    "默认搜索整个文档。在正文选择文字后，可按「选区」限定范围。富文本开启正则会切到纯文本。"
                                 }
                             }))
                             .child(text(move || format!("匹配：{}。正则使用 PCRE2。", flags.get().description()))),

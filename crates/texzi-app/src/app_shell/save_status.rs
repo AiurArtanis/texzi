@@ -434,7 +434,6 @@ mod tests {
 
     #[component]
     fn NarrowStatusFixture(props: NarrowStatusProps) -> impl IntoElement {
-        use super::super::{goto_line, line_endings};
         use nsh_base::editor::{ExternalDocument, ExternalSelections};
 
         let shell = Shell::new();
@@ -467,22 +466,7 @@ mod tests {
             saved_revision: Some(7),
             newer_edits_at_completion: true,
         }));
-        view()
-            .size_full()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(12.0))
-            .child(primary(shell.clone()))
-            .child(secondary(shell.clone()))
-            .child(goto_line::status_button(
-                shell.clone(),
-                doc.source.cursor_feedback(None).unwrap(),
-            ))
-            .child(line_endings::status_button(
-                shell,
-                Some(texzi_document::Eol::CrLf),
-            ))
+        super::super::status_bar(shell)
     }
 
     #[test]
@@ -552,7 +536,12 @@ mod tests {
         } else {
             "转到行/列（当前：行 1，列 1）"
         };
-        for label in ["未保存", cursor, "转换换行符（当前：CRLF）"] {
+        for label in [
+            "未保存",
+            cursor,
+            "转换换行符（当前：CRLF）",
+            "选择语言模式（当前：纯文本）",
+        ] {
             let node = names
                 .get(label)
                 .unwrap_or_else(|| panic!("{label} must be mounted"));

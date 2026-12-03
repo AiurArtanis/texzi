@@ -82,12 +82,15 @@ impl NodeView for CodeCard {
                         )
                         .child(
                             center_action(nsh_base::button())
-                                .accessibility_label(format!("编辑源码 · 第 {} 行", action.line))
+                                .accessibility_label(format!(
+                                    "在纯文本中编辑 · 第 {} 行",
+                                    action.line
+                                ))
                                 .rounded(px(4.0))
                                 .px(px(5.0))
                                 .py(px(3.0))
                                 .app_class(CONTROL_STATES)
-                                .child(text("编辑源码").text_size(px(font_size("meta"))))
+                                .child(text("在纯文本中编辑").text_size(px(font_size("meta"))))
                                 .on_press(move |_: &()| {
                                     source
                                         .owner

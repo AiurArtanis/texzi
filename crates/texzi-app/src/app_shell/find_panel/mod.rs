@@ -315,7 +315,7 @@ fn source_mode(s: &Rc<Shell>, doc: &Rc<Document>) -> bool {
         s.find_panel.status.set(doc.gate.status.get());
         return false;
     }
-    s.notice.set("已切换到源码查找".into());
+    s.notice.set("已切换到纯文本查找".into());
     if let Ok((snapshot, epoch)) = doc.source.search_snapshot() {
         let revision = snapshot.revision;
         let anchor = viewport_anchor.map(|byte| view::position(snapshot.body.source(), byte));

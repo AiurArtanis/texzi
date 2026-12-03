@@ -1207,7 +1207,7 @@ fn panel(shell: Rc<Shell>, target: Rc<Target>) -> AnyElement {
                                     let (source_shell, source_target) = (body_shell.clone(), body_target.clone());
                                     view().gap(px(6.0))
                                         .child(text("此操作使用源码。切换视图后再确认范围和预览，正文与撤销历史会保留。"))
-                                        .child(button("切换到源码").element_ref(&source_shell.text_transform.initial_focus)
+                                        .child(button("切换到纯文本").element_ref(&source_shell.text_transform.initial_focus)
                                             .on_press(move |_: &()| switch_to_source(&source_shell, &source_target)))
                                 } else {
                                     editable_panel(body_shell.clone(), body_target.clone())

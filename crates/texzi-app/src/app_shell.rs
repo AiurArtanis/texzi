@@ -4,6 +4,7 @@ pub(crate) mod find_panel;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+mod language_picker;
 mod large_file;
 mod line_endings;
 mod save_status;
@@ -278,11 +279,13 @@ async fn original_save_alias(
 struct Document {
     id: u64,
     path: Signal<Option<PathBuf>>,
+    language_mode: Signal<source_highlight::LanguageMode>,
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
     large: Option<Rc<LargeFile>>,
     reference: ComponentRef<Editor>,
     source_editor_laid_out: Signal<bool>,
+    editing_focus: Signal<Option<bool>>,
     rich_reference: ComponentRef<nsh_base::rich_editor::view::RichEditor>,
     controls: RichControlSet,
     frontmatter: frontmatter_card::State,
@@ -318,8 +321,8 @@ impl Document {
     }
 
     fn source_language(&self) -> Option<source_highlight::SourceLanguage> {
-        self.path
-            .with(|path| path.as_deref().and_then(source_highlight::identify))
+        let mode = self.language_mode.get();
+        self.path.with(|path| mode.effective(path.as_deref()))
     }
 
     fn source_syntax(&self) -> &'static str {
@@ -333,8 +336,7 @@ impl Document {
     }
 
     fn is_markdown(&self) -> bool {
-        self.path
-            .with(|path| path.as_deref().is_some_and(is_markdown))
+        self.source_language() == Some(source_highlight::MARKDOWN)
     }
 
     fn viewport_caret_top(&self) -> Option<f32> {
@@ -579,6 +581,7 @@ struct Shell {
     line_endings_target: Cell<Option<(u64, bool)>>,
     line_endings_cancel: ElementRef,
     goto_line: goto_line::State,
+    language_picker: language_picker::State,
     text_transform: text_transform_panel::State,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
@@ -746,9 +749,14 @@ impl Shell {
     }
 
     fn body_blurred(&self, doc: &Document, second: bool, rich: bool) {
+        if doc.editing_focus.get_untracked() == Some(rich) {
+            doc.editing_focus.set(None);
+        }
         let same_document_switch = self.current().is_some_and(|current| {
             current.id == doc.id
-                && (self.second_active.get() != second || current.displayed_rich() != rich)
+                && (self.second_active.get() != second
+                    || current.displayed_rich() != rich
+                    || current.pending_mode.get().is_some())
         });
         doc.auto_save
             .blur_editor(second, rich, same_document_switch);
@@ -767,6 +775,7 @@ impl Shell {
         {
             self.leave_editor_document(Some(doc.id));
             self.second_active.set(second);
+            doc.editing_focus.set(Some(rich));
             doc.auto_save.focus_editor(second, rich);
         }
     }
@@ -814,11 +823,14 @@ impl Shell {
         doc.wrap.get().unwrap_or_else(|| {
             let id = if doc.is_markdown() {
                 settings::WRAP_MARKDOWN
-            } else if doc.path.with(|path| {
-                path.as_deref().is_some_and(|path| {
-                    nsh_base::editor::known_language(&path.to_string_lossy()).is_some()
-                })
-            }) {
+            } else if doc.source_language().is_some()
+                || doc.language_mode.get() == source_highlight::LanguageMode::Automatic
+                    && doc.path.with(|path| {
+                        path.as_deref().is_some_and(|path| {
+                            nsh_base::editor::known_language(&path.to_string_lossy()).is_some()
+                        })
+                    })
+            {
                 settings::WRAP_CODE
             } else {
                 settings::WRAP_TEXT
@@ -890,6 +902,7 @@ impl Shell {
             line_endings_target: Cell::new(None),
             line_endings_cancel: element_ref(),
             goto_line: goto_line::State::new(),
+            language_picker: language_picker::State::new(),
             text_transform: text_transform_panel::State::new(),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
@@ -975,7 +988,31 @@ impl Shell {
         });
         find_panel::install(&s);
         goto_line::install(&s);
+        language_picker::install(&s);
         text_transform_panel::install(&s);
+        let mode_shell = Rc::downgrade(&s);
+        effect(move || {
+            let Some(shell) = mode_shell.upgrade() else {
+                return;
+            };
+            if shell.markdown_body_accepts_mode_key() {
+                on_key_with(
+                    "mod+e",
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        for_focus: true,
+                        over_focused: true,
+                        repeat: false,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if shell.markdown_body_accepts_mode_key() {
+                            shell.run("texzi.markdown.toggleSource");
+                        }
+                    },
+                );
+            }
+        });
         let title_shell = Rc::downgrade(&s);
         effect(move || {
             if let Some(shell) = title_shell.upgrade() {
@@ -1313,11 +1350,15 @@ impl Shell {
         Rc::new(Document {
             id,
             path,
+            language_mode: self
+                .owner
+                .run(|| signal(source_highlight::LanguageMode::Automatic)),
             source,
             gate,
             large,
             reference,
             source_editor_laid_out: self.owner.run(|| signal(false)),
+            editing_focus: self.owner.run(|| signal(None)),
             rich_reference,
             controls,
             frontmatter: self.owner.run(frontmatter_card::State::new),
@@ -1387,11 +1428,9 @@ impl Shell {
             return Some("大文档已暂时关闭自动换行，设置保持原值。".into());
         }
         if id == "texzi.markdown.toggleSource"
-            && self
-                .current()
-                .is_some_and(|doc| !doc.is_markdown() && !doc.displayed_rich())
+            && !self.current().is_some_and(|doc| doc.is_markdown())
         {
-            return Some("当前文件不是 Markdown，已使用源码编辑。".into());
+            return Some("当前文档未采用 Markdown 语言模式。".into());
         }
         if self.current().is_some_and(|d| d.gate.busy()) {
             return Some("请先完成或取消中文组合".into());
@@ -1982,7 +2021,7 @@ impl Shell {
 
     fn bind_saved_path(self: &Rc<Self>, doc: &Rc<Document>, path: &Path) {
         doc.path.set(Some(path.to_owned()));
-        if is_markdown(path) {
+        if doc.is_markdown() {
             return;
         }
         let same_document = |view: &Rc<Document>| view.id == doc.id && !Rc::ptr_eq(view, doc);
@@ -2222,6 +2261,8 @@ impl Shell {
             Some(ClosedTab::Document(doc)) => {
                 // Save As can bind a plain-text path just before the tab closes.
                 // The retained editor can reconcile its selection before mounting.
+                doc.language_mode
+                    .set(source_highlight::LanguageMode::Automatic);
                 if !doc.is_markdown() && doc.displayed_rich() {
                     doc.gate.to_source();
                 }
@@ -2322,12 +2363,12 @@ impl Shell {
             }
             if transferred && result.is_ok() {
                 self.notice
-                    .set("此操作已切换到源码；继续使用同一正文和撤销历史。".into());
+                    .set("此操作已切换到纯文本；继续使用同一正文和撤销历史。".into());
             }
             return result;
         }
         if doc.gate.rich_mode.get() {
-            return Err("此源码操作请先切换源码；当前富文本与选区已保留。".into());
+            return Err("请先切换到纯文本再执行此操作；当前富文本与选区已保留。".into());
         }
         let api = doc
             .reference
@@ -2386,11 +2427,13 @@ impl Shell {
         let second = Rc::new(Document {
             id: doc.id,
             path: doc.path,
+            language_mode: doc.language_mode,
             source,
             gate,
             large: None,
             reference,
             source_editor_laid_out: signal(false),
+            editing_focus: signal(None),
             rich_reference,
             controls,
             frontmatter: frontmatter_card::State::new(),
@@ -2461,6 +2504,7 @@ impl Shell {
         let panel = self.panel.get();
         (is_quick_panel(&panel) && self.quick_composing.get())
             || (panel == goto_line::PANEL && self.goto_line.composing())
+            || (panel == language_picker::PANEL && self.language_picker.composing())
             || (panel == text_transform_panel::PANEL && self.text_transform.composing())
             || (panel == "folder" && self.search_composing.get())
             || (find_panel::is_open(&panel) && self.find_panel.editing())
@@ -2504,6 +2548,9 @@ impl Shell {
         if self.panel.get() == goto_line::PANEL {
             self.zen_exit.escape(None, true);
             goto_line::escape(self);
+        } else if self.panel.get() == language_picker::PANEL {
+            self.zen_exit.escape(None, true);
+            language_picker::escape(self);
         } else if self.panel.get() == text_transform_panel::PANEL {
             self.zen_exit.escape(None, true);
             text_transform_panel::escape(self);
@@ -2534,7 +2581,7 @@ impl Shell {
         let owned_editor_panel = find_panel::is_open(&panel)
             || matches!(
                 panel.as_str(),
-                goto_line::PANEL | text_transform_panel::PANEL
+                goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL
             );
         if panel == line_endings::PANEL {
             self.line_endings_target.set(None);
@@ -2557,7 +2604,7 @@ impl Shell {
                         && !shell.modal.get()
                         && (!matches!(
                             panel.as_str(),
-                            goto_line::PANEL | text_transform_panel::PANEL
+                            goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL
                         ) || shell.goto_line.focus_epoch() == focus_epoch)
                         && shell.second_active.get() == second
                         && shell
@@ -2723,7 +2770,7 @@ impl Shell {
             "texzi.group.joinAll"=>{self.leave_second_group();self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());},
             "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
-            "texzi.sidebar.toggle"=>if self.toolbox_visible(){self.dismiss_toolbox()}else{self.drawer().update(|v|*v=!*v)},"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前源码视图：自动换行已开启"}else{"当前源码视图：自动换行已关闭"}.into());},
+            "texzi.sidebar.toggle"=>if self.toolbox_visible(){self.dismiss_toolbox()}else{self.drawer().update(|v|*v=!*v)},"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前纯文本视图：自动换行已开启"}else{"当前纯文本视图：自动换行已关闭"}.into());},
             "texzi.view.toggleZen"=>self.set_zen(!self.zen.get()),
             "texzi.view.exitZen"=>self.set_zen(false),
             "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
@@ -2740,7 +2787,7 @@ impl Shell {
                 self.notice.set(message);
             },
             "texzi.group.focusIndex"=>self.panel.set("groups".into()),
-            "texzi.markdown.toggleSource"=>if let Some(doc)=self.current(){let target = !doc.displayed_rich(); self.request_mode(doc, target);},
+            "texzi.markdown.toggleSource"=>if let Some(doc)=self.current(){let target = !doc.displayed_rich(); self.choose_editor_mode(doc, target);},
             "texzi.find.open"|"texzi.find.replaceOpen"=>find_panel::open(self,id.ends_with("replaceOpen")),
             "texzi.find.next"=>self.find(false),"texzi.find.previous"=>self.find(true),"texzi.find.close"=>self.close_panel(),
             "texzi.find.replaceOne"|"texzi.find.replaceAll"=>find_panel::replace(self,id.ends_with("All")),
@@ -2752,6 +2799,28 @@ impl Shell {
             _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
         }
     }
+    fn markdown_body_accepts_mode_key(&self) -> bool {
+        !self.modal.get()
+            && self.panel.with(String::is_empty)
+            && self.open_title_menu.with(Option::is_none)
+            && self.current().is_some_and(|doc| {
+                doc.is_markdown()
+                    && doc.editable_body_ready()
+                    && doc.editing_focus.get() == Some(doc.displayed_rich())
+                    && doc.pending_mode.get().is_none()
+                    && !doc.gate.busy()
+                    && !doc.controls.open()
+            })
+    }
+
+    fn choose_editor_mode(self: &Rc<Self>, doc: Rc<Document>, rich: bool) {
+        if self.modal.get() || doc.gate.busy() || !doc.editable_body_ready() || !doc.is_markdown() {
+            return;
+        }
+        self.zen_exit.reset();
+        self.request_mode(doc, rich);
+    }
+
     fn request_mode(self: &Rc<Self>, doc: Rc<Document>, target_rich: bool) {
         self.request_mode_with_position(doc, target_rich, false);
     }
@@ -2778,6 +2847,7 @@ impl Shell {
         if doc.pending_mode.get().is_some() || doc.gate.rich_mode.get() == target_rich {
             return;
         }
+        let focus_epoch = self.goto_line.focus_epoch();
         let retiring_rich = !target_rich && !doc.is_markdown();
         doc.pending_mode.set(Some(target_rich));
         let shell = self.clone();
@@ -2817,10 +2887,10 @@ impl Shell {
                         let active = shell
                             .current()
                             .is_some_and(|current| Rc::ptr_eq(&current, &doc))
-                            && (!retiring_rich
-                                || retiring_focus == Some(shell.goto_line.focus_epoch())
-                                    && !shell.modal.get()
-                                    && shell.panel.get().is_empty());
+                            && shell.goto_line.focus_epoch() == focus_epoch
+                            && !shell.modal.get()
+                            && shell.panel.get().is_empty()
+                            && (!retiring_rich || retiring_focus == Some(focus_epoch));
                         if target_rich {
                             if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
                                 if restore_position {
@@ -3283,7 +3353,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let zen = s.zen;
     let format_doc = doc.clone();
     let format_shell = s.clone();
-    let markdown = move || path.with(|value| value.as_deref().is_some_and(is_markdown));
+    let markdown_doc = doc.clone();
+    let markdown = computed(move || markdown_doc.is_markdown());
     let column_shell = s.clone();
     let reading_width = computed(move || {
         column_shell
@@ -3294,7 +3365,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let paper_width = signal(px(0.0));
     let wide_paper = computed(move || paper_width.get().0 >= 740.0 && !zen.get());
     let right_inset = move || {
-        px(if markdown() && !zen.get() {
+        px(if markdown.get() && !zen.get() {
             mode_capsule_width(wide_paper.get()) + 24.0
         } else {
             14.0
@@ -3388,6 +3459,13 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let escape = shell.clone();
                 let focus_shell = rich_focus_shell.clone();
                 let focus_doc = rich_focus_doc.clone();
+                let editing_focus = focus_doc.editing_focus;
+                let pending_mode = focus_doc.pending_mode;
+                cleanup(move || {
+                    if editing_focus.get_untracked() == Some(true) {
+                        editing_focus.set(None);
+                    }
+                });
                 let blur_shell = focus_shell.clone();
                 let blur_doc = focus_doc.clone();
                 let focus: Rc<dyn Fn()> =
@@ -3436,9 +3514,12 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .element_ref(&body)
                                     .component_ref(&rich_reference)
                                     .editor(rich.session())
-                                    .application_shortcuts(
-                                        crate::native_menu::application_shortcuts(),
-                                    )
+                                    .application_shortcuts({
+                                        let mut strokes =
+                                            crate::native_menu::application_shortcuts();
+                                        strokes.push("mod+e".into());
+                                        strokes
+                                    })
                                     .classes(move || {
                                         crate::app::rich_classes_for_editor(
                                             wide_paper.get(),
@@ -3449,6 +3530,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .auto_focus(move || {
                                         settings_tab.get() != SettingsTab::Active
                                             && rich_focus.get() == second
+                                            && pending_mode.get().is_none()
                                     })
                                     .viewport_layer(table.layer(focus))
                                     .on_unhandled_escape(move |_: &()| {
@@ -3473,9 +3555,14 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let focus_shell = source_focus_shell.clone();
                 let focus_doc = source_focus_doc.clone();
                 let laid_out = focus_doc.source_editor_laid_out;
-                cleanup(move || laid_out.set(false));
-                let retiring_rich = focus_doc.pending_mode.get_untracked() == Some(false)
-                    && !untracked(|| focus_doc.is_markdown());
+                let editing_focus = focus_doc.editing_focus;
+                let pending_mode = focus_doc.pending_mode;
+                cleanup(move || {
+                    laid_out.set(false);
+                    if editing_focus.get_untracked() == Some(false) {
+                        editing_focus.set(None);
+                    }
+                });
                 let blur_shell = focus_shell.clone();
                 let blur_doc = focus_doc.clone();
                 let lines_shell = lines_shell.clone();
@@ -3521,14 +3608,14 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .auto_focus(move || {
                         // An automatic mode change transfers focus explicitly
                         // after verifying that the rich view still owned it.
-                        !retiring_rich
+                        pending_mode.get().is_none()
                             && settings_tab.get() != SettingsTab::Active
                             && source_focus.get() == second
                     })
                     .on_focus(move |_: &()| focus_shell.body_focused(&focus_doc, second, false))
                     .on_blur(move |_: &()| blur_shell.body_blurred(&blur_doc, second, false))
                     .language(move || {
-                        Some(SharedString::from(if markdown() {
+                        Some(SharedString::from(if markdown.get() {
                             "markdown"
                         } else {
                             "plaintext"
@@ -3599,7 +3686,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 .child(
                     text(move || match status_doc.pending_mode.get() {
                         Some(true) => "正在切换到富文本…".into(),
-                        Some(false) => "正在切换到源码…".into(),
+                        Some(false) => "正在切换到纯文本…".into(),
                         None => status_doc.gate.status.get(),
                     })
                     .number_of_lines(1)
@@ -3772,9 +3859,9 @@ fn mode_button(
                 icon_button(
                     if rich { FORMAT_ICON } else { SOURCE_ICON },
                     if rich {
-                        "返回所见即所得"
+                        "切换到富文本"
                     } else {
-                        "切换到源码"
+                        "切换到纯文本"
                     },
                     metric("modeWidth"),
                     15.0,
@@ -3807,9 +3894,9 @@ fn mode_button(
                 .accessibility_label(move || {
                     Some(SharedString::from(match (rich, name.displayed_rich()) {
                         (true, true) => "富文本模式",
-                        (true, false) => "返回所见即所得",
-                        (false, true) => "切换到源码",
-                        (false, false) => "源码模式",
+                        (true, false) => "切换到富文本",
+                        (false, true) => "切换到纯文本",
+                        (false, false) => "纯文本模式",
                     }))
                 })
                 .selected({
@@ -3824,13 +3911,12 @@ fn mode_button(
                 })
                 .on_press(move |_: &()| {
                     if doc.displayed_rich() != rich {
-                        shell.zen_exit.reset();
                         shell.second_active.set(second);
-                        shell.request_mode(doc.clone(), rich);
+                        shell.choose_editor_mode(doc.clone(), rich);
                     }
                 })
                 .child(when(labelled, move || {
-                    text(if rich { "富文本" } else { "源码" }).text_size(px(11.0))
+                    text(if rich { "富文本" } else { "纯文本" }).text_size(px(11.0))
                 }))
             }));
     }
@@ -3847,14 +3933,14 @@ fn mode_button(
         .h(px(metric("modeHeight")))
         .flex_shrink_0()
         .child(
-            icon_button(SOURCE_ICON, "切换到源码", metric("modeWidth"), 18.0)
+            icon_button(SOURCE_ICON, "切换到纯文本", metric("modeWidth"), 18.0)
                 .size_full()
                 .flex_row()
                 .gap(px(3.0))
                 .child(
                     text(move || {
                         if label.displayed_rich() {
-                            "源码"
+                            "纯文本"
                         } else {
                             "富文本"
                         }
@@ -3866,9 +3952,9 @@ fn mode_button(
                 })
                 .accessibility_label(move || {
                     Some(SharedString::from(if name.displayed_rich() {
-                        "切换到源码"
+                        "切换到纯文本"
                     } else {
-                        "返回所见即所得"
+                        "切换到富文本"
                     }))
                 })
                 .selected(move || !selected.displayed_rich())
@@ -3878,9 +3964,8 @@ fn mode_button(
                             && disabled.source.disk_len() > large_file::SOURCE_ONLY_BYTES)
                 })
                 .on_press(move |_: &()| {
-                    shell.zen_exit.reset();
                     shell.second_active.set(second);
-                    shell.request_mode(doc.clone(), !doc.displayed_rich());
+                    shell.choose_editor_mode(doc.clone(), !doc.displayed_rich());
                 }),
         )
 }
@@ -4736,6 +4821,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         narrow.set(width - categories - metric("rail") < metric("settingsStackBelow"));
     });
     let panels = s.clone();
+    let language = s.clone();
     let quick = s.clone();
     let status_shell = s.clone();
     let zen_footer = s.clone();
@@ -4949,6 +5035,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     )
             },
         ))
+        .child(language_picker::panel(language))
         .child(dynamic(move || {
             let mode = quick.panel.get();
             if !is_quick_panel(&mode) {
@@ -5091,13 +5178,14 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
 fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
     let document = shell.clone();
     let status = computed(move || workbench_status(&document));
+    let layout = shell.clone();
     view()
         .element_ref(&shell.goto_line.chrome_focus())
         .h(px(metric("status")))
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(move || px(if layout.compact_menu() { 4.0 } else { 8.0 }))
         .px(px(12.0))
         .bg(|| color("mica-statusbar"))
         .border_t(shell_border)
@@ -5133,17 +5221,6 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                 doc.source.cursor_feedback(None)
             };
             let (encoding, newline) = doc.source.file_status()?;
-            let language = if rich {
-                "Markdown · 富文本".to_owned()
-            } else {
-                doc.source_language().map_or_else(
-                    || "纯文本".to_owned(),
-                    |language| match language.badge {
-                        "MD" | "RS" => format!("{} · 源码", language.label),
-                        _ => language.label.to_owned(),
-                    },
-                )
-            };
             let mut fields = view()
                 .flex_row()
                 .items_center()
@@ -5157,6 +5234,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                 let activate = shell.clone();
                 let label_shell = shell.clone();
                 let label_doc = doc.clone();
+                let resize_doc = doc.clone();
                 if doc.source_wrap_limited() {
                     fields = fields.child(text(LARGE_SOURCE_NO_HIGHLIGHT).number_of_lines(1));
                     fields = fields.child(text(LARGE_SOURCE_NO_WRAP).number_of_lines(1));
@@ -5170,22 +5248,27 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                             text(move || format!("空格：{}", label_shell.tab_size(&label_doc)))
                                 .number_of_lines(1),
                         )
-                        .on_press(move |_: &()| activate.show_tab_size_menu(doc.clone(), anchor)),
+                        .on_press(move |_: &()| {
+                            activate.show_tab_size_menu(resize_doc.clone(), anchor)
+                        }),
                 );
             }
             let ending = line_endings::status_button(shell.clone(), newline);
+            let language = language_picker::status_button(shell.clone(), doc);
             if compact {
-                return Some(fields.flex_shrink_0().child(ending).into_element());
+                return Some(
+                    fields
+                        .flex_shrink_0()
+                        .child(ending)
+                        .child(language)
+                        .into_element(),
+                );
             }
             Some(
                 fields
                     .child(text(encoding).number_of_lines(1))
                     .child(ending)
-                    .child(
-                        text(language)
-                            .number_of_lines(1)
-                            .text_color(|| color("iris")),
-                    )
+                    .child(language)
                     .into_element(),
             )
         }))

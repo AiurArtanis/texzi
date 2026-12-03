@@ -582,16 +582,16 @@
       "id": "markdown.defaultView",
       "category": "Markdown",
       "name": "Markdown默认编辑方式",
-      "description": "新打开的Markdown默认采用可直接编辑的排版视图；源码按钮>_切换当前区域。已恢复区域沿用原模式。",
+      "description": "选择新打开的 Markdown 默认视图。活动 Markdown 正文可用 Ctrl+E 切换富文本和纯文本；恢复的视图沿用上次模式。",
       "type": "enum",
       "options": [
         {
           "value": "wysiwyg",
-          "label": "Markdown编辑"
+          "label": "富文本"
         },
         {
           "value": "source",
-          "label": "源码"
+          "label": "纯文本"
         }
       ],
       "default": "wysiwyg",
