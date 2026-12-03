@@ -70,7 +70,7 @@ impl RichOwner {
     ) -> Result<Rc<Self>, String> {
         if std::env::var_os("TEXZI_T05_FAIL_PREPARE").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
-            return Err("测试故障：富文本投影准备失败，已保留源码视图".into());
+            return Err("测试故障：富文本投影准备失败，已保留纯文本视图".into());
         }
         let id = NEXT
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
@@ -203,7 +203,7 @@ impl RichOwner {
         let previous = self.session.state();
         let projected = Projection::parse(previous.schema(), current.rope.to_string())?;
         let selection = mode_selection(&projected, &current.selections)
-            .ok_or("更新后的正文位置不能映射，原文仍可从源码访问")?;
+            .ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
         let next = EditorState::create(
             EditorStateConfig::new(previous.schema().clone())
                 .doc(projected.doc.clone())
@@ -277,9 +277,9 @@ impl RichOwner {
         let p = self.projection.borrow();
         let selection = state.selection();
         let a = selection_source_point(&p, selection.anchor(), selection.empty())
-            .ok_or("该段初始位置暂不能映射，请继续在源码编辑")?;
+            .ok_or("该段初始位置暂不能映射，请在纯文本视图继续编辑")?;
         let h = selection_source_point(&p, selection.head(), selection.empty())
-            .ok_or("该段初始位置暂不能映射，请继续在源码编辑")?;
+            .ok_or("该段初始位置暂不能映射，请在纯文本视图继续编辑")?;
         let selected = self.native.select(
             current.revision,
             current.view_epoch,
@@ -296,7 +296,7 @@ impl RichOwner {
         if current.revision != self.revision.get_untracked()
             || current.view_epoch != self.epoch.get()
         {
-            return Err("富文本视图版本已过期，请切回源码后重新打开富文本".into());
+            return Err("富文本视图版本已过期，请切换到纯文本，再重新打开富文本".into());
         }
         let old = session.state();
         self.projection.borrow().inherit_replacement_link(&mut tr)?;
@@ -304,7 +304,7 @@ impl RichOwner {
         let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         let p = self.projection.borrow();
         if old.doc() != &p.doc {
-            return Err("富文本视图已过期，请切回源码后重新打开富文本".into());
+            return Err("富文本视图已过期，请切换到纯文本，再重新打开富文本".into());
         }
         if !p.verified_resource_transaction(next.doc(), &applied)? {
             protect_raw_blocks(&p, &applied)?;
@@ -317,7 +317,7 @@ impl RichOwner {
         let mut refresh_mapped_cursor = false;
         if !edits.is_empty() {
             if !selection_matches(&p, &old, &current.selections) {
-                return Err("当前选区尚未同步到原文，请切到源码编辑；原文未变".into());
+                return Err("当前选区尚未同步到原文，请切换到纯文本后编辑；原文未变".into());
             }
             let mut projected = if let Some(verified) = verified_projection {
                 verified
@@ -329,16 +329,16 @@ impl RichOwner {
                 Projection::parse(next.schema(), raw)?
             };
             if &projected.doc != next.doc() {
-                return Err("该富文本操作不能保真往返；请在源码中编辑此结构".into());
+                return Err("该富文本操作不能保真往返；请在纯文本视图编辑此结构".into());
             }
             projected.carry_generated_spaces(&p, &edits);
             let input_caret = edited_caret(&projected, &next, &edits);
             let mut a = input_caret
                 .or_else(|| projected.source_position(next.selection().anchor()))
-                .ok_or("选区起点暂不能保真映射，请切到源码编辑此范围")?;
+                .ok_or("选区起点暂不能保真映射，请切换到纯文本后编辑此范围")?;
             let mut h = input_caret
                 .or_else(|| projected.source_position(next.selection().head()))
-                .ok_or("选区终点暂不能保真映射，请切到源码编辑此范围")?;
+                .ok_or("选区终点暂不能保真映射，请切换到纯文本后编辑此范围")?;
             let kind = if applied.iter().any(|t| t.get_meta("composition").is_some()) {
                 ExternalEditKind::ImeCommit
             } else if applied
@@ -495,7 +495,7 @@ impl RichOwner {
         };
         if !selection_matches(&p, &state, &current.selections) {
             self.status
-                .set("当前选区尚未同步到原文，请切到源码撤销或重做".into());
+                .set("当前选区尚未同步到原文，请切换到纯文本后撤销或重做".into());
             return;
         }
         drop(p);
@@ -542,7 +542,7 @@ impl RichOwner {
                         match selection {
                             Ok(()) => self.status.set(String::new()),
                             Err(error) => self.status.set(format!(
-                                "撤销/重做已完成；无法恢复视图位置，请在源码中继续编辑：{error}"
+                                "撤销/重做已完成；无法恢复视图位置，请在纯文本视图继续编辑：{error}"
                             )),
                         }
                     }
@@ -1092,7 +1092,7 @@ impl ModeGate {
             });
             cell.map(|saved| TextSelection::create(state.doc(), saved.rich_cell, None))
                 .or_else(|| mode_selection(&projection, &origin.selections))
-                .ok_or("当前源码位置不能映射到正文，已保留源码模式")?
+                .ok_or("当前源码位置不能映射到正文，已保留纯文本视图")?
         };
         let selection = (destination.anchor(), destination.head());
         let mut tr = state.tr();
@@ -1246,7 +1246,7 @@ impl ModeGate {
         *self.implicit_table_roundtrip.borrow_mut() = hint;
         self.rich_mode.set(false);
         self.status.set(if invalidated {
-            "原多选已因正文或光标变化失效，已按当前选区返回源码".into()
+            "原多选已因正文或光标变化失效，已按当前选区返回纯文本视图".into()
         } else {
             String::new()
         });
@@ -3142,7 +3142,7 @@ mod tests {
             input();
             assert_eq!(
                 owner.status.get(),
-                "当前选区尚未同步到原文，请切到源码编辑；原文未变",
+                "当前选区尚未同步到原文，请切换到纯文本后编辑；原文未变",
             );
             assert_eq!(audit(&source), acknowledged_source);
             assert_eq!(audit(&rich), acknowledged_rich);

@@ -709,7 +709,7 @@ impl Projection {
                 && before.contains('\n')
                 && (before[old.clone()].contains('\n') || text[new.clone()].contains('\n'))
             {
-                return Err("该多行块的换行暂不能保真修改，请切到源码编辑；原文未变".into());
+                return Err("该多行块的换行暂不能保真修改，请切换到纯文本后编辑；原文未变".into());
             }
             edits.push((
                 range.start + old.start..range.start + old.end,
@@ -978,7 +978,7 @@ impl Projection {
                 || new_end - first != 1
                 || next.child(first).ty().name() != "codeBlock"
             {
-                return Err("该操作跨越未知语法；请切换源码编辑此范围".into());
+                return Err("该操作跨越未知语法；请切换到纯文本后编辑此范围".into());
             }
             return Ok(Some((
                 self.blocks[first].source.clone(),
@@ -1036,7 +1036,7 @@ impl Projection {
             .chars()
             .any(|c| c == '\\' || c == '&')
         {
-            return Err("此块的转义或实体暂不能保真改写，请切到源码编辑；原文未变".into());
+            return Err("此块的转义或实体暂不能保真改写，请切换到纯文本后编辑；原文未变".into());
         }
         let mut pieces = Vec::new();
         for i in first..new_end {
