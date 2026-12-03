@@ -43,6 +43,8 @@ The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23
 - The recovery confirmation paints both filtered images from its one frozen capture before applying the common scrim. Its rounded card layers a translucent Direct2D gradient, a clipped three-color ribbon, an inset highlight, and two cached Gaussian shadows. The card selects its opaque face and stronger border when capture or the tint brush is unavailable. High contrast uses the system palette.
 - The document save picker offers Markdown, plain text and all files in a fixed order. `file_requests/save_types.rs` sets the initial type and an empty default extension before showing the dialog. The Shell follows concrete types and restores the original empty default for All Files. The STA event sink updates a matching app suggestion when the type changes. `GetResult` remains the source of the destination path and the native overwrite prompt retains its default behavior.
 - The workbench-close confirmation uses the same window-bound recovery card with a separate keep-drafts action. Continue remains the initial and Escape action. UI Automation exposes keep-drafts under the owning window with its own action ID.
+- Rich-text paste reads the registered Windows HTML Format into the existing paste event. It copies only its selected UTF-8 fragment (8 MiB maximum, 64 KiB header), checks the clipboard sequence, and retains the original text fallback, image and file priority. The reader also accepts this backend's own multi-format clipboard writes, including internal ProseMirror slices.
+- The Markdown image-paste adapter can validate local raster bytes with the existing first-frame decoder. It requests a 32-pixel preview and accepts at most 32 megapixels, without opening files, contacting a URL, or accessing the live clipboard.
 
 - Windows retains a consumed one-shot key's physical hold across focus and
   keymap changes. A repeat from the same key cannot invoke the newly focused
@@ -51,3 +53,5 @@ The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23
   unsaved RichEdit text to verify hold, release, and normal undo.
 
 The native scheduling regression is `app_window::tests::a_nested_workbench_paint_wakes_the_window_after_the_active_frame`. To run it on Windows, copy `examples/gallery/fonts/Pacifico-Regular.ttf` from the pinned NSH source to the same path in an isolated texzi checkout. Two upstream unit tests embed that gallery asset when compiling the platform test binary. Run `cargo test --locked -p nsh-platform-windows --lib app_window::tests::a_nested_workbench_paint_wakes_the_window_after_the_active_frame -- --exact --test-threads=1`.
+
+A native bitmap and HTML can be advertised together. Read the HTML for the same clipboard sequence as the other formats on paste, keeping file-manager paths on their own route.

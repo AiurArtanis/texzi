@@ -1,5 +1,27 @@
 //! UI-thread dispatcher: rich states are projections, never a second history.
+mod block_actions;
+mod cell_history;
+pub(crate) use block_actions::RichBlockAction;
+mod copy_markdown;
+pub(crate) use copy_markdown::ID as COPY_MARKDOWN;
+mod equations;
 mod find;
+#[cfg(all(test, windows))]
+pub(crate) use equations::tests::action as test_equation_action;
+pub(crate) use equations::{EquationEditor, EquationToken};
+mod footnotes;
+#[cfg(all(test, windows))]
+pub(crate) use footnotes::activate_test_reference;
+mod paragraph_drop;
+#[cfg(windows)]
+mod pasted_images;
+mod quiet_clipboard;
+mod quiet_edit;
+pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_quiet_tasks};
+mod quiet_move;
+mod wiki;
+pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiIndex, WikiLink};
+mod slash;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
     rich_links::{self, LinkTarget},
@@ -20,9 +42,14 @@ use nsh_base::{
     },
 };
 use nsh_core::prelude::*;
+#[cfg(all(test, windows))]
+pub(crate) use slash::tests::test_slash_action;
+pub(crate) use slash::verified_edits as slash_edits;
+pub(crate) use slash::{SlashItem, SlashKind, SlashMenu, SlashOutcome, SlashTarget};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    path::PathBuf,
     rc::{Rc, Weak},
     sync::{
         Arc,
@@ -34,8 +61,19 @@ thread_local! {static OWNERS:RefCell<HashMap<u64,Weak<RichOwner>>>=RefCell::new(
 static NEXT: AtomicU64 = AtomicU64::new(1);
 pub struct RichOwner {
     id: u64,
+    pdf_document_path: Cell<Option<Signal<Option<std::path::PathBuf>>>>,
+    equation: Signal<Option<equations::Form>>,
+    equation_serial: Cell<u64>,
+    pending_equation: Cell<Option<(u64, usize)>>,
+    equation_prefix: Cell<Option<(u64, usize)>>,
+    auto_cjk_spacing: Cell<bool>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
+    cell_history: RefCell<HashMap<texzi_document::StateToken, (usize, usize)>>,
+    note_history: RefCell<HashMap<texzi_document::StateToken, Vec<usize>>>,
+    slash: Signal<Option<SlashMenu>>,
+    slash_serial: Cell<u64>,
+    wiki: wiki::WikiState,
     revision: Signal<u64>,
     epoch: Cell<u64>,
     session: EditorSession,
@@ -55,7 +93,15 @@ fn owner(id: u64) -> Option<Rc<RichOwner>> {
 }
 impl RichOwner {
     pub fn new(native: Rc<NativeView>, status: Signal<String>) -> Result<Rc<Self>, String> {
+        Self::with_images(native, status, Arc::default())
+    }
+    fn with_images(
+        native: Rc<NativeView>,
+        status: Signal<String>,
+        images: Arc<crate::rich_projection::wiki_images::Scope>,
+    ) -> Result<Rc<Self>, String> {
         let m = manager();
+        crate::rich_projection::wiki_images::bind(m.schema(), images);
         let s = native.snapshot()?;
         let p = Projection::parse(m.schema(), s.rope.to_string())?;
         Self::from_projection(native, status, s, m, p)
@@ -134,6 +180,12 @@ impl RichOwner {
                 ("Mod-Shift-z".into(), redo),
             ]),
         ];
+        plugins.insert(0, slash::plugin(id));
+        plugins.insert(0, equations::plugin(id));
+        plugins.push(footnotes::plugin(id));
+        plugins.push(wiki::plugin(id));
+        plugins.push(quiet_edit::plugin(id));
+        plugins.push(quiet_clipboard::plugin(id));
         plugins.extend(m.plugins_for_external_history());
         plugins.push(crate::code_highlight::plugin());
         let mut config = EditorStateConfig::new(m.schema().clone())
@@ -146,8 +198,19 @@ impl RichOwner {
         let session = EditorSession::new(state, NodeViews::new());
         let this = Rc::new(Self {
             id,
+            pdf_document_path: Cell::new(None),
+            equation: signal(None),
+            equation_serial: Cell::new(0),
+            pending_equation: Cell::new(None),
+            equation_prefix: Cell::new(None),
+            auto_cjk_spacing: Cell::new(false),
             native,
             projection: RefCell::new(p),
+            cell_history: Default::default(),
+            note_history: Default::default(),
+            slash: signal(None),
+            slash_serial: Cell::new(0),
+            wiki: wiki::WikiState::new(),
             revision: signal(s.revision),
             epoch: Cell::new(s.view_epoch),
             session: session.clone(),
@@ -192,20 +255,34 @@ impl RichOwner {
     /// Other logical views publish through the same Store. Refresh the derived
     /// tree only, keeping the one body/history and the mapped view selection.
     fn refresh_external(&self) -> Result<(), String> {
+        self.refresh_projection(false)
+    }
+    fn refresh_projection(&self, changed_image_base: bool) -> Result<(), String> {
         let current = self.native.snapshot()?;
-        if current.revision == self.revision.get_untracked()
+        if !changed_image_base
+            && current.revision == self.revision.get_untracked()
             && current.view_epoch == self.epoch.get()
         {
             return Ok(());
         }
-        if self.keep_projection(&current) {
+        self.reset_slash();
+        if !changed_image_base && self.keep_projection(&current) {
             return Ok(());
         }
         let previous = self.session.state();
-        let mut projected = Projection::parse(previous.schema(), current.rope.to_string())?;
+        let mut projected = Projection::parse_with_literal_notes(
+            previous.schema(),
+            current.rope.to_string(),
+            self.history_literal_notes(),
+        )?;
         projected.generated_spaces = self.native.generated_heading_spaces(current.revision);
-        let selection = mode_selection(&projected, &current.selections)
-            .ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
+        let selection = crate::rich_projection::table_alignment::restore(
+            &projected,
+            previous.selection(),
+            &current.selections,
+        )
+        .or_else(|| mode_selection(&projected, &current.selections))
+        .ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
         let next = EditorState::create(
             EditorStateConfig::new(previous.schema().clone())
                 .doc(projected.doc.clone())
@@ -244,8 +321,19 @@ impl RichOwner {
         self.session.clone()
     }
 
-    fn link_address<'a>(&self, target: &'a LinkTarget) -> Result<&'a str, String> {
-        target.validated_url().map_err(|error| error.to_string())
+    fn link_address<'a>(
+        &self,
+        target: &'a LinkTarget,
+    ) -> Result<rich_links::LinkAddress<'a>, String> {
+        let address = target.address().map_err(|error| error.to_string())?;
+        if matches!(address, rich_links::LinkAddress::Pdf(_)) && self.pdf_source().is_none() {
+            return Err("请先保存当前文档，再打开相对 PDF。".into());
+        }
+        Ok(address)
+    }
+
+    fn pdf_source(&self) -> Option<std::path::PathBuf> {
+        self.pdf_document_path.get()?.get_untracked()
     }
 
     fn link_from_source(&self, doc: &Node, pos: usize, target: LinkTarget) -> Option<LinkTarget> {
@@ -259,10 +347,46 @@ impl RichOwner {
         if self.native.is_composing() || self.session.composing() {
             return Err("请先完成或取消中文组合".into());
         }
-        let address = self.link_address(target)?;
-        let answer = nsh_core::element::open_url(address);
         let id = self.id;
         let previous = self.status.get_untracked();
+        let url = match self.link_address(target)? {
+            rich_links::LinkAddress::Web(url) => url,
+            rich_links::LinkAddress::Pdf(name) => {
+                let snapshot = self.native.snapshot()?;
+                if snapshot.revision != self.revision.get_untracked()
+                    || snapshot.view_epoch != self.epoch.get()
+                {
+                    return Err("链接所在文档或选区已经变化。".into());
+                }
+                let source = self.pdf_source();
+                let path = crate::rich_projection::markdown_wiki::resolve_relative_pdf(
+                    source.as_deref(),
+                    &name,
+                )
+                .map_err(|error| {
+                    match error {
+                        WikiError::FileUnavailable => "无法读取目标 PDF 文件。",
+                        WikiError::UnsavedDocument => "请先保存当前文档，再打开相对 PDF。",
+                        WikiError::UnsupportedTarget => "仅支持本文档文件夹内的普通本地 PDF 文件。",
+                    }
+                    .to_owned()
+                })?;
+                let answer = nsh_core::element::open_path(path);
+                let revision = snapshot.revision;
+                spawn(async move {
+                    if answer.await.is_err()
+                        && let Some(owner) = owner(id)
+                        && owner.status.get_untracked() == previous
+                        && owner.revision.get_untracked() == revision
+                        && owner.pdf_source() == source
+                    {
+                        owner.status.set("系统无法打开此 PDF 文件。".into());
+                    }
+                });
+                return Ok(());
+            }
+        };
+        let answer = nsh_core::element::open_url(url);
         spawn(async move {
             if !answer.await
                 && let Some(owner) = owner(id)
@@ -283,18 +407,13 @@ impl RichOwner {
         let state = self.session.state();
         let p = self.projection.borrow();
         let selection = state.selection();
-        let a = selection_source_point(&p, selection.anchor(), selection.empty())
-            .ok_or("该段初始位置暂不能映射，请在纯文本视图继续编辑")?;
-        let h = selection_source_point(&p, selection.head(), selection.empty())
-            .ok_or("该段初始位置暂不能映射，请在纯文本视图继续编辑")?;
-        let selected = self.native.select(
-            current.revision,
-            current.view_epoch,
-            ExternalSelections {
-                primary: 0,
-                ranges: vec![(a, h)],
-            },
-        )?;
+        let ranges = source_selection(&p, selection, |pos| {
+            selection_source_point(&p, pos, selection.empty())
+        })
+        .ok_or("该段初始位置暂不能映射，请在纯文本视图继续编辑")?;
+        let selected = self
+            .native
+            .select(current.revision, current.view_epoch, ranges)?;
         self.epoch.set(selected.view_epoch);
         Ok(())
     }
@@ -306,9 +425,25 @@ impl RichOwner {
             return Err("富文本视图版本已过期，请切换到纯文本，再重新打开富文本".into());
         }
         let old = session.state();
+        if let Some(conversion) = equations::typed::on_leave(self, &old, &tr) {
+            tr = conversion;
+        }
+        let arm = tr
+            .get_meta(equations::typed::ARM)
+            .and_then(|v| usize::try_from(v.as_u64()?).ok());
+        let prefix = tr
+            .get_meta(equations::typed::PREFIX)
+            .and_then(|v| usize::try_from(v.as_u64()?).ok());
+        let finish = tr.get_meta(equations::typed::FINISH).is_some();
         self.projection.borrow().inherit_replacement_link(&mut tr)?;
         let rule_input = tr.get_meta("inputRule$").cloned();
+        let empty_exit = tr
+            .get_meta("texziQuietEmptyExit")
+            .and_then(|v| usize::try_from(v.as_u64()?).ok());
         let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
+        if self.commit_paragraph_drop(&current, &old, &next, &applied)? {
+            return Ok(());
+        }
         let p = self.projection.borrow();
         if old.doc() != &p.doc {
             return Err("富文本视图已过期，请切换到纯文本，再重新打开富文本".into());
@@ -316,10 +451,13 @@ impl RichOwner {
         if !p.verified_resource_transaction(next.doc(), &applied)? {
             protect_raw_blocks(&p, &applied)?;
         }
-        let (mut edits, verified_projection) = match rule_input
-            .as_ref()
-            .and_then(|_| p.input_marker_edits(next.doc()))
-        {
+        let (mut edits, verified_projection) = match empty_exit
+            .and_then(|i| p.empty_exit(next.doc(), i))
+            .or_else(|| {
+                rule_input
+                    .as_ref()
+                    .and_then(|meta| p.rule_edits(next.doc(), meta, false))
+            }) {
             Some((edits, verified)) => (edits, Some(verified)),
             None => p.transaction_edits_with_projection(next.doc(), &applied)?,
         };
@@ -338,19 +476,17 @@ impl RichOwner {
                 for (range, text) in edits.iter().rev() {
                     raw.replace_range(range.clone(), text);
                 }
-                Projection::parse(next.schema(), raw)?
+                Projection::parse_live(next.doc(), raw)?
             };
             if &projected.doc != next.doc() {
                 return Err("该富文本操作不能保真往返；请在纯文本视图编辑此结构".into());
             }
             projected.carry_generated_spaces(&p, &edits);
             let input_caret = edited_caret(&projected, &next, &edits);
-            let mut a = input_caret
-                .or_else(|| projected.source_position(next.selection().anchor()))
-                .ok_or("选区起点暂不能保真映射，请切换到纯文本后编辑此范围")?;
-            let mut h = input_caret
-                .or_else(|| projected.source_position(next.selection().head()))
-                .ok_or("选区终点暂不能保真映射，请切换到纯文本后编辑此范围")?;
+            let mut after = source_selection(&projected, next.selection(), |pos| {
+                input_caret.or_else(|| projected.source_position(pos))
+            })
+            .ok_or("选区暂不能保真映射，请切换到纯文本后编辑此范围")?;
             let kind = if applied.iter().any(|t| t.get_meta("composition").is_some()) {
                 ExternalEditKind::ImeCommit
             } else if applied
@@ -365,6 +501,7 @@ impl RichOwner {
             // Publish the typed spelling first so one Undo of the conversion
             // restores it (including the trigger space), using the same Store.
             // Validate both source projections before the first mutation.
+            let previous_cells = self.selected_cells_checkpoint(old.selection());
             let mut typed_fallback = None;
             if let Some(meta) =
                 rule_input.filter(|m| m["text"].as_str().is_some_and(|t| !t.is_empty()))
@@ -388,10 +525,11 @@ impl RichOwner {
                     for (range, text) in input_edits.iter().rev() {
                         typed_raw.replace_range(range.clone(), text);
                     }
-                    let mut typed_projection = Projection::parse(next.schema(), typed_raw)?;
+                    let mut typed_projection =
+                        Projection::parse_live(typed_state.doc(), typed_raw)?;
                     typed_projection.carry_generated_spaces(&p, &input_edits);
                     let (format_edits, mut final_projection) =
-                        match typed_projection.input_marker_edits(next.doc()) {
+                        match typed_projection.rule_edits(next.doc(), &meta, true) {
                             Some(verified) => verified,
                             None => {
                                 let (range, text) = typed_projection
@@ -401,7 +539,7 @@ impl RichOwner {
                                 final_raw.replace_range(range.clone(), &text);
                                 (
                                     vec![(range, text)],
-                                    Projection::parse(next.schema(), final_raw)?,
+                                    Projection::parse_live(next.doc(), final_raw)?,
                                 )
                             }
                         };
@@ -414,15 +552,19 @@ impl RichOwner {
                     let typed_h = typed_projection
                         .source_position(typed_state.selection().head())
                         .ok_or("输入位置不能映射")?;
-                    a = final_projection
+                    let a = final_projection
                         .source_position(next.selection().anchor())
                         .ok_or("格式位置不能映射")?;
-                    h = final_projection
+                    let h = final_projection
                         .source_position(next.selection().head())
                         .ok_or("格式位置不能映射")?;
                     if current.revision > u64::MAX - 2 || current.view_epoch > u64::MAX - 2 {
                         return Err("输入版本计数耗尽".into());
                     }
+                    after = ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(a, h)],
+                    };
                     let accepted = self.native.edit(
                         current.revision,
                         current.view_epoch,
@@ -434,6 +576,7 @@ impl RichOwner {
                         ExternalEditKind::Typing,
                     )?;
                     current = accepted.snapshot;
+                    self.record_literal_notes(&typed_projection.literal_footnotes);
                     self.native.record_heading_spaces(
                         current.revision,
                         &typed_projection.generated_spaces,
@@ -451,16 +594,18 @@ impl RichOwner {
                     typed_fallback = Some((typed_state, typed_applied, typed_projection));
                 }
             }
-            let update_result = self.native.edit(
-                current.revision,
-                current.view_epoch,
-                edits,
-                ExternalSelections {
-                    primary: 0,
-                    ranges: vec![(a, h)],
-                },
-                kind,
-            );
+            let update_result = if let Some(id) = self.field_session(&applied) {
+                self.native.edit_scoped(
+                    current.revision,
+                    current.view_epoch,
+                    edits,
+                    after,
+                    texzi_document::InputKind::ObjectField(id),
+                )
+            } else {
+                self.native
+                    .edit(current.revision, current.view_epoch, edits, after, kind)
+            };
             let update = match update_result {
                 Ok(update) => update,
                 Err(error) => {
@@ -476,6 +621,10 @@ impl RichOwner {
                     return Err(error);
                 }
             };
+            if let Some((token, cells)) = previous_cells {
+                self.record_selected_cells(token, cells);
+            }
+            self.record_literal_notes(&projected.literal_footnotes);
             self.native
                 .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
             self.epoch.set(update.snapshot.view_epoch);
@@ -485,18 +634,13 @@ impl RichOwner {
             self.native.notify();
         } else if !selection_matches(&p, &next, &current.selections) {
             let selection = next.selection();
-            let a = selection_source_point(&p, selection.anchor(), selection.empty())
-                .ok_or("选区起点暂不能保真映射，已保留原选区")?;
-            let h = selection_source_point(&p, selection.head(), selection.empty())
-                .ok_or("选区终点暂不能保真映射，已保留原选区")?;
-            let selected = self.native.select(
-                current.revision,
-                current.view_epoch,
-                ExternalSelections {
-                    primary: 0,
-                    ranges: vec![(a, h)],
-                },
-            )?;
+            let ranges = source_selection(&p, selection, |pos| {
+                selection_source_point(&p, pos, selection.empty())
+            })
+            .ok_or("选区暂不能保真映射，已保留原选区")?;
+            let selected = self
+                .native
+                .select(current.revision, current.view_epoch, ranges)?;
             self.epoch.set(selected.view_epoch);
         } else {
             // A rich boundary can change without moving the mapped source
@@ -504,13 +648,33 @@ impl RichOwner {
             refresh_mapped_cursor = old.selection() != next.selection();
         }
         session.commit(next, &applied);
+        if let Some(start) = prefix {
+            self.equation_prefix
+                .set(Some((self.revision.get_untracked(), start)));
+        } else if applied.iter().any(|t| t.doc_changed()) {
+            self.equation_prefix.set(None);
+        }
+        if let Some(at) = arm {
+            self.pending_equation
+                .set(Some((self.revision.get_untracked(), at)));
+        } else if applied.iter().any(|t| t.doc_changed()) {
+            self.pending_equation.set(None);
+        }
+        self.update_slash(session, &applied);
         if refresh_mapped_cursor {
             self.native.notify_cursor_selection();
         }
         self.status.set(String::new());
+        if finish
+            && let Some(at) = arm
+            && let Some(tr) = equations::typed::finish(self, &session.state(), at)
+        {
+            return self.dispatch(session, tr);
+        }
         Ok(())
     }
     fn history(&self, undo: bool) {
+        self.reset_slash();
         let state = self.session.state();
         let p = self.projection.borrow();
         let current = match self.native.snapshot() {
@@ -538,20 +702,29 @@ impl RichOwner {
                     return;
                 }
                 let state = self.session.state();
-                match Projection::parse(state.schema(), u.snapshot.rope.to_string()).and_then(
-                    |mut p| {
-                        p.generated_spaces =
-                            self.native.generated_heading_spaces(u.snapshot.revision);
-                        let mut config = EditorStateConfig::new(state.schema().clone())
-                            .doc(p.doc.clone())
-                            .plugins(state.plugins().to_vec());
-                        if let Some(selection) = restored_selection(&p, &u.snapshot.selections) {
-                            config = config.selection(selection);
-                        }
-                        let new = EditorState::create(config).map_err(|e| e.to_string())?;
-                        Ok((p, new))
-                    },
-                ) {
+                match Projection::parse_with_literal_notes(
+                    state.schema(),
+                    u.snapshot.rope.to_string(),
+                    self.history_literal_notes(),
+                )
+                .and_then(|mut p| {
+                    p.generated_spaces = self.native.generated_heading_spaces(u.snapshot.revision);
+                    let mut config = EditorStateConfig::new(state.schema().clone())
+                        .doc(p.doc.clone())
+                        .plugins(state.plugins().to_vec());
+                    if let Some(selection) = crate::rich_projection::table_alignment::restore(
+                        &p,
+                        state.selection(),
+                        &u.snapshot.selections,
+                    )
+                    .or_else(|| self.history_cells(&p, &u.snapshot.selections))
+                    .or_else(|| restored_selection(&p, &u.snapshot.selections))
+                    {
+                        config = config.selection(selection);
+                    }
+                    let new = EditorState::create(config).map_err(|e| e.to_string())?;
+                    Ok((p, new))
+                }) {
                     Ok((p, new)) => {
                         self.epoch.set(u.snapshot.view_epoch);
                         *self.projection.borrow_mut() = p;
@@ -667,7 +840,45 @@ fn edited_caret(
     let at = range.start.checked_add(text.len())?;
     (p.rich_position(at) == Some(state.selection().head())).then_some(at)
 }
+// Whole-block NodeSelection owns the authored extent, including delimiters.
+fn block_node_range(p: &Projection, selection: &Selection) -> Option<ExternalSelections> {
+    let selected = selection.as_node()?.node();
+    let at = selection.resolved_from();
+    let path: Vec<_> = (0..at.depth).map(|d| at.index(d)).collect();
+    let i = at.index(at.depth);
+    let range = if path.is_empty() {
+        let b = p.blocks.get(i)?;
+        if b.node != *selected
+            || !matches!(
+                selected.ty().name(),
+                "paragraph" | "heading" | "blockquote" | "codeBlock" | "horizontalRule" | "table"
+            )
+        {
+            return None;
+        }
+        p.handle_root_span(i)?
+    } else {
+        p.handle_sibling_spans(&path)?.get(i)?.clone()
+    };
+    (!range.is_empty()).then(|| ExternalSelections {
+        primary: 0,
+        ranges: vec![(range.start, range.end)],
+    })
+}
+
 fn selection_matches(p: &Projection, state: &EditorState, s: &ExternalSelections) -> bool {
+    if let Some(exact) = block_node_range(p, state.selection()) {
+        return &exact == s;
+    }
+    if state
+        .selection()
+        .as_custom::<nsh_base::rich_editor::tables::CellSelection>()
+        .is_some()
+    {
+        return crate::rich_projection::table_alignment::source_selection(p, state.selection())
+            .as_ref()
+            == Some(s);
+    }
     let [(a, h)] = s.ranges.as_slice() else {
         return false;
     };
@@ -681,6 +892,26 @@ fn selection_matches(p: &Projection, state: &EditorState, s: &ExternalSelections
             || p.rich_position(byte) == Some(pos)
     };
     s.primary == 0 && exact(*a, state.selection().anchor()) && exact(*h, state.selection().head())
+}
+
+pub(crate) fn source_selection(
+    p: &Projection,
+    selection: &Selection,
+    point: impl Fn(usize) -> Option<usize>,
+) -> Option<ExternalSelections> {
+    if let Some(exact) = block_node_range(p, selection) {
+        return Some(exact);
+    }
+    if selection
+        .as_custom::<nsh_base::rich_editor::tables::CellSelection>()
+        .is_some()
+    {
+        return crate::rich_projection::table_alignment::source_selection(p, selection);
+    }
+    Some(ExternalSelections {
+        primary: 0,
+        ranges: vec![(point(selection.anchor())?, point(selection.head())?)],
+    })
 }
 
 fn selection_source_point(p: &Projection, pos: usize, collapsed: bool) -> Option<usize> {
@@ -810,6 +1041,9 @@ struct ImplicitTableRoundtrip {
 }
 
 pub struct ModeGate {
+    wiki_images: RefCell<Arc<crate::rich_projection::wiki_images::Scope>>,
+    auto_cjk_spacing: Cell<bool>,
+    pdf_document_path: Cell<Option<Signal<Option<std::path::PathBuf>>>>,
     source: Rc<NativeView>,
     rich: Rc<NativeView>,
     active: RefCell<Option<Rc<RichOwner>>>,
@@ -819,6 +1053,40 @@ pub struct ModeGate {
     pub status: Signal<String>,
 }
 impl ModeGate {
+    pub(crate) fn bind_pdf_document_path(&self, path: Signal<Option<std::path::PathBuf>>) {
+        self.pdf_document_path.set(Some(path));
+        if let Some(owner) = self.active.borrow().as_ref() {
+            owner.pdf_document_path.set(Some(path));
+        }
+    }
+
+    pub(crate) fn set_auto_cjk_spacing(&self, enabled: bool) {
+        self.auto_cjk_spacing.set(enabled);
+        if let Some(owner) = self.active.borrow().as_ref() {
+            owner.auto_cjk_spacing.set(enabled);
+        }
+    }
+
+    pub(crate) fn owns_source_view(&self, source: &NativeView) -> bool {
+        std::ptr::eq(self.source.as_ref(), source)
+    }
+
+    pub(crate) fn can_move_quiet_blocks(&self, down: bool) -> bool {
+        self.active
+            .borrow()
+            .as_ref()
+            .is_some_and(|owner| owner.can_move_quiet_blocks(down))
+    }
+
+    pub(crate) fn move_quiet_blocks(&self, down: bool) -> Result<bool, String> {
+        let owner = self
+            .active
+            .borrow()
+            .clone()
+            .ok_or("当前编辑组没有可移动的富文本块")?;
+        owner.move_quiet_blocks(down)
+    }
+
     pub(crate) fn bind_history_pane(
         self: &Rc<Self>,
         shell: Owner,
@@ -838,6 +1106,9 @@ impl ModeGate {
     }
     pub fn new(source: Rc<NativeView>, rich: Rc<NativeView>) -> Rc<Self> {
         Rc::new(Self {
+            wiki_images: RefCell::default(),
+            pdf_document_path: Cell::new(None),
+            auto_cjk_spacing: Cell::new(false),
             source,
             rich,
             active: RefCell::new(None),
@@ -846,6 +1117,42 @@ impl ModeGate {
             rich_mode: signal(false),
             status: signal(String::new()),
         })
+    }
+    pub(crate) fn new_with_document_path(
+        source: Rc<NativeView>,
+        rich: Rc<NativeView>,
+        path: Signal<Option<PathBuf>>,
+    ) -> Rc<Self> {
+        use crate::rich_projection::wiki_images::{Scope, bind};
+        let gate = Self::new(source, rich);
+        gate.bind_pdf_document_path(path);
+        *gate.wiki_images.borrow_mut() = Arc::new(Scope::for_document(path.get_untracked()));
+        let weak = Rc::downgrade(&gate);
+        effect(move || {
+            let prepared = Scope::for_document(path.get());
+            let Some(g) = weak.upgrade() else { return };
+            if g.wiki_images.borrow().document() != prepared.document() {
+                *g.wiki_images.borrow_mut() = Arc::new(prepared);
+            }
+            if !g.rich_mode.get() || g.rich.is_composing() {
+                return;
+            }
+            let owner = g.active.borrow().clone();
+            if let Some(owner) = owner
+                && bind(
+                    owner.session.state().schema(),
+                    g.wiki_images.borrow().clone(),
+                )
+                && {
+                    let has_images = owner.projection.borrow().source.contains("![[");
+                    has_images
+                }
+                && let Err(error) = owner.refresh_projection(true)
+            {
+                owner.status.set(error);
+            }
+        });
+        gate
     }
     pub(crate) fn rich_cursor_status(&self) -> Option<String> {
         self.rich.cursor_status()
@@ -930,7 +1237,7 @@ impl ModeGate {
         let p = owner.projection.borrow();
         let at = p.doc.resolve(position).ok()?;
         let block = p.blocks.get(at.index(0))?;
-        if at.depth == 0 && block.opaque {
+        if at.depth == 0 && block.has_source_action() {
             Self::raw_action(owner, block)
         } else {
             None
@@ -1004,7 +1311,7 @@ impl ModeGate {
         let p = owner.projection.borrow();
         p.blocks
             .iter()
-            .filter(|block| block.opaque)
+            .filter(|block| block.has_source_action())
             .filter_map(|block| Self::raw_action(owner, block))
             .collect()
     }
@@ -1039,7 +1346,7 @@ impl ModeGate {
             .find_map(|block| {
                 let at = base;
                 base += block.node.node_size();
-                (block.opaque && block.source == action.source).then_some(at)
+                (block.has_source_action() && block.source == action.source).then_some(at)
             })
             .ok_or("该原样块入口已过期，请重新选择")?;
         drop(projection);
@@ -1076,7 +1383,7 @@ impl ModeGate {
                 .borrow()
                 .blocks
                 .iter()
-                .any(|block| block.opaque && block.source == action.source)
+                .any(|block| block.has_source_action() && block.source == action.source)
         {
             return Err("该原样块入口已过期，请使用更新后的“编辑源码”".into());
         }
@@ -1108,6 +1415,8 @@ impl ModeGate {
             return Ok(());
         }
         let next = prepare()?;
+        next.pdf_document_path.set(self.pdf_document_path.get());
+        next.auto_cjk_spacing.set(self.auto_cjk_spacing.get());
         let origin = self.source.snapshot()?;
         let state = next.session.state();
         let destination = {
@@ -1168,7 +1477,13 @@ impl ModeGate {
         Ok(())
     }
     pub fn to_rich(&self) {
-        if let Err(e) = self.prepare_and_switch(|| RichOwner::new(self.rich.clone(), self.status)) {
+        if let Err(e) = self.prepare_and_switch(|| {
+            RichOwner::with_images(
+                self.rich.clone(),
+                self.status,
+                self.wiki_images.borrow().clone(),
+            )
+        }) {
             self.status.set(e);
         }
     }
@@ -1183,8 +1498,11 @@ impl ModeGate {
             let snapshot = self.rich.snapshot()?;
             let revision = snapshot.revision;
             let rope = snapshot.rope;
+            let images = self.wiki_images.borrow().clone();
+            let expected_images = images.clone();
             let prepared = blocking(move || {
                 let manager = manager();
+                crate::rich_projection::wiki_images::bind(manager.schema(), images);
                 let projection = Projection::parse(manager.schema(), rope.to_string())?;
                 Ok::<_, String>((manager, projection))
             })
@@ -1195,7 +1513,9 @@ impl ModeGate {
             let (manager, projection) = prepared.map_err(|e| format!("富文本准备失败：{e}"))??;
             self.prepare_and_switch(|| {
                 let current = self.rich.snapshot()?;
-                if current.revision != revision {
+                if current.revision != revision
+                    || !Arc::ptr_eq(&expected_images, &self.wiki_images.borrow())
+                {
                     return Err("切换期间正文已修改，请重试。".into());
                 }
                 RichOwner::from_projection(
@@ -2527,9 +2847,7 @@ mod tests {
         run(|| {
             for block in [
                 "<custom>\r\nalpha\nbeta\r\n</custom>",
-                "$alpha + beta$",
-                "$$\r\nalpha + beta\n$$",
-                "text[^note]\r\n\r\n[^note]: alpha body",
+                "<table>\r\n<tr><td>alpha</td></tr>\n</table>",
                 "::: custom\r\nalpha\nbeta\r\n:::",
             ] {
                 let raw = format!("\u{feff}anchor\r\n\r\n{block}\n\nend\r\n");

@@ -6,7 +6,7 @@ use crate::{
 };
 use nsh_base::{
     editor::{ExternalDocument, ExternalEditKind, ExternalSelections},
-    rich_editor::state::{KeyEvent, TextSelection},
+    rich_editor::state::{KeyEvent, NodeSelection, TextSelection},
 };
 use nsh_core::prelude::*;
 use std::rc::Rc;
@@ -254,14 +254,29 @@ fn code_tab_at_adjacent_empty_fence_materializes_only_missing_body_separator() {
 #[test]
 fn code_controls_reject_literal_indented_language_unclosed_exit_ime_and_stale_draft() {
     run(|| {
-        for (raw, needle) in [("<custom>stay</custom>\n", "stay"), ("$x+y$\n", "x+y")] {
-            let (source, _, controls) = setup(raw, needle);
-            let before = audit(&source);
+        let rejects_code_controls = |source: &NativeView, controls: &CodeControls| {
+            let before = audit(source);
             assert!(controls.begin().is_err());
             assert!(controls.exit().is_err());
             assert!(controls.indent(false).is_err());
-            assert_eq!(audit(&source), before);
-        }
+            assert_eq!(audit(source), before);
+        };
+        let (source, _, controls) = setup("<custom>stay</custom>\n", "stay");
+        rejects_code_controls(&source, &controls);
+        let (source, gate, controls) = setup("lead $x+y$ after\n", "lead");
+        let session = gate.session();
+        let state = session.state();
+        let mut equation = None;
+        state.doc().descendants(&mut |node, at, _, _| {
+            if node.ty().name() == "quietEquation" {
+                assert!(equation.replace(at).is_none());
+            }
+            true
+        });
+        let mut selected = state.tr();
+        selected.set_selection(NodeSelection::create(state.doc(), equation.unwrap()));
+        session.dispatch(selected).unwrap();
+        rejects_code_controls(&source, &controls);
         let (source, _, controls) = setup("    alpha\r\n    beta\n", "alpha");
         let before = audit(&source);
         assert!(controls.begin().is_err());

@@ -1,0 +1,320 @@
+//! Read-only Markdown export. Use the same source coordinates that guard editing.
+use super::{Block, Projection, parse_options, table_structures};
+use markdown::mdast;
+use nsh_base::rich_editor::{
+    state::EditorState,
+    tables::{CellSelection, selected_rect},
+};
+use std::ops::Range;
+use texzi_document::Body;
+
+const UNMAPPED: &str = "此选区缺少精确的 Markdown 源范围，可切换到源码复制";
+
+#[cfg(all(test, windows))]
+mod node_tests;
+
+impl Projection {
+    pub(crate) fn markdown_copy(&self, state: &EditorState, body: &Body) -> Result<String, String> {
+        let selection = state.selection();
+        if state.doc() != &self.doc {
+            return Err(UNMAPPED.into());
+        }
+        if selection.as_custom::<CellSelection>().is_some() {
+            let rect = selected_rect(state).ok_or(UNMAPPED)?;
+            let block = self
+                .blocks
+                .get(selection.resolved_head().index(0))
+                .filter(|b| b.node == rect.table)
+                .ok_or(UNMAPPED)?;
+            return table_structures::copy_rectangle(block, &self.source, rect.rect, body);
+        }
+        if selection.empty() || selection.is_all() {
+            return body
+                .source_spelling(0..body.len_bytes())
+                .ok_or_else(|| UNMAPPED.into());
+        }
+        let start = selection.resolved_from();
+        let first = start.index(0);
+        let first_block = self.blocks.get(first).ok_or(UNMAPPED)?;
+        if let Some(selected) = selection.as_node() {
+            let node = selected.node();
+            if start.depth == 0 && &first_block.node == node {
+                // The point before this block is also the preceding block's end.
+                // Only the parser's span belongs to the selected object.
+                return body
+                    .source_spelling(first_block.source.clone())
+                    .ok_or_else(|| UNMAPPED.into());
+            }
+            if node.is_inline() && node.is_leaf() {
+                let at = selection
+                    .from()
+                    .checked_sub(start.before(1))
+                    .ok_or(UNMAPPED)?;
+                let unit = first_block.text_map.unit_at(at).ok_or(UNMAPPED)?;
+                if unit.rich != (at..at + node.node_size())
+                    || start.node_after().as_ref() != Some(node)
+                {
+                    return Err(UNMAPPED.into());
+                }
+                // Two neighboring inline atoms can share a rich caret, yet
+                // have distinct Markdown boundaries on either side of a mark.
+                return self.copy_marked_span(body, unit.source.clone(), &[first_block]);
+            }
+            let from = self.source_position(selection.from()).ok_or(UNMAPPED)?;
+            let to = self.source_position(selection.to()).ok_or(UNMAPPED)?;
+            return body
+                .source_spelling(from..to)
+                .ok_or_else(|| UNMAPPED.into());
+        }
+        let end = selection.resolved_to();
+        let last = end.index(0);
+        let last_block = self.blocks.get(last).ok_or(UNMAPPED)?;
+        // An inline atom and adjacent marked text can share this caret. Pick
+        // the source unit inside the selection, on the correct side of it.
+        let endpoint = |block: &Block, absolute: usize, base: usize, start: bool| {
+            let local = absolute.checked_sub(base)?;
+            let map = &block.text_map;
+            let selected = if start {
+                map.unit_at(local)
+                    .filter(|u| u.rich.start == local)
+                    .map(|u| u.source.start)
+            } else {
+                local
+                    .checked_sub(1)
+                    .and_then(|i| map.unit_at(i))
+                    .filter(|u| u.rich.end == local)
+                    .map(|u| u.source.end)
+            };
+            selected
+                .or_else(|| {
+                    let boundaries = map.source_positions(local);
+                    if start {
+                        boundaries.last().copied()
+                    } else {
+                        boundaries.first().copied()
+                    }
+                })
+                .or_else(|| self.source_position(absolute))
+        };
+        let mut a =
+            endpoint(first_block, selection.from(), start.before(1), true).ok_or(UNMAPPED)?;
+        let mut b = endpoint(last_block, selection.to(), end.before(1), false).ok_or(UNMAPPED)?;
+        if first != last {
+            if start.parent_offset == 0 && start.depth == 1 {
+                a = first_block.source.start;
+            }
+            if end.depth == 1 && end.parent_offset == end.parent().content().size() {
+                b = last_block.source.end;
+            }
+        }
+        let range = a..b;
+        let blocks = if first == last {
+            vec![first_block]
+        } else {
+            vec![first_block, last_block]
+        };
+        self.copy_marked_span(body, range, &blocks)
+    }
+
+    fn copy_marked_span(
+        &self,
+        body: &Body,
+        range: Range<usize>,
+        blocks: &[&Block],
+    ) -> Result<String, String> {
+        let mut edges = Edges::default();
+        let mut wiki_fragments = Vec::new();
+        let mut whole_ast = None;
+        for block in blocks.iter().copied().filter(|b| !b.opaque) {
+            super::wiki_projection::copy_fragments(block, &range, body, &mut wiki_fragments)
+                .ok_or(UNMAPPED)?;
+            let raw = self.source.get(block.source.clone()).ok_or(UNMAPPED)?;
+            // Definitions can live in a separate block. Reuse one parse for
+            // both endpoints when the selection could include a reference.
+            if raw.contains('[') && self.blocks.len() > 1 {
+                if whole_ast.is_none() {
+                    whole_ast = Some(
+                        super::import_format()
+                            .parse_mdast(&self.source, &parse_options())
+                            .map_err(|_| UNMAPPED)?,
+                    );
+                }
+                for node in whole_ast
+                    .as_ref()
+                    .and_then(mdast::Node::children)
+                    .into_iter()
+                    .flatten()
+                {
+                    if node
+                        .position()
+                        .is_some_and(|p| block.source.contains(&p.start.offset))
+                    {
+                        edges.collect(node, &self.source, 0, &range);
+                    }
+                }
+            } else {
+                let ast = super::import_format()
+                    .parse_mdast(raw, &parse_options())
+                    .map_err(|_| UNMAPPED)?;
+                edges.collect(&ast, raw, block.source.start, &range);
+            }
+        }
+        let mut out = String::new();
+        edges.open.sort_by_key(|t| t.start);
+        edges.close.sort_by_key(|t| t.start);
+        for span in edges.open {
+            out.push_str(&body.source_spelling(span).ok_or(UNMAPPED)?);
+        }
+        let mut at = range.start;
+        for (span, fragment) in wiki_fragments {
+            out.push_str(&body.source_spelling(at..span.start).ok_or(UNMAPPED)?);
+            out.push_str(&fragment);
+            at = span.end;
+        }
+        out.push_str(&body.source_spelling(at..range.end).ok_or(UNMAPPED)?);
+        for span in edges.close {
+            out.push_str(&body.source_spelling(span).ok_or(UNMAPPED)?);
+        }
+        Ok(out)
+    }
+}
+
+// Complete a clipped inline mark using its own authored delimiters, target
+// and title. The selected text and line endings come from the original Body.
+#[derive(Default)]
+struct Edges {
+    open: Vec<Range<usize>>,
+    close: Vec<Range<usize>>,
+}
+impl Edges {
+    fn mark(&mut self, left: Range<usize>, right: Range<usize>, sel: &Range<usize>) {
+        if left.end <= sel.start && sel.start < right.start {
+            self.open.push(left.clone());
+        }
+        if left.end < sel.end && sel.end <= right.start {
+            self.close.push(right);
+        }
+    }
+
+    fn collect(&mut self, ast: &mdast::Node, raw: &str, base: usize, sel: &Range<usize>) {
+        let Some(pos) = ast.position() else {
+            return;
+        };
+        let (left, right) = (pos.start.offset, pos.end.offset);
+        if base + right <= sel.start || base + left >= sel.end {
+            return;
+        }
+        let authored = match ast {
+            mdast::Node::Strong(_)
+            | mdast::Node::Emphasis(_)
+            | mdast::Node::Delete(_)
+            | mdast::Node::Link(_)
+            | mdast::Node::LinkReference(_) => ast.children().and_then(|v| {
+                Some((
+                    v.first()?.position()?.start.offset,
+                    v.last()?.position()?.end.offset,
+                ))
+            }),
+            mdast::Node::InlineCode(_) => raw.get(left..right).and_then(|s| {
+                let fence = s.bytes().take_while(|&b| b == 96).count();
+                let text = s.get(fence..s.len().checked_sub(fence)?)?;
+                let pad = usize::from(
+                    text.starts_with(' ')
+                        && text.ends_with(' ')
+                        && !text.trim_matches(' ').is_empty(),
+                );
+                (fence > 0).then_some((left + fence + pad, right - fence - pad))
+            }),
+            _ => None,
+        };
+        if let Some((inside, end)) = authored {
+            self.mark(base + left..base + inside, base + end..base + right, sel);
+        }
+        if let Some(children) = ast.children() {
+            let mut underline = Vec::new();
+            for child in children {
+                if let mdast::Node::Html(h) = child
+                    && let Some(pos) = child.position()
+                {
+                    let tag = base + pos.start.offset..base + pos.end.offset;
+                    match h.value.as_str() {
+                        "<u>" => underline.push(tag),
+                        "</u>" => {
+                            if let Some(open) = underline.pop() {
+                                self.mark(open, tag, sel);
+                            }
+                        }
+                        _ => (),
+                    }
+                }
+                self.collect(child, raw, base, sel);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use crate::quiet_input_tests::run_case;
+    use serde_json::json;
+    #[test]
+    fn windows_code_binding_is_separate_from_markdown_copy() {
+        for (source, steps, expected) in [
+            ("A ‹xy› Z", json!([{"key":"ctrl+shift+c"}]), "A `xy` Z"),
+            (
+                "A |Z",
+                json!([{"key":"ctrl+shift+c","unpublished":true},{"text":"q"}]),
+                "A `q`Z",
+            ),
+        ] {
+            run_case(
+                &json!({"id":"pc-inline-code","source":source,"steps":steps,"final":expected}),
+                "\n",
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_payload_keeps_spelling_line_endings_and_owner_state() {
+        let raw = "A &amp; **bold**\r\n\r次 __字__\n\n[x]: <p a>";
+        let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+        run_case(
+            &json!({"id":"copy-full","source":norm,"originalDisk":format!("\u{feff}{raw}"),"caretByte":1,"key":"copy-markdown","clipboard":raw}),
+            "\n",
+        );
+        for (ranges, expected) in [
+            (json!([[0, 0]]), "AB\r\nCD\rEF"),
+            (json!([[2, 0], [6, 8]]), "AB\nEF"),
+        ] {
+            run_case(
+                &json!({"id":"copy-source","source":"AB\nCD\nEF","originalDisk":"AB\r\nCD\rEF","caretByte":0,"key":"copy-markdown-source","clipboard":expected,"ranges":ranges}),
+                "\n",
+            );
+        }
+        for eol in ["\n", "\r\n"] {
+            for (source, expected) in [
+                ("head\n\n__ab‹中›cd__ tail", "__中__"),
+                ("head [l‹ab›el][ref] x\n\n[ref]: <a>", "[ab][ref]"),
+                ("head <u>__a‹中›b__</u> tail", "<u>__中__</u>"),
+                ("head __<u>a‹中›b</u>__ tail", "__<u>中</u>__"),
+                ("A ‹&amp;  \\*› z", "&amp;  \\*"),
+                ("head [l‹ab›el](<p a> 'title') x", "[ab](<p a> 'title')"),
+                ("A ‹**bold**\n\n段› x", "**bold**\n\n段"),
+            ] {
+                // The rich caret can only be marked inside visible textual spans.
+                let source = source.replace("‹**bold**", "**‹bold**");
+                run_case(
+                    &json!({"id":"copy-range","source":source,"key":"copy-markdown","clipboard":expected.replace('\n',eol)}),
+                    eol,
+                );
+            }
+            let grid =
+                "| A | B | C |\n| --- | :----: | ----: |\n| a | __b__ | c |\n| d | e | &amp; |";
+            let sub = "| __b__ | c |\n| :----: | ----: |\n| e | &amp; |";
+            run_case(
+                &json!({"id":"copy-cells","source":grid,"caretByte":2,"tableRectangle":[0,1,1,2,2],"key":"copy-markdown","clipboard":sub.replace('\n',eol)}),
+                eol,
+            );
+        }
+    }
+}

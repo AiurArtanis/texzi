@@ -353,8 +353,11 @@ impl Reader<'_> {
                 }
             }
             mdast::Node::Blockquote(q) => {
-                let inner = self.blocks(&q.children)?;
+                let mut inner = self.blocks(&q.children)?;
                 if self.has_node(&n.blockquote) {
+                    if inner.is_empty() {
+                        inner.push(self.paragraph(Vec::new())?);
+                    }
                     out.push(self.node(&n.blockquote, Attrs::new(), inner)?);
                 } else {
                     out.extend(inner);

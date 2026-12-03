@@ -93,7 +93,7 @@ fn apply(p: &Projection, next: &Node, edits: &[(Range<usize>, String)]) -> Resul
     for (range, text) in edits.iter().rev() {
         raw.replace_range(range.clone(), text);
     }
-    if Projection::parse(next.ty().schema(), raw)?.doc != *next {
+    if Projection::parse_live(next, raw)?.doc != *next {
         return Err("该代码操作不能保真往返，原文未变".into());
     }
     Ok(())

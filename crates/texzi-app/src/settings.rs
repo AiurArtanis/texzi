@@ -25,6 +25,7 @@ pub const WRAP_CODE: &str = "editor.wordWrap.code";
 pub const DEFAULT_ENCODING: &str = "files.defaultEncoding";
 pub const DEFAULT_EOL: &str = "files.defaultEol";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
+pub const MARKDOWN_AUTO_CJK_SPACING: &str = "markdown.autoCjkSpacing";
 pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
 pub const MINIMAP: &str = "editor.minimap";
@@ -45,6 +46,7 @@ pub const ENABLED: &[&str] = &[
     DEFAULT_ENCODING,
     DEFAULT_EOL,
     MARKDOWN_VIEW,
+    MARKDOWN_AUTO_CJK_SPACING,
     TAB_CLOSE,
     AUTO_SAVE,
     MINIMAP,
@@ -353,6 +355,35 @@ mod tests {
         assert_eq!(effective(&data, FONT_SIZE, Some(root)), (json!(18), "用户"));
         assert_eq!(effective(&data, TAB_SIZE, Some(root)), (json!(4), "默认"));
         assert_eq!(effective(&data, WRAP_MARKDOWN, None).0, json!("on"));
+    }
+
+    #[test]
+    fn automatic_markdown_spacing_defaults_off_and_persists_as_a_user_preference() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let root = Path::new(r"C:\texzi-spacing-settings-workspace");
+        let directory =
+            std::env::temp_dir().join(format!("texzi-spacing-settings-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let prefs = Settings::with_path(Some(path.clone()));
+        let id = MARKDOWN_AUTO_CJK_SPACING;
+        assert_eq!(prefs.effective(id, Some(root)), (json!(false), "默认"));
+        assert!(!prefs.apply(id, Some(root), Some(json!(true))));
+        assert!(!path.exists());
+        assert!(prefs.apply(id, None, Some(json!(true))));
+        assert_eq!(
+            Settings::with_path(Some(path.clone())).effective(id, Some(root)),
+            (json!(true), "用户")
+        );
+        assert!(prefs.apply(id, None, None));
+        assert_eq!(
+            Settings::with_path(Some(path.clone())).effective(id, None),
+            (json!(false), "默认")
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
     }
 
     #[test]

@@ -1,0 +1,18 @@
+Quiet.md Markdown editor core (fdl_core 0.2.1)
+Copyright (c) 2026 s1dashu. Distributed under LICENSE (MIT).
+Source: https://github.com/s1dashu/quiet-md/tree/a3a866c4aa0c1e43437369b64827ec8c6ae1c52e/crates/core
+Emoji lookup data in src/emoji.tsv uses Emoji Mart v5 identifiers and names.
+Emoji Mart data license: LICENSE-Emoji-Mart (upstream blob a82512e9801fc52264be325de678c6cf692a6abc).
+
+Texzi integration: the block model, inline Markdown and HTML reader, Markdown
+writer, XML codec, Core input/undo and table editing come from this
+revision. The crate entry and manifest select the editing modules. There is
+no build script, sample library, GPUI shell, sync client, or storage backend.
+Canvas and database XML blocks use the upstream opaque Raw representation.
+The Markdown writer takes asset roots explicitly and never assumes a global
+Quiet library. asset_paths.rs retains the upstream cross-platform filename
+rules for explicit exports. Tests of native canvas editing are omitted and
+the upstream whole-document fixture instead checks preservation as Raw XML.
+Windows local times use GetTimeZoneInformation without launching a command.
+The clipboard adapter can inspect HTML nesting and native rich slice metadata before the standard Quiet HTML conversion.
+Recursive clipboard Markdown import retains remaining literal text at 64 nested parser calls.

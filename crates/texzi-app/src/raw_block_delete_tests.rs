@@ -165,6 +165,7 @@ fn raw_block_delete_partial_selection_still_rejects_without_a_store_commit() {
         for raw in [
             "<custom>alpha</custom>\r\n",
             "$$\r\nalpha\n$$\r\n",
+            "$$\r\nalpha\n",
             "::: custom\r\nalpha\n:::\r\n",
         ] {
             let source = NativeView::fixture(raw);
@@ -176,6 +177,15 @@ fn raw_block_delete_partial_selection_still_rejects_without_a_store_commit() {
             let p = Projection::parse(old.schema(), source.snapshot().unwrap().rope.to_string())
                 .unwrap();
             let byte = p.source.find("alpha").unwrap();
+            if raw.contains("\n$$") {
+                // A complete formula now occupies one rich position. There
+                // is no text caret inside its source for Delete to act on.
+                assert!(p.rich_position(byte).is_none());
+                assert!(p.rich_position(byte + 1).is_none());
+                assert_eq!(identity(&source).bytes, raw.as_bytes());
+                assert_eq!(history(&source), (0, 0));
+                continue;
+            }
             let at = p.rich_position(byte).unwrap();
             let mut selection = old.tr();
             selection.set_selection(TextSelection::create(old.doc(), at, Some(at + 1)));

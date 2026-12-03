@@ -1,0 +1,310 @@
+use super::*;
+use crate::{
+    editor_owner::NativeView, rich_controls::ResourceControls, rich_owner::ModeGate,
+    rich_projection::ResourceKind,
+};
+use nsh_base::{
+    editor::ExternalDocument,
+    rich_editor::{state::TextSelection, view::rich_editor},
+};
+use nsh_core::{
+    ApproxTextEngine, Core as UiCore, EventKind, EventPayload, MountItem, PayloadValue, ROOT_ID,
+    Size, ViewKind,
+    element::{Environment, Root},
+    geometry::px,
+    keymap::{Keymap, Keystroke},
+    platform::Os,
+    prelude::*,
+};
+use std::{
+    cell::RefCell,
+    fs,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+type Action = Box<dyn FnOnce(Rc<NativeView>, Rc<ModeGate>)>;
+thread_local! {
+static FILE:RefCell<PathBuf>=RefCell::default();
+static ACTION:RefCell<Option<Action>>=RefCell::new(None);
+}
+#[component]
+fn MarkWorkbench() -> impl IntoElement {
+    let source = FILE.with(|f| NativeView::open_file(&f.borrow()).unwrap());
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    view().child(rich_editor().editor(gate.session())).child(
+        view().label("format fixture").on_press(move |_: &()| {
+            let f = ACTION.with(|a| a.take()).unwrap();
+            f(source.clone(), gate.clone())
+        }),
+    )
+}
+
+struct Workbench {
+    ui: UiCore<ApproxTextEngine>,
+    sink: u32,
+    action: u32,
+    keys: Arc<Keymap>,
+    io: Rc<tokio::runtime::Runtime>,
+    file: PathBuf,
+}
+impl Workbench {
+    fn open(raw: &str) -> Self {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("texzi-format-{}-{id}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("format.md");
+        fs::write(&file, raw).unwrap();
+        FILE.with(|f| *f.borrow_mut() = file.clone());
+        let io = Rc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap(),
+        );
+        let guard = io.enter();
+        let mut ui = UiCore::new(ApproxTextEngine, Size::new(px(800.), px(600.)));
+        let mut env = Environment::default();
+        env.os = Os::Windows;
+        ui.set_environment(env);
+        ui.set_task_runtime(io.handle().clone());
+        ui.mount_root(&Root::new::<MarkWorkbench>(|| ()));
+        let (mut sink, mut action, mut keys) = (None, None, None);
+        for _ in 0..5 {
+            ui.run_component_tasks();
+            if let Some(b) = ui.commit() {
+                for i in b.items {
+                    match i {
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        } => sink = Some(id),
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.label.as_deref() == Some("format fixture") =>
+                        {
+                            action = Some(id)
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
+        assert!(ui.component_event(sink.unwrap(), EventKind::Focus, &EventPayload::None));
+        for _ in 0..5 {
+            ui.run_component_tasks();
+            if let Some(b) = ui.commit() {
+                for i in b.items {
+                    if let MountItem::Keymap(m) = i {
+                        keys = Some(m);
+                    }
+                }
+            }
+        }
+        drop(guard);
+        Self {
+            ui,
+            sink: sink.unwrap(),
+            action: action.unwrap(),
+            keys: keys.unwrap(),
+            io,
+            file,
+        }
+    }
+    fn run<T: 'static>(
+        &mut self,
+        f: impl FnOnce(Rc<NativeView>, Rc<ModeGate>) -> T + 'static,
+    ) -> T {
+        let out = Rc::new(RefCell::new(None));
+        let slot = out.clone();
+        ACTION.with(|a| {
+            *a.borrow_mut() = Some(Box::new(move |s, g| *slot.borrow_mut() = Some(f(s, g))))
+        });
+        assert!(
+            self.ui
+                .component_event(self.action, EventKind::Press, &EventPayload::None)
+        );
+        out.take().unwrap()
+    }
+    fn select(&mut self, left: &'static str, right: &'static str, reverse: bool) {
+        self.run(move |s, g| {
+            let sess = g.session();
+            let state = sess.state();
+            let p =
+                Projection::parse(state.schema(), s.snapshot().unwrap().rope.to_string()).unwrap();
+            let mut a = p.rich_position(p.source.find(left).unwrap()).unwrap();
+            let mut h = p
+                .rich_position(p.source.find(right).unwrap() + right.len())
+                .unwrap();
+            if reverse {
+                std::mem::swap(&mut a, &mut h);
+            }
+            let mut tr = state.tr();
+            tr.set_selection(TextSelection::create(state.doc(), a, Some(h)));
+            sess.dispatch(tr).unwrap();
+            assert!(g.status.get().is_empty(), "{}", g.status.get());
+        });
+    }
+    fn key(&mut self, name: &str) {
+        let stroke = Keystroke::parse_with(name, false).unwrap();
+        let cmd = self.keys.find(stroke, true, false).fired().unwrap();
+        assert!(self.ui.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(cmd as f64))
+        ));
+        self.ui.run_component_tasks();
+        let _ = self.ui.commit();
+        self.run(|_, g| assert!(g.status.get().is_empty(), "{}", g.status.get()));
+    }
+    fn composition(&mut self, on: bool) {
+        assert!(self.ui.component_event(
+            self.sink,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(on)),
+                ("text", PayloadValue::Str(if on { "ni" } else { "" }.into())),
+            ]),
+        ));
+        self.run(move |_, g| assert_eq!(g.session().composing(), on));
+    }
+    fn command(&mut self, id: &'static str) -> Result<super::super::Outcome, String> {
+        self.run(move |s, g| super::super::run(&g, &s, id, true))
+    }
+    fn save(&mut self, stage: &str, expected: &str) {
+        let io = self.io.clone();
+        let file = self.file.clone();
+        self.run(move |s, _| io.block_on(s.save_file(file, true, false)).unwrap());
+        let disk = fs::read_to_string(&self.file).unwrap();
+        eprintln!(
+            "QUIET_MARK {}",
+            serde_json::json!({"stage":stage,"disk":disk})
+        );
+        assert_eq!(disk, expected);
+        let file = self.file.clone();
+        self.run(move |s, _| {
+            let copy = NativeView::open_file(&file).unwrap();
+            assert_eq!(s.snapshot().unwrap().rope, copy.snapshot().unwrap().rope);
+        });
+    }
+    fn undo(&mut self, undo: bool) {
+        self.run(move |_, g| g.shell_history(undo).unwrap())
+    }
+}
+impl Drop for Workbench {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
+        if let Some(dir) = self.file.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+#[test]
+fn two_paragraphs_via_focused_keymap_and_command_keep_reference_bytes_and_one_undo() {
+    let raw = "\u{feff}pre alpha &amp; [label][r] end\r\n\r\nbegin beta post\n\n[r]: <target.txt> 'Keep'\n";
+    for (id, key, d) in [
+        ("texzi.markdown.bold", "ctrl+b", "**"),
+        ("texzi.markdown.italic", "ctrl+i", "*"),
+        ("texzi.markdown.strikethrough", "ctrl+shift+s", "~~"),
+    ] {
+        let expected = raw
+            .replace(
+                "alpha &amp; [label][r] end",
+                &format!("{d}alpha &amp; [label][r] end{d}"),
+            )
+            .replace("begin beta", &format!("{d}begin beta{d}"));
+        let mut f = Workbench::open(raw);
+        f.select("alpha", "beta", true);
+        f.key(key);
+        f.save(key, &expected);
+        f.run(|s, g| {
+            let sel = g.session().state().selection().clone();
+            assert!(sel.anchor() > sel.head());
+            assert_eq!(
+                s.inspect(|s, v| s.history_depth(s.view(v).unwrap().doc).unwrap()),
+                (1, 0)
+            );
+        });
+        f.undo(true);
+        f.save("undo", raw);
+        f.undo(false);
+        f.save("redo", &expected);
+        f.command(id).unwrap();
+        f.save("all-on-toggle-off", raw);
+    }
+}
+
+#[test]
+fn partial_marks_add_everywhere_before_removing_and_code_and_raw_blocks_stay_byte_exact() {
+    let raw = "pre **aa**bb post\n\n~~~rust\r\nCODE\r\n~~~\n\n<raw>html</raw>\n\nlast end\n";
+    let mut f = Workbench::open(raw);
+    f.select("aa", "bb", false);
+    f.key("ctrl+b");
+    let partial = raw.replace("**aa**bb", "**aa**__bb__");
+    f.save("mixed-one", &partial);
+    f.undo(true);
+    f.select("aa", "last", true);
+    f.command("texzi.markdown.bold").unwrap();
+    let all = raw
+        .replace("**aa**bb post", "**aa**__bb post__")
+        .replace("last end", "**last** end");
+    f.save("mixed-multiple", &all);
+    f.undo(true);
+    f.save("undo", raw);
+}
+
+#[test]
+fn inline_code_and_table_cells_use_independent_ranges_and_reject_lossy_code_over_link() {
+    let raw = "one tail\r\n\r\n| col |\r\n| --- |\r\n| cell |\n\nnext last\n";
+    let mut f = Workbench::open(raw);
+    f.select("one", "last", false);
+    f.key("ctrl+e");
+    let after = raw
+        .replace("one tail", "`one tail`")
+        .replace("| col |", "| `col` |")
+        .replace("| cell |", "| `cell` |")
+        .replace("next last", "`next last`");
+    f.save("code-including-table", &after);
+    f.undo(true);
+    f.save("undo", raw);
+    let raw = "pre [linked](target) end\n\nlast\n";
+    let mut f = Workbench::open(raw);
+    f.select("linked", "last", false);
+    assert!(f.command("texzi.markdown.inlineCode").is_err());
+    f.save("unsupported-source", raw);
+}
+
+#[test]
+fn reversed_link_form_targets_first_blocks_suffix_and_ime_commands_do_not_mutate() {
+    let raw = "pre alpha end\r\n\r\nbegin beta post\n";
+    let mut f = Workbench::open(raw);
+    f.select("alpha", "beta", true);
+    f.composition(true);
+    f.key("ctrl+b");
+    assert!(f.command("texzi.markdown.bold").is_err());
+    f.composition(false);
+    f.save("cancel-preedit-before-link", raw);
+    f.run(|s, g| {
+        assert_eq!(
+            s.inspect(|store, view| store.history_depth(store.view(view).unwrap().doc).unwrap()),
+            (0, 0)
+        );
+        let controls = ResourceControls::new(g, s);
+        controls.begin(ResourceKind::Link).unwrap();
+        assert_eq!(controls.text.get(), "alpha end");
+        controls.url.set("target.txt".into());
+        controls.apply().unwrap();
+    });
+    f.save(
+        "link-first-block",
+        "pre [alpha end](<target.txt>)\r\n\r\nbegin beta post\n",
+    );
+    f.undo(true);
+    f.save("undo", raw);
+}

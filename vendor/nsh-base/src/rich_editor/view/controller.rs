@@ -37,7 +37,6 @@ use crate::{
     rich_editor::{
         commands::base_keymap,
         extensions::{HistoryOptions, Keymap, KeymapOptions, history, starter},
-        formats::{DomSerializer, slice_to_text},
         js::{RichClipboardContent, SliceJson, paste_hooks},
         model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
         state::{
@@ -88,6 +87,7 @@ impl PartialEq for BlockItem {
 /// The blocks' ids, positions and tables.
 #[derive(Default)]
 pub(crate) struct Tree {
+    pub(super) folds: super::folding::Folds,
     pub(crate) children: HashMap<u64, Vec<BlockItem>>,
     pub(crate) positions: rustc_hash::FxHashMap<u64, usize>,
     pub(crate) by_pos: rustc_hash::FxHashMap<usize, u64>,
@@ -298,6 +298,7 @@ pub(crate) struct Rv {
     pub(crate) block_heights: Rc<RefCell<super::block_heights::BlockHeights>>,
     pub(crate) block_heights_rev: Signal<u64>,
     pub(crate) block_layout: Signal<u64>,
+    pub(super) fold_notice: Signal<bool>,
     /// The session has a state the view has not taken yet.
     notified: Signal<u64>,
     pub(crate) focused: Signal<bool>,
@@ -322,6 +323,7 @@ pub(crate) struct Rv {
     placing: Rc<Cell<bool>>,
     /// Where a drag that moves the selection would drop it (the drop
     /// cursor).
+    pub(super) block_hover: Signal<Vec<(usize, u64)>>,
     pub(crate) drop_at: Signal<Option<usize>>,
     /// The x Up and Down keep to.
     goal_x: Rc<Cell<Option<Points>>>,
@@ -396,6 +398,7 @@ impl Rv {
             block_heights: Rc::default(),
             block_heights_rev: signal(0),
             block_layout: signal(0),
+            fold_notice: signal(false),
             notified: signal(0),
             focused: signal(false),
             blink: signal(true),
@@ -411,6 +414,7 @@ impl Rv {
             link_point: Rc::default(),
             link_cursor: signal(false),
             placing: Rc::default(),
+            block_hover: signal(Vec::new()),
             drop_at: signal(None),
             goal_x: Rc::default(),
             selected: Rc::default(),
@@ -657,6 +661,17 @@ impl Rv {
             || old.selection().head() != state.selection().head()
             || old.selection().affinity() != state.selection().affinity();
         if selection_changed {
+            if self.props.outline_folding.get_untracked() {
+                let selection = state.selection();
+                // A NodeSelection ends just outside its node. Its far edge can
+                // equal the beginning of a folded section that is not selected.
+                let head = if selection.as_node().is_some() {
+                    selection.to().saturating_sub(1)
+                } else {
+                    selection.head()
+                };
+                self.expand_positions(&state, &[selection.anchor(), head]);
+            }
             self.sel_rev.update(|r| *r += 1);
             self.sync_active_blocks();
             self.sync_selection_rects();
@@ -687,11 +702,13 @@ impl Rv {
     /// id while it is the same node, or the node at its index with its
     /// type, so a changed block patches its views rather than making them
     /// again.
-    fn sync_tree(&self, state: &EditorState) {
+    pub(super) fn sync_tree(&self, state: &EditorState) {
         let mut tree = self.tree.borrow_mut();
         let mut geo = self.geo.borrow_mut();
         let views = self.node_views.borrow();
         let prev_blocks = tree.positions.len();
+        let tree_ref = &mut *tree;
+        tree_ref.folds.restore(&mut tree_ref.children);
         let prev_texts = geo.texts.len();
         tree.positions.clear();
         tree.by_pos.clear();
@@ -719,6 +736,17 @@ impl Rv {
         tree.path.clear();
         tree.children
             .retain(|id, _| *id == DOC || alive.contains(id));
+        if self.props.outline_folding.get_untracked() {
+            super::folding::filter_tree(&mut tree, state);
+        }
+        if !tree.folds.is_open() {
+            let visible = |pos| tree.folds.covering(pos).is_none();
+            texts.retain(|_, pos| visible(*pos));
+            geo.text_order.retain(|(pos, _)| visible(*pos));
+            atoms.retain(|_, pos| visible(*pos));
+            geo.frames
+                .retain(|id, _| tree.pos(*id & !(1 << 62)).is_none_or(visible));
+        }
         geo.frames
             .retain(|id, _| alive.contains(&(id & !(1 << 62))));
         let mut old_texts = std::mem::take(&mut geo.texts);
@@ -1035,8 +1063,23 @@ impl Rv {
     // Committing.
 
     pub(crate) fn dispatch(&self, tr: Transaction) {
-        if let Err(e) = self.session.dispatch(tr) {
-            log::warn!("RichEditor: a transaction was refused: {e}");
+        let Some((tr, protected)) = self.folded_edit(tr) else {
+            return;
+        };
+        let tracked = if self.props.outline_folding.get_untracked() && tr.doc_changed() {
+            self.folded_owners_after(&tr)
+        } else {
+            Vec::new()
+        };
+        let before = (!protected.is_empty()).then(|| self.session.state().doc().clone());
+        match self.session.dispatch(tr) {
+            Ok(()) => self.accept_folded_owners(tracked),
+            Err(e) => log::warn!("RichEditor: a transaction was refused: {e}"),
+        }
+        if before.is_some_and(|old| old.ptr_eq(self.session.state().doc())) {
+            // A custom Store may refuse a valid view transaction to safeguard
+            // its source mapping. Its dispatch callback has no Result.
+            self.reveal_refused_edit(protected);
         }
     }
 
@@ -1404,7 +1447,19 @@ impl Rv {
             }
         }
         if editable {
-            if self.some_hook(&state, |p, d| p.handle_key_down(&state, event, d)) {
+            if self.some_hook(&state, |p, d| {
+                p.handle_key_down(&state, event, &mut |tr| {
+                    // A menu or input rule can consume Enter first. Only
+                    // redirect the ordinary block split at a closed heading.
+                    if !plain || event.key != "Enter" || !self.redirect_folded_split(&state, &tr) {
+                        d(tr);
+                    }
+                })
+            }) {
+                self.after_key(event);
+                return;
+            }
+            if plain && event.key == "Enter" && self.enter_after_folded_heading(&state) {
                 self.after_key(event);
                 return;
             }
@@ -1427,7 +1482,7 @@ impl Rv {
                 "x" => {
                     self.copy();
                     if editable {
-                        self.delete_selection();
+                        self.delete_copied_selection();
                     }
                     return;
                 }
@@ -1541,9 +1596,13 @@ impl Rv {
         self.empty_sink();
     }
 
-    pub(crate) fn delete_selection(&self) {
+    pub(crate) fn delete_copied_selection(&self) {
         let state = self.session.state();
-        if state.selection().empty() {
+        if state.selection().empty()
+            || self.some_hook(&state, |plugin, dispatch| {
+                plugin.delete_copied_selection(&state, dispatch)
+            })
+        {
             return;
         }
         let mut tr = state.tr();
@@ -1652,6 +1711,14 @@ impl Rv {
         let next = if m.extend {
             let anchor = sel.anchor();
             match (doc.resolve(anchor), doc.resolve(pos)) {
+                (Ok(a), Ok(h))
+                    if m.unit == Unit::LineEdge
+                        && a.parent().inline_content()
+                        && h.parent().inline_content() =>
+                {
+                    // A wrapped row's end shares its offset with the next row's start.
+                    TextSelection::with_affinity(a, h, side).into()
+                }
                 (Ok(a), Ok(h)) => TextSelection::between(&a, &h, Some(m.dir)),
                 _ => return,
             }
@@ -1666,7 +1733,7 @@ impl Rv {
                 Err(_) => return,
             }
         };
-        self.set_selection(next, true);
+        self.set_selection(self.visible_move(&state, next, m.dir, m.extend), true);
     }
 
     /// prosemirror-gapcursor's arrow handler: from the edge of a textblock
@@ -1970,18 +2037,11 @@ impl Rv {
         if state.selection().empty() {
             return;
         }
-        let mut slice = state.selection().content();
-        for plugin in state.plugins() {
-            slice = plugin.transform_copied(&state, slice);
+        if let Some(slice) = self.visible_clipboard_slice(&state) {
+            drop(set_clipboard_item(super::clipboard_item_for_slice(
+                &state, slice,
+            )));
         }
-        let text = state
-            .some_prop(|p| p.clipboard_text_serializer(&state, &slice))
-            .unwrap_or_else(|| slice_to_text(&slice));
-        let mut item = ClipboardItem::default();
-        item.text = text;
-        item.html =
-            Some(DomSerializer::from_schema(state.schema()).serialize_for_clipboard(&slice));
-        drop(set_clipboard_item(item));
     }
 
     /// A paste of `text` and, when the clipboard had it, the same content as
@@ -1995,6 +2055,17 @@ impl Rv {
     /// the document.
     pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
         if self.editable() && (!p.files.is_empty() || !p.uris.is_empty()) {
+            if p.uris.is_empty() && p.files.iter().all(|f| f.mime.starts_with("image/")) {
+                let state = self.session.state();
+                if state
+                    .plugins()
+                    .iter()
+                    .any(|plugin| plugin.prefer_content_to_bitmap(&state, &p.text, &p.html))
+                {
+                    self.paste(&p.text, &p.html);
+                    return;
+                }
+            }
             let files = p
                 .files
                 .iter()
@@ -2019,6 +2090,14 @@ impl Rv {
             return;
         }
         let state = self.session.state();
+        if let Some(slice) =
+            state.some_prop(|p| p.clipboard_content_parser(&state, text, html, false))
+        {
+            if slice.content.size() != 0 {
+                self.insert_paste(&state, slice);
+            }
+            return;
+        }
         // The app's JS hooks answer in a JS turn: the pastes wait in order
         // and go in one after another once they did.
         if state.plugins().iter().any(|p| paste_hooks(p).is_some()) {
@@ -2679,6 +2758,19 @@ impl Rv {
         });
     }
 
+    /// Visibility can change when a host makes an existing session read-only.
+    pub(super) fn watches_editable(&self) -> bool {
+        self.notified.get();
+        self.props.editable.get();
+        self.editable()
+    }
+
+    pub(super) fn cancel_handle_drag(&self) {
+        self.autoscroll.borrow_mut().stop();
+        self.drag.borrow_mut().take();
+        self.drop_at.set(None);
+    }
+
     /// Starts moving the block at `pos` from the page point `page`
     /// (prosemirror-view's `dragging` as Tiptap's drag handle sets it): the
     /// block is selected and carried; a release that never moves it keeps
@@ -3051,6 +3143,10 @@ impl Rv {
         }
         let state = self.session.state();
         if self.some_hook(&state, |p, d| p.handle_drop(&state, slice, pos, moved, d)) {
+            return;
+        }
+        if moved && source.is_some_and(|range| self.drop_closed_heading(&state, range, pos)) {
+            self.focus();
             return;
         }
         if let Some(tr) = drop_transaction(&state, slice, pos, moved, source) {
@@ -3686,7 +3782,7 @@ pub(crate) fn drop_transaction(
     let at = tr.doc().resolve(pos).ok()?;
     let selection = match &single {
         Some(node)
-            if NodeSelection::is_selectable(node)
+            if (NodeSelection::is_selectable(node) || (moved && source.is_some()))
                 && at.node_after().is_some_and(|n| n.same_markup(node)) =>
         {
             NodeSelection::new(at).into()
@@ -3701,6 +3797,9 @@ pub(crate) fn drop_transaction(
         }
     };
     tr.set_selection(selection);
+    if moved && source.is_some() {
+        tr.set_meta("nshBlockHandleDrop", Value::Bool(true));
+    }
     tr.set_origin(TransactionOrigin::Drop);
     tr.set_meta("uiEvent", Value::from("drop"));
     tr.scroll_into_view();

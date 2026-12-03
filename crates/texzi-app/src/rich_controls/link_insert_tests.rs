@@ -351,14 +351,9 @@ fn existing_reference_selected_label_still_edits_only_its_definition_not_same_hr
 }
 
 #[test]
-fn insertion_rejects_cross_block_and_overlapping_existing_link_instead_of_editing_one_endpoint() {
+fn insertion_rejects_overlapping_existing_links_and_inline_code() {
     run(|| {
         for (raw, first, last) in [
-            (
-                "first\n\nsecond\n\n<custom>stay</custom>",
-                "first",
-                "second",
-            ),
             (
                 "plain [label](./old)\n\n<custom>stay</custom>",
                 "plain",

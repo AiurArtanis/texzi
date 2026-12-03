@@ -1,5 +1,12 @@
 //! Shared command entry points. Forms reuse the existing view controllers;
 //! document actions use the same session, source bridge and Store as typing.
+mod marks;
+mod spacing;
+pub(crate) use marks::{
+    key_name as mark_key_name, transaction as selected_mark, verified_edits as mark_edits,
+};
+pub(crate) use spacing::verified_edits as spacing_edits;
+
 use crate::{
     editor_owner::NativeView,
     rich_owner::ModeGate,
@@ -31,6 +38,10 @@ pub(crate) enum Outcome {
 }
 
 const COMMAND_IDS: &[&str] = &[
+    crate::rich_owner::COPY_MARKDOWN,
+    "texzi.markdown.spaceCjk",
+    "texzi.markdown.moveBlockUp",
+    "texzi.markdown.moveBlockDown",
     "texzi.markdown.bold",
     "texzi.markdown.italic",
     "texzi.markdown.strikethrough",
@@ -100,30 +111,6 @@ fn current_state(gate: &ModeGate, writable: bool) -> Result<EditorState, String>
     Ok(session.state())
 }
 
-fn task_target(state: &EditorState) -> Result<(usize, bool), String> {
-    let selection = state.selection();
-    let at = |position: &nsh_base::rich_editor::model::ResolvedPos| {
-        (1..=position.depth).rev().find_map(|depth| {
-            let node = position.node(depth);
-            (node.ty().name() == "taskItem").then(|| {
-                (
-                    position.before(depth),
-                    node.attrs()
-                        .get("checked")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                )
-            })
-        })
-    };
-    let anchor = at(selection.resolved_anchor()).ok_or("请先把光标放入一个任务项")?;
-    let head = at(selection.resolved_head()).ok_or("请先把光标放入一个任务项")?;
-    if anchor.0 != head.0 {
-        return Err("切换任务状态需要位于同一个任务项内".into());
-    }
-    Ok(head)
-}
-
 fn table_target(state: &EditorState) -> Result<(usize, usize, usize), String> {
     let selection = state.selection();
     if selection.as_text().is_none() {
@@ -152,35 +139,36 @@ fn table_target(state: &EditorState) -> Result<(usize, usize, usize), String> {
     Ok((block, rect.rect.top, rect.rect.left))
 }
 
-fn check_context(state: &EditorState, projection: &Projection, id: &str) -> Result<(), String> {
+fn move_direction(id: &str) -> Option<bool> {
+    match id {
+        "texzi.markdown.moveBlockUp" => Some(false),
+        "texzi.markdown.moveBlockDown" => Some(true),
+        _ => None,
+    }
+}
+
+fn check_context(
+    gate: &ModeGate,
+    state: &EditorState,
+    projection: &Projection,
+    id: &str,
+) -> Result<(), String> {
+    if let Some(down) = move_direction(id)
+        && !gate.can_move_quiet_blocks(down)
+    {
+        return Err("当前选中的块在该方向没有可交换的同级块".into());
+    }
     if let Some(name) = mark_name(id) {
-        let selection = state.selection();
-        if selection.as_text().is_none()
-            || !selection
-                .resolved_from()
-                .same_parent(selection.resolved_to())
-        {
-            return Err("格式命令当前需要同一文字段内的连续选区；跨块请编辑源码".into());
-        }
         let mark = state.schema().mark_type(name).ok_or("此格式尚未安装")?;
-        if !selection
-            .resolved_from()
-            .parent()
-            .ty()
-            .allows_mark_type(&mark)
-        {
-            return Err("当前文字块不支持此格式".into());
-        }
-        let mut base = 0;
-        for block in &projection.blocks {
-            let end = base + block.node.node_size();
-            if block.opaque && selection.from() < end && selection.to() > base {
-                return Err("原样块请使用该块的“编辑源码”".into());
-            }
-            base = end;
+        if !marks::available(state, &mark) {
+            return Err("选区内没有可设置此格式的正文文字".into());
         }
     } else if id == "texzi.markdown.toggleTask" {
-        task_target(state)?;
+        if !crate::rich_owner::can_toggle_tasks(state) {
+            return Err("请先把光标或选区放在任务项内".into());
+        }
+    } else if id == "texzi.markdown.table.alignColumn" {
+        crate::rich_projection::table_alignment::columns(state).ok_or("请先选择表格列")?;
     } else if id.starts_with("texzi.markdown.table.") {
         table_target(state)?;
     } else if id == "texzi.markdown.exitCodeBlock" || id == "texzi.markdown.setCodeLanguage" {
@@ -201,8 +189,33 @@ pub(crate) fn availability(
     id: &str,
     writable: bool,
 ) -> Result<(), String> {
+    if id == crate::rich_owner::COPY_MARKDOWN {
+        return copy_ready(gate, source);
+    }
+    if let Some(down) = move_direction(id) {
+        return check_move(gate, source, down, writable);
+    }
     let (state, projection) = current(gate, source, id, writable)?;
-    check_context(&state, &projection, id)
+    check_context(gate, &state, &projection, id)
+}
+
+fn copy_ready(gate: &ModeGate, source: &NativeView) -> Result<(), String> {
+    if !gate.owns_source_view(source) {
+        return Err("正文所属编辑组已变化".into());
+    }
+    gate.markdown_copy_ready()
+}
+fn check_move(
+    gate: &ModeGate,
+    source: &NativeView,
+    down: bool,
+    writable: bool,
+) -> Result<(), String> {
+    current_state(gate, writable)?;
+    if !gate.owns_source_view(source) || !gate.can_move_quiet_blocks(down) {
+        return Err("当前选中的块在该方向没有可交换的同级块".into());
+    }
+    Ok(())
 }
 
 /// Only visible palette rows use the mounted projection for their current revision.
@@ -222,12 +235,17 @@ pub(crate) fn availability_all<'a>(
             }
             Ok(ids
                 .iter()
-                .map(|&id| (id, check_context(&state, projection, id)))
+                .map(|&id| (id, check_context(gate, &state, projection, id)))
                 .collect())
         })
         .ok_or_else(|| STALE.to_owned())?
     });
-    results.unwrap_or_else(|error| ids.iter().map(|&id| (id, Err(error.clone()))).collect())
+    let mut available: BTreeMap<_, _> =
+        results.unwrap_or_else(|error| ids.iter().map(|&id| (id, Err(error.clone()))).collect());
+    if ids.contains(&crate::rich_owner::COPY_MARKDOWN) {
+        available.insert(crate::rich_owner::COPY_MARKDOWN, copy_ready(gate, source));
+    }
+    available
 }
 
 fn parameter<'a>(args: &'a Value, name: &str, choices: &[&str]) -> Result<&'a str, String> {
@@ -261,6 +279,9 @@ fn build(
         return Err("此命令不接受直接参数，请使用普通入口或现有属性面板".into());
     }
     if let Some(name) = mark_name(id) {
+        if !state.selection().empty() {
+            return marks::transaction(state, name).map(Ok);
+        }
         let mark = state.schema().mark_type(name).ok_or("此格式尚未安装")?;
         let mut made = None;
         if !toggle_mark(mark, None, true)(state, Some(&mut |tr| made = Some(tr))) {
@@ -268,12 +289,13 @@ fn build(
         }
         return Ok(Ok(made.ok_or("格式命令未生成事务")?));
     }
+    if id == "texzi.markdown.spaceCjk" {
+        return spacing::transaction(state, projection).map(Ok);
+    }
     if id == "texzi.markdown.toggleTask" {
-        let (position, checked) = task_target(state)?;
-        let mut tr = state.tr();
-        tr.set_node_attribute(position, "checked", Value::Bool(!checked))
-            .map_err(|e| e.to_string())?;
-        return Ok(Ok(tr));
+        return crate::rich_owner::toggle_quiet_tasks(state)
+            .map(Ok)
+            .ok_or_else(|| "当前选区没有可切换的任务".into());
     }
     if id == "texzi.markdown.exitCodeBlock" {
         return Ok(Ok(projection.code_exit_transaction(state)?));
@@ -283,6 +305,17 @@ fn build(
     }
     if id == "texzi.markdown.setCodeLanguage" {
         return Ok(Err(FormRequest::CodeLanguage));
+    }
+    if id == "texzi.markdown.table.alignColumn" {
+        let Some(args) = args else {
+            return Ok(Err(FormRequest::TableAlignment));
+        };
+        let value = parameter(args, "alignment", &["none", "left", "center", "right"])?;
+        return crate::rich_projection::table_alignment::transaction(
+            state,
+            (value != "none").then_some(value),
+        )
+        .map(Ok);
     }
     let (block, row, column) = table_target(state)?;
     let action = match id {
@@ -305,18 +338,6 @@ fn build(
         }
         "texzi.markdown.table.deleteRow" => TableAction::DeleteRow,
         "texzi.markdown.table.deleteColumn" => TableAction::DeleteColumn,
-        "texzi.markdown.table.alignColumn" => {
-            let Some(args) = args else {
-                return Ok(Err(FormRequest::TableAlignment));
-            };
-            match parameter(args, "alignment", &["none", "left", "center", "right"])? {
-                "none" => TableAction::AlignDefault,
-                "left" => TableAction::AlignLeft,
-                "center" => TableAction::AlignCenter,
-                "right" => TableAction::AlignRight,
-                _ => unreachable!(),
-            }
-        }
         _ => return Err("此 Markdown 命令尚未接入".into()),
     };
     let mut tr = action_transaction(state, block, row, column, action)?;
@@ -338,21 +359,26 @@ fn build(
 
 fn preflight(projection: &Projection, tr: &Transaction) -> Result<(), String> {
     tr.doc().check().map_err(|e| e.to_string())?;
-    let edits = projection.transaction_edits(tr.doc(), std::slice::from_ref(tr))?;
+    let (edits, verified) =
+        projection.transaction_edits_with_projection(tr.doc(), std::slice::from_ref(tr))?;
     if edits.is_empty() && &projection.doc != tr.doc() {
         return Err("此命令不能局部映射到原文，原文未变".into());
     }
-    let mut raw = projection.source.clone();
-    for (range, text) in edits.iter().rev() {
-        raw.replace_range(range.clone(), text);
-    }
-    let next = Projection::parse(tr.schema(), raw)?;
+    let next = if let Some(verified) = verified {
+        verified
+    } else {
+        let mut raw = projection.source.clone();
+        for (range, text) in edits.iter().rev() {
+            raw.replace_range(range.clone(), text);
+        }
+        Projection::parse(tr.schema(), raw)?
+    };
     if &next.doc != tr.doc() {
         return Err("此命令不能保真往返，原文未变".into());
     }
     let selection = tr.selection();
-    if next.source_position(selection.anchor()).is_none()
-        || next.source_position(selection.head()).is_none()
+    if crate::rich_owner::source_selection(&next, &selection, |pos| next.source_position(pos))
+        .is_none()
     {
         return Err("命令结果的选区不能映射到源码，原文未变".into());
     }
@@ -366,8 +392,21 @@ fn execute(
     args: Option<&Value>,
     writable: bool,
 ) -> Result<Outcome, String> {
+    if id == crate::rich_owner::COPY_MARKDOWN {
+        copy_ready(gate, source)?;
+        gate.copy_as_markdown()?;
+        return Ok(Outcome::Applied {
+            body_changed: false,
+        });
+    }
+    if let Some(down) = move_direction(id) {
+        check_move(gate, source, down, writable)?;
+        return gate
+            .move_quiet_blocks(down)
+            .map(|body_changed| Outcome::Applied { body_changed });
+    }
     let (state, projection) = current(gate, source, id, writable)?;
-    check_context(&state, &projection, id)?;
+    check_context(gate, &state, &projection, id)?;
     let mut tr = match build(&state, &projection, id, args)? {
         Ok(tr) => tr,
         Err(form) => return Ok(Outcome::Form(form)),
@@ -706,7 +745,6 @@ mod tests {
             assert!(run(&gate, &source, "texzi.markdown.bold", true).is_err());
             assert_eq!(audit(&source), before);
             for id in [
-                "texzi.markdown.copyMarkdown",
                 "texzi.markdown.pasteMarkdown",
                 "texzi.markdown.toggleSyncScroll",
             ] {

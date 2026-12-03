@@ -83,6 +83,7 @@ pub use crate::decor::local_glass::{
     LocalGlassStyle, refresh_local_glass_pressure, set_local_glass,
 };
 pub use crate::file_requests::{pick_recovered_draft_save_path, with_document_save_types};
+pub use crate::image::pasted_raster_mime;
 pub use crate::surface::node_presentation;
 pub use crate::system::{
     RecoveredDraftChoice, RecoveredDraftDetails, show_recovered_draft_dialog,

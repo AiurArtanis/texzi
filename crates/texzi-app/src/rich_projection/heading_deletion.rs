@@ -98,7 +98,7 @@ fn join(
         for (range, text) in edits.iter().rev() {
             raw.replace_range(range.clone(), text);
         }
-        let parsed = Projection::parse(next.ty().schema(), raw).ok()?;
+        let parsed = Projection::parse_live(next, raw).ok()?;
         (&parsed.doc == next).then_some((edits, parsed))
     };
     if let Some(joined) = verify(left_body.end..right_body.start) {
@@ -267,7 +267,7 @@ fn verify(
 ) -> Option<(SourceEdit, Projection)> {
     let mut source = projection.source.clone();
     source.replace_range(range.clone(), &text);
-    let parsed = Projection::parse(next.ty().schema(), source).ok()?;
+    let parsed = Projection::parse_live(next, source).ok()?;
     (&parsed.doc == next).then_some(((range, text), parsed))
 }
 

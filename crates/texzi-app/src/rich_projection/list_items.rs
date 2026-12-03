@@ -370,7 +370,7 @@ fn verified(projection: &Projection, next: &Node, mut edits: Vec<Edit>) -> Optio
         raw.get(range.clone())?;
         raw.replace_range(range.clone(), text);
     }
-    Projection::parse(next.ty().schema(), raw)
+    Projection::parse_live(next, raw)
         .ok()
         .filter(|p| &p.doc == next)
         .map(|_| edits)
@@ -556,7 +556,28 @@ pub(super) fn transaction_edits(
                     .filter(|n| *n > 0 && *n <= 10)
                 {
                     if let Some(edits) = indentation(item, &projection.source, amount, true) {
-                        candidates.push(edits);
+                        // A newly nested ordered list starts at one. Preserve
+                        // the original marker first, including its punctuation;
+                        // only change its digits when replay requires it.
+                        let raw = &projection.source[item.marker.clone()];
+                        if let Some(digits) = raw.strip_suffix(['.', ')'])
+                            && !digits.is_empty()
+                            && digits != "1"
+                            && digits.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            let mut numbered = edits.clone();
+                            // The Store disallows an insertion and a
+                            // replacement at the same offset. Keep both in
+                            // the opening line's one provenance-aware edit.
+                            let (prefix, replacement) = &mut numbered[0];
+                            replacement.push_str(&projection.source[prefix.end..item.marker.start]);
+                            replacement.push('1');
+                            prefix.end = item.marker.end - 1;
+                            candidates.push(edits);
+                            candidates.push(numbered);
+                        } else {
+                            candidates.push(edits);
+                        }
                     }
                 }
             }

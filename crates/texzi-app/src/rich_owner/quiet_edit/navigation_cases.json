@@ -1,0 +1,14 @@
+[
+  {"id": "word-right", "source": "|猫 alpha é 尾", "steps": [{"key": "ctrl+right"}, {"text": "Q"}], "final": "猫Q alpha é 尾"},
+  {"id": "word-left", "source": "猫 alpha| é 尾", "steps": [{"key": "ctrl+left"}, {"text": "Q"}], "final": "猫 Qalpha é 尾"},
+  {"id": "word-select", "source": "猫 alpha| é 尾", "steps": [{"key": "ctrl+shift+left"}, {"text": "Q"}], "final": "猫 Q é 尾"},
+  {"id": "word-delete", "source": "猫 alpha| é 尾", "steps": [{"key": "ctrl+backspace"}], "final": "猫  é 尾"},
+  {"id": "rtl-word", "source": "שלום |עולם", "steps": [{"key": "ctrl+left"}, {"text": "Q"}], "final": "שלום עולםQ"},
+  {"id": "doc-end", "source": "|A\n\n乙", "steps": [{"key": "ctrl+end"}, {"text": "Q"}], "final": "A\n\n乙Q"},
+  {"id": "doc-home", "source": "A\n\n乙|", "steps": [{"key": "ctrl+home"}, {"text": "Q"}], "final": "QA\n\n乙"},
+  {"id": "soft-break", "source": "A|B\n\nC", "steps": [{"key": "shift+enter"}], "final": "A\\\nB\n\nC"},
+  {"id": "select-all-block", "source": "A|B\n\nC", "steps": [{"key": "ctrl+a"}, {"text": "Q"}], "final": "Q\n\nC"},
+  {"id": "select-all-document", "source": "A|B\n\nC", "steps": [{"key": "ctrl+a"}, {"key": "ctrl+a"}, {"text": "Q"}], "final": "Q"},
+  {"id": "caret-left-grapheme", "source": "中👨‍👩‍👧|A", "steps": [{"key": "left"}, {"text": "Q"}], "final": "中Q👨‍👩‍👧A"},
+  {"id": "caret-shift-right", "source": "中|👨‍👩‍👧A", "steps": [{"key": "shift+right"}, {"text": "Q"}], "final": "中QA"}
+]

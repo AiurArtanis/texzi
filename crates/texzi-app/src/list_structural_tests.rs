@@ -494,23 +494,14 @@ fn list_structural_empty_item_enter_exits_top_level_and_lifts_nested_item() {
 }
 
 #[test]
-fn list_structural_task_tab_is_not_advertised_as_a_supported_nested_binding() {
+fn quiet_task_indent_keeps_checked_neighbor_and_mixed_line_endings() {
     runtime(|| {
         let (source, gate) = fixture("* [x] first\r\n* [ ] second\n");
         let canonical = source.snapshot().unwrap().rope.to_string();
         select_byte(&source, &gate, canonical.find("second").unwrap() + 3);
         let before = identity(&source);
-        let session = gate.session();
-        let state = session.state();
-        let handled = state.plugins().iter().any(|plugin| {
-            plugin.handle_key_down(&state, &KeyEvent::new("Tab"), &mut |tr| {
-                session.dispatch(tr).unwrap();
-            })
-        });
-        assert!(!handled, "taskItem nested=false has no Tab action");
-        assert_eq!(identity(&source), before);
-        assert_eq!(history(&source), (0, 0));
-        assert_eq!(session.state().doc(), state.doc());
+        key(&gate, "Tab", false);
+        source_roundtrip(&source, &gate, &before, "* [x] first\r\n  * [ ] second\n");
     });
 }
 

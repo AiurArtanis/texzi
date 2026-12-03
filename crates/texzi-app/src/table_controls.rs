@@ -452,7 +452,14 @@ impl TableControls {
         } else {
             (draft.row, draft.column)
         };
-        let tr = action_transaction(&state, draft.block, row, column, action)?;
+        let alignment = crate::rich_projection::table_alignment::transaction;
+        let tr = match action {
+            TableAction::AlignDefault => alignment(&state, None),
+            TableAction::AlignLeft => alignment(&state, Some("left")),
+            TableAction::AlignCenter => alignment(&state, Some("center")),
+            TableAction::AlignRight => alignment(&state, Some("right")),
+            _ => action_transaction(&state, draft.block, row, column, action),
+        }?;
         drop(draft_guard);
         self.gate.status.set(String::new());
         session.dispatch(tr).map_err(|e| e.to_string())?;

@@ -81,6 +81,6 @@ pub(super) fn widen(
     for (range, inserted) in edits.iter().rev() {
         candidate.replace_range(range.clone(), inserted);
     }
-    let checked = Projection::parse(next.ty().schema(), candidate).ok()?;
+    let checked = Projection::parse_live(next, candidate).ok()?;
     (&checked.doc == next).then_some((edits, checked))
 }

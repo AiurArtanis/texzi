@@ -7,6 +7,12 @@ mod goto_line;
 mod language_picker;
 mod large_file;
 mod line_endings;
+mod rich_block_menu;
+mod rich_equation;
+#[cfg(test)]
+mod rich_form_tests;
+mod rich_slash;
+mod rich_slash_insert;
 mod save_status;
 #[cfg(test)]
 mod settings_feedback_tests;
@@ -21,6 +27,7 @@ mod table_hud;
 mod text_transform_panel;
 mod title_menu;
 mod toolbox;
+mod wiki_navigation;
 mod zen_count;
 use crate::editor_owner::SaveError;
 use crate::native_menu::{MenuGroup, SHELL_SHORTCUTS};
@@ -418,11 +425,13 @@ struct RichControlSet {
     resources: Rc<crate::rich_controls::ResourceControls>,
     code: Rc<crate::code_controls::CodeControls>,
     table: Rc<crate::table_controls::TableControls>,
+    slash_insert: Rc<rich_slash_insert::Insertion>,
+    equation_composing: Signal<bool>,
 }
 
 #[derive(Clone, Copy)]
 enum FormatAction {
-    Mark(&'static str),
+    Command(&'static str),
     Paragraph,
     Link,
     Image,
@@ -432,11 +441,19 @@ enum FormatAction {
     Indent(bool),
 }
 
+const COPY_MARKDOWN: &str = "texzi.markdown.copyMarkdown";
+
 const FORMAT_ACTIONS: &[(&str, FormatAction)] = &[
-    ("粗体", FormatAction::Mark("texzi.markdown.bold")),
-    ("斜体", FormatAction::Mark("texzi.markdown.italic")),
-    ("删除线", FormatAction::Mark("texzi.markdown.strikethrough")),
-    ("行内代码", FormatAction::Mark("texzi.markdown.inlineCode")),
+    ("粗体", FormatAction::Command("texzi.markdown.bold")),
+    ("斜体", FormatAction::Command("texzi.markdown.italic")),
+    (
+        "删除线",
+        FormatAction::Command("texzi.markdown.strikethrough"),
+    ),
+    (
+        "行内代码",
+        FormatAction::Command("texzi.markdown.inlineCode"),
+    ),
     ("段落样式", FormatAction::Paragraph),
     ("插入或编辑链接", FormatAction::Link),
     ("图片属性", FormatAction::Image),
@@ -445,6 +462,22 @@ const FORMAT_ACTIONS: &[(&str, FormatAction)] = &[
     ("退出代码块", FormatAction::ExitCode),
     ("缩进", FormatAction::Indent(false)),
     ("反缩进", FormatAction::Indent(true)),
+    (
+        "整理本文中英文空格",
+        FormatAction::Command("texzi.markdown.spaceCjk"),
+    ),
+    (
+        "上移 Markdown 块",
+        FormatAction::Command("texzi.markdown.moveBlockUp"),
+    ),
+    (
+        "下移 Markdown 块",
+        FormatAction::Command("texzi.markdown.moveBlockDown"),
+    ),
+    (
+        "复制为 Markdown（未选文字时复制整篇）",
+        FormatAction::Command(COPY_MARKDOWN),
+    ),
 ];
 impl RichControlSet {
     fn new(gate: &Rc<ModeGate>, source: &Rc<NativeView>) -> Self {
@@ -453,6 +486,8 @@ impl RichControlSet {
             resources: crate::rich_controls::ResourceControls::new(gate.clone(), source.clone()),
             code: crate::code_controls::CodeControls::new(gate.clone(), source.clone()),
             table: crate::table_controls::TableControls::new(gate.clone(), source.clone()),
+            slash_insert: Rc::new(rich_slash_insert::Insertion::new()),
+            equation_composing: signal(false),
         }
     }
     fn open(&self) -> bool {
@@ -460,12 +495,14 @@ impl RichControlSet {
             || self.resources.open.get()
             || self.code.open.get()
             || self.table.is_open()
+            || self.slash_insert.open()
     }
     fn cancel(&self) {
         self.blocks.cancel();
         self.resources.cancel();
         self.code.cancel();
         self.table.cancel();
+        self.slash_insert.cancel();
     }
     fn begin(&self, request: crate::rich_commands::FormRequest) -> Result<(), String> {
         self.cancel();
@@ -788,7 +825,8 @@ impl Shell {
             current.id == doc.id
                 && (self.second_active.get() != second
                     || current.displayed_rich() != rich
-                    || current.pending_mode.get().is_some())
+                    || current.pending_mode.get().is_some()
+                    || (rich && current.gate.equation_editor().is_some()))
         });
         doc.auto_save
             .blur_editor(second, rich, same_document_switch);
@@ -1331,13 +1369,21 @@ impl Shell {
         path: Option<PathBuf>,
         restored_mode: Option<bool>,
     ) -> Rc<Document> {
+        let doc = self.unlisted_document(source, path, restored_mode);
+        self.show_new(doc.clone());
+        doc
+    }
+    fn unlisted_document(
+        &self,
+        source: Rc<NativeView>,
+        path: Option<PathBuf>,
+        restored_mode: Option<bool>,
+    ) -> Rc<Document> {
         let id = self.next.get();
         self.next.set(id + 1);
         let start_rich =
             self.initial_markdown_rich(path.as_deref(), source.disk_len(), restored_mode);
-        let doc = self.make_document(id, source, path, None, start_rich);
-        self.show_new(doc.clone());
-        doc
+        self.make_document(id, source, path, None, start_rich)
     }
     fn initial_markdown_rich(
         &self,
@@ -1357,8 +1403,11 @@ impl Shell {
         large: Option<Rc<LargeFile>>,
         start_rich: bool,
     ) -> Rc<Document> {
+        let path = self.owner.run(|| signal(path));
         let rich = self.owner.run(|| source.sibling().expect("rich view"));
-        let gate = self.owner.run(|| ModeGate::new(source.clone(), rich));
+        let gate = self
+            .owner
+            .run(|| ModeGate::new_with_document_path(source.clone(), rich, path));
         if start_rich {
             self.owner.run(|| gate.to_rich());
         }
@@ -1368,7 +1417,6 @@ impl Shell {
             .run(component_ref::<nsh_base::rich_editor::view::RichEditor>);
         let controls = self.owner.run(|| RichControlSet::new(&gate, &source));
         let wrap = self.owner.run(|| signal(None));
-        let path = self.owner.run(|| signal(path));
         Rc::new(Document {
             id,
             path,
@@ -1453,7 +1501,7 @@ impl Shell {
         {
             return Some("大文档已暂时关闭自动换行，设置保持原值。".into());
         }
-        if id == "texzi.markdown.toggleSource"
+        if matches!(id, "texzi.markdown.toggleSource" | COPY_MARKDOWN)
             && !self.current().is_some_and(|doc| doc.is_markdown())
         {
             return Some("当前文档未采用 Markdown 语言模式。".into());
@@ -2431,26 +2479,28 @@ impl Shell {
         if !doc.editable_body_ready() || self.split.get().is_some() {
             return None;
         }
-        let source = match doc.source.sibling_source() {
-            Ok(v) => v,
+        let second = match self.secondary_document_view(doc) {
+            Ok(second) => second,
             Err(e) => {
                 self.explain("无法拆分", &e);
                 return None;
             }
         };
-        let rich = match source.sibling() {
-            Ok(v) => v,
-            Err(e) => {
-                self.explain("无法拆分", &e);
-                return None;
-            }
-        };
-        let gate = ModeGate::new(source.clone(), rich);
+        self.split_share.set(splitter::EQUAL_SHARE);
+        self.split.set(Some(second.clone()));
+        self.split_down.set(down);
+        Some(second)
+    }
+
+    fn secondary_document_view(&self, doc: &Rc<Document>) -> Result<Rc<Document>, String> {
+        let source = doc.source.sibling_source()?;
+        let rich = source.sibling()?;
+        let gate = ModeGate::new_with_document_path(source.clone(), rich, doc.path);
         let reference = component_ref::<Editor>();
         let rich_reference = component_ref::<nsh_base::rich_editor::view::RichEditor>();
         let controls = RichControlSet::new(&gate, &source);
         let wrap = signal(doc.wrap.get());
-        let second = Rc::new(Document {
+        Ok(Rc::new(Document {
             id: doc.id,
             path: doc.path,
             language_mode: doc.language_mode,
@@ -2470,11 +2520,7 @@ impl Shell {
             pending_mode: signal(None),
             import_complete: Cell::new(doc.import_complete.get()),
             body: element_ref(),
-        });
-        self.split_share.set(splitter::EQUAL_SHARE);
-        self.split.set(Some(second.clone()));
-        self.split_down.set(down);
-        Some(second)
+        }))
     }
     fn focus_group(&self, index: u8) {
         self.zen_exit.reset();
@@ -2534,6 +2580,9 @@ impl Shell {
             || (panel == text_transform_panel::PANEL && self.text_transform.composing())
             || (panel == "folder" && self.search_composing.get())
             || (find_panel::is_open(&panel) && self.find_panel.editing())
+            || self
+                .current()
+                .is_some_and(|doc| doc.controls.equation_composing.get())
     }
 
     fn escape_blocked(&self) -> bool {
@@ -3058,7 +3107,7 @@ impl Shell {
         }
         use crate::rich_projection::ResourceKind;
         let result = match action {
-            FormatAction::Mark(id) => return self.run(id),
+            FormatAction::Command(id) => return self.run(id),
             FormatAction::Paragraph => doc.controls.blocks.begin(),
             FormatAction::Link => doc.controls.resources.begin(ResourceKind::Link),
             FormatAction::Image => doc.controls.resources.begin(ResourceKind::Image),
@@ -3212,6 +3261,16 @@ fn source_command(id: &str) -> Option<EditorCommand> {
     })
 }
 fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    let spacing = s.settings.clone();
+    let spacing_gate = doc.gate.clone();
+    effect(move || {
+        let enabled = spacing
+            .effective(settings::MARKDOWN_AUTO_CJK_SPACING, None)
+            .0
+            .as_bool()
+            .unwrap_or_default();
+        spacing_gate.set_auto_cjk_spacing(enabled);
+    });
     let history_shell = Rc::downgrade(&s);
     let history_doc = Rc::downgrade(&doc);
     doc.gate.bind_history_pane(s.owner, move || {
@@ -3399,6 +3458,14 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 );
                 crate::raw_block_controls::provide(rich.clone(), controls_owner, focus.clone());
                 let table = table_hud::TableHud::new(escape.clone(), focus_doc.clone(), second);
+                let slash = rich_slash::SlashPicker::new(escape.clone(), focus_doc.clone(), second);
+                let equation = rich_equation::layer(escape.clone(), focus_doc.clone(), second);
+                let block_menu = rich_block_menu::handler(
+                    escape.clone(), focus_doc.clone(), second, slash.clone(),
+                );
+                wiki_navigation::bind(&escape, &focus_doc, second);
+                let paste_gate = focus_doc.gate.clone();
+                let image_document_path = focus_doc.path;
                 let rich_escape = table.clone();
                 let typography = controls_shell.clone();
                 // Use the native view that owns the editor and its viewport tools.
@@ -3423,6 +3490,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         code_controls.clone(),
                         focus.clone(),
                     ))
+                    .child(slash.dialog())
                     .child(
                         view()
                             .element_ref(&focus_scope)
@@ -3435,6 +3503,9 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .element_ref(&body)
                                     .component_ref(&rich_reference)
                                     .editor(rich.session())
+                                    .outline_folding(true)
+                                    .block_drag_handles(true)
+                                    .on_block_menu_request(block_menu)
                                     .application_shortcuts({
                                         let mut strokes =
                                             crate::native_menu::application_shortcuts();
@@ -3455,6 +3526,11 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             && !switching_mode
                                     })
                                     .viewport_layer(table.layer(focus))
+                                    .bubble_menu(view().items_start().child(slash.layer()).child(equation))
+                                    .bubble_menu_placement(nsh_core::overlay::Placement::Bottom)
+                                    .on_paste_files(move |files: &nsh_base::rich_editor::view::RichEditorPastedFiles| {
+                                        paste_gate.paste_quiet_images(image_document_path, files);
+                                    })
                                     .on_unhandled_escape(move |_: &()| {
                                         if !rich_escape.escape_from_body() {
                                             escape.handle_rich_escape(document, second);
@@ -5664,7 +5740,7 @@ fn palette_commands(
     let rich_ids: Vec<_> = matched
         .iter()
         .map(|(command, _)| command.id.as_str())
-        .filter(|id| crate::rich_commands::handles(id))
+        .filter(|id| *id != COPY_MARKDOWN && crate::rich_commands::handles(id))
         .collect();
     let markdown = (!rich_ids.is_empty())
         .then(|| shell.current())

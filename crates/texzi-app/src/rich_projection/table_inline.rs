@@ -11,7 +11,6 @@ use nsh_base::rich_editor::{
     transform::ReplaceStep,
 };
 use serde_json::Value;
-use std::ops::Range;
 
 pub(super) const NODE: &str = "tableInlineSource";
 // The disposable token is parsed as inline HTML by the Markdown reader,
@@ -28,21 +27,38 @@ pub(super) fn raw_phrase(node: &mdast::Node) -> bool {
     )
 }
 
+pub(super) fn node_name(node: &mdast::Node, in_cell: bool) -> Option<&'static str> {
+    match node {
+        mdast::Node::InlineMath(_) => Some(super::equations::NODE),
+        mdast::Node::FootnoteReference(_) => Some(super::footnotes::NODE),
+        _ if in_cell && raw_phrase(node) => Some(NODE),
+        _ => None,
+    }
+}
+
 pub(super) fn extension() -> Extension {
-    Extension::node(NODE, |_| {
+    source_extension(NODE, "span", DOM_SOURCE)
+}
+
+pub(super) fn note_extension() -> Extension {
+    source_extension(super::footnotes::NODE, "sup", "data-texzi-footnote-source")
+}
+
+fn source_extension(name: &'static str, tag: &'static str, attr: &'static str) -> Extension {
+    Extension::node(name, move |_| {
         let mut spec = NodeSpec::default();
         spec.group = Some("inline".into());
         spec.inline = true;
         spec.atom = true;
         let mut source_attr = AttrSpec::default();
-        source_attr.parse_html = Some(AttrParse::Attribute(DOM_SOURCE.into()));
+        source_attr.parse_html = Some(AttrParse::Attribute(attr.into()));
         source_attr.rendered = false;
         spec.attrs.push(("source".into(), source_attr));
         spec.parse_dom
-            .push(ParseRule::tag(format!("span[{DOM_SOURCE}]")));
+            .push(ParseRule::tag(format!("{tag}[{attr}]")));
         spec.to_dom = Some(
-            DomOutputSpec::tag("span")
-                .attr_of(DOM_SOURCE, "source")
+            DomOutputSpec::tag(tag)
+                .attr_of(attr, "source")
                 .child(DomOutputSpec::AttrText("source".into())),
         );
         spec.render_text = Some(TextRender::new(|node| {
@@ -51,7 +67,9 @@ pub(super) fn extension() -> Extension {
                 .get("source")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if html_break(source) {
+            if let Some(id) = super::footnotes::id_of_reference(node) {
+                id.to_owned()
+            } else if html_break(source) {
                 "\n".to_owned()
             } else {
                 source.to_owned()
@@ -69,12 +87,12 @@ pub(super) fn paste_edit(
     next: &Node,
     step: &ReplaceStep,
 ) -> Result<Option<(SourceEdit, Projection)>, String> {
-    if !step
-        .slice
-        .content
-        .iter()
-        .any(|node| node.ty().name() == NODE)
-    {
+    if !step.slice.content.iter().any(|node| {
+        matches!(
+            node.ty().name(),
+            NODE | super::equations::NODE | super::footnotes::NODE
+        )
+    }) {
         return Ok(None);
     }
     let candidate = |spelling: usize| {
@@ -93,7 +111,10 @@ pub(super) fn paste_edit(
         let to = projection.source_position(step.to)?;
         let mut inserted = String::new();
         for node in step.slice.content.iter() {
-            if node.ty().name() == NODE {
+            if matches!(
+                node.ty().name(),
+                NODE | super::equations::NODE | super::footnotes::NODE
+            ) {
                 inserted.push_str(node.attrs().get("source")?.as_str()?);
             } else {
                 inserted.push_str(&local_patch::inline_spellings(node.text()?)[spelling]);
@@ -104,7 +125,7 @@ pub(super) fn paste_edit(
         }
         let mut raw = projection.source.clone();
         raw.replace_range(from..to, &inserted);
-        let verified = Projection::parse(next.ty().schema(), raw).ok()?;
+        let verified = Projection::parse_live(next, raw).ok()?;
         (&verified.doc == next).then_some(((from..to, inserted), verified))
     };
     (0..3)
@@ -132,7 +153,7 @@ pub(super) fn import(
     ast: &mdast::Node,
     source: &str,
     definitions: &[&mdast::Definition],
-    spans: &[Range<usize>],
+    spans: &[&mdast::Node],
 ) -> Option<Node> {
     let span = ast.position()?;
     if source
@@ -144,8 +165,11 @@ pub(super) fn import(
     let edits = spans
         .iter()
         .enumerate()
-        .map(|(i, range)| (range.clone(), format!("{PREFIX}{i}{SUFFIX}")))
-        .collect();
+        .map(|(i, node)| {
+            let p = node.position()?;
+            Some((p.start.offset..p.end.offset, format!("{PREFIX}{i}{SUFFIX}")))
+        })
+        .collect::<Option<_>>()?;
     let input = references::import_with_source_edits(ast, source, definitions, edits)?;
     let imported = super::import_format().parse(schema, &input).ok()?;
     let mut seen = vec![false; spans.len()];
@@ -160,7 +184,7 @@ fn restore(
     schema: &Schema,
     node: &Node,
     source: &str,
-    spans: &[Range<usize>],
+    spans: &[&mdast::Node],
     seen: &mut [bool],
 ) -> Option<Vec<Node>> {
     if let Some(mut text) = node.text() {
@@ -175,13 +199,23 @@ fn restore(
             if std::mem::replace(found, true) {
                 return None;
             }
-            let raw = source.get(spans.get(index)?.clone())?;
-            let attrs = Attrs::from([("source".into(), Value::String(raw.to_owned()))]);
-            children.push(
+            let token = *spans.get(index)?;
+            let p = token.position()?;
+            let raw = source.get(p.start.offset..p.end.offset)?;
+            let restored = if let mdast::Node::InlineMath(math) = token {
+                if let Some(latex) = super::equations::inline_latex(source, math) {
+                    super::equations::node(schema, raw, &latex, false, node.marks())?
+                } else {
+                    schema.text(raw, node.marks().to_vec())
+                }
+            } else {
+                let kind = node_name(token, true)?;
+                let attrs = Attrs::from([("source".into(), Value::String(raw.to_owned()))]);
                 schema
-                    .node(NODE, Some(attrs), Fragment::empty(), node.marks().to_vec())
-                    .ok()?,
-            );
+                    .node(kind, Some(attrs), Fragment::empty(), node.marks().to_vec())
+                    .ok()?
+            };
+            children.push(restored);
             text = remaining;
         }
         if !text.is_empty() {

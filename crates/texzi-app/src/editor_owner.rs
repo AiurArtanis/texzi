@@ -10,6 +10,7 @@ mod cold_history;
 mod commands;
 mod files;
 mod heading_spaces;
+mod reorder;
 mod search;
 pub(crate) use files::SaveError;
 pub(crate) use files::{
@@ -106,6 +107,46 @@ fn grapheme_count(rope: &Rope, range: Range<usize>) -> usize {
 }
 
 impl NativeView {
+    pub(crate) fn edit_scoped(
+        &self,
+        revision: u64,
+        epoch: u64,
+        edits: Vec<(Range<usize>, String)>,
+        after: ExternalSelections,
+        kind: doc::InputKind,
+    ) -> Result<ExternalUpdate, String> {
+        let mut store = self.owner.store.borrow_mut();
+        let tick = self.owner.clock.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let plan = store
+            .plan_view_edits(
+                self.view,
+                doc::Revision(revision),
+                epoch,
+                edits,
+                after.ranges,
+                after.primary,
+                kind,
+                tick,
+            )
+            .map_err(err)?;
+        let previous_spaces = self.heading_spaces_in(&store, revision);
+        let r = store.submit_view(plan).map_err(err)?;
+        if r.changed && !previous_spaces.is_empty() && !r.forward.is_empty() {
+            let surviving = previous_spaces.after_source_edit(&r);
+            self.record_spaces_at(&store, &r.snapshot, &surviving);
+        }
+        if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            log::info!(
+                "TX04_IME_OWNER action=submit kind={:?} previous={} revision={} bytes={}",
+                kind,
+                r.previous.0,
+                r.snapshot.revision.0,
+                r.snapshot.body.len_bytes()
+            );
+        }
+        self.update(&store, r)
+    }
+
     #[cfg(test)]
     pub fn from_text(raw: &str) -> Rc<Self> {
         let mut store = doc::Store::new(doc::HistoryBudget::default());
@@ -170,8 +211,7 @@ impl NativeView {
     pub fn fixture(raw: &str) -> Rc<Self> {
         Self::from_text(raw)
     }
-    #[cfg(test)]
-    pub fn inspect<R>(&self, f: impl FnOnce(&doc::Store, doc::ViewId) -> R) -> R {
+    pub(crate) fn inspect<R>(&self, f: impl FnOnce(&doc::Store, doc::ViewId) -> R) -> R {
         f(&self.owner.store.borrow(), self.view)
     }
     pub(crate) fn has_single_caret(&self) -> bool {
@@ -383,41 +423,12 @@ impl ExternalDocument for NativeView {
         after: ExternalSelections,
         kind: ExternalEditKind,
     ) -> Result<ExternalUpdate, String> {
-        let mut store = self.owner.store.borrow_mut();
         let kind = match kind {
             ExternalEditKind::Typing => doc::InputKind::Typing,
             ExternalEditKind::ImeCommit => doc::InputKind::ImeCommit,
             _ => doc::InputKind::Structural,
         };
-        let tick = self.owner.clock.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let plan = store
-            .plan_view_edits(
-                self.view,
-                doc::Revision(revision),
-                epoch,
-                edits,
-                after.ranges,
-                after.primary,
-                kind,
-                tick,
-            )
-            .map_err(err)?;
-        let previous_spaces = self.heading_spaces_in(&store, revision);
-        let r = store.submit_view(plan).map_err(err)?;
-        if r.changed && !previous_spaces.is_empty() && !r.forward.is_empty() {
-            let surviving = previous_spaces.after_source_edit(&r);
-            self.record_spaces_at(&store, &r.snapshot, &surviving);
-        }
-        if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
-            log::info!(
-                "TX04_IME_OWNER action=submit kind={:?} previous={} revision={} bytes={}",
-                kind,
-                r.previous.0,
-                r.snapshot.revision.0,
-                r.snapshot.body.len_bytes()
-            );
-        }
-        self.update(&store, r)
+        self.edit_scoped(revision, epoch, edits, after, kind)
     }
     fn history(&self, revision: u64, epoch: u64, undo: bool) -> Result<ExternalUpdate, String> {
         let mut store = self.owner.store.borrow_mut();

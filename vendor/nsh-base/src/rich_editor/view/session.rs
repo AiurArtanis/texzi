@@ -463,6 +463,12 @@ impl EditorSession {
 
     fn paste(&self, text: &str, html: &str, plain: bool) -> bool {
         let state = self.state();
+        if let Some(slice) =
+            state.some_prop(|p| p.clipboard_content_parser(&state, text, html, plain))
+        {
+            return slice.content.size() != 0
+                && self.dispatch(paste_transaction(&state, slice)).is_ok();
+        }
         let Some(mut slice) = parse_paste(&state, text, html, plain) else {
             return false;
         };
@@ -830,6 +836,7 @@ pub(crate) fn parse_paste(
     plain: bool,
 ) -> Option<Slice> {
     let from = state.selection().resolved_from().clone();
+
     let in_code = from.parent().ty().spec().code;
     if !html.is_empty() && !in_code {
         let mut html = html.to_owned();

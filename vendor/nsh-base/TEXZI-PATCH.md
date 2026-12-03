@@ -72,3 +72,25 @@ The application can style an editable paragraph that begins with an image and ha
 From the workspace on Windows x64, run `cargo test --workspace --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1`. Document/source/rich integration, mode switches, focus, Zen Escape, and shortcut arbitration are exercised by texzi's workspace tests. CI builds and packages the same checkout.
 
 - `Command` 提供可选 `scope_page` 与 `on_scope_page`，用于同一 Spotlight 输入和真实结果间的 Tab／Shift+Tab 域切换。域变化选择首个可用结果并复用匹配计数，原有箭头与执行继续使用命令组件。输入法组合期间保留原生 Enter／Esc，并防止逃逸的 Tab 改焦。未传 scope 的 Command 保持既有行为。应用定向验证入口在 `app_shell/spotlight_tests.rs`。
+
+The optional Rust clipboard parser sees text, HTML and paste mode together. A claimed slice goes straight to the same paste transaction so subsequent markup rules cannot reinterpret its literals. Returning None retains the original parser and plugin chain. File and URI drops retain their own route.
+
+The Markdown importer supplies an editable paragraph for an empty blockquote, matching the schema minimum and preserving the original quote marker through Texzi’s source map.
+
+Markdown cell cuts retain the native clipboard payload and allow a structured editor to clear the copied cells without replacing their table grammar. The default cut deletion stays in use for other selections.
+
+`RichEditor::outline_folding(true)` adds per-view controls to headings and list items with nested blocks. The visible rows keep their original model positions. Each split pane owns its own folds, while the full Markdown and its history remain in the document owner. A selection directed into a hidden block opens its ancestors. A destructive edit across hidden blocks must preserve them; when it cannot be mapped, the view reveals the affected text for review. The mounted Windows Core cases are in `rich_owner/quiet_edit/outline_fold_tests.rs`.
+
+An inline atom with a superscript DOM tag and a text renderer uses a text-top attachment at three quarters of its inherited font size. The caret and selection span the whole label as one document position. Texzi uses this for Markdown footnote references.
+
+The rich editor preserves the visual side of a wrapped row boundary when Shift+Home or Shift+End extends a text selection. This keeps repeated End on the same CJK row when its last position also starts the following row.
+
+Mixed bitmap and rich text clipboard payloads can be resolved by an editor plugin before the existing file or content handler runs. File-manager URIs keep their separate route.
+
+The optional RichEditor block_drag_handles property adds an editable block grip to paragraphs, headings, quoted blocks, list items, code, standalone images, tables and dividers. A short press selects the block and sends BlockMenuRequest with its position, revision and window-local anchor. A drag uses the existing editor drop cursor and transaction. The mounted tests in outline_fold_tests/drag_readonly.rs check cancellation, the editable gate, disk bytes and undo.
+
+On an empty editable top-level paragraph the control displays a plus. It puts the caret inside the current blank and sends the same request with `insert_only` set. Empty paragraphs do not start a block drag.
+
+List and quote children may have their own grip. Table cell content and callout internals never get one. A handle drop retains its whole-node selection and an origin marker so a source-owning editor can verify the exact sibling permutation.
+
+A closed top-level heading grip moves its complete sibling section. Its node selection ends at the hidden boundary without expanding it. The source-owning editor validates the complete section, original node identities and Markdown source before publishing the transaction.

@@ -16,6 +16,7 @@ name = "texzi"
 path = "src/bin/texzi.rs"
 
 [dependencies]
+quiet_core.workspace = true
 log.workspace = true
 texzi-document = { path = "../texzi-document" }
 texzi-search = { path = "../texzi-search" }
@@ -33,7 +34,7 @@ sha2 = "=0.10.9"
 unicode-properties = { version = "=0.1.5", default-features = false, features = ["general-category"] }
 unicode-script = "=0.5.9"
 url = "=2.5.8"
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+windows-sys = { version = "=0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 tokio = { version = "=1.54.1", features = ["rt"] }

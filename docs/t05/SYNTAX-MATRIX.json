@@ -1372,16 +1372,19 @@
       "display": {
         "nodes": [
           {
-            "name": "codeBlock",
-            "min": 2
+            "name": "quietEquation",
+            "min": 1,
+            "attrs": { "source": "$x_1 + y^2$", "display": false }
+          },
+          {
+            "name": "quietEquation",
+            "min": 1,
+            "attrs": { "source": "$$\na + b = c\n$$", "display": true }
           }
         ],
         "marks": [],
         "visible": [],
-        "literal_blocks": [
-          "$x_1 + y^2$",
-          "$$\na + b = c\n$$"
-        ]
+        "literal_blocks": ["<opaque-neighbor data-stay=\"yes\">untouched</opaque-neighbor>"]
       },
       "direct_edits": [],
       "coverage": {
@@ -1553,16 +1556,16 @@
       "display": {
         "nodes": [
           {
-            "name": "codeBlock",
-            "min": 3
+            "name": "footnoteReference",
+            "min": 1,
+            "attrs": { "source": "[^note]" }
           }
         ],
         "marks": [],
-        "visible": [],
+        "visible": ["text", "[^note]: note body"],
         "literal_blocks": [
-          "text[^note]",
-          "[^note]: note body",
-          "::: custom\nopaque body\n:::"
+          "::: custom\nopaque body\n:::",
+          "<opaque-neighbor data-stay=\"yes\">untouched</opaque-neighbor>"
         ]
       },
       "direct_edits": [],

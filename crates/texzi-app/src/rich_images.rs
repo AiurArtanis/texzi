@@ -135,6 +135,13 @@ struct ImageNodeView {
 }
 impl NodeView for ImageNodeView {
     fn create(&self, cx: &NodeViewCx, node: &Node) -> AnyElement {
+        if let Some(raw) = node
+            .attrs()
+            .get(crate::rich_projection::wiki_images::SPELLING)
+            .and_then(serde_json::Value::as_str)
+        {
+            return wiki_picture(cx, node, raw, self.document.as_deref());
+        }
         let attr = |name: &str| {
             node.attrs()
                 .get(name)
@@ -295,6 +302,62 @@ impl NodeView for ImageNodeView {
             ))
             .into_element()
     }
+}
+
+fn wiki_picture(cx: &NodeViewCx, node: &Node, raw: &str, document: Option<&Path>) -> AnyElement {
+    let spelling = raw.to_owned();
+    let Some((picture, width)) = crate::rich_projection::wiki_images::asset(node, document) else {
+        return text(spelling).into_element();
+    };
+    let name = node
+        .attrs()
+        .get("src")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let failed = signal(false);
+    let size = signal((width.unwrap_or(240.), 1.5));
+    let get_pos = cx.get_pos();
+    let session = cx.session.clone();
+    let payload = signal::<Option<Arc<str>>>(None);
+    spawn(async move {
+        if let Ok(Some(src)) = blocking(move || picture.load()).await {
+            payload.set(Some(src));
+        }
+    });
+    view()
+        .max_w(relative(1.))
+        .focusable(false)
+        .role(AccessibilityRole::Button)
+        .label(format!("选择嵌入图片 · {name}"))
+        .on_press(move |_: &()| {
+            if let Some(pos) = get_pos() {
+                let _ = select_image(&session, pos);
+            }
+        })
+        .child(dynamic(move || {
+            if failed.get() {
+                return text(spelling.clone()).into_element();
+            }
+            let Some(uri) = payload.get() else {
+                return text(spelling.clone()).into_element();
+            };
+            image(nsh_core::element::ImageSrc::from(uri))
+                .object_fit(ResizeMode::Contain)
+                .label(name.clone())
+                .w(move || px(size.get().0))
+                .max_w(relative(1.))
+                .aspect_ratio(move || size.get().1)
+                .on_load(move |actual: &Size<DevicePixels>| {
+                    let (w, h) = (actual.width.0 as f32, actual.height.0 as f32);
+                    if w > 0. && h > 0. {
+                        size.set((width.unwrap_or(w), w / h));
+                    }
+                })
+                .on_error(move |_: &str| failed.set(true))
+                .into_element()
+        }))
+        .into_element()
 }
 
 /// Call before mounting the RichEditor, using the document's actual file path.

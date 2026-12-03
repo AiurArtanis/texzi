@@ -10,6 +10,8 @@ use nsh_base::rich_editor::{
 use std::ops::Range;
 
 type SourceEdit = (Range<usize>, String);
+mod matrix;
+pub(super) use matrix::matrix_edits;
 
 pub(super) struct SourceRow {
     range: Range<usize>,
@@ -113,6 +115,54 @@ struct SourceTable {
     separator: SourceRow,
     columns: usize,
 }
+/// Extract the selected columns using the authored separators and cell spelling.
+pub(super) fn copy_rectangle(
+    block: &Block,
+    source: &str,
+    rect: nsh_base::rich_editor::tables::Rect,
+    body: &texzi_document::Body,
+) -> Result<String, String> {
+    let table = SourceTable::parse(block, source, None)?;
+    let selected = table
+        .rows
+        .get(rect.top..rect.bottom)
+        .filter(|rows| !rows.is_empty())
+        .ok_or("无有效选中行")?;
+    if rect.left >= rect.right || rect.right > table.columns {
+        return Err("无有效选中列".into());
+    }
+    let write_row = |out: &mut String, row: &SourceRow| -> Result<(), String> {
+        out.push('|');
+        for cell in &row.cells[rect.left..rect.right] {
+            out.push_str(source.get(cell.clone()).ok_or("没有精确的单元格来源")?);
+            out.push('|');
+        }
+        Ok(())
+    };
+    let mut out = String::new();
+    for (index, row) in selected.iter().enumerate() {
+        if index > 0 {
+            let at = if index == 1 {
+                table.separator.range.end
+            } else {
+                selected[index - 1].range.end
+            };
+            out.push_str(&body.source_spelling(at..at + 1).ok_or("没有原行结尾")?);
+        }
+        write_row(&mut out, row)?;
+        if index == 0 {
+            let at = if row.range.end < source.len() && source.as_bytes()[row.range.end] == b'\n' {
+                row.range.end
+            } else {
+                table.rows[0].range.end
+            };
+            out.push_str(&body.source_spelling(at..at + 1).ok_or("没有表格行结尾")?);
+            write_row(&mut out, &table.separator)?;
+        }
+    }
+    Ok(out)
+}
+
 impl SourceTable {
     fn parse(block: &Block, source: &str, local_row: Option<usize>) -> Result<Self, String> {
         let body = block.table_source_span(source);
@@ -270,22 +320,12 @@ impl SourceTable {
             TableAction::AlignDefault
             | TableAction::AlignLeft
             | TableAction::AlignCenter
-            | TableAction::AlignRight => {
-                let range = marker_core(source, &self.separator.cells[column])?;
-                let dashes = source[range.clone()].trim_matches(':');
-                let left = if matches!(action, TableAction::AlignLeft | TableAction::AlignCenter) {
-                    ":"
-                } else {
-                    ""
-                };
-                let right = if matches!(action, TableAction::AlignRight | TableAction::AlignCenter)
-                {
-                    ":"
-                } else {
-                    ""
-                };
-                vec![(range, format!("{left}{dashes}{right}"))]
-            }
+            | TableAction::AlignRight => super::table_alignment::colon_edits(
+                source,
+                &self.separator.cells[column],
+                matches!(action, TableAction::AlignLeft | TableAction::AlignCenter),
+                matches!(action, TableAction::AlignRight | TableAction::AlignCenter),
+            )?,
             TableAction::Header => {
                 let mut changes = vec![(
                     rows[0].range.clone(),
@@ -313,7 +353,7 @@ impl SourceTable {
     }
 }
 
-fn marker_core(source: &str, range: &Range<usize>) -> Result<Range<usize>, String> {
+pub(super) fn marker_core(source: &str, range: &Range<usize>) -> Result<Range<usize>, String> {
     let raw = &source[range.clone()];
     let trimmed = raw.trim_matches([' ', '\t']);
     let dashes = trimmed.trim_matches(':');
@@ -422,7 +462,7 @@ pub(super) fn transaction_edits(
         for (range, text) in edits.iter().rev() {
             raw.replace_range(range.clone(), text);
         }
-        if Projection::parse(next.ty().schema(), raw).is_ok_and(|p| p.doc == *next) {
+        if Projection::parse_live(next, raw).is_ok_and(|p| p.doc == *next) {
             return Ok(Some(edits));
         }
     }

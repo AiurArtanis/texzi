@@ -13,7 +13,8 @@ pub(super) struct Unit {
 #[derive(Clone, Default)]
 pub(super) struct TextMap {
     pub units: Vec<Unit>,
-    inline_start: usize,
+    pub(super) inline_start: usize,
+    pub(super) wiki: Vec<super::wiki_projection::VisibleWiki>,
 }
 
 struct Atom {
@@ -116,6 +117,22 @@ fn decoded_atom(
     })
 }
 
+/// Source and rendered byte boundaries for unescaped syntax within one text leaf.
+pub(super) fn text_units(
+    text: &mdast::Text,
+    source: &str,
+) -> Option<Vec<(Range<usize>, Range<usize>)>> {
+    let at = text.position.as_ref()?;
+    decoded_atom(
+        source.get(at.start.offset..at.end.offset)?,
+        &text.value,
+        at.start.offset,
+        false,
+        false,
+    )
+    .map(|atom| atom.units)
+}
+
 /// Remove only the indentation owned by the opening fence. Spaces beyond
 /// that indentation are real code, even on lines with identical text.
 fn indented_fence_atom(body: &str, value: &str, start: usize, indent: usize) -> Option<Atom> {
@@ -154,6 +171,11 @@ fn indented_fence_atom(body: &str, value: &str, start: usize, indent: usize) -> 
 fn atoms(node: &mdast::Node, source: &str, out: &mut Vec<Atom>, in_table_cell: bool) -> Option<()> {
     let p = node.position();
     let atom = match node {
+        mdast::Node::InlineMath(m) if super::equations::inline_latex(source, m).is_none() => {
+            let p = p?;
+            let raw = source.get(p.start.offset..p.end.offset)?;
+            Some(decoded_atom(raw, raw, p.start.offset, true, false)?)
+        }
         mdast::Node::Text(t) => {
             let p = p?;
             Some(decoded_atom(
@@ -282,6 +304,10 @@ fn atoms(node: &mdast::Node, source: &str, out: &mut Vec<Atom>, in_table_cell: b
 
 impl TextMap {
     pub(super) fn shift_source(&mut self, bytes: usize) {
+        for hit in &mut self.wiki {
+            hit.link.source.start += bytes;
+            hit.link.source.end += bytes;
+        }
         for unit in &mut self.units {
             unit.source.start += bytes;
             unit.source.end += bytes;
@@ -294,6 +320,7 @@ impl TextMap {
         source: &str,
         opaque: bool,
         span: Range<usize>,
+        has_underline: bool,
     ) -> Self {
         let mut parsed = Vec::new();
         if opaque {
@@ -353,16 +380,26 @@ impl TextMap {
         }
         fn inline_atoms(
             node: &mdast::Node,
+            source: &str,
             in_table_cell: bool,
+            has_underline: bool,
             out: &mut Vec<(&'static str, Range<usize>)>,
         ) {
             let kind = match node {
                 mdast::Node::Image(_) | mdast::Node::ImageReference(_) => Some("image"),
                 mdast::Node::Break(_) => Some("hardBreak"),
-                _ if in_table_cell && super::table_inline::raw_phrase(node) => {
-                    Some(super::table_inline::NODE)
+                mdast::Node::Html(h)
+                    if has_underline && matches!(h.value.as_str(), "<u>" | "</u>") =>
+                {
+                    None
                 }
-                _ => None,
+                mdast::Node::Math(_) => Some(super::equations::NODE),
+                mdast::Node::InlineMath(m)
+                    if super::equations::inline_latex(source, m).is_none() =>
+                {
+                    None
+                }
+                _ => super::table_inline::node_name(node, in_table_cell),
             };
             if let (Some(kind), Some(p)) = (kind, node.position()) {
                 out.push((kind, p.start.offset..p.end.offset));
@@ -371,21 +408,44 @@ impl TextMap {
                 for child in children {
                     inline_atoms(
                         child,
+                        source,
                         in_table_cell || matches!(node, mdast::Node::TableCell(_)),
+                        has_underline,
                         out,
                     );
                 }
             }
         }
+        // A bare quote marker owns no text span. Its editable paragraph has
+        // one caret, immediately after the authored quote prefix.
+        if !opaque
+            && matches!(ast, mdast::Node::Blockquote(q) if q.children.is_empty())
+            && node.ty().name() == "blockquote"
+            && node.child_count() == 1
+            && let Some(span) = ast.position()
+            && source
+                .get(span.start.offset..span.end.offset)
+                .is_some_and(|line| line.trim_matches([' ', '\t']) == ">")
+        {
+            let byte = span.end.offset;
+            units.push(Unit {
+                rich: 2..2,
+                source: byte..byte,
+            });
+        }
         let inline_start = units.len();
         if !opaque {
             let mut ast_atoms = Vec::new();
-            inline_atoms(ast, false, &mut ast_atoms);
+            inline_atoms(ast, source, false, has_underline, &mut ast_atoms);
             let mut rich_atoms = Vec::new();
             node.descendants(&mut |n, at, _, _| {
                 if matches!(
                     n.ty().name(),
-                    "image" | "hardBreak" | super::table_inline::NODE
+                    "image"
+                        | "hardBreak"
+                        | super::table_inline::NODE
+                        | super::equations::NODE
+                        | super::footnotes::NODE
                 ) {
                     rich_atoms.push((n.ty().name().to_owned(), at + 1..at + 1 + n.node_size()));
                 }
@@ -405,6 +465,7 @@ impl TextMap {
         Self {
             units,
             inline_start,
+            wiki: Vec::new(),
         }
     }
 

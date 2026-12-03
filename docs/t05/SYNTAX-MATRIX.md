@@ -20,6 +20,8 @@ f66真实GUI任务行尾Enter拒绝另见[空任务投影决策](../decisions/20
 
 机器可读固定语料与分层状态在 [SYNTAX-MATRIX.json](SYNTAX-MATRIX.json)，执行代码在 [syntax_matrix_tests.rs](../../crates/texzi-app/src/syntax_matrix_tests.rs)。JSON 的每一行分别保留 original_bytes、formatted_display、direct_edit、source_reachable、component、gui、manual 和证据引用。
 
+目前的组件断言沿用 MD14 和 MD16 的原始混合行尾语料，验证行内、块公式的真实节点和定界符，以及脚注上标节点与可编辑定义。自定义容器和未知 HTML 邻块继续按原样检查。下表保留首版基线的历史验收范围。
+
 | ID | PRD 原语法行 | 已编写的严格组件行为 | 仍须独立覆盖 |
 |---|---|---|---|
 | MD01 | 段落、空行、软/硬换行 | 可见叶输入，软/硬换行节点保留 | Enter 拆段、Shift+Enter、Backspace、真实输入 |

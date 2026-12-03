@@ -136,6 +136,25 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                     .child(content(rv.clone()))
                     .children(thumb),
             )
+            .children(rv.props.outline_folding.get_untracked().then(|| {
+                let notice = rv.fold_notice;
+                when(
+                    move || notice.get(),
+                    || {
+                        let message = "已展开选区中的折叠正文，请确认选区后重新编辑。";
+                        view()
+                            .absolute()
+                            .bottom(px(4.))
+                            .left(px(4.))
+                            .right(px(4.))
+                            .pointer_events(PointerEvents::None)
+                            .bg(move || theme().background)
+                            .role(AccessibilityRole::Alert)
+                            .label(message)
+                            .child(text(message))
+                    },
+                )
+            }))
             .child(sink(rv))
             .child(when(
                 move || props.viewport_layer.get().is_some(),
@@ -859,6 +878,92 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         true if terminal => wrapper.flex_row().child(marker(rv.clone(), item, true)),
         true => wrapper.relative().child(marker(rv.clone(), item, false)),
         false => wrapper,
+    };
+    let wrapper = if rv.props.block_drag_handles.get_untracked()
+        && is_desktop()
+        && !terminal
+        && super::block_handles::kind(&first.node).is_some()
+        && rv.offers_block_handle(id)
+    {
+        let hovered = rv.block_hover;
+        let depth = rv
+            .tree
+            .borrow()
+            .pos(id)
+            .and_then(|p| rv.session.state().doc().resolve(p).ok())
+            .map_or(0, |p| p.depth);
+        let leave = move || {
+            if hovered.with_untracked(|hits| hits.iter().any(|(_, hit)| *hit == id)) {
+                hovered.update(|hits| hits.retain(|(_, hit)| *hit != id));
+            }
+        };
+        cleanup(leave);
+        wrapper
+            .relative()
+            .pl(px(20.0))
+            // An unmeasured image or the default horizontal rule can have zero
+            // height. Give its hover target the height of the grip itself.
+            .style_when(
+                move || super::block_handles::needs_grip_height(&item.get().node),
+                |s| s.min_h(px(20.0)),
+            )
+            .on_mouse_enter(move |_: &MouseEvent| {
+                if !hovered.with_untracked(|hits| hits.iter().any(|(_, hit)| *hit == id)) {
+                    hovered.update(|hits| hits.push((depth, id)));
+                }
+            })
+            .on_mouse_leave(move |_: &MouseEvent| leave())
+            .child(super::block_handles::grip(rv.clone(), item, id))
+    } else {
+        wrapper
+    };
+    let wrapper = if rv.props.outline_folding.get_untracked()
+        && matches!(first.node.ty().name(), "heading" | "listItem" | "taskItem")
+    {
+        let info = rv.clone();
+        let folded = computed(move || {
+            info.doc_rev.get();
+            info.fold_button(id)
+        });
+        let click = rv.clone();
+        wrapper
+            .relative()
+            .pr(move || px(if folded.get().is_some() { 20.0 } else { 0.0 }))
+            .child(when(
+                move || folded.get().is_some(),
+                move || {
+                    let click = click.clone();
+                    view()
+                        .absolute()
+                        .top(px(0.))
+                        .right(px(0.))
+                        .w(px(20.))
+                        .h(px(20.))
+                        .items_center()
+                        .justify_center()
+                        .role(AccessibilityRole::Button)
+                        .label(move || {
+                            super::folding::control_label(
+                                &item.get().node,
+                                folded.get() == Some(true),
+                            )
+                        })
+                        .accessibility_state(move || AccessibilityState {
+                            expanded: folded.get().map(|v| !v),
+                            ..Default::default()
+                        })
+                        .on_press(move |_: &()| click.toggle_fold(id))
+                        .child(text(move || {
+                            SharedString::from(if folded.get() == Some(true) {
+                                "▸"
+                            } else {
+                                "▾"
+                            })
+                        }))
+                },
+            ))
+    } else {
+        wrapper
     };
     // Tables are grids of their cells (`table.rs`).
     let wrapper = match (table_role(first.node.ty()), &kind) {
@@ -1896,6 +2001,17 @@ fn leaf(
     if render_kind(&node) == Some("image") {
         return styled(view_box()).child(image_of(&node)).into_element();
     }
+    // Use one aligned attachment so the caret crosses the whole superscript
+    // in one step even when its visible label contains several characters.
+    if dom_tag(&node) == Some("sup")
+        && let Some(render) = &node.ty().spec().render_text
+    {
+        let label = render.text(&node);
+        return styled(view_box())
+            .align_text_top()
+            .child(text(label).text_size(relative(0.75)))
+            .into_element();
+    }
     if let Some(drawn) = drawn {
         let (class_node, style_node) = (node.clone(), node);
         return text(drawn)
@@ -2341,6 +2457,7 @@ impl Rv {
         let spec = node.ty().spec();
         if self.node_view(node.ty().name()).is_some()
             || render_kind(node) == Some("image")
+            || dom_tag(node) == Some("sup")
             || spec.leaf_text.as_deref().is_some_and(|t| utf16_len(t) == 1)
         {
             return None;
