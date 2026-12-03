@@ -115,6 +115,7 @@ mod app {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn rich_classes() -> nsh_base::rich_editor::view::RichEditorClasses {
         rich_classes_for_editor(false, false, crate::origami::font_size("richBody"))
     }
