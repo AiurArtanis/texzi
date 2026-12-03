@@ -47,7 +47,7 @@ pub const MAX_EDIT_LINES: usize = 2_000_000;
 pub struct DocId(pub(crate) u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Revision(pub u64);
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StateToken(pub(crate) u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]

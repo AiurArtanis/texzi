@@ -17,6 +17,7 @@ mod frontmatter;
 mod heading_deletion;
 mod heading_import;
 mod heading_spaces;
+pub(crate) use heading_spaces::GeneratedSpaces;
 mod list_items;
 mod local_patch;
 mod plain_insert;
@@ -74,7 +75,7 @@ pub struct Projection {
     pub doc: Node,
     pub blocks: Vec<Block>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
-    generated_spaces: heading_spaces::GeneratedSpaces,
+    pub(crate) generated_spaces: GeneratedSpaces,
 }
 type SourceEdit = (Range<usize>, String);
 fn message(e: impl std::fmt::Display) -> String {

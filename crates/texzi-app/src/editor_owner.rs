@@ -9,6 +9,7 @@ use unicode_segmentation::UnicodeSegmentation;
 mod cold_history;
 mod commands;
 mod files;
+mod heading_spaces;
 mod search;
 pub(crate) use files::SaveError;
 pub(crate) use files::{
@@ -19,6 +20,7 @@ pub(crate) use search::SearchScope;
 pub struct Owner {
     loading_history: std::cell::Cell<bool>,
     search_scopes: search::ScopeRegistry,
+    heading_spaces: heading_spaces::History,
     store: RefCell<doc::Store>,
     changed: Signal<u64>,
     clock: Instant,
@@ -131,6 +133,7 @@ impl NativeView {
             owner: Rc::new(Owner {
                 loading_history: std::cell::Cell::new(false),
                 search_scopes: RefCell::default(),
+                heading_spaces: RefCell::default(),
                 store: RefCell::new(store),
                 changed: signal(0),
                 clock: Instant::now(),

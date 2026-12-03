@@ -66,8 +66,9 @@ impl RichOwner {
         status: Signal<String>,
         s: ExternalSnapshot,
         m: ExtensionManager,
-        p: Projection,
+        mut p: Projection,
     ) -> Result<Rc<Self>, String> {
+        p.generated_spaces = native.generated_heading_spaces(s.revision);
         if std::env::var_os("TEXZI_T05_FAIL_PREPARE").as_deref() == Some(std::ffi::OsStr::new("1"))
         {
             return Err("测试故障：富文本投影准备失败，已保留纯文本视图".into());
@@ -201,7 +202,8 @@ impl RichOwner {
             return Ok(());
         }
         let previous = self.session.state();
-        let projected = Projection::parse(previous.schema(), current.rope.to_string())?;
+        let mut projected = Projection::parse(previous.schema(), current.rope.to_string())?;
+        projected.generated_spaces = self.native.generated_heading_spaces(current.revision);
         let selection = mode_selection(&projected, &current.selections)
             .ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
         let next = EditorState::create(
@@ -227,6 +229,11 @@ impl RichOwner {
             || !selection_matches(&projection, &self.session.state(), &current.selections)
         {
             return false;
+        }
+        drop(projection);
+        if self.revision.get_untracked() != current.revision {
+            self.projection.borrow_mut().generated_spaces =
+                self.native.generated_heading_spaces(current.revision);
         }
         self.revision.set(current.revision);
         self.epoch.set(current.view_epoch);
@@ -413,6 +420,10 @@ impl RichOwner {
                         ExternalEditKind::Typing,
                     )?;
                     current = accepted.snapshot;
+                    self.native.record_heading_spaces(
+                        current.revision,
+                        &typed_projection.generated_spaces,
+                    );
                     self.native.fence();
                     // Test-only observation of the actual accepted typing
                     // state, before the separate formatting transaction.
@@ -451,6 +462,8 @@ impl RichOwner {
                     return Err(error);
                 }
             };
+            self.native
+                .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
             self.epoch.set(update.snapshot.view_epoch);
             drop(p);
             *self.projection.borrow_mut() = projected;
@@ -511,16 +524,20 @@ impl RichOwner {
                     return;
                 }
                 let state = self.session.state();
-                match Projection::parse(state.schema(), u.snapshot.rope.to_string()).and_then(|p| {
-                    let mut config = EditorStateConfig::new(state.schema().clone())
-                        .doc(p.doc.clone())
-                        .plugins(state.plugins().to_vec());
-                    if let Some(selection) = restored_selection(&p, &u.snapshot.selections) {
-                        config = config.selection(selection);
-                    }
-                    let new = EditorState::create(config).map_err(|e| e.to_string())?;
-                    Ok((p, new))
-                }) {
+                match Projection::parse(state.schema(), u.snapshot.rope.to_string()).and_then(
+                    |mut p| {
+                        p.generated_spaces =
+                            self.native.generated_heading_spaces(u.snapshot.revision);
+                        let mut config = EditorStateConfig::new(state.schema().clone())
+                            .doc(p.doc.clone())
+                            .plugins(state.plugins().to_vec());
+                        if let Some(selection) = restored_selection(&p, &u.snapshot.selections) {
+                            config = config.selection(selection);
+                        }
+                        let new = EditorState::create(config).map_err(|e| e.to_string())?;
+                        Ok((p, new))
+                    },
+                ) {
                     Ok((p, new)) => {
                         self.epoch.set(u.snapshot.view_epoch);
                         *self.projection.borrow_mut() = p;

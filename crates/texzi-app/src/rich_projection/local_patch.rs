@@ -85,23 +85,53 @@ pub(super) fn text_step(
     }
     let starts = candidates(p, step.from);
     let ends = candidates(p, step.to);
-    let plain_heading = step.from == step.to
-        && (text.contains(' ') || !p.generated_spaces.is_empty())
+    let needs_heading_spelling = !text.is_empty()
+        && (text.contains([' ', '\t']) || !p.generated_spaces.is_empty())
         && (0..step.slice.content.child_count())
-            .all(|i| step.slice.content.child(i).marks().is_empty())
-        && p.doc
-            .resolve(step.from)
-            .is_ok_and(|at| at.parent().ty().name() == "heading");
+            .all(|i| step.slice.content.child(i).marks().is_empty());
+    let heading = needs_heading_spelling
+        .then(|| {
+            let a = p.doc.resolve(step.from).ok()?;
+            let z = p.doc.resolve(step.to).ok()?;
+            (a.parent().ty().name() == "heading" && a.same_parent(&z)).then(|| {
+                (
+                    a.parent_offset == 0,
+                    z.parent_offset == z.parent().content().size(),
+                )
+            })
+        })
+        .flatten();
     let [literal, escaped, encoded] = inline_spellings(&text);
-    for (inserted, encoded_spaces) in [(literal, false), (escaped, false), (encoded, true)] {
+    let edges = [false, true].into_iter().filter_map(|escape| {
+        let bounds = heading?;
+        if escape && !text.bytes().any(|b| b.is_ascii_punctuation()) {
+            return None;
+        }
+        super::heading_spaces::edge_spelling(&text, bounds, escape)
+    });
+    let spellings = [(literal, Vec::new()), (escaped, Vec::new())]
+        .into_iter()
+        .chain(edges)
+        .chain(std::iter::once_with(|| {
+            // The general encoder escapes all literal ASCII punctuation, so
+            // these tokens can only have come from its input spaces.
+            let offsets = if heading.is_some() {
+                encoded
+                    .match_indices(super::heading_spaces::ENTITY)
+                    .map(|(at, _)| at)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (encoded, offsets)
+        }));
+    for (inserted, generated) in spellings {
         for &a in &starts {
             for &z in &ends {
                 if a > z || (step.from == step.to && a != z) {
                     continue;
                 }
-                let pending = plain_heading
-                    .then(|| p.generated_spaces.adjacent(a))
-                    .flatten();
+                let pending = heading.and_then(|_| p.generated_spaces.adjacent(a));
                 for (start, spaces) in pending.into_iter().chain(std::iter::once((a, 0))) {
                     let replacement = if spaces == 0 {
                         Cow::Borrowed(inserted.as_str())
@@ -115,10 +145,10 @@ pub(super) fn text_step(
                     if let Ok(mut projected) = Projection::parse(next.ty().schema(), raw)
                         && &projected.doc == next
                     {
-                        if plain_heading && encoded_spaces {
+                        if !generated.is_empty() {
                             projected
                                 .generated_spaces
-                                .record_encoded(start + spaces, &inserted);
+                                .record_inserted(start + spaces, &generated);
                         }
                         return Some(((start..z, replacement.into_owned()), projected));
                     }

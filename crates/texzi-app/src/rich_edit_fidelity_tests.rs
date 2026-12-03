@@ -283,6 +283,35 @@ impl Workpad {
         self.drain();
     }
 
+    fn commit_ime(&mut self, preedit: &str, word: &str) {
+        let before = self.sample("before composition");
+        let original_sink = self.sink.clone();
+        self.composition(true, preedit);
+        self.count += 1;
+        let held = EventPayload::Text {
+            text: format!("{original_sink}{preedit}"),
+            count: self.count,
+        };
+        assert!(
+            self.core
+                .component_event(self.input.unwrap(), EventKind::ChangeText, &held)
+        );
+        self.drain();
+        let composing = self.sample("preedit");
+        assert_eq!(composing, before);
+        self.count += 1;
+        let commit = EventPayload::Text {
+            text: format!("{original_sink}{word}"),
+            count: self.count,
+        };
+        assert!(
+            self.core
+                .component_event(self.input.unwrap(), EventKind::ChangeText, &commit)
+        );
+        self.drain();
+        self.composition(false, "");
+    }
+
     fn composition(&mut self, active: bool, text: &str) {
         let event = EventPayload::Map(vec![
             ("composing", PayloadValue::Bool(active)),
@@ -442,31 +471,7 @@ fn heading_space_ime_commits_once_and_restores_exact_history() {
     pad.type_chars(" ");
     let leading = pad.sample("pending trailing space");
     assert_eq!(leading.blocks, [("heading".to_owned(), "H2 ".to_owned())]);
-    let original_sink = pad.sink.clone();
-    pad.composition(true, "biao");
-    pad.count += 1;
-    let held = EventPayload::Text {
-        text: format!("{original_sink}biao"),
-        count: pad.count,
-    };
-    assert!(
-        pad.core
-            .component_event(pad.input.unwrap(), EventKind::ChangeText, &held)
-    );
-    pad.drain();
-    let composing = pad.sample("preedit");
-    assert_eq!(composing, leading);
-    pad.count += 1;
-    let commit = EventPayload::Text {
-        text: format!("{original_sink}标题"),
-        count: pad.count,
-    };
-    assert!(
-        pad.core
-            .component_event(pad.input.unwrap(), EventKind::ChangeText, &commit)
-    );
-    pad.drain();
-    pad.composition(false, "");
+    pad.commit_ime("biao", "标题");
     let result = pad.sample("committed");
     assert_eq!(result.raw, "## H2 标题");
     assert_eq!(result.revision, leading.revision + 1);
@@ -477,6 +482,133 @@ fn heading_space_ime_commits_once_and_restores_exact_history() {
     assert_eq!(undo.source_selection, leading.source_selection);
     pad.owner(|_, _, g| g.shell_history(false).unwrap());
     assert_eq!(pad.save_and_reopen(), result.raw.as_bytes());
+}
+
+#[test]
+fn e02_undo_then_branch_preserves_only_the_generated_space() {
+    for authored in [true, false] {
+        let original = if authored { "## H2&#32;" } else { "## H2" };
+        let mut pad = Workpad::new(original);
+        pad.key("end");
+        if !authored {
+            pad.type_chars(" ");
+        }
+        let before = pad.sample("before first IME commit");
+        assert_eq!(before.raw, "## H2&#32;");
+        pad.commit_ime("biaoti", "标题");
+        pad.owner(|_, _, gate| gate.shell_history(true).unwrap());
+        let undone = pad.sample("undo before different input");
+        assert_eq!(undone.raw, before.raw);
+        assert_eq!(undone.source_selection, before.source_selection);
+        assert_eq!(undone.history.1, 1);
+        pad.commit_ime("xin", "新");
+        let branch = pad.sample("new branch");
+        let expected = if authored {
+            "## H2&#32;新"
+        } else {
+            "## H2 新"
+        };
+        assert_eq!(branch.raw, expected);
+        assert_eq!(branch.history, (before.history.0 + 1, 0));
+        assert_eq!(pad.save_and_reopen(), expected.as_bytes());
+    }
+}
+
+#[test]
+fn e02_transient_space_survives_view_switch_but_reopen_preserves_disk_spelling() {
+    let mut pad = Workpad::new("## H2");
+    pad.key("end");
+    pad.type_chars(" ");
+    let bytes = pad.save_and_reopen();
+    assert_eq!(bytes, b"## H2&#32;");
+    pad.cycle_views();
+    pad.type_chars("新");
+    assert_eq!(pad.save_and_reopen(), "## H2 新".as_bytes());
+    let mut reopened = Workpad::new(std::str::from_utf8(&bytes).unwrap());
+    reopened.key("end");
+    reopened.type_chars("新");
+    assert_eq!(reopened.save_and_reopen(), "## H2&#32;新".as_bytes());
+}
+
+#[test]
+fn e02_live_sibling_refresh_uses_the_same_document_space() {
+    let mut pad = Workpad::new("## H2");
+    let sibling = pad.owner(|source, _, _| {
+        let source = source.sibling_source().unwrap();
+        let rich = source.sibling().unwrap();
+        let gate = ModeGate::new(source, rich);
+        gate.to_rich();
+        assert!(gate.rich_mode.get());
+        gate
+    });
+    pad.key("end");
+    pad.type_chars(" ");
+    pad.owner(move |_, _, _| {
+        let session = sibling.session();
+        let state = session.state();
+        assert_eq!(state.doc().child(0).text_content(), "H2 ");
+        let end = 1 + state.doc().child(0).content().size();
+        let mut select = state.tr();
+        select.set_selection(TextSelection::create(state.doc(), end, Some(end)));
+        session.dispatch(select).unwrap();
+        let mut type_word = session.state().tr();
+        type_word.insert_text("新", None, None);
+        session.dispatch(type_word).unwrap();
+        assert!(sibling.status.get().is_empty());
+    });
+    assert_eq!(pad.save_and_reopen(), "## H2 新".as_bytes());
+}
+
+#[test]
+fn e02_source_retyping_the_same_spelling_does_not_reclaim_a_generated_token() {
+    let mut pad = Workpad::new("## H2");
+    pad.key("end");
+    pad.type_chars(" ");
+    pad.owner(|native, _, _| {
+        // Both source edits precede the next rich refresh; the rich projection
+        // will see identical final bytes paired with a different Store token.
+        for text in ["## author", "## H2&#32;"] {
+            let s = native.snapshot().unwrap();
+            native
+                .edit(
+                    s.revision,
+                    s.view_epoch,
+                    vec![(0..s.rope.len_bytes(), text.into())],
+                    nsh_base::editor::ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(text.len(), text.len())],
+                    },
+                    nsh_base::editor::ExternalEditKind::Other,
+                )
+                .unwrap();
+        }
+        native.notify();
+    });
+    pad.key("end");
+    pad.type_chars("新");
+    assert_eq!(pad.save_and_reopen(), "## H2&#32;新".as_bytes());
+}
+
+#[test]
+fn e02_paste_with_interior_and_trailing_ascii_spaces() {
+    let mut pad = Workpad::new("## H2");
+    pad.key("end");
+    pad.paste(" 甲 乙 ");
+    assert_eq!(
+        pad.sample("pasted heading with pending tail").blocks[0].1,
+        "H2 甲 乙 "
+    );
+    pad.type_chars("新");
+    assert_eq!(pad.save_and_reopen(), "## H2 甲 乙 新".as_bytes());
+}
+
+#[test]
+fn e02_replacing_a_heading_selection_then_continuing() {
+    let mut pad = Workpad::new("## H2旧");
+    pad.select(3, 4);
+    pad.paste(" ");
+    pad.type_chars("新");
+    assert_eq!(pad.save_and_reopen(), "## H2 新".as_bytes());
 }
 
 #[test]
