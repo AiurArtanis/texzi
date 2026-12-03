@@ -36,6 +36,10 @@ mod native_menu;
 #[cfg(windows)]
 mod origami;
 #[cfg(windows)]
+mod palette_icons;
+#[cfg(windows)]
+mod rich_links;
+#[cfg(windows)]
 mod settings;
 #[cfg(all(test, windows))]
 mod syntax_matrix_tests;

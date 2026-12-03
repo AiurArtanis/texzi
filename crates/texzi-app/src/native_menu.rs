@@ -167,6 +167,20 @@ pub fn commands() -> Vec<Command> {
             keys: vec![],
         });
     }
+    commands.extend([
+        Command {
+            id: "texzi.text.transform".into(),
+            name: "文本处理：预览批量更改".into(),
+            group: "文本处理".into(),
+            keys: vec![],
+        },
+        Command {
+            id: crate::rich_links::OPEN_COMMAND.into(),
+            name: "打开当前链接".into(),
+            group: "富文本".into(),
+            keys: vec!["Ctrl+Enter".into()],
+        },
+    ]);
     for command in &mut commands {
         let keys: &[&str] = match command.id.as_str() {
             "texzi.navigation.spotlight" => &["Ctrl+K", "Ctrl+P"],

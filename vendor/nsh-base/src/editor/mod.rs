@@ -544,6 +544,20 @@ pub struct EditorApi {
 }
 
 impl EditorApi {
+    /// The first one-based line where a windowed highlighter lost context
+    /// because of its line budget, if the highlighter has reached such a line.
+    pub fn first_highlight_limit_line(&self) -> Option<usize> {
+        self.ed.hl_rev.get();
+        self.ed.text_rev.get();
+        let state = self.ed.st.borrow();
+        state.highlighting.then_some(())?;
+        state
+            .highlighter
+            .as_ref()?
+            .unknown_from
+            .map(|line| line + 1)
+    }
+
     /// Whether the text has line `line`: a ref's command runs at the
     /// commit and cannot throw, so one given a line past the text does
     /// nothing and is logged.

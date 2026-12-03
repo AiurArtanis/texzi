@@ -611,6 +611,12 @@ impl Projection {
             return Err("链接需要当前正文中的文字选区".into());
         }
         let selection = state.selection();
+        if selection.empty()
+            && let Some(link) = crate::rich_links::selection_target(state)
+            && link.label.is_none()
+        {
+            return self.new_link_target(link.range);
+        }
         if let Ok(target) = self
             .resource_at(selection.head(), ResourceKind::Link)
             .or_else(|_| self.resource_at(selection.from(), ResourceKind::Link))
@@ -654,7 +660,9 @@ impl Projection {
         let byte = self
             .source_position(rich)
             .ok_or("请先把光标放入链接文字或选择图片")?;
-        let tree = markdown::to_mdast(&self.source, &parse_options()).map_err(message)?;
+        let tree = super::import_format()
+            .parse_mdast(&self.source, &parse_options())
+            .map_err(message)?;
         let mut defs = Vec::new();
         definitions(&tree, &mut defs);
         let mut all = Vec::new();

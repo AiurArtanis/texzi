@@ -285,6 +285,18 @@ pub trait PluginSpec: Send + Sync {
         self.handle_click(state, pos, event, dispatch)
     }
 
+    /// Whether a modifier-held pointer is over an actionable text range.
+    /// Like a precise press, it can test actual text boxes from the view.
+    fn shows_link_cursor(
+        &self,
+        state: &EditorState,
+        pos: usize,
+        on_text_range: &dyn Fn(usize, usize) -> bool,
+    ) -> bool {
+        let _ = (state, pos, on_text_range);
+        false
+    }
+
     /// As [`PluginSpec::handle_click_on`], for a double click.
     #[allow(
         clippy::too_many_arguments,

@@ -1,6 +1,6 @@
 //! Exact source seams for a plain GFM table's appended empty row.
 use super::{Block, Projection, SourceEdit, local_patch, table_structures::SourceRow};
-use markdown::{ParseOptions, mdast};
+use markdown::mdast;
 use nsh_base::rich_editor::{model::Node, transform::ReplaceStep};
 use std::ops::Range;
 
@@ -46,7 +46,7 @@ fn table_source(block: &Block, source: &str) -> Option<TableSource> {
     if raw.contains('\r') {
         return None;
     }
-    let ast = markdown::to_mdast(raw, &ParseOptions::gfm()).ok()?;
+    let ast = super::parse_import_gfm(raw).ok()?;
     let [mdast::Node::Table(table)] = ast.children()?.as_slice() else {
         return None;
     };
@@ -204,7 +204,7 @@ fn empty_cells(block: &Block, source: &str) -> Vec<EmptyCell> {
     if rich_tables.is_empty() {
         return vec![];
     }
-    let Ok(ast) = markdown::to_mdast(raw, &ParseOptions::gfm()) else {
+    let Ok(ast) = super::parse_import_gfm(raw) else {
         return vec![];
     };
     fn collect_tables<'a>(node: &'a mdast::Node, tables: &mut Vec<&'a mdast::Table>) {

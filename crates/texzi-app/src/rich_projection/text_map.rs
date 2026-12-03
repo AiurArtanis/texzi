@@ -1,6 +1,6 @@
 //! Bind visible text to parser-owned source spans, including escapes/entities.
 //! Text identity comes from AST order, never from a substring search.
-use markdown::{ParseOptions, mdast};
+use markdown::mdast;
 use nsh_base::rich_editor::model::Node;
 use std::ops::Range;
 
@@ -22,7 +22,7 @@ struct Atom {
 }
 
 fn entity(raw: &str) -> Option<String> {
-    let ast = markdown::to_mdast(raw, &ParseOptions::gfm()).ok()?;
+    let ast = super::parse_import_gfm(raw).ok()?;
     let [mdast::Node::Paragraph(p)] = ast.children()?.as_slice() else {
         return None;
     };

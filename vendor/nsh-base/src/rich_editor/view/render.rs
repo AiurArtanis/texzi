@@ -121,6 +121,7 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                     // views dismiss it on a tap otherwise).
                     .keyboard_taps(KeyboardTaps::Always)
                     .on_scroll(move |e: &ScrollEvent| {
+                        scroll_rv.clear_link_hover();
                         scroll_rv.scroll_y.set(e.offset.y);
                         scroll_rv.scrolled.set(e.offset.y);
                         scroll_rv.viewport.set(e.size);
@@ -154,6 +155,8 @@ fn content(rv: Rv) -> impl IntoElement {
     let (down, tap, mov, up, end) = (rv.clone(), rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let (long, lift, armed, sweep) = (rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let over = rv.clone();
+    let leave = rv.clone();
+    let link_cursor = rv.link_cursor;
     let hovered = rv.hovered_table_cell;
     let dropped = rv.clone();
     let claim = rv.clone();
@@ -169,6 +172,7 @@ fn content(rv: Rv) -> impl IntoElement {
             .relative()
             .min_h(relative(1.0))
             .cursor(Cursor::Text)
+            .style_when(move || link_cursor.get(), |s| s.cursor(Cursor::Pointer))
             // The presses below are the pointer's: a press focuses the
             // sink, which takes the keys and is the editor's one stop of
             // Tab, not this box.
@@ -198,9 +202,13 @@ fn content(rv: Rv) -> impl IntoElement {
         if let EventPayload::Mouse(e) = p {
             over.note_pointer(e.position, e.page_position);
             over.clear_table_hover_outside(e.position);
+            if desktop {
+                over.hover_link(e.position, e.modifiers, e.pressed_button.is_some());
+            }
         }
     })
     .on_mouse_leave(move |_: &MouseEvent| {
+        leave.clear_link_hover();
         if hovered.get_untracked().is_some() {
             hovered.set(None);
         }
@@ -1711,24 +1719,25 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                 // app's `MarkView` of a mark here renders the piece itself,
                 // above, and owns its hint.
                 let explicit = link_destination(&marks);
-                let link = link.filter(|_| !marks.iter().any(|mark| mark.ty().name() == "link"));
                 let label = link.as_ref().and_then(|link| link.label.clone());
                 let hint = if crate::terminal::is_terminal() {
                     None
-                } else if let Some((href, title)) = explicit {
-                    Some(link_hint(
-                        move || Some(href.clone()),
-                        move || title.clone(),
-                        HintAt::Pointer,
-                    ))
+                } else if let Some(DecorationLink { href, title, .. }) = link {
+                    Some(
+                        link_hint(
+                            move || Some(href.clone()),
+                            move || title.clone(),
+                            HintAt::CompactPointer,
+                        )
+                        .hint(Duration::from_millis(180)),
+                    )
                 } else {
-                    link.map(|DecorationLink { href, title, .. }| {
+                    explicit.map(|(href, title)| {
                         link_hint(
                             move || Some(href.clone()),
                             move || title.clone(),
                             HintAt::Pointer,
                         )
-                        .hint(Duration::from_millis(180))
                     })
                 };
                 text(t)
@@ -1751,7 +1760,7 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                             parts::merge(&list)
                         })
                     })
-                    .when_some(label, |t, label| t.accessibility_label(label))
+                    .when_some(label, |t, label| t.accessible(true).label(label))
                     .when_some(hint, |t, hint| t.child(hint))
                     .into_element()
             }
@@ -2241,6 +2250,8 @@ fn sink(rv: Rv) -> impl IntoElement {
     );
     let menu = rv.clone();
     let moved = rv.clone();
+    let modifier_down = rv.clone();
+    let modifier_up = rv.clone();
     let value = rv.sink_value;
     input()
         .element_ref(&rv.input)
@@ -2281,6 +2292,16 @@ fn sink(rv: Rv) -> impl IntoElement {
             composition.composition_changed(c.composing, &c.text)
         })
         .on_key_press(move |k: &str| key.sink_key(k))
+        .on_key_down(move |event: &KeyEvent| {
+            if matches!(event.key.as_ref(), "Control" | "Alt" | "Shift" | "Meta") {
+                modifier_down.refresh_link_hover(event.modifiers);
+            }
+        })
+        .on_key_up(move |event: &KeyEvent| {
+            if matches!(event.key.as_ref(), "Control" | "Alt" | "Shift" | "Meta") {
+                modifier_up.refresh_link_hover(event.modifiers);
+            }
+        })
         .on_paste(move |p: &PasteEvent| paste.paste_event(p))
         // The touch selection's edit menu, which the sink opens.
         .on(EventKind::EditAction, move |p: &EventPayload| {

@@ -1207,14 +1207,14 @@ mod tests {
     #[derive(Clone, PartialEq, Props)]
     struct AppearanceLayoutProps {
         narrow: bool,
-        setting: &'static str,
+        setting: String,
     }
 
     #[component]
     fn AppearanceLayoutFixture(props: AppearanceLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
         let state = Rc::new(SettingsView::new(&[]));
-        state.query.set(props.setting.into());
+        state.query.set(props.setting);
         let root = signal(Some(PathBuf::from(r"C:\texzi-test\settings-layout")));
         let categories = (!props.narrow).then(|| sidebar(state.clone(), false));
         view()
@@ -1253,7 +1253,10 @@ mod tests {
             environment.window = size;
             core.set_environment(environment);
             core.mount_root(&Root::new::<AppearanceLayoutFixture>(move || {
-                AppearanceLayoutProps { narrow, setting }
+                AppearanceLayoutProps {
+                    narrow,
+                    setting: setting.into(),
+                }
             }));
 
             let mut labels = BTreeMap::new();

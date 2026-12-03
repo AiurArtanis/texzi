@@ -344,11 +344,7 @@ fn inline_code(
     }
     let old_text = old.text()?;
     let new_text = new.text()?;
-    let ast = markdown::to_mdast(
-        source.get(block.source.clone())?,
-        &markdown::ParseOptions::gfm(),
-    )
-    .ok()?;
+    let ast = super::parse_import_gfm(source.get(block.source.clone())?).ok()?;
     fn spans<'a>(node: &'a markdown::mdast::Node, out: &mut Vec<&'a markdown::mdast::InlineCode>) {
         if let markdown::mdast::Node::InlineCode(code) = node {
             out.push(code);
@@ -443,11 +439,7 @@ fn image(
     let [(pos, node)] = changes.as_slice() else {
         return None;
     };
-    let ast = markdown::to_mdast(
-        source.get(block.source.clone())?,
-        &markdown::ParseOptions::gfm(),
-    )
-    .ok()?;
+    let ast = super::parse_import_gfm(source.get(block.source.clone())?).ok()?;
     fn images<'a>(node: &'a markdown::mdast::Node, out: &mut Vec<&'a markdown::mdast::Image>) {
         if let markdown::mdast::Node::Image(image) = node {
             out.push(image);

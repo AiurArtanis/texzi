@@ -84,8 +84,16 @@ fn parse_options() -> ParseOptions {
     options
 }
 
+fn import_format() -> MarkdownFormat {
+    MarkdownFormat::default().keep_bare_web_urls_as_text()
+}
+
+fn parse_import_gfm(input: &str) -> Result<mdast::Node, markdown::message::Message> {
+    import_format().parse_mdast(input, &ParseOptions::gfm())
+}
+
 fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
-    let ast = markdown::to_mdast(raw, &parse_options()).ok()?;
+    let ast = import_format().parse_mdast(raw, &parse_options()).ok()?;
     let [mdast::Node::Paragraph(paragraph)] = ast.children()?.as_slice() else {
         return None;
     };
@@ -719,7 +727,9 @@ impl Projection {
             .and_then(|_| frontmatter::read(&source));
         let mut options = parse_options();
         options.constructs.frontmatter = header.is_some();
-        let mut tree = markdown::to_mdast(&source, &options).map_err(message)?;
+        let mut tree = import_format()
+            .parse_mdast(&source, &options)
+            .map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
         list_items::recognize_empty_tasks(&mut tree, &source);
         let mut blocks = Vec::new();
@@ -794,7 +804,7 @@ impl Projection {
                 list_items::import_empty_tasks(schema, child, &source, &definitions)
             } else {
                 references::import_source(child, &source, &definitions)
-                    .and_then(|input| MarkdownFormat::default().parse(schema, &input).ok())
+                    .and_then(|input| import_format().parse(schema, &input).ok())
             };
             let mut node = match parsed.filter(|d| d.child_count() == 1) {
                 Some(d) => d.child(0).clone(),
@@ -1806,7 +1816,7 @@ fn task_toggle_patch(
         }
     }
     let raw = &source[b.source.clone()];
-    let ast = markdown::to_mdast(raw, &ParseOptions::gfm()).map_err(message)?;
+    let ast = parse_import_gfm(raw).map_err(message)?;
     let mut items = Vec::new();
     tasks(&ast, &mut items);
     let &(start, done) = items

@@ -227,6 +227,8 @@ pub(crate) struct Rv {
     /// content, and the scroll offset then: how a drag the app starts
     /// from a page point (a drag handle's) maps into the content.
     pointer: Rc<Cell<Option<PageOffset>>>,
+    link_point: Rc<Cell<Option<Point<Points>>>>,
+    pub(crate) link_cursor: Signal<bool>,
     /// A [`Rv::place`] measurement is in flight.
     placing: Rc<Cell<bool>>,
     /// Where a drag that moves the selection would drop it (the drop
@@ -316,6 +318,8 @@ impl Rv {
             pastes: Rc::default(),
             pasting: Rc::default(),
             pointer: Rc::default(),
+            link_point: Rc::default(),
+            link_cursor: signal(false),
             placing: Rc::default(),
             drop_at: signal(None),
             goal_x: Rc::default(),
@@ -541,6 +545,7 @@ impl Rv {
         let old = std::mem::replace(&mut *self.st.borrow_mut(), state.clone());
         let doc_changed = !old.doc().ptr_eq(state.doc());
         if doc_changed {
+            self.clear_link_hover();
             self.sync_tree(&state);
             self.doc_rev.update(|r| *r += 1);
         }
@@ -2416,6 +2421,41 @@ impl Rv {
         )));
     }
 
+    fn set_link_cursor(&self, link: bool) {
+        if self.link_cursor.get_untracked() != link {
+            self.link_cursor.set(link);
+        }
+    }
+
+    pub(crate) fn clear_link_hover(&self) {
+        self.link_point.set(None);
+        self.set_link_cursor(false);
+    }
+
+    pub(crate) fn refresh_link_hover(&self, modifiers: Modifiers) {
+        if let Some(at) = self.link_point.get() {
+            self.hover_link(at, modifiers, false);
+        }
+    }
+
+    pub(crate) fn hover_link(&self, at: Point<Points>, modifiers: Modifiers, dragging: bool) {
+        self.link_point.set((!dragging).then_some(at));
+        let eligible = modifiers.ctrl && !modifiers.alt && !modifiers.shift && !modifiers.cmd;
+        let link = !dragging
+            && eligible
+            && self.composition.get_untracked().is_none()
+            && self.hit(at).is_some_and(|hit| {
+                let Hit::Text(pos, _) = hit else { return false };
+                let state = self.session.state();
+                state.plugins().iter().any(|plugin| {
+                    plugin.shows_link_cursor(&state, pos, &|from, to| {
+                        self.pointer_on_text_range(state.doc(), at, from, to)
+                    })
+                })
+            });
+        self.set_link_cursor(link);
+    }
+
     /// The content point less the root view's point now: the offset the
     /// pointer (or the last layout) showed, moved by the scroll since.
     pub(crate) fn page_shift(&self) -> Option<Point<Points>> {
@@ -2913,6 +2953,7 @@ impl Rv {
             RichEditorEvent::Blur
         });
         if !focused {
+            self.clear_link_hover();
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
             self.close_edit_menu();

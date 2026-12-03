@@ -22,15 +22,19 @@ The source baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78ea
 - The read-only large-file preview opts into four-digit, zero-padded page-local line numbers. The gutter reserves the padded width, and the default editor keeps its regular numbering.
 - `editor/languages.rs` exposes the existing language classifier for texzi's word-wrap preference. Focus and native input selection use the v0.7.1 field's own handling.
 
-### Rust source highlighting
+### Windowed source highlighting
 
-Texzi supplies a Rust grammar only for Rust source files. The color-only override keeps the existing editing language, including its indentation and bracket handling. Ordinary text and Markdown keep their previous display.
+Texzi selects the locked native grammar by file type. The color override preserves the editor's indentation, bracket handling and existing editing language. Unrecognized file types use plain text. The native two-face Oniguruma dataset includes the PowerShell grammar and uses the existing locked Oniguruma dependency.
 
 The override reuses the NSH syntect grammar, keeps tokens for the requested viewport, and saves sparse exact line-start checkpoints. A distant viewport can display a short provisional parse while the exact parse catches up. The grammar receives at most 16 KiB per logical line. If a line is skipped, no exact tokens or checkpoints beyond that line are produced until an edit makes the context verifiable. Coloring immediately after the uncertain line is withheld. Wrapped display rows visit only their intersecting tokens. The current theme supplies the editor's token colors, with the system foreground in high contrast.
+
+The source-editor ref reports the first line at which its windowed highlighter lost context. The workbench reads the existing parser receipt for its status hint. A palette can supply selected keyword ink. Only the portion inside the actual selection uses that ink.
 
 The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect/tree/v5.3.0). The embedded grammars come from [two-face 0.4.5](https://github.com/CosmicHorrorDev/two-face/tree/4f766bcb4499f6340e8d6dd715ab64f52c6e8ca4). [NOTICE-two-face-syntaxes.md](NOTICE-two-face-syntaxes.md) reproduces the generated acknowledgement at that commit, with line endings and trailing whitespace normalized. The source SHA-256 is 55be6f98f911df5cecc95275d95b75a916c3f4efb5f0dd322c7f835a60aedeab. The Windows package also carries two-face's README notice and the Oniguruma COPYING file from the locked onig_sys crate.
 
 ## Rich editor
+
+- Texzi reads GFM bare HTTP(S) URLs as plain text and retains other literal links and explicit Markdown links. View-only decorations share one noninteractive destination hint. The precise pointer hooks check the rendered text range and its clip for Ctrl-click and the link cursor. Existing plugins keep their ordinary click callback. Ctrl+Enter activates once per hold.
 
 - A view-local outline is drawn above the mounted textblock using its own layout and scroll clip. Complete visible lines reuse their measured spans. Partial lines use the native text geometry, including bidi fragments. Sorted zero-width hits draw position markers on the visible lines. Clearing the external decorations also clears these shapes.
 - The native view exposes the visible document range and accepts transient, view-local decorations alongside plugin decorations. Texzi uses these for the active pane's rendered-text search. They have no effect on the document, selection or history.

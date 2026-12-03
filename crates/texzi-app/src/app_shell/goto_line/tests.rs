@@ -132,7 +132,11 @@ struct Mounted {
 
 impl Mounted {
     fn new() -> Self {
-        let size = Size::new(px(335.0), px(630.0));
+        Self::with_width(335.0)
+    }
+
+    fn with_width(width: f32) -> Self {
+        let size = Size::new(px(width), px(630.0));
         let mut core = Core::new(ApproxTextEngine, size);
         let mut environment = Environment::default();
         environment.os = Os::Windows;
@@ -311,26 +315,31 @@ fn narrow_cursor_feedback_follows_the_selected_editor_group() {
 }
 
 #[test]
-fn narrow_toolbox_routes_find_to_the_active_group_without_changing_either_caret() {
-    let mut mounted = Mounted::new();
-    mounted.click(SELECT_SECOND);
-    let carets = mounted.carets();
-    mounted.click(OPEN_TOOLBOX);
-    assert!(mounted.node("关闭文字工具箱").is_some());
-    for name in ["撤销与重做", "剪贴板与选区", "文内查找替换"] {
-        assert!(mounted.node(name).is_some(), "missing toolbox group {name}");
+fn toolbox_routes_find_to_the_active_group_without_stealing_focus_when_the_overlay_changes() {
+    for width in [335.0, 960.0] {
+        let mut mounted = Mounted::with_width(width);
+        mounted.click(SELECT_SECOND);
+        let carets = mounted.carets();
+        mounted.click(OPEN_TOOLBOX);
+        assert!(mounted.node("关闭文字工具箱").is_some());
+        for name in ["撤销与重做", "剪贴板与选区", "文内查找替换"] {
+            assert!(mounted.node(name).is_some(), "missing toolbox group {name}");
+        }
+        let undo = mounted.node("撤销").expect("toolbox undo");
+        mounted.autofocus.clear();
+        mounted.focus.clear();
+        mounted.click("查找");
+        assert_eq!(mounted.node("撤销"), (width == 960.0).then_some(undo));
+        let input = mounted.node("查找文字").expect("active group find input");
+        assert!(mounted.autofocus.contains(&input));
+        assert!(!mounted.focus.contains(&undo));
+        mounted.focus.clear();
+        mounted.key("escape");
+        assert!(mounted.node("查找文字").is_none());
+        assert_eq!(mounted.node("撤销"), (width == 960.0).then_some(undo));
+        assert!(!mounted.focus.contains(&undo));
+        assert_eq!(mounted.carets(), carets);
     }
-    mounted.autofocus.clear();
-    mounted.click("查找");
-    assert!(mounted.node("关闭文字工具箱").is_none());
-    let input = mounted.node("查找文字").expect("active group find input");
-    assert!(
-        mounted.autofocus.contains(&input),
-        "native find autofocus was not requested"
-    );
-    mounted.key("escape");
-    assert!(mounted.node("查找文字").is_none());
-    assert_eq!(mounted.carets(), carets);
 }
 
 #[test]

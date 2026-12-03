@@ -327,7 +327,8 @@ fn LargeImportStatusFixture() -> impl IntoElement {
         let current = shell.current().unwrap();
         assert_eq!(current.id, large.id);
         assert!(current.import_complete.get());
-        assert_eq!(super::source_protection(&current), (true, true));
+        assert!(current.source_wrap_limited());
+        assert_eq!(current.source_syntax(), "plaintext");
         let (feedback, _) = super::workbench_status(&shell);
         if shell.compact_menu() {
             assert!(feedback.contains(super::LARGE_SOURCE_NO_HIGHLIGHT));
@@ -351,7 +352,8 @@ fn LargeImportStatusFixture() -> impl IntoElement {
     let assert_small = || {
         let current = shell.current().unwrap();
         assert_eq!(current.id, small.id);
-        assert_eq!(super::source_protection(&current), (false, false));
+        assert!(!current.source_wrap_limited());
+        assert_eq!(current.source_syntax(), "markdown");
         let (feedback, _) = super::workbench_status(&shell);
         assert!(!feedback.contains("大文件"));
         assert!(!feedback.contains("语法高亮"));

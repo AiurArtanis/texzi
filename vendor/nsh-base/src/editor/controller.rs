@@ -1834,7 +1834,10 @@ impl Ed {
             if let Some(job) = job {
                 let done = job.await;
                 let changed = match &mut ed.st.borrow_mut().highlighter {
-                    Some(h) => !h.finish(done).0.is_empty(),
+                    Some(h) => {
+                        let previous_limit = h.unknown_from;
+                        !h.finish(done).0.is_empty() || previous_limit != h.unknown_from
+                    }
                     None => false,
                 };
                 if changed {

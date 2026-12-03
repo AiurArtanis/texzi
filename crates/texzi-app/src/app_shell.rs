@@ -8,11 +8,14 @@ mod large_file;
 mod line_endings;
 mod save_status;
 mod sidebar_search;
+#[path = "source_highlight.rs"]
+mod source_highlight;
 mod split_tabs;
 mod splitter;
 #[cfg(test)]
 mod spotlight_tests;
 mod table_hud;
+mod text_transform_panel;
 mod title_menu;
 mod toolbox;
 mod zen_count;
@@ -221,19 +224,6 @@ fn is_markdown(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
-fn source_language(path: &Path) -> &'static str {
-    if is_markdown(path) {
-        "markdown"
-    } else if path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
-    {
-        "rust"
-    } else {
-        "plaintext"
-    }
-}
-
 fn display_path(path: &Path) -> String {
     let value = path.to_string_lossy();
     if let Some(unc) = value.strip_prefix(r"\\?\UNC\") {
@@ -318,11 +308,23 @@ impl Document {
 
     fn source_wrap_limited(&self) -> bool {
         self.source.track();
-        self.source.disk_len() > large_file::SOURCE_ONLY_BYTES
-            || self
-                .source
+        !source_highlight::eligible_size(
+            self.source.disk_len(),
+            self.source
                 .current_body()
-                .is_some_and(|body| body.len_bytes() as u64 > large_file::SOURCE_ONLY_BYTES)
+                .map_or(0, |body| body.len_bytes()),
+        )
+    }
+
+    fn source_language(&self) -> Option<source_highlight::SourceLanguage> {
+        self.path
+            .with(|path| path.as_deref().and_then(source_highlight::identify))
+    }
+
+    fn source_syntax(&self) -> &'static str {
+        self.source_language()
+            .filter(|_| !self.source_wrap_limited())
+            .map_or("plaintext", |language| language.highlight_language)
     }
 
     fn displayed_rich(&self) -> bool {
@@ -576,6 +578,7 @@ struct Shell {
     line_endings_target: Cell<Option<(u64, bool)>>,
     line_endings_cancel: ElementRef,
     goto_line: goto_line::State,
+    text_transform: text_transform_panel::State,
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
     quick_generation: Cell<u64>,
@@ -886,6 +889,7 @@ impl Shell {
             line_endings_target: Cell::new(None),
             line_endings_cancel: element_ref(),
             goto_line: goto_line::State::new(),
+            text_transform: text_transform_panel::State::new(),
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
             quick_generation: Cell::new(0),
@@ -970,6 +974,7 @@ impl Shell {
         });
         find_panel::install(&s);
         goto_line::install(&s);
+        text_transform_panel::install(&s);
         let title_shell = Rc::downgrade(&s);
         effect(move || {
             if let Some(shell) = title_shell.upgrade() {
@@ -1334,6 +1339,9 @@ impl Shell {
         self.notice.set(String::new());
     }
     fn blocked(&self, id: &str) -> Option<String> {
+        if id == text_transform_panel::COMMAND {
+            return text_transform_panel::command_block_reason(self);
+        }
         if id == "texzi.view.openPagedPreview" && !large_file::current_page_available(self) {
             return Some(NO_PAGED_PREVIEW.into());
         }
@@ -1385,6 +1393,12 @@ impl Shell {
         }
         if self.current().is_some_and(|d| d.gate.busy()) {
             return Some("请先完成或取消中文组合".into());
+        }
+        if id == crate::rich_links::OPEN_COMMAND {
+            return self.current().map_or_else(
+                || Some("没有活动文档".into()),
+                |doc| doc.gate.current_link_block_reason(),
+            );
         }
         if matches!(id, "texzi.group.splitRight" | "texzi.group.splitDown")
             && self.split.get().is_some()
@@ -2444,6 +2458,7 @@ impl Shell {
         let panel = self.panel.get();
         (is_quick_panel(&panel) && self.quick_composing.get())
             || (panel == goto_line::PANEL && self.goto_line.composing())
+            || (panel == text_transform_panel::PANEL && self.text_transform.composing())
             || (panel == "folder" && self.search_composing.get())
             || (find_panel::is_open(&panel) && self.find_panel.editing())
     }
@@ -2486,6 +2501,9 @@ impl Shell {
         if self.panel.get() == goto_line::PANEL {
             self.zen_exit.escape(None, true);
             goto_line::escape(self);
+        } else if self.panel.get() == text_transform_panel::PANEL {
+            self.zen_exit.escape(None, true);
+            text_transform_panel::escape(self);
         } else if !self.panel.get().is_empty() {
             self.zen_exit.escape(None, true);
             self.close_panel();
@@ -2510,7 +2528,11 @@ impl Shell {
             self.focus_quick_origin();
             return;
         }
-        let owned_editor_panel = find_panel::is_open(&panel) || panel == goto_line::PANEL;
+        let owned_editor_panel = find_panel::is_open(&panel)
+            || matches!(
+                panel.as_str(),
+                goto_line::PANEL | text_transform_panel::PANEL
+            );
         if panel == line_endings::PANEL {
             self.line_endings_target.set(None);
         }
@@ -2530,8 +2552,10 @@ impl Shell {
                     if let Some(shell) = shell.upgrade()
                         && shell.panel.get().is_empty()
                         && !shell.modal.get()
-                        && (panel != goto_line::PANEL
-                            || shell.goto_line.focus_epoch() == focus_epoch)
+                        && (!matches!(
+                            panel.as_str(),
+                            goto_line::PANEL | text_transform_panel::PANEL
+                        ) || shell.goto_line.focus_epoch() == focus_epoch)
                         && shell.second_active.get() == second
                         && shell
                             .current()
@@ -2706,6 +2730,12 @@ impl Shell {
             "texzi.settings.open"=>{self.settings_view.locate(settings::THEME);self.show_settings();},
             "texzi.view.openPagedPreview"=>large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
+            text_transform_panel::COMMAND => text_transform_panel::open(self),
+            crate::rich_links::OPEN_COMMAND => if let Some(doc) = self.current()
+                && let Err(message) = doc.gate.open_current_link()
+            {
+                self.notice.set(message);
+            },
             "texzi.group.focusIndex"=>self.panel.set("groups".into()),
             "texzi.markdown.toggleSource"=>if let Some(doc)=self.current(){let target = !doc.displayed_rich(); self.request_mode(doc, target);},
             "texzi.find.open"|"texzi.find.replaceOpen"=>find_panel::open(self,id.ends_with("replaceOpen")),
@@ -2997,6 +3027,8 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.settings.open"
                 | "texzi.view.openPagedPreview"
                 | "texzi.navigation.gotoLine"
+                | text_transform_panel::COMMAND
+                | crate::rich_links::OPEN_COMMAND
                 | "texzi.group.splitRight"
                 | "texzi.group.splitDown"
                 | "texzi.group.joinAll"
@@ -3044,6 +3076,8 @@ fn document_action(id: &str) -> bool {
                 | "texzi.find.selectAllMatches"
                 | "texzi.editor.toggleWrap"
                 | "texzi.navigation.gotoLine"
+                | text_transform_panel::COMMAND
+                | crate::rich_links::OPEN_COMMAND
                 | "texzi.markdown.toggleSource"
                 | "texzi.view.toggleZen"
                 | "texzi.group.splitRight"
@@ -3454,18 +3488,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 });
                 let viewport = signal((0, 0));
                 let syntax_doc = source_focus_doc.clone();
-                let syntax = computed(move || {
-                    let language = syntax_doc
-                        .path
-                        .with(|path| path.as_deref().map_or("plaintext", source_language));
-                    if language != "plaintext" {
-                        syntax_doc.source.track();
-                        if syntax_doc.source.disk_len() <= large_file::SOURCE_ONLY_BYTES {
-                            return language;
-                        }
-                    }
-                    "plaintext"
-                });
+                let syntax = computed(move || syntax_doc.source_syntax());
                 let find_feedback = finder.clone();
                 let find_target = find_doc.clone();
                 let find_scroll = finder.clone();
@@ -3641,6 +3664,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         ))
         .child(content)
         .child(find_panel::overlay(s.clone(), doc.clone()))
+        .child(text_transform_panel::overlay(s.clone(), second))
         .child(when(
             move || rich_mode.get() && !zen.get(),
             move || {
@@ -3995,6 +4019,7 @@ fn title_bar(
     let compact = shell.clone();
     let trigger = shell.clone();
     let menus = shell.clone();
+    let preferences = shell.settings.clone();
     let panel = shell.panel;
     let query = shell.palette_query;
     let compact_menus = computed(move || shell.compact_menu());
@@ -4008,7 +4033,7 @@ fn title_bar(
         .border_b(shell_border)
         .border_color(shell_divider)
         .window_drag(true)
-        .child(title_icon())
+        .child(title_icon(preferences))
         .child(dynamic(move || {
             let mut row = view()
                 .flex_row()
@@ -4104,17 +4129,17 @@ fn title_bar(
         .child(view().flex_1().min_w(px(TITLE_DRAG_MIN)).h_full())
 }
 
-fn title_icon() -> impl IntoElement {
-    let icon = ImageSrc::rgba(
-        32,
-        32,
-        include_bytes!(concat!(env!("OUT_DIR"), "/app-icon.rgba")),
-    );
+fn title_icon(preferences: Rc<settings::Settings>) -> impl IntoElement {
     view()
         .w(px(TITLE_ICON_WIDTH))
         .items_center()
         .justify_center()
-        .child(image(icon).w(px(20.0)).h(px(20.0)))
+        .child(
+            image(move || crate::palette_icons::badge(preferences.palette()))
+                .w(px(20.0))
+                .h(px(20.0))
+                .accessible(false),
+        )
 }
 
 fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
@@ -4283,8 +4308,10 @@ fn icon_button(
 fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     let close = s.clone();
     let header = s.clone();
-    let sidebar_root = s.root;
     let panel = s.panel;
+    // An editor overlay can change `panel` without changing the sidebar.
+    // Keep a visible toolbox mounted so its initial focus never replaces it.
+    let folder_search = computed(move || panel.get() == "folder");
     let width = s.sidebar_width;
     let start = s.sidebar_drag_start;
     let window = s.window.clone();
@@ -4314,83 +4341,62 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
         .w(move || px(visible_width()))
         .max_w(relative(1.0))
         .flex_shrink_0()
-        .bg(|| color("mica-sidebar"))
+        .bg(move || {
+            color(if compact {
+                "glass-solid"
+            } else {
+                "mica-sidebar"
+            })
+        })
         .border_r(shell_border)
         .border_color(shell_divider)
-        .child(
-            view()
-                .h(px(33.0))
-                .px(px(16.0))
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text(move || {
-                        if panel.get() == "folder" {
-                            if sidebar_root.with(Option::is_some) {
-                                "文件夹搜索"
+        .child(when(
+            move || !folder_search.get(),
+            move || {
+                let header = header.clone();
+                let close = close.clone();
+                view()
+                    .h(px(33.0))
+                    .px(px(16.0))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        text(move || {
+                            if header.toolbox_visible() {
+                                "文字工具箱"
                             } else {
-                                "当前文件搜索"
+                                "资源管理器"
                             }
-                        } else if header.toolbox_visible() {
-                            "文字工具箱"
-                        } else {
-                            "资源管理器"
-                        }
-                    })
-                    .text_size(px(font_size("meta")))
-                    .text_color(|| color("ink-2"))
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(dynamic(move || {
-                    let searching_folder = panel.get() == "folder";
-                    let close = close.clone();
-                    let toolbox = close.toolbox_visible();
-                    (compact || searching_folder || toolbox).then(|| {
-                        let label = if searching_folder {
-                            if sidebar_root.with(Option::is_some) {
-                                "关闭文件夹搜索"
+                        })
+                        .text_size(px(font_size("meta")))
+                        .text_color(|| color("ink-2"))
+                        .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(dynamic(move || {
+                        let close = close.clone();
+                        let toolbox = close.toolbox_visible();
+                        (compact || toolbox).then(|| {
+                            let label = if toolbox {
+                                "关闭文字工具箱"
                             } else {
-                                "关闭当前文件搜索"
-                            }
-                        } else if toolbox {
-                            "关闭文字工具箱"
-                        } else {
-                            "关闭资源管理器"
-                        };
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
-                                (searching_folder && sidebar_root.with(Option::is_some)).then(
-                                    || {
-                                        text("UTF-8")
-                                            .px(px(6.0))
-                                            .rounded_full()
-                                            .bg(|| color("paper-subtle"))
-                                            .text_size(px(font_size("meta")))
-                                    },
-                                ),
-                            )
-                            .child(icon_button(CLOSE_ICON, label, 24.0, 12.0).on_press(
-                                move |_: &()| {
-                                    if searching_folder {
-                                        close.close_panel();
-                                    } else if toolbox {
-                                        close.dismiss_toolbox();
-                                    } else {
-                                        close.compact_drawer.set(false);
-                                        close.restore_editor_focus();
-                                    }
-                                },
-                            ))
-                    })
-                })),
-        )
+                                "关闭资源管理器"
+                            };
+                            icon_button(CLOSE_ICON, label, 24.0, 12.0).on_press(move |_: &()| {
+                                if toolbox {
+                                    close.dismiss_toolbox();
+                                } else {
+                                    close.compact_drawer.set(false);
+                                    close.restore_editor_focus();
+                                }
+                            })
+                        })
+                    }))
+            },
+        ))
         .child(dynamic(move || {
-            if panel.get() == "folder" {
+            if folder_search.get() {
                 folder_search_panel(s.clone()).into_element()
             } else if s.toolbox_visible() {
                 toolbox::panel(s.clone())
@@ -4977,14 +4983,6 @@ const LARGE_SOURCE_NO_WRAP: &str = "已暂停自动换行";
 const LARGE_IMPORT_COMPLETE: &str = "大文件加载完成 · 可编辑";
 const SAME_DOCUMENT_SPLIT_NOTICE: &str = "同一文档已拆分为两个独立视图，共享正文与撤销历史";
 
-fn source_protection(doc: &Document) -> (bool, bool) {
-    doc.source.track();
-    (
-        doc.source.disk_len() > large_file::SOURCE_ONLY_BYTES,
-        doc.source_wrap_limited(),
-    )
-}
-
 fn workbench_status(document: &Shell) -> (String, &'static str) {
     let mut message = document.notice.get();
     let current = document.current();
@@ -5043,13 +5041,15 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
             .as_ref()
             .filter(|doc| doc.large.is_none() && !doc.displayed_rich())
     {
-        let hints = match source_protection(doc) {
-            (true, true) => Some(format!(
+        let hints = if doc.source_wrap_limited() {
+            Some(format!(
                 "{LARGE_SOURCE_NO_HIGHLIGHT} · {LARGE_SOURCE_NO_WRAP}"
-            )),
-            (true, false) => Some(LARGE_SOURCE_NO_HIGHLIGHT.to_owned()),
-            (false, true) => Some(LARGE_SOURCE_NO_WRAP.to_owned()),
-            (false, false) => None,
+            ))
+        } else {
+            doc.reference
+                .api::<EditorApi>()
+                .and_then(|editor| editor.first_highlight_limit_line())
+                .map(|_| "长行 · 局部无高亮".to_owned())
         };
         if let Some(hints) = hints {
             return if important(&message) {
@@ -5110,16 +5110,15 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
             };
             let (encoding, newline) = doc.source.file_status()?;
             let language = if rich {
-                "Markdown · 富文本"
+                "Markdown · 富文本".to_owned()
             } else {
-                match doc
-                    .path
-                    .with(|path| path.as_deref().map_or("plaintext", source_language))
-                {
-                    "markdown" => "Markdown · 源码",
-                    "rust" => "Rust · 源码",
-                    _ => "纯文本",
-                }
+                doc.source_language().map_or_else(
+                    || "纯文本".to_owned(),
+                    |language| match language.badge {
+                        "MD" | "RS" => format!("{} · 源码", language.label),
+                        _ => language.label.to_owned(),
+                    },
+                )
             };
             let mut fields = view()
                 .flex_row()
@@ -5134,14 +5133,9 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
                 let activate = shell.clone();
                 let label_shell = shell.clone();
                 let label_doc = doc.clone();
-                if !compact {
-                    let (highlighting, wrapping) = source_protection(&doc);
-                    if highlighting {
-                        fields = fields.child(text(LARGE_SOURCE_NO_HIGHLIGHT).number_of_lines(1));
-                    }
-                    if wrapping {
-                        fields = fields.child(text(LARGE_SOURCE_NO_WRAP).number_of_lines(1));
-                    }
+                if doc.source_wrap_limited() {
+                    fields = fields.child(text(LARGE_SOURCE_NO_HIGHLIGHT).number_of_lines(1));
+                    fields = fields.child(text(LARGE_SOURCE_NO_WRAP).number_of_lines(1));
                 }
                 fields = fields.child(
                     center_action(nsh_base::button())
@@ -5189,15 +5183,23 @@ struct FileKind {
 }
 
 fn file_kind(path: &Path) -> Option<FileKind> {
+    if let Some(kind) = source_highlight::identify(path) {
+        let (foreground, surface) = if kind.badge == "MD" {
+            ("selected-text", "selected-bg")
+        } else {
+            ("warning-fg", "apricot-soft")
+        };
+        return Some(FileKind {
+            label: kind.badge,
+            foreground,
+            surface,
+        });
+    }
     let extension = path.extension()?.to_str()?;
     let (label, foreground, surface) = match extension.to_ascii_lowercase().as_str() {
-        "md" | "markdown" => ("MD", "selected-text", "selected-bg"),
-        "rs" => ("RS", "warning-fg", "apricot-soft"),
         "txt" => ("TXT", "ink-2", "paper-subtle"),
         "png" => ("PNG", "success-fg", "paper-subtle"),
         "jpg" | "jpeg" => ("JPG", "success-fg", "paper-subtle"),
-        "json" => ("JSON", "warning-fg", "apricot-soft"),
-        "toml" => ("TOML", "warning-fg", "apricot-soft"),
         _ => return None,
     };
     Some(FileKind {
@@ -6241,7 +6243,10 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
 
 fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let mode = s.panel.get();
-    if mode.is_empty() || mode == "folder" || is_quick_panel(&mode) || find_panel::is_open(&mode) {
+    if matches!(mode.as_str(), "" | "folder" | text_transform_panel::PANEL)
+        || is_quick_panel(&mode)
+        || find_panel::is_open(&mode)
+    {
         return None;
     }
     if mode == line_endings::PANEL {

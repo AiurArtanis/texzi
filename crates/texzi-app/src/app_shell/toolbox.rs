@@ -117,6 +117,7 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
     spawn(async move {
         let _ = next_frame().await;
         if focus_shell.toolbox_visible()
+            && focus_shell.panel.get_untracked().is_empty()
             && let Some((_, node)) = focus_rows
                 .iter()
                 .find(|(id, _)| focus_shell.toolbox_blocked(id).is_none())

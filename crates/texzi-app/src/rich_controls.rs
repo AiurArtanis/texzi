@@ -67,7 +67,15 @@ impl ResourceControls {
                 .resource_at(state.selection().head(), kind)
                 .or_else(|_| projection.resource_at(state.selection().from(), kind))?
         };
-        self.url.set(target.values.url.clone());
+        let url = if target.selection.is_some()
+            && let Some(link) = crate::rich_links::selection_target(&state)
+            && link.label.is_none()
+        {
+            link.href
+        } else {
+            target.values.url.clone()
+        };
+        self.url.set(url);
         self.title
             .set(target.values.title.clone().unwrap_or_default());
         self.alt.set(target.values.alt.clone());

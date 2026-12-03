@@ -31,13 +31,14 @@ fn option(
         .when(which == Toggle::Selection, |button| {
             button.accessibility_hint(move || {
                 let (active, available, _) = find_panel::sidebar_scope(&explain);
-                if active {
+                let description = if active {
                     "取消限定选区"
                 } else if available {
                     "只查找已选正文"
                 } else {
                     PICK_SELECTION
-                }
+                };
+                Some(SharedString::from(description))
             })
         })
         .app_class(CONTROL_STATES)

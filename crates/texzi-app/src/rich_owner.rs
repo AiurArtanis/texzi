@@ -2,7 +2,8 @@
 mod find;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
-    rich_projection::{FrontmatterField, Projection, manager},
+    rich_links::{self, LinkTarget},
+    rich_projection::{FrontmatterField, Projection, ResourceKind, manager},
 };
 pub(crate) use find::RenderedText;
 use nsh_base::{
@@ -110,12 +111,26 @@ impl RichOwner {
             }
             enter_table(state, dispatch)
         });
-        let mut plugins = vec![keymap(vec![
-            ("Enter".into(), table_enter),
-            ("Mod-z".into(), undo),
-            ("Mod-y".into(), redo.clone()),
-            ("Mod-Shift-z".into(), redo),
-        ])];
+        let mut plugins = vec![
+            rich_links::plugin(
+                move |link| {
+                    owner(id).is_some_and(|owner| match owner.open_link(link) {
+                        Ok(()) => true,
+                        Err(message) => {
+                            owner.status.set(message);
+                            false
+                        }
+                    })
+                },
+                move |link| owner(id).is_some_and(|owner| owner.link_address(link).is_ok()),
+            ),
+            keymap(vec![
+                ("Enter".into(), table_enter),
+                ("Mod-z".into(), undo),
+                ("Mod-y".into(), redo.clone()),
+                ("Mod-Shift-z".into(), redo),
+            ]),
+        ];
         plugins.extend(m.plugins_for_external_history());
         plugins.push(crate::code_highlight::plugin());
         let mut config = EditorStateConfig::new(m.schema().clone())
@@ -218,6 +233,56 @@ impl RichOwner {
     }
     pub fn session(&self) -> EditorSession {
         self.session.clone()
+    }
+
+    fn link_address<'a>(&self, target: &'a LinkTarget) -> Result<&'a str, String> {
+        let address = target.validated_url().map_err(|error| error.to_string())?;
+        // GFM also gives plain www. text a synthetic HTTP destination. Its
+        // existing mark stays editable, but only explicit HTTP(S) can open.
+        if target.label.as_ref().is_some_and(|label| {
+            label
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|head| head.eq_ignore_ascii_case(b"www."))
+                && address
+                    .get(7..)
+                    .is_some_and(|host| host.eq_ignore_ascii_case(label))
+        }) {
+            let projection = self.projection.borrow();
+            let explicit = projection
+                .resource_at(target.range.start + 1, ResourceKind::Link)
+                .ok()
+                .is_some_and(|resource| {
+                    resource.values.url == address
+                        && projection
+                            .source
+                            .get(resource.source)
+                            .is_some_and(|raw| raw.starts_with(['[', '<']))
+                });
+            if !explicit {
+                return Err("原文未写出 HTTP 或 HTTPS 前缀，请先明确链接地址".into());
+            }
+        }
+        Ok(address)
+    }
+
+    fn open_link(&self, target: &LinkTarget) -> Result<(), String> {
+        if self.native.is_composing() || self.session.composing() {
+            return Err("请先完成或取消中文组合".into());
+        }
+        let address = self.link_address(target)?;
+        let answer = nsh_core::element::open_url(address);
+        let id = self.id;
+        let previous = self.status.get_untracked();
+        spawn(async move {
+            if !answer.await
+                && let Some(owner) = owner(id)
+                && owner.status.get_untracked() == previous
+            {
+                owner.status.set("未能在默认浏览器中打开链接".into());
+            }
+        });
+        Ok(())
     }
     fn activate(&self) -> Result<(), String> {
         let current = self.native.snapshot()?;
@@ -1224,6 +1289,28 @@ impl ModeGate {
             self.source.undo_redo(undo)?;
         }
         Ok(())
+    }
+
+    fn selected_link(&self) -> Result<(Rc<RichOwner>, LinkTarget), String> {
+        self.rich.track_selection();
+        let active = self.active.borrow().as_ref().cloned();
+        let owner = active
+            .filter(|_| self.rich_mode.get())
+            .ok_or("请先切换到富文本")?;
+        let target =
+            rich_links::selection_target(&owner.session.state()).ok_or("请将光标放在链接内")?;
+        Ok((owner, target))
+    }
+
+    pub(crate) fn current_link_block_reason(&self) -> Option<String> {
+        self.selected_link()
+            .and_then(|(owner, target)| owner.link_address(&target).map(drop))
+            .err()
+    }
+
+    pub(crate) fn open_current_link(&self) -> Result<(), String> {
+        let (owner, target) = self.selected_link()?;
+        owner.open_link(&target)
     }
     pub fn source_mounted(&self) {
         self.active.borrow_mut().take();

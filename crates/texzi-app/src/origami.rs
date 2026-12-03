@@ -142,8 +142,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("editor-syntax-deletion", "syn-del"),
     ("editor-syntax-comment", "comment-readable"),
     ("editor-syntax-number", "number-readable"),
-    ("editor-syntax-attribute", "warning-fg"),
-    ("editor-syntax-built-in", "success-fg"),
+    ("editor-syntax-attribute", "syn-mac"),
+    ("editor-syntax-built-in", "syn-type"),
     ("editor-syntax-emphasis", "warning-fg"),
     ("editor-syntax-quote", "syn-str"),
 ];
@@ -211,6 +211,23 @@ fn build_palette(id: PaletteId) -> Tokens {
     palette.set_color("active-paper-edge", required(&palette, "iris-border"));
     for (alias, name) in ALIASES {
         palette.set_color(alias, required(&palette, name));
+    }
+    let keyword = required(&palette, "syn-kw");
+    let selection = required(&palette, "selected-bg");
+    let selection_ink = required(&palette, "selected-text");
+    let readable = |original: Hsla, background: Hsla, fallback: Hsla| {
+        if original.contrast_ratio(background) < 4.5 {
+            fallback
+        } else {
+            original
+        }
+    };
+    let selected_keyword = AdaptiveColor::new(
+        readable(keyword.light, selection.light, selection_ink.light),
+        readable(keyword.dark, selection.dark, selection_ink.dark),
+    );
+    if selected_keyword != keyword {
+        palette.set_color("editor-syntax-selected-keyword", selected_keyword);
     }
     palette.set_font(
         "font-sans",
@@ -631,6 +648,10 @@ impl SystemVisuals {
             palette.set_color("editor-syntax-built-in", rgb(system.text).into());
             palette.set_color("editor-syntax-emphasis", rgb(system.text).into());
             palette.set_color("editor-syntax-quote", rgb(system.text).into());
+            palette.set_color(
+                "editor-syntax-selected-keyword",
+                rgb(system.highlight_text).into(),
+            );
             palette.set_color("accent-foreground", rgb(system.highlight_text).into());
             palette.set_color(
                 "sidebar-accent-foreground",
@@ -785,6 +806,19 @@ mod tests {
             assert_eq!(tint.stops.len(), 3);
             assert!(tint.stops.iter().all(|stop| stop.color.0 & 0xff < 0xff));
         }
+    }
+
+    #[test]
+    fn workbench_palette_soft_ribbon_uses_readable_keyword_ink_only_when_selected() {
+        let palette = palette_tokens(PaletteId::SoftRibbon);
+        let keyword = required(palette, "syn-kw");
+        let selected = required(palette, "editor-syntax-selected-keyword");
+        let normal = required(palette, "editor-syntax-keyword");
+        let bg = required(palette, "selected-bg");
+        assert_eq!(normal, keyword);
+        assert_eq!(selected.light, required(palette, "selected-text").light);
+        assert!(selected.light.contrast_ratio(bg.light) >= 4.5);
+        assert!(selected.dark.contrast_ratio(bg.dark) >= 4.5);
     }
 
     #[test]
