@@ -60,6 +60,7 @@ pub(super) struct SettingsView {
     font_size_draft: Signal<Option<FieldDraft>>,
     field: ElementRef,
     pub search: ElementRef,
+    composing_input: Signal<Option<&'static str>>,
     bindings: Vec<Binding>,
 }
 
@@ -115,6 +116,7 @@ impl SettingsView {
             font_size_draft: signal(None),
             field: element_ref(),
             search: element_ref(),
+            composing_input: signal(None),
             bindings,
         }
     }
@@ -134,6 +136,10 @@ impl SettingsView {
         );
         self.target.set(Some(settings::THEME));
         self.query.set(String::new());
+    }
+
+    pub(super) fn composing(&self) -> bool {
+        self.composing_input.get().is_some()
     }
 
     pub(super) fn focus(&self) {
@@ -169,6 +175,16 @@ pub(super) fn spotlight_entries() -> impl Iterator<Item = nsh_base::CommandItem>
             .keywords([id])
             .group("设置")
     })
+}
+
+const SEARCH_INPUT: &str = "search";
+
+fn update_composition(input: Signal<Option<&'static str>>, id: &'static str, composing: bool) {
+    if composing {
+        input.set(Some(id));
+    } else if input.get_untracked() == Some(id) {
+        input.set(None);
+    }
 }
 
 fn segment_panel() -> View {
@@ -493,6 +509,8 @@ fn control(
         } else {
             signal(None)
         };
+        let composing = state.composing_input;
+        cleanup(move || update_composition(composing, id, false));
         let show = settings.clone();
         let show_scope = state.clone();
         let edit_scope = state.clone();
@@ -547,8 +565,14 @@ fn control(
                     draft.text = value.into();
                 })
             })
+            .on_composition_change(move |event: &Composition| {
+                update_composition(composing, id, event.composing)
+            })
             .on_submit(move |_: &str| commit())
-            .on_blur(move |_: &()| blur())
+            .on_blur(move |_: &()| {
+                update_composition(composing, id, false);
+                blur();
+            })
             .into_element();
     }
     segment_panel()
@@ -931,6 +955,8 @@ pub(super) fn content(
     let query = state.query;
     let folder = state.folder_scope;
     let target = state.target;
+    let composing = state.composing_input;
+    cleanup(move || update_composition(composing, SEARCH_INPUT, false));
     let notice = settings.error;
     let rows = state.clone();
     let search = state.clone();
@@ -1026,6 +1052,12 @@ pub(super) fn content(
                                     )
                                     .text_size(px(12.5))
                                     .value(move || query.get())
+                                    .on_composition_change(move |event: &Composition| {
+                                        update_composition(composing, SEARCH_INPUT, event.composing)
+                                    })
+                                    .on_blur(move |_: &()| {
+                                        update_composition(composing, SEARCH_INPUT, false)
+                                    })
                                     .on_change(move |value: &str| {
                                         target.set(None);
                                         query.set(value.into());

@@ -141,12 +141,7 @@ impl Screen {
         self.pump(core);
     }
 
-    fn enter_zen(&mut self, core: &mut Core<ApproxTextEngine>) {
-        self.spotlight = None;
-        self.key(core, "ctrl+k");
-        let target = self.spotlight.expect("mounted Spotlight query");
-        assert!(core.component_event(target, EventKind::Focus, &EventPayload::None));
-        self.pump(core);
+    fn toggle_zen(&mut self, core: &mut Core<ApproxTextEngine>) {
         let zen = self.zen_action.expect("installed native Zen accelerator");
         assert!(core.component_event(
             ROOT_ID,
@@ -154,6 +149,15 @@ impl Screen {
             &EventPayload::Map(vec![("id", PayloadValue::Number(zen as f64))]),
         ));
         self.pump(core);
+    }
+
+    fn enter_zen(&mut self, core: &mut Core<ApproxTextEngine>) {
+        self.spotlight = None;
+        self.key(core, "ctrl+k");
+        let target = self.spotlight.expect("mounted Spotlight query");
+        assert!(core.component_event(target, EventKind::Focus, &EventPayload::None));
+        self.pump(core);
+        self.toggle_zen(core);
         assert!(
             core.measure(target).is_none(),
             "Zen dismisses the search layer"
@@ -298,6 +302,11 @@ fn zen_footer_tracks_committed_text_undo_latest_revision_and_visible_rich_link()
     change(&mut core, 1, "山河");
     screen.pump(&mut core);
     assert!(probe.composing.get());
+    assert!(
+        screen.zen_action.is_none(),
+        "the native F11 accelerator is disabled during composition"
+    );
+    assert!(screen.footer.is_some());
     let held = probe.source.snapshot().unwrap();
     assert_eq!(held.revision, empty);
     assert_eq!(held.rope.len_bytes(), 0);
@@ -346,4 +355,12 @@ fn zen_footer_tracks_committed_text_undo_latest_revision_and_visible_rich_link()
     screen.key(&mut core, "ctrl+2");
     screen.wait_for(&mut core, "4 字");
     assert!(probe.second.get() && !probe.rich.get());
+    let before_exit = probe.source.snapshot().unwrap();
+    screen.toggle_zen(&mut core);
+    assert!(screen.footer.is_none());
+    assert!(probe.second.get() && !probe.rich.get());
+    let after_exit = probe.source.snapshot().unwrap();
+    assert_eq!(after_exit.revision, before_exit.revision);
+    assert_eq!(after_exit.rope.to_string(), "一二三四");
+    assert_eq!(after_exit.selections, before_exit.selections);
 }

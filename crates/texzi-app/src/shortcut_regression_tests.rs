@@ -2060,6 +2060,8 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
 
     let mut keys = None;
     let mut labels = std::collections::BTreeMap::new();
+    let picker_requests = Cell::new(0);
+
     let mut drain = |core: &mut Core<ApproxTextEngine>| {
         for _ in 0..5 {
             core.run_component_tasks();
@@ -2067,6 +2069,12 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
                 for item in batch.items {
                     match item {
                         MountItem::Keymap(map) => keys = Some(map),
+                        MountItem::Command {
+                            command: Command::FileRequest { .. },
+                            ..
+                        } => {
+                            picker_requests.set(picker_requests.get() + 1);
+                        }
                         MountItem::ViewProps { id, props } => {
                             if let Some(label) = props.accessibility.label {
                                 labels.insert(id, label.to_string());
@@ -2235,5 +2243,42 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
         labels
             .values()
             .any(|label| label == super::settings_view::APPEARANCE_RESET_LABEL)
+    );
+    let search = labels
+        .iter()
+        .find(|(_, name)| *name == "搜索设置")
+        .map(|(id, _)| *id)
+        .unwrap();
+    assert!(core.component_event(search, EventKind::Focus, &EventPayload::None));
+    composition(&mut core, search, true);
+    let (mut keys, _) = drain(&mut core);
+    for shortcut in ["ctrl+k", "ctrl+,", "ctrl+shift+o", "ctrl+["] {
+        key(&mut core, &keys, shortcut);
+        let (current_keys, labels) = drain(&mut core);
+        keys = current_keys;
+        assert!(
+            labels.contains_key(&search),
+            "{shortcut} retains the Settings input"
+        );
+        assert!(
+            labels
+                .iter()
+                .all(|(id, label)| *id == anchor || label != super::SPOTLIGHT_LABEL),
+            "{shortcut} does not replace the Settings composition with Spotlight"
+        );
+        assert_eq!(
+            picker_requests.get(),
+            0,
+            "{shortcut} does not open a picker"
+        );
+    }
+    composition(&mut core, search, false);
+    let (keys, _) = drain(&mut core);
+    key(&mut core, &keys, "ctrl+k");
+    let (_, labels) = drain(&mut core);
+    assert!(
+        labels
+            .iter()
+            .any(|(id, label)| *id != anchor && label == super::SPOTLIGHT_LABEL)
     );
 }

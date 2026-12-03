@@ -2509,7 +2509,8 @@ impl Shell {
     }
     fn panel_composing(&self) -> bool {
         let panel = self.panel.get();
-        (is_quick_panel(&panel) && self.quick_composing.get())
+        (self.settings_active() && self.settings_view.composing())
+            || (is_quick_panel(&panel) && self.quick_composing.get())
             || (panel == goto_line::PANEL && self.goto_line.composing())
             || (panel == language_picker::PANEL && self.language_picker.composing())
             || (panel == text_transform_panel::PANEL && self.text_transform.composing())
