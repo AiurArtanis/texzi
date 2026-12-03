@@ -21,11 +21,25 @@ foreach ($field in @('artifactSha256', 'zipSha256', 'guiSha256', 'cliSha256')) {
 }
 
 $runId, $attempt, $artifactId = $expected.runId, $expected.runAttempt, $expected.artifactId
+$evidence = New-Item -ItemType Directory -Force -Path 'font45-evidence'
 $run = gh api "repos/$repository/actions/runs/$runId/attempts/$attempt" | ConvertFrom-Json
+$pr = gh api "repos/$repository/pulls/58" | ConvertFrom-Json
+[ordered]@{
+    runId = $run.id
+    runAttempt = $run.run_attempt
+    workflowPath = $run.path
+    event = $run.event
+    conclusion = $run.conclusion
+    headSha = $run.head_sha
+    repository = $run.repository.full_name
+    pullRequest = $pr.number
+    pullRequestHead = $pr.head.sha
+    pullRequestBase = $pr.base.ref
+} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $evidence.FullName 'run-selection.json')
 if ($run.path -ne '.github/workflows/windows-ci.yml' -or $run.event -ne 'pull_request' -or
     $run.conclusion -ne 'success' -or $run.repository.full_name -ne $repository -or
     $run.head_sha -ne $expected.headSha -or $run.run_attempt -ne $attempt -or
-    58 -notin @($run.pull_requests.number)) {
+    $pr.number -ne 58 -or $pr.head.sha -ne $expected.headSha -or $pr.base.ref -ne 'main') {
     throw 'Expected the successful Windows CI attempt for PR #58 and the pinned head.'
 }
 
@@ -58,7 +72,6 @@ if ((Get-FileHash -LiteralPath (Join-Path $package 'texzi-app.exe')).Hash -ne $e
     throw 'The extracted candidate executables do not match the verified ZIP members.'
 }
 
-$evidence = New-Item -ItemType Directory -Force -Path 'font45-evidence'
 [ordered]@{
     runId = $runId
     runAttempt = $attempt
