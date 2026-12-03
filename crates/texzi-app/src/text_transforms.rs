@@ -17,9 +17,12 @@ use texzi_search::{
     Options, Scope as SearchScope,
     pcre::{Budget, Piece, RegexError, RegexQuery, RegexSubject, VisitError},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_PREVIEW_ROWS: usize = 2_000;
+// A UTF-8 scalar prefix limits each side to under 1 KiB, including ellipsis.
 const PREVIEW_CHARS_PER_CELL: usize = 240;
+const MAX_PREVIEW_TEXT_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -76,9 +79,11 @@ pub(crate) struct Stats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
     pub line: usize,
+    pub last_line: usize,
     pub before: String,
     /// `None` means the entire source line was removed.
     pub after: Option<String>,
+    pub hidden_changes: bool,
 }
 
 pub(crate) struct Preview {
@@ -188,10 +193,22 @@ struct Plan {
     cancel: Arc<AtomicBool>,
     builder: PreparedBulkBuilder,
     preview_limit: usize,
+    preview_bytes: usize,
     stats: Stats,
     rows: Vec<Row>,
     rows_truncated: bool,
     last_affected_end: usize,
+    regex_row: Option<RegexPreviewRow>,
+}
+
+struct RegexPreviewRow {
+    line: usize,
+    last: usize,
+    start: usize,
+    end: usize,
+    cursor: usize,
+    after: Snippet,
+    hidden_changes: bool,
 }
 
 impl Plan {
@@ -203,15 +220,18 @@ impl Plan {
             cancel,
             builder,
             preview_limit: preview_limit.min(MAX_PREVIEW_ROWS),
+            preview_bytes: 0,
             stats: Stats::default(),
             rows: Vec::new(),
             rows_truncated: false,
             last_affected_end: 0,
+            regex_row: None,
         }
     }
 
-    fn finish(self, ranges: Vec<Range<usize>>) -> Result<Preview, Error> {
+    fn finish(mut self, ranges: Vec<Range<usize>>) -> Result<Preview, Error> {
         check(&self.cancel)?;
+        self.finish_regex_row();
         let prepared = if self.stats.affected_lines > 0 {
             Some(self.builder.finish()?).filter(PreparedBulk::has_changes)
         } else {
@@ -238,6 +258,22 @@ impl Plan {
         })
     }
 
+    fn affected(&mut self, line: usize, last: usize) {
+        let end = last + 1;
+        self.stats.affected_lines += end.saturating_sub(line.max(self.last_affected_end));
+        self.last_affected_end = self.last_affected_end.max(end);
+    }
+
+    fn push_preview(&mut self, row: Row) {
+        let bytes = row.before.len() + row.after.as_ref().map_or(0, String::len);
+        if self.preview_bytes + bytes > MAX_PREVIEW_TEXT_BYTES {
+            self.rows_truncated = true;
+            return;
+        }
+        self.preview_bytes += bytes;
+        self.rows.push(row);
+    }
+
     fn row(
         &mut self,
         line: usize,
@@ -245,21 +281,83 @@ impl Plan {
         after: Option<&[BulkPart<'_>]>,
         last: usize,
     ) {
-        let end = last + 1;
-        self.stats.affected_lines += end.saturating_sub(line.max(self.last_affected_end));
-        self.last_affected_end = self.last_affected_end.max(end);
-        if self.rows.len() == self.preview_limit {
+        self.affected(line, last);
+        if self.rows_truncated || self.rows.len() == self.preview_limit {
             self.rows_truncated = true;
             return;
         }
         let before = make_snippet(self.body.source().byte_slice(before).chars());
         let after = after
             .map(|parts| make_snippet(parts.iter().flat_map(|part| text_chars(&self.body, part))));
-        self.rows.push(Row {
+        self.push_preview(Row {
             line: line + 1,
+            last_line: last + 1,
             before,
             after,
+            hidden_changes: false,
         });
+    }
+
+    fn finish_regex_row(&mut self) {
+        let Some(mut row) = self.regex_row.take() else {
+            return;
+        };
+        let body = self.body.source();
+        row.after
+            .append(body.byte_slice(row.cursor..row.end).chars());
+        let before = make_snippet(body.byte_slice(row.start..row.end).chars());
+        let cropped = row.after.clipped();
+        let after = row.after.finish();
+        let hidden_changes = row.hidden_changes || (cropped && before == after);
+        self.push_preview(Row {
+            line: row.line + 1,
+            last_line: row.last + 1,
+            before,
+            after: Some(after),
+            hidden_changes,
+        });
+    }
+
+    fn preview_replacement(&mut self, range: &Range<usize>, parts: &[BulkPart<'_>]) {
+        let line = line_at(&self.body, range.start);
+        // A consumed LF can join the replacement to the next original row.
+        // Show that row too, except the phantom row beyond a final LF.
+        let last_offset = if range.is_empty() || range.end < self.body.len_bytes() {
+            range.end
+        } else {
+            range.end - 1
+        };
+        let last = line_at(&self.body, last_offset);
+        self.affected(line, last);
+        if self.regex_row.as_ref().is_some_and(|row| line > row.last) {
+            self.finish_regex_row();
+        }
+        if self.rows_truncated || self.rows.len() == self.preview_limit {
+            self.rows_truncated = true;
+            return;
+        }
+        let body = &self.body;
+        let end = line_text(body, last).end.max(range.end);
+        let row = self.regex_row.get_or_insert_with(|| {
+            let start = line_text(body, line).start;
+            RegexPreviewRow {
+                line,
+                last,
+                start,
+                end,
+                cursor: start,
+                after: Snippet::default(),
+                hidden_changes: false,
+            }
+        });
+        row.last = row.last.max(last);
+        row.end = row.end.max(end);
+        row.after
+            .append(body.source().byte_slice(row.cursor..range.start).chars());
+        row.hidden_changes |= row.after.full();
+        row.after
+            .append(parts.iter().flat_map(|part| text_chars(body, part)));
+        row.cursor = range.end;
     }
 
     fn sort(&mut self, range: &Range<usize>, options: SortOptions) -> Result<(), Error> {
@@ -466,23 +564,7 @@ impl Plan {
             // Identical text leaves original EOL metadata and disk aliases intact.
             return Ok(());
         }
-        let line = line_at(&self.body, range.start);
-        let last = line_at(&self.body, range.start.max(range.end.saturating_sub(1)));
-        let full_start = line_text(&self.body, line).start;
-        let full_end = line_text(&self.body, last).end.max(range.end);
-        let before = full_start..full_end;
-        if self.rows.len() < self.preview_limit {
-            let display: Vec<_> = std::iter::once(BulkPart::Original(full_start..range.start))
-                .chain(parts.iter().map(|part| match part {
-                    BulkPart::Literal(text) => BulkPart::Literal(text),
-                    BulkPart::Original(origin) => BulkPart::Original(origin.clone()),
-                }))
-                .chain(std::iter::once(BulkPart::Original(range.end..full_end)))
-                .collect();
-            self.row(line, before, Some(&display), last);
-        } else {
-            self.row(line, before, None, last);
-        }
+        self.preview_replacement(&range, &parts);
         self.stats.replacements += 1;
         self.builder.replace(range, parts)?;
         Ok(())
@@ -543,16 +625,47 @@ fn horizontal_space(ch: char) -> bool {
         )
 }
 
-fn make_snippet(chars: impl Iterator<Item = char>) -> String {
-    let mut snippet = String::new();
-    for (index, ch) in chars.take(PREVIEW_CHARS_PER_CELL + 1).enumerate() {
-        if index == PREVIEW_CHARS_PER_CELL {
-            snippet.push('…');
-        } else {
-            snippet.push(ch);
+#[derive(Default)]
+struct Snippet {
+    text: String,
+    chars: usize,
+}
+
+impl Snippet {
+    fn full(&self) -> bool {
+        self.chars >= PREVIEW_CHARS_PER_CELL
+    }
+
+    fn clipped(&self) -> bool {
+        self.chars > PREVIEW_CHARS_PER_CELL
+    }
+
+    fn append(&mut self, chars: impl Iterator<Item = char>) {
+        if self.clipped() {
+            return;
+        }
+        for ch in chars.take(PREVIEW_CHARS_PER_CELL - self.chars + 1) {
+            self.text.push(ch);
+            self.chars += 1;
         }
     }
-    snippet
+
+    fn finish(mut self) -> String {
+        if self.clipped() {
+            // Keep the first omitted scalar as lookahead. If it belongs to
+            // the preceding grapheme, omit that whole grapheme too.
+            let end = self.text.grapheme_indices(true).next_back().unwrap().0;
+            self.text.truncate(end);
+            self.text.push('…');
+        }
+        self.text
+    }
+}
+
+fn make_snippet(chars: impl Iterator<Item = char>) -> String {
+    let mut snippet = Snippet::default();
+    snippet.append(chars);
+    snippet.finish()
 }
 
 fn normalized_chars(text: &str) -> impl Iterator<Item = char> + '_ {

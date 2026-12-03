@@ -1308,6 +1308,15 @@ impl ModeGate {
             .err()
     }
 
+    pub(crate) fn current_link_hint(&self) -> Option<String> {
+        let (owner, target) = self.selected_link().ok()?;
+        if owner.native.is_composing() || owner.session.composing() {
+            return None;
+        }
+        owner.link_address(&target).ok()?;
+        Some(target.accessible_name())
+    }
+
     pub(crate) fn open_current_link(&self) -> Result<(), String> {
         let (owner, target) = self.selected_link()?;
         owner.open_link(&target)

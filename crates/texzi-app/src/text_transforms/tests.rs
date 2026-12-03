@@ -109,8 +109,10 @@ fn text_transforms_whitespace_trim_preserves_breaks_and_reports_preview_truncati
         preview.rows,
         [Row {
             line: 1,
+            last_line: 1,
             before: "ä \t".into(),
-            after: Some("ä".into())
+            after: Some("ä".into()),
+            hidden_changes: false,
         }]
     );
     apply_and_undo(
@@ -174,8 +176,10 @@ fn text_transforms_regex_capture_parts_retain_source_eol_and_skip_identical_text
         preview.rows[0],
         Row {
             line: 2,
-            before: "猫\n".into(),
-            after: Some("A\n新".into())
+            last_line: 3,
+            before: "猫\nA".into(),
+            after: Some("A\n新A".into()),
+            hidden_changes: false,
         }
     );
     apply_and_undo(
@@ -184,6 +188,169 @@ fn text_transforms_regex_capture_parts_retain_source_eol_and_skip_identical_text
         preview.prepared.unwrap(),
         "前\r\nA\r\n新A\r\n尾",
     );
+}
+
+#[test]
+fn text_transforms_regex_preview_combines_every_change_in_the_same_row() {
+    let raw = "code:1 code:2\r\nkeep";
+    let mut store = Store::new(Default::default());
+    let snapshot = store.open_utf8(raw, Profile::default(), true).unwrap();
+    let mut plan = Plan::new(snapshot.clone(), 200, Arc::new(AtomicBool::new(false)));
+    plan.plan_replacement(0..6, [BulkPart::Literal("id:"), BulkPart::Original(5..6)])
+        .unwrap();
+    plan.plan_replacement(
+        7..13,
+        [BulkPart::Literal("id:"), BulkPart::Original(12..13)],
+    )
+    .unwrap();
+    let len = snapshot.body.len_bytes();
+    let preview = plan.finish(std::iter::once(0..len).collect()).unwrap();
+    assert_eq!(preview.stats.affected_lines, 1);
+    assert_eq!(
+        preview.rows,
+        [Row {
+            line: 1,
+            last_line: 1,
+            before: "code:1 code:2".into(),
+            after: Some("id:1 id:2".into()),
+            hidden_changes: false,
+        }]
+    );
+    apply_and_undo(
+        &mut store,
+        &snapshot,
+        preview.prepared.unwrap(),
+        "id:1 id:2\r\nkeep",
+    );
+}
+
+#[test]
+fn text_transforms_regex_preview_limits_changed_rows_not_matches() {
+    const COUNT: usize = 401;
+    let row = "code:042 ".repeat(32) + "另\u{2028}半";
+    let raw = format!("{row}\r\n").repeat(COUNT);
+    let mut store = Store::new(Default::default());
+    let snapshot = store.open_utf8(&raw, Profile::default(), true).unwrap();
+    let mut plan = Plan::new(snapshot.clone(), 200, Arc::new(AtomicBool::new(false)));
+    for line in 0..COUNT {
+        for col in 0..32 {
+            let start = line * (row.len() + 1) + col * 9;
+            plan.plan_replacement(
+                start..start + 8,
+                [
+                    BulkPart::Literal("id:"),
+                    BulkPart::Original(start + 5..start + 8),
+                ],
+            )
+            .unwrap();
+        }
+    }
+    let preview = plan
+        .finish(std::iter::once(0..snapshot.body.len_bytes()).collect())
+        .unwrap();
+    let displayed = "id:042 ".repeat(32) + "另\u{2028}半";
+    assert_eq!(preview.stats.affected_lines, 401);
+    assert_eq!(preview.stats.replacements, 12_832);
+    assert_eq!(preview.rows.len(), 200);
+    assert!(preview.rows_truncated);
+    for (i, actual) in preview.rows.iter().enumerate() {
+        assert_eq!(actual.line, i + 1);
+        assert_eq!(actual.last_line, i + 1);
+        assert_eq!(actual.before, make_snippet(row.chars()));
+        assert_eq!(
+            actual.after.as_deref(),
+            Some(make_snippet(displayed.chars()).as_str())
+        );
+    }
+    apply_and_undo(
+        &mut store,
+        &snapshot,
+        preview.prepared.unwrap(),
+        &raw.replace("code:", "id:"),
+    );
+}
+
+#[test]
+fn text_transforms_regex_preview_shows_joined_text_and_a_touching_insertion() {
+    let raw = "left\r\nright\nlast";
+    let mut store = Store::new(Default::default());
+    let snapshot = store.open_utf8(raw, Profile::default(), true).unwrap();
+    let mut plan = Plan::new(snapshot.clone(), 200, Arc::new(AtomicBool::new(false)));
+    plan.plan_replacement(4..5, []).unwrap();
+    plan.plan_replacement(5..5, [BulkPart::Literal(" ")])
+        .unwrap();
+    let preview = plan
+        .finish(std::iter::once(0..snapshot.body.len_bytes()).collect())
+        .unwrap();
+    assert_eq!(preview.stats.affected_lines, 2);
+    assert_eq!(
+        preview.rows,
+        [Row {
+            line: 1,
+            last_line: 2,
+            before: "left\nright".into(),
+            after: Some("left right".into()),
+            hidden_changes: false,
+        }]
+    );
+    apply_and_undo(
+        &mut store,
+        &snapshot,
+        preview.prepared.unwrap(),
+        "left right\nlast",
+    );
+}
+
+#[test]
+fn text_transforms_regex_preview_reports_changes_outside_a_cropped_row() {
+    let prefix = "前".repeat(PREVIEW_CHARS_PER_CELL + 10);
+    let raw = format!("{prefix}before\r\n");
+    let mut store = Store::new(Default::default());
+    let snapshot = store.open_utf8(&raw, Profile::default(), true).unwrap();
+    let mut plan = Plan::new(snapshot.clone(), 200, Arc::new(AtomicBool::new(false)));
+    let start = prefix.len();
+    plan.plan_replacement(start..start + 6, [BulkPart::Literal("after")])
+        .unwrap();
+    let preview = plan
+        .finish(std::iter::once(0..snapshot.body.len_bytes()).collect())
+        .unwrap();
+    assert_eq!(
+        preview.rows[0].before.chars().count(),
+        PREVIEW_CHARS_PER_CELL + 1
+    );
+    assert_eq!(
+        preview.rows[0].after.as_deref(),
+        Some(preview.rows[0].before.as_str())
+    );
+    assert!(preview.rows[0].hidden_changes);
+    apply_and_undo(
+        &mut store,
+        &snapshot,
+        preview.prepared.unwrap(),
+        &format!("{prefix}after\r\n"),
+    );
+}
+
+#[test]
+fn text_transforms_preview_keeps_graphemes_whole_and_caps_total_text() {
+    const LONG_ROWS: usize = 320;
+    let prefix = "a".repeat(PREVIEW_CHARS_PER_CELL - 1);
+    let rich = format!("{prefix}👩\u{200d}💻");
+    assert_eq!(make_snippet(rich.chars()), format!("{prefix}…"));
+    let line = "🐾".repeat(PREVIEW_CHARS_PER_CELL);
+    let raw = format!("{line}\n").repeat(LONG_ROWS);
+    let mut store = Store::new(Default::default());
+    let snapshot = store.open_utf8(&raw, Profile::default(), true).unwrap();
+    let mut plan = Plan::new(snapshot, MAX_PREVIEW_ROWS, Arc::new(AtomicBool::new(false)));
+    for index in 0..LONG_ROWS {
+        let before = line_text(&plan.body, index);
+        plan.row(index, before, Some(&[BulkPart::Literal(&line)]), index);
+    }
+    let row_bytes = line.len() * 2;
+    assert_eq!(plan.rows.len(), MAX_PREVIEW_TEXT_BYTES / row_bytes);
+    assert_eq!(plan.preview_bytes, plan.rows.len() * row_bytes);
+    assert!(plan.rows_truncated);
+    assert_eq!(plan.stats.affected_lines, LONG_ROWS);
 }
 
 #[test]

@@ -34,7 +34,7 @@ The locked syntax library is [syntect 5.3.0](https://github.com/trishume/syntect
 
 ## Rich editor
 
-- Texzi reads GFM bare HTTP(S) URLs as plain text and retains other literal links and explicit Markdown links. View-only decorations share one noninteractive destination hint. The precise pointer hooks check the rendered text range and its clip for Ctrl-click and the link cursor. Existing plugins keep their ordinary click callback. Ctrl+Enter activates once per hold.
+- Texzi reads GFM bare HTTP(S) URLs as plain text and retains other literal links and explicit Markdown links. View-only decorations share one noninteractive destination hint. The precise pointer hooks check the rendered text range and its clip. Ctrl-click opens only after a primary-button release within the original target and native drag threshold. Dragging keeps the usual editor gesture. Existing plugins keep their ordinary click callback. Ctrl+Enter activates once per hold.
 
 - A view-local outline is drawn above the mounted textblock using its own layout and scroll clip. Complete visible lines reuse their measured spans. Partial lines use the native text geometry, including bidi fragments. Sorted zero-width hits draw position markers on the visible lines. Clearing the external decorations also clears these shapes.
 - The native view exposes the visible document range and accepts transient, view-local decorations alongside plugin decorations. Texzi uses these for the active pane's rendered-text search. They have no effect on the document, selection or history.

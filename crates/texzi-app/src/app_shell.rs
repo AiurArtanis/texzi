@@ -5036,15 +5036,14 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
     {
         return (scope, "muted-readable");
     }
-    if document.compact_menu()
-        && let Some(doc) = current
-            .as_ref()
-            .filter(|doc| doc.large.is_none() && !doc.displayed_rich())
+    if let Some(doc) = current
+        .as_ref()
+        .filter(|doc| doc.large.is_none() && !doc.displayed_rich())
     {
         let hints = if doc.source_wrap_limited() {
-            Some(format!(
-                "{LARGE_SOURCE_NO_HIGHLIGHT} · {LARGE_SOURCE_NO_WRAP}"
-            ))
+            document
+                .compact_menu()
+                .then(|| format!("{LARGE_SOURCE_NO_HIGHLIGHT} · {LARGE_SOURCE_NO_WRAP}"))
         } else {
             doc.reference
                 .api::<EditorApi>()
@@ -5060,6 +5059,14 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
                 (hints, "warning-fg")
             };
         }
+    }
+    if message.is_empty()
+        && let Some(hint) = current
+            .as_ref()
+            .filter(|doc| doc.displayed_rich())
+            .and_then(|doc| doc.gate.current_link_hint())
+    {
+        return (hint, "muted-readable");
     }
     (message, tone)
 }

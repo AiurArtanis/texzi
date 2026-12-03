@@ -821,6 +821,11 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
 }
 
 fn diff_row(row: &Row) -> View {
+    let caption = if row.line == row.last_line {
+        format!("第 {} 行", row.line)
+    } else {
+        format!("第 {}–{} 行", row.line, row.last_line)
+    };
     view()
         .gap(px(2.0))
         .px(px(5.0))
@@ -828,7 +833,7 @@ fn diff_row(row: &Row) -> View {
         .rounded(px(4.0))
         .bg(recessed_surface)
         .child(
-            text(format!("第 {} 行", row.line))
+            text(caption)
                 .text_size(px(10.0))
                 .text_color(|| color("ink-2")),
         )
@@ -847,6 +852,11 @@ fn diff_row(row: &Row) -> View {
             .text_color(|| color("success-fg"))
             .text_size(px(11.0)),
         )
+        .child(row.hidden_changes.then(|| {
+            text("后段有改动，预览已省略")
+                .text_size(px(11.0))
+                .text_color(|| color("ink-2"))
+        }))
 }
 
 fn results(shell: &Rc<Shell>, target: &Rc<Target>, display: &Display) -> View {
@@ -881,7 +891,17 @@ fn results(shell: &Rc<Shell>, target: &Rc<Target>, display: &Display) -> View {
         );
     }
     if display.rows_truncated {
-        result = result.child(text(format!("仅展示前 {} 条变化", display.rows.len())));
+        let shown_lines: usize = display
+            .rows
+            .iter()
+            .map(|row| row.last_line - row.line + 1)
+            .sum();
+        let remaining = stats.affected_lines.saturating_sub(shown_lines);
+        result = result.child(text(format!(
+            "仅展示前 {} 条变化 · 另有 {} 行",
+            display.rows.len(),
+            remaining,
+        )));
         if display.limit < MORE_PREVIEW_ROWS {
             let (more, origin) = (shell.clone(), target.clone());
             result = result.child(
