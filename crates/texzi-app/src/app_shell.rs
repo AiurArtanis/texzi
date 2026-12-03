@@ -282,6 +282,7 @@ struct Document {
     gate: Rc<ModeGate>,
     large: Option<Rc<LargeFile>>,
     reference: ComponentRef<Editor>,
+    source_editor_laid_out: Signal<bool>,
     rich_reference: ComponentRef<nsh_base::rich_editor::view::RichEditor>,
     controls: RichControlSet,
     frontmatter: frontmatter_card::State,
@@ -1316,6 +1317,7 @@ impl Shell {
             gate,
             large,
             reference,
+            source_editor_laid_out: self.owner.run(|| signal(false)),
             rich_reference,
             controls,
             frontmatter: self.owner.run(frontmatter_card::State::new),
@@ -2388,6 +2390,7 @@ impl Shell {
             gate,
             large: None,
             reference,
+            source_editor_laid_out: signal(false),
             rich_reference,
             controls,
             frontmatter: frontmatter_card::State::new(),
@@ -3469,6 +3472,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let font_shell = font_shell.clone();
                 let focus_shell = source_focus_shell.clone();
                 let focus_doc = source_focus_doc.clone();
+                let laid_out = focus_doc.source_editor_laid_out;
+                cleanup(move || laid_out.set(false));
                 let retiring_rich = focus_doc.pending_mode.get_untracked() == Some(false)
                     && !untracked(|| focus_doc.is_markdown());
                 let blur_shell = focus_shell.clone();
@@ -3574,6 +3579,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .size_full()
                     .min_h(px(0.0))
                     .min_w(px(0.0))
+                    .on_layout(move |_: &Bounds<Points>| laid_out.set(true))
                     .child(editor)
                     .child(when(
                         move || map_enabled.get(),
@@ -5044,11 +5050,13 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
             document
                 .compact_menu()
                 .then(|| format!("{LARGE_SOURCE_NO_HIGHLIGHT} · {LARGE_SOURCE_NO_WRAP}"))
-        } else {
+        } else if doc.source_editor_laid_out.get() {
             doc.reference
                 .api::<EditorApi>()
                 .and_then(|editor| editor.first_highlight_limit_line())
                 .map(|_| "长行 · 局部无高亮".to_owned())
+        } else {
+            None
         };
         if let Some(hints) = hints {
             return if important(&message) {
