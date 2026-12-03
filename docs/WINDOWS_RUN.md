@@ -1,5 +1,7 @@
 # 在 Windows x64 试用 texzi
 
+本包是 v0.5.0-exp 富文本 Markdown 输入实验版。打开「关于 texzi」或运行 `texzi.exe --version` 可查看版本。`build-identity.txt` 记录实验提交、编译目标及构建运行。
+
 1. 下载并解压整个 Windows x64 ZIP，两份 EXE 放在同一目录。
 2. 双击 **texzi-app.exe** 打开工作台。也可在 PowerShell 中调用 **texzi.exe**，脚本可读取结果和退出码。
 3. 通过顶栏的「文件、编辑、外观」访问常用命令。按 Ctrl+P 搜索文件，按 Ctrl+Shift+P 搜索命令。打开 Markdown 后，点编辑器右上角的 **>_** 切换源码与富文本。

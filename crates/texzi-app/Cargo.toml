@@ -1,6 +1,6 @@
 [package]
 name = "texzi-app"
-version.workspace = true
+version = "0.5.0-exp"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
