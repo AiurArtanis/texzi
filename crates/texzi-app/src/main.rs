@@ -136,17 +136,31 @@ mod app {
         );
         classes.nodes = Some(BTreeMap::from([
             ("paragraph".into(), "mb-[10px]".into()),
-            (
-                "heading".into(),
-                "font-semibold mt-[10px] mb-3 text-(--syn-h)".into(),
-            ),
+            ("heading".into(), "font-semibold".into()),
             (
                 "heading[level=1]".into(),
-                "text-[26px] leading-[40px]".into(),
+                "text-[26px] leading-[40px] mt-[10px] mb-[12px] text-(--syn-h1)".into(),
             ),
-            ("heading[level=2]".into(), "text-[19px]".into()),
-            ("heading[level=3]".into(), "text-xl".into()),
-            ("heading[level=4]".into(), "text-lg".into()),
+            (
+                "heading[level=2]".into(),
+                "text-[21px] leading-[32px] mt-[14px] mb-[10px] text-(--syn-h2)".into(),
+            ),
+            (
+                "heading[level=3]".into(),
+                "text-[18px] leading-[28px] mt-[12px] mb-[8px] text-(--syn-h3)".into(),
+            ),
+            (
+                "heading[level=4]".into(),
+                "text-[16px] leading-[26px] mt-[10px] mb-[6px] text-(--syn-h4)".into(),
+            ),
+            (
+                "heading[level=5]".into(),
+                "text-[15px] leading-[26px] mt-[8px] mb-[4px] text-(--syn-h5)".into(),
+            ),
+            (
+                "heading[level=6]".into(),
+                "text-[14px] leading-[24px] mt-[8px] mb-[4px] tracking-[0.02em] text-(--syn-h6)".into(),
+            ),
             (
                 "codeBlock".into(),
                 "font-mono text-[13px] leading-[21px] max-w-[732px] rounded-lg bg-muted border border-(--chrome-edge) px-[14px] py-[10px] my-[6px]".into(),

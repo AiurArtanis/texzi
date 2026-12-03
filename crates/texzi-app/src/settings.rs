@@ -220,7 +220,7 @@ fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>)
     Ok(())
 }
 
-fn write(path: &Path, id: &str, root: Option<&Path>, value: Option<Value>) -> io::Result<Value> {
+fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<Value> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let directory = path.parent().expect("settings path has a parent");
     fs::create_dir_all(directory)?;
@@ -232,7 +232,7 @@ fn write(path: &Path, id: &str, root: Option<&Path>, value: Option<Value>) -> io
         .open(directory.join("settings.lock"))?;
     lock.lock()?;
     let mut data = read(path)?;
-    change(&mut data, id, root, value)?;
+    edit(&mut data)?;
     let temporary = directory.join(format!(
         "settings-{}-{}.tmp",
         std::process::id(),
@@ -304,6 +304,42 @@ mod tests {
     }
 
     #[test]
+    fn resets_both_workbench_appearance_keys_in_one_settings_write() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-appearance-reset-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let lock = directory.join("settings.lock");
+        let mut previous = json!({
+            "version": 1,
+            "user": {(THEME): "dark", (PALETTE): "autumn-glow", (TAB_SIZE): 6},
+            "folders": {"workspace": {(FONT_SIZE): 20}}
+        });
+        fs::write(&path, serde_json::to_vec(&previous).unwrap()).unwrap();
+        let preferences = Settings::with_path(Some(path.clone()));
+        fs::create_dir(&lock).unwrap();
+        assert!(!preferences.reset_appearance());
+        assert_eq!(preferences.effective(THEME, None).0, json!("dark"));
+        assert_eq!(preferences.palette(), PaletteId::AutumnGlow);
+        assert!(preferences.error.get().is_some());
+        assert_eq!(read(&path).unwrap(), previous);
+        fs::remove_dir(&lock).unwrap();
+
+        assert!(preferences.reset_appearance());
+        assert!(preferences.error.get().is_none());
+        let reopened = Settings::with_path(Some(path.clone()));
+        assert_eq!(reopened.effective(THEME, None), (json!("system"), "默认"));
+        assert_eq!(reopened.palette(), PaletteId::SoftRibbon);
+        previous["user"] = json!({(TAB_SIZE): 6});
+        assert_eq!(read(&path).unwrap(), previous);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&lock).unwrap();
+        fs::remove_dir(&directory).unwrap();
+    }
+
+    #[test]
     fn effective_preferences_keep_valid_lower_scopes_and_their_defaults() {
         let root = Path::new(r"C:\work");
         let mut data = empty();
@@ -326,9 +362,9 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let path = directory.join("settings.json");
         fs::write(&path, br#"{"user":{"future.preference":1},"folders":{}}"#).unwrap();
-        write(&path, THEME, None, Some(json!("dark"))).unwrap();
-        write(&path, FONT_SIZE, None, Some(json!(19))).unwrap();
-        let data = write(&path, THEME, None, None).unwrap();
+        write(&path, |data| change(data, THEME, None, Some(json!("dark")))).unwrap();
+        write(&path, |data| change(data, FONT_SIZE, None, Some(json!(19)))).unwrap();
+        let data = write(&path, |data| change(data, THEME, None, None)).unwrap();
         assert_eq!(
             data["user"],
             json!({"future.preference": 1, "editor.fontSize": 19})
@@ -531,6 +567,29 @@ impl Settings {
             .unwrap_or_default()
     }
 
+    pub(super) fn reset_appearance(&self) -> bool {
+        match self.write_settings(|data| {
+            change(data, THEME, None, None)?;
+            change(data, PALETTE, None, None)
+        }) {
+            Ok(data) => {
+                self.pending.update(|pending| {
+                    pending.retain(|entry| {
+                        entry.root.is_some() || !matches!(entry.id.as_str(), THEME | PALETTE)
+                    });
+                });
+                self.data.set(data);
+                self.error.set(None);
+                true
+            }
+            Err(error) => {
+                self.error
+                    .set(Some(format!("未能恢复默认外观：{error}。请重试。")));
+                false
+            }
+        }
+    }
+
     pub fn pending_for_scope(&self, root: Option<&Path>) -> Vec<PendingWrite> {
         self.pending.with(|pending| {
             pending
@@ -569,17 +628,7 @@ impl Settings {
             self.error.set(Some(format!("{name}：{instruction}")));
             return false;
         }
-        let result = match &self.path {
-            Some(path) => write(path, id, root, value.clone()),
-            None if cfg!(test) => {
-                let mut data = self.data.get();
-                change(&mut data, id, root, value.clone()).map(|()| data)
-            }
-            None => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "未找到本机应用数据目录",
-            )),
-        };
+        let result = self.write_settings(|data| change(data, id, root, value.clone()));
         self.pending.update(|pending| {
             pending.retain(|entry| entry.id != id || entry.root.as_deref() != root);
             if result.is_err() {
@@ -601,6 +650,20 @@ impl Settings {
                     .set(Some(format!("设置未保存：{error}。请重试。")));
                 false
             }
+        }
+    }
+
+    fn write_settings(&self, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Result<Value> {
+        match &self.path {
+            Some(path) => write(path, edit),
+            None if cfg!(test) => {
+                let mut data = self.data.get();
+                edit(&mut data).map(|()| data)
+            }
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "未找到本机应用数据目录",
+            )),
         }
     }
 }
