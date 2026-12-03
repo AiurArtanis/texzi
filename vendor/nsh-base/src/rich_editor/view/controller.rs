@@ -154,6 +154,8 @@ struct Drag {
 /// if it leaves the native press slop. Until then the caret stays in place.
 struct CompletedClick {
     doc: Node,
+    revision: u64,
+    selection: Selection,
     plugin: Plugin,
     range: Range<usize>,
     press: PointerPress,
@@ -183,6 +185,8 @@ impl CompletedClick {
         })?;
         Some(Self {
             doc: state.doc().clone(),
+            revision: state.revision(),
+            selection: state.selection().clone(),
             plugin,
             range,
             press,
@@ -204,6 +208,8 @@ impl CompletedClick {
     fn current(&self, state: &EditorState, read_only: bool) -> bool {
         self.read_only == read_only
             && self.doc.ptr_eq(state.doc())
+            && self.revision == state.revision()
+            && &self.selection == state.selection()
             && state.plugins().iter().any(|p| Arc::ptr_eq(p, &self.plugin))
     }
 
@@ -3940,6 +3946,20 @@ mod tests {
         arm(&event)
             .unwrap()
             .finish(&other_state, 2, start, &event, &|_, _| true, &mut write);
+        let mut selected = state.tr();
+        selected.set_selection(TextSelection::create(state.doc(), 3, None));
+        let changed = state.apply(selected).unwrap();
+        assert!(changed.doc().ptr_eq(state.doc()));
+        arm(&event)
+            .unwrap()
+            .finish(&changed, 2, start, &event, &|_, _| true, &mut write);
+        let mut select_back = changed.tr();
+        select_back.set_selection(state.selection().clone());
+        let restored = changed.apply(select_back).unwrap();
+        assert_eq!(restored.selection(), state.selection());
+        arm(&event)
+            .unwrap()
+            .finish(&restored, 2, start, &event, &|_, _| true, &mut write);
         assert_eq!(count.load(Ordering::Relaxed), 0);
         arm(&event).unwrap().finish(
             &state,

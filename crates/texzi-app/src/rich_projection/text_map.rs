@@ -385,6 +385,35 @@ impl TextMap {
         out
     }
 
+    /// The actual rendered character at a UTF-16 offset, without choosing
+    /// either side's source boundary when two resources touch.
+    pub(super) fn unit_at(&self, rich: usize) -> Option<&Unit> {
+        let (text, atoms) = self.units.split_at(self.inline_start);
+        [text, atoms].into_iter().find_map(|run| {
+            let i = run.partition_point(|unit| unit.rich.end <= rich);
+            run.get(i).filter(|unit| unit.rich.contains(&rich))
+        })
+    }
+
+    pub(super) fn rich_span_of_source(&self, source: &Range<usize>) -> Option<Range<usize>> {
+        let (text, atoms) = self.units.split_at(self.inline_start);
+        let mut first = usize::MAX;
+        let mut end = 0;
+        for run in [text, atoms] {
+            let i = run.partition_point(|unit| unit.source.end <= source.start);
+            for unit in run[i..]
+                .iter()
+                .take_while(|unit| unit.source.start < source.end)
+            {
+                if unit.source.start >= source.start && unit.source.end <= source.end {
+                    first = first.min(unit.rich.start);
+                    end = end.max(unit.rich.end);
+                }
+            }
+        }
+        (first < end).then_some(first..end)
+    }
+
     pub fn rich_position(&self, source: usize) -> Option<usize> {
         self.units.iter().rev().find_map(|u| {
             if source == u.source.start {

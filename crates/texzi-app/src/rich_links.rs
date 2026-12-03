@@ -26,10 +26,14 @@ pub(crate) struct LinkTarget {
     /// The displayed text of an existing Markdown link. `None` for an automatic URL.
     pub label: Option<String>,
     pub title: Option<String>,
+    pub missing_protocol: bool,
 }
 
 impl LinkTarget {
     pub(crate) fn validated_url(&self) -> Result<&str, OpenError> {
+        if self.missing_protocol {
+            return Err(OpenError::MissingProtocol);
+        }
         validate_url(&self.href)
     }
 
@@ -45,6 +49,7 @@ impl LinkTarget {
 pub(crate) enum OpenError {
     Protocol,
     Address,
+    MissingProtocol,
 }
 
 impl fmt::Display for OpenError {
@@ -52,6 +57,7 @@ impl fmt::Display for OpenError {
         match self {
             Self::Protocol => f.write_str("仅支持打开 HTTP 或 HTTPS 链接"),
             Self::Address => f.write_str("链接地址无效，无法打开"),
+            Self::MissingProtocol => f.write_str("原文未写出 HTTP 或 HTTPS 前缀，请先明确链接地址"),
         }
     }
 }
@@ -165,6 +171,7 @@ fn auto_links(block: &Node, content_start: usize, mut visit: impl FnMut(LinkTarg
                 href: href.into(),
                 label: None,
                 title: None,
+                missing_protocol: false,
             });
             previous_end = bytes.end;
             next = to;
@@ -207,6 +214,7 @@ pub(crate) fn target_at(doc: &Node, pos: usize) -> Option<LinkTarget> {
                 .get("title")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+            missing_protocol: false,
         });
     }
     let mut hit = None;
@@ -222,7 +230,26 @@ pub(crate) fn selection_target(state: &EditorState) -> Option<LinkTarget> {
     target_at(state.doc(), state.selection().cursor()?.pos)
 }
 
-fn decorate(doc: &Node, can_open: &dyn Fn(&LinkTarget) -> bool) -> DecorationSet {
+type MarkedSource<'a> = dyn Fn(&Node, usize, LinkTarget) -> Option<LinkTarget> + 'a;
+
+pub(crate) fn resolved_target(
+    doc: &Node,
+    pos: usize,
+    marked_source: &MarkedSource<'_>,
+) -> Option<LinkTarget> {
+    let target = target_at(doc, pos)?;
+    if target.label.is_some() {
+        marked_source(doc, pos, target).filter(|target| target.range.contains(&pos))
+    } else {
+        Some(target)
+    }
+}
+
+fn decorate(
+    doc: &Node,
+    can_open: &dyn Fn(&LinkTarget) -> bool,
+    marked_source: &MarkedSource<'_>,
+) -> DecorationSet {
     let mut result = Vec::new();
     let mut add = |target: LinkTarget| {
         let title = target
@@ -257,15 +284,22 @@ fn decorate(doc: &Node, can_open: &dyn Fn(&LinkTarget) -> bool) -> DecorationSet
             auto_links(node, pos + 1, &mut add);
             let mut at = pos + 1;
             for child in node.content().iter() {
-                if child.marks().iter().any(|mark| mark.ty.name() == "link")
-                    && let Some(target) = target_at(doc, at)
-                    && target.range.start == at
-                    && target.label.is_some()
-                    && can_open(&target)
-                {
-                    add(target);
+                let end = at + child.node_size();
+                if child.marks().iter().any(|mark| mark.ty.name() == "link") {
+                    let mut next = at;
+                    while next < end {
+                        let Some(target) = resolved_target(doc, next, marked_source) else {
+                            break;
+                        };
+                        let past = target.range.end;
+                        if target.range.start == next && target.label.is_some() && can_open(&target)
+                        {
+                            add(target);
+                        }
+                        next = past;
+                    }
                 }
-                at += child.node_size();
+                at = end;
             }
             return false;
         }
@@ -274,9 +308,10 @@ fn decorate(doc: &Node, can_open: &dyn Fn(&LinkTarget) -> bool) -> DecorationSet
     DecorationSet::create(doc, result)
 }
 
-struct RichLinks<F, V> {
+struct RichLinks<F, V, R> {
     open: F,
     can_open: V,
+    marked_source: R,
     cache: Mutex<Option<(Node, DecorationSet)>>,
 }
 
@@ -284,18 +319,22 @@ fn precise_target(
     doc: &Node,
     pos: usize,
     on_text_range: &dyn Fn(usize, usize) -> bool,
+    marked_source: &MarkedSource<'_>,
 ) -> Option<LinkTarget> {
     // The nearest caret can be past the glyph's trailing half. The actual
     // text boxes distinguish that from adjacent text or empty paper.
-    let hit =
-        |at| target_at(doc, at).filter(|link| on_text_range(link.range.start, link.range.end));
+    let hit = |at| {
+        resolved_target(doc, at, marked_source)
+            .filter(|link| on_text_range(link.range.start, link.range.end))
+    };
     hit(pos).or_else(|| pos.checked_sub(1).and_then(hit))
 }
 
-impl<F, V> PluginSpec for RichLinks<F, V>
+impl<F, V, R> PluginSpec for RichLinks<F, V, R>
 where
     F: Fn(&LinkTarget) -> bool + Send + Sync,
     V: Fn(&LinkTarget) -> bool + Send + Sync,
+    R: Fn(&Node, usize, LinkTarget) -> Option<LinkTarget> + Send + Sync + 'static,
 {
     fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
         let mut cache = self.cache.lock().ok()?;
@@ -304,7 +343,7 @@ where
         {
             return Some(decorations.clone());
         }
-        let decorations = decorate(state.doc(), &self.can_open);
+        let decorations = decorate(state.doc(), &self.can_open, &self.marked_source);
         *cache = Some((state.doc().clone(), decorations.clone()));
         Some(decorations)
     }
@@ -319,7 +358,7 @@ where
         if event.button != 0 || !event.ctrl || event.alt || event.shift || event.meta {
             return None;
         }
-        precise_target(state.doc(), pos, on_text_range).map(|link| link.range)
+        precise_target(state.doc(), pos, on_text_range, &self.marked_source).map(|link| link.range)
     }
 
     fn handle_completed_click(
@@ -328,7 +367,7 @@ where
         range: Range<usize>,
         _: &mut dyn FnMut(Transaction),
     ) -> bool {
-        target_at(state.doc(), range.start)
+        resolved_target(state.doc(), range.start, &self.marked_source)
             .filter(|link| link.range == range)
             .is_some_and(|link| (self.open)(&link))
     }
@@ -339,7 +378,8 @@ where
         pos: usize,
         on_text_range: &dyn Fn(usize, usize) -> bool,
     ) -> bool {
-        precise_target(state.doc(), pos, on_text_range).is_some_and(|link| (self.can_open)(&link))
+        precise_target(state.doc(), pos, on_text_range, &self.marked_source)
+            .is_some_and(|link| (self.can_open)(&link))
     }
 
     fn handle_key_down(
@@ -351,7 +391,10 @@ where
         if event.key != "Enter" || !event.ctrl || event.alt || event.shift || event.meta {
             return false;
         }
-        let Some(link) = selection_target(state) else {
+        let Some(cursor) = state.selection().cursor() else {
+            return false;
+        };
+        let Some(link) = resolved_target(state.doc(), cursor.pos, &self.marked_source) else {
             return false;
         };
         (self.open)(&link);
@@ -362,10 +405,12 @@ where
 pub(crate) fn plugin(
     open: impl Fn(&LinkTarget) -> bool + Send + Sync + 'static,
     can_open: impl Fn(&LinkTarget) -> bool + Send + Sync + 'static,
+    marked_source: impl Fn(&Node, usize, LinkTarget) -> Option<LinkTarget> + Send + Sync + 'static,
 ) -> Plugin {
     Arc::new(RichLinks {
         open,
         can_open,
+        marked_source,
         cache: Mutex::new(None),
     })
 }

@@ -3,7 +3,7 @@ mod find;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
     rich_links::{self, LinkTarget},
-    rich_projection::{FrontmatterField, Projection, ResourceKind, manager},
+    rich_projection::{FrontmatterField, Projection, manager},
 };
 pub(crate) use find::RenderedText;
 use nsh_base::{
@@ -11,6 +11,7 @@ use nsh_base::{
     rich_editor::{
         commands::BoxCommand,
         extensions::{ExtensionManager, keymap::keymap},
+        model::Node,
         state::{
             EditorState, EditorStateConfig, NodeSelection, Selection, TextSelection, Transaction,
             TransactionOrigin,
@@ -123,6 +124,7 @@ impl RichOwner {
                     })
                 },
                 move |link| owner(id).is_some_and(|owner| owner.link_address(link).is_ok()),
+                move |doc, pos, target| owner(id)?.link_from_source(doc, pos, target),
             ),
             keymap(vec![
                 ("Enter".into(), table_enter),
@@ -236,34 +238,14 @@ impl RichOwner {
     }
 
     fn link_address<'a>(&self, target: &'a LinkTarget) -> Result<&'a str, String> {
-        let address = target.validated_url().map_err(|error| error.to_string())?;
-        // GFM also gives plain www. text a synthetic HTTP destination. Its
-        // existing mark stays editable, but only explicit HTTP(S) can open.
-        if target.label.as_ref().is_some_and(|label| {
-            label
-                .as_bytes()
-                .get(..4)
-                .is_some_and(|head| head.eq_ignore_ascii_case(b"www."))
-                && address
-                    .get(7..)
-                    .is_some_and(|host| host.eq_ignore_ascii_case(label))
-        }) {
-            let projection = self.projection.borrow();
-            let explicit = projection
-                .resource_at(target.range.start + 1, ResourceKind::Link)
-                .ok()
-                .is_some_and(|resource| {
-                    resource.values.url == address
-                        && projection
-                            .source
-                            .get(resource.source)
-                            .is_some_and(|raw| raw.starts_with(['[', '<']))
-                });
-            if !explicit {
-                return Err("原文未写出 HTTP 或 HTTPS 前缀，请先明确链接地址".into());
-            }
-        }
-        Ok(address)
+        target.validated_url().map_err(|error| error.to_string())
+    }
+
+    fn link_from_source(&self, doc: &Node, pos: usize, target: LinkTarget) -> Option<LinkTarget> {
+        self.projection
+            .try_borrow()
+            .ok()?
+            .link_from_source(doc, pos, target)
     }
 
     fn open_link(&self, target: &LinkTarget) -> Result<(), String> {
@@ -1297,8 +1279,12 @@ impl ModeGate {
         let owner = active
             .filter(|_| self.rich_mode.get())
             .ok_or("请先切换到富文本")?;
-        let target =
-            rich_links::selection_target(&owner.session.state()).ok_or("请将光标放在链接内")?;
+        let state = owner.session.state();
+        let cursor = state.selection().cursor().ok_or("请将光标放在链接内")?;
+        let target = rich_links::resolved_target(state.doc(), cursor.pos, &|doc, pos, target| {
+            owner.link_from_source(doc, pos, target)
+        })
+        .ok_or("请将光标放在链接内")?;
         Ok((owner, target))
     }
 

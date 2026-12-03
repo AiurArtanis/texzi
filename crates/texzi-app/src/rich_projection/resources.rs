@@ -1,6 +1,7 @@
 //! Resource forms issue ordinary transactions; only verified AST-owned ranges
 //! become Store edits. Reference resources update their shared definition.
 use super::{Projection, message, parse_options};
+use crate::rich_links::LinkTarget;
 use markdown::mdast;
 use nsh_base::rich_editor::{
     model::Node,
@@ -656,30 +657,80 @@ impl Projection {
         tr.set_meta(META,json!({"kind":"insertLink","from":target.source.start,"to":target.source.end,"richFrom":selection.start,"richTo":selection.end,"url":values.url,"title":values.title,"alt":"","text":text}));
         Ok(tr)
     }
+    fn resource_entries(&self) -> Result<&[ResourceTarget], String> {
+        // The source is immutable within a projection. Multiple link hints
+        // and property lookups share a single parse of its resource spans.
+        self.resources
+            .get_or_init(|| {
+                let tree = super::import_format()
+                    .parse_mdast(&self.source, &parse_options())
+                    .map_err(message)?;
+                let mut defs = Vec::new();
+                definitions(&tree, &mut defs);
+                let mut all = Vec::new();
+                targets(&tree, &defs, &mut all);
+                Ok(all)
+            })
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(Clone::clone)
+    }
+
     pub fn resource_at(&self, rich: usize, kind: ResourceKind) -> Result<ResourceTarget, String> {
         let byte = self
             .source_position(rich)
             .ok_or("请先把光标放入链接文字或选择图片")?;
-        // The source is immutable within a projection. Multiple link hints
-        // and property lookups share a single parse of its resource spans.
-        let entries = self.resources.get_or_init(|| {
-            let tree = super::import_format()
-                .parse_mdast(&self.source, &parse_options())
-                .map_err(message)?;
-            let mut defs = Vec::new();
-            definitions(&tree, &mut defs);
-            let mut all = Vec::new();
-            targets(&tree, &defs, &mut all);
-            Ok(all)
-        });
-        entries
-            .as_ref()
-            .map_err(Clone::clone)?
+        self.resource_entries()?
             .iter()
             .filter(|t| t.kind == kind && byte >= t.source.start && byte <= t.source.end)
             .min_by_key(|t| t.source.len())
             .cloned()
             .ok_or_else(|| "请先把光标放入链接文字或选择图片".into())
+    }
+
+    /// A rendered link mark may cover adjacent AST links with equal attrs.
+    /// Bound it again using the hit character's owned source and that link's
+    /// actual visible units, without making an edit or normalizing its source.
+    pub(crate) fn link_from_source(
+        &self,
+        doc: &Node,
+        pos: usize,
+        mut marked: LinkTarget,
+    ) -> Option<LinkTarget> {
+        let at = doc.resolve(pos).ok()?;
+        let block = self.blocks.get(at.index(0))?;
+        if at.depth == 0 || block.opaque || &block.node != at.node(1) {
+            return None;
+        }
+        let base = at.before(1);
+        let unit = block.text_map.unit_at(pos - base)?;
+        let resources = self.resource_entries().ok()?;
+        let first =
+            resources.partition_point(|resource| resource.source.start < block.source.start);
+        let resource = resources[first..]
+            .iter()
+            .take_while(|resource| resource.source.start <= unit.source.start)
+            .filter(|resource| {
+                resource.kind == ResourceKind::Link
+                    && resource.source.end >= unit.source.end
+                    && resource.source.end <= block.source.end
+                    && resource.values.url == marked.href
+            })
+            .min_by_key(|resource| resource.source.len())?;
+        let visible = block.text_map.rich_span_of_source(&resource.source)?;
+        let range = base + visible.start..base + visible.end;
+        if !range.contains(&pos) || range.start < marked.range.start || range.end > marked.range.end
+        {
+            return None;
+        }
+        let raw = self.source.get(resource.source.clone())?;
+        marked.missing_protocol = raw
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"www."));
+        marked.label = Some(doc.text_between(range.start, range.end, Some(" "), None));
+        marked.range = range;
+        Some(marked)
     }
     pub fn resource_transaction(
         &self,

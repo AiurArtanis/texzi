@@ -7,6 +7,10 @@ fn model(content: Value) -> Node {
     Node::from_json(manager.schema(), &json!({"type":"doc", "content":content})).unwrap()
 }
 
+fn keep_mark(_: &Node, _: usize, target: LinkTarget) -> Option<LinkTarget> {
+    Some(target)
+}
+
 #[test]
 fn only_http_with_a_host_is_found_and_chinese_punctuation_is_excluded() {
     let text = "甲https://例子.测试/路径?q=3#角， (https://a.test/(one)?q=two)！ \
@@ -45,7 +49,7 @@ fn rich_spans_are_utf16_and_leave_explicit_link_and_code_atoms_alone() {
         ]},
         {"type":"codeBlock", "content":[{"type":"text", "text":"https://fence.test"}]}
     ]));
-    let decorated = decorate(&doc, &|_| false);
+    let decorated = decorate(&doc, &|_| false, &keep_mark);
     let spans = decorated.find(None, None);
     assert_eq!(spans.len(), 1);
     let one = spans[0];
@@ -60,7 +64,7 @@ fn rich_spans_are_utf16_and_leave_explicit_link_and_code_atoms_alone() {
     assert_eq!(explicit.label.as_deref(), Some("https://label.test"));
     assert!(target_at(&doc, explicit.range.end + 1).is_none());
 
-    let with_hints = decorate(&doc, &|target| target.validated_url().is_ok());
+    let with_hints = decorate(&doc, &|target| target.validated_url().is_ok(), &keep_mark);
     let spans = with_hints.find(None, None);
     assert_eq!(spans.len(), 2);
     let explicit_hint = spans
@@ -119,7 +123,7 @@ fn markdown_projection_keeps_automatic_urls_as_ink_and_explicit_syntax_as_marks(
             "xmpp:user@example.org",
         ]
     );
-    let decorations = decorate(state.doc(), &|_| false);
+    let decorations = decorate(state.doc(), &|_| false, &keep_mark);
     assert_eq!(decorations.find(None, None).len(), 2);
     for (label, allowed) in [
         ("https://bare.test/a", true),
@@ -197,6 +201,7 @@ fn only_deliberate_gestures_open_and_the_plugin_never_dispatches() {
             true
         },
         |target| target.validated_url().is_ok(),
+        keep_mark,
     );
     let selection = TextSelection::create(&doc, 5, None);
     let state = EditorState::create(
@@ -242,6 +247,96 @@ fn only_deliberate_gestures_open_and_the_plugin_never_dispatches() {
     );
     assert!(state.doc().ptr_eq(&doc));
     assert_eq!(state.selection().head(), 5);
+}
+
+#[test]
+fn adjacent_equal_marks_do_not_grant_a_bare_www_the_explicit_links_source() {
+    use crate::{
+        editor_owner::NativeView,
+        rich_owner::ModeGate,
+        rich_projection::{Projection, manager},
+    };
+    let raw = "[site](http://www.example.com)**www.example.com**";
+    let manager = manager();
+    let projection = Projection::parse(manager.schema(), raw.into()).unwrap();
+    let doc = projection.doc.clone();
+    assert_eq!(
+        target_at(&doc, 2).unwrap().range,
+        target_at(&doc, 6).unwrap().range
+    );
+    let projection = Arc::new(Mutex::new(projection));
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let log = opened.clone();
+    let plugin = plugin(
+        move |target| {
+            if let Ok(url) = target.validated_url() {
+                log.lock().unwrap().push(url.to_owned());
+                true
+            } else {
+                false
+            }
+        },
+        |target| target.validated_url().is_ok(),
+        move |doc, pos, target| {
+            projection
+                .lock()
+                .unwrap()
+                .link_from_source(doc, pos, target)
+        },
+    );
+    let state_at = |pos| {
+        EditorState::create(
+            EditorStateConfig::new(doc.schema().clone())
+                .doc(doc.clone())
+                .selection(TextSelection::create(&doc, pos, None)),
+        )
+        .unwrap()
+    };
+    let mut gesture = ClickEvent::default();
+    gesture.ctrl = true;
+    let mut key = KeyEvent::new("Enter");
+    key.ctrl = true;
+    let mut never_edit = |_: Transaction| panic!("activation edited the document");
+    let site = state_at(2);
+    let bare = state_at(6);
+    let site_ink = |from, to| from == 1 && to == 5;
+    let bare_ink = |from, to| from == 5 && to == 5 + "www.example.com".len();
+    assert!(plugin.shows_link_cursor(&site, 2, &site_ink));
+    assert!(!plugin.shows_link_cursor(&bare, 6, &bare_ink));
+    assert_eq!(plugin.decorations(&site).unwrap().find(None, None)[0].to, 5);
+    let click = plugin
+        .completed_click_target(&site, 2, &gesture, &site_ink)
+        .unwrap();
+    assert_eq!(click, 1..5);
+    assert!(plugin.handle_completed_click(&site, click, &mut never_edit));
+    let click = plugin
+        .completed_click_target(&bare, 6, &gesture, &bare_ink)
+        .unwrap();
+    assert_eq!(click, 5..20);
+    assert!(!plugin.handle_completed_click(&bare, click, &mut never_edit));
+    assert!(plugin.handle_key_down(&site, &key, &mut never_edit));
+    assert!(plugin.handle_key_down(&bare, &key, &mut never_edit));
+    assert_eq!(
+        *opened.lock().unwrap(),
+        ["http://www.example.com", "http://www.example.com"]
+    );
+
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let source = NativeView::fixture(raw);
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    let session = gate.session();
+    for (pos, allowed) in [(2, true), (6, false)] {
+        let state = session.state();
+        let mut select = state.tr();
+        select.set_selection(TextSelection::create(state.doc(), pos, None));
+        session.dispatch(select).unwrap();
+        assert_eq!(gate.current_link_block_reason().is_none(), allowed);
+    }
+    assert_eq!(source.current_body().unwrap().to_utf8(), raw.as_bytes());
+    assert!(!source.is_dirty().unwrap());
 }
 
 #[test]
