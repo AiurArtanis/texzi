@@ -1,8 +1,8 @@
-name: Issue 45 Windows system font probe
+name: Issue 45 system-installed Retina reproduction
 
 on:
   push:
-    branches: [codex/v042-font-system-ci]
+    branches: [codex/v043-retina-system-ci]
 
 permissions:
   contents: read
@@ -25,7 +25,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: font45-official-windows-2022-${{ github.sha }}
+          name: font45-retina-windows-2022-${{ github.sha }}
           path: font45-evidence/
           if-no-files-found: warn
           retention-days: 14

@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REF -ne 'refs/heads/codex/v042-font-system-ci') {
+    $env:GITHUB_REF -ne 'refs/heads/codex/v043-retina-system-ci') {
     throw 'The official workbench diagnostic is limited to the disposable Windows runner.'
 }
 

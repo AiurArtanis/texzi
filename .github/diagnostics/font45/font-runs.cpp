@@ -37,12 +37,15 @@ struct Render : IDWriteTextRenderer {
     HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*,FLOAT x,FLOAT y,DWRITE_MEASURING_MODE mode,const DWRITE_GLYPH_RUN* r,
                                const DWRITE_GLYPH_RUN_DESCRIPTION* d,IUnknown*) override{
         ComPtr<IDWriteFontFace3> f; ok(r->fontFace->QueryInterface(IID_PPV_ARGS(&f)));
-        ComPtr<IDWriteLocalizedStrings> families,faces; ok(f->GetFamilyNames(&families)); ok(f->GetFaceNames(&faces));
+        ComPtr<IDWriteLocalizedStrings> families,faces,postscript; ok(f->GetFamilyNames(&families)); ok(f->GetFaceNames(&faces));
+        BOOL has_postscript = FALSE;
+        ok(f->GetInformationalStrings(DWRITE_INFORMATIONAL_STRING_POSTSCRIPT_NAME,
+                                      &postscript, &has_postscript));
         RECT box={}; ok(target->DrawGlyphRun(x,y,mode,r,params,RGB(20,20,20),&box));
         std::cout<<"run\t"<<d->textPosition<<"\t"<<d->stringLength<<"\t"<<name(families.Get())<<"\t"<<name(faces.Get())
           <<"\t"<<f->GetWeight()<<"\t"<<f->GetSimulations()<<"\t"<<x<<","<<y<<"\t"<<box.left<<","<<box.top<<","<<box.right<<","<<box.bottom<<"\t";
         for(UINT32 j=0;j<d->stringLength;j++) {auto idx=d->clusterMap[j];std::cout<<std::hex<<(unsigned)sample[d->textPosition+j]<<":"<<r->glyphIndices[idx]<<std::dec<<":"<<r->glyphAdvances[idx]<<",";}
-        std::cout<<"\n"; return S_OK;
+        std::cout<<"\t"<<(has_postscript ? name(postscript.Get()) : "")<<"\n"; return S_OK;
     }
     HRESULT STDMETHODCALLTYPE DrawUnderline(void*,FLOAT,FLOAT,const DWRITE_UNDERLINE*,IUnknown*) override{return S_OK;}
     HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*,FLOAT,FLOAT,const DWRITE_STRIKETHROUGH*,IUnknown*) override{return S_OK;}
@@ -66,19 +69,24 @@ int wmain(int argc,wchar_t** argv) {
     ok(f->GetSystemFontCollection(&sys, TRUE));
     NONCLIENTMETRICSW ui={sizeof(ui)};if(!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS,sizeof(ui),&ui,0)) return 5;
     std::wstring systemui=ui.lfMessageFont.lfFaceName;
-    for(const auto& n:std::vector<std::wstring>{L"Fira Code",L"微软雅黑",L"Microsoft YaHei",L"宋体",L"SimSun",L"Consolas",systemui})
+    for(const auto& n:std::vector<std::wstring>{L"Fira Code Retina",L"Fira Code",L"微软雅黑",L"Microsoft YaHei",L"宋体",L"SimSun",L"Consolas",systemui})
         std::cout << "font\t" << utf8(n) << "\t" << has(sys.Get(), n) << "\n";
-    if (!has(sys.Get(), L"Fira Code") || !has(sys.Get(), L"Microsoft YaHei") ||
+    if (!has(sys.Get(), L"Fira Code Retina") || !has(sys.Get(), L"Fira Code") ||
+        !has(sys.Get(), L"Microsoft YaHei") ||
         !has(sys.Get(), L"\u5fae\u8f6f\u96c5\u9ed1")) {
         std::cout << "result\tenvironment-missing-font\n";
         return 10;
     }
 
-    const wchar_t* sample = L"A0 123 \u5236\uff0f\u5236\u4f5c\uff0f\u9650\u5236\uff0f\u590d\u5236\uff0c\u3002";
+    const wchar_t* sample = L"\u5236\u5ea6 A\u5236\u5ea6B 012";
     ComPtr<IDWriteGdiInterop> gdi;
     ok(f->GetGdiInterop(&gdi));
     ComPtr<IDWriteRenderingParams> params;ok(f->CreateRenderingParams(&params));
-    std::vector<std::pair<std::string,std::vector<std::wstring>>> cases={{"mixed",{L"Fira Code",L"微软雅黑",L"Consolas",systemui}},{"yahei",{L"微软雅黑",L"Consolas",systemui}},{"fira",{L"Fira Code",L"Consolas",systemui}},{"alias",{L"Fira Code",L"Microsoft YaHei",L"Consolas",systemui}},{"latin-cjk",{L"Consolas",L"微软雅黑",systemui}}};
+    std::vector<std::pair<std::string,std::vector<std::wstring>>> cases={
+        {"retina",{L"Fira Code Retina",L"微软雅黑",L"Consolas",systemui}},
+        {"regular",{L"Fira Code",L"微软雅黑",L"Consolas",systemui}},
+        {"yahei",{L"微软雅黑",L"Consolas",systemui}},
+    };
     for(const auto& c:cases) for(int w:{400,700}) for(int dpi:{96,120,144}) {
         std::vector<std::wstring> active;
         for (const auto& n : c.second) {
@@ -86,7 +94,7 @@ int wmain(int argc,wchar_t** argv) {
         }
         const auto& p = active.at(0);
         std::cout<<"case\t"<<c.first<<"\t"<<w<<"\t"<<dpi<<"\t"<<utf8(p)<<"\n";
-        ComPtr<IDWriteTextFormat> format;ok(f->CreateTextFormat(p.c_str(),sys.Get(),(DWRITE_FONT_WEIGHT)w,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,20,L"",&format));
+        ComPtr<IDWriteTextFormat> format;ok(f->CreateTextFormat(p.c_str(),sys.Get(),(DWRITE_FONT_WEIGHT)w,DWRITE_FONT_STYLE_NORMAL,DWRITE_FONT_STRETCH_NORMAL,16,L"",&format));
         if(active.size()>1) {
             ComPtr<IDWriteFontFallbackBuilder> b;ok(f->CreateFontFallbackBuilder(&b)); DWRITE_UNICODE_RANGE all={0,0x10ffff};
             for(size_t i=1;i<active.size();i++){const wchar_t* n=active[i].c_str();ok(b->AddMapping(&all,1,&n,1,sys.Get(),nullptr,nullptr,1));}

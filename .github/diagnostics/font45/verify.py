@@ -5,8 +5,8 @@ from pathlib import Path
 
 WEIGHTS = (400, 700)
 DPIS = (96, 120, 144)
-CASES = ("mixed", "yahei", "fira", "alias", "latin-cjk")
-HAN = set("制制作限制复制")
+CASES = ("retina", "regular", "yahei")
+HAN = set("制度")
 
 
 def read_probe(path):
@@ -28,7 +28,7 @@ def read_probe(path):
                     scalar, glyph, advance = item.split(":")
                     cases[active_case].append(
                         (chr(int(scalar, 16)), int(glyph, 16), float(advance),
-                         fields[3], fields[4], int(fields[5]), int(fields[6]), ink_present)
+                         fields[3], fields[4], int(fields[5]), int(fields[6]), ink_present, fields[10])
                     )
     return faces, cases
 
@@ -39,7 +39,8 @@ def signature(runs):
 
 def main(raw_path, result_path):
     faces, cases = read_probe(raw_path)
-    if not all(faces.get(name) for name in ("Fira Code", "微软雅黑", "Microsoft YaHei")):
+    required = ("Fira Code Retina", "Fira Code", "微软雅黑", "Microsoft YaHei")
+    if not all(faces.get(name) for name in required):
         raise ValueError("Required system font family absent")
     if set(cases) != {(name, weight, dpi) for name in CASES for weight in WEIGHTS for dpi in DPIS}:
         raise ValueError("Missing or unexpected native render cases")
@@ -47,30 +48,25 @@ def main(raw_path, result_path):
     for weight in WEIGHTS:
         for dpi in DPIS:
             baseline = signature(cases["yahei", weight, dpi])
-            mixed = cases["mixed", weight, dpi]
-            alias = cases["alias", weight, dpi]
-            if len(baseline) != 7 or not all(
+            if len(baseline) != 4 or not all(
                 glyph > 0 and advance > 0 and family == "Microsoft YaHei" and ink
-                for _, glyph, advance, family, _, _, _, ink in baseline
+                for _, glyph, advance, family, _, _, _, ink, _ in baseline
             ):
                 raise ValueError(f"Microsoft YaHei control did not render all Han glyphs: {weight}, {dpi}")
-            if signature(mixed) != baseline or signature(alias) != baseline:
-                raise ValueError(f"Mixed fallback differs from control: {weight}, {dpi}")
-            for runs in (mixed, alias):
-                latin = [run for run in runs if run[0] in "A0123"]
-                if len(latin) != 5 or any(run[3] != "Fira Code" or run[1] <= 0 for run in latin):
-                    raise ValueError(f"Fira Code did not render all Latin characters: {weight}, {dpi}")
-            rows.append({
-                "weight": weight,
-                "dpi": dpi,
-                "han": [
-                    {"char": char, "glyph": glyph, "advance": advance, "family": family,
-                     "face": face, "weight": face_weight, "simulations": simulations}
-                    for char, glyph, advance, family, face, face_weight, simulations, _ in baseline
-                ],
-                "firaOnlyHanFamilies": sorted({run[3] for run in signature(cases["fira", weight, dpi])}),
-            })
-    result = {"verdict": "matched-native-glyphs", "systemFamilies": faces, "comparisons": rows}
+            row = {"weight": weight, "dpi": dpi, "yahei": baseline}
+            for scenario in ("retina", "regular"):
+                runs = cases[scenario, weight, dpi]
+                latin = [run for run in runs if run[0] in "AB012"]
+                expected = "FiraCode-Retina" if scenario == "retina" else "FiraCode-" + ("Regular" if weight == 400 else "Bold")
+                latin_faces = {run[-1] for run in latin}
+                if len(latin) != 5 or any(run[1] <= 0 for run in latin) or latin_faces != {expected}:
+                    raise ValueError(f"Unexpected source face {scenario}: {latin_faces}")
+                han = signature(runs)
+                row[scenario] = {"latinPostScriptName": expected, "han": han, "matchesYaHei": han == baseline}
+            rows.append(row)
+    matched = all(row[stack]["matchesYaHei"] for row in rows for stack in ("retina", "regular"))
+    result = {"verdict": "matched-native-glyphs" if matched else "different-native-glyphs",
+              "systemFamilies": faces, "comparisons": rows}
     result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 

@@ -8,8 +8,11 @@ import sys
 import time
 
 
-STACKS = {"mixed": "Fira Code, 微软雅黑", "yahei": "微软雅黑"}
-SAMPLE = "制\r\n制作  限制  复制  制\r\nA0 1234567890  制，。\r\n\r\n**制作  限制  复制**\r\n".encode()
+STACKS = {"retina": "Fira Code Retina,微软雅黑", "regular": "Fira Code,微软雅黑", "yahei": "微软雅黑"}
+EXPECTED_PRIMARY = {"retina": {"Fira Code Retina"}, "regular": {"Fira Code"},
+                    "yahei": {"微软雅黑", "Microsoft YaHei"}}
+FIRST_LINE = "制度"
+SAMPLE = f"{FIRST_LINE}\r\nA制度B 012\r\n".encode()
 APP_SHA = "74b518686550584fa00d87eaa37fac7ab08c701157910d2cc47e1ea3da48c846"
 
 
@@ -78,7 +81,7 @@ class Workbench:
         for path in self.files:
             path.write_bytes(SAMPLE)
         self.expected = {path.name: digest(path) for path in self.files}
-        view = {"rich": False, "wrap": None, "tabs": None, "scroll": None, "selection": None}
+        view = {"rich": False, "wrap": None, "tabs": None, "scroll": None, "selection": [[(len(FIRST_LINE.encode()),) * 2], 0]}
         tabs = [{"id": index, "path": wide_path(path), "blank": None, "draft": None, "view": view}
                 for index, path in enumerate(self.files, 21)]
         write_json(self.profile / "texzi/settings.json", {"version": 1, "user": {
@@ -88,6 +91,11 @@ class Workbench:
             "folder": wide_path(self.project), "sidebar": False, "sidebar_width": 228,
             "placement": None, "active": 21, "split": None, "tabs": tabs})
         status = self.call("status")
+        version = subprocess.run([self.tool, "--version"], env=self.env,
+                                 capture_output=True, timeout=15, check=True)
+        self.result["observerVersion"] = version.stdout.decode("utf-8").strip()
+        if self.result["observerVersion"] != "agent-desktop 1.3.1":
+            raise RuntimeError("Unexpected Agent Desktop version")
         write_json(self.evidence / "agent-status.json", status)
         for topic in ("desktop", "platform", "desktop commands-observation", "desktop commands-interaction"):
             run = subprocess.run([self.tool, "skills", "get", *topic.split()], env=self.env,
@@ -139,7 +147,7 @@ class Workbench:
         self.result["captures"][name] = {"png": path.name, "width": info["width"], "height": info["height"],
             "scaleFactor": info.get("scale_factor"), "pngSha256": digest(path), "rootBounds": nodes[0].get("bounds")}
         editor = [node for node in nodes if node.get("role") == "textfield"
-                  and (node.get("name") or "").startswith("制\r\n") and node.get("bounds")]
+                  and (node.get("name") or "").splitlines()[:1] == [FIRST_LINE] and node.get("bounds")]
         if len(editor) == 1:
             self.result["captures"][name]["editorFirstLineBounds"] = editor[0]["bounds"]
         return nodes
@@ -157,7 +165,7 @@ class Workbench:
         windows = self.wait_for(lambda: existing if len(existing := self.owned_windows()) == 1 else None)
         self.window = windows[0]["id"]
         self.result.update(pid=self.pid, window=self.window, initialWindow=windows[0])
-        body = lambda items: any("限制" in (entry.get("name") or "") for entry in items)
+        body = lambda items: any(FIRST_LINE in (entry.get("name") or "") for entry in items)
         self.shot("txt", lambda items: body(items) and (items[0].get("name") or "").startswith("sample.txt"))
         self.click("sample.md（已保存）")
         self.shot("md-source", lambda items: body(items) and matching(items, "返回所见即所得", "button"))
@@ -179,8 +187,7 @@ class Workbench:
                 raise RuntimeError(reply["error"])
         status = self.shot("font-status", lambda items: any("当前字体 · " in (item.get("name") or "") for item in items))
         family = next(item["name"].split(" · ", 1)[1] for item in status if "当前字体 · " in (item.get("name") or ""))
-        expected_family = "Fira Code" if self.result["scene"] == "mixed" else "微软雅黑"
-        if family not in ({expected_family, "Microsoft YaHei"} if expected_family == "微软雅黑" else {expected_family}):
+        if family not in EXPECTED_PRIMARY[self.result["scene"]]:
             raise RuntimeError(f"Unexpected active source font: {family}")
         self.result.update(activeSourceFamily=family, observation="passed")
 

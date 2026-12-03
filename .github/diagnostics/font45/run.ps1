@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
-    $env:GITHUB_REF -ne 'refs/heads/codex/v042-font-system-ci') {
+    $env:GITHUB_REF -ne 'refs/heads/codex/v043-retina-system-ci') {
     throw 'This font install is scoped to the disposable GitHub-hosted diagnostic job.'
 }
 
@@ -36,7 +36,7 @@ public static class Font45Gdi {
 }
 '@
 $fontKey = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts'
-$fontReceipts = foreach ($face in @('Regular', 'Bold')) {
+$fontReceipts = foreach ($face in @('Regular', 'Bold', 'Retina')) {
     $name = "FiraCode-$face.ttf"
     $source = Join-Path $fixture.FullName "ttf/$name"
     $systemFile = Join-Path $env:WINDIR "Fonts/$name"
@@ -62,7 +62,7 @@ $rasters = New-Item -ItemType Directory -Path (Join-Path $evidence.FullName 'ras
 $raw = Join-Path $evidence.FullName 'font-runs.tsv'
 $probe = Start-Process -FilePath $exe -ArgumentList @('"' + $rasters.FullName + '"') -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $raw -RedirectStandardError (Join-Path $evidence.FullName 'font-runs.stderr.txt')
 Get-Content -LiteralPath $raw -Encoding utf8 | Write-Host
-if ($probe.ExitCode -eq 10) { throw 'Environment inconclusive. DirectWrite is missing Fira Code or the required Microsoft YaHei aliases.' }
+if ($probe.ExitCode -eq 10) { throw 'Environment inconclusive. DirectWrite is missing Fira Code Retina, Fira Code, or a required Microsoft YaHei alias.' }
 if ($probe.ExitCode -ne 0) { throw "The native font probe exited with code $($probe.ExitCode)." }
 
 & python (Join-Path $PSScriptRoot 'verify.py') $raw (Join-Path $evidence.FullName 'result.json')
