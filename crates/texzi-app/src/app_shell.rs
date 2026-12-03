@@ -4690,7 +4690,8 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
 }
 
 fn render_shell(s: Rc<Shell>) -> impl IntoElement {
-    crate::origami::install();
+    let preferences = s.settings.clone();
+    crate::origami::install(move || preferences.palette());
     let toolbar = s.clone();
     let tabs = s.clone();
     let side = s.clone();

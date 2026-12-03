@@ -5,12 +5,65 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::Value;
-use std::{cell::Cell, rc::Rc, sync::LazyLock};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    sync::{LazyLock, OnceLock},
+};
 
 static DESIGN: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../assets/origami-tokens.json"))
         .expect("Origami design tokens")
 });
+
+// Color pairs from the v0.5.0 semantic token design, in light/dark order.
+static PALETTE_DESIGN: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../assets/v050-palettes.json"))
+        .expect("Workbench palette design tokens")
+});
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum PaletteId {
+    #[default]
+    SoftRibbon,
+    IndigoSea,
+    AutumnGlow,
+    BurgundyAmber,
+    MistWhite,
+}
+
+impl PaletteId {
+    pub(super) const ALL: [Self; 5] = [
+        Self::SoftRibbon,
+        Self::IndigoSea,
+        Self::AutumnGlow,
+        Self::BurgundyAmber,
+        Self::MistWhite,
+    ];
+
+    pub(super) const fn key(self) -> &'static str {
+        match self {
+            Self::SoftRibbon => "soft-ribbon",
+            Self::IndigoSea => "indigo-sea",
+            Self::AutumnGlow => "autumn-glow",
+            Self::BurgundyAmber => "burgundy-amber",
+            Self::MistWhite => "mist-white",
+        }
+    }
+
+    pub(super) fn from_key(key: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|id| id.key() == key)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        PALETTE_DESIGN["palettes"][self.key()]["label"]
+            .as_str()
+            .expect("Workbench palette label")
+    }
+}
 
 static GLASS_TINTS: LazyLock<[nsh_core::Gradient; 2]> = LazyLock::new(|| {
     [("light", [168, 156, 161]), ("dark", [194, 186, 189])].map(|(theme, opacity)| {
@@ -80,11 +133,13 @@ const ALIASES: &[(&str, &str)] = &[
     ("primary-foreground", "on-primary"),
     ("secondary", "paper-subtle"),
     ("secondary-foreground", "ink-2"),
-    ("ring", "iris"),
+    ("syn-h", "syn-h1"),
     ("editor-syntax-keyword", "syn-kw"),
     ("editor-syntax-title", "syn-fn"),
     ("editor-syntax-string", "syn-str"),
     ("editor-syntax-macro", "syn-mac"),
+    ("editor-syntax-type", "syn-type"),
+    ("editor-syntax-deletion", "syn-del"),
     ("editor-syntax-comment", "comment-readable"),
     ("editor-syntax-number", "number-readable"),
     ("editor-syntax-attribute", "warning-fg"),
@@ -93,7 +148,14 @@ const ALIASES: &[(&str, &str)] = &[
     ("editor-syntax-quote", "syn-str"),
 ];
 
-static PALETTE: LazyLock<Tokens> = LazyLock::new(|| {
+static PALETTES: [OnceLock<Tokens>; PaletteId::ALL.len()] =
+    [const { OnceLock::new() }; PaletteId::ALL.len()];
+
+fn palette_tokens(id: PaletteId) -> &'static Tokens {
+    PALETTES[id as usize].get_or_init(|| build_palette(id))
+}
+
+fn build_palette(id: PaletteId) -> Tokens {
     let mut palette = nsh_base::tokens_of(None).expect("NSH defaults");
     let light = DESIGN["themes"]["light"].as_object().expect("light theme");
     let dark = DESIGN["themes"]["dark"].as_object().expect("dark theme");
@@ -105,19 +167,38 @@ static PALETTE: LazyLock<Tokens> = LazyLock::new(|| {
         }
     }
 
-    let shell = AdaptiveColor::new(
-        parse(&DESIGN["fallback"]["light"]["shell"]),
-        parse(&DESIGN["fallback"]["dark"]["shell"]),
-    );
-    palette.set_color("shell-solid", shell);
-    for (name, light, dark) in MICA_WASH {
-        palette.set_color(
-            name,
-            AdaptiveColor::new(rgb(light).alpha(0.78), rgb(dark).alpha(0.80)),
-        );
+    let family = PALETTE_DESIGN["palettes"][id.key()]["colors"]
+        .as_object()
+        .expect("Workbench palette color pairs");
+    for (name, pair) in family {
+        palette.set_color(name, AdaptiveColor::new(parse(&pair[0]), parse(&pair[1])));
     }
-    for (name, opacity) in [("mica-sidebar", 0.72), ("mica-statusbar", 0.62)] {
-        palette.set_color(name, required(&palette, name).opacity(opacity));
+
+    if id == PaletteId::SoftRibbon {
+        let shell = AdaptiveColor::new(
+            parse(&DESIGN["fallback"]["light"]["shell"]),
+            parse(&DESIGN["fallback"]["dark"]["shell"]),
+        );
+        palette.set_color("shell-solid", shell);
+        for (name, light, dark) in MICA_WASH {
+            palette.set_color(
+                name,
+                AdaptiveColor::new(rgb(light).alpha(0.78), rgb(dark).alpha(0.80)),
+            );
+        }
+    } else {
+        let shell = required(&palette, "mica-shell").map(|color| color.alpha(1.0));
+        palette.set_color("shell-solid", shell);
+        for (name, source) in [
+            ("mica-wash-warm", "mica-statusbar"),
+            ("mica-wash-iris", "mica-shell"),
+            ("mica-wash-celadon", "mica-sidebar"),
+            ("glass-solid", "paper-subtle"),
+            ("glass-label", "ink-1"),
+            ("glass-description", "muted-readable"),
+        ] {
+            palette.set_color(name, required(&palette, source));
+        }
     }
     palette.set_color("chrome-edge", required(&palette, "seam-strong"));
     palette.set_number("workbench-border", 1.0);
@@ -128,23 +209,6 @@ static PALETTE: LazyLock<Tokens> = LazyLock::new(|| {
     palette.set_color("control-text", required(&palette, "ink-1"));
     palette.set_color("control-disabled", required(&palette, "muted-readable"));
     palette.set_color("active-paper-edge", required(&palette, "iris-border"));
-    for (index, name) in ["ribbon-start", "ribbon-middle", "ribbon-end"]
-        .into_iter()
-        .enumerate()
-    {
-        let stop = |data: &Value| {
-            let gradient = data["z-ribbon"].as_str().expect("ribbon gradient");
-            let value = gradient.split('#').nth(index + 1).expect("ribbon stop");
-            rgb(u32::from_str_radix(&value[..6], 16).expect("ribbon RGB"))
-        };
-        palette.set_color(
-            name,
-            AdaptiveColor::new(
-                stop(&DESIGN["themes"]["light"]),
-                stop(&DESIGN["themes"]["dark"]),
-            ),
-        );
-    }
     for (alias, name) in ALIASES {
         palette.set_color(alias, required(&palette, name));
     }
@@ -153,7 +217,7 @@ static PALETTE: LazyLock<Tokens> = LazyLock::new(|| {
         DESIGN["fonts"]["ui"].as_str().expect("UI font stack"),
     );
     palette
-});
+}
 
 fn parse(value: &Value) -> Color {
     Color::parse(value.as_str().expect("Origami color string")).expect("Origami color")
@@ -181,13 +245,15 @@ pub(super) fn font_size(name: &str) -> f32 {
 }
 
 pub(super) fn color(name: &str) -> AdaptiveColor {
-    tokens()
-        .color(name)
-        .unwrap_or_else(|| required(&PALETTE, name))
+    tokens().color(name).unwrap_or_else(|| sample_color(name))
 }
 
 pub(super) fn sample_color(name: &str) -> AdaptiveColor {
-    required(&PALETTE, name)
+    palette_sample(PaletteId::default(), name)
+}
+
+pub(super) fn palette_sample(id: PaletteId, name: &str) -> AdaptiveColor {
+    required(palette_tokens(id), name)
 }
 
 pub(super) fn current_color(name: &str) -> Hsla {
@@ -353,26 +419,47 @@ pub(super) fn local_glass_description(
     }
 }
 
+const RIBBON_STOPS: [&str; 3] = ["ribbon-start", "ribbon-middle", "ribbon-end"];
+
 pub(super) fn ribbon<S: Styled>(style: S) -> S {
+    ribbon_with(style, color)
+}
+
+pub(super) fn palette_ribbon<S: Styled>(style: S, id: PaletteId) -> S {
+    ribbon_with(style, move |name| {
+        if tokens().number("workbench-high-contrast") == Some(1.0) {
+            color("ring")
+        } else {
+            palette_sample(id, name)
+        }
+    })
+}
+
+fn ribbon_with<S: Styled>(
+    style: S,
+    color: impl Fn(&'static str) -> AdaptiveColor + Copy + 'static,
+) -> S {
+    let [start, middle, end] = RIBBON_STOPS;
     style
         .bg_linear(deg(120.0))
-        .gradient_from(|| color("ribbon-start"))
-        .gradient_via(|| color("ribbon-middle"))
+        .gradient_from(move || color(start))
+        .gradient_via(move || color(middle))
         .gradient_via_position(nsh_core::geometry::percentage(0.48))
-        .gradient_to(|| color("ribbon-end"))
+        .gradient_to(move || color(end))
 }
 
 pub(super) const CONTROL_STATES: &str = "hover:bg-accent hover:text-accent-foreground active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:bg-(--control-face) disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
 
 pub(super) fn initial_tokens() -> Tokens {
-    SystemVisuals::read(false).palette()
+    SystemVisuals::read(false).palette(PaletteId::default())
 }
 
-pub(super) fn install() {
+pub(super) fn install(palette: impl Fn() -> PaletteId + 'static) {
     let visuals = use_context::<VisualPreferences>();
+    let palette = computed(palette);
     effect(move || {
         let preferences = visuals.map(|value| value.0.get()).unwrap_or_default();
-        set_tokens(preferences.palette());
+        set_tokens(preferences.palette(palette.get()));
     });
 }
 
@@ -429,19 +516,28 @@ impl SystemVisuals {
         self.local_glass() && self.mica_applied
     }
 
-    fn palette(self) -> Tokens {
-        let mut palette = PALETTE.clone();
+    fn palette(self, id: PaletteId) -> Tokens {
+        let mut palette = palette_tokens(id).clone();
         // The absence of Mica before the first show (or on Windows 10) says
         // nothing about the user's contrast or transparency preference.
         let solid_accessible = self.high_contrast.is_some() || self.transparency == Some(false);
         palette.set_number("shell-wash", if solid_accessible { 0.0 } else { 1.0 });
         palette.set_number("workbench-mica", if self.mica() { 1.0 } else { 0.0 });
+        palette.set_number(
+            "workbench-high-contrast",
+            if self.high_contrast.is_some() {
+                1.0
+            } else {
+                0.0
+            },
+        );
         if !self.mica() {
             let solid = required(&palette, "shell-solid");
             palette.set_color("mica-shell", solid);
             if solid_accessible {
                 palette.set_color("mica-sidebar", solid);
                 palette.set_color("mica-statusbar", solid);
+                palette.set_color("stroke-control", required(&palette, "ink-2"));
             }
             palette.set_color("chrome-edge", required(&palette, "ink-2"));
             palette.set_color("active-paper-edge", required(&palette, "iris"));
@@ -453,6 +549,8 @@ impl SystemVisuals {
                     &[
                         "paper",
                         "paper-subtle",
+                        "paper-active-line",
+                        "surface-recessed",
                         "apricot-soft",
                         "mica-shell",
                         "mica-sidebar",
@@ -475,9 +573,18 @@ impl SystemVisuals {
                         "syn-fn",
                         "syn-str",
                         "syn-mac",
-                        "syn-h",
+                        "syn-h1",
+                        "syn-h2",
+                        "syn-h3",
+                        "syn-h4",
+                        "syn-h5",
+                        "syn-h6",
+                        "syn-type",
+                        "syn-del",
                         "seam",
                         "seam-strong",
+                        "divider-hairline",
+                        "stroke-control",
                         "chrome-edge",
                         "active-paper-edge",
                         "success-fg",
@@ -489,6 +596,10 @@ impl SystemVisuals {
                 (
                     &[
                         "iris",
+                        "iris-hover",
+                        "iris-border",
+                        "accent-secondary",
+                        "ring",
                         "ribbon-start",
                         "ribbon-middle",
                         "ribbon-end",
@@ -497,7 +608,14 @@ impl SystemVisuals {
                     system.highlight,
                 ),
                 (
-                    &["pill-hover", "pill-active", "tab-active-bg", "selected-bg"][..],
+                    &[
+                        "pill-hover",
+                        "pill-active",
+                        "tab-active-bg",
+                        "selected-bg",
+                        "active-hit-bg",
+                        "iris-soft",
+                    ][..],
                     system.highlight,
                 ),
                 (&["selected-text", "on-primary"][..], system.highlight_text),
@@ -620,6 +738,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workbench_palettes_have_the_designed_light_and_dark_ribbons() {
+        use std::collections::HashSet;
+
+        let expected = [
+            (
+                [0xe6b09d, 0x8e84eb, 0x8eb2ec],
+                [0xf2c2b0, 0xaaa0ff, 0xa6c5fa],
+            ),
+            (
+                [0x384c96, 0x528ae6, 0x339c9b],
+                [0x6e8af2, 0x7bb8ff, 0x4cd4ce],
+            ),
+            (
+                [0xe3b368, 0x94b295, 0x6ea893],
+                [0xf0c886, 0xadc8a6, 0x88c9b0],
+            ),
+            (
+                [0xe59624, 0x8e1f4e, 0xd96e24],
+                [0xf8c454, 0xd95f8e, 0xf29c50],
+            ),
+            (
+                [0xd9d5d0, 0x9eb0c5, 0xc4cfd9],
+                [0xc9cdd6, 0x8ea4bd, 0xb2c2d2],
+            ),
+        ];
+        let mut light_ribbons = HashSet::new();
+        let mut dark_ribbons = HashSet::new();
+        for (id, (light, dark)) in PaletteId::ALL.into_iter().zip(expected) {
+            let ribbon = RIBBON_STOPS.map(|name| palette_sample(id, name));
+            for ((color, light), dark) in ribbon.into_iter().zip(light).zip(dark) {
+                assert_eq!(color, AdaptiveColor::rgb(light, dark));
+            }
+            assert!(light_ribbons.insert(ribbon.map(|color| color.light)));
+            assert!(dark_ribbons.insert(ribbon.map(|color| color.dark)));
+        }
+    }
+
+    #[test]
     fn local_glass_parses_both_design_gradients_as_three_stop_brushes() {
         for tint in GLASS_TINTS.iter() {
             assert_eq!(
@@ -679,13 +835,13 @@ mod tests {
             mica_applied: true,
             high_contrast: None,
         };
-        let live = normal.palette();
+        let live = normal.palette(PaletteId::default());
         let opaque = SystemVisuals {
             mica_applied: false,
             ..normal
         }
-        .palette();
-        let unknown = SystemVisuals::default().palette();
+        .palette(PaletteId::default());
+        let unknown = SystemVisuals::default().palette(PaletteId::default());
         for palette in [&live, &opaque, &unknown] {
             assert_eq!(palette.number("shell-border"), Some(1.0));
             assert_eq!(palette.color("shell-edge"), live.color("seam-strong"));
@@ -711,13 +867,13 @@ mod tests {
             mica_applied: true,
             high_contrast: None,
         }
-        .palette();
+        .palette(PaletteId::default());
         let solid = SystemVisuals {
             transparency: Some(false),
             mica_applied: true,
             high_contrast: None,
         }
-        .palette();
+        .palette(PaletteId::default());
         let system = SystemColors {
             surface: 0x120043,
             text: 0xf7fff0,
@@ -727,12 +883,51 @@ mod tests {
             button_text: 0xfff8f0,
             disabled_text: 0x887791,
         };
-        let contrast = SystemVisuals {
+        let high_contrast = SystemVisuals {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: Some(system),
+        };
+        let contrast = high_contrast.palette(PaletteId::default());
+        for id in PaletteId::ALL {
+            let accessible = high_contrast.palette(id);
+            for name in [
+                "ring",
+                "iris",
+                "ribbon-start",
+                "ribbon-middle",
+                "ribbon-end",
+            ] {
+                assert_eq!(accessible.color(name), Some(rgb(system.highlight).into()));
+            }
+            for name in [
+                "syn-h1",
+                "syn-h2",
+                "syn-h3",
+                "syn-h4",
+                "syn-h5",
+                "syn-h6",
+                "syn-type",
+                "syn-del",
+                "stroke-control",
+                "divider-hairline",
+            ] {
+                assert_eq!(accessible.color(name), Some(rgb(system.text).into()));
+            }
+            assert_eq!(
+                accessible.color("surface-recessed"),
+                Some(rgb(system.surface).into())
+            );
+            let solid = SystemVisuals {
+                transparency: Some(false),
+                high_contrast: None,
+                ..high_contrast
+            }
+            .palette(id);
+            assert_eq!(solid.color("paper"), Some(palette_sample(id, "paper")));
+            assert_eq!(solid.color("stroke-control"), solid.color("ink-2"));
+            assert_eq!(solid.number("shell-border"), Some(1.5));
         }
-        .palette();
 
         assert_eq!(
             mica.color("paper"),

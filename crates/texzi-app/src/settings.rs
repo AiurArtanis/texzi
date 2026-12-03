@@ -1,3 +1,4 @@
+use crate::origami::PaletteId;
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 use std::{
@@ -13,6 +14,7 @@ use std::{
 };
 
 pub const THEME: &str = "appearance.theme";
+pub const PALETTE: &str = "appearance.palette";
 pub const FONT_FAMILY: &str = "editor.fontFamily";
 pub const FONT_SIZE: &str = "editor.fontSize";
 pub const LINE_NUMBERS: &str = "editor.lineNumbers";
@@ -32,6 +34,7 @@ pub const PAGED_PREVIEW_LINES: &str = "performance.pagedPreviewLines";
 
 pub const ENABLED: &[&str] = &[
     THEME,
+    PALETTE,
     FONT_FAMILY,
     FONT_SIZE,
     WRAP_TEXT,
@@ -51,6 +54,23 @@ pub const ENABLED: &[&str] = &[
 ];
 
 pub fn definition(id: &str) -> &'static Value {
+    if id == PALETTE {
+        static PALETTE_DEFINITION: OnceLock<Value> = OnceLock::new();
+        return PALETTE_DEFINITION.get_or_init(|| {
+            let options = PaletteId::ALL.map(|id| json!({"value": id.key(), "label": id.label()}));
+            json!({
+                "id": PALETTE,
+                "category": "外观",
+                "name": "主题配色",
+                "description": "为浅色和深色外观选择一套配色。",
+                "type": "enum",
+                "options": options,
+                "default": PaletteId::default().key(),
+                "apply": "立即生效",
+                "scope": ["user"]
+            })
+        });
+    }
     // Product limits may be stricter than the suggested values in the original design.
     static PAGING: OnceLock<Value> = OnceLock::new();
     if matches!(id, HUGE_FILE_THRESHOLD | PAGED_PREVIEW_LINES) {
@@ -239,6 +259,49 @@ fn write(path: &Path, id: &str, root: Option<&Path>, value: Option<Value>) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbench_palette_roundtrips_independently_of_legacy_appearance_mode() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-palette-prefs-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        for mode in ["system", "light", "dark"] {
+            let legacy = json!({"version": 1, "user": {(THEME): mode, "future.pref": true}});
+            fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+            let preferences = Settings::with_path(Some(path.clone()));
+            assert_eq!(preferences.effective(THEME, None), (json!(mode), "用户"));
+            assert_eq!(preferences.palette(), PaletteId::SoftRibbon);
+            assert!(!preferences.apply(PALETTE, None, Some(json!("unknown"))));
+            assert!(!preferences.apply(
+                PALETTE,
+                Some(Path::new(r"C:\work")),
+                Some(json!("mist-white"))
+            ));
+            assert_eq!(read(&path).unwrap(), legacy);
+
+            for id in PaletteId::ALL {
+                assert!(preferences.apply(PALETTE, None, Some(json!(id.key()))));
+                let reopened = Settings::with_path(Some(path.clone()));
+                assert_eq!(reopened.palette(), id);
+                assert_eq!(reopened.effective(THEME, None), (json!(mode), "用户"));
+            }
+            let alternate = if mode == "dark" { "light" } else { "dark" };
+            assert!(preferences.apply(THEME, None, Some(json!(alternate))));
+            let reopened = Settings::with_path(Some(path.clone()));
+            assert_eq!(reopened.effective(THEME, None), (json!(alternate), "用户"));
+            assert_eq!(reopened.palette(), PaletteId::MistWhite);
+            assert!(preferences.apply(THEME, None, Some(json!(mode))));
+            assert!(preferences.apply(PALETTE, None, None));
+            assert_eq!(preferences.palette(), PaletteId::SoftRibbon);
+            assert_eq!(read(&path).unwrap()["user"], legacy["user"]);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
 
     #[test]
     fn effective_preferences_keep_valid_lower_scopes_and_their_defaults() {
@@ -458,6 +521,14 @@ impl Settings {
 
     pub fn effective(&self, id: &str, root: Option<&Path>) -> (Value, &'static str) {
         self.data.with(|data| effective(data, id, root))
+    }
+
+    pub(super) fn palette(&self) -> PaletteId {
+        self.effective(PALETTE, None)
+            .0
+            .as_str()
+            .map(PaletteId::from_key)
+            .unwrap_or_default()
     }
 
     pub fn pending_for_scope(&self, root: Option<&Path>) -> Vec<PendingWrite> {
