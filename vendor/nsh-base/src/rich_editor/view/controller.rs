@@ -2122,7 +2122,10 @@ impl Rv {
                 return;
             }
         }
-        if self.click_hooks(&state, pos, &click, clicks) {
+        let on_text_range = |from, to| {
+            matches!(hit, Hit::Text(..)) && self.pointer_on_text_range(&doc, at, from, to)
+        };
+        if self.click_hooks(&state, pos, &click, clicks, &on_text_range) {
             return;
         }
         self.note_pointer(at, page);
@@ -2310,6 +2313,7 @@ impl Rv {
         pos: usize,
         click: &ClickEvent,
         clicks: u32,
+        on_text_range: &dyn Fn(usize, usize) -> bool,
     ) -> bool {
         let Ok(r) = state.doc().resolve(pos) else {
             return false;
@@ -2335,10 +2339,52 @@ impl Rv {
             }
         }
         self.some_hook(state, |p, d| match clicks {
-            1 => p.handle_click(state, pos, click, d),
+            1 => p.handle_precise_click(state, pos, click, on_text_range, d),
             2 => p.handle_double_click(state, pos, click, d),
             _ => p.handle_triple_click(state, pos, click, d),
         })
+    }
+
+    fn pointer_on_text_range(
+        &self,
+        doc: &Node,
+        point: Point<Points>,
+        from: usize,
+        to: usize,
+    ) -> bool {
+        if from >= to || !self.session.state().doc().ptr_eq(doc) {
+            return false;
+        }
+        let (Ok(start), Ok(end)) = (doc.resolve(from), doc.resolve(to)) else {
+            return false;
+        };
+        if !start.parent().is_textblock() || !start.same_parent(&end) {
+            return false;
+        }
+        let geo = self.geo.borrow();
+        // The approximate, evenly spaced fallback is useful for caret
+        // placement but cannot safely hit-test a link in proportional text.
+        if !geo
+            .text_at(from)
+            .and_then(|id| geo.texts.get(&id))
+            .is_some_and(|text| text.geometry.is_some())
+        {
+            return false;
+        }
+        let tree = self.tree.borrow();
+        // The editor can measure text in the horizontally clipped part of a
+        // table. A hit is allowed only in each containing table's visible box.
+        if (1..=start.depth)
+            .filter(|&depth| is_table(start.node(depth)))
+            .filter_map(|depth| tree.id_at(start.before(depth)))
+            .filter_map(|id| geo.table_viewport(id))
+            .any(|bounds| !bounds.contains(&point))
+        {
+            return false;
+        }
+        geo.range_rects(from, to)
+            .into_iter()
+            .any(|bounds| bounds.contains(&point))
     }
 
     /// The selection a pointer makes from `anchor` to `head`: a plugin's,
@@ -3618,6 +3664,58 @@ mod tests {
     #[test]
     fn words_skip_punctuation() {
         assert_eq!(word_bounds("hi, you"), [(0, 2), (4, 7)]);
+    }
+
+    #[test]
+    fn a_caret_hit_outside_the_rendered_text_range_does_not_hit_the_link() {
+        use super::super::geometry::{InlineMap, Run, TextGeo};
+        use nsh_core::TextLine;
+
+        let mut geo = Geometry::default();
+        let frame = Bounds::new(Point::default(), Size::new(px(200.), px(60.)));
+        geo.frames.insert(1, (Some(DOC), frame));
+        geo.texts.insert(
+            1,
+            TextGeo {
+                start: 1,
+                map: InlineMap {
+                    runs: vec![Run {
+                        doc: 0,
+                        doc_len: 4,
+                        text: 0,
+                        text_len: 4,
+                        side: 0,
+                    }],
+                    size: 4,
+                    len: 4,
+                },
+                lines: vec![TextLine {
+                    start: 0,
+                    end: 4,
+                    text: "abcd".into(),
+                    width: px(40.),
+                    height: px(20.),
+                    ..Default::default()
+                }],
+                frame,
+                ..Default::default()
+            },
+        );
+        // The last glyph and whitespace to its right can share the same
+        // nearest caret, but only the actual character range can open.
+        let last_glyph = Point::new(px(39.), px(10.));
+        let beyond = Point::new(px(90.), px(10.));
+        assert!(matches!(geo.hit(last_glyph), Some(Hit::Text(5, _))));
+        assert!(matches!(geo.hit(beyond), Some(Hit::Text(5, _))));
+        let bounds = geo.range_rects(2, 5);
+        assert!(bounds.iter().any(|r| r.contains(&last_glyph)));
+        for point in [
+            beyond,
+            Point::new(px(8.), px(10.)),
+            Point::new(px(39.), px(24.)),
+        ] {
+            assert!(!bounds.iter().any(|r| r.contains(&point)));
+        }
     }
 
     #[test]

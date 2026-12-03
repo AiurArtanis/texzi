@@ -269,6 +269,22 @@ pub trait PluginSpec: Send + Sync {
         false
     }
 
+    /// Handles a single pointer press with optional verification against the
+    /// rendered boxes of a UTF-16 text range. `pos` is still the nearest caret.
+    /// Test a candidate's actual range to distinguish its glyphs from adjacent
+    /// text and empty space. Plugins using only `handle_click` keep their route.
+    fn handle_precise_click(
+        &self,
+        state: &EditorState,
+        pos: usize,
+        event: &ClickEvent,
+        on_text_range: &dyn Fn(usize, usize) -> bool,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        let _ = on_text_range;
+        self.handle_click(state, pos, event, dispatch)
+    }
+
     /// As [`PluginSpec::handle_click_on`], for a double click.
     #[allow(
         clippy::too_many_arguments,
@@ -449,7 +465,10 @@ pub trait PluginSpec: Send + Sync {
         false
     }
 
-    /// Decorations to draw over `state`.
+    /// Decorations to draw over `state`. Inline decorations can provide
+    /// `data-link-href` and optional `data-link-title` for a passive link hint,
+    /// and `aria-label` for its accessible name. An actual link mark takes
+    /// precedence. These attributes do not grant an external navigation action.
     fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
         let _ = state;
         None

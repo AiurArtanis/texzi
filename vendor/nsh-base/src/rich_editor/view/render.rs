@@ -10,7 +10,7 @@
 //! attachments in it), a node view's element where the app renders nodes
 //! of a type itself.
 
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{cell::Cell, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use nsh_core::{
     PropertyValue, StyleDecl, StyleKey,
@@ -1274,6 +1274,36 @@ fn class_of(attrs: &std::collections::BTreeMap<String, Value>) -> Option<String>
         .map(str::to_owned)
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct DecorationLink {
+    href: SharedString,
+    title: Option<SharedString>,
+    label: Option<SharedString>,
+}
+
+impl DecorationLink {
+    fn from_attrs(attrs: &std::collections::BTreeMap<String, Value>) -> Option<Self> {
+        let attr = |key| {
+            attrs
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| SharedString::from(value.to_owned()))
+        };
+        Some(Self {
+            href: attr("data-link-href")?,
+            title: attr("data-link-title"),
+            label: attr("aria-label"),
+        })
+    }
+}
+
+struct InlineStyle {
+    range: Range<usize>,
+    class: Option<String>,
+    link: Option<DecorationLink>,
+}
+
 /// A piece of a textblock's text.
 #[derive(Debug, Clone, PartialEq)]
 enum Piece {
@@ -1282,6 +1312,7 @@ enum Piece {
         text: String,
         marks: Vec<Mark>,
         classes: Vec<String>,
+        link: Option<DecorationLink>,
     },
     /// An inline leaf node at `offset` of the content, drawn as `text`
     /// where it has one ([`Rv::leaf_text`]).
@@ -1320,7 +1351,7 @@ fn inline_of(
     let end = start + size;
     // Where inline decorations start and end, and widgets sit.
     let mut cuts: Vec<usize> = Vec::new();
-    let mut inline: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let mut inline = Vec::new();
     // A widget's class, or the composition's text.
     let mut widgets: Vec<(usize, i32, Result<Option<String>, String>)> = Vec::new();
     for d in decorations {
@@ -1330,7 +1361,11 @@ fn inline_of(
             {
                 let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
                 cuts.extend([a, b]);
-                inline.push((a, b, class_of(attrs)));
+                inline.push(InlineStyle {
+                    range: a..b,
+                    class: class_of(attrs),
+                    link: DecorationLink::from_attrs(attrs),
+                });
             }
             DecorationKind::Widget { side, .. } if d.from >= start && d.from <= end => {
                 let at = d.from - start;
@@ -1406,11 +1441,22 @@ fn inline_of(
                     } else {
                         utf16_slice(text, from - offset, to - offset).to_owned()
                     };
-                    let classes = inline
+                    let mut covering = inline
                         .iter()
-                        .filter(|(a, b, _)| *a <= from && *b >= to)
-                        .filter_map(|(_, _, c)| c.clone())
+                        .filter(|style| style.range.start <= from && style.range.end >= to);
+                    let classes = covering
+                        .clone()
+                        .filter_map(|style| style.class.clone())
                         .collect();
+                    let link = covering.find_map(|style| {
+                        let mut link = style.link.clone()?;
+                        // A URL can cross styled pieces. Announce it only at
+                        // the start while each visible piece remains hoverable.
+                        if from != style.range.start {
+                            link.label = None;
+                        }
+                        Some(link)
+                    });
                     let n = (to - from) as u32;
                     out.map.runs.push(Run {
                         doc: from,
@@ -1424,6 +1470,7 @@ fn inline_of(
                         text: piece,
                         marks: child.marks().to_vec(),
                         classes,
+                        link,
                     });
                     from = to;
                 }
@@ -1647,6 +1694,7 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                 text: t,
                 marks,
                 classes,
+                link,
             } => {
                 if let Some((mark, view)) = marks
                     .iter()
@@ -1662,16 +1710,27 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                 // caret, select and open the link (`handleClickLink`). An
                 // app's `MarkView` of a mark here renders the piece itself,
                 // above, and owns its hint.
-                let hint = (!crate::terminal::is_terminal())
-                    .then(|| link_destination(&marks))
-                    .flatten()
-                    .map(|(href, title)| {
+                let explicit = link_destination(&marks);
+                let link = link.filter(|_| !marks.iter().any(|mark| mark.ty().name() == "link"));
+                let label = link.as_ref().and_then(|link| link.label.clone());
+                let hint = if crate::terminal::is_terminal() {
+                    None
+                } else if let Some((href, title)) = explicit {
+                    Some(link_hint(
+                        move || Some(href.clone()),
+                        move || title.clone(),
+                        HintAt::Pointer,
+                    ))
+                } else {
+                    link.map(|DecorationLink { href, title, .. }| {
                         link_hint(
                             move || Some(href.clone()),
                             move || title.clone(),
                             HintAt::Pointer,
                         )
-                    });
+                        .hint(Duration::from_millis(180))
+                    })
+                };
                 text(t)
                     .app_class(move || {
                         props.classes.with(|c| {
@@ -1692,6 +1751,7 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64, image_card: bool) -> Vec<AnyEleme
                             parts::merge(&list)
                         })
                     })
+                    .when_some(label, |t, label| t.accessibility_label(label))
                     .when_some(hint, |t, hint| t.child(hint))
                     .into_element()
             }
@@ -2432,6 +2492,54 @@ mod tests {
         // Position 4 (offset 3) is after the widget that sticks before it.
         assert_eq!(inline.map.to_text(3), 4);
         assert_eq!(inline.map.len, 6);
+    }
+
+    #[test]
+    fn decorated_link_hints_follow_utf16_pieces_without_repeating_the_label() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type":"doc", "content":[
+                {"type":"paragraph", "content":[
+                    {"type":"text", "text":"甲💡a"},
+                    {"type":"text", "text":"bc", "marks":[{"type":"bold"}]},
+                    {"type":"text", "text":"，"}
+                ]}
+            ]}))
+            .unwrap();
+        let decoration = Decoration::inline(
+            4,
+            7,
+            [
+                ("class".into(), json!("link-style")),
+                ("data-link-href".into(), json!("https://test.invalid/abc")),
+                ("data-link-title".into(), json!("Ctrl + 单击打开")),
+                ("aria-label".into(), json!("自动链接：abc")),
+            ]
+            .into(),
+        );
+        let inline = inline_of(doc.child(0), 1, &[decoration], None, |_| None);
+        let [prefix, first, second, suffix] = inline.pieces.as_slice() else {
+            panic!("expected an intact prefix and suffix with two link pieces");
+        };
+        assert!(matches!(prefix, Piece::Text { link: None, .. }));
+        assert!(matches!(suffix, Piece::Text { link: None, .. }));
+        let inspect = |piece: &Piece| {
+            let Piece::Text {
+                link: Some(link),
+                classes,
+                ..
+            } = piece
+            else {
+                panic!("the link missing from its rendered range");
+            };
+            assert_eq!(classes, &["link-style"]);
+            assert_eq!(link.href, "https://test.invalid/abc");
+            assert_eq!(link.title.as_deref(), Some("Ctrl + 单击打开"));
+            link.label.clone()
+        };
+        assert_eq!(inspect(first).as_deref(), Some("自动链接：abc"));
+        assert!(inspect(second).is_none());
+        assert_eq!(inline.map.len, 7);
     }
 
     #[test]
