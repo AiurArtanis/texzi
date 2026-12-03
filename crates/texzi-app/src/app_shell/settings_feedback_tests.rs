@@ -358,9 +358,6 @@ fn applying_font_size_reflows_the_live_rich_and_source_split() {
         mounted.draft_size("用户", "22");
         mounted.key("ctrl+pageup");
         assert_eq!(mounted.rich.unwrap().font, 22.0);
-        mounted.press(&mounted.plain_tab());
-        assert_eq!(mounted.plain_font, Some(22.0));
-        mounted.press(&primary_tab);
         mounted.draft_size("用户", "2");
         mounted.key("ctrl+pageup");
         assert_eq!(mounted.rich.unwrap().font, 22.0);
@@ -370,6 +367,9 @@ fn applying_font_size_reflows_the_live_rich_and_source_split() {
             mounted.carets().source_line_height,
             default_carets.source_line_height
         );
+        mounted.commit_size("用户", "22", EventKind::SubmitEditing);
+        mounted.press(&mounted.plain_tab());
+        assert_eq!(mounted.plain_font, Some(22.0));
     }
 }
 
