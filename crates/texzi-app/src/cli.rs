@@ -13,7 +13,7 @@ use std::{
     io::{self, Write},
 };
 
-const PRODUCT_VERSION: &str = "0.5.0";
+const PRODUCT_VERSION: &str = "0.5.1";
 
 const HELP: &str = "\
 Texzi — Windows 文本编辑器命令行
