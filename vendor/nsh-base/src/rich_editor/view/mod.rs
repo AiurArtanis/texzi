@@ -17,8 +17,10 @@
 //!
 //! `docs/dev/rich-editor.md` has the design.
 
+mod block_handles;
 mod block_heights;
 mod controller;
+mod folding;
 mod geometry;
 mod keys;
 mod node_view;
@@ -55,6 +57,13 @@ pub struct RichEditorProps {
     /// (its state, commands, node views). Taken when the view is made: a
     /// new session needs a new view (a `key`).
     pub editor: Prop<Option<EditorSession>>,
+    /// Enable per-view Markdown heading and nested list disclosures.
+    /// Set when the view mounts. Fold state never enters the document.
+    #[prop(default)]
+    pub outline_folding: Prop<bool>,
+    /// Show a direct drag grip on visible, editable top-level paragraphs.
+    #[prop(default)]
+    pub block_drag_handles: Prop<bool>,
     /// Without an `editor`: the schema, as JSON (ProseMirror's spec of
     /// `nodes` and `marks`; default the starter schema: paragraphs,
     /// headings, quotes, code, lists, images and the common marks).
@@ -218,6 +227,22 @@ impl RichEditorSelection {
     }
 }
 
+/// A menu anchored to a visible paragraph in the requesting editor.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct RichEditorBlockMenu {
+    /// True for an empty paragraph: show the insertion palette at its caret.
+    pub insert_only: bool,
+    /// Position before the block in the requesting session's document.
+    pub pos: u32,
+    /// Revision after selecting the block.
+    pub revision: u64,
+    /// Horizontal position in this window's content, in DIP.
+    pub page_x: f32,
+    /// Vertical position in this window's content, in DIP.
+    pub page_y: f32,
+}
+
 /// The events of a [`RichEditor`].
 #[derive(Debug, Clone, PartialEq, Event)]
 #[non_exhaustive]
@@ -241,6 +266,9 @@ pub enum RichEditorEvent {
     /// selection is where the app inserts them.
     #[args(paste)]
     PasteFiles(RichEditorPastedFiles),
+    /// The paragraph grip was clicked. A drag never emits this request.
+    #[args(request)]
+    BlockMenuRequest(RichEditorBlockMenu),
     /// The editor took the focus.
     Focus,
     /// The editor lost the focus.
@@ -257,6 +285,23 @@ pub enum RichEditorEvent {
 /// The methods of a [`RichEditor`]'s ref.
 pub struct RichEditorApi {
     rv: Rv,
+}
+
+/// Serialize a selection through the same plugins as the mounted Copy command.
+pub fn clipboard_item_for_slice(
+    state: &super::state::EditorState,
+    mut slice: super::model::Slice,
+) -> nsh_core::prelude::ClipboardItem {
+    use super::formats::{DomSerializer, slice_to_text};
+    for plugin in state.plugins() {
+        slice = plugin.transform_copied(state, slice);
+    }
+    let mut item = nsh_core::prelude::ClipboardItem::default();
+    item.text = state
+        .some_prop(|p| p.clipboard_text_serializer(state, &slice))
+        .unwrap_or_else(|| slice_to_text(&slice));
+    item.html = Some(DomSerializer::from_schema(state.schema()).serialize_for_clipboard(&slice));
+    item
 }
 
 impl RichEditorApi {

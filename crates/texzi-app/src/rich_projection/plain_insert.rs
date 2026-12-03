@@ -103,7 +103,7 @@ pub(super) fn project(
         return None;
     }
     let node = next.child(index);
-    let mut map = TextMap::build(node, plain, &paragraph, false, 0..paragraph.len());
+    let mut map = TextMap::build(node, plain, &paragraph, false, 0..paragraph.len(), false);
     if map.rich_position(local + text.len()) != Some(offset + text.encode_utf16().count()) {
         return None;
     }
@@ -128,7 +128,19 @@ pub(super) fn project(
             source,
             doc: next.clone(),
             blocks,
+            handle_siblings: Default::default(),
             resources: Default::default(),
+            literal_footnotes: current
+                .literal_footnotes
+                .iter()
+                .map(|&start| {
+                    if start >= *at {
+                        start + text.len()
+                    } else {
+                        start
+                    }
+                })
+                .collect(),
             generated_spaces: Default::default(),
         },
     ))

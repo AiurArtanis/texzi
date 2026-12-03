@@ -343,10 +343,16 @@ fn syntax_matrix_100_real_modegate_roundtrips_are_zero_body_history_dirty_change
 fn syntax_matrix_100_real_modegate_roundtrips_keep_existing_redo() {
     runtime(|| check_all(cases(&spec()), |case| roundtrip(case, true)));
 }
-fn count_nodes(doc: &Node, name: &str) -> usize {
+fn count_nodes(doc: &Node, name: &str, attrs: &Value) -> usize {
     let mut count = 0;
     doc.descendants(&mut |node, _, _, _| {
-        if node.ty().name() == name {
+        if node.ty().name() == name
+            && attrs.as_object().is_none_or(|attrs| {
+                attrs
+                    .iter()
+                    .all(|(key, value)| node.attrs().get(key) == Some(value))
+            })
+        {
             count += 1;
         }
         true
@@ -365,8 +371,9 @@ fn syntax_matrix_formatted_semantics_and_literal_blocks_are_visible_not_dropped(
             for required in display["nodes"].as_array().unwrap() {
                 let name = text(required, "name");
                 assert!(
-                    count_nodes(doc, name) >= required["min"].as_u64().unwrap() as usize,
-                    "missing semantic node {name} in {}",
+                    count_nodes(doc, name, &required["attrs"])
+                        >= required["min"].as_u64().unwrap() as usize,
+                    "missing semantic node {required} in {}",
                     text(case, "id")
                 );
             }

@@ -1,0 +1,459 @@
+//! Translate only the incoming clipboard fragment. The surrounding source,
+//! transaction, resource drops and undo remain owned by the mounted editor.
+use nsh_base::editor::ExternalDocument;
+use nsh_base::rich_editor::{
+    formats::{MarkdownFormat, slice_from_text},
+    model::{Node, Slice},
+    state::{EditorState, KeyEvent, Plugin, PluginKey, PluginSpec, Transaction},
+};
+use nsh_core::prelude::{clipboard_string, spawn};
+use quiet_core::{
+    editor::core::{Core, Pos, Selection},
+    model::{Block, BlockKind, Document, Marks},
+};
+use std::sync::Arc;
+
+#[cfg(test)]
+#[path = "quiet_clipboard/tests.rs"]
+mod tests;
+
+#[cfg(all(test, windows))]
+#[path = "quiet_clipboard/matrix_tests.rs"]
+mod matrix_tests;
+
+pub(super) fn plugin(owner: u64) -> Plugin {
+    Arc::new(QuietClipboard { owner })
+}
+
+struct QuietClipboard {
+    owner: u64,
+}
+
+impl PluginSpec for QuietClipboard {
+    fn key(&self) -> PluginKey {
+        PluginKey::new("texziQuietClipboard")
+    }
+
+    fn handle_key_down(
+        &self,
+        state: &EditorState,
+        key: &KeyEvent,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        let modified = key.mod_key && key.shift && !key.alt;
+        // Quiet's PC bindings reserve Ctrl+Shift+C for inline code.
+        let copy = if key.meta { "c" } else { "m" };
+        if modified && key.key.eq_ignore_ascii_case(copy) {
+            if let Some(owner) = super::owner(self.owner)
+                && let Err(message) = owner.send_markdown_clip()
+            {
+                owner.status.set(message);
+            }
+            return true;
+        }
+        if modified && !key.meta && key.key.eq_ignore_ascii_case("c") && state.selection().empty() {
+            if let Some(owner) = super::owner(self.owner)
+                && !owner.session.composing()
+                && !owner.native.is_composing()
+                && let Some(mark) = state.schema().mark_type("code")
+            {
+                return nsh_base::rich_editor::commands::toggle_mark(mark, None, true)(
+                    state,
+                    Some(dispatch),
+                );
+            }
+            return true;
+        }
+        if !key.mod_key || !key.shift || key.alt || !key.key.eq_ignore_ascii_case("v") {
+            return false;
+        }
+        if let Some(ticket) = PasteDestination::capture(self.owner) {
+            let text = clipboard_string();
+            spawn(async move {
+                ticket.apply(&text.await);
+            });
+        }
+        true
+    }
+
+    fn delete_copied_selection(
+        &self,
+        state: &EditorState,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        if state
+            .selection()
+            .as_custom::<nsh_base::rich_editor::tables::CellSelection>()
+            .is_none()
+        {
+            return false;
+        }
+        if let Some(owner) = super::owner(self.owner)
+            && !owner.session.composing()
+            && !owner.native.is_composing()
+        {
+            match crate::rich_projection::table_clear::transaction(state) {
+                Ok(tr) if tr.doc_changed() => dispatch(tr),
+                Err(error) => owner.status.set(error),
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn prefer_content_to_bitmap(&self, state: &EditorState, text: &str, html: &str) -> bool {
+        // Code accepts literal text. A bitmap with no text leaves it intact.
+        if state.selection().resolved_from().parent().ty().spec().code {
+            return true;
+        }
+        if html.is_empty() {
+            return false;
+        }
+        use quiet_core::paste::{ClipboardHtmlContent, clipboard_html_content};
+        match clipboard_html_content(html, 256) {
+            Some(ClipboardHtmlContent::NativeSlice) => true,
+            Some(ClipboardHtmlContent::External(blocks)) => {
+                let blocks = quiet_core::markdown::keepable(blocks);
+                !quiet_core::paste::has_math(text)
+                    && !blocks.is_empty()
+                    && !html_restates_text(&blocks, text)
+                    && !blocks
+                        .iter()
+                        .all(|b| matches!(b.kind, BlockKind::Image { .. }))
+            }
+            None => false,
+        }
+    }
+
+    fn clipboard_text_parser(
+        &self,
+        state: &EditorState,
+        text: &str,
+        _: &nsh_base::rich_editor::model::ResolvedPos,
+        plain: bool,
+    ) -> Option<Slice> {
+        if plain {
+            return None;
+        }
+        match crate::rich_projection::table_matrix::tsv_slice(state, text) {
+            Ok(slice) => slice,
+            Err(error) => {
+                if let Some(owner) = super::owner(self.owner) {
+                    owner.status.set(error);
+                }
+                Some(Slice::empty())
+            }
+        }
+    }
+
+    fn transform_copied(&self, state: &EditorState, slice: Slice) -> Slice {
+        let owner = super::owner(self.owner);
+        crate::rich_projection::wiki_transfer::copy(state, slice, |at| {
+            let owner = owner.as_ref()?;
+            let projection = owner.projection.borrow();
+            let (_, link) = projection.wiki_at(state.doc(), at)?;
+            Some(link)
+        })
+    }
+
+    fn handle_paste(
+        &self,
+        state: &EditorState,
+        slice: &Slice,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        if let Some(result) = crate::rich_projection::wiki_transfer::paste(state, slice) {
+            if let Some(owner) = super::owner(self.owner)
+                && !owner.session.composing()
+                && !owner.native.is_composing()
+            {
+                match result {
+                    Ok(tr) => dispatch(tr),
+                    Err(error) => owner.status.set(error),
+                }
+            }
+            return true;
+        }
+        if slice.content.size() == 0 && nsh_base::rich_editor::tables::is_in_table(state) {
+            // A refused clipboard parser cannot turn an empty slice into a delete.
+            return true;
+        }
+        let Some(result) = crate::rich_projection::table_matrix::paste(state, slice) else {
+            return false;
+        };
+        if let Some(owner) = super::owner(self.owner)
+            && !owner.session.composing()
+            && !owner.native.is_composing()
+        {
+            match result {
+                Ok(tr) => dispatch(tr),
+                Err(error) => owner.status.set(error),
+            }
+        }
+        true
+    }
+
+    fn clipboard_content_parser(
+        &self,
+        state: &EditorState,
+        text: &str,
+        html: &str,
+        plain: bool,
+    ) -> Option<Slice> {
+        let selection = state.selection();
+        let from = selection.resolved_from();
+        let parent = from.parent();
+        if selection.as_text().is_none() || !parent.is_textblock() {
+            return None;
+        }
+
+        if plain || parent.ty().spec().code {
+            if text.is_empty() {
+                return None;
+            }
+            let literal = Block::new(
+                BlockKind::Code {
+                    lang: String::new(),
+                    caption: None,
+                    wrap: false,
+                    show_code: true,
+                },
+                Default::default(),
+            );
+            let mut core = clipboard_core(vec![literal]);
+            core.paste_text(text);
+            return Some(slice_from_text(
+                state.schema(),
+                &core.doc.blocks[0].text.text,
+                from,
+            ));
+        }
+
+        // Parse table destinations with the native schema so external and
+        // internal HTML retain their cell structure for handle_paste.
+        let last = selection.resolved_to();
+        let table_cell = |pos: &nsh_base::rich_editor::model::ResolvedPos| {
+            (1..=pos.depth).any(|depth| {
+                matches!(
+                    pos.node(depth).ty().name(),
+                    "table" | "tableCell" | "tableHeader"
+                )
+            })
+        };
+        if table_cell(from) || table_cell(last) {
+            return None;
+        }
+        let blocks = if html.is_empty() {
+            Vec::new()
+        } else {
+            quiet_core::paste::external_html_to_blocks(html, 256)?
+        };
+        // Pasting one URL onto selected text is the existing link command.
+        // Its options and URI checks remain authoritative.
+        if !selection.empty()
+            && (html.is_empty() || html_restates_text(&blocks, text))
+            && !text.chars().any(char::is_whitespace)
+            && nsh_base::rich_editor::extensions::link::find_links(text, "https", &[])
+                .iter()
+                .any(|link| link.value == text)
+        {
+            return None;
+        }
+        let mut core = clipboard_core(vec![Block::text("")]);
+        let use_html = !blocks.is_empty() && !html_restates_text(&blocks, text);
+        if use_html {
+            if !blocks.iter().all(supported) {
+                return None;
+            }
+            core.paste_blocks(blocks);
+        } else if text.is_empty() {
+            return Some(Slice::empty());
+        } else if parent.ty().name() == "paragraph"
+            && parent.content().size() == 0
+            && selection.empty()
+        {
+            // An empty list item or quote skips its own type's Markdown rule,
+            // matching Quiet's paste_markdown destination policy.
+            if from.depth == 1 {
+                core.paste_markdown(text);
+            } else {
+                let mut off = quiet_core::paste::Off::default();
+                for depth in (1..from.depth).rev() {
+                    match from.node(depth).ty().name() {
+                        "bulletList" if !off.ordered && !off.todo => off.bullet = true,
+                        "orderedList" if !off.bullet && !off.todo => off.ordered = true,
+                        "taskList" if !off.bullet && !off.ordered => off.todo = true,
+                        "blockquote" => off.quote = true,
+                        _ => {}
+                    }
+                }
+                let parsed = quiet_core::paste::markdown_to_blocks(text, off);
+                if parsed.is_empty() {
+                    core.paste_text(text);
+                } else {
+                    core.paste_blocks(parsed);
+                }
+            }
+        } else {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            core.paste_blocks(quiet_core::paste::markdown_inline_lines(&normalized));
+        }
+
+        if !core.doc.blocks.iter().all(supported) {
+            return None;
+        }
+        if core.doc.blocks.iter().all(|b| {
+            matches!(b.kind, BlockKind::Text)
+                && b.children.is_empty()
+                && b.text.spans().all(|(_, m)| *m == Marks::default())
+        }) {
+            let lines: Vec<_> = core
+                .doc
+                .blocks
+                .iter()
+                .map(|b| b.text.text.as_str())
+                .collect();
+            let parsed = lines.join("\n");
+            // The native text contract preserves literal tabs. Quiet expands
+            // them while looking for Markdown; restore them only if that was
+            // the sole change and the result contains no marks or structure.
+            if !use_html && text.contains('\t') {
+                let literal = text.replace("\r\n", "\n").replace('\r', "\n");
+                let mut previous_tab = false;
+                let expanded: String = literal
+                    .chars()
+                    .filter_map(|ch| {
+                        let repeated = previous_tab && ch == '\t';
+                        previous_tab = ch == '\t';
+                        (!repeated).then_some(if previous_tab { ' ' } else { ch })
+                    })
+                    .collect();
+                if expanded == parsed {
+                    return Some(slice_from_text(state.schema(), &literal, from));
+                }
+            }
+            return Some(slice_from_text(state.schema(), &parsed, from));
+        }
+        // Serialize the new fragment alone. Full source never enters Quiet's writer.
+        let markdown = quiet_core::markdown::write_file(&core.doc, "", None);
+        let fragment = MarkdownFormat::default()
+            .keep_bare_web_urls_as_text()
+            .parse_fragment(state.schema(), &markdown)
+            .ok()?;
+        let paragraph =
+            |node: Option<&Node>| usize::from(node.is_some_and(|n| n.ty().name() == "paragraph"));
+        let open_start = paragraph(fragment.first_child());
+        let open_end = paragraph(fragment.last_child());
+        if fragment.child_count() == 1 && open_start == 1 {
+            return Some(Slice::new(fragment.first_child()?.content().clone(), 0, 0));
+        }
+        Some(Slice::new(fragment, open_start, open_end))
+    }
+
+    fn clipboard_text_serializer(&self, _: &EditorState, slice: &Slice) -> Option<String> {
+        // Build a scratch Quiet selection only for ordinary text. Other slices
+        // (tables, attachments, hard breaks) keep their native serializers.
+        if slice.content.size() == 0 {
+            return None;
+        }
+        let blocks = if slice.content.iter().all(Node::is_text) {
+            vec![Block::text(
+                &slice
+                    .content
+                    .iter()
+                    .map(Node::text_content)
+                    .collect::<String>(),
+            )]
+        } else {
+            slice
+                .content
+                .iter()
+                .map(|n| {
+                    (n.is_textblock() && n.content().iter().all(Node::is_text))
+                        .then(|| Block::text(&n.text_content()))
+                })
+                .collect::<Option<Vec<_>>>()?
+        };
+        let last = blocks.last()?;
+        let end = Pos::new(last.id, last.text.len());
+        let mut core = clipboard_core(blocks);
+        core.sel.head = end;
+        core.copied().map(|(text, _)| text)
+    }
+}
+
+/// A clipboard read is asynchronous. Bind it to the source view and actual
+/// selection that requested it, including when two views share a document.
+#[derive(PartialEq, Eq)]
+struct PasteDestination {
+    owner: u64,
+    revision: u64,
+    epoch: u64,
+    anchor: usize,
+    head: usize,
+}
+
+impl PasteDestination {
+    fn capture(id: u64) -> Option<Self> {
+        let owner = super::owner(id)?;
+        if !owner.session.is_focused() || owner.session.composing() || owner.native.is_composing() {
+            return None;
+        }
+        let source = owner.native.snapshot().ok()?;
+        let state = owner.session.state();
+        Some(Self {
+            owner: id,
+            revision: source.revision,
+            epoch: source.view_epoch,
+            anchor: state.selection().anchor(),
+            head: state.selection().head(),
+        })
+    }
+
+    fn apply(&self, text: &str) -> bool {
+        if text.is_empty() || Self::capture(self.owner).as_ref() != Some(self) {
+            return false;
+        }
+        super::owner(self.owner).is_some_and(|owner| owner.session.paste_text(text))
+    }
+}
+
+fn clipboard_core(blocks: Vec<Block>) -> Core {
+    let first = blocks[0].id;
+    let mut core = Core::new(Document {
+        blocks,
+        ..Default::default()
+    });
+    core.sel = Selection::caret(Pos::new(first, 0));
+    core
+}
+
+fn html_restates_text(blocks: &[Block], text: &str) -> bool {
+    let [b] = blocks else { return false };
+    matches!(b.kind, BlockKind::Text)
+        && b.children.is_empty()
+        && b.text.text == text.trim()
+        && b.text.spans().all(|(_, m)| {
+            m.link.as_deref().is_none_or(|link| link == text.trim())
+                && Marks {
+                    link: None,
+                    ..m.clone()
+                } == Marks::default()
+        })
+}
+
+fn supported(block: &Block) -> bool {
+    matches!(
+        block.kind,
+        BlockKind::Text
+            | BlockKind::Heading { level: 1..=6, .. }
+            | BlockKind::Bullet
+            | BlockKind::Ordered { .. }
+            | BlockKind::Todo { .. }
+            | BlockKind::Code { .. }
+            | BlockKind::Quote
+            | BlockKind::Divider
+    ) && block.text.spans().all(|(_, m)| {
+        m.inline.is_none() && !m.underline && m.text_color.is_none() && m.bg_color.is_none()
+    }) && block.children.iter().all(supported)
+}

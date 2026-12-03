@@ -358,7 +358,7 @@ pub(super) fn materialize_cell(
             }
             let mut raw = projection.source.clone();
             raw.insert_str(source, &suffix);
-            if let Ok(parsed) = Projection::parse(next.ty().schema(), raw)
+            if let Ok(parsed) = Projection::parse_live(next, raw)
                 && &parsed.doc == next
             {
                 return Ok(Some(((source..source, suffix), parsed)));

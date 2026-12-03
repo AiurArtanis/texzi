@@ -74,6 +74,9 @@ pub struct ViewState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKind {
     Typing,
+    /// Live replacement in a single owner-bound field. A fence, a new field
+    /// session or a change of view ends its Undo group.
+    ObjectField(u64),
     Paste,
     ImeCommit,
     Structural,

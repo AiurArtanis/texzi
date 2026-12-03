@@ -605,6 +605,20 @@
       "priority": "P0"
     },
     {
+      "id": "markdown.autoCjkSpacing",
+      "category": "Markdown",
+      "name": "输入时自动补中西文空格",
+      "description": "在 Markdown 富文本中输入时，自动补上中西文之间的空格。",
+      "type": "boolean",
+      "options": [
+        { "value": false, "label": "关闭" },
+        { "value": true, "label": "开启" }
+      ],
+      "default": false,
+      "apply": "立即生效",
+      "scope": ["user"]
+    },
+    {
       "id": "markdown.fontFamily",
       "category": "Markdown",
       "name": "Markdown正文字体",

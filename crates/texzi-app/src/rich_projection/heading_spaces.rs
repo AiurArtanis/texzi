@@ -124,6 +124,20 @@ impl GeneratedSpaces {
         }
     }
 
+    pub(crate) fn after_block_move(&self, receipt: &texzi_document::Receipt) -> Self {
+        let Some(map) = &receipt.bulk else {
+            return self.clone();
+        };
+        let mut offsets: Vec<_> = self
+            .offsets()
+            .iter()
+            .map(|&offset| map.map_offset(offset, texzi_document::Affinity::After))
+            .collect();
+
+        offsets.sort_unstable();
+        Self((!offsets.is_empty()).then(|| offsets.into()))
+    }
+
     pub(crate) fn after_source_edit(&self, receipt: &texzi_document::Receipt) -> Self {
         let rope = receipt.snapshot.body.source();
         self.remap(

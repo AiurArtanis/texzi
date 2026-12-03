@@ -4030,6 +4030,60 @@
       ]
     },
     {
+      "id": "texzi.markdown.spaceCjk",
+      "name": "整理本文中英文空格",
+      "category": "Markdown",
+      "keywords": ["中英文间距", "中英文空格", "CJK spacing", "SpaceCjk"],
+      "defaultKeys": [],
+      "context": "markdownWysiwygFocus && writable && !imeComposing",
+      "behavior": "整理当前 Markdown 文档正文（含标题和表格）的中英文间距。原样块、代码与链接内部保留，选区跟随原字符。修改一次可撤销。",
+      "markdownBehavior": "仅在可写富文本中显式运行，已符合规则的文档保持原样。",
+      "vsCodeId": null,
+      "vsCodeKeys": [],
+      "verification": "texzi_proposed",
+      "sourceIds": [],
+      "conflictHandling": "默认未绑定，可通过命令面板执行。",
+      "priority": "P1",
+      "defaultStatus": "texzi_proposed",
+      "bindings": []
+    },
+    {
+      "id": "texzi.markdown.moveBlockUp",
+      "name": "上移 Markdown 块",
+      "category": "Markdown",
+      "keywords": ["上移块", "调整段落顺序", "move block up"],
+      "defaultKeys": [],
+      "context": "markdownWysiwygFocus && writable && !imeComposing",
+      "behavior": "将当前块或选择所跨的连续块移动到上一同级块之前，选区跟随，一次可撤销。",
+      "markdownBehavior": "在可保存的富文本结构范围内移动。",
+      "vsCodeId": null,
+      "vsCodeKeys": [],
+      "verification": "texzi_proposed",
+      "sourceIds": [],
+      "conflictHandling": "默认未绑定，可在富文本格式菜单或命令面板执行；编辑器扩选键位保持原行为。",
+      "priority": "P1",
+      "defaultStatus": "texzi_proposed",
+      "bindings": []
+    },
+    {
+      "id": "texzi.markdown.moveBlockDown",
+      "name": "下移 Markdown 块",
+      "category": "Markdown",
+      "keywords": ["下移块", "调整段落顺序", "move block down"],
+      "defaultKeys": [],
+      "context": "markdownWysiwygFocus && writable && !imeComposing",
+      "behavior": "将当前块或选择所跨的连续块移动到下一同级块之后，选区跟随，一次可撤销。",
+      "markdownBehavior": "在可保存的富文本结构范围内移动。",
+      "vsCodeId": null,
+      "vsCodeKeys": [],
+      "verification": "texzi_proposed",
+      "sourceIds": [],
+      "conflictHandling": "默认未绑定，可在富文本格式菜单或命令面板执行；编辑器扩选键位保持原行为。",
+      "priority": "P1",
+      "defaultStatus": "texzi_proposed",
+      "bindings": []
+    },
+    {
       "id": "texzi.markdown.insertLink",
       "name": "插入或编辑链接",
       "category": "Markdown",
@@ -4082,20 +4136,26 @@
     },
     {
       "id": "texzi.markdown.copyMarkdown",
-      "name": "复制Markdown",
+      "name": "复制为 Markdown（未选文字时复制整篇）",
       "category": "Markdown",
-      "defaultKeys": [],
-      "context": "editorFocus && languageMarkdown && nonEmptySelection && !imeComposing",
-      "behavior": "复制选区对应的原始Markdown片段。源码选区直接取源范围；WYSIWYG通过SourceMap取覆盖当前选择的最小连续源范围，包含范围内必要标记；无法可靠映射则禁用并给源码入口。无选区时禁用，全篇可先全选。",
-      "markdownBehavior": "两种Markdown模式可用，只读也可复制，不修改文档或撤销历史。",
+      "keywords": ["复制原文", "复制整篇", "copy as Markdown"],
+      "defaultKeys": ["Ctrl+Shift+M"],
+      "context": "editorFocus && languageMarkdown && !imeComposing",
+      "behavior": "复制当前选择对应的 Markdown，未选文字时复制整篇。纯文本选区取原始范围；富文本选区保留可准确映射的原始标记，无法映射的内容不会写入剪贴板。",
+      "markdownBehavior": "富文本和纯文本 Markdown 均可通过命令面板执行，只读文档也可复制。复制不修改文档和撤销历史。",
       "vsCodeId": null,
       "vsCodeKeys": [],
       "verification": "texzi_proposed",
       "sourceIds": [],
-      "conflictHandling": "默认未绑定；通过上下文菜单、格式按钮或命令面板调用，遵守IME与焦点优先级。",
+      "conflictHandling": "快捷键仅用于富文本正文，普通 Ctrl+C 保持原行为；同一命令也可由富文本格式菜单发现。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": []
+      "bindings": [
+        {
+          "key": "Ctrl+Shift+M",
+          "when": "markdownWysiwygFocus && !imeComposing"
+        }
+      ]
     },
     {
       "id": "texzi.markdown.exitCodeBlock",
@@ -4135,7 +4195,7 @@
       "id": "texzi.markdown.inlineCode",
       "name": "切换行内代码",
       "category": "Markdown",
-      "defaultKeys": [],
+      "defaultKeys": ["Ctrl+Shift+C"],
       "context": "markdownWysiwygFocus && writable && !imeComposing",
       "behavior": "切换选区或后续输入的行内代码格式；根据内容中的反引号选择足够的定界符长度，保留节点外原文。跨不支持的块选择时禁用并解释。",
       "markdownBehavior": "仅在WYSIWYG当前文档上下文执行；内容修改均为一次局部源码事务，可一次撤销。",
@@ -4143,10 +4203,15 @@
       "vsCodeKeys": [],
       "verification": "texzi_proposed",
       "sourceIds": [],
-      "conflictHandling": "默认未绑定；通过上下文菜单、格式按钮或命令面板调用，遵守IME与焦点优先级。",
+      "conflictHandling": "快捷键仅用于可写富文本正文，遵守组字和模态焦点优先级。",
       "priority": "P0",
       "defaultStatus": "texzi_proposed",
-      "bindings": []
+      "bindings": [
+        {
+          "key": "Ctrl+Shift+C",
+          "when": "markdownWysiwygFocus && writable && !imeComposing"
+        }
+      ]
     },
     {
       "id": "texzi.markdown.toggleTask",

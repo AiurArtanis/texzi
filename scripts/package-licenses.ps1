@@ -44,6 +44,13 @@ function Copy-DependencyLicenses {
             name = $package.name; version = $package.version; source = $package.source
             license = $package.license; license_file = $package.license_file; id = $package.id
         }
+        if ($package.name -eq 'fdl_core') {
+            $component['upstream'] = [ordered]@{
+                repository = $package.repository
+                revision = $package.metadata.upstream.revision
+                path = $package.metadata.upstream.path
+            }
+        }
         if ($package.name -eq 'pcre2-sys') {
             $component['bundled'] = @(
                 [ordered]@{name='PCRE2'; version='10.46'; unicode='16.0.0'; license='BSD-3-Clause WITH PCRE2-exception'; license_file='PCRE2-10.46-LICENCE.md'}

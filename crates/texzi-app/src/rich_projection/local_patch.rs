@@ -154,7 +154,7 @@ pub(super) fn text_step(
                     };
                     let mut raw = p.source.clone();
                     raw.replace_range(range.clone(), &replacement);
-                    if let Ok(mut projected) = Projection::parse(next.ty().schema(), raw)
+                    if let Ok(mut projected) = Projection::parse_live(next, raw)
                         && &projected.doc == next
                     {
                         if !generated.is_empty() {
@@ -180,7 +180,7 @@ fn fenced_line_start(
     step: &ReplaceStep,
     text: &str,
 ) -> Option<(SourceEdit, Projection)> {
-    if step.from != step.to || !text.starts_with([' ', '\t']) {
+    if step.from != step.to || !text.starts_with([' ', '\t', '\n']) {
         return None;
     }
     let pos = p.doc.resolve(step.from).ok()?;
@@ -190,15 +190,27 @@ fn fenced_line_start(
     }
     let indent = super::top_level_fence_indent(&p.source, block.source.start);
     let at = p.source_position(step.from)?;
-    let before = p.source.get(block.source.start..at)?;
-    let (_, prefix) = before.rsplit_once('\n')?;
-    if prefix.len() >= indent || !prefix.bytes().all(|b| b == b' ') {
+    if indent == 0 {
         return None;
     }
-    let replacement = " ".repeat(indent - prefix.len()) + text;
+    let replacement = if let Some(whitespace) = text.strip_prefix('\n') {
+        if !whitespace.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+            return None;
+        }
+        // CommonMark consumes up to the opening fence indentation on the
+        // new source line before exposing the code's own indentation.
+        format!("\n{}{whitespace}", " ".repeat(indent))
+    } else {
+        let before = p.source.get(block.source.start..at)?;
+        let (_, prefix) = before.rsplit_once('\n')?;
+        if prefix.len() >= indent || !prefix.bytes().all(|b| b == b' ') {
+            return None;
+        }
+        " ".repeat(indent - prefix.len()) + text
+    };
     let mut raw = p.source.clone();
     raw.insert_str(at, &replacement);
-    let projected = Projection::parse(next.ty().schema(), raw).ok()?;
+    let projected = Projection::parse_live(next, raw).ok()?;
     (&projected.doc == next).then_some(((at..at, replacement), projected))
 }
 
@@ -337,7 +349,7 @@ pub(super) fn cross_mark_text(
                 for (range, text) in edits.iter().rev() {
                     candidate.replace_range(range.clone(), text);
                 }
-                if let Ok(projected) = Projection::parse(next.ty().schema(), candidate)
+                if let Ok(projected) = Projection::parse_live(next, candidate)
                     && &projected.doc == next
                 {
                     return Ok(Some((edits, projected)));
@@ -362,7 +374,7 @@ fn verified(
     raw.replace_range(range.clone(), &text);
     // Reference labels depend on definitions outside this block. Retain that
     // import context and verify every block, not just the edited child.
-    let projected = Projection::parse(verify.next.ty().schema(), raw).ok()?;
+    let projected = Projection::parse_live(verify.next, raw).ok()?;
     (&projected.doc == verify.next).then_some((range, text))
 }
 
@@ -768,6 +780,7 @@ fn format(
         "bold" => &["**", "__"],
         "italic" => &["*", "_"],
         "strike" => &["~~"],
+        "underline" => &["<u>"],
         "code" => &["`"],
         _ => return None,
     };
@@ -777,6 +790,11 @@ fn format(
                 continue;
             }
             for &delimiter in delimiters {
+                let close = if delimiter == "<u>" {
+                    "</u>"
+                } else {
+                    delimiter
+                };
                 if add {
                     let text = if mark.ty.name() == "code" {
                         let visible: String = old
@@ -797,19 +815,19 @@ fn format(
                             if pad { " " } else { "" }
                         )
                     } else {
-                        format!("{delimiter}{}{delimiter}", source.get(a..z)?)
+                        format!("{delimiter}{}{close}", source.get(a..z)?)
                     };
                     if let Some(edit) = verified(verify, block, a..z, text) {
                         return Some(edit);
                     }
                 } else if a >= delimiter.len()
                     && source.get(a - delimiter.len()..a) == Some(delimiter)
-                    && source.get(z..z + delimiter.len()) == Some(delimiter)
+                    && source.get(z..z + close.len()) == Some(close)
                 {
                     if let Some(edit) = verified(
                         verify,
                         block,
-                        a - delimiter.len()..z + delimiter.len(),
+                        a - delimiter.len()..z + close.len(),
                         source.get(a..z)?.into(),
                     ) {
                         return Some(edit);
@@ -817,15 +835,15 @@ fn format(
                 } else if !add && mark.ty.name() != "code" {
                     let left = a >= delimiter.len()
                         && source.get(a - delimiter.len()..a) == Some(delimiter);
-                    let right = source.get(z..z + delimiter.len()) == Some(delimiter);
+                    let right = source.get(z..z + close.len()) == Some(close);
                     let range = if left { a - delimiter.len() } else { a }..if right {
-                        z + delimiter.len()
+                        z + close.len()
                     } else {
                         z
                     };
                     let text = format!(
                         "{}{}{}",
-                        if left { "" } else { delimiter },
+                        if left { "" } else { close },
                         source.get(a..z)?,
                         if right { "" } else { delimiter }
                     );

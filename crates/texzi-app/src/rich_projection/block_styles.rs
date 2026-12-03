@@ -1,6 +1,6 @@
 //! Style-only rewrites keep inline spelling and newline provenance outside
 //! the actual Markdown delimiters. A complete reparse validates every plan.
-use super::Projection;
+use super::{Block, Projection};
 use nsh_base::rich_editor::model::Node;
 use std::ops::Range;
 
@@ -10,16 +10,58 @@ pub(super) fn edits(p: &Projection, next: &Node) -> Result<Option<Edits>, String
     if p.doc.child_count() != next.child_count() {
         return Ok(None);
     }
-    let changed: Vec<_> = (0..p.doc.child_count())
-        .filter(|&i| p.doc.child(i) != next.child(i))
-        .collect();
-    if changed.len() != 1 {
+    let mut plan = Vec::new();
+    let mut previous_changed = false;
+    for (index, block) in p.blocks.iter().enumerate() {
+        let new = next.child(index);
+        let changed = &block.node != new;
+        if changed {
+            let Some(mut edits) = syntax_edits(&p.source, block, new)? else {
+                return Ok(None);
+            };
+            plan.append(&mut edits);
+        }
+        // Adjacent headings need no blank line in Markdown. After conversion
+        // two plain paragraphs would join unless we insert one separator.
+        if index > 0
+            && (changed || previous_changed)
+            && new.ty().name() == "paragraph"
+            && next.child(index - 1).ty().name() == "paragraph"
+        {
+            let gap_start = p.blocks[index - 1].source.end;
+            let gap = &p.source[gap_start..block.source.start];
+            if let Some((before, after)) = gap.split_once('\n')
+                && [before, after]
+                    .into_iter()
+                    .all(|s| s.trim_matches([' ', '\t']).is_empty())
+            {
+                let at = gap_start + before.len();
+                plan.push((at..at, "\n".into()));
+            }
+        }
+        previous_changed = changed;
+    }
+    if plan.is_empty() {
         return Ok(None);
     }
-    let index = changed[0];
-    let block = &p.blocks[index];
+    plan.retain(|(range, text)| p.source.get(range.clone()) != Some(text.as_str()));
+    plan.sort_by_key(|(range, _)| (range.start, range.end));
+    let mut candidate = String::with_capacity(p.source.len());
+    let mut last = 0;
+    for (range, text) in &plan {
+        candidate.push_str(&p.source[last..range.start]);
+        candidate.push_str(text);
+        last = range.end;
+    }
+    candidate.push_str(&p.source[last..]);
+    if !Projection::parse_live(next, candidate).is_ok_and(|parsed| &parsed.doc == next) {
+        return Err("该段落样式暂不能保真往返，原文未变；可使用源码编辑".into());
+    }
+    Ok(Some(plan))
+}
+
+fn syntax_edits(source: &str, block: &Block, new: &Node) -> Result<Option<Edits>, String> {
     let old = &block.node;
-    let new = next.child(index);
     let (a, z) = (old.ty().name(), new.ty().name());
     if block.opaque
         || !matches!(a, "paragraph" | "heading")
@@ -38,7 +80,7 @@ pub(super) fn edits(p: &Projection, next: &Node) -> Result<Option<Edits>, String
     } else {
         0
     };
-    let raw = &p.source[block.source.clone()];
+    let raw = &source[block.source.clone()];
     let indent = raw.bytes().take_while(|b| *b == b' ').count();
     if indent > 3 {
         return Err("该块缩进不能可靠转换段落样式，原文未变".into());
@@ -119,14 +161,91 @@ pub(super) fn edits(p: &Projection, next: &Node) -> Result<Option<Edits>, String
             }
         }
     }
-    plan.retain(|(range, text)| p.source.get(range.clone()) != Some(text.as_str()));
-    plan.sort_by_key(|(range, _)| (range.start, range.end));
-    let mut candidate = p.source.clone();
-    for (range, text) in plan.iter().rev() {
-        candidate.replace_range(range.clone(), text);
-    }
-    if !Projection::parse(next.ty().schema(), candidate).is_ok_and(|parsed| &parsed.doc == next) {
-        return Err("该段落样式暂不能保真往返，原文未变；可使用源码编辑".into());
-    }
     Ok(Some(plan))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use crate::quiet_input_tests::run_case;
+    use serde_json::json;
+
+    #[test]
+    fn mixed_setext_atx_and_paragraph_selection_changes_only_heading_syntax() {
+        let source = "‹A &amp; B\n\nC\n===\n\n## D› ###\n\n[keep]: <u> 'k'\n";
+        for n in 1..=6 {
+            let hashes = "#".repeat(n);
+            let middle = match n {
+                1 => "C\n===".into(),
+                2 => "C\n---".into(),
+                _ => format!("{hashes} C"),
+            };
+            let expected =
+                format!("{hashes} A &amp; B\n\n{middle}\n\n{hashes} D ###\n\n[keep]: <u> 'k'\n");
+            let req = json!({"id":format!("turn-mixed-h{n}"), "source":source, "bom":true,
+                "steps":[{"key":format!("ctrl+alt+{n}"),"selection":[1,12],"ownUndo":true}],
+                "final":expected});
+            for eol in ["\n", "\r\n"] {
+                run_case(&req, eol);
+            }
+        }
+    }
+    #[test]
+    fn all_headings_toggle_back_to_three_paragraphs_and_keep_selection() {
+        let case = json!({"id":"turn-all-back","source":"## ‹A\nB\n---\n## C›\n\nEND",
+            "steps":[{"key":"ctrl+alt+2","ownUndo":true,"selection":[1,8]}],
+            "final":"A\n\nB\n\nC\n\nEND"});
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
+        }
+    }
+    #[test]
+    fn paragraph_shortcut_preserves_existing_paragraph_and_setext_neighbors() {
+        let case = json!({"id":"turn-paragraph","source":"P‹A\n\nB\n===\n\n### C› ###\n\nEND",
+            "steps":[{"key":"ctrl+alt+0","ownUndo":true,"selection":[2,9]}],
+            "final":"PA\n\nB\n\nC\n\nEND"});
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
+        }
+    }
+    #[test]
+    fn mixed_selection_first_sets_all_then_next_press_toggles_all_off() {
+        use quiet_core::{
+            editor::core::Core,
+            model::{Block as QuietBlock, BlockKind, Document, RichText},
+        };
+        let heading = BlockKind::Heading {
+            level: 2,
+            seq_auto: false,
+        };
+        let blocks = vec![
+            QuietBlock::new(heading.clone(), RichText::plain("A")),
+            QuietBlock::new(BlockKind::Text, RichText::plain("B")),
+        ];
+        let ids: Vec<_> = blocks.iter().map(|b| b.id).collect();
+        let mut quiet = Core::new(Document {
+            blocks,
+            ..Default::default()
+        });
+        quiet.toggle_turn_into(&ids, heading.clone());
+        assert!(ids.iter().all(|id| quiet.kind_of(*id) == Some(&heading)));
+        quiet.toggle_turn_into(&ids, heading);
+        assert!(
+            ids.iter()
+                .all(|id| quiet.kind_of(*id) == Some(&BlockKind::Text))
+        );
+        let case = json!({"id":"turn-repeat","source":"## ‹A\n\nB›\n\nEND",
+            "steps":[{"key":"ctrl+alt+2","ownUndo":true,"save":true,"selection":[1,5]},
+                     {"key":"ctrl+alt+2","ownUndo":true,"selection":[1,5]}],
+            "final":"A\n\nB\n\nEND"});
+        run_case(&case, "\r\n");
+    }
+    #[test]
+    fn composing_heading_key_leaves_source_and_history_intact() {
+        let case = json!({"id":"turn-composing","source":"A‹a\n\nB›",
+            "steps":[{"composing":true,"value":"ni","unpublished":true},
+                     {"key":"ctrl+alt+2","unpublished":true},
+                     {"composing":false,"value":"","unpublished":true}],
+            "final":"Aa\n\nB"});
+        run_case(&case, "\r\n");
+    }
 }

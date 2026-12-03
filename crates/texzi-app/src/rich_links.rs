@@ -29,7 +29,23 @@ pub(crate) struct LinkTarget {
     pub missing_protocol: bool,
 }
 
+pub(crate) enum LinkAddress<'a> {
+    Web(&'a str),
+    Pdf(Cow<'a, str>),
+}
+
 impl LinkTarget {
+    pub(crate) fn address(&self) -> Result<LinkAddress<'_>, OpenError> {
+        if self.label.is_some()
+            && !self.missing_protocol
+            && scheme_len(&self.href).is_none()
+            && let Some(path) = crate::rich_projection::markdown_wiki::markdown_pdf_path(&self.href)
+        {
+            return Ok(LinkAddress::Pdf(path));
+        }
+        self.validated_url().map(LinkAddress::Web)
+    }
+
     pub(crate) fn validated_url(&self) -> Result<&str, OpenError> {
         if self.missing_protocol {
             return Err(OpenError::MissingProtocol);

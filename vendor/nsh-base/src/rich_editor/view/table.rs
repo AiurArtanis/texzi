@@ -25,7 +25,7 @@ use crate::{
         state::{Selection, TextSelection},
         tables::{
             Axis, CellSelection, TableMap, TableRole, cell_around, column_widths,
-            commands::{move_table_column, move_table_row, set_column_width, set_row_height},
+            commands::{move_table_grip, set_column_width, set_row_height},
             find_table, is_cell, next_cell, selection_cell, table_role,
         },
     },
@@ -104,6 +104,8 @@ pub(crate) enum TableDrag {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TableGesture {
     pub(crate) drag: TableDrag,
+    /// Original cell rectangle and document generation for a reorder gesture.
+    grip_owner: Option<(u64, usize, usize)>,
     /// The press in the content less the press in the root.
     pub(crate) shift: Point<Points>,
     /// The scroll offset at the press.
@@ -617,18 +619,24 @@ fn contains(b: &Bounds<Points>, p: Point<Points>) -> bool {
 
 /// The cells of column `col` (row `row`) of the table at `table`, as a
 /// column (row) selection.
-fn line_selection(doc: &Node, table: usize, axis: Axis, index: usize) -> Option<Selection> {
+fn line_selection(
+    doc: &Node,
+    table: usize,
+    axis: Axis,
+    anchor: usize,
+    head: usize,
+) -> Option<Selection> {
     let node = doc.node_at(table)?;
     let map = TableMap::get(&node);
     let start = table + 1;
     let (first, last) = match axis {
         Axis::Horizontal => (
-            map.map.get(index)?,
-            map.map.get((map.height - 1) * map.width + index)?,
+            map.map.get(anchor)?,
+            map.map.get((map.height - 1) * map.width + head)?,
         ),
         Axis::Vertical => (
-            map.map.get(index * map.width)?,
-            map.map.get(index * map.width + map.width - 1)?,
+            map.map.get(anchor * map.width)?,
+            map.map.get(head * map.width + map.width - 1)?,
         ),
     };
     let (a, b) = (
@@ -850,27 +858,58 @@ impl Rv {
     /// A press starting table gesture `drag`: a grip selects its column or
     /// row at once; the rest happens as it drags (desktops: a finger's
     /// press is a tap).
-    pub(crate) fn start_table_drag(&self, drag: TableDrag, at: Point<Points>, page: Point<Points>) {
-        let doc = self.session.state().doc().clone();
-        let selection = match drag {
-            TableDrag::MoveCol { table, from, .. } => {
-                line_selection(&doc, table, Axis::Horizontal, from)
-            }
-            TableDrag::MoveRow { table, from, .. } => {
-                line_selection(&doc, table, Axis::Vertical, from)
-            }
+    pub(crate) fn start_table_drag(
+        &self,
+        drag: TableDrag,
+        at: Point<Points>,
+        page: Point<Points>,
+        extend: bool,
+    ) {
+        let state = self.session.state();
+        let grip = match drag {
+            TableDrag::MoveCol { table, from, .. } => Some((table, from, Axis::Horizontal)),
+            TableDrag::MoveRow { table, from, .. } => Some((table, from, Axis::Vertical)),
             _ => None,
         };
-        if let Some(selection) = selection {
-            self.set_pointer_selection(selection, false);
+        if let Some((table, line, axis)) = grip {
+            let active = state
+                .selection()
+                .as_custom::<CellSelection>()
+                .and_then(|s| s.grip_lines(table, axis));
+            if extend
+                || !active
+                    .as_ref()
+                    .is_some_and(|(_, span)| span.contains(&line))
+            {
+                let anchor = active.filter(|_| extend).map_or(line, |(anchor, _)| anchor);
+                if let Some(selection) = line_selection(state.doc(), table, axis, anchor, line) {
+                    self.set_pointer_selection(selection, false);
+                }
+            }
+            // Shift-click extends a selection without picking it up.
+            if extend {
+                return;
+            }
         }
         if is_desktop() {
+            let grip_owner = grip.and_then(|_| self.grip_owner());
             *self.table_gesture.borrow_mut() = Some(TableGesture {
                 drag,
+                grip_owner,
                 shift: Point::new(at.x - page.x, at.y - page.y),
                 scroll: self.scroll_y.get_untracked(),
             });
         }
+    }
+
+    fn grip_owner(&self) -> Option<(u64, usize, usize)> {
+        let state = self.session.state();
+        let cells = state.selection().as_custom::<CellSelection>()?;
+        Some((
+            self.doc_rev.get_untracked(),
+            cells.anchor_cell().pos,
+            cells.head_cell().pos,
+        ))
     }
 
     /// Whether a table gesture is under way.
@@ -976,7 +1015,12 @@ impl Rv {
         let Some(gesture) = gesture else {
             return;
         };
-        if !self.editable() {
+        if !self.editable()
+            || (matches!(
+                gesture.drag,
+                TableDrag::MoveCol { .. } | TableDrag::MoveRow { .. }
+            ) && (gesture.grip_owner.is_none() || gesture.grip_owner != self.grip_owner()))
+        {
             return;
         }
         let command: Option<BoxCommand> = match (gesture.drag, preview) {
@@ -1000,7 +1044,7 @@ impl Rv {
                     ..
                 },
                 _,
-            ) if to != from => Some(move_table_column(Some(table), from, to, true)),
+            ) if to != from => Some(move_table_grip(table, from, to, Axis::Horizontal)),
             (
                 TableDrag::MoveRow {
                     table,
@@ -1009,7 +1053,7 @@ impl Rv {
                     ..
                 },
                 _,
-            ) if to != from => Some(move_table_row(Some(table), from, to, true)),
+            ) if to != from => Some(move_table_grip(table, from, to, Axis::Vertical)),
             _ => None,
         };
         if let Some(command) = command {

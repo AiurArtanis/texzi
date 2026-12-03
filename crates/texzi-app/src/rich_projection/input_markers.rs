@@ -3,6 +3,162 @@ use super::{Projection, SourceEdit};
 use nsh_base::rich_editor::model::Node;
 
 impl Projection {
+    pub(crate) fn empty_exit(&self, next: &Node, index: usize) -> Option<(Vec<SourceEdit>, Self)> {
+        let block = self.blocks.get(index)?;
+        let before = &block.node;
+        if block.opaque
+            || self.doc.child_count() != next.child_count()
+            || next.child(index).ty().name() != "paragraph"
+            || next.child(index).content().size() != 0
+        {
+            return None;
+        }
+        let raw = self.source.get(block.source.clone())?;
+        match before.ty().name() {
+            "codeBlock" if before.content().size() == 0 => {
+                let lines: Vec<_> = raw.lines().collect();
+                if lines.len() < 2 || !super::fenced_input::is_pair(lines[0], lines.last()?) {
+                    return None;
+                }
+            }
+            "bulletList" | "orderedList" | "taskList" if before.child_count() == 1 => {
+                let item = before.child(0);
+                if item.child_count() != 1 || item.child(0).content().size() != 0 {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        // mdast may end a marker span before trailing ASCII layout spaces.
+        // Leave every separator and both neighboring authored blocks in place.
+        let rest = self.source.get(block.source.end..)?;
+        let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+        if !rest[spaces..].is_empty() && !rest[spaces..].starts_with('\n') {
+            return None;
+        }
+        let range = block.source.start..block.source.end + spaces;
+        for replacement in ["", "\n", "\n\n"] {
+            let mut source = self.source.clone();
+            source.replace_range(range.clone(), replacement);
+            let Ok(p) = Self::parse_live(next, source) else {
+                continue;
+            };
+            if &p.doc == next {
+                return Some((vec![(range, replacement.into())], p));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn rule_edits(
+        &self,
+        next: &Node,
+        meta: &serde_json::Value,
+        inserted: bool,
+    ) -> Option<(Vec<SourceEdit>, Self)> {
+        let Some(delims) = meta.get("quietDelimiter") else {
+            if let Some(joined) = self.continued_marker(next, meta, inserted) {
+                return Some(joined);
+            }
+            return self.input_marker_edits(next);
+        };
+        let point = |v: &serde_json::Value| usize::try_from(v.as_u64()?).ok();
+        let marker = delims.get(3)?.as_str()?;
+        let from = point(meta.get("from")?)?;
+        let close_end = from.checked_add(usize::from(inserted))?;
+        let left = self.source_position(point(delims.get(0)?)?)?
+            ..self.source_position(point(delims.get(1)?)?)?;
+        let right =
+            self.source_position(point(delims.get(2)?)?)?..self.source_position(close_end)?;
+        if left.end > right.start {
+            return None;
+        }
+        let exact = |raw: &str, expected: &str| {
+            let mut rest = raw;
+            for ch in expected.chars() {
+                let Some(tail) = rest.strip_prefix('\\').unwrap_or(rest).strip_prefix(ch) else {
+                    return false;
+                };
+                rest = tail;
+            }
+            rest.is_empty()
+        };
+        let before = if inserted {
+            marker
+        } else {
+            marker.get(..marker.len().checked_sub(1)?)?
+        };
+        if !exact(self.source.get(left.clone())?, marker)
+            || !exact(self.source.get(right.clone())?, before)
+        {
+            return None;
+        }
+        let (opening, closing) = if marker == "~" {
+            ("<u>", "</u>")
+        } else {
+            (marker, marker)
+        };
+        let mut edits = vec![(left, opening.to_owned()), (right, closing.to_owned())];
+        edits.retain(|(range, s)| self.source.get(range.clone()) != Some(s));
+        let mut raw = self.source.clone();
+        for (r, s) in edits.iter().rev() {
+            raw.replace_range(r.clone(), s);
+        }
+        let projection = Self::parse_live(next, raw).ok()?;
+        (&projection.doc == next).then_some((edits, projection))
+    }
+
+    fn continued_marker(
+        &self,
+        next: &Node,
+        meta: &serde_json::Value,
+        inserted: bool,
+    ) -> Option<(Vec<SourceEdit>, Self)> {
+        if self.blocks.len() != next.child_count() + 1 {
+            return None;
+        }
+        let from = usize::try_from(meta.get("from")?.as_u64()?).ok()?;
+        let at = self.doc.resolve(from).ok()?;
+        let i = at.index(0);
+        let old = self.blocks.get(i.checked_sub(1)?)?;
+        let new = next.maybe_child(i - 1)?;
+        if old.node.ty().name() != "orderedList"
+            || new.ty() != old.node.ty()
+            || new.child_count() != old.node.child_count() + 1
+            || at.depth != 1
+            || at.parent().ty().name() != "paragraph"
+        {
+            return None;
+        }
+        let prefix = at
+            .parent()
+            .content()
+            .text_between(0, at.parent_offset, None, None);
+        let digits = prefix.strip_suffix(['.', '。'])?;
+        if digits.is_empty() || digits.len() > 9 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let block = self.blocks.get(i)?;
+        if block.opaque {
+            return None;
+        }
+        let target = self.source_position(from + usize::from(inserted))?;
+        let range = block.source.start..target;
+        let mut spelling = self.source.get(range.clone())?;
+        spelling = spelling.strip_prefix(digits)?;
+        spelling = spelling.strip_prefix('\\').unwrap_or(spelling);
+        let sep = prefix.chars().last()?;
+        spelling = spelling.strip_prefix(sep)?;
+        if !matches!(spelling, "" | " " | "&#32;") {
+            return None;
+        }
+        let replacement = format!("{digits}. ");
+        let mut source = self.source.clone();
+        source.replace_range(range.clone(), &replacement);
+        let p = Self::parse_live(next, source).ok()?;
+        (&p.doc == next).then_some((vec![(range, replacement)], p))
+    }
+
     pub(crate) fn input_marker_edits(&self, next: &Node) -> Option<(Vec<SourceEdit>, Self)> {
         if self.blocks.len() != next.child_count() {
             return None;
@@ -49,7 +205,25 @@ impl Projection {
                 }
                 "#".repeat(level)
             }
-            "blockquote" => ">".to_owned(),
+            "orderedList" => {
+                let length = visible.find(['.', '。'])?;
+                let digits = visible.get(..length)?;
+                let number: u64 = digits.parse().ok()?;
+                if digits.len() > 9 || target.attrs().get("start")?.as_u64()? != number {
+                    return None;
+                }
+                let separator = visible[length..].chars().next()?;
+                format!("{digits}{separator}")
+            }
+            "blockquote" => visible
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '>' | '|' | '》'))?
+                .to_string(),
+            "taskList" if leader == 0 => ["[ ]", "[]", "【】"]
+                .into_iter()
+                .find(|s| visible.starts_with(s))?
+                .to_owned(),
             "taskList" if leader > 0 => ["[ ]", "[x]", "[X]"]
                 .into_iter()
                 .find(|s| visible.starts_with(s))?
@@ -107,7 +281,13 @@ impl Projection {
                     ]
                 }
             } else {
-                vec![(prefix, format!("{marker} "))]
+                let spelling = match kind {
+                    "taskList" if leader == 0 => "- [ ] ".into(),
+                    "blockquote" => "> ".into(),
+                    "orderedList" => format!("{}. ", marker.trim_end_matches(['.', '。'])),
+                    _ => format!("{marker} "),
+                };
+                vec![(prefix, spelling)]
             };
             edits
                 .retain(|(range, replacement)| self.source.get(range.clone()) != Some(replacement));
@@ -115,7 +295,7 @@ impl Projection {
             for (range, replacement) in edits.iter().rev() {
                 candidate.replace_range(range.clone(), replacement);
             }
-            if let Ok(projected) = Self::parse(next.ty().schema(), candidate)
+            if let Ok(projected) = Self::parse_live(next, candidate)
                 && &projected.doc == next
             {
                 return Some((edits, projected));

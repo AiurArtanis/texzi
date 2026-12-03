@@ -1,0 +1,194 @@
+use serde_json::json;
+
+fn replay(case: serde_json::Value) {
+    for eol in ["\n", "\r\n"] {
+        crate::quiet_input_tests::run_case(&case, eol);
+    }
+}
+
+#[test]
+fn indented_code_enter_preserves_fence_spelling() {
+    replay(
+        json!({"id":"Q-CODE-INDENT","source":"~~~RuSt   meta\n\t  中|邻\n~~~~  \n\nEND\n",
+        "steps":[{"key":"enter","path":"doc/codeBlock","textContent":"\t  中\n\t  邻","ownUndo":true}],
+        "final":"~~~RuSt   meta\n\t  中\n\t  邻\n~~~~  \n\nEND\n"}),
+    );
+    replay(
+        json!({"id":"Q-CODE-FENCE-INDENT","source":"  ~~~JSON   QA-Info\n    be|ta\n  ~~~~\n\nQA-tail",
+        "steps":[{"key":"enter","textContent":"  be\n  ta","ownUndo":true}],
+        "final":"  ~~~JSON   QA-Info\n    be\n    ta\n  ~~~~\n\nQA-tail"}),
+    );
+}
+
+#[test]
+fn cjk_ordered_punctuation_sets_actual_start() {
+    replay(
+        json!({"id":"Q-CJK-ORDER","source":"|\n\nEND\n","steps":[{"text":"3"},{"text":"。"},{"text":" ","path":"doc/orderedList/listItem/paragraph","ruleText":"3。 "},{"text":"项"}],"final":"3. 项\n\nEND\n"}),
+    );
+}
+
+#[test]
+fn grapheme_delete_preserves_neighbors() {
+    replay(
+        json!({"id":"Q-GRAPHEME","source":"中👩‍💻|e\u{0301}邻\n\nEND\n","steps":[{"key":"backspace"},{"key":"delete"}],"final":"中邻\n\nEND\n"}),
+    );
+}
+
+#[test]
+fn navigation_and_selection_reach_real_source_offsets() {
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("navigation_cases.json")).unwrap();
+    for case in cases {
+        replay(case);
+    }
+}
+
+#[test]
+fn nested_lists_preserve_authored_markers_and_have_one_history_step() {
+    for (id, source, key, expected) in [
+        (
+            "bullet-indent",
+            "+ one\n+ tw|o\n",
+            "tab",
+            "+ one\n  + two\n",
+        ),
+        (
+            "ordered-indent",
+            "1. one\n2. tw|o\n",
+            "tab",
+            "1. one\n   1. two\n",
+        ),
+        (
+            "task-outdent",
+            "* [x] first\n  * [ ] sec|ond\n",
+            "shift+tab",
+            "* [x] first\n* [ ] second\n",
+        ),
+        (
+            "bullet-split",
+            "+ fir|st\n+ two\n",
+            "enter",
+            "+ fir\n+ st\n+ two\n",
+        ),
+    ] {
+        replay(
+            json!({"id":id,"source":source,"steps":[{"key":key,"ownUndo":true}],"final":expected}),
+        );
+    }
+}
+
+#[test]
+fn inline_bold_keeps_author_entity_and_adjacent_link() {
+    replay(
+        json!({"id":"Q-INLINE-BOLD","source":"A \\*\\*猫 &amp; 犬\\*| [原](u '标题')\n\nEND\n",
+        "steps":[{"text":"*","textContent":"A 猫 & 犬 原"}],"final":"A **猫 &amp; 犬** [原](u '标题')\n\nEND\n"}),
+    );
+}
+
+#[test]
+fn space_after_bare_address_preserves_entity_and_address_spelling() {
+    replay(
+        json!({"id":"Q-BARE-ENTITY","source":"A &amp;amp; https://example.com| next",
+        "steps":[{"text":" ","ownUndo":true}],"final":"A &amp;amp; https://example.com  next"}),
+    );
+    let p = crate::rich_projection::Projection::parse(
+        crate::rich_projection::manager().schema(),
+        "A &amp;amp; https://example.com  next".into(),
+    )
+    .unwrap();
+    let at = p.rich_position(p.source.find("example").unwrap()).unwrap();
+    let link = crate::rich_links::target_at(&p.doc, at).unwrap();
+    assert_eq!(link.validated_url().unwrap(), "https://example.com");
+    assert!(link.label.is_none());
+}
+
+#[test]
+fn continued_order_joins_the_real_previous_list() {
+    replay(
+        json!({"id":"Q-CONTINUED-ORDER","source":"1. old\n\n2.|next","steps":[
+        {"text":" ","path":"doc/orderedList/listItem/paragraph","ruleText":"2. next"}],
+        "final":"1. old\n\n2. next"}),
+    );
+    replay(
+        json!({"id":"Q-CONTINUED-ORDER-RESUME","source":"1. old\n\n2.|next",
+        "steps":[{"text":" "},{"undo":true,"path":"doc/paragraph","offset":3,"textContent":"2. next"},
+                 {"text":"Q","textContent":"2. Qnext"}],
+        "final":"1. old\n\n2.&#32;Qnext"}),
+    );
+}
+
+#[test]
+fn underline_has_reopenable_mark_and_an_exact_local_source_span() {
+    replay(
+        json!({"id":"Q-UNDERLINE-KEY","source":"A ‹猫 &amp; 犬› [原](dest 'title')",
+        "steps":[{"key":"ctrl+u","ownUndo":true}],
+        "final":"A <u>猫 &amp; 犬</u> [原](dest 'title')"}),
+    );
+    replay(
+        json!({"id":"Q-UNDERLINE-TYPE","source":"A \\~猫 &amp; 犬| 末",
+        "steps":[{"text":"~","textContent":"A 猫 & 犬 末"}],
+        "final":"A <u>猫 &amp; 犬</u> 末"}),
+    );
+    replay(
+        json!({"id":"Q-UNDERLINE-OFF","source":"A <u>‹猫 &amp; 犬›</u> 末",
+        "steps":[{"key":"ctrl+u","ownUndo":true}],"final":"A 猫 &amp; 犬 末"}),
+    );
+}
+
+#[test]
+fn underline_leaves_code_escapes_and_other_html_owned_by_the_author() {
+    use crate::rich_projection::{Projection, manager};
+    let m = manager();
+    for raw in [
+        "A <u>不闭",
+        "A <u></u> 邻",
+        "A <u>中</u> <x>原</x>",
+        "A <u class='a'>中</u>",
+    ] {
+        let p = Projection::parse(m.schema(), raw.into()).unwrap();
+        assert!(p.blocks[0].opaque, "{raw}");
+        assert_eq!(p.blocks[0].node.text_content(), raw);
+    }
+    let p = Projection::parse(m.schema(), r"A \<u> ~ `<u>` <u>**甲**</u>".into()).unwrap();
+    let block = &p.blocks[0];
+    assert!(!block.opaque);
+    let node = block.node.last_child().unwrap();
+    assert_eq!(node.text(), Some("甲"));
+    assert!(node.marks().iter().any(|m| m.ty.name() == "underline"));
+    assert!(node.marks().iter().any(|m| m.ty.name() == "bold"));
+}
+
+#[test]
+fn toggle_tasks_respects_selected_items_and_preserves_source_spelling() {
+    for (id, source, expected) in [
+        (
+            "task-single",
+            "* [X] au|teur &amp; fin\n\nEND",
+            "* [ ] auteur &amp; fin\n\nEND",
+        ),
+        (
+            "task-range",
+            "- [X] ‹un\n- [ ] deux›\n- [X] trois",
+            "- [ ] un\n- [x] deux\n- [X] trois",
+        ),
+        (
+            "task-nested",
+            "* [ ] p‹arent\n  * [X] ch›ild\n* [ ] next",
+            "* [x] parent\n  * [X] child\n* [ ] next",
+        ),
+        (
+            "task-nested-caret",
+            "* [ ] parent\n  * [X] ch|ild",
+            "* [ ] parent\n  * [ ] child",
+        ),
+        (
+            "task-multi-list",
+            "* [ ] ‹aa\n\n---\n\n+ [X] bb›",
+            "* [x] aa\n\n---\n\n+ [ ] bb",
+        ),
+    ] {
+        replay(
+            json!({"id":id,"source":source,"steps":[{"key":"ctrl+enter","ownUndo":true}],"final":expected}),
+        );
+    }
+}

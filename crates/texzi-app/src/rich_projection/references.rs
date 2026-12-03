@@ -91,6 +91,16 @@ pub(super) fn import_with_source_edits(
     }
     let p = node.position()?;
     walk(node, source, definitions, &mut edits)?;
+    // A definition's displayed label is literal paragraph content. Shield
+    // only its opening bracket in the disposable importer input.
+    if let mdast::Node::Paragraph(p) = node
+        && let Some(mdast::Node::Text(text)) = p.children.first()
+        && quiet_core::paste::footnote_def(&text.value).is_some()
+        && source.as_bytes().get(p.position.as_ref()?.start.offset) == Some(&b'[')
+    {
+        let at = p.position.as_ref()?.start.offset;
+        edits.push((at..at, "\\".into()));
+    }
     // mdast starts a fenced code span at the marker. The original opening
     // indentation still controls how much of each body line Markdown strips.
     let mut start = p.start.offset;

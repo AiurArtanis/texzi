@@ -1,3 +1,4 @@
+pub use crate::bulk::reorder::SourceSwap;
 use crate::{
     ActiveSaveState, BaselineKind, BaselineState, FileAttention, GlobalMetadata, HistoryGroupId,
     HistoryObservation, MergeObservation, SaveObservation, SaveResult, SaveTerminal, Unimplemented,
@@ -88,6 +89,7 @@ impl Receipt {
 #[derive(Clone)]
 struct Entry {
     group: HistoryGroupId,
+    selection_view: Option<ViewId>,
     selection_before: Option<SelectionSet>,
     selection_after: Option<SelectionSet>,
     before: HistoryRoot,
@@ -1057,6 +1059,81 @@ impl Store {
             context,
         )
     }
+    /// Transpose two original source spans around their unchanged separator.
+    /// A structural rich edit retains original bytes and directional selections.
+    pub fn swap_source_blocks(
+        &mut self,
+        id: ViewId,
+        revision: Revision,
+        epoch: u64,
+        moving: Range<usize>,
+        neighbor: Range<usize>,
+    ) -> Result<Receipt, Error> {
+        self.move_source_block(
+            id,
+            revision,
+            epoch,
+            SourceSwap::reindent(moving, neighbor, &[], 0)?,
+        )
+    }
+    pub fn move_source_block(
+        &mut self,
+        id: ViewId,
+        revision: Revision,
+        epoch: u64,
+        swap: SourceSwap,
+    ) -> Result<Receipt, Error> {
+        let doc = self.view(id)?.doc;
+        self.observed_write(doc, |store| {
+            let view = store.view(id)?;
+            let s = store.snapshot(doc)?;
+            if view.epoch != epoch {
+                return Err(Error::StaleView);
+            }
+            if s.revision != revision {
+                return Err(Error::StaleRevision);
+            }
+            if view.mode != crate::ModeTag::Rich {
+                return Err(Error::InvalidView);
+            }
+            let mut selection = view.selection.clone();
+            let next_revision = Revision(revision.0.checked_add(1).ok_or(Error::CounterExhausted)?);
+            for pair in &mut selection.selections {
+                for point in [&mut pair.anchor, &mut pair.head] {
+                    let offset = point.position.offset;
+                    point.position.offset = swap
+                        .selected_offset(offset)
+                        .ok_or(Error::InvalidSelection)?;
+                    point.position.revision = next_revision;
+                }
+            }
+            let prepared = swap.prepare(s.clone())?;
+            let Some(change) = prepared.change else {
+                return Ok(Receipt {
+                    history_group: None,
+                    previous: revision,
+                    previous_body: s.body.clone(),
+                    snapshot: s,
+                    forward: vec![],
+                    inverse: vec![],
+                    bulk: None,
+                    changed: false,
+                });
+            };
+            store.commit_with_selection(
+                s,
+                CommitData {
+                    body: change.body,
+                    forward: vec![],
+                    inverse: vec![],
+                    charge: change.charge,
+                    bulk: Some((change.positions, change.roots, prepared.cancelled)),
+                },
+                Some((id, &selection)),
+                None,
+            )
+        })
+    }
     pub(crate) fn submit_bulk_unpublished(
         &mut self,
         id: ViewId,
@@ -1111,6 +1188,20 @@ impl Store {
         data: CommitData,
         context: Option<&ViewTransaction>,
     ) -> Result<Receipt, Error> {
+        self.commit_with_selection(
+            s,
+            data,
+            context.map(|v| (v.view, &v.selection_after)),
+            context,
+        )
+    }
+    fn commit_with_selection(
+        &mut self,
+        s: Snapshot,
+        data: CommitData,
+        selection: Option<(ViewId, &SelectionSet)>,
+        context: Option<&ViewTransaction>,
+    ) -> Result<Receipt, Error> {
         let CommitData {
             body,
             forward,
@@ -1144,9 +1235,14 @@ impl Store {
             bulk: map.clone(),
             changed: true,
         };
-        let views = self.prepare_views(&preview, context.map(|v| (v.view, &v.selection_after)))?;
-        let before_selection = context.map(|v| d.views[&v.view].selection.clone());
-        let merge = merge_candidate(d, &s, &forward, context);
+        let views = self.prepare_views(&preview, selection)?;
+        let before_selection = selection.map(|(id, _)| d.views[&id].selection.clone());
+        let field = merged_field(d, &s, &body, &forward, context).filter(|(_, _, extra)| {
+            *extra <= self.budget.document.saturating_sub(doc_charge + charge)
+                && *extra <= self.budget.process.saturating_sub(process_charge + charge)
+        });
+        let additional = field.as_ref().map_or(0, |(_, _, extra)| *extra);
+        let merge = field.is_some() || merge_candidate(d, &s, &forward, context);
         let roots = if let Some((_, roots, cancelled)) = bulk {
             crate::bulk::check(&cancelled)?;
             roots
@@ -1173,8 +1269,9 @@ impl Store {
             inverse: inverse.clone(),
             bulk: map.clone(),
             charge,
+            selection_view: selection.map(|(id, _)| id),
             selection_before: before_selection,
-            selection_after: context.map(|v| v.selection_after.clone()),
+            selection_after: selection.map(|(_, set)| set.clone()),
         };
         let d = self.docs.get_mut(&s.doc).unwrap();
         if merge {
@@ -1183,11 +1280,16 @@ impl Store {
             entry.before = old.before.clone();
             entry.old = old.old;
             entry.selection_before = old.selection_before.clone();
-            entry.forward = old.forward.clone();
-            entry.forward[0].text.push_str(&forward[0].text);
-            entry.inverse = old.inverse.clone();
-            entry.inverse[0].range.end += forward[0].text.len();
-            entry.charge += old.charge;
+            if let Some((forward, inverse, _)) = field {
+                entry.forward = vec![forward];
+                entry.inverse = vec![inverse];
+            } else {
+                entry.forward = old.forward.clone();
+                entry.forward[0].text.push_str(&forward[0].text);
+                entry.inverse = old.inverse.clone();
+                entry.inverse[0].range.end += forward[0].text.len();
+            }
+            entry.charge += old.charge + additional;
         }
         d.redo.clear();
         if merge {
@@ -1199,8 +1301,8 @@ impl Store {
         if d.merge.is_none() {
             d.last_fence = FenceReason::Service;
         }
-        d.charge = doc_charge + charge;
-        self.charge = process_charge + charge;
+        d.charge = doc_charge + charge + additional;
+        self.charge = process_charge + charge + additional;
         d.current = next.clone();
         d.views = views;
         let receipt = Receipt {
@@ -1277,7 +1379,10 @@ impl Store {
         };
         // Bulk history uses its own map. Serialization-only history keeps every
         // current position because it has no edits in logical source coordinates.
-        let invoking = invoking.filter(|_| entry.bulk.is_none() && !receipt.forward.is_empty());
+        let invoking = invoking.filter(|&view| {
+            (entry.bulk.is_some() && entry.selection_view == Some(view))
+                || (entry.bulk.is_none() && !receipt.forward.is_empty())
+        });
         let restored = invoking.map(|view| {
             let stored = if redo {
                 &entry.selection_after
@@ -1324,6 +1429,7 @@ impl Store {
 }
 
 pub(crate) struct MergeState {
+    kind: InputKind,
     view: ViewId,
     tick_ms: u64,
     end: usize,
@@ -1338,6 +1444,15 @@ fn typing_cursor(
     token: StateToken,
 ) -> Option<MergeState> {
     let v = v?;
+    if matches!(v.kind, InputKind::ObjectField(_)) && forward.len() == 1 {
+        return Some(MergeState {
+            kind: v.kind,
+            view: v.view,
+            tick_ms: v.tick_ms,
+            end: forward[0].range.start + forward[0].text.len(),
+            token,
+        });
+    }
     if v.kind != InputKind::Typing || forward.len() != 1 || v.selection_after.selections.len() != 1
     {
         return None;
@@ -1356,6 +1471,7 @@ fn typing_cursor(
         return None;
     }
     Some(MergeState {
+        kind: v.kind,
         view: v.view,
         tick_ms: v.tick_ms,
         end: d.range.start + d.text.len(),
@@ -1379,7 +1495,9 @@ fn merge_candidate(
     };
     let v = v.unwrap();
     let before = &d.views[&v.view].selection;
-    next.view == previous.view
+    next.kind == InputKind::Typing
+        && previous.kind == InputKind::Typing
+        && next.view == previous.view
         && s.token == previous.token
         && last.new == s.token
         && d.redo.is_empty()
@@ -1389,6 +1507,69 @@ fn merge_candidate(
         && before.selections.len() == 1
         && before.selections[0].range() == (previous.end..previous.end)
         && last.forward[0].text.len() + forward[0].text.len() <= INPUT_MERGE_MAX_BYTES
+}
+
+/// Compose only the touched part of the same live field. Pull LF provenance
+/// from the two immutable history roots, including unchanged text between two
+/// edits at different positions. The per-edit receipt still describes only
+/// the current change. Large/over-budget compositions remain separate edits.
+fn merged_field(
+    d: &Document,
+    s: &Snapshot,
+    after: &Body,
+    edits: &[Delta],
+    context: Option<&ViewTransaction>,
+) -> Option<(Delta, Delta, usize)> {
+    let view = context?;
+    let InputKind::ObjectField(_) = view.kind else {
+        return None;
+    };
+    let prev = d.merge.as_ref()?;
+    let last = d.undo.back()?;
+    if prev.kind != view.kind
+        || prev.view != view.view
+        || prev.token != s.token
+        || last.new != s.token
+        || !d.redo.is_empty()
+    {
+        return None;
+    }
+    let [cur] = edits else { return None };
+    let [mid] = last.inverse.as_slice() else {
+        return None;
+    };
+    let start = mid.range.start.min(cur.range.start);
+    let end = mid.range.end.max(cur.range.end);
+    let old_end = end
+        .checked_sub(mid.range.len())?
+        .checked_add(mid.text.len())?;
+    let new_end = end
+        .checked_sub(cur.range.len())?
+        .checked_add(cur.text.len())?;
+    let old_range = start..old_end;
+    let new_range = start..new_end;
+    let span = old_range.len().checked_add(new_range.len())?;
+    if span > INPUT_MERGE_MAX_BYTES {
+        return None;
+    }
+    let before = last.before.resident()?;
+    let forward = Delta {
+        range: old_range.clone(),
+        text: after.text.get_byte_slice(new_range.clone())?.to_string(),
+        eols: after.eols_in(new_range.clone()),
+    };
+    let inverse = Delta {
+        range: new_range,
+        text: before.text.get_byte_slice(old_range.clone())?.to_string(),
+        eols: before.eols_in(old_range),
+    };
+    // The previous and current charges already reserve their replacement text.
+    let gap = mid
+        .range
+        .start
+        .saturating_sub(cur.range.end)
+        .max(cur.range.start.saturating_sub(mid.range.end));
+    Some((forward, inverse, gap.checked_mul(8)?))
 }
 
 impl Store {

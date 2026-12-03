@@ -84,17 +84,25 @@ impl SettingsView {
                 "窗口聚焦，模态与组字优先",
             )])
             .chain(
-                names
-                    .iter()
-                    .find(|command| command.id == "texzi.markdown.toggleSource")
-                    .and_then(|command| {
-                        Some((
-                            command.keys.first()?.clone(),
-                            "texzi.markdown.toggleSource",
-                            "编辑器快捷键",
-                            "活动 Markdown 正文，模态与组字优先",
-                        ))
-                    }),
+                [
+                    (
+                        "texzi.markdown.toggleSource",
+                        "活动 Markdown 正文，模态与组字优先",
+                    ),
+                    (
+                        "texzi.markdown.copyMarkdown",
+                        "活动富文本正文，模态与组字优先",
+                    ),
+                    (
+                        "texzi.markdown.inlineCode",
+                        "可写富文本正文，模态与组字优先",
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(id, context)| {
+                    let command = names.iter().find(|command| command.id == id)?;
+                    Some((command.keys.first()?.clone(), id, "编辑器快捷键", context))
+                }),
             );
         let bindings = rows
             .filter_map(|(key, id, source, context)| {

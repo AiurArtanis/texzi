@@ -159,6 +159,13 @@ fn link_destination(values: &ResourceValues) -> Result<String, String> {
     Ok(destination)
 }
 
+pub(crate) fn new_image_source(values: &ResourceValues) -> Result<String, String> {
+    if values.alt.contains(['\n', '\r']) {
+        return Err("图片替代文字须是单行文字".into());
+    }
+    let to = link_destination(values)?;
+    Ok(format!("![{}]({to})", label(&values.alt)))
+}
 fn format_node(node: &mdast::Node) -> bool {
     matches!(
         node,
@@ -631,7 +638,11 @@ impl Projection {
                 return Ok(target);
             }
         }
-        self.new_link_target(selection.from()..selection.to())
+        // Quiet's URL form uses only the first selected block's suffix for
+        // a multi-block range, including a backwards selection.
+        let first = selection.resolved_from();
+        let end = selection.to().min(first.end(first.depth));
+        self.new_link_target(selection.from()..end)
     }
     pub fn insert_link_transaction(
         &self,
@@ -650,7 +661,7 @@ impl Projection {
         for (range, text) in changes.iter().rev() {
             raw.replace_range(range.clone(), text);
         }
-        if Self::parse(state.schema(), raw)?.doc != *tr.doc() {
+        if Self::parse_live(tr.doc(), raw)?.doc != *tr.doc() {
             return Err("此格式边界不能保真插入链接，请调整选区或使用源码".into());
         }
         tr.set_origin(TransactionOrigin::User);
@@ -746,7 +757,7 @@ impl Projection {
         for (range, text) in changes.iter().rev() {
             raw.replace_range(range.clone(), text);
         }
-        let projected = Self::parse(state.schema(), raw)?;
+        let projected = self.reparse_edits(raw, &changes)?;
         let mut tr = state.tr();
         if !changes.is_empty() {
             tr.replace_with(
@@ -831,7 +842,7 @@ pub(super) fn transaction_edits(
         for (range, text) in changes.iter().rev() {
             raw.replace_range(range.clone(), text);
         }
-        if Projection::parse(next.ty().schema(), raw)?.doc != *next {
+        if Projection::parse_live(next, raw)?.doc != *next {
             return Err("新链接操作不能保真往返，原文未变".into());
         }
         return Ok(Some(changes));
@@ -872,7 +883,7 @@ pub(super) fn transaction_edits(
     for (range, text) in changes.iter().rev() {
         raw.replace_range(range.clone(), text);
     }
-    if Projection::parse(next.ty().schema(), raw)?.doc != *next {
+    if Projection::parse_live(next, raw)?.doc != *next {
         return Err("资源操作不能保真往返，原文未变".into());
     }
     Ok(Some(changes))

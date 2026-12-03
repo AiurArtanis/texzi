@@ -679,7 +679,7 @@ impl Rv {
             Some(EditAction::Cut) => {
                 self.copy();
                 if self.editable() {
-                    self.delete_selection();
+                    self.delete_copied_selection();
                 }
             }
             Some(EditAction::SelectAll) => {

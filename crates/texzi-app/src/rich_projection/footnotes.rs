@@ -1,0 +1,488 @@
+//! A simple footnote definition is editable text, including its own label.
+//! The parser's byte spans stay in the authored document throughout.
+use markdown::{mdast, unist::Position};
+use nsh_base::rich_editor::model::Node;
+
+pub(super) const NODE: &str = "footnoteReference";
+
+/// GFM leaves references without a definition as text. Quiet still draws
+/// them as references; clicking one simply has no destination.
+pub(super) fn recognize_unresolved(node: &mut mdast::Node, source: &str) {
+    if matches!(
+        node,
+        mdast::Node::Link(_) | mdast::Node::LinkReference(_) | mdast::Node::FootnoteDefinition(_)
+    ) {
+        return;
+    }
+    let Some(children) = node.children_mut() else {
+        return;
+    };
+    let mut index = 0;
+    while index < children.len() {
+        let count = match &mut children[index] {
+            mdast::Node::Text(text) if text.value.contains("[^") => {
+                if let Some(split) = split_unresolved(text, source) {
+                    let count = split.len();
+                    children.splice(index..=index, split);
+                    count
+                } else {
+                    1
+                }
+            }
+            child => {
+                recognize_unresolved(child, source);
+                1
+            }
+        };
+        index += count;
+    }
+}
+
+fn split_unresolved(text: &mdast::Text, source: &str) -> Option<Vec<mdast::Node>> {
+    use markdown::unist::Point;
+    let span = text.position.as_ref()?;
+    let units = super::text_map::text_units(text, source)?;
+    let raw = source.get(span.start.offset..span.end.offset)?;
+    let mut parts = Vec::new();
+    let mut prev = 0;
+    let mut last_point = span.start.clone();
+    // Walk the source forward even for a long paragraph containing many notes.
+    let point = |from: &Point, to: usize| {
+        let tail = &source[from.offset..to];
+        let lines = tail.bytes().filter(|b| *b == b'\n').count();
+        let column = tail
+            .rsplit_once('\n')
+            .map_or(from.column + tail.len(), |(_, last)| 1 + last.len());
+        Point::new(from.line + lines, column, to)
+    };
+    for (start, _) in raw.match_indices("[^") {
+        let tail = &raw[start + 2..];
+        let Some(end) =
+            tail.find(|c: char| c == ']' || c == '[' || c == '^' || c == '\\' || c.is_whitespace())
+        else {
+            break;
+        };
+        if !tail[end..].starts_with(']') {
+            continue;
+        }
+        let token_end = start + 3 + end;
+        let Some((id, _)) = quiet_core::paste::footnote_ref(&raw[start..token_end]) else {
+            continue;
+        };
+        let absolute = span.start.offset + start;
+        let index = units.partition_point(|(_, r)| r.start < absolute);
+        let Some((display, original)) = units.get(index) else {
+            continue;
+        };
+        if original.start != absolute
+            || original.len() != 1
+            || text.value[..display.start].ends_with('!')
+            || raw[token_end..].starts_with('(')
+            || start == 0 && raw[token_end..].starts_with(':')
+        {
+            continue;
+        }
+        let visible_end = display.start + token_end - start;
+        if text.value.get(display.start..visible_end) != Some(&raw[start..token_end]) {
+            continue;
+        }
+        let begin = point(&last_point, absolute);
+        if prev < display.start {
+            parts.push(mdast::Node::Text(mdast::Text {
+                value: text.value[prev..display.start].to_owned(),
+                position: Some(Position {
+                    start: last_point.clone(),
+                    end: begin.clone(),
+                }),
+            }));
+        }
+        let end = point(&begin, span.start.offset + token_end);
+        parts.push(mdast::Node::FootnoteReference(mdast::FootnoteReference {
+            label: Some(id.to_owned()),
+            identifier: id.to_lowercase(),
+            position: Some(Position {
+                start: begin,
+                end: end.clone(),
+            }),
+        }));
+        prev = visible_end;
+        last_point = end;
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if prev < text.value.len() {
+        parts.push(mdast::Node::Text(mdast::Text {
+            value: text.value[prev..].to_owned(),
+            position: Some(Position {
+                start: last_point,
+                end: span.end.clone(),
+            }),
+        }));
+    }
+    Some(parts)
+}
+
+/// Expose the label line and any continuation blocks in the same source
+/// coordinates. In particular the indentation of a later paragraph remains
+/// owned by the file, outside that paragraph's editable text.
+pub(super) fn expose_definitions(tree: &mut mdast::Node, source: &str) {
+    let Some(children) = tree.children_mut() else {
+        return;
+    };
+    let mut index = 0;
+    while index < children.len() {
+        let mdast::Node::FootnoteDefinition(def) = &children[index] else {
+            index += 1;
+            continue;
+        };
+        if let Some(parts) = definition_blocks(def, source) {
+            let count = parts.len();
+            children.splice(index..=index, parts);
+            index += count;
+        } else {
+            index += 1;
+        }
+    }
+}
+
+fn definition_blocks(def: &mdast::FootnoteDefinition, source: &str) -> Option<Vec<mdast::Node>> {
+    let start = &def.position.as_ref()?.start;
+    let raw = source.get(start.offset..def.position.as_ref()?.end.offset)?;
+    let (_, label_len) = quiet_core::paste::footnote_ref(raw)?;
+    raw.get(label_len..)?.strip_prefix(':')?;
+    let first_line = raw.split(['\r', '\n']).next()?;
+    let mut children = def.children.iter();
+    let mut prefix_end = start.clone();
+    let mut inline = Vec::new();
+    let paragraph_end;
+    if let Some(mdast::Node::Paragraph(body)) = def.children.first()
+        && let Some(first) = body.children.first().and_then(mdast::Node::position)
+        && first.start.line == start.line
+    {
+        prefix_end = first.start.clone();
+        inline.extend(body.children.iter().cloned());
+        paragraph_end = body.position.as_ref()?.end.clone();
+        children.next();
+    } else {
+        // Non-paragraph content on this same line has no independent label
+        // span. Keep the original protected block if it cannot be separated.
+        if !first_line
+            .get(label_len + 1..)?
+            .bytes()
+            .all(|b| matches!(b, b' ' | b'\t'))
+        {
+            return None;
+        }
+        prefix_end.offset += first_line.len();
+        prefix_end.column += first_line.len();
+        paragraph_end = prefix_end.clone();
+    }
+    let prefix = source.get(start.offset..prefix_end.offset)?;
+    if !prefix
+        .get(label_len + 1..)?
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t'))
+    {
+        return None;
+    }
+    inline.insert(
+        0,
+        mdast::Node::Text(mdast::Text {
+            value: prefix.to_owned(),
+            position: Some(Position {
+                start: start.clone(),
+                end: prefix_end,
+            }),
+        }),
+    );
+    let first = mdast::Node::Paragraph(mdast::Paragraph {
+        children: inline,
+        position: Some(Position {
+            start: start.clone(),
+            end: paragraph_end,
+        }),
+    });
+    Some(std::iter::once(first).chain(children.cloned()).collect())
+}
+
+pub(crate) fn id_of_reference(node: &Node) -> Option<&str> {
+    if node.ty().name() != NODE {
+        return None;
+    }
+    let raw = node.attrs().get("source")?.as_str()?;
+    let (id, len) = quiet_core::paste::footnote_ref(raw)?;
+    (len == raw.len()).then_some(id)
+}
+
+pub(super) fn keep_literal(node: &mut mdast::Node, source: &str, starts: &[usize]) {
+    if let mdast::Node::FootnoteReference(r) = node
+        && let Some(span) = &r.position
+        && starts.binary_search(&span.start.offset).is_ok()
+        && let Some(raw) = source.get(span.start.offset..span.end.offset)
+    {
+        *node = mdast::Node::Text(mdast::Text {
+            value: raw.to_owned(),
+            position: Some(span.clone()),
+        });
+    } else if let Some(children) = node.children_mut() {
+        for child in children {
+            keep_literal(child, source, starts);
+        }
+    }
+}
+
+impl super::Projection {
+    /// Check both representations of an authored note: opening the document
+    /// creates an object, while newly entered bracket text stays editable in
+    /// this session. Every other node and mark must still match the edit.
+    pub(crate) fn parse_live(next: &Node, raw: String) -> Result<Self, String> {
+        let parsed = Self::parse(next.ty().schema(), raw)?;
+        if &parsed.doc == next || !parsed.source.contains("[^") {
+            return Ok(parsed);
+        }
+        let mut literal = Vec::new();
+        let mut base = 0;
+        let mut shift = 0;
+        let size = next.content().size();
+        for block in &parsed.blocks {
+            block.node.descendants(&mut |n, position, _, _| {
+                if id_of_reference(n).is_none() {
+                    return true;
+                }
+                let local = position + 1;
+                let at = base + local + shift;
+                if at >= size || next.node_at(at).as_ref() == Some(n) {
+                    return false;
+                }
+                let Some(unit) = block.text_map.unit_at(local) else {
+                    return false;
+                };
+                let spelling = &parsed.source[unit.source.clone()];
+                let len = spelling.encode_utf16().count();
+                if at + len <= size && next.text_between(at, at + len, None, None) == spelling {
+                    literal.push(unit.source.start);
+                    shift += len - 1;
+                }
+                false
+            });
+            base += block.node.node_size();
+        }
+        if literal.is_empty() {
+            return Ok(parsed);
+        }
+        Self::parse_with_literal_notes(next.ty().schema(), parsed.source, literal)
+    }
+
+    /// Source-driven commands (for example a link properties form) construct
+    /// the next model themselves. Carry the live spelling only for complete,
+    /// untouched note tokens at their mapped offsets.
+    pub(super) fn reparse_edits(
+        &self,
+        source: String,
+        edits: &[super::SourceEdit],
+    ) -> Result<Self, String> {
+        let mut starts = Vec::new();
+        let mut edits = edits.iter().peekable();
+        let mut shift = 0isize;
+        for &start in &self.literal_footnotes {
+            while let Some((range, replacement)) = edits.next_if(|(range, _)| range.end <= start) {
+                shift += replacement.len() as isize - range.len() as isize;
+            }
+            let Some((_, len)) = quiet_core::paste::footnote_ref(&self.source[start..]) else {
+                continue;
+            };
+            if edits
+                .peek()
+                .is_some_and(|(range, _)| range.start < start + len)
+            {
+                continue;
+            }
+            if let Some(mapped) = start.checked_add_signed(shift)
+                && source.get(mapped..mapped + len) == self.source.get(start..start + len)
+            {
+                starts.push(mapped);
+            }
+        }
+        Self::parse_with_literal_notes(self.doc.ty().schema(), source, starts)
+    }
+    /// Match Quiet's first definition in reading order, with exact ID spelling.
+    /// A code example containing the same characters is never a destination.
+    pub(crate) fn footnote_destination(&self, id: &str) -> Option<usize> {
+        let mut base = 0;
+        for block in &self.blocks {
+            let raw = &self.source[block.source.clone()];
+            if block.node.ty().name() == "paragraph"
+                && quiet_core::paste::footnote_def(raw) == Some(id)
+            {
+                return Some(base + 1);
+            }
+            base += block.node.node_size();
+        }
+        None
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) mod tests {
+    use super::*;
+    use crate::quiet_input_tests::run_case;
+    use serde_json::json;
+
+    pub(crate) fn typed_and_reopened(saved: &serde_json::Value, note: &serde_json::Value) -> bool {
+        let Some(spelling) = note.as_str() else {
+            return false;
+        };
+        fn as_typed(node: &mut serde_json::Value, spelling: &str) -> usize {
+            let Some(children) = node.get_mut("content").and_then(|c| c.as_array_mut()) else {
+                return 0;
+            };
+            let mut converted = 0;
+            let mut joined: Vec<serde_json::Value> = Vec::new();
+            for mut child in std::mem::take(children) {
+                if child["type"] == super::NODE && child["attrs"]["source"] == spelling {
+                    child = json!({"type":"text","text":spelling});
+                    converted += 1;
+                } else {
+                    converted += as_typed(&mut child, spelling);
+                }
+                if child["type"] == "text"
+                    && let Some(previous) = joined.last_mut()
+                    && previous["type"] == "text"
+                    && previous["marks"] == child["marks"]
+                {
+                    previous["text"] = json!(format!(
+                        "{}{}",
+                        previous["text"].as_str().unwrap(),
+                        child["text"].as_str().unwrap()
+                    ));
+                } else {
+                    joined.push(child);
+                }
+            }
+            *children = joined;
+            converted
+        }
+        let mut expected = saved["reopened"].clone();
+        as_typed(&mut expected, spelling) == 1 && saved["model"] == expected
+    }
+    #[test]
+    fn existing_reference_and_marked_definition_keep_their_authored_source() {
+        let raw = "ref[^QA] &amp; \u{732b}\n\n[^QA]:  *alpha* &amp; beta\n\nQA-tail";
+        let manager = super::super::manager();
+        let p = super::super::Projection::parse(manager.schema(), raw.to_owned()).unwrap();
+        let mut refs = Vec::new();
+        p.doc.descendants(&mut |node, _, _, _| {
+            if let Some(id) = id_of_reference(node) {
+                refs.push(id.to_owned());
+            }
+            true
+        });
+        assert_eq!(refs, ["QA"]);
+        let pos = p.footnote_destination("QA").unwrap();
+        assert_eq!(p.source_position(pos), raw.find("[^QA]:"));
+        assert!(p.footnote_destination("qa").is_none());
+        assert_eq!(p.blocks[1].node.text_content(), "[^QA]:  alpha & beta");
+        assert!(!p.blocks[1].opaque);
+        let from = raw.find("beta").unwrap();
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({"id":"MD16-footnote","source":raw,"caretByte":from,"endByte":from+4,
+                "steps":[{"text":"\u{4e2d}","ownUndo":true}],
+                "final":raw.replace("beta","\u{4e2d}")}),
+                eol,
+            );
+        }
+    }
+
+    #[test]
+    fn only_literal_missing_references_become_notes_on_open() {
+        let raw =
+            "A &amp; [^first] with \\[^escaped] and `[^orphan]`, plus [^last] and [^ unfinished"
+                .to_owned();
+        let m = super::super::manager();
+        let p = super::super::Projection::parse(m.schema(), raw.clone()).unwrap();
+        let mut ids = Vec::new();
+        p.doc.descendants(&mut |n, _, _, _| {
+            if let Some(id) = id_of_reference(n) {
+                ids.push(id.to_owned());
+            }
+            true
+        });
+        assert_eq!(ids, ["first", "last"]);
+        assert!(p.footnote_destination("first").is_none());
+        assert!(p.doc.text_content().contains("[^escaped]"));
+        assert!(p.doc.text_content().contains("[^orphan]"));
+        assert_eq!(p.source, raw);
+    }
+
+    #[test]
+    fn typing_a_new_reference_keeps_every_key_and_reopens_as_a_note() {
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({"id":"MD16-typed-ref","source":"QA tail","caretByte":3,
+                "steps":[{"text":"["},{"text":"^"},{"text":"q"},{"text":"a"},{"text":"]"}],
+                "final":"QA [^qa]tail","requiresEdit":true,"expectTypedNote":"[^qa]"}),
+                eol,
+            );
+        }
+        let m = super::super::manager();
+        let p = super::super::Projection::parse(m.schema(), "QA [^qa]tail".to_owned()).unwrap();
+        assert_eq!(id_of_reference(&p.blocks[0].node.child(1)), Some("qa"));
+    }
+
+    #[test]
+    fn primary_gesture_places_caret_at_the_first_real_definition_only() {
+        let raw = "ref[^qa] and [^missing]\n\n[^qa]: beta text\n\nQA-tail";
+        let manager = super::super::manager();
+        let p = super::super::Projection::parse(manager.schema(), raw.to_owned()).unwrap();
+        let at = p.footnote_destination("qa").unwrap();
+        let initial = p.rich_position(1).unwrap();
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({"id":"MD16-jump","source":raw,"caretByte":1,"requiresEdit":false,
+                "steps":[{"footnote":"missing","selection":[initial,initial],"unpublished":true},
+                {"footnote":"qa","selection":[at,at],"offset":0,"path":"doc/paragraph","unpublished":true}],
+                "final":raw}),
+                eol,
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_one_reference_preserves_the_other_reference_and_definition() {
+        let raw = "A [^qa] then [^qa] B\n\n[^qa]: *exact* &amp; tail";
+        let from = raw.find("[^qa]").unwrap();
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({"id":"MD16-remove-one","source":raw,"caretByte":from,"endByte":from+5,
+                "steps":[{"key":"delete","ownUndo":true}],
+                "final":raw.replacen("[^qa]","",1),"requiresEdit":true}),
+                eol,
+            );
+        }
+    }
+
+    #[test]
+    fn editing_a_later_definition_paragraph_preserves_its_indentation() {
+        let raw = "A [^qa] B\n\n[^qa]: *old* &amp; x\n\n    continuation beta\n\nend";
+        let from = raw.find("beta").unwrap();
+        for eol in ["\n", "\r\n"] {
+            run_case(
+                &json!({"id":"MD16-continuation","source":raw,"caretByte":from,"endByte":from+4,
+                "steps":[{"text":"字","ownUndo":true}],"final":raw.replace("beta","字")}),
+                eol,
+            );
+        }
+    }
+
+    #[test]
+    fn definition_inside_a_code_example_is_not_a_jump_target() {
+        let tick = char::from(96).to_string().repeat(3);
+        let raw = format!("{tick}\n[^qa]: code\n{tick}\n\nref[^qa]\n\n[^qa]: real\n\n[^qa]: later");
+        let m = super::super::manager();
+        let p = super::super::Projection::parse(m.schema(), raw.clone()).unwrap();
+        let pos = p.footnote_destination("qa").unwrap();
+        assert_eq!(p.source_position(pos), raw.find("[^qa]: real"));
+    }
+}

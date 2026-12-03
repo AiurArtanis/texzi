@@ -1,0 +1,334 @@
+//! Mounted input against the same LF/CRLF seeds as the desktop parity matrix.
+use super::*;
+use serde_json::{Value, json};
+use std::path::Path;
+
+fn endings(value: &str) -> Vec<&str> {
+    let mut result = Vec::new();
+    let mut last = 0;
+    for (i, ch) in value.match_indices(['\r', '\n']) {
+        if i < last {
+            continue;
+        }
+        let eol = if ch == "\r" && value[i..].starts_with("\r\n") {
+            "\r\n"
+        } else {
+            ch
+        };
+        result.push(eol);
+        last = i + eol.len();
+    }
+    result
+}
+
+pub(super) enum Command<'a> {
+    Inspect,
+    Slash(Value),
+    Equation(Value),
+    Note(&'a str),
+    Text(&'a str),
+    Key(&'a str),
+    CutCells(&'a str),
+    MatrixPaste(&'a Value),
+    Composition(bool, &'a str),
+    Sink(&'a str),
+    History(bool),
+    Save,
+}
+
+pub(super) fn observe(source: &NativeView, gate: &ModeGate) -> Value {
+    let state = gate.session().state();
+    let at = state.doc().resolve(state.selection().head()).unwrap();
+    let path: Vec<_> = (0..=at.depth)
+        .map(|i| at.node(i).ty().name().to_owned())
+        .collect();
+    let (history, dirty) = source.inspect(|store, view| {
+        let id = store.view(view).unwrap().doc;
+        (store.history_depth(id).unwrap(), store.dirty(id).unwrap())
+    });
+    let snap = source.snapshot().unwrap();
+    let cells = crate::rich_projection::table_alignment::tests::coordinates(&state);
+    let cell_ranges = cells.map(|_| gate.selection_view().snapshot().unwrap().selections);
+    json!({
+        "cellRectangle":cells,
+        "sourceRanges":cell_ranges.map(|s| json!({"primary":s.primary,"ranges":s.ranges})),
+        "raw": snap.rope.to_string(), "model":state.doc().to_json(), "path":path.join("/"),
+        "textContent":at.parent().text_content(), "offset":at.parent_offset,
+        "selection":[state.selection().anchor(),state.selection().head()], "revision":snap.revision,
+        "status":gate.status.get(),"dirty":dirty,"undos":history.0,"redos":history.1
+    })
+}
+
+pub(super) fn replay(
+    case: &Value,
+    file: &Path,
+    eol: &str,
+    original: &str,
+    mut act: impl FnMut(Command<'_>) -> Value,
+) {
+    let id = case["id"].as_str().unwrap();
+    let variant = match eol {
+        "\n" => "LF",
+        "\r\n" => "CRLF",
+        "mixed" => "mixed",
+        _ => panic!("unsupported EOL fixture"),
+    };
+    let encode = |raw: &str| {
+        let prefix = if case["bom"] == true { "\u{feff}" } else { "" };
+        format!("{prefix}{}", raw.replace('\n', eol))
+    };
+    let record = |stage: &str, value: &Value| {
+        eprintln!(
+            "QUIET_PARITY {}",
+            json!({"id":id,"eol":variant,"stage":stage,"state":value})
+        );
+    };
+    let mut faults = Vec::new();
+    let save =
+        |act: &mut dyn FnMut(Command<'_>) -> Value, stage: &str, faults: &mut Vec<String>| {
+            let mut saved = act(Command::Save);
+            if let Some(expected) = case.get("tableRectangle")
+                && &saved["cellRectangle"] != expected
+            {
+                faults.push(format!(
+                    "{stage}: lost rectangle {expected}, got {}",
+                    saved["cellRectangle"]
+                ));
+            }
+            let bytes = fs::read(file).unwrap();
+            let bytes_str = String::from_utf8(bytes).unwrap();
+            let matches = if case["originalDisk"].is_string() {
+                let logical = bytes_str
+                    .strip_prefix('\u{feff}')
+                    .unwrap_or(&bytes_str)
+                    .replace("\r\n", "\n")
+                    .replace('\r', "\n");
+                logical == saved["raw"].as_str().unwrap()
+                    && endings(&bytes_str) == endings(original)
+                    && bytes_str.starts_with('\u{feff}') == original.starts_with('\u{feff}')
+            } else {
+                bytes_str == encode(saved["raw"].as_str().unwrap())
+            };
+            if !matches {
+                faults.push(format!("{stage}: disk and Store differ"));
+            }
+            let model_matches = match case["expectTypedNote"].as_str() {
+                Some(token) if saved["raw"].as_str().unwrap().contains(token) => {
+                    crate::rich_projection::footnotes::tests::typed_and_reopened(
+                        &saved,
+                        &case["expectTypedNote"],
+                    )
+                }
+                _ => saved["model"] == saved["reopened"],
+            };
+            if saved["dirty"] != false || !model_matches {
+                faults.push(format!(
+                    "{stage}: saved model/dirty state differs from fresh open"
+                ));
+            }
+            saved["disk"] = Value::String(bytes_str);
+            record(stage, &saved);
+            saved
+        };
+    let mut prior = act(Command::Inspect);
+    let initial = prior.clone();
+    record("open", &prior);
+    assert_eq!(prior["dirty"], false);
+    assert_eq!(prior["undos"], 0);
+    let mut expected_undo = Vec::new();
+    let mut rule_undo = Vec::new();
+    for (i, step) in case["steps"].as_array().unwrap().iter().enumerate() {
+        let stage = format!("step-{}", i + 1);
+        let dirty_before = prior["dirty"].clone();
+        let before_depth = prior["undos"].as_u64().unwrap();
+        let now = if let Some(args) = step.get("equation") {
+            act(Command::Equation(args.clone()))
+        } else if let Some(args) = step.get("slash") {
+            act(Command::Slash(args.clone()))
+        } else if let Some(tsv) = step["cutCells"].as_str() {
+            act(Command::CutCells(tsv))
+        } else if let Some(id) = step["footnote"].as_str() {
+            act(Command::Note(id))
+        } else if let Some(payload) = step.get("matrixPaste") {
+            act(Command::MatrixPaste(payload))
+        } else if let Some(text) = step["text"].as_str() {
+            act(Command::Text(text))
+        } else if let Some(on) = step["composing"].as_bool() {
+            act(Command::Composition(on, step["value"].as_str().unwrap()))
+        } else if let Some(input) = step["sink"].as_str() {
+            act(Command::Sink(input))
+        } else if let Some(undo) = step["undo"].as_bool() {
+            act(Command::History(undo))
+        } else {
+            act(Command::Key(step["key"].as_str().unwrap()))
+        };
+        record(&stage, &now);
+        if step["unpublished"] == true
+            && (now["revision"] != prior["revision"]
+                || now["raw"] != prior["raw"]
+                || now["undos"] != prior["undos"])
+        {
+            faults.push(format!("{stage}: preedit published to Store"));
+        }
+        for field in [
+            "path",
+            "textContent",
+            "offset",
+            "selection",
+            "sourceRanges",
+            "cellRectangle",
+        ] {
+            if let Some(expected) = step.get(field)
+                && &now[field] != expected
+            {
+                faults.push(format!(
+                    "{stage}: {field} expected {expected}, got {}",
+                    now[field]
+                ));
+            }
+        }
+        if let Some(expected) = step.get("beforeDirty")
+            && &dirty_before != expected
+        {
+            faults.push(format!(
+                "{stage}: dirty before input expected {expected}, got {dirty_before}"
+            ));
+        }
+        if let Some(expected) = step["statusContains"].as_str() {
+            if !now["status"]
+                .as_str()
+                .is_some_and(|s| !expected.is_empty() && s.contains(expected))
+            {
+                faults.push(format!(
+                    "{stage}: expected product status {expected:?}, got {}",
+                    now["status"]
+                ));
+            }
+        } else if now["status"] != "" {
+            faults.push(format!("{stage}: product status {}", now["status"]));
+        }
+        if step["ownUndo"] == true {
+            if now["undos"].as_u64().unwrap() == before_depth + 1 {
+                expected_undo.push((before_depth, prior.clone()));
+            } else {
+                faults.push(format!("{stage}: expected one independent undo record"));
+            }
+        }
+        if let Some(text) = step["ruleText"].as_str() {
+            let depth = now["undos"].as_u64().unwrap();
+            if depth < 2 {
+                faults.push(format!("{stage}: missing typed/structural undo entries"));
+            } else {
+                rule_undo.push((depth - 1, text.to_owned()));
+            }
+        }
+        prior = if step["save"] == true {
+            save(&mut act, &format!("{stage}-save"), &mut faults)
+        } else {
+            now
+        };
+    }
+    let final_state = save(&mut act, "save-final", &mut faults);
+    if let Some(expected) = case["finalDisk"].as_str()
+        && final_state["disk"] != expected
+    {
+        faults.push(format!(
+            "final disk expected exact original spelling {expected:?}"
+        ));
+    }
+    if let Some(suffix) = case["untouchedSuffix"].as_str()
+        && !final_state["raw"].as_str().unwrap().ends_with(suffix)
+    {
+        faults.push("neighboring source changed".into());
+    }
+    if let Some(expected) = case["final"].as_str()
+        && final_state["disk"] != encode(expected)
+    {
+        faults.push(format!("final disk expected {expected:?}"));
+    }
+    let depth = final_state["undos"].as_u64().unwrap();
+    if case["requiresEdit"] == true && (depth == 0 || final_state["raw"] == initial["raw"]) {
+        faults.push("input did not produce an editable change".into());
+    }
+    let mut history = vec![final_state.clone()];
+    for left in (0..depth).rev() {
+        act(Command::History(true));
+        let state = save(&mut act, &format!("undo-{left}"), &mut faults);
+        if state["undos"] != left {
+            faults.push(format!("undo-{left}: history depth"));
+        }
+        for (_, expected) in expected_undo.iter().filter(|(d, _)| *d == left) {
+            if case.get("tableRectangle").is_some()
+                && state["sourceRanges"] != expected["sourceRanges"]
+            {
+                faults.push(format!(
+                    "undo-{left}: original source ranges or primary cell changed"
+                ));
+            }
+            if state["model"] != expected["model"] || state["raw"] != expected["raw"] {
+                faults.push(format!(
+                    "undo-{left}: structural key did not restore previous model/source"
+                ));
+            }
+        }
+        for (_, text) in rule_undo.iter().filter(|(d, _)| *d == left) {
+            if state["path"] != "doc/paragraph" || state["textContent"].as_str() != Some(text) {
+                faults.push(format!("undo-{left}: expected plain typed marker {text:?}"));
+            }
+        }
+        history.push(state);
+    }
+    let undone = history.last().unwrap();
+    if undone["disk"] != original || undone["model"] != initial["model"] {
+        faults.push("all undo did not restore original on disk and in editor".into());
+    }
+    for (index, expected) in history.iter().rev().skip(1).enumerate() {
+        act(Command::History(false));
+        let state = save(&mut act, &format!("redo-{}", index + 1), &mut faults);
+        if state["disk"] != expected["disk"] || state["model"] != expected["model"] {
+            faults.push(format!(
+                "redo-{}: intermediate disk or model mismatch",
+                index + 1
+            ));
+        }
+    }
+    assert!(faults.is_empty(), "{id}/{variant}: {}", faults.join("; "));
+}
+
+macro_rules! paired {
+    ($name:ident,$id:literal) => {
+        mod $name {
+            #[test]
+            fn lf() {
+                super::super::run($id, "\n");
+            }
+            #[test]
+            fn crlf() {
+                super::super::run($id, "\r\n");
+            }
+        }
+    };
+}
+paired!(empty_fence_backspace, "P0-FENCE-EMPTY-BACKSPACE");
+paired!(empty_bullet_backspace, "P0-UL-EMPTY-BACKSPACE");
+paired!(live_bullet_backspace, "P0-UL-LIVE-BACKSPACE");
+paired!(saved_live_bullet_backspace, "P0-UL-LIVE-BACKSPACE-SAVED");
+paired!(typed_bullet_backspace, "P0-UL-TYPED-BACKSPACE");
+paired!(saved_typed_bullet_backspace, "P0-UL-TYPED-BACKSPACE-SAVED");
+paired!(ordered_dot_space, "P0-OL-DOT-SPACE");
+paired!(middle_dot_space, "P0-OL-DOT-SPACE-MID");
+paired!(typed_fence, "P0-FENCE-KEYS");
+paired!(live_fence_backspace, "P0-FENCE-LIVE-BACKSPACE");
+paired!(saved_live_fence_backspace, "P0-FENCE-LIVE-BACKSPACE-SAVED");
+paired!(empty_fence_enter, "P0-FENCE-EMPTY-ENTER");
+paired!(authored_tilde_fence, "P0-FENCE-TILDE-CASE");
+
+#[test]
+fn mixed_eol_unclosed_fence_unchanged_save() {
+    super::run("P0-FENCE-MIXED-UNCHANGED", "mixed");
+}
+
+#[test]
+fn mixed_eol_edit_neighbor_of_unclosed_fence() {
+    super::run("P0-FENCE-MIXED-NEIGHBOR", "mixed");
+}

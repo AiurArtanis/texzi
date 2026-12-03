@@ -276,6 +276,22 @@ impl Workpad {
         }
     }
 
+    fn paste_plain(&mut self, text: &str) {
+        let id = crate::quiet_input_tests::clipboard::read_plain(
+            &mut self.core,
+            self.keys.as_ref().unwrap(),
+        );
+        assert!(self.core.component_event(
+            ROOT_ID,
+            EventKind::Clipboard,
+            &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(id as f64)),
+                ("has", PayloadValue::Bool(true)),
+                ("text", PayloadValue::Str(text.to_owned())),
+            ])
+        ));
+        self.drain();
+    }
     fn paste(&mut self, text: &str) {
         assert!(self.core.component_event(
             self.input.unwrap(),
@@ -617,7 +633,13 @@ fn e02_replacing_a_heading_selection_then_continuing() {
 fn heading_paste_keeps_internal_spaces_and_leading_space_semantics() {
     let mut pad = Workpad::new("");
     pad.paste("## H2 标题");
-    let pasted = pad.sample("whole string as plain clipboard text");
+    let rich = pad.sample("ordinary Markdown paste");
+    assert!(rich.guard.is_empty());
+    assert_eq!(rich.blocks, [("heading".to_owned(), "H2 标题".to_owned())]);
+    assert_eq!(pad.save_and_reopen(), "## H2 标题".as_bytes());
+    let mut pad = Workpad::new("");
+    pad.paste_plain("## H2 标题");
+    let pasted = pad.sample("whole string as explicit plain text");
     assert!(pasted.guard.is_empty());
     assert_eq!(
         pasted.blocks,

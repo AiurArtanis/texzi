@@ -532,6 +532,23 @@ fn reported_size(natural: Natural) -> Size<DevicePixels> {
     }
 }
 
+/// Checks that an already bounded raster payload can produce pixels through
+/// this platform's display decoder. It neither resolves a URL nor opens files.
+pub fn pasted_raster_mime(bytes: &[u8]) -> Option<&'static str> {
+    let mime = nsh_core::platform::clipboard::image_mime(bytes)?;
+    let (w, h) = nsh_core::platform::clipboard::image_size(bytes)?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
+        return None;
+    }
+    let target = Target {
+        natural: Some(Natural::Pixels(w, h)),
+        longest: 32,
+        frames: Frames::First,
+    };
+    decode(bytes, &target).ok()?;
+    Some(mime)
+}
+
 /// Decodes an encoded image at `target` (a decoding thread): SVG with the
 /// shared rasterizer, GIF and WebP with the `image` crate (every frame of
 /// animations), others with WIC first.

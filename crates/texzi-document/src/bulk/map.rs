@@ -1,3 +1,4 @@
+use super::reorder::SourceSwap;
 use crate::compact_table::{Row, Table, Writer};
 use crate::{Affinity, Error};
 use std::{ops::Range, sync::Arc};
@@ -42,6 +43,7 @@ impl Builder {
         Ok(BulkMap {
             rows: Arc::new(self.completed.finish()?),
             reverse: false,
+            swap: None,
         })
     }
 }
@@ -55,6 +57,7 @@ fn end(row: Row, reverse: bool) -> u32 {
 pub struct BulkMap {
     rows: Arc<Table>,
     reverse: bool,
+    pub(crate) swap: Option<SourceSwap>,
 }
 impl PartialEq for BulkMap {
     fn eq(&self, other: &Self) -> bool {
@@ -67,6 +70,7 @@ impl BulkMap {
         Self {
             rows: self.rows.clone(),
             reverse: !self.reverse,
+            swap: self.swap.as_ref().map(SourceSwap::inverse),
         }
     }
     pub(crate) fn allocation(&self) -> usize {
@@ -81,6 +85,9 @@ impl BulkMap {
     /// Accepts a byte position in the map's input version. Store receipts add
     /// the document, revision and scalar checks before exposing a SourceByte.
     pub fn map_offset(&self, byte: usize, affinity: Affinity) -> usize {
+        if let Some(swap) = &self.swap {
+            return swap.map_offset(byte, affinity);
+        }
         let at = self.rows.partition(|row| {
             let end = end(row, self.reverse) as usize;
             end < byte || (end == byte && affinity == Affinity::After)

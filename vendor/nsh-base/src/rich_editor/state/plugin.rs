@@ -133,6 +133,12 @@ pub trait PluginSpec: Send + Sync {
         PluginKey::new(std::any::type_name::<Self>())
     }
 
+    /// Whether a leading emoji and a space identify a Markdown callout in
+    /// this editor. Outline folds omit descendants of such quotations.
+    fn is_outline_callout_emoji(&self, _emoji: &str) -> bool {
+        false
+    }
+
     /// Its state in a new editor state (which holds the earlier plugins'
     /// states already). `None`: it keeps no state.
     fn init_state(&self, config: &EditorStateConfig, state: &EditorState) -> Option<PluginState> {
@@ -210,6 +216,16 @@ pub trait PluginSpec: Send + Sync {
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
         let _ = (state, from, to, text, dispatch);
+        false
+    }
+
+    /// After native Cut copies the selection, optionally replace its deletion.
+    /// Editors with structured cell selections can retain their table grammar.
+    fn delete_copied_selection(
+        &self,
+        _state: &EditorState,
+        _dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
         false
     }
 
@@ -427,6 +443,26 @@ pub trait PluginSpec: Send + Sync {
         html
     }
 
+    /// When a bitmap and another representation arrive together, let the editor
+    /// use its normal text/HTML paste pipeline. File-manager paths keep their
+    /// own delivery. Clients without a preference receive the bitmap.
+    fn prefer_content_to_bitmap(&self, _state: &EditorState, _text: &str, _html: &str) -> bool {
+        false
+    }
+
+    /// Produce the final paste slice while both clipboard MIME flavors and
+    /// the destination are available. Some bypasses subsequent formatting
+    /// rules; None keeps the usual parsers and handlers. An empty
+    /// slice suppresses the paste without replacing an existing selection.
+    fn clipboard_content_parser(
+        &self,
+        _state: &EditorState,
+        _text: &str,
+        _html: &str,
+        _plain: bool,
+    ) -> Option<Slice> {
+        None
+    }
     /// The parser pasted HTML is read with, instead of the schema's
     /// ([`DomParser::from_schema`]); the first plugin with one wins.
     fn clipboard_parser(&self, state: &EditorState) -> Option<DomParser> {

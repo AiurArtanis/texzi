@@ -3739,8 +3739,35 @@ fn png_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("PNG")) }
 }
 
+mod cf_html;
+
 /// The bytes of clipboard `format`, if it holds that format.
 fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
+    with_clipboard_bytes(format, |bytes| Some(bytes.to_vec()))
+}
+
+pub(crate) fn clipboard_html() -> Option<String> {
+    with_clipboard_bytes(html_format(), |bytes| {
+        cf_html::fragment(bytes).map(str::to_owned)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn html_clipboard_writer_roundtrips_the_original_pm_fragment() {
+    let html = r#"<p data-pm-slice="1 1 []"><b>猫</b></p>"#;
+    assert_eq!(
+        cf_html::fragment(clipboard::cf_html(html).as_bytes()),
+        Some(html)
+    );
+}
+
+pub(crate) fn clipboard_sequence() -> u32 {
+    // SAFETY: this retrieves the window station's current public counter.
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+fn with_clipboard_bytes<T>(format: u32, read: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     use windows::Win32::{
         Foundation::HGLOBAL,
         System::{
@@ -3757,13 +3784,17 @@ fn clipboard_bytes(format: u32) -> Option<Vec<u8>> {
         OpenClipboard(None).ok()?;
         let bytes = GetClipboardData(format).ok().and_then(|h| {
             let memory = HGLOBAL(h.0);
+            let size = GlobalSize(memory);
+            if size > isize::MAX as usize {
+                return None;
+            }
             let ptr = GlobalLock(memory) as *const u8;
             if ptr.is_null() {
                 return None;
             }
-            let bytes = std::slice::from_raw_parts(ptr, GlobalSize(memory)).to_vec();
+            let result = read(std::slice::from_raw_parts(ptr, size));
             let _ = GlobalUnlock(memory);
-            Some(bytes)
+            result
         });
         let _ = CloseClipboard();
         bytes

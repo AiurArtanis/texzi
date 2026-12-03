@@ -1,4 +1,8 @@
 use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Projection};
+pub(crate) mod clipboard;
+mod parity;
+mod reference_syntax;
+mod syntax_matrix;
 use nsh_base::{
     editor::ExternalDocument,
     rich_editor::{state::TextSelection, view::rich_editor},
@@ -24,6 +28,15 @@ thread_local! {
     static FILE: RefCell<PathBuf> = RefCell::default();
     static ACTION: RefCell<Option<Box<dyn FnOnce(&NativeView, &ModeGate)>>> = RefCell::default();
 }
+struct FixtureFile(PathBuf);
+impl Drop for FixtureFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        if let Some(dir) = self.0.parent() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
 #[component]
 fn QuietWorkbench() -> impl IntoElement {
     let source = FILE.with(|p| NativeView::open_file(&p.borrow()).unwrap());
@@ -39,18 +52,45 @@ fn QuietWorkbench() -> impl IntoElement {
         }))
 }
 fn run(id: &str, eol: &str) {
-    let cases: Vec<serde_json::Value> =
+    let mut cases: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("../../../experiments/quiet-input/cases.json")).unwrap();
+    cases.extend(
+        serde_json::from_str::<Vec<serde_json::Value>>(include_str!(
+            "../../../experiments/quiet-input/parity-input.json"
+        ))
+        .unwrap(),
+    );
     let case = cases.iter().find(|c| c["id"] == id).unwrap();
+    run_case(case, eol);
+}
+
+pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
+    let id = case["id"].as_str().unwrap();
     let marked = case["source"].as_str().unwrap();
-    let (byte, end, raw) = if let Some(start) = marked.find('‹') {
+    let (byte, end, raw) = if let Some(byte) = case["caretByte"].as_u64() {
+        let end = case["endByte"].as_u64().unwrap_or(byte) as usize;
+        assert!(marked.get(byte as usize..end).is_some());
+        (byte as usize, end, marked.to_owned())
+    } else if let Some(start) = marked.find('‹') {
         let raw = marked.replace('‹', "");
         (start, raw.find('›').unwrap(), raw.replace('›', ""))
     } else {
         let pos = marked.find('|').unwrap();
         (pos, pos, marked.replace('|', ""))
     };
-    let original = raw.replace('\n', eol);
+    let original = if let Some(disk) = case["originalDisk"].as_str() {
+        assert_eq!(
+            disk.trim_start_matches('\u{feff}')
+                .replace("\r\n", "\n")
+                .replace('\r', "\n"),
+            raw
+        );
+        disk.to_owned()
+    } else if case["bom"] == true {
+        format!("\u{feff}{}", raw.replace('\n', eol))
+    } else {
+        raw.replace('\n', eol)
+    };
     let dir = std::env::temp_dir().join(format!(
         "quiet-input-{}-{}",
         std::process::id(),
@@ -61,6 +101,7 @@ fn run(id: &str, eol: &str) {
     ));
     fs::create_dir(&dir).unwrap();
     let file = dir.join("fixture.md");
+    let _cleanup = FixtureFile(file.clone());
     fs::write(&file, &original).unwrap();
     FILE.with(|p| *p.borrow_mut() = file.clone());
     let rt = Rc::new(
@@ -126,7 +167,16 @@ fn run(id: &str, eol: &str) {
             result.take().expect("owner action completed")
         }};
     }
+    let rectangle = case
+        .get("initialTableRectangle")
+        .or_else(|| case.get("tableRectangle"))
+        .cloned();
+    let copy_node = case.get("copyNode").cloned();
+    let spacing = case["autoCjkSpacing"].as_bool();
     let (session, before, rev) = owner!(move |source: &NativeView, gate: &ModeGate| {
+        if let Some(enabled) = spacing {
+            gate.set_auto_cjk_spacing(enabled);
+        }
         let session = gate.session();
         let state = session.state();
         let raw = source.snapshot().unwrap().rope.to_string();
@@ -134,7 +184,15 @@ fn run(id: &str, eol: &str) {
         let pos = projection.rich_position(byte).expect("exact source caret");
         let mut tr = state.tr();
         let to = projection.rich_position(end).expect("exact selection end");
-        tr.set_selection(TextSelection::create(state.doc(), pos, Some(to)));
+        let selection = if let Some(node) = copy_node {
+            Projection::copy_test_node(&state, &node)
+        } else {
+            rectangle.as_ref().map_or_else(
+                || TextSelection::create(state.doc(), pos, Some(to)),
+                |cells| crate::rich_projection::table_alignment::tests::rectangle(&state, cells),
+            )
+        };
+        tr.set_selection(selection);
         session.dispatch(tr).unwrap();
         assert!(gate.status.get().is_empty(), "{}", gate.status.get());
         (
@@ -164,6 +222,124 @@ fn run(id: &str, eol: &str) {
         ($kind:expr,$p:expr) => {
             event!(sink, $kind, $p)
         };
+    }
+    if case.get("steps").is_some() {
+        let mut sink_value = String::new();
+        parity::replay(case, &file, eol, &original, |command| {
+            use parity::Command;
+            match command {
+                Command::Equation(args) => {
+                    owner!(move |_: &NativeView, g: &ModeGate| {
+                        crate::rich_owner::test_equation_action(g, &args)
+                    });
+                }
+                Command::Slash(args) => {
+                    owner!(move |_: &NativeView, g: &ModeGate| {
+                        crate::rich_owner::test_slash_action(g, &args)
+                    });
+                }
+                Command::Note(id) => {
+                    let id = id.to_owned();
+                    owner!(move |_: &NativeView, g: &ModeGate| {
+                        crate::rich_owner::activate_test_reference(g, &id)
+                    });
+                }
+                Command::Text(value) => {
+                    sink_value.push_str(value);
+                    change!(
+                        EventKind::ChangeText,
+                        EventPayload::Text {
+                            text: sink_value.clone(),
+                            count: 1
+                        }
+                    );
+                }
+                Command::Composition(on, value) => {
+                    change!(
+                        EventKind::CompositionChange,
+                        EventPayload::Map(vec![
+                            ("composing", PayloadValue::Bool(on)),
+                            ("text", PayloadValue::Str(value.to_owned())),
+                        ])
+                    );
+                }
+                Command::Sink(value) => {
+                    sink_value = value.to_owned();
+                    change!(
+                        EventKind::ChangeText,
+                        EventPayload::Text {
+                            text: sink_value.clone(),
+                            count: 1
+                        }
+                    );
+                }
+                Command::CutCells(tsv) => {
+                    clipboard::cut_cells(&mut core, &keys, tsv);
+                    sink_value.clear();
+                }
+                Command::MatrixPaste(payload) => {
+                    let mut paste = PasteEvent::new(payload["text"].as_str().unwrap_or_default());
+                    paste.html = payload["html"].as_str().unwrap_or_default().to_owned();
+                    if let Some(from) = payload.get("copyCellsFrom").cloned() {
+                        let original = owner!(move |_: &NativeView, gate: &ModeGate| {
+                            let session = gate.session();
+                            let state = session.state();
+                            let original = state.selection().clone();
+                            let mut tr = state.tr();
+                            tr.set_selection(
+                                crate::rich_projection::table_alignment::tests::rectangle(
+                                    &state, &from,
+                                ),
+                            );
+                            session.dispatch(tr).unwrap();
+                            original
+                        });
+                        let copied = clipboard::copy_cells(&mut core, &keys);
+                        paste.text = copied.0;
+                        paste.html = copied.1;
+                        owner!(move |_: &NativeView, gate: &ModeGate| {
+                            let session = gate.session();
+                            let mut tr = session.state().tr();
+                            tr.set_selection(original);
+                            session.dispatch(tr).unwrap();
+                        });
+                    }
+                    change!(EventKind::Paste, EventPayload::Paste(Box::new(paste)));
+                    sink_value.clear();
+                }
+                Command::Key(key) => {
+                    let stroke = Keystroke::parse_with(key, false).unwrap();
+                    let binding = keys.find(stroke, true, false).fired().expect("mounted key");
+                    event!(
+                        ROOT_ID,
+                        EventKind::KeyCommand,
+                        EventPayload::Value(PayloadValue::Number(binding as f64))
+                    );
+                    sink_value.clear();
+                }
+                Command::History(undo) => {
+                    owner!(move |_: &NativeView, g: &ModeGate| g.shell_history(undo).unwrap());
+                }
+                Command::Save => {
+                    let (r, path) = (rt.clone(), file.clone());
+                    return owner!(move |s: &NativeView, g: &ModeGate| {
+                        r.block_on(s.save_file(path.clone(), true, false)).unwrap();
+                        let reopened = NativeView::open_file(&path).unwrap();
+                        let parsed = Projection::parse(
+                            g.session().state().schema(),
+                            reopened.snapshot().unwrap().rope.to_string(),
+                        )
+                        .unwrap();
+                        let mut value = parity::observe(s, g);
+                        value["reopened"] = parsed.doc.to_json();
+                        value
+                    });
+                }
+                Command::Inspect => (),
+            }
+            owner!(|s: &NativeView, g: &ModeGate| parity::observe(s, g))
+        });
+        return;
     }
     if case["key"] == "commit" {
         let composition = |on: bool, text: &str| {
@@ -198,11 +374,117 @@ fn run(id: &str, eol: &str) {
                 assert_eq!(session.state().doc(), before.doc());
             }
         }
-    } else if case["key"] == "paste" {
-        change!(
-            EventKind::Paste,
-            EventPayload::Paste(Box::new(PasteEvent::new(case["text"].as_str().unwrap())))
+    } else if case["key"] == "copy" {
+        clipboard::copy(&mut core, &keys, &session, case["text"].as_str().unwrap());
+        assert_eq!(
+            owner!(|s: &NativeView, _: &ModeGate| s.snapshot().unwrap().revision),
+            rev
         );
+        assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+        return;
+    } else if case["key"] == "copy-markdown-source" {
+        let ranges: Vec<(usize, usize)> = serde_json::from_value(case["ranges"].clone()).unwrap();
+        owner!(move |s: &NativeView, g: &ModeGate| {
+            g.to_source();
+            assert!(!g.rich_mode.get());
+            let snap = s.snapshot().unwrap();
+            s.select(
+                snap.revision,
+                snap.view_epoch,
+                nsh_base::editor::ExternalSelections { primary: 0, ranges },
+            )
+            .unwrap();
+            let before = s.snapshot().unwrap();
+            let depths = || s.inspect(|st, v| st.history_depth(st.view(v).unwrap().doc).unwrap());
+            let history = depths();
+            let id = crate::rich_owner::COPY_MARKDOWN;
+            let sibling = s.sibling_source().unwrap();
+            assert!(crate::rich_commands::availability(g, &sibling, id, false).is_err());
+            assert!(crate::rich_commands::availability_all(g, s, false, &[id])[id].is_ok());
+            assert!(crate::rich_commands::availability(g, s, id, false).is_ok());
+            assert!(matches!(
+                crate::rich_commands::run(g, s, id, false),
+                Ok(crate::rich_commands::Outcome::Applied {
+                    body_changed: false
+                })
+            ));
+            let after = s.snapshot().unwrap();
+            assert_eq!(
+                (before.revision, before.view_epoch, before.selections),
+                (after.revision, after.view_epoch, after.selections)
+            );
+            assert_eq!(history, depths());
+        });
+        assert_eq!(
+            clipboard::markdown_result(&mut core),
+            case["clipboard"].as_str().unwrap()
+        );
+        assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+        return;
+    } else if case["key"] == "copy-markdown" {
+        let before = owner!(|s: &NativeView, g: &ModeGate| parity::observe(s, g));
+        let value = clipboard::markdown(&mut core, &keys);
+        assert_eq!(value, case["clipboard"].as_str().unwrap());
+        assert_eq!(
+            owner!(|s: &NativeView, g: &ModeGate| parity::observe(s, g)),
+            before
+        );
+        assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+        eprintln!(
+            "QUIET_COPY {}",
+            serde_json::json!({"id":id,"payload":value,"state":before})
+        );
+        return;
+    } else if case["key"] == "paste" {
+        let mut paste = PasteEvent::new(case["text"].as_str().unwrap());
+        paste.html = case["html"].as_str().unwrap_or_default().to_owned();
+        let resource = case["pasteResource"].as_str();
+        match resource {
+            Some("file") => paste.uris.push("file:///C:/synthetic/fixture.pdf".into()),
+            Some("image") => {
+                let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgSGj4DwADJAHgh2eUVgAAAABJRU5ErkJggg==";
+                let (_, bytes) = nsh_core::platform::clipboard::decode_data_uri(png).unwrap();
+                paste.files.push(nsh_core::PastedFile::image(bytes));
+            }
+            None => (),
+            Some(other) => panic!("unknown paste resource {other}"),
+        }
+        change!(EventKind::Paste, EventPayload::Paste(Box::new(paste)));
+        if resource.is_some() && case["expected"].is_null() {
+            // This isolated RichEditor has no attachment consumer. A file event must
+            // not be reinterpreted as HTML or as the co-advertised text.
+            let revision = owner!(|s: &NativeView, _: &ModeGate| s.snapshot().unwrap().revision);
+            assert_eq!(revision, rev);
+            assert_eq!(session.state().doc(), before.doc());
+            assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+            return;
+        }
+    } else if case["key"] == "plain-paste" {
+        let request = clipboard::read_plain(&mut core, &keys);
+        if case["blurBeforeClipboard"] == true {
+            change!(EventKind::Blur, EventPayload::None);
+        }
+        event!(
+            ROOT_ID,
+            EventKind::Clipboard,
+            EventPayload::Map(vec![
+                ("id", PayloadValue::Number(request as f64)),
+                ("has", PayloadValue::Bool(true)),
+                (
+                    "text",
+                    PayloadValue::Str(case["text"].as_str().unwrap().into())
+                )
+            ])
+        );
+        if case["blurBeforeClipboard"] == true {
+            assert_eq!(session.state().doc(), before.doc());
+            assert_eq!(
+                owner!(|s: &NativeView, _: &ModeGate| s.snapshot().unwrap().revision),
+                rev
+            );
+            assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
+            return;
+        }
     } else {
         if let Some(prefix) = case["type"].as_str() {
             let mut value = String::new();
@@ -382,8 +664,6 @@ fn run(id: &str, eol: &str) {
         reopen(before.doc());
     });
     assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
-    fs::remove_file(&file).unwrap();
-    fs::remove_dir(&dir).unwrap();
     if let Some(expected) = case["expected"].as_str() {
         assert_eq!(disk, expected.replace('\n', eol));
     }

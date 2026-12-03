@@ -260,6 +260,25 @@ impl Body {
         }
         out
     }
+    /// Export a selected range as Unicode text with its authored line endings.
+    /// The disk encoding signature belongs to the file, not to its text.
+    pub fn source_spelling(&self, range: Range<usize>) -> Option<String> {
+        let slice = self.text.get_byte_slice(range.clone())?;
+        let codes = self.eol_codes(range);
+        let mut eols = codes.chars();
+        let mut out = String::with_capacity(slice.len_bytes());
+        for chunk in slice.chunks() {
+            for part in chunk.split_inclusive('\n') {
+                if let Some(line) = part.strip_suffix('\n') {
+                    out.push_str(line);
+                    out.push_str(Eol::from_code(eols.next()?).raw());
+                } else {
+                    out.push_str(part);
+                }
+            }
+        }
+        Some(out)
+    }
     pub fn dominant_eol(&self) -> Eol {
         let max = *self.counts.iter().max().unwrap();
         if max == 0 {

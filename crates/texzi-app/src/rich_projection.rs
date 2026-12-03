@@ -11,26 +11,42 @@ use serde_json::json;
 use std::{cell::OnceCell, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod block_handles;
 mod block_styles;
 mod code_actions;
+mod copy_markdown;
+pub(crate) mod equations;
 mod fenced_input;
+mod folded_edits;
+pub(crate) mod footnotes;
 mod frontmatter;
 mod heading_deletion;
 mod heading_import;
 mod heading_spaces;
 mod input_markers;
 pub(crate) use heading_spaces::GeneratedSpaces;
+pub(crate) mod image_width;
 mod list_items;
 mod local_patch;
+#[path = "markdown_wiki.rs"]
+pub(crate) mod markdown_wiki;
 mod plain_insert;
 mod references;
 mod resources;
+mod selected_blocks;
 mod sidebar_positions;
+pub(crate) mod table_alignment;
+pub(crate) mod table_clear;
 mod table_header;
 mod table_inline;
+pub(crate) mod table_matrix;
 mod table_rows;
 mod table_structures;
 mod text_map;
+mod underline;
+pub(crate) mod wiki_images;
+mod wiki_projection;
+pub(crate) mod wiki_transfer;
 
 pub(crate) use frontmatter::{FRONTMATTER_NODE, FrontmatterField, FrontmatterValue};
 pub use resources::{ResourceKind, ResourceTarget, ResourceValues};
@@ -41,9 +57,13 @@ pub fn manager() -> ExtensionManager {
             json!({"history":false,"trailingNode":false,"typography":false,
                 "codeBlock":{"enableTabIndentation":true,"tabSize":4,"exitOnTripleEnter":false}}),
         ),
-        kit::table_kit(),
+        kit::table_kit().configure(json!({"table": {"allowTableNodeSelection": true}})),
         frontmatter::extension(),
         table_inline::extension(),
+        equations::extension(),
+        table_inline::note_extension(),
+        wiki_images::extension(),
+        wiki_projection::extension(),
     ])
     .expect("fixed rich schema")
 }
@@ -57,6 +77,21 @@ pub struct Block {
     text_map: text_map::TextMap,
 }
 impl Block {
+    /// Preserve whole-block source selection/deletion for a display equation
+    /// even though its owned LaTeX field can now be edited in rich mode.
+    pub(crate) fn has_source_action(&self) -> bool {
+        self.opaque
+            || self.node.ty().name() == "paragraph"
+                && self.node.child_count() == 1
+                && self.node.child(0).ty().name() == equations::NODE
+                && self
+                    .node
+                    .child(0)
+                    .attrs()
+                    .get("display")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+    }
     fn table_source_span(&self, source: &str) -> Range<usize> {
         let start = self
             .table_header_marker(source)
@@ -76,8 +111,14 @@ pub struct Projection {
     pub source: String,
     pub doc: Node,
     pub blocks: Vec<Block>,
+    handle_siblings: block_handles::HandleSiblings,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
     pub(crate) generated_spaces: GeneratedSpaces,
+    pub(crate) literal_footnotes: Vec<usize>,
+}
+pub(crate) use resources::new_image_source;
+pub(crate) fn headerless_table_marker() -> &'static str {
+    table_header::MARKER
 }
 type SourceEdit = (Range<usize>, String);
 fn message(e: impl std::fmt::Display) -> String {
@@ -405,10 +446,67 @@ impl Projection {
         applied: &[Transaction],
         projection: &mut Option<Self>,
     ) -> Result<Vec<SourceEdit>, String> {
+        if let Some((edit, verified)) = image_width::verify(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
+        if let Some((edit, verified)) = equations::verify(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
+        if let Some((edits, verified)) = folded_edits::verified(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(edits);
+        }
+        if let Some((edit, verified)) = wiki_transfer::verified(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
+        if let Some((edit, verified)) = selected_blocks::edit(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
+        if let Some((edits, verified)) = crate::rich_commands::mark_edits(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(edits);
+        }
+        if let Some((edits, verified)) = crate::rich_owner::slash_edits(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(edits);
+        }
+        if let Some((edits, verified)) = crate::rich_commands::spacing_edits(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(edits);
+        }
+        if applied
+            .iter()
+            .any(|tr| tr.get_meta("texziQuietToggleTodos").is_some())
+        {
+            let (edits, verified) = task_selection_edits(self, next)?;
+            *projection = Some(verified);
+            return Ok(edits);
+        }
         if let Some(edits) = code_actions::transaction_edits(self, next, applied)? {
             return Ok(edits);
         }
         if let Some(edits) = resources::transaction_edits(self, next, applied)? {
+            return Ok(edits);
+        }
+        if let Some((edits, verified)) = table_structures::grip_move::verified(self, next, applied)?
+        {
+            *projection = Some(verified);
+            return Ok(edits);
+        }
+        if let Some((edits, verified)) = table_clear::verified(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(edits);
+        }
+        if let Some((edits, verified)) = table_matrix::verified(self, next, applied)? {
+            *projection = Some(verified);
+            return Ok(edits);
+        }
+        if let Some((edits, verified)) = table_alignment::verified(self, next, applied)? {
+            *projection = Some(verified);
             return Ok(edits);
         }
         if let Some(edits) = table_structures::transaction_edits(self, next, applied)? {
@@ -432,6 +530,14 @@ impl Projection {
         }
         if steps.len() == 1 {
             if let Some(step) = steps[0].as_any().downcast_ref::<ReplaceStep>() {
+                if let Some((edits, verified)) = wiki_projection::split_label(self, next, step) {
+                    *projection = Some(verified);
+                    return Ok(edits);
+                }
+                if let Some((edit, verified)) = wiki_projection::relabel(self, next, step) {
+                    *projection = Some(verified);
+                    return Ok(vec![edit]);
+                }
                 if let Some((edit, verified)) = table_inline::paste_edit(self, next, step)? {
                     *projection = Some(verified);
                     return Ok(vec![edit]);
@@ -446,7 +552,7 @@ impl Projection {
                 if let Some((range, text)) = table_rows::append_edit(self, next, step)? {
                     let mut raw = self.source.clone();
                     raw.replace_range(range.clone(), &text);
-                    if Self::parse(next.ty().schema(), raw).is_ok_and(|p| &p.doc == next) {
+                    if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
                         return Ok(vec![(range, text)]);
                     }
                     return Err("新增表格行暂不能保真往返，原文未变".into());
@@ -470,7 +576,7 @@ impl Projection {
                             .ok_or("该列表拆分暂不能保真映射，原文未变")?;
                         let mut raw = self.source.clone();
                         raw.replace_range(range.clone(), &text);
-                        if Self::parse(next.ty().schema(), raw).is_ok_and(|p| &p.doc == next) {
+                        if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
                             return Ok(vec![(range, text)]);
                         }
                         return Err("该列表拆分不能保真往返，原文未变".into());
@@ -513,8 +619,7 @@ impl Projection {
                             let mut raw = self.source.clone();
                             raw.replace_range(a..h, &text);
                             if (a != h || !text.is_empty())
-                                && Self::parse(next.ty().schema(), raw)
-                                    .is_ok_and(|p| &p.doc == next)
+                                && Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next)
                             {
                                 return Ok(vec![(a..h, text)]);
                             }
@@ -538,9 +643,7 @@ impl Projection {
                                     let replacement = format!("{text}\n");
                                     let mut raw = self.source.clone();
                                     raw.replace_range(a..h, &replacement);
-                                    if Self::parse(next.ty().schema(), raw)
-                                        .is_ok_and(|p| &p.doc == next)
-                                    {
+                                    if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
                                         return Ok(vec![(a..h, replacement)]);
                                     }
                                     return Err("该空围栏输入暂不能保真往返，原文未变".into());
@@ -593,7 +696,7 @@ impl Projection {
         let verify = |separator: String| {
             let mut source = self.source.clone();
             source.insert_str(byte, &separator);
-            let verified = Self::parse(next.ty().schema(), source).ok()?;
+            let verified = Self::parse_live(next, source).ok()?;
             (&verified.doc == next).then_some(((byte..byte, separator), verified))
         };
         if let Some(plain) = verify("\n\n".into()) {
@@ -625,8 +728,10 @@ impl Projection {
         let mut base = 0;
         let target = self.blocks.iter().enumerate().find_map(|(index, block)| {
             let end = base + block.node.node_size();
-            let exact =
-                block.opaque && block.frontmatter.is_none() && step.from == base && step.to == end;
+            let exact = block.has_source_action()
+                && block.frontmatter.is_none()
+                && step.from == base
+                && step.to == end;
             base = end;
             exact.then_some((index, block))
         });
@@ -678,7 +783,7 @@ impl Projection {
         for range in candidates {
             let mut raw = self.source.clone();
             raw.replace_range(range.clone(), "");
-            if Self::parse(next.ty().schema(), raw).is_ok_and(|p| &p.doc == next) {
+            if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
                 return Ok(Some((range, String::new())));
             }
         }
@@ -733,6 +838,13 @@ impl Projection {
         Ok(edits)
     }
     pub fn parse(schema: &Schema, source: String) -> Result<Self, String> {
+        Self::parse_with_literal_notes(schema, source, Vec::new())
+    }
+    pub(crate) fn parse_with_literal_notes(
+        schema: &Schema,
+        source: String,
+        literal_footnotes: Vec<usize>,
+    ) -> Result<Self, String> {
         let trace =
             std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1"));
         if trace {
@@ -749,6 +861,13 @@ impl Projection {
             .map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
         list_items::recognize_empty_tasks(&mut tree, &source);
+        if source.contains("[^") {
+            footnotes::expose_definitions(&mut tree, &source);
+            footnotes::recognize_unresolved(&mut tree, &source);
+            if !literal_footnotes.is_empty() {
+                footnotes::keep_literal(&mut tree, &source, &literal_footnotes);
+            }
+        }
         let mut blocks = Vec::new();
         let children = tree.children().ok_or("missing Markdown root")?;
         let definitions: Vec<_> = children
@@ -808,7 +927,24 @@ impl Projection {
             let mut table_inline_spans = Vec::new();
             let mut opaque = contains_opaque(child, false, &mut table_inline_spans)
                 || raw.trim_start().starts_with(":::");
-            let parsed = if opaque {
+            let underlined = ((opaque || !table_inline_spans.is_empty())
+                && raw.contains("<u>")
+                && raw.contains("</u>")
+                && !raw.trim_start().starts_with(":::"))
+            .then(|| underline::import(schema, child, &source, &definitions))
+            .flatten();
+            let has_underline = underlined.is_some();
+            let parsed = if let mdast::Node::Math(math) = child
+                && let Some(display) = equations::display(schema, raw, math)
+            {
+                opaque = false;
+                Some(display)
+            } else if let Some(display) = equations::standalone_display(schema, raw, child) {
+                Some(display)
+            } else if let Some(node) = underlined {
+                opaque = false;
+                Some(node)
+            } else if opaque {
                 None
             } else if !table_inline_spans.is_empty() {
                 table_inline::import(schema, child, &source, &definitions, &table_inline_spans)
@@ -856,9 +992,17 @@ impl Projection {
                 node = ordinary;
                 block_source.start = start;
             }
+            let mut text_map =
+                text_map::TextMap::build(&node, child, &source, opaque, span, has_underline);
+            if !opaque && raw.contains("[[") {
+                if raw.contains("![[") {
+                    wiki_images::display(child, &source, &mut node, &mut text_map);
+                }
+                wiki_projection::display(child, &source, &mut node, &mut text_map);
+            }
             blocks.push(Block {
                 source: block_source,
-                text_map: text_map::TextMap::build(&node, child, &source, opaque, span),
+                text_map,
                 node,
                 opaque,
                 frontmatter: None,
@@ -938,7 +1082,9 @@ impl Projection {
             source,
             doc,
             blocks,
+            handle_siblings: Default::default(),
             resources: OnceCell::new(),
+            literal_footnotes,
             generated_spaces: Default::default(),
         })
     }
@@ -1004,12 +1150,14 @@ impl Projection {
             if let Some(patch) = local_patch::block_patch(self, first, next) {
                 let mut raw = self.source.clone();
                 raw.replace_range(patch.0.clone(), &patch.1);
-                if Self::parse(next.ty().schema(), raw).is_ok_and(|p| &p.doc == next) {
+                if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
                     return Ok(Some(patch));
                 }
             }
-            if let Some(patch) =
-                task_toggle_patch(&self.blocks[first], next.child(first), &self.source)?
+            if let Some(mut patches) =
+                task_toggle_edits(&self.blocks[first], next.child(first), &self.source)?
+                && patches.len() == 1
+                && let Some(patch) = patches.pop()
             {
                 return Ok(Some(patch));
             }
@@ -1055,6 +1203,9 @@ impl Projection {
         let mut pieces = Vec::new();
         for i in first..new_end {
             let node = next.child(i);
+            if wiki_projection::contains_projected_mark(node) {
+                return Err("此操作暂不能保留 Wiki 链接的原始写法，可切换到源码编辑。".into());
+            }
             let doc = root(&self.doc.ty().schema(), vec![node.clone()])?;
             let mut piece = MarkdownFormat::default().serialize(&doc).map_err(message)?;
             if piece.ends_with('\n') {
@@ -1453,7 +1604,7 @@ mod tests {
         }
     }
     #[test]
-    fn math_footnote_and_custom_extension_display_complete_literal_source_blocks() {
+    fn editable_equations_and_footnotes_preserve_custom_source_blocks() {
         let m = manager();
         let raw = "anchor\n\n$x_1 + y^2$\n\n$$\na + b = c\n$$\n\ntext[^note]\n\n[^note]: note body\n\n::: custom\nopaque body\n:::\n\nend\n";
         let p = Projection::parse(m.schema(), raw.into()).unwrap();
@@ -1463,18 +1614,28 @@ mod tests {
             .filter(|b| b.opaque)
             .map(|b| b.node.text_content())
             .collect();
-        for expected in [
-            "$x_1 + y^2$",
-            "$$\na + b = c\n$$",
-            "text[^note]",
-            "[^note]: note body",
-            "::: custom\nopaque body\n:::",
-        ] {
-            assert!(
-                literal.iter().any(|text| text == expected),
-                "missing {expected:?}, literal blocks {literal:?}"
-            );
+        for (index, raw_formula, display) in
+            [(1, "$x_1 + y^2$", false), (2, "$$\na + b = c\n$$", true)]
+        {
+            let block = &p.blocks[index];
+            assert!(!block.opaque);
+            let atom = block.node.child(0);
+            assert_eq!(atom.ty().name(), super::equations::NODE);
+            assert_eq!(atom.attrs()["source"], raw_formula);
+            assert_eq!(atom.attrs()["display"], display);
+            assert_eq!(&p.source[block.source.clone()], raw_formula);
         }
+        assert!(
+            literal
+                .iter()
+                .any(|text| text == "::: custom\nopaque body\n:::")
+        );
+        assert_eq!(
+            footnotes::id_of_reference(p.blocks[3].node.child(1)),
+            Some("note")
+        );
+        assert_eq!(p.blocks[4].node.text_content(), "[^note]: note body");
+        assert!(!p.blocks[4].opaque);
         assert_eq!(p.source, raw);
     }
     #[test]
@@ -1630,14 +1791,14 @@ mod tests {
         }
     }
 }
-fn contains_opaque(
-    n: &mdast::Node,
+fn contains_opaque<'a>(
+    n: &'a mdast::Node,
     in_table_cell: bool,
-    table_inline_spans: &mut Vec<Range<usize>>,
+    table_inline_spans: &mut Vec<&'a mdast::Node>,
 ) -> bool {
-    if in_table_cell && table_inline::raw_phrase(n) {
-        if let Some(position) = n.position() {
-            table_inline_spans.push(position.start.offset..position.end.offset);
+    if table_inline::node_name(n, in_table_cell).is_some() {
+        if n.position().is_some() {
+            table_inline_spans.push(n);
             return false;
         }
         return true;
@@ -1765,17 +1926,12 @@ fn empty_position(b: &Block, source: &str) -> Option<usize> {
     Some(b.source.start)
 }
 
-fn task_toggle_patch(
+fn task_toggle_edits(
     b: &Block,
     next: &Node,
     source: &str,
-) -> Result<Option<(Range<usize>, String)>, String> {
-    fn walk(
-        a: &Node,
-        z: &Node,
-        index: &mut usize,
-        changed: &mut Option<(usize, bool, bool)>,
-    ) -> bool {
+) -> Result<Option<Vec<SourceEdit>>, String> {
+    fn walk(a: &Node, z: &Node, index: &mut usize, changed: &mut Vec<(usize, bool, bool)>) -> bool {
         if a.ty().name() != z.ty().name()
             || a.text() != z.text()
             || a.child_count() != z.child_count()
@@ -1788,7 +1944,7 @@ fn task_toggle_patch(
             *index += 1;
         }
         if !a.same_markup(z) {
-            if !task || a.marks() != z.marks() || changed.is_some() {
+            if !task || a.marks() != z.marks() {
                 return false;
             }
             let mut old = a.attrs().clone();
@@ -1802,17 +1958,17 @@ fn task_toggle_patch(
             if old != new || x == y {
                 return false;
             }
-            *changed = Some((ordinal, x, y));
+            changed.push((ordinal, x, y));
         }
         (0..a.child_count()).all(|i| walk(a.child(i), z.child(i), index, changed))
     }
-    let mut change = None;
+    let mut change = Vec::new();
     if !walk(&b.node, next, &mut 0, &mut change) {
         return Ok(None);
     }
-    let Some((ordinal, old, new)) = change else {
+    if change.is_empty() {
         return Ok(None);
-    };
+    }
     fn tasks(n: &mdast::Node, out: &mut Vec<(usize, bool)>) {
         if let mdast::Node::ListItem(item) = n {
             if let (Some(done), Some(p)) = (item.checked, item.position.as_ref()) {
@@ -1826,48 +1982,81 @@ fn task_toggle_patch(
         }
     }
     let raw = &source[b.source.clone()];
-    let ast = parse_import_gfm(raw).map_err(message)?;
+    let mut ast = parse_import_gfm(raw).map_err(message)?;
+    list_items::recognize_empty_tasks(&mut ast, raw);
     let mut items = Vec::new();
     tasks(&ast, &mut items);
-    let &(start, done) = items
-        .get(ordinal)
-        .ok_or("任务标记源位置不可映射，原文未变")?;
-    if done != old {
-        return Err("任务标记源状态不一致，原文未变".into());
+    change
+        .into_iter()
+        .map(|(ordinal, old, new)| {
+            let &(start, done) = items
+                .get(ordinal)
+                .ok_or("任务标记源位置不可映射，原文未变")?;
+            if done != old {
+                return Err("任务标记源状态不一致，原文未变".into());
+            }
+            let line = raw[start..].split('\n').next().unwrap_or("");
+            // Bind the marker to the actual list prefix; never search the item's text.
+            let bullet = line.trim_start_matches(|c| c == ' ' || c == '\t');
+            if !bullet
+                .as_bytes()
+                .first()
+                .is_some_and(|b| matches!(*b, b'-' | b'+' | b'*'))
+            {
+                return Err("任务列表前缀不可映射，原文未变".into());
+            }
+            let spacing = &bullet[1..];
+            if !spacing
+                .as_bytes()
+                .first()
+                .is_some_and(|b| *b == b' ' || *b == b'\t')
+            {
+                return Err("任务列表间隔不可映射，原文未变".into());
+            }
+            let task = spacing.trim_start_matches(|c| c == ' ' || c == '\t');
+            let matches = if old {
+                task.starts_with("[x]") || task.starts_with("[X]")
+            } else {
+                task.starts_with("[ ]")
+            };
+            if !matches
+                || !task
+                    .as_bytes()
+                    .get(3)
+                    .is_none_or(|b| *b == b' ' || *b == b'\t')
+            {
+                return Err("任务标记源语法不可映射，原文未变".into());
+            }
+            let marker = line.len() - task.len();
+            let at = b.source.start + start + marker + 1;
+            Ok((at..at + 1, if new { "x" } else { " " }.into()))
+        })
+        .collect::<Result<Vec<_>, String>>()
+        .map(Some)
+}
+
+fn task_selection_edits(
+    p: &Projection,
+    next: &Node,
+) -> Result<(Vec<SourceEdit>, Projection), String> {
+    let mismatch = "任务选区的源码已变化，原文未变";
+    if p.blocks.len() != next.child_count() {
+        return Err(mismatch.into());
     }
-    let line = raw[start..].split('\n').next().unwrap_or("");
-    // Bind the marker to the actual list prefix; never search the item's text.
-    let bullet = line.trim_start_matches(|c| c == ' ' || c == '\t');
-    if !bullet
-        .as_bytes()
-        .first()
-        .is_some_and(|b| matches!(*b, b'-' | b'+' | b'*'))
-    {
-        return Err("任务列表前缀不可映射，原文未变".into());
+    let mut edits = Vec::new();
+    for (index, block) in p.blocks.iter().enumerate() {
+        let after = next.child(index);
+        if &block.node != after {
+            edits.extend(task_toggle_edits(block, after, &p.source)?.ok_or(mismatch)?);
+        }
     }
-    let spacing = &bullet[1..];
-    if !spacing
-        .as_bytes()
-        .first()
-        .is_some_and(|b| *b == b' ' || *b == b'\t')
-    {
-        return Err("任务列表间隔不可映射，原文未变".into());
+    let mut raw = p.source.clone();
+    for (range, value) in edits.iter().rev() {
+        raw.replace_range(range.clone(), value);
     }
-    let task = spacing.trim_start_matches(|c| c == ' ' || c == '\t');
-    let matches = if old {
-        task.starts_with("[x]") || task.starts_with("[X]")
-    } else {
-        task.starts_with("[ ]")
-    };
-    if !matches
-        || !task
-            .as_bytes()
-            .get(3)
-            .is_none_or(|b| *b == b' ' || *b == b'\t')
-    {
-        return Err("任务标记源语法不可映射，原文未变".into());
+    let verified = Projection::parse_live(next, raw)?;
+    if &verified.doc != next {
+        return Err(mismatch.into());
     }
-    let marker = line.len() - task.len();
-    let at = b.source.start + start + marker + 1;
-    Ok(Some((at..at + 1, if new { "x" } else { " " }.into())))
+    Ok((edits, verified))
 }

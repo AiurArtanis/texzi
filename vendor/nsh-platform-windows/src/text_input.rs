@@ -2774,6 +2774,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 /// `pasteBehavior` says. The clipboard is read only here, on the user's
 /// paste.
 fn paste(surface: &Surface, view: &NshView, input: &InputState) {
+    let sequence = crate::system::clipboard_sequence();
     let text = crate::system::clipboard_text();
     if view.state().events.contains(EventKind::Paste) {
         let mut paste = nsh_core::PasteEvent::new(text.clone().unwrap_or_default());
@@ -2781,6 +2782,15 @@ fn paste(surface: &Surface, view: &NshView, input: &InputState) {
             paste.files.push(nsh_core::PastedFile::image(image));
         }
         paste.uris = crate::system::clipboard_files();
+        if paste.uris.is_empty() && sequence != 0 {
+            // Each format has its own Win32 lock. Never combine text and HTML
+            // taken from different clipboard owners during a paste.
+            if let Some(html) = crate::system::clipboard_html()
+                && sequence == crate::system::clipboard_sequence()
+            {
+                paste.html = html;
+            }
+        }
         surface.event(
             view.id(),
             EventKind::Paste,

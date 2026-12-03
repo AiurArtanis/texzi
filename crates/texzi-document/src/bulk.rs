@@ -2,6 +2,7 @@
 //! Unchanged and captured pieces carry their original EOL and source metadata.
 mod map;
 mod origins;
+pub(crate) mod reorder;
 use crate::{
     Body, Error, Snapshot,
     body::{
@@ -148,6 +149,9 @@ impl PreparedBulkBuilder {
         if self.identical(&range, pieces)? {
             return Ok(());
         }
+        self.write_pieces(range, pieces)
+    }
+    fn write_pieces(&mut self, range: Range<usize>, pieces: &[BulkPart<'_>]) -> Result<(), Error> {
         self.output.copy(
             &self.base.body,
             self.copied_until..range.start,
@@ -240,7 +244,10 @@ impl PreparedBulkBuilder {
         }
         Ok(cursor == range.end)
     }
-    pub fn finish(mut self) -> Result<PreparedBulk, Error> {
+    pub fn finish(self) -> Result<PreparedBulk, Error> {
+        self.finish_preserving_moved_origins(false)
+    }
+    fn finish_preserving_moved_origins(mut self, moved: bool) -> Result<PreparedBulk, Error> {
         if let Some(reason) = self.failed {
             return Err(reason);
         }
@@ -253,7 +260,7 @@ impl PreparedBulkBuilder {
                 &self.cancelled,
             )?;
             let (body, allocated) = self.output.finish(&self.base.body)?;
-            if self.base.body.same_serialization(&body, &self.cancelled)? {
+            if !moved && self.base.body.same_serialization(&body, &self.cancelled)? {
                 None
             } else {
                 let body = Arc::new(body);

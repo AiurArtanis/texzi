@@ -1,0 +1,3 @@
+* -text
+# The last field of this upstream seven-column TSV is often empty.
+src/emoji.tsv whitespace=-blank-at-eol
