@@ -143,10 +143,14 @@ impl SettingsView {
     }
 
     pub(super) fn focus(&self) {
+        self.search.focus();
+    }
+
+    pub(super) fn focus_target(&self) {
         if self.target.get_untracked().is_some() && self.field.node().is_some() {
             self.field.focus();
         } else {
-            self.search.focus();
+            self.focus();
         }
     }
 

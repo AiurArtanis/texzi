@@ -1,7 +1,7 @@
 use super::*;
 use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection};
 use nsh_core::{
-    Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, ROOT_ID, TextEngine,
+    Command, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, ROOT_ID, TextEngine,
     element::{Environment, JsEvent, Root},
     keymap::{Keymap, Keystroke},
     platform::{Appearance, Os},
@@ -118,6 +118,7 @@ struct Mounted {
     keys: Option<Arc<Keymap>>,
     change_count: u32,
     settings_scroll: Option<NodeId>,
+    focus_commands: Vec<NodeId>,
     rich: Option<RichLayout>,
     plain_font: Option<f32>,
 }
@@ -146,6 +147,7 @@ impl Mounted {
             keys: None,
             change_count: 0,
             settings_scroll: None,
+            focus_commands: Vec::new(),
             rich: None,
             plain_font: None,
         };
@@ -160,6 +162,12 @@ impl Mounted {
                 for item in batch.items {
                     match item {
                         MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::Command {
+                            id,
+                            command: Command::Focus,
+                        } => {
+                            self.focus_commands.push(id);
+                        }
                         MountItem::ViewProps { id, props } => {
                             if props.test_id.as_deref() == Some("texzi.settings.scroll") {
                                 self.settings_scroll = Some(id);
@@ -221,6 +229,11 @@ impl Mounted {
             .iter()
             .find_map(|(&id, name)| (name == label).then_some(id))
             .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    fn next_display_frame(&mut self) {
+        self.core.run_frame(std::time::Instant::now());
+        self.pump();
     }
 
     fn plain_tab(&self) -> String {
@@ -404,4 +417,41 @@ fn switching_out_keeps_the_settings_scroller_until_the_tab_is_closed() {
     assert_eq!(mounted.settings_scroll, None);
     mounted.press("设置");
     assert_ne!(mounted.settings_scroll.unwrap(), original);
+}
+
+#[test]
+fn returning_to_settings_keeps_the_scroll_position_after_an_appearance_deep_link() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let mut mounted = Mounted::new(480.0, 1.5);
+    mounted.key("ctrl+,");
+    mounted.next_display_frame();
+    let scroller = mounted.settings_scroll.unwrap();
+    let theme = mounted.labeled("主题");
+    assert_eq!(mounted.focus_commands.last(), Some(&theme));
+    mounted
+        .core
+        .set_scroll_offset(scroller, point(px(0.0), px(300.0)), 0);
+    mounted.pump();
+    let anchor = mounted.core.measure(theme).unwrap();
+    let viewport = mounted.core.measure(scroller).unwrap();
+    assert!(anchor.page.y.0 + anchor.frame.size.height.0 < viewport.page.y.0);
+
+    mounted.press(&mounted.plain_tab());
+    mounted.focus_commands.clear();
+    mounted.press("设置标签");
+    assert_eq!(mounted.settings_scroll, Some(scroller));
+    assert_eq!(mounted.core.measure(theme).unwrap().page.y, anchor.page.y);
+    mounted.next_display_frame();
+    assert_eq!(mounted.core.measure(theme).unwrap().page.y, anchor.page.y);
+    let search = mounted.labeled("搜索设置");
+    assert_eq!(mounted.focus_commands.last(), Some(&search));
+    assert!(!mounted.focus_commands.contains(&theme));
+
+    mounted.focus_commands.clear();
+    mounted.key("ctrl+,");
+    mounted.next_display_frame();
+    assert_eq!(mounted.focus_commands.last(), Some(&theme));
 }

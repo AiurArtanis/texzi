@@ -704,6 +704,10 @@ impl Shell {
     }
 
     fn show_settings(self: &Rc<Self>) {
+        self.open_settings(false);
+    }
+
+    fn open_settings(self: &Rc<Self>, reveal_target: bool) {
         if self.modal.get() || self.current().is_some_and(|doc| doc.gate.busy()) {
             return;
         }
@@ -711,8 +715,25 @@ impl Shell {
         self.cancel_quick(false);
         self.panel.set(String::new());
         self.leave_editor_document(None);
+        self.goto_line.advance_focus();
         self.settings_tab.set(SettingsTab::Active);
-        self.restore_editor_focus();
+        if reveal_target {
+            let focus_epoch = self.goto_line.focus_epoch();
+            let shell = Rc::downgrade(self);
+            self.owner.run(|| {
+                spawn(async move {
+                    let _ = next_frame().await;
+                    if let Some(shell) = shell.upgrade()
+                        && shell.settings_active()
+                        && shell.goto_line.focus_epoch() == focus_epoch
+                    {
+                        shell.settings_view.focus_target();
+                    }
+                });
+            });
+        } else {
+            self.restore_editor_focus();
+        }
     }
 
     fn dismiss_settings(self: &Rc<Self>, close: bool) {
@@ -2783,7 +2804,7 @@ impl Shell {
             "texzi.commandPalette.open"=>self.open_quick("commands"),
             "texzi.navigation.spotlight"=>self.open_quick("spotlight"),
             "texzi.navigation.quickOpen"=>self.open_quick("files"),
-            "texzi.settings.open"=>{self.settings_view.open_appearance();self.show_settings();},
+            "texzi.settings.open"=>{self.settings_view.open_appearance();self.open_settings(true);},
             "texzi.view.openPagedPreview"=>large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
             text_transform_panel::COMMAND => text_transform_panel::open(self),
@@ -6072,7 +6093,7 @@ fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
                         if let Some(setting) = settings::ENABLED.iter().copied().find(|item| *item == setting) {
                             run.run_checked("texzi.navigation.quickOpen", |shell| {
                                 shell.settings_view.locate(setting);
-                                shell.show_settings();
+                                shell.open_settings(true);
                             });
                         }
                     } else {
