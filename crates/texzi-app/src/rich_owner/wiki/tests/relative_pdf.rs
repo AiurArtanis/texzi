@@ -67,12 +67,24 @@ fn mounted_named_document_pdf_uses_only_file_request_and_preserves_bytes() {
         ));
         m.settle(core);
     };
+    let assert_opened_file = |m: &mut Mount, expected: &std::path::Path| {
+        let paths = std::mem::take(&mut m.file_opens);
+        let [opened] = paths.as_slice() else {
+            panic!("expected one file request, got {paths:?}");
+        };
+        assert!(opened.is_absolute());
+        // Windows can give the fixture's temporary directory in 8.3 form.
+        assert_eq!(
+            opened.canonicalize().unwrap(),
+            expected.canonicalize().unwrap()
+        );
+    };
     activate("材料", &mut m, &mut core);
     eprintln!("PDF mounted ordinary OpenPath={:?}", m.file_opens);
-    assert_eq!(std::mem::take(&mut m.file_opens), [target.clone()]);
+    assert_opened_file(&mut m, &target);
     activate("定义链接", &mut m, &mut core);
     eprintln!("PDF mounted reference OpenPath={:?}", m.file_opens);
-    assert_eq!(std::mem::take(&mut m.file_opens), [target.clone()]);
+    assert_opened_file(&mut m, &target);
     activate("附件名", &mut m, &mut core);
     let from = source.clone();
     m.inspect(&mut core, move |g| {
@@ -87,7 +99,7 @@ fn mounted_named_document_pdf_uses_only_file_request_and_preserves_bytes() {
     });
     m.settle(&mut core);
     eprintln!("PDF mounted wiki OpenPath={:?}", m.file_opens);
-    assert_eq!(std::mem::take(&mut m.file_opens), [target.clone()]);
+    assert_opened_file(&mut m, &target);
     activate("未找到", &mut m, &mut core);
     assert!(m.file_opens.is_empty());
     assert!(m.inspect(&mut core, |g| g.status.get_untracked().contains("无法读取")));
@@ -103,7 +115,7 @@ fn mounted_named_document_pdf_uses_only_file_request_and_preserves_bytes() {
     });
     m.settle(&mut core);
     activate("材料", &mut m, &mut core);
-    assert_eq!(std::mem::take(&mut m.file_opens), [second_pdf.clone()]);
+    assert_opened_file(&mut m, &second_pdf);
     m.inspect(&mut core, |g| g.pdf_document_path.get().unwrap().set(None));
     m.settle(&mut core);
     activate("材料", &mut m, &mut core);

@@ -210,9 +210,15 @@ fn local_pdf_resolution_is_explicit_relative_and_extension_limited() {
     );
     let wiki = WikiIndex::new("[[./附件/报告 A.PdF|讲义]] ![[./附件/报告 A.PdF|原样]]");
     assert_eq!(wiki.links().len(), 1);
+    let WikiDestination::ExternalPdf(resolved) =
+        wiki.links()[0].destination(Some(&source)).unwrap()
+    else {
+        panic!("expected the local PDF destination");
+    };
+    assert!(resolved.is_absolute());
     assert_eq!(
-        wiki.links()[0].destination(Some(&source)),
-        Ok(WikiDestination::ExternalPdf(pdf))
+        resolved.canonicalize().unwrap(),
+        pdf.canonicalize().unwrap()
     );
     assert_eq!(
         wiki.links()[0].destination(None),
