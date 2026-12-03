@@ -297,7 +297,6 @@ struct Document {
     auto_save: Rc<auto_save::State>,
     pending_mode: Signal<Option<bool>>,
     import_complete: Cell<bool>,
-    progress: ElementRef,
     body: ElementRef,
 }
 impl Document {
@@ -1391,7 +1390,6 @@ impl Shell {
             auto_save: self.owner.run(|| Rc::new(auto_save::State::new())),
             pending_mode: self.owner.run(|| signal(None)),
             import_complete: Cell::new(false),
-            progress: self.owner.run(element_ref),
             body: self.owner.run(element_ref),
         })
     }
@@ -2471,7 +2469,6 @@ impl Shell {
             auto_save: doc.auto_save.clone(),
             pending_mode: signal(None),
             import_complete: Cell::new(doc.import_complete.get()),
-            progress: element_ref(),
             body: element_ref(),
         });
         self.split_share.set(splitter::EQUAL_SHARE);
@@ -2880,7 +2877,7 @@ impl Shell {
         let shell = self.clone();
         self.owner.run(|| {
             spawn(async move {
-                wait_for_editor_frame(doc.progress).await;
+                wait_for_editor_frame(doc.body).await;
                 let still_open = || {
                     shell.contains_view(&doc)
                         && (!target_rich || doc.is_markdown())
@@ -3607,7 +3604,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 .right(right_inset)
                 .z_index(1)
                 .pointer_events(PointerEvents::None)
-                .element_ref(&doc.progress)
                 .child(
                     text(move || status_doc.gate.status.get())
                         .number_of_lines(1)
