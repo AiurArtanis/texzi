@@ -284,7 +284,11 @@ pub(super) fn secondary(shell: Rc<Shell>) -> impl IntoElement {
 mod tests {
     use super::*;
     use crate::editor_owner::NativeView;
-    use nsh_core::{ApproxTextEngine, Core, Size, element::Root};
+    use nsh_core::{
+        ApproxTextEngine, Core, Size,
+        element::{Environment, Root},
+        platform::Os,
+    };
 
     #[test]
     fn labels_keep_directory_boundaries_and_verbatim_save_as_paths() {
@@ -330,6 +334,10 @@ mod tests {
     #[test]
     fn tree_paths_keep_case_sensitive_file_entries_distinct() {
         let mut core = Core::new(ApproxTextEngine, Size::new(px(500.0), px(400.0)));
+        core.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
         core.mount_root(&Root::new::<CaseSensitiveTreeFixture>(|| ()));
         for _ in 0..4 {
             core.run_component_tasks();
@@ -420,16 +428,23 @@ mod tests {
                 height: px(100.0),
             },
         );
+        core.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
         core.mount_root(&Root::new::<SaveStatusFixture>(|| ()));
         core.run_component_tasks();
         let _ = core.commit();
     }
 
     const LONG_NAME: &str = "这是一份用于验证窄窗状态栏仍能保留写盘操作与状态字样的长文件名.txt";
+    const NOTICE: &str = "无法写入另一份文档：请保留当前修改并检查工作区目录的权限";
 
     #[derive(Clone, PartialEq, Props)]
     struct NarrowStatusProps {
         multi_selection: bool,
+        receipt: bool,
+        notice: bool,
     }
 
     #[component]
@@ -460,33 +475,44 @@ mod tests {
                 )
                 .unwrap();
         }
-        shell.last_save_receipt.set(Some(SaveReceipt {
-            doc_id: 100,
-            saved_path: r"C:\other-folder\previous-receipt.txt".into(),
-            saved_revision: Some(7),
-            newer_edits_at_completion: true,
-        }));
+        if props.receipt {
+            shell.last_save_receipt.set(Some(SaveReceipt {
+                doc_id: 100,
+                saved_path: r"C:\other-folder\previous-receipt.txt".into(),
+                saved_revision: Some(7),
+                newer_edits_at_completion: true,
+            }));
+        }
+        if props.notice {
+            shell.notice.set(NOTICE.into());
+        }
         super::super::status_bar(shell)
     }
 
     #[test]
     fn narrow_slots_keep_the_state_word_and_actions_inside_335_dip() {
         for multi_selection in [false, true] {
-            check_narrow_slots(multi_selection);
+            check_status_slots(335.0, multi_selection, true, false);
+            check_status_slots(335.0, multi_selection, true, true);
         }
     }
 
-    fn check_narrow_slots(multi_selection: bool) {
+    #[test]
+    fn status_actions_keep_the_right_edge_without_a_save_receipt() {
+        for width in [335.0, 960.0] {
+            check_status_slots(width, false, false, false);
+        }
+    }
+
+    fn check_status_slots(width: f32, multi_selection: bool, receipt: bool, notice: bool) {
         use nsh_core::{
             MountItem,
             desktop::{WindowMode, WindowPlacement, WindowState},
-            element::Environment,
             geometry::point,
-            platform::Os,
         };
         use std::collections::BTreeMap;
 
-        let size = Size::new(px(335.0), px(40.0));
+        let size = Size::new(px(width), px(40.0));
         let bounds = Bounds::new(point(px(0.0), px(0.0)), size);
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
@@ -499,7 +525,11 @@ mod tests {
             ..Default::default()
         });
         core.mount_root(&Root::new::<NarrowStatusFixture>(move || {
-            NarrowStatusProps { multi_selection }
+            NarrowStatusProps {
+                multi_selection,
+                receipt,
+                notice,
+            }
         }));
         let mut names = BTreeMap::new();
         for _ in 0..6 {
@@ -526,31 +556,45 @@ mod tests {
         let full_receipt =
             r"最近已保存：C:\other-folder\previous-receipt.txt · 仍有较新的未保存修改";
         assert!(names.contains_key(&primary));
-        assert!(names.contains_key(full_receipt));
-        let receipt = core.measure(names[full_receipt]).unwrap();
-        // The longer multi-selection caption has priority over the tail of a receipt.
-        let receipt_min = if multi_selection { 24.0 } else { 32.0 };
-        assert!(receipt.frame.size.width.0 >= receipt_min, "{receipt:?}");
         let cursor = if multi_selection {
             "3 个光标，共选中 15 个字符"
         } else {
             "转到行/列（当前：行 1，列 1）"
         };
-        for label in [
-            "未保存",
-            cursor,
-            "转换换行符（当前：CRLF）",
-            "选择语言模式（当前：纯文本）",
-        ] {
+        let language = "选择语言模式（当前：纯文本）";
+        for label in ["未保存", cursor, "转换换行符（当前：CRLF）", language] {
             let node = names
                 .get(label)
                 .unwrap_or_else(|| panic!("{label} must be mounted"));
             let bounds = core.measure(*node).unwrap();
             assert!(bounds.frame.size.width.0 > 0.0, "{label}");
             assert!(
-                bounds.page.x.0 >= 0.0 && bounds.page.x.0 + bounds.frame.size.width.0 <= 335.0,
+                bounds.page.x.0 >= 0.0 && bounds.page.x.0 + bounds.frame.size.width.0 <= width,
                 "{label}: {bounds:?}"
             );
+        }
+        let language = core.measure(names[language]).unwrap();
+        let right = language.page.x.0 + language.frame.size.width.0;
+        assert!((right - (width - 12.0)).abs() < 0.1, "{language:?}");
+        if receipt {
+            let receipt = core.measure(names[full_receipt]).unwrap();
+            // The longer multi-selection caption has priority over the tail of a receipt.
+            let receipt_min = if notice {
+                1.0
+            } else if multi_selection {
+                24.0
+            } else {
+                32.0
+            };
+            assert!(receipt.frame.size.width.0 >= receipt_min, "{receipt:?}");
+            let cursor = core.measure(names[cursor]).unwrap();
+            assert!(receipt.page.x.0 + receipt.frame.size.width.0 <= cursor.page.x.0);
+        }
+        if notice {
+            let notice = core.measure(names[NOTICE]).unwrap();
+            let cursor = core.measure(names[cursor]).unwrap();
+            assert!(notice.frame.size.width.0 > 0.0);
+            assert!(notice.page.x.0 + notice.frame.size.width.0 <= cursor.page.x.0);
         }
     }
 }

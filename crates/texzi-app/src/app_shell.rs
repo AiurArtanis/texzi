@@ -297,7 +297,6 @@ struct Document {
     auto_save: Rc<auto_save::State>,
     pending_mode: Signal<Option<bool>>,
     import_complete: Cell<bool>,
-    progress: ElementRef,
     body: ElementRef,
 }
 impl Document {
@@ -1391,7 +1390,6 @@ impl Shell {
             auto_save: self.owner.run(|| Rc::new(auto_save::State::new())),
             pending_mode: self.owner.run(|| signal(None)),
             import_complete: Cell::new(false),
-            progress: self.owner.run(element_ref),
             body: self.owner.run(element_ref),
         })
     }
@@ -2471,7 +2469,6 @@ impl Shell {
             auto_save: doc.auto_save.clone(),
             pending_mode: signal(None),
             import_complete: Cell::new(doc.import_complete.get()),
-            progress: element_ref(),
             body: element_ref(),
         });
         self.split_share.set(splitter::EQUAL_SHARE);
@@ -2880,7 +2877,7 @@ impl Shell {
         let shell = self.clone();
         self.owner.run(|| {
             spawn(async move {
-                wait_for_editor_frame(doc.progress).await;
+                wait_for_editor_frame(doc.body).await;
                 let still_open = || {
                     shell.contains_view(&doc)
                         && (!target_rich || doc.is_markdown())
@@ -3607,15 +3604,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 .right(right_inset)
                 .z_index(1)
                 .pointer_events(PointerEvents::None)
-                .element_ref(&doc.progress)
                 .child(
-                    text(move || match status_doc.pending_mode.get() {
-                        Some(true) => "正在切换到富文本…".into(),
-                        Some(false) => "正在切换到纯文本…".into(),
-                        None => status_doc.gate.status.get(),
-                    })
-                    .number_of_lines(1)
-                    .text_overflow(EllipsizeMode::Tail),
+                    text(move || status_doc.gate.status.get())
+                        .number_of_lines(1)
+                        .text_overflow(EllipsizeMode::Tail),
                 ),
         );
 
@@ -4756,7 +4748,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         }
     });
     let panels = s.clone();
-    let language = s.clone();
     let quick = s.clone();
     let status_shell = s.clone();
     let zen_footer = s.clone();
@@ -4994,7 +4985,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     )
             },
         ))
-        .child(language_picker::panel(language))
         .child(dynamic(move || {
             let mode = quick.panel.get();
             if !is_quick_panel(&mode) {
@@ -5034,6 +5024,7 @@ const LARGE_SOURCE_NO_HIGHLIGHT: &str = "大文件 · 无高亮";
 const LARGE_SOURCE_NO_WRAP: &str = "已暂停自动换行";
 const LARGE_IMPORT_COMPLETE: &str = "大文件加载完成 · 可编辑";
 const SAME_DOCUMENT_SPLIT_NOTICE: &str = "同一文档已拆分为两个独立视图，共享正文与撤销历史";
+const STATUS_INSET: f32 = 12.0;
 
 fn workbench_status(document: &Shell) -> (String, &'static str) {
     let mut message = document.notice.get();
@@ -5138,6 +5129,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
     let document = shell.clone();
     let status = computed(move || workbench_status(&document));
     let layout = shell.clone();
+    let message_layout = shell.clone();
     view()
         .element_ref(&shell.goto_line.chrome_focus())
         .h(px(metric("status")))
@@ -5145,28 +5137,42 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
         .flex_row()
         .items_center()
         .gap(move || px(if layout.compact_menu() { 4.0 } else { 8.0 }))
-        .px(px(12.0))
+        .px(px(STATUS_INSET))
         .bg(|| color("mica-statusbar"))
         .border_t(shell_border)
         .border_color(shell_divider)
         .text_color(secondary_foreground)
         .text_size(px(font_size("meta")))
         .tabular_nums()
-        .child(save_status::primary(shell.clone()))
-        .child(save_status::secondary(shell.clone()))
-        .child(dynamic(move || {
-            let (message, tone) = status.get();
-            (!message.is_empty()).then(|| {
-                text(message.clone())
-                    .accessible(true)
-                    .label(message)
-                    .text_color(move || color(tone))
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .number_of_lines(1)
-                    .text_overflow(EllipsizeMode::Tail)
-            })
-        }))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex_row()
+                .items_center()
+                .gap(move || {
+                    px(if message_layout.compact_menu() {
+                        4.0
+                    } else {
+                        8.0
+                    })
+                })
+                .child(save_status::primary(shell.clone()))
+                .child(save_status::secondary(shell.clone()))
+                .child(dynamic(move || {
+                    let (message, tone) = status.get();
+                    (!message.is_empty()).then(|| {
+                        text(message.clone())
+                            .accessible(true)
+                            .label(message)
+                            .text_color(move || color(tone))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .number_of_lines(1)
+                            .text_overflow(EllipsizeMode::Tail)
+                    })
+                })),
+        )
         .child(dynamic(move || {
             let doc = shell.selected_document()?;
             let compact = shell.compact_menu();
@@ -5183,7 +5189,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
             let mut fields = view()
                 .flex_row()
                 .items_center()
-                .min_w(px(0.0))
+                .flex_shrink_0()
                 .gap(px(if compact { 4.0 } else { 12.0 }));
             if let Some(position) = position {
                 fields = fields.child(goto_line::status_button(shell.clone(), position));
@@ -5214,22 +5220,10 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
             }
             let ending = line_endings::status_button(shell.clone(), newline);
             let language = language_picker::status_button(shell.clone(), doc);
-            if compact {
-                return Some(
-                    fields
-                        .flex_shrink_0()
-                        .child(ending)
-                        .child(language)
-                        .into_element(),
-                );
+            if !compact {
+                fields = fields.child(text(encoding).number_of_lines(1));
             }
-            Some(
-                fields
-                    .child(text(encoding).number_of_lines(1))
-                    .child(ending)
-                    .child(language)
-                    .into_element(),
-            )
+            Some(fields.child(ending).child(language).into_element())
         }))
 }
 

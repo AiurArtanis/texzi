@@ -316,8 +316,13 @@ impl RichOwner {
         if !p.verified_resource_transaction(next.doc(), &applied)? {
             protect_raw_blocks(&p, &applied)?;
         }
-        let (mut edits, verified_projection) =
-            p.transaction_edits_with_projection(next.doc(), &applied)?;
+        let (mut edits, verified_projection) = match rule_input
+            .as_ref()
+            .and_then(|_| p.input_marker_edits(next.doc()))
+        {
+            Some((edits, verified)) => (edits, Some(verified)),
+            None => p.transaction_edits_with_projection(next.doc(), &applied)?,
+        };
         if edits.is_empty() && old.doc() != next.doc() {
             return Err("该结构变更不能映射到原文，已保留原状态".into());
         }
@@ -385,12 +390,21 @@ impl RichOwner {
                     }
                     let mut typed_projection = Projection::parse(next.schema(), typed_raw)?;
                     typed_projection.carry_generated_spaces(&p, &input_edits);
-                    let (range, text) = typed_projection
-                        .patch(next.doc())?
-                        .ok_or("输入规则没有可提交的格式变化")?;
-                    let mut final_raw = typed_projection.source.clone();
-                    final_raw.replace_range(range.clone(), &text);
-                    let mut final_projection = Projection::parse(next.schema(), final_raw)?;
+                    let (format_edits, mut final_projection) =
+                        match typed_projection.input_marker_edits(next.doc()) {
+                            Some(verified) => verified,
+                            None => {
+                                let (range, text) = typed_projection
+                                    .patch(next.doc())?
+                                    .ok_or("输入规则没有可提交的格式变化")?;
+                                let mut final_raw = typed_projection.source.clone();
+                                final_raw.replace_range(range.clone(), &text);
+                                (
+                                    vec![(range, text)],
+                                    Projection::parse(next.schema(), final_raw)?,
+                                )
+                            }
+                        };
                     if final_projection.doc != *next.doc() {
                         return Err("输入规则不能保真往返，原文未变".into());
                     }
@@ -431,7 +445,7 @@ impl RichOwner {
                     if let Some(observe) = self.input_rule_checkpoint.borrow().as_ref() {
                         observe(&self.native);
                     }
-                    edits = vec![(range, text)];
+                    edits = format_edits;
                     final_projection.carry_generated_spaces(&typed_projection, &edits);
                     projected = final_projection;
                     typed_fallback = Some((typed_state, typed_applied, typed_projection));
