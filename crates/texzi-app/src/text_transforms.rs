@@ -286,15 +286,23 @@ impl Plan {
             self.rows_truncated = true;
             return;
         }
-        let before = make_snippet(self.body.source().byte_slice(before).chars());
-        let after = after
-            .map(|parts| make_snippet(parts.iter().flat_map(|part| text_chars(&self.body, part))));
+        let mut before_sample = Snippet::default();
+        before_sample.append(self.body.source().byte_slice(before).chars());
+        let mut cropped = before_sample.clipped();
+        let before = before_sample.finish();
+        let after = after.map(|parts| {
+            let mut after_sample = Snippet::default();
+            after_sample.append(parts.iter().flat_map(|part| text_chars(&self.body, part)));
+            cropped |= after_sample.clipped();
+            after_sample.finish()
+        });
+        let hidden_changes = cropped && after.as_ref() == Some(&before);
         self.push_preview(Row {
             line: line + 1,
             last_line: last + 1,
             before,
             after,
-            hidden_changes: false,
+            hidden_changes,
         });
     }
 
@@ -320,13 +328,18 @@ impl Plan {
 
     fn preview_replacement(&mut self, range: &Range<usize>, parts: &[BulkPart<'_>]) {
         let line = line_at(&self.body, range.start);
-        // A consumed LF can join the replacement to the next original row.
-        // Show that row too, except the phantom row beyond a final LF.
-        let last_offset = if range.is_empty() || range.end < self.body.len_bytes() {
-            range.end
-        } else {
-            range.end - 1
-        };
+        // A consumed LF joins the next original row only when the replacement
+        // leaves the boundary open. Captured and literal terminators both keep
+        // the following row separate from this change.
+        let terminal_lf_preserved = !range.is_empty()
+            && self.body.source().byte(range.end - 1) == b'\n'
+            && replacement_ends_in_lf(&self.body, parts);
+        let last_offset =
+            if !range.is_empty() && (range.end == self.body.len_bytes() || terminal_lf_preserved) {
+                range.end - 1
+            } else {
+                range.end
+            };
         let last = line_at(&self.body, last_offset);
         self.affected(line, last);
         if self.regex_row.as_ref().is_some_and(|row| line > row.last) {
@@ -688,6 +701,19 @@ fn text_chars<'a>(body: &'a Body, part: &'a BulkPart<'_>) -> impl Iterator<Item 
         .into_iter()
         .flat_map(|slice| slice.chars())
         .chain(literal.into_iter().flat_map(normalized_chars))
+}
+
+fn replacement_ends_in_lf(body: &Body, parts: &[BulkPart<'_>]) -> bool {
+    parts
+        .iter()
+        .rev()
+        .find_map(|part| match part {
+            BulkPart::Original(range) => {
+                (!range.is_empty()).then(|| body.source().byte(range.end - 1))
+            }
+            BulkPart::Literal(text) => text.as_bytes().last().copied(),
+        })
+        .is_some_and(|byte| matches!(byte, b'\r' | b'\n'))
 }
 
 fn natural_cmp(mut a: &str, mut b: &str) -> Ordering {

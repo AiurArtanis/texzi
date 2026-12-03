@@ -302,6 +302,47 @@ fn text_transforms_regex_preview_shows_joined_text_and_a_touching_insertion() {
 }
 
 #[test]
+fn text_transforms_regex_preview_keeps_preserved_terminal_lf_rows_separate() {
+    const ROWS: usize = 401;
+    let raw = "old\r\n".repeat(ROWS) + "tail";
+    for capture in [true, false] {
+        let mut store = Store::new(Default::default());
+        let snapshot = store.open_utf8(&raw, Profile::default(), true).unwrap();
+        let mut plan = Plan::new(snapshot.clone(), 200, Arc::new(AtomicBool::new(false)));
+        for i in 0..ROWS {
+            let start = 4 * i;
+            let parts = if capture {
+                [
+                    BulkPart::Literal("new"),
+                    BulkPart::Original(start + 3..start + 4),
+                ]
+            } else {
+                [BulkPart::Literal("new\n"), BulkPart::Literal("")]
+            };
+            plan.plan_replacement(start..start + 4, parts).unwrap();
+        }
+        let preview = plan
+            .finish(std::iter::once(0..snapshot.body.len_bytes()).collect())
+            .unwrap();
+        assert_eq!(preview.stats.affected_lines, ROWS);
+        assert_eq!(preview.rows.len(), 200);
+        assert!(preview.rows_truncated);
+        for (i, actual) in preview.rows.iter().enumerate() {
+            assert_eq!(actual.line, i + 1);
+            assert_eq!(actual.last_line, i + 1);
+            assert_eq!(actual.before, "old\n");
+            assert_eq!(actual.after.as_deref(), Some("new\n"));
+        }
+        apply_and_undo(
+            &mut store,
+            &snapshot,
+            preview.prepared.unwrap(),
+            &("new\r\n".repeat(ROWS) + "tail"),
+        );
+    }
+}
+
+#[test]
 fn text_transforms_regex_preview_reports_changes_outside_a_cropped_row() {
     let prefix = "前".repeat(PREVIEW_CHARS_PER_CELL + 10);
     let raw = format!("{prefix}before\r\n");
@@ -351,6 +392,28 @@ fn text_transforms_preview_keeps_graphemes_whole_and_caps_total_text() {
     assert_eq!(plan.preview_bytes, plan.rows.len() * row_bytes);
     assert!(plan.rows_truncated);
     assert_eq!(plan.stats.affected_lines, LONG_ROWS);
+}
+
+#[test]
+fn text_transforms_whitespace_preview_reports_trimmed_tail_beyond_the_limit() {
+    let original = "a".repeat(PREVIEW_CHARS_PER_CELL + 10) + "  \r\n";
+    let (mut store, snapshot, preview) = prepare(
+        &original,
+        Scope::Document,
+        Operation::Whitespace(WhitespaceOperation::TrimLineEnd),
+        200,
+    );
+    assert_eq!(
+        preview.rows[0].after.as_deref(),
+        Some(preview.rows[0].before.as_str())
+    );
+    assert!(preview.rows[0].hidden_changes);
+    apply_and_undo(
+        &mut store,
+        &snapshot,
+        preview.prepared.unwrap(),
+        &original.replace("  \r\n", "\r\n"),
+    );
 }
 
 #[test]
