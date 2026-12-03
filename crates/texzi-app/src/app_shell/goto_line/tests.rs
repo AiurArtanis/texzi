@@ -343,6 +343,31 @@ fn toolbox_routes_find_to_the_active_group_without_stealing_focus_when_the_overl
 }
 
 #[test]
+fn toolbox_undo_and_redo_use_the_mounted_active_document_history() {
+    for width in [335.0, 960.0] {
+        let mut mounted = Mounted::with_width(width);
+        mounted.click(SELECT_SECOND);
+        let (source, sibling) = mounted
+            .source
+            .as_ref()
+            .map(|views| (views.primary.clone(), views.secondary.clone()))
+            .unwrap();
+        let crlf = BODY.replace('\n', "\r\n");
+        assert_eq!(source.current_body().unwrap().to_utf8(), crlf.as_bytes());
+        mounted.click(OPEN_TOOLBOX);
+        mounted.click("撤销");
+        assert_eq!(source.current_body().unwrap().to_utf8(), BODY.as_bytes());
+        assert_eq!(sibling.current_body().unwrap().to_utf8(), BODY.as_bytes());
+        if width == 335.0 {
+            mounted.click(OPEN_TOOLBOX);
+        }
+        mounted.click("重做");
+        assert_eq!(source.current_body().unwrap().to_utf8(), crlf.as_bytes());
+        assert_eq!(sibling.current_body().unwrap().to_utf8(), crlf.as_bytes());
+    }
+}
+
+#[test]
 fn rich_cursor_feedback_counts_rendered_characters_and_hard_breaks() {
     use crate::rich_owner::ModeGate;
     use nsh_base::rich_editor::state::TextSelection;

@@ -65,6 +65,13 @@ impl Shell {
         if self.compact_menu() {
             self.toolbox_open.set(false);
         }
+        if matches!(id, "texzi.edit.undo" | "texzi.edit.redo") {
+            // Use the existing document history command even when the native
+            // key receiver has not regained focus after a semantic press.
+            self.run(id);
+            self.focus_active_page();
+            return;
+        }
         let Some(role) = role(id) else {
             // The Find/Replace editor owns its own initial focus.
             self.run(id);

@@ -2288,5 +2288,10 @@ fn spotlight_k_only_arms_while_the_initial_search_input_has_focus() {
     let (keys, _) = drain(&mut core);
     key(&mut core, &keys, "enter");
     let (_, labels) = drain(&mut core);
-    assert!(labels.values().any(|label| label == "重置主题"));
+    assert!(labels.values().any(|label| label == "跟随系统"));
+    assert!(
+        labels
+            .values()
+            .any(|label| label == super::settings_view::APPEARANCE_RESET_LABEL)
+    );
 }
