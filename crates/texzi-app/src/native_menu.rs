@@ -128,6 +128,7 @@ pub struct Command {
     pub id: String,
     pub name: String,
     pub group: String,
+    pub keywords: Vec<String>,
     pub keys: Vec<String>,
 }
 
@@ -144,6 +145,12 @@ pub fn commands() -> Vec<Command> {
             id: c["id"].as_str().unwrap().into(),
             name: c["name"].as_str().unwrap().into(),
             group: c["category"].as_str().unwrap().into(),
+            keywords: c["keywords"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|keyword| keyword.as_str().map(str::to_owned))
+                .collect(),
             keys: c["defaultKeys"]
                 .as_array()
                 .unwrap()
@@ -165,6 +172,7 @@ pub fn commands() -> Vec<Command> {
             id: id.into(),
             name: name.into(),
             group: "帮助与外观".into(),
+            keywords: Vec::new(),
             keys: vec![],
         });
     }
@@ -173,12 +181,14 @@ pub fn commands() -> Vec<Command> {
             id: "texzi.text.transform".into(),
             name: "文本处理：预览批量更改".into(),
             group: "文本处理".into(),
+            keywords: Vec::new(),
             keys: vec![],
         },
         Command {
             id: crate::rich_links::OPEN_COMMAND.into(),
             name: "打开当前链接".into(),
             group: "富文本".into(),
+            keywords: Vec::new(),
             keys: vec!["Ctrl+Enter".into()],
         },
     ]);

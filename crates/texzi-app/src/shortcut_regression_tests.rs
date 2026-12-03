@@ -2227,13 +2227,30 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
     );
     assert!(core.measure(command).is_some());
     composition(&mut core, command, false);
+    for (count, keyword) in [(1, "源码"), (2, "所见即所得"), (3, "纯文本"), (4, "富文本")]
+    {
+        assert!(core.component_event(
+            command,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: keyword.into(),
+                count,
+            },
+        ));
+        let (_, labels) = drain(&mut core);
+        let matching = labels
+            .values()
+            .filter(|label| label.starts_with("切换富文本／纯文本"))
+            .count();
+        assert_eq!(matching, 1, "{keyword} finds the same command");
+    }
     assert!(core.component_event(
         command,
         EventKind::ChangeText,
         &EventPayload::Text {
             text: "外观主题设置".into(),
-            count: 1,
-        }
+            count: 5,
+        },
     ));
     let (keys, _) = drain(&mut core);
     key(&mut core, &keys, "enter");

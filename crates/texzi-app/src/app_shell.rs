@@ -5638,7 +5638,8 @@ fn palette_commands(
             let keys = command.keys.join(" / ");
             (query.is_empty()
                 || [&command.name, &command.id, &command.group, &keys]
-                    .iter()
+                    .into_iter()
+                    .chain(&command.keywords)
                     .any(|text| text.to_lowercase().contains(query)))
             .then_some((command, keys))
         })
@@ -5675,6 +5676,7 @@ fn palette_commands(
             );
             let mut item = nsh_base::CommandItem::new(command.id.clone(), label)
                 .keywords([command.id.clone(), command.group.clone()])
+                .keywords(command.keywords.iter().cloned())
                 .group(if spotlight && reason.is_some() {
                     "命令 · 当前不可用".to_owned()
                 } else if spotlight {
