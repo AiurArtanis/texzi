@@ -13,7 +13,6 @@ EXPECTED_PRIMARY = {"retina": {"Fira Code Retina"}, "regular": {"Fira Code"},
                     "yahei": {"微软雅黑", "Microsoft YaHei"}}
 FIRST_LINE = "制度"
 SAMPLE = f"{FIRST_LINE}\r\nA制度B 012\r\n".encode()
-APP_SHA = "74b518686550584fa00d87eaa37fac7ab08c701157910d2cc47e1ea3da48c846"
 
 
 def digest(path):
@@ -43,7 +42,7 @@ def matching(nodes, name, role):
 
 
 class Workbench:
-    def __init__(self, tool, app, scratch, evidence, scene):
+    def __init__(self, tool, app, scratch, evidence, scene, app_sha):
         self.tool = tool
         self.evidence = evidence / scene
         self.evidence.mkdir()
@@ -53,14 +52,14 @@ class Workbench:
         self.profile = self.scratch / "profile"
         self.state = self.scratch / "agent-state"
         self.env = os.environ | {"AGENT_DESKTOP_HOME": str(self.state)}
-        self.image = app.with_name(f"texzi-font45-synthetic-{scene}.exe")
+        self.image = app.with_name(f"texzi-font45-synthetic-{scratch.name}-{scene}.exe")
         shutil.copyfile(app, self.image)
-        if digest(self.image) != APP_SHA:
+        if digest(self.image) != app_sha:
             raise RuntimeError("Unexpected Texzi image")
         self.pid = None
         self.window = None
         self.files = [self.project / f"sample.{ext}" for ext in ("txt", "md")]
-        self.result = {"scene": scene, "stack": STACKS[scene], "appSha256": APP_SHA, "captures": {}}
+        self.result = {"scene": scene, "stack": STACKS[scene], "appSha256": app_sha, "captures": {}}
 
     def call(self, *arguments, allow_error=False):
         args = [str(value) for value in arguments]
@@ -205,8 +204,9 @@ class Workbench:
 
 if __name__ == "__main__":
     tool, app, scratch, evidence = map(Path, sys.argv[1:5])
+    app_sha = sys.argv[5].lower()
     for scene in STACKS:
-        workbench = Workbench(tool, app, scratch, evidence, scene)
+        workbench = Workbench(tool, app, scratch, evidence, scene, app_sha)
         try:
             workbench.run()
         except Exception as failure:

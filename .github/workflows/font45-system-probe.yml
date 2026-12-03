@@ -1,10 +1,11 @@
-name: Issue 45 system-installed Retina reproduction
+name: Issue 45 system-installed Retina comparison
 
 on:
   push:
     branches: [codex/v043-retina-system-ci]
 
 permissions:
+  actions: read
   contents: read
 
 jobs:
@@ -16,12 +17,17 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify and extract the original Windows CI candidate
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./.github/diagnostics/font45/get-candidate.ps1 -Spec ./.github/diagnostics/font45/candidate.json
       - name: Probe system DirectWrite font fallback
         shell: pwsh
         run: ./.github/diagnostics/font45/run.ps1
-      - name: Observe the released workbench through Agent Desktop
+      - name: Compare released and candidate workbenches through Agent Desktop
         shell: pwsh
-        run: ./.github/diagnostics/font45/run-official.ps1
+        run: ./.github/diagnostics/font45/run-official.ps1 -CandidateReceipt ./font45-evidence/candidate.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

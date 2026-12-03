@@ -1,3 +1,5 @@
+param([Parameter(Mandatory)][string]$CandidateReceipt)
+
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
     $env:GITHUB_REF -ne 'refs/heads/codex/v043-retina-system-ci') {
@@ -25,12 +27,39 @@ Invoke-PinnedDownload 'https://github.com/AiurArtanis/texzi/releases/download/v0
 $package = Join-Path $scratch.FullName 'package'
 Expand-Archive -LiteralPath $releaseArchive -DestinationPath $package
 $app = Join-Path $package 'texzi-app.exe'
-if ((Get-FileHash -LiteralPath $app).Hash -cne '74B518686550584FA00D87EAA37FAC7AB08C701157910D2CC47E1EA3DA48C846') {
+$officialAppSha256 = '74B518686550584FA00D87EAA37FAC7AB08C701157910D2CC47E1EA3DA48C846'
+if ((Get-FileHash -LiteralPath $app).Hash -cne $officialAppSha256) {
     throw 'Unexpected official Texzi image.'
 }
 
+$candidate = Get-Content -LiteralPath $CandidateReceipt -Raw | ConvertFrom-Json
+$candidateApp = Join-Path $candidate.package 'texzi-app.exe'
+$candidateCli = Join-Path $candidate.package 'texzi.exe'
+if ((Get-FileHash -LiteralPath $candidateApp).Hash -ne $candidate.guiSha256 -or
+    (Get-FileHash -LiteralPath $candidateCli).Hash -ne $candidate.cliSha256 -or
+    $candidate.target -ne 'x86_64-pc-windows-msvc') {
+    throw 'The candidate no longer matches its verified artifact receipt.'
+}
+
+$versionEvidence = foreach ($flag in @('--version', '-V')) {
+    $stderr = Join-Path $scratch.FullName "cli-version-$($flag.TrimStart('-')).stderr.txt"
+    $output = & $candidateCli $flag 2>$stderr
+    if ($LASTEXITCODE -ne 0 -or @($output).Count -ne 1 -or $output -cne 'texzi 0.4.3' -or
+        (Get-Item -LiteralPath $stderr).Length) {
+        throw "Unexpected result for the verified candidate CLI $flag."
+    }
+    [ordered]@{ argument = $flag; stdout = $output; exitCode = 0; stderrBytes = 0 }
+}
+@($versionEvidence) | ConvertTo-Json -AsArray | Set-Content -LiteralPath 'font45-evidence/candidate-cli.json'
+
 $images = (New-Item -ItemType Directory -Path 'font45-evidence/workbench').FullName
-& python -X utf8 (Join-Path $PSScriptRoot 'observe-official.py') $desktop[0].FullName $app $scratch.FullName $images
-if ($LASTEXITCODE -ne 0) { throw 'The semantic workbench observation did not complete.' }
-& pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'compare-official.ps1') -Evidence $images
-if ($LASTEXITCODE -ne 0) { throw 'The alignment and first glyph comparison did not pass.' }
+function Invoke-Workbench($Name, $AppPath, $AppHash) {
+    $caseScratch = (New-Item -ItemType Directory -Path (Join-Path $scratch.FullName $Name)).FullName
+    $caseEvidence = (New-Item -ItemType Directory -Path (Join-Path $images $Name)).FullName
+    & python -X utf8 (Join-Path $PSScriptRoot 'observe-official.py') $desktop[0].FullName $AppPath $caseScratch $caseEvidence $AppHash
+    if ($LASTEXITCODE -ne 0) { throw "The semantic workbench observation did not complete for $Name." }
+}
+Invoke-Workbench 'baseline' $app $officialAppSha256
+Invoke-Workbench 'candidate' $candidateApp $candidate.guiSha256
+& (Join-Path $PSScriptRoot 'compare-official.ps1') -Evidence $images `
+    -BaselineGuiSha256 $officialAppSha256 -CandidateGuiSha256 $candidate.guiSha256
