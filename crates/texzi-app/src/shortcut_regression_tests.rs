@@ -1,7 +1,7 @@
 //! Headless NSH Core/keymap coverage of the production shell shortcut helper.
 //! The Input's focus event and the platform's `editing` flag are supplied here;
 //! this does not exercise Win32 key delivery, native menus or a visible dialog.
-use super::{CHORDS, SHELL_SHORTCUTS, bind_chord_continuations, bind_shell_shortcuts};
+use super::{SHELL_SHORTCUTS, bind_shell_shortcuts};
 use crate::{editor_owner::NativeView, rich_owner::ModeGate};
 use nsh_base::{
     editor::{ExternalDocument, ExternalEditKind, ExternalSelections},
@@ -1248,24 +1248,6 @@ fn bind_fixture_shortcuts(probe: Rc<Probe>) {
     if probe.install_shell {
         let run = probe.clone();
         bind_shell_shortcuts(Rc::new(move |id| owner.run(|| run.run(id))));
-
-        // Use the production continuation helper in a real dynamic owner.
-        // The full shell's timeout, modal and IME handling are not replaced
-        // or claimed here.
-        let prefix = signal(false);
-        on_key(super::CHORD_PREFIX, move |_| prefix.set(true));
-        let run = probe.clone();
-        effect(move || {
-            if !prefix.get() {
-                return;
-            }
-            let run = run.clone();
-            bind_chord_continuations(Rc::new(move |id| {
-                // File requests outlive the continuation's temporary owner.
-                owner.run(|| run.run(id));
-                prefix.set(false);
-            }));
-        });
     }
 }
 
@@ -1500,6 +1482,7 @@ fn real_source_f3_and_shift_f3_route_once_to_shell_during_the_initial_shortcut_w
         [
             "texzi.find.next",
             "texzi.find.previous",
+            "texzi.navigation.spotlight",
             "texzi.find.next",
             "texzi.find.previous",
         ]
@@ -1524,41 +1507,37 @@ fn observer_only_old_ctrl_o_path_notifies_without_consuming_or_opening() {
 }
 
 #[test]
-fn dynamic_ctrl_k_ctrl_o_folder_binding_precedes_file_open_then_cleans_up() {
+fn single_stroke_folder_and_file_open_remain_distinct_after_unified_search() {
     let mut fixture = Harness::new(true);
-    let original = fixture.matched("ctrl+o", false);
-    assert!(matches!(original, KeyMatch::Fire(_)));
-    assert!(matches!(fixture.press("ctrl+k", false), KeyMatch::Fire(_)));
-    let chord = fixture.matched("ctrl+o", false);
-    assert!(matches!(chord, KeyMatch::Fire(_)));
-    assert_ne!(
-        chord, original,
-        "the newer dynamic chord owns the second key"
-    );
-    assert_eq!(fixture.press("ctrl+o", false), chord);
-    assert_eq!(
-        fixture.probe.calls.borrow().as_slice(),
-        ["texzi.folder.open"]
-    );
+    let file = fixture.matched("ctrl+o", false);
+    let folder = fixture.matched("ctrl+shift+o", false);
+    assert!(matches!(file, KeyMatch::Fire(_)));
+    assert!(matches!(folder, KeyMatch::Fire(_)));
+    assert_ne!(folder, file);
+    assert!(fixture.press("ctrl+k", false).consumed());
+    assert_eq!(fixture.press("ctrl+k", true), KeyMatch::Held);
+    assert_eq!(fixture.matched("ctrl+o", false), file);
+    assert_eq!(fixture.press("ctrl+shift+o", false), folder);
+    assert_eq!(fixture.press("ctrl+shift+o", true), KeyMatch::Held);
     assert_eq!(fixture.requests.len(), 1);
     let folder_request = fixture.requests[0];
     assert_eq!(folder_request.1, OpenDialogKind::Folders);
     assert!(!folder_request.2);
     fixture.cancel_request(folder_request.0);
 
-    assert_eq!(fixture.matched("ctrl+o", false), original);
-    assert_eq!(fixture.press("ctrl+o", false), original);
+    assert_eq!(fixture.press("ctrl+o", false), file);
     assert_eq!(
         fixture.probe.calls.borrow().as_slice(),
-        ["texzi.folder.open", "texzi.file.open"],
+        [
+            "texzi.navigation.spotlight",
+            "texzi.folder.open",
+            "texzi.file.open"
+        ],
     );
     assert_eq!(fixture.requests.len(), 2);
     let file_request = fixture.requests[1];
     assert_eq!(file_request.1, OpenDialogKind::Files);
     assert!(file_request.2);
-    fixture.cancel_request(file_request.0);
-    assert_eq!(fixture.probe.answers.get(), 2);
-    assert_eq!(fixture.probe.input_changes.get(), 0);
 }
 
 struct RichDocument {
@@ -1753,18 +1732,11 @@ fn real_rich_without_reserved_keys_masks_root_ctrl_o_and_blur_removes_the_mask()
 }
 
 #[test]
-fn real_rich_reserved_ctrl_o_keeps_root_open_chord_priority_and_refocus_without_document_writes() {
+fn real_rich_reserved_file_and_folder_open_survive_refocus_without_document_writes() {
     let (mut fixture, document, root_open) = Harness::rich(true);
     let before = fixture.rich_audit(&document);
-    assert!(matches!(fixture.press("ctrl+e", false), KeyMatch::Fire(_)));
-    assert_eq!(
-        fixture.probe.calls.borrow().as_slice(),
-        ["texzi.navigation.quickOpen"],
-    );
-    assert!(fixture.requests.is_empty());
-    assert_eq!(fixture.rich_audit(&document), before);
     // The host list uses normalized application shortcuts while the view's
-    // Windows table uses ctrl+o: this tests their real matching equivalence.
+    // Windows table uses ctrl+o.
     assert_eq!(fixture.matched("ctrl+o", false), root_open);
     assert_eq!(fixture.press("ctrl+o", false), root_open);
     assert_eq!(fixture.press("ctrl+o", true), KeyMatch::Held);
@@ -1774,14 +1746,14 @@ fn real_rich_reserved_ctrl_o_keeps_root_open_chord_priority_and_refocus_without_
     assert_eq!(fixture.rich_audit(&document), before);
 
     assert!(matches!(fixture.press("ctrl+k", false), KeyMatch::Fire(_)));
-    let folder = fixture.matched("ctrl+o", false);
-    assert!(matches!(folder, KeyMatch::Fire(_)));
-    assert_ne!(folder, root_open);
-    assert_eq!(fixture.press("ctrl+o", false), folder);
+    assert_eq!(fixture.matched("ctrl+o", false), root_open);
+    assert!(matches!(
+        fixture.press("ctrl+shift+o", false),
+        KeyMatch::Fire(_)
+    ));
     assert_eq!(fixture.requests.len(), 2);
     assert_eq!(fixture.requests[1].1, OpenDialogKind::Folders);
     fixture.cancel_request(fixture.requests[1].0);
-    assert_eq!(fixture.matched("ctrl+o", false), root_open);
     assert_eq!(fixture.rich_audit(&document), before);
 
     fixture.rich_focus(false);
@@ -1795,8 +1767,8 @@ fn real_rich_reserved_ctrl_o_keeps_root_open_chord_priority_and_refocus_without_
     assert_eq!(
         fixture.probe.calls.borrow().as_slice(),
         [
-            "texzi.navigation.quickOpen",
             "texzi.file.open",
+            "texzi.navigation.spotlight",
             "texzi.folder.open",
             "texzi.file.open",
         ],
@@ -2045,26 +2017,34 @@ fn native_format_popup_breaks_the_zen_escape_sequence() {
 }
 
 #[test]
-fn spotlight_continuations_reserve_only_the_four_modified_strokes() {
-    assert!(CHORDS.contains(&("mod+z", "texzi.view.toggleZen")));
+fn editor_focus_dispatches_each_new_shell_key_once_without_arming_search() {
     let (mut fixture, document, root_open) = Harness::rich(true);
     let before = fixture.rich_audit(&document);
     assert!(fixture.press("ctrl+k", false).consumed());
     for bare in ["z", "f", "s"] {
         assert!(!fixture.press(bare, false).consumed(), "{bare}");
     }
-    assert_eq!(fixture.press("ctrl+z", true), KeyMatch::Held);
-    assert!(fixture.press("ctrl+z", false).consumed());
+    for key in ["ctrl+[", "ctrl+shift+\\"] {
+        assert!(
+            matches!(fixture.press(key, false), KeyMatch::Fire(_)),
+            "{key}"
+        );
+        assert_eq!(fixture.press(key, true), KeyMatch::Held, "{key}");
+    }
     assert_eq!(
         fixture.probe.calls.borrow().as_slice(),
-        ["texzi.view.toggleZen"],
+        [
+            "texzi.navigation.spotlight",
+            "texzi.sidebar.toggle",
+            "texzi.group.splitDown",
+        ],
     );
     assert_eq!(fixture.matched("ctrl+o", false), root_open);
     assert_eq!(fixture.rich_audit(&document), before);
 }
 
 #[test]
-fn spotlight_k_only_arms_while_the_initial_search_input_has_focus() {
+fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
     let size = Size::new(px(960.0), px(640.0));
     let mut core = Core::new(ApproxTextEngine, size);
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2118,6 +2098,12 @@ fn spotlight_k_only_arms_while_the_initial_search_input_has_focus() {
         .map(|(id, _)| *id)
         .unwrap();
     let open_file = lookup(&keys, "ctrl+o");
+    let folder_open = lookup(&keys, "ctrl+shift+o");
+    assert!(folder_open.consumed());
+    assert_ne!(open_file, folder_open);
+    for removed in ["ctrl+p", "ctrl+shift+p", "f1"] {
+        assert!(!lookup(&keys, removed).consumed(), "{removed}");
+    }
     key(&mut core, &keys, "ctrl+k");
     let (keys, labels) = drain(&mut core);
     let input = labels
@@ -2125,76 +2111,18 @@ fn spotlight_k_only_arms_while_the_initial_search_input_has_focus() {
         .find(|(id, name)| **id != anchor && *name == super::SPOTLIGHT_LABEL)
         .map(|(id, _)| *id)
         .expect("Ctrl+K mounts Spotlight");
+    assert_eq!(lookup(&keys, "ctrl+o"), open_file);
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    let (keys, _) = drain(&mut core);
     assert_eq!(
         lookup(&keys, "ctrl+o"),
         open_file,
-        "no continuation before input focus"
+        "input focus does not arm a chord"
     );
-    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
-    let (keys, _) = drain(&mut core);
-    assert_ne!(lookup(&keys, "ctrl+o"), open_file);
+    assert_eq!(lookup(&keys, "ctrl+shift+o"), folder_open);
     for bare in ["z", "f", "s"] {
         assert!(!lookup(&keys, bare).consumed());
     }
-    assert!(core.component_event(
-        input,
-        EventKind::ChangeText,
-        &EventPayload::Text {
-            text: "z".into(),
-            count: 1
-        }
-    ));
-    let (keys, _) = drain(&mut core);
-    assert_eq!(lookup(&keys, "ctrl+o"), open_file, "typing disarms");
-
-    key(&mut core, &keys, "ctrl+k");
-    let (keys, _) = drain(&mut core);
-    assert_ne!(lookup(&keys, "ctrl+o"), open_file);
-    assert!(core.component_event(
-        input,
-        EventKind::CompositionChange,
-        &EventPayload::Map(vec![
-            ("composing", PayloadValue::Bool(true)),
-            ("text", PayloadValue::Str("n".into())),
-        ])
-    ));
-    let (keys, _) = drain(&mut core);
-    assert_eq!(lookup(&keys, "ctrl+o"), open_file, "IME disarms");
-    assert!(core.component_event(
-        input,
-        EventKind::CompositionChange,
-        &EventPayload::Map(vec![
-            ("composing", PayloadValue::Bool(false)),
-            ("text", PayloadValue::Str(String::new())),
-        ])
-    ));
-    let (keys, _) = drain(&mut core);
-    key(&mut core, &keys, "ctrl+k");
-    let (keys, _) = drain(&mut core);
-    assert_ne!(lookup(&keys, "ctrl+o"), open_file);
-    assert!(core.component_event(input, EventKind::Blur, &EventPayload::None));
-    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
-    let (keys, _) = drain(&mut core);
-    assert_eq!(
-        lookup(&keys, "ctrl+o"),
-        open_file,
-        "refocus leaves it disarmed"
-    );
-
-    key(&mut core, &keys, "ctrl+k");
-    let (keys, _) = drain(&mut core);
-    assert_ne!(lookup(&keys, "ctrl+o"), open_file);
-    key(&mut core, &keys, "tab");
-    let (keys, _) = drain(&mut core);
-    assert_eq!(lookup(&keys, "ctrl+o"), open_file, "changing scope disarms");
-
-    key(&mut core, &keys, "ctrl+p");
-    let (keys, _) = drain(&mut core);
-    assert_eq!(
-        lookup(&keys, "ctrl+o"),
-        open_file,
-        "Ctrl+P opens without arming"
-    );
     assert!(core.component_event(
         input,
         EventKind::ChangeText,
@@ -2247,7 +2175,7 @@ fn spotlight_k_only_arms_while_the_initial_search_input_has_focus() {
             .unwrap();
         composition(&mut core, field, true);
         (keys, _) = drain(&mut core);
-        for shortcut in ["ctrl+k", "ctrl+p", "ctrl+,"] {
+        for shortcut in ["ctrl+k", "ctrl+,"] {
             key(&mut core, &keys, shortcut);
             let (current_keys, current_labels) = drain(&mut core);
             keys = current_keys;
@@ -2261,7 +2189,21 @@ fn spotlight_k_only_arms_while_the_initial_search_input_has_focus() {
         (keys, _) = drain(&mut core);
     }
 
-    key(&mut core, &keys, "f1");
+    key(&mut core, &keys, "ctrl+k");
+    let (_, labels) = drain(&mut core);
+    let spotlight = labels
+        .iter()
+        .find(|(id, name)| **id != anchor && *name == super::SPOTLIGHT_LABEL)
+        .map(|(id, _)| *id)
+        .expect("Ctrl+K mounts the unified search");
+    assert!(core.component_event(
+        spotlight,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: ">".into(),
+            count: 1
+        },
+    ));
     let (_, labels) = drain(&mut core);
     let command = labels
         .iter()

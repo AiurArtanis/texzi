@@ -557,9 +557,6 @@ fn toggle(
 fn bindings(s: &Rc<Shell>) {
     let shell = s.clone();
     effect(move || {
-        if shell.chord.get() {
-            return;
-        }
         for (key, command) in [
             ("escape", "texzi.find.close"),
             ("shift+escape", "texzi.find.close"),
@@ -581,11 +578,7 @@ fn bindings(s: &Rc<Shell>) {
                     ..Default::default()
                 },
                 move |_| {
-                    if !is_open(&s.panel.get())
-                        || s.chord.get()
-                        || s.escape_blocked()
-                        || s.find_panel.editing()
-                    {
+                    if !is_open(&s.panel.get()) || s.escape_blocked() || s.find_panel.editing() {
                         return;
                     }
                     s.run(command);

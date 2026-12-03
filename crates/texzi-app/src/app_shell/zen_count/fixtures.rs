@@ -1,9 +1,9 @@
 use super::*;
 use crate::editor_owner::NativeView;
 use nsh_core::{
-    ApproxTextEngine, Bounds, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
-    ROOT_ID, Size,
-    desktop::{WindowMode, WindowPlacement, WindowState},
+    ApproxTextEngine, Bounds, Command, Core, EventKind, EventPayload, MountItem, NodeId,
+    PayloadValue, ROOT_ID, Size,
+    desktop::{DesktopCommand, MenuItem, Shortcut, WindowMode, WindowPlacement, WindowState},
     element::{Environment, Root},
     keymap::{Keymap, Keystroke},
     platform::Os,
@@ -53,6 +53,7 @@ fn CountingWorkbench() -> impl IntoElement {
 #[derive(Default)]
 struct Screen {
     keys: Option<Arc<Keymap>>,
+    zen_action: Option<u32>,
     editor: Option<NodeId>,
     spotlight: Option<NodeId>,
     footer: Option<(NodeId, String)>,
@@ -81,6 +82,18 @@ impl Screen {
                             }
                         }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::Command {
+                            id: ROOT_ID,
+                            command: Command::Desktop(command),
+                        } => {
+                            if let DesktopCommand::SetMenu(items) = *command {
+                                let f11 = Shortcut::parse("f11", false).unwrap();
+                                self.zen_action = items
+                                    .as_deref()
+                                    .and_then(|items| MenuItem::find_shortcut(items, &f11))
+                                    .map(|action| action.id);
+                            }
+                        }
                         MountItem::Input { id, config } if config.multiline => {
                             self.editor = Some(id)
                         }
@@ -131,7 +144,17 @@ impl Screen {
         let target = self.spotlight.expect("mounted Spotlight query");
         assert!(core.component_event(target, EventKind::Focus, &EventPayload::None));
         self.pump(core);
-        self.key(core, "ctrl+z");
+        let zen = self.zen_action.expect("installed native Zen accelerator");
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::Menu,
+            &EventPayload::Map(vec![("id", PayloadValue::Number(zen as f64))]),
+        ));
+        self.pump(core);
+        assert!(
+            core.measure(target).is_none(),
+            "Zen dismisses the search layer"
+        );
     }
 
     fn wait_for(&mut self, core: &mut Core<ApproxTextEngine>, value: &str) {

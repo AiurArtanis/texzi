@@ -367,7 +367,14 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
                         row()
                             .child(when(move || selected.get(), || text("✓")))
                             .child(row_label(command.name.clone()))
-                            .child(text("Ctrl+K Ctrl+Z").text_size(px(10.0))),
+                            .child(
+                                text(
+                                    crate::native_menu::displayed_key(command)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                )
+                                .text_size(px(10.0)),
+                            ),
                     )
                     .on_select(move |_: &()| shell.run(crate::native_menu::ZEN_COMMAND)),
             )

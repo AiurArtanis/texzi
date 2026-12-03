@@ -63,32 +63,37 @@ pub(super) struct SettingsView {
 }
 
 impl SettingsView {
-    pub fn new(chords: &'static [(&'static str, &'static str)]) -> Self {
+    pub fn new() -> Self {
         let names = native_menu::commands();
         let rows = native_menu::SHELL_SHORTCUTS
             .iter()
             .map(|&(key, id)| {
                 (
-                    pretty_key(key),
+                    native_menu::shortcut_label(key),
                     id,
                     "窗口快捷键",
                     "窗口聚焦，模态与组字优先",
                 )
             })
             .chain([(
-                pretty_key(super::CHORD_PREFIX),
-                "texzi.navigation.spotlight",
+                native_menu::shortcut_label(native_menu::ZEN_STROKE),
+                native_menu::ZEN_COMMAND,
                 "窗口快捷键",
-                "打开全部并聚焦查询",
+                "窗口聚焦，模态与组字优先",
             )])
-            .chain(chords.iter().map(|&(key, id)| {
-                (
-                    format!("Ctrl+K {}", pretty_key(key)),
-                    id,
-                    "窗口续键",
-                    "Ctrl+K 唤起的全部范围，空查询框实焦且在 1.5 秒内",
-                )
-            }));
+            .chain(
+                names
+                    .iter()
+                    .find(|command| command.id == "texzi.markdown.toggleSource")
+                    .and_then(|command| {
+                        Some((
+                            command.keys.first()?.clone(),
+                            "texzi.markdown.toggleSource",
+                            "编辑器快捷键",
+                            "活动 Markdown 正文，模态与组字优先",
+                        ))
+                    }),
+            );
         let bindings = rows
             .filter_map(|(key, id, source, context)| {
                 let name = names.iter().find(|command| command.id == id)?.name.clone();
@@ -145,19 +150,6 @@ pub(super) fn spotlight_entries() -> impl Iterator<Item = nsh_base::CommandItem>
             .keywords([id])
             .group("设置")
     })
-}
-
-fn pretty_key(stroke: &str) -> String {
-    stroke
-        .split('+')
-        .map(|part| match part {
-            "mod" | "ctrl" => "Ctrl".into(),
-            "alt" => "Alt".into(),
-            "shift" => "Shift".into(),
-            value => value.to_ascii_uppercase(),
-        })
-        .collect::<Vec<_>>()
-        .join("+")
 }
 
 fn segment_panel() -> View {
@@ -1228,7 +1220,7 @@ mod tests {
     #[component]
     fn AppearanceLayoutFixture(props: AppearanceLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
-        let state = Rc::new(SettingsView::new(&[]));
+        let state = Rc::new(SettingsView::new());
         state.query.set(props.setting);
         let root = signal(Some(PathBuf::from(r"C:\texzi-test\settings-layout")));
         let categories = (!props.narrow).then(|| sidebar(state.clone(), false));
@@ -1354,7 +1346,7 @@ mod tests {
     fn DraftScopeFixture() -> impl IntoElement {
         let preferences = settings::Settings::new();
         let old_root = PathBuf::from(r"C:\texzi-test\original-folder");
-        let view = SettingsView::new(&[]);
+        let view = SettingsView::new();
         view.folder_scope.set(true);
         let root = signal(Some(old_root.clone()));
         let draft = signal(Some(FieldDraft {
@@ -1410,7 +1402,7 @@ mod tests {
     #[component]
     fn DefaultEncodingFixture(props: SettingsLayoutProps) -> impl IntoElement {
         let settings = Rc::new(settings::Settings::new());
-        let view = Rc::new(SettingsView::new(&[]));
+        let view = Rc::new(SettingsView::new());
         view.locate(settings::DEFAULT_ENCODING);
         content(settings, view, signal(None), signal(props.narrow))
     }
