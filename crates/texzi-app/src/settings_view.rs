@@ -1144,7 +1144,9 @@ impl SettingsRows {
 }
 
 fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
-    if let Some(id) = state.target.get() {
+    if let Some(id) = state.target.get()
+        && !term.is_empty()
+    {
         return SettingsRows::Fields(vec![id]);
     }
     let category = state.section.get();
