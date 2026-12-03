@@ -56,6 +56,8 @@ mod entity_position_tests;
 #[cfg(all(test, windows))]
 mod heading_input_regression_tests;
 #[cfg(all(test, windows))]
+mod quiet_input_tests;
+#[cfg(all(test, windows))]
 mod list_structural_tests;
 #[cfg(windows)]
 mod raw_block_controls;
