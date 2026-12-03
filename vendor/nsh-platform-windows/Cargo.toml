@@ -48,6 +48,7 @@ serde_json = { version = "1" }
 tokio = { version = "1", default-features = false, features = ["sync"] }
 url = { version = "2.5" }
 ttf-parser = { version = "0.25" }
+unicode-script = "0.5"
 crossbeam-channel = { version = "0.5" }
 nsh-dev = { version = "0.7.1", git = "https://github.com/longbridge/nsh", rev = "f78eace7af23a9c1c72605c7ee46204f57f3e8e6", features = ["client"], optional = true }
 nsh-testing = { version = "0.7.1", default-features = false, git = "https://github.com/longbridge/nsh", rev = "f78eace7af23a9c1c72605c7ee46204f57f3e8e6", features = ["agent"], optional = true }

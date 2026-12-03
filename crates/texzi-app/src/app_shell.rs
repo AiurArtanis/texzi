@@ -3465,6 +3465,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .element_ref(&body)
                     .component_ref(&reference)
                     .anchor_wrap_reflow(true)
+                    .preserve_small_han_strokes(true)
                     .viewport_feedback(move || {
                         map_enabled.get() || find_panel::active(&find_feedback, &find_target)
                     })
