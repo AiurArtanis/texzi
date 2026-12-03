@@ -199,6 +199,7 @@ struct Plan {
     rows_truncated: bool,
     last_affected_end: usize,
     regex_row: Option<RegexPreviewRow>,
+    regex_joined_eof: bool,
 }
 
 struct RegexPreviewRow {
@@ -226,6 +227,7 @@ impl Plan {
             rows_truncated: false,
             last_affected_end: 0,
             regex_row: None,
+            regex_joined_eof: false,
         }
     }
 
@@ -327,19 +329,28 @@ impl Plan {
     }
 
     fn preview_replacement(&mut self, range: &Range<usize>, parts: &[BulkPart<'_>]) {
-        let line = line_at(&self.body, range.start);
         // A consumed LF joins the next original row only when the replacement
         // leaves the boundary open. Captured and literal terminators both keep
         // the following row separate from this change.
-        let terminal_lf_preserved = !range.is_empty()
-            && self.body.source().byte(range.end - 1) == b'\n'
-            && replacement_ends_in_lf(&self.body, parts);
+        let at_eof = range.end == self.body.len_bytes();
+        let ends_on_lf = !range.is_empty() && self.body.source().byte(range.end - 1) == b'\n';
+        let terminal_lf_preserved = ends_on_lf && replacement_ends_in_lf(&self.body, parts);
+        let joined_insertion = at_eof && range.is_empty() && self.regex_joined_eof;
+        let first_offset = if joined_insertion {
+            range.start - 1
+        } else {
+            range.start
+        };
+        let line = line_at(&self.body, first_offset);
         let last_offset =
-            if !range.is_empty() && (range.end == self.body.len_bytes() || terminal_lf_preserved) {
+            if joined_insertion || (!range.is_empty() && (at_eof || terminal_lf_preserved)) {
                 range.end - 1
             } else {
                 range.end
             };
+        if at_eof && !range.is_empty() {
+            self.regex_joined_eof = ends_on_lf && !terminal_lf_preserved;
+        }
         let last = line_at(&self.body, last_offset);
         self.affected(line, last);
         if self.regex_row.as_ref().is_some_and(|row| line > row.last) {

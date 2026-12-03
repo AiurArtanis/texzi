@@ -343,6 +343,30 @@ fn text_transforms_regex_preview_keeps_preserved_terminal_lf_rows_separate() {
 }
 
 #[test]
+fn text_transforms_regex_preview_joins_eof_insertion_only_after_removed_lf() {
+    let raw = "a\r\n";
+    for (replacement, expected, affected) in [("X", "aXX", 1), ("X\n", "aX\r\nX", 2)] {
+        let mut store = Store::new(Default::default());
+        let snapshot = store.open_utf8(raw, Profile::default(), true).unwrap();
+        let mut plan = Plan::new(snapshot.clone(), 200, Arc::new(AtomicBool::new(false)));
+        plan.plan_replacement(1..2, [BulkPart::Literal(replacement)])
+            .unwrap();
+        plan.plan_replacement(2..2, [BulkPart::Literal("X")])
+            .unwrap();
+        let preview = plan.finish(std::iter::once(0..2).collect()).unwrap();
+        assert_eq!(preview.stats.affected_lines, affected);
+        assert_eq!(preview.rows.len(), affected);
+        let rendered = preview
+            .rows
+            .iter()
+            .filter_map(|row| row.after.as_deref())
+            .collect::<String>();
+        assert_eq!(rendered, expected.replace("\r\n", "\n"));
+        apply_and_undo(&mut store, &snapshot, preview.prepared.unwrap(), expected);
+    }
+}
+
+#[test]
 fn text_transforms_regex_preview_reports_changes_outside_a_cropped_row() {
     let prefix = "前".repeat(PREVIEW_CHARS_PER_CELL + 10);
     let raw = format!("{prefix}before\r\n");
