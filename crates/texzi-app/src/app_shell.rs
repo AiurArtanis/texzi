@@ -4992,6 +4992,15 @@ const SAME_DOCUMENT_SPLIT_NOTICE: &str = "同一文档已拆分为两个独立�
 fn workbench_status(document: &Shell) -> (String, &'static str) {
     let mut message = document.notice.get();
     let current = document.current();
+    if message == text_transform_panel::UNDO_NOTICE
+        && !current.as_ref().is_some_and(|doc| {
+            document
+                .text_transform
+                .undo_notice_matches(doc, document.second_active.get())
+        })
+    {
+        message.clear();
+    }
     let import_complete = message.is_empty()
         && current
             .as_ref()

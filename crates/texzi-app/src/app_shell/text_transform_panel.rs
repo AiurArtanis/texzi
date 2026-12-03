@@ -19,10 +19,11 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use texzi_document::{PreparedBulk, Snapshot};
+use texzi_document::{PreparedBulk, Revision, Snapshot};
 
 pub(super) const COMMAND: &str = "texzi.text.transform";
 pub(super) const PANEL: &str = "text-transform";
+pub(super) const UNDO_NOTICE: &str = "已应用文本处理，可按 Ctrl+Z 一次撤销";
 
 const STALE: &str = "正文、选区或活动文档已变化，当前预览已过期";
 const MORE_PREVIEW_ROWS: usize = 2_000;
@@ -145,8 +146,15 @@ struct Display {
     limit: usize,
 }
 
+struct AppliedNotice {
+    document: Weak<Document>,
+    second: bool,
+    revision: Revision,
+}
+
 pub(super) struct State {
     target: Signal<Option<Rc<Target>>>,
+    applied_notice: Signal<Option<AppliedNotice>>,
     form: Signal<Form>,
     display: Signal<Option<Rc<Display>>>,
     prepared: RefCell<Option<PreparedBulk>>,
@@ -164,6 +172,7 @@ impl State {
     pub(super) fn new() -> Self {
         Self {
             target: signal_with(None, SignalEquals::Never),
+            applied_notice: signal_with(None, SignalEquals::Never),
             form: signal(Form::default()),
             display: signal_with(None, SignalEquals::Never),
             prepared: RefCell::new(None),
@@ -180,6 +189,21 @@ impl State {
 
     pub(super) fn composing(&self) -> bool {
         self.pattern_composing.get() || self.replacement_composing.get()
+    }
+
+    pub(super) fn undo_notice_matches(&self, doc: &Rc<Document>, second: bool) -> bool {
+        self.applied_notice.with(|notice| {
+            let Some(notice) = notice.as_ref().filter(|notice| {
+                notice.second == second && Weak::ptr_eq(&notice.document, &Rc::downgrade(doc))
+            }) else {
+                return false;
+            };
+            doc.source.track();
+            doc.source
+                .search_snapshot()
+                .is_ok_and(|(snapshot, _)| snapshot.revision == notice.revision)
+                && doc.source.can_history().0
+        })
     }
 
     fn clear_result(&self) {
@@ -574,10 +598,21 @@ fn apply(shell: &Rc<Shell>, target: &Rc<Target>) {
             .submit_find_replace_at(stamp.epoch, prepared, None)
         {
             Ok((changed, _)) => {
+                if changed {
+                    state
+                        .applied_notice
+                        .set(doc.source.search_snapshot().ok().map(|(snapshot, _)| {
+                            AppliedNotice {
+                                document: Rc::downgrade(&doc),
+                                second: target.second,
+                                revision: snapshot.revision,
+                            }
+                        }));
+                }
                 shell.close_panel();
                 shell.notice.set(
                     if changed {
-                        "已应用文本处理，可按 Ctrl+Z 一次撤销"
+                        UNDO_NOTICE
                     } else {
                         "该操作没有产生文本改动"
                     }
@@ -617,6 +652,115 @@ pub(super) fn overlay(shell: Rc<Shell>, second: bool) -> impl IntoElement {
             })
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor_owner::NativeView;
+    use nsh_base::editor::EditorCommand;
+    use nsh_core::{
+        ApproxTextEngine, Core, Size,
+        element::{Environment, Root},
+        geometry::px,
+        platform::Os,
+    };
+
+    const LEFT: &str = "untouched\r\n";
+    const RIGHT: &str = "z\r\na\r\n";
+    const SORTED: &str = "a\r\nz\r\n";
+
+    struct Observation {
+        applied: String,
+        after_left_undo: (String, String),
+        after_right_undo: String,
+        notices: [bool; 4],
+        receipt_preserved: bool,
+    }
+
+    thread_local! {
+        static OBSERVATION: RefCell<Option<Observation>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn AppliedNoticeFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        let left = shell.add_with_mode(
+            NativeView::fixture(LEFT),
+            Some(r"C:\texzi-test\left\notes.txt".into()),
+            Some(false),
+        );
+        let right = shell.make_document(
+            2,
+            NativeView::fixture(RIGHT),
+            Some(r"C:\texzi-test\right\notes.txt".into()),
+            None,
+            false,
+        );
+        shell.record_save(&left, &left.path.get().unwrap(), Some(0), false);
+        let saved = shell.last_save_receipt.get();
+        shell.split.set(Some(right.clone()));
+        shell.focus_group(2);
+
+        open(&shell);
+        let target = shell.text_transform.target.get().unwrap();
+        let (snapshot, _) = right.source.search_snapshot().unwrap();
+        let plan = text_transforms::preview(
+            snapshot,
+            Scope::Document,
+            Operation::Sort(SortOptions::default()),
+            20,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        shell.text_transform.prepared.replace(plan.prepared);
+        apply(&shell, &target);
+
+        let text = |doc: &Document| {
+            String::from_utf8(doc.source.search_snapshot().unwrap().0.body.to_utf8()).unwrap()
+        };
+        let has_hint = || super::super::workbench_status(&shell).0.contains("Ctrl+Z");
+        let applied = text(&right);
+        let right_initial = has_hint();
+
+        shell.focus_group(1);
+        let left_hint = has_hint();
+        let _ = shell.source_action(EditorCommand::Undo);
+        let after_left_undo = (text(&left), text(&right));
+        let saved_on_left = shell.last_save_receipt.get();
+
+        shell.focus_group(2);
+        let right_returned = has_hint();
+        shell.source_action(EditorCommand::Undo).unwrap();
+        OBSERVATION.set(Some(Observation {
+            applied,
+            after_left_undo,
+            after_right_undo: text(&right),
+            notices: [right_initial, left_hint, right_returned, has_hint()],
+            receipt_preserved: saved_on_left == saved && shell.last_save_receipt.get() == saved,
+        }));
+        view()
+    }
+
+    #[test]
+    fn transform_undo_notice_follows_the_active_group_and_receipt() {
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(900.0), px(600.0)));
+        core.set_environment(Environment {
+            os: Os::Windows,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<AppliedNoticeFixture>(|| ()));
+        core.run_component_tasks();
+        let _ = core.commit();
+        let result = OBSERVATION
+            .take()
+            .expect("split transform fixture completed");
+        assert_eq!(result.applied, SORTED);
+        assert_eq!(result.after_left_undo, (LEFT.into(), SORTED.into()));
+        assert_eq!(result.after_right_undo, RIGHT);
+        assert_eq!(result.notices, [true, false, true, false]);
+        assert!(result.receipt_preserved);
+    }
 }
 
 fn button(label: &'static str) -> nsh_base::ButtonElement {
