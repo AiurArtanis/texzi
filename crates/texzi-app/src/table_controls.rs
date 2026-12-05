@@ -5,7 +5,7 @@ use nsh_base::{
     editor::ExternalDocument,
     rich_editor::{
         commands::BoxCommand,
-        model::{Fragment, Node},
+        model::{Fragment, Node, ResolvedPos},
         state::{EditorState, TextSelection, Transaction, TransactionOrigin},
         tables::{CellSelection, Rect, TableRect, commands as tables, selected_rect},
         view::TableAnchor,
@@ -287,6 +287,15 @@ fn cell_in_table(table: &Node, position: usize, row: usize, col: usize) -> Optio
     })
 }
 
+pub(crate) fn table_container_supported(boundary: &ResolvedPos) -> bool {
+    (1..=boundary.depth).all(|depth| {
+        matches!(
+            boundary.node(depth).ty().name(),
+            "blockquote" | "bulletList" | "orderedList" | "listItem" | "taskList" | "taskItem"
+        )
+    })
+}
+
 fn cancel_header_transaction(
     state: &EditorState,
     block: usize,
@@ -429,11 +438,7 @@ impl TableControls {
             .map_err(|error| error.to_string())?;
         let block = boundary.index(0);
         let nested = boundary.depth > 0;
-        if nested
-            && (!use_active_cell
-                || (1..=boundary.depth)
-                    .any(|depth| boundary.node(depth).ty().name() != "blockquote"))
-        {
+        if nested && (!use_active_cell || !table_container_supported(&boundary)) {
             return Err("当前嵌套表格需要在纯文本视图编辑。".into());
         }
         let active = active_header_cell(&state, &rect).ok_or("表格选区位置已失效")?;

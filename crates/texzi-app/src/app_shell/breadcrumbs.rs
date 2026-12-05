@@ -4,6 +4,7 @@ use std::{fs, path::Component};
 const MENU_ENTRY_LIMIT: usize = 128;
 const MENU_SCAN_LIMIT: usize = 512;
 const COLLAPSE_BELOW: f32 = 760.0;
+const SLOT_ID: &str = "texzi.breadcrumbs.slot";
 const CHEVRON_RIGHT: &str = "M10 6l6 6-6 6";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -238,14 +239,14 @@ pub(super) fn render_document(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoE
 
 fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElement {
     let source = shell.clone();
-    let fixed_document = document.clone();
     let resolved = computed(move || {
         let root = source.root.get()?;
-        let doc = fixed_document.clone().or_else(|| source.current())?;
+        let doc = document.clone().or_else(|| source.current())?;
         let path = doc.path.get()?;
         resolved_segments(&root, &path)
     });
-    dynamic(move || {
+    let narrow = signal(true);
+    let content = dynamic(move || {
         let (root, mut trail) = resolved.get()?;
         let full_path = trail
             .iter()
@@ -253,19 +254,7 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElem
             .collect::<Vec<_>>()
             .join(" › ");
         let mut children = Vec::new();
-        let mut available_width = shell.content_width();
-        if let Some(doc) = document.as_ref()
-            && !shell.split_down.get()
-            && let Some(second) = shell.visible_split()
-        {
-            let left = shell.split_share.get();
-            available_width *= if Rc::ptr_eq(doc, &second) {
-                1.0 - left
-            } else {
-                left
-            };
-        }
-        if trail.len() > 2 && available_width < COLLAPSE_BELOW {
+        if trail.len() > 2 && narrow.get() {
             let last = trail.pop().unwrap();
             let first = trail.remove(0);
             children.push(crumb(shell.clone(), root.clone(), first));
@@ -302,12 +291,172 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElem
                         .child(crumb)
                 })),
         )
-    })
+    });
+    // The parent assigns this width independently of the path's content.
+    // Only a breakpoint change remounts menus while the slot resizes.
+    view()
+        .test_id(SLOT_ID)
+        .w_full()
+        .min_w(px(0.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let width = bounds.size.width.0;
+            let collapsed = width < COLLAPSE_BELOW;
+            if width.is_finite() && width > 0.0 && narrow.get_untracked() != collapsed {
+                narrow.set(collapsed);
+            }
+        })
+        .child(content)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+        element::{Environment, JsEvent, Root},
+    };
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static SLOT_FIXTURE: RefCell<Option<(PathBuf, PathBuf, bool)>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn MeasuredBreadcrumbs() -> impl IntoElement {
+        let (root, path, bookshelf) =
+            SLOT_FIXTURE.with(|fixture| fixture.borrow_mut().take().unwrap());
+        let shell = Shell::new();
+        shell.root.set(Some(root));
+        let doc = shell.add_with_mode(NativeView::fixture("fixture"), Some(path), Some(false));
+        let reserved = |width| view().w(px(width)).flex_shrink_0();
+        view()
+            .size_full()
+            .flex_row()
+            .child((!bookshelf).then(|| reserved(110.0)))
+            .child(view().min_w(px(0.0)).flex_1().child(if bookshelf {
+                render(shell).into_element()
+            } else {
+                view()
+                    .px(px(10.0))
+                    .child(render_document(shell, doc))
+                    .into_element()
+            }))
+            .child(bookshelf.then(|| reserved(64.0)))
+    }
+
+    #[derive(Default)]
+    struct MountedSlot {
+        node: Option<NodeId>,
+        width: Option<f32>,
+        labels: BTreeMap<NodeId, String>,
+    }
+
+    impl MountedSlot {
+        fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
+            for _ in 0..8 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        match item {
+                            MountItem::ViewProps { id, props } => {
+                                if props.test_id.as_deref() == Some(SLOT_ID) {
+                                    self.node = Some(id);
+                                }
+                                if let Some(label) = props.accessibility.label {
+                                    self.labels.insert(id, label.to_string());
+                                }
+                            }
+                            MountItem::AccessibilityLabel { id, label } => {
+                                if let Some(label) = label {
+                                    self.labels.insert(id, label.to_string());
+                                } else {
+                                    self.labels.remove(&id);
+                                }
+                            }
+                            MountItem::Delete { id } => {
+                                self.labels.remove(&id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                for event in events {
+                    match event {
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => {
+                            if self.node == Some(id) {
+                                self.width = Some(frame.size.width.0);
+                            }
+                            core.component_layout(host, id, &listener, frame);
+                        }
+                        JsEvent::Event(id, EventKind::Layout, payload) => {
+                            if self.node == Some(id)
+                                && let EventPayload::Layout(frame) = &payload
+                            {
+                                self.width = Some(frame.size.width.0);
+                            }
+                            core.component_event(id, EventKind::Layout, &payload);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        fn sees(&self, label: &str) -> bool {
+            self.labels.values().any(|name| name == label)
+        }
+    }
+
+    #[test]
+    fn mounted_breadcrumbs_follow_their_paper_and_bookshelf_slots() {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("texzi-面包屑宽度-{}-{epoch}", std::process::id()));
+        let middle = root.join("中间目录");
+        let deep = middle.join("下一层");
+        fs::create_dir_all(&deep).unwrap();
+        let file = deep.join("当前文档.md");
+        fs::write(&file, "fixture").unwrap();
+        for (bookshelf, reserved) in [(false, 130.0), (true, 64.0)] {
+            SLOT_FIXTURE.with(|fixture| {
+                *fixture.borrow_mut() = Some((root.clone(), file.clone(), bookshelf))
+            });
+            let window = Size::new(px(800.0), px(410.0));
+            let mut core = Core::new(ApproxTextEngine, window);
+            core.set_environment(Environment {
+                os: nsh_core::platform::Os::Windows,
+                window,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<MeasuredBreadcrumbs>(|| ()));
+            let mut mounted = MountedSlot::default();
+            for (width, collapse) in [(800.0, true), (1020.0, false), (800.0, true)] {
+                core.set_viewport(Size::new(px(width), px(410.0)));
+                mounted.settle(&mut core);
+                let measured = mounted
+                    .width
+                    .expect("breadcrumb slot reported its assigned width");
+                assert!((measured - (width - reserved)).abs() < 0.5);
+                assert_eq!(mounted.sees("显示中间目录"), collapse);
+                assert_eq!(mounted.sees("浏览：中间目录"), !collapse);
+                assert!(mounted.sees("浏览：当前文档.md"));
+            }
+        }
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(deep).unwrap();
+        fs::remove_dir(middle).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn workspace_path_preserves_author_names_and_sibling_targets() {

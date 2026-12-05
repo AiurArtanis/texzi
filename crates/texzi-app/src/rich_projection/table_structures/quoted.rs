@@ -1,9 +1,18 @@
-//! A quoted GFM table has a structural prefix per physical row. Reuse the
-//! column edit planner on the cell content, and edit row prefixes only when
-//! adding or deleting that physical row.
+//! GFM tables inside lists or quotes have an authored prefix per physical
+//! row. The column planner operates on content. Rows own a full physical
+//! line, with newly inserted lines carrying the adjacent continuation prefix.
 use super::*;
+use crate::table_controls::table_container_supported;
 
-const UNMAPPED: &str = "引用表格的原文行无法精确绑定，原文未变";
+const UNMAPPED: &str = "嵌套表格的原文行无法精确绑定，原文未变";
+
+struct BoundTable<'a> {
+    source: &'a str,
+    table: SourceTable,
+    physical_starts: Vec<usize>,
+    separator_prefix: Range<usize>,
+    separator_end: usize,
+}
 
 pub(super) fn edits(
     projection: &Projection,
@@ -14,12 +23,29 @@ pub(super) fn edits(
     col: usize,
     action: TableAction,
 ) -> Result<Vec<SourceEdit>, String> {
+    let local_row = super::local_row(action, row);
+    bind(projection, block, index, at, local_row)?.edits(row, col, action)
+}
+
+pub(super) fn rectangular(
+    projection: &Projection,
+    block: &Block,
+    index: usize,
+    at: usize,
+    row: usize,
+) -> Result<bool, String> {
+    bind(projection, block, index, at, Some(row)).map(|bound| bound.table.is_rectangular())
+}
+
+fn bind<'a>(
+    projection: &'a Projection,
+    block: &Block,
+    index: usize,
+    at: usize,
+    local_row: Option<usize>,
+) -> Result<BoundTable<'a>, String> {
     let boundary = projection.doc.resolve(at).map_err(super::super::message)?;
-    let depth = boundary.depth;
-    if depth == 0
-        || boundary.index(0) != index
-        || (1..=depth).any(|d| boundary.node(d).ty().name() != "blockquote")
-    {
+    if boundary.depth == 0 || boundary.index(0) != index || !table_container_supported(&boundary) {
         return Err(UNMAPPED.into());
     }
     let base: usize = projection.blocks[..index]
@@ -56,18 +82,9 @@ pub(super) fn edits(
     }
     let ast = source_tables[chosen];
     let columns = ast.align.len();
-    if columns == 0
-        || ast.children.len() != rich_tables[chosen].1.child_count()
-        || row >= ast.children.len()
-        || col >= columns
-    {
+    if columns == 0 || ast.children.len() != rich_tables[chosen].1.child_count() {
         return Err(UNMAPPED.into());
     }
-    let local_row = match action {
-        TableAction::RowAfter => Some(row),
-        TableAction::RowBefore | TableAction::DeleteRow if row > 0 => Some(row),
-        _ => None,
-    };
     let mut rows = Vec::with_capacity(ast.children.len());
     let mut physical_starts = Vec::with_capacity(ast.children.len());
     for (i, entry) in ast.children.iter().enumerate() {
@@ -95,7 +112,7 @@ pub(super) fn edits(
             .find('\n')
             .map_or(source.len(), |at| end + at);
         let prefix = source.get(physical..start).ok_or(UNMAPPED)?;
-        if !quote_prefix(prefix, depth).is_some_and(|len| horizontal(&prefix[len..]))
+        if (i != 0 && continuation_prefix(prefix) != prefix.len())
             || !horizontal(source.get(end..line_end).ok_or(UNMAPPED)?)
         {
             return Err(UNMAPPED.into());
@@ -111,8 +128,7 @@ pub(super) fn edits(
     let separator_end = source[separator_start..]
         .find('\n')
         .map_or(source.len(), |i| separator_start + i);
-    let prefix_len =
-        quote_prefix(&source[separator_start..separator_end], depth).ok_or(UNMAPPED)?;
+    let prefix_len = continuation_prefix(&source[separator_start..separator_end]);
     let separator = SourceRow::parse(source, separator_start + prefix_len..separator_end, columns)?;
     for cell in &separator.cells {
         marker_core(source, cell)?;
@@ -124,69 +140,92 @@ pub(super) fn edits(
         }
         preceding_end = entry.range.end;
     }
-    let table = SourceTable {
-        rows,
-        separator,
-        columns,
-    };
-    let row_text = |i: usize| &source[table.rows[i].range.clone()];
-    let prefix = |i: usize| &source[physical_starts[i]..table.rows[i].range.start];
-    let empty = format!("|{}", "  |".repeat(columns));
-    let insert = |i: usize, text: &str, style: usize| {
-        if let Some(&at) = physical_starts.get(i) {
-            (at..at, format!("{}{text}\n", prefix(style)))
-        } else {
-            let end = if i == 1 {
-                separator_end
+    Ok(BoundTable {
+        source,
+        table: SourceTable {
+            rows,
+            separator,
+            columns,
+        },
+        physical_starts,
+        separator_prefix: separator_start..separator_start + prefix_len,
+        separator_end,
+    })
+}
+
+impl BoundTable<'_> {
+    fn edits(self, row: usize, col: usize, action: TableAction) -> Result<Vec<SourceEdit>, String> {
+        let Self {
+            source,
+            table,
+            physical_starts,
+            separator_prefix,
+            separator_end,
+        } = self;
+        let columns = table.columns;
+        if row >= table.rows.len() || col >= columns {
+            return Err(UNMAPPED.into());
+        }
+        let row_text = |i: usize| &source[table.rows[i].range.clone()];
+        let prefix = |i: usize| {
+            if i == 0 {
+                &source[separator_prefix.clone()]
             } else {
-                table.rows[i - 1].range.end
-            };
-            if source.as_bytes().get(end) == Some(&b'\n') {
-                let at = end + 1;
+                &source[physical_starts[i]..table.rows[i].range.start]
+            }
+        };
+        let empty = format!("|{}", "  |".repeat(columns));
+        let insert = |i: usize, text: &str, style: usize| {
+            if let Some(&at) = physical_starts.get(i) {
                 (at..at, format!("{}{text}\n", prefix(style)))
             } else {
-                (end..end, format!("\n{}{text}", prefix(style)))
+                let end = if i == 1 {
+                    separator_end
+                } else {
+                    table.rows[i - 1].range.end
+                };
+                if source.as_bytes().get(end) == Some(&b'\n') {
+                    let at = end + 1;
+                    (at..at, format!("{}{text}\n", prefix(style)))
+                } else {
+                    (end..end, format!("\n{}{text}", prefix(style)))
+                }
             }
-        }
-    };
-    let remove = |i: usize| {
-        let start = physical_starts[i];
-        let end = table.rows[i].range.end;
-        if source.as_bytes().get(end) == Some(&b'\n') {
-            (start..end + 1, String::new())
-        } else {
-            (start - 1..end, String::new())
-        }
-    };
-    Ok(match action {
-        TableAction::RowBefore if row == 0 => vec![
-            (table.rows[0].range.clone(), empty),
-            insert(1, row_text(0), 0),
-        ],
-        TableAction::RowBefore => vec![insert(row, &empty, row)],
-        TableAction::RowAfter => vec![insert(row + 1, &empty, row)],
-        TableAction::DeleteRow if row == 0 => {
-            vec![(table.rows[0].range.clone(), row_text(1).into()), remove(1)]
-        }
-        TableAction::DeleteRow => vec![remove(row)],
-        TableAction::ColumnBefore | TableAction::ColumnAfter | TableAction::DeleteColumn => {
-            table.edits(source, row, col, action, None)?
-        }
-        _ => return Err(UNMAPPED.into()),
-    })
+        };
+        let remove = |i: usize| {
+            let start = physical_starts[i];
+            let end = table.rows[i].range.end;
+            if source.as_bytes().get(end) == Some(&b'\n') {
+                (start..end + 1, String::new())
+            } else {
+                (start - 1..end, String::new())
+            }
+        };
+        Ok(match action {
+            TableAction::RowBefore if row == 0 => vec![
+                (table.rows[0].range.clone(), empty),
+                insert(1, row_text(0), 0),
+            ],
+            TableAction::RowBefore => vec![insert(row, &empty, row)],
+            TableAction::RowAfter => vec![insert(row + 1, &empty, row)],
+            TableAction::DeleteRow if row == 0 => {
+                vec![(table.rows[0].range.clone(), row_text(1).into()), remove(1)]
+            }
+            TableAction::DeleteRow => vec![remove(row)],
+            TableAction::ColumnBefore | TableAction::ColumnAfter | TableAction::DeleteColumn => {
+                table.edits(source, row, col, action, None)?
+            }
+            _ => return Err(UNMAPPED.into()),
+        })
+    }
 }
 
 fn horizontal(text: &str) -> bool {
     text.bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
-fn quote_prefix(line: &str, depth: usize) -> Option<usize> {
-    let mut rest = line;
-    for _ in 0..depth {
-        rest = rest.trim_start_matches([' ', '\t']).strip_prefix('>')?;
-        if rest.starts_with([' ', '\t']) {
-            rest = &rest[1..];
-        }
-    }
-    Some(line.len() - rest.len())
+fn continuation_prefix(line: &str) -> usize {
+    line.bytes()
+        .take_while(|&byte| matches!(byte, b' ' | b'\t' | b'>'))
+        .count()
 }

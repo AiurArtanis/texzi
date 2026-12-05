@@ -1631,14 +1631,20 @@ impl Shell {
     }
 
     fn pin_file_location(&self, id: u64, path: &Path) {
-        if let Ok(pinned) = file_location::FileLocation::pin(path) {
-            self.tracked_file_locations.borrow_mut().insert(
-                id,
-                TrackedFileLocation {
-                    path: path.to_owned(),
-                    pinned: Arc::new(pinned),
-                },
-            );
+        let mut locations = self.tracked_file_locations.borrow_mut();
+        match file_location::FileLocation::pin(path) {
+            Ok(pinned) => {
+                locations.insert(
+                    id,
+                    TrackedFileLocation {
+                        path: path.to_owned(),
+                        pinned: Arc::new(pinned),
+                    },
+                );
+            }
+            Err(_) => {
+                locations.remove(&id);
+            }
         }
     }
 
@@ -1666,13 +1672,22 @@ impl Shell {
             return;
         }
         let docs = self.docs.get();
+        let retained = self.closed.borrow();
         let mut tracked = self.tracked_file_locations.borrow_mut();
-        tracked.retain(|id, _| docs.iter().any(|doc| doc.id == *id));
+        let is_open = |id| docs.iter().any(|doc| doc.id == id);
+        tracked.retain(|id, _| {
+            is_open(*id)
+                || retained
+                    .iter()
+                    .any(|entry| matches!(entry, ClosedTab::Document(doc) if doc.id == *id))
+        });
         let inputs: Vec<_> = tracked
             .iter()
+            .filter(|(id, _)| is_open(**id))
             .map(|(&id, entry)| (id, entry.path.clone(), entry.pinned.clone()))
             .collect();
         drop(tracked);
+        drop(retained);
         if inputs.is_empty() {
             return;
         }
@@ -1951,16 +1966,25 @@ impl Shell {
         if self.folder_replace.reserves(&path, None) || self.handoff_pending.get() {
             return Err("此文件正在执行替换、撤回或标签交接，请稍后再打开。".into());
         }
-        if let Some(doc) = self.docs.with(|ds| {
-            ds.iter()
-                .find(|d| {
-                    d.path
-                        .get()
-                        .as_ref()
-                        .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
-                })
-                .cloned()
-        }) {
+        let opened = save_status::opened_document(self, &path).or_else(|| {
+            let destination = file_location::FileLocation::pin(&path).ok()?;
+            let tracked = self.tracked_file_locations.borrow();
+            self.docs.with(|docs| {
+                docs.iter()
+                    .find(|doc| {
+                        tracked
+                            .get(&doc.id)
+                            .is_some_and(|entry| entry.pinned.same_file(&destination))
+                    })
+                    .cloned()
+            })
+        });
+        if let Some(doc) = opened {
+            if texzi_document::files::paged::FileSource::open(&path)
+                .is_ok_and(|file| self.folder_replace.reserves(&path, Some(&file)))
+            {
+                return Err("此文件正在执行跨文件替换或撤回，请稍后再打开。".into());
+            }
             self.remember(&path);
             if !self.focus_open_document(doc.id) {
                 return Err("当前窗口暂不能切换已打开的标签。".into());
@@ -2722,6 +2746,11 @@ impl Shell {
                     doc.gate.to_source();
                 }
                 let id = doc.id;
+                if let Some(path) = doc.path.get()
+                    && !self.tracked_file_locations.borrow().contains_key(&id)
+                {
+                    self.pin_file_location(id, &path);
+                }
                 self.docs.update(|docs| docs.push(doc));
                 self.activate_primary(id);
                 self.restore_editor_focus();
@@ -4855,19 +4884,31 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
         )
         .child(dynamic(move || {
             let documents = shell.docs.get();
+            let active = shell.current().map(|doc| doc.id);
             let mut entries: Vec<_> = documents
                 .into_iter()
                 .map(|doc| {
                     let focus = shell.clone();
                     let id = doc.id;
                     let title = save_status::tab_accessibility_label(&shell, &doc);
+                    let is_active = active == Some(id);
+                    let kind = doc.path.with(|path| path.as_deref().and_then(file_kind));
                     nsh_base::menu_item()
                         .accessibility_label(title)
                         .w_full()
                         .h(px(30.0))
+                        .flex_row()
+                        .gap(px(7.0))
+                        .items_center()
                         .px(px(7.0))
                         .rounded(px(6.0))
                         .app_class(CONTROL_STATES)
+                        .style_when(is_active, |style| {
+                            style
+                                .bg(selected_surface)
+                                .text_color(|| color("selected-text"))
+                        })
+                        .child(kind.map(file_type_chip))
                         .child(
                             text(doc.name())
                                 .number_of_lines(1)

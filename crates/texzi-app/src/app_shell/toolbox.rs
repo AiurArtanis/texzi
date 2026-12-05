@@ -407,9 +407,9 @@ const TABLE_COLUMNS: &[(&str, TableAction)] = &[
 
 fn last_dimension(action: TableAction, cell: ActiveTableCell) -> Option<&'static str> {
     match action {
-        TableAction::DeleteRow if cell.rows == 1 && cell.nested => Some("引用中的表格须保留一行。"),
+        TableAction::DeleteRow if cell.rows == 1 && cell.nested => Some("嵌套表格须保留一行。"),
         TableAction::DeleteColumn if cell.columns == 1 && cell.nested => {
-            Some("引用中的表格须保留一列。")
+            Some("嵌套表格须保留一列。")
         }
         TableAction::DeleteRow if cell.rows == 1 => Some("只有一行。可在更多操作中删除整个表格。"),
         TableAction::DeleteColumn if cell.columns == 1 => {
@@ -420,6 +420,17 @@ fn last_dimension(action: TableAction, cell: ActiveTableCell) -> Option<&'static
 }
 
 fn applicable_table_controls(shell: Rc<Shell>, doc: Rc<Document>, active: ActiveTableCell) -> View {
+    let source = doc
+        .source
+        .search_snapshot()
+        .ok()
+        .and_then(|(snapshot, _)| {
+            doc.gate
+                .with_visible_projection(snapshot.revision.0, |projection| {
+                    projection.table_dimensions_supported(active.anchor.table, active.row)
+                })
+        })
+        .unwrap_or_else(|| Err("表格正文暂未同步。".into()));
     let action_shell = shell.clone();
     let action_doc = doc.clone();
     let ready = move || {
@@ -438,16 +449,41 @@ fn applicable_table_controls(shell: Rc<Shell>, doc: Rc<Document>, active: Active
                     .text_size(px(font_size("meta"))),
             )
             .children(actions.iter().map(|&(name, action)| {
-                let hint = last_dimension(action, active);
+                let hint = last_dimension(action, active)
+                    .map(str::to_owned)
+                    .or_else(|| source.as_ref().err().cloned())
+                    .or_else(|| {
+                        let needs_all_rows = matches!(
+                            action,
+                            TableAction::ColumnBefore
+                                | TableAction::ColumnAfter
+                                | TableAction::DeleteColumn
+                        ) || active.row == 0
+                            && matches!(action, TableAction::RowBefore | TableAction::DeleteRow);
+                        (needs_all_rows && source == Ok(false))
+                            .then(|| "表格有省略单元格，无法保真完成此操作。".to_owned())
+                    });
+                let blocked = hint.is_some();
                 let enabled = ready.clone();
                 let pressed = ready.clone();
                 let shell = shell.clone();
+                let writable = doc.clone();
                 let doc = doc.clone();
                 toolbox_button(name)
-                    .disabled(move || hint.is_some() || !enabled())
-                    .accessibility_hint(hint.map(SharedString::from))
+                    .disabled(move || blocked || !enabled())
+                    .accessibility_hint(move || {
+                        hint.as_ref()
+                            .cloned()
+                            .or_else(|| {
+                                (writable.displayed_rich()
+                                    && (!writable.editable_body_ready()
+                                        || !writable.gate.session().is_editable()))
+                                .then(|| "当前正文为只读。".to_owned())
+                            })
+                            .map(SharedString::from)
+                    })
                     .on_press(move |_: &()| {
-                        if hint.is_some() || !pressed() {
+                        if blocked || !pressed() {
                             return;
                         }
                         let controls = &doc.controls.table;

@@ -1,48 +1,16 @@
-use super::{session_recovery::EditorHandoff, tab_actions::Target, *};
+use super::{file_location::FileIdentity, session_recovery::EditorHandoff, tab_actions::Target, *};
 use crate::tab_transfer::{Claim, Decision, FLAG, Offer, Token};
 use nsh_base::editor::ExternalDocument;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
     io,
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        io::AsRawHandle,
-    },
+    os::windows::ffi::{OsStrExt, OsStringExt},
     process::{Child, Command},
     time::{Duration, Instant},
 };
 use texzi_document::files::paged::FileSource;
-use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-};
 
 const HANDOFF_DEADLINE: Duration = Duration::from_secs(18);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct FileIdentity {
-    volume: u32,
-    index: u64,
-}
-
-impl FileIdentity {
-    fn read(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("不是普通文件"));
-        }
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // The open file and output buffer live for this whole call.
-        let read = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
-        if read == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            volume: info.dwVolumeSerialNumber,
-            index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-        })
-    }
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct NamedFile {
@@ -352,6 +320,101 @@ pub(super) fn receive(shell: &Rc<Shell>, token: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static DOCUMENT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static ATTACHED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[component]
+    fn HandoffFixture() -> impl IntoElement {
+        let path = DOCUMENT.with(|document| document.borrow().clone().unwrap());
+        let source_shell = Shell::new();
+        let doc = source_shell
+            .open_canonical_with_view(path.clone(), None)
+            .unwrap();
+        doc.gate.to_source();
+        let before = doc.source.snapshot().unwrap();
+        let edit = doc
+            .source
+            .edit(
+                before.revision,
+                before.view_epoch,
+                vec![(0..0, "草稿 ".into())],
+                ExternalSelections {
+                    ranges: vec![(7, 7)],
+                    primary: 0,
+                },
+                nsh_base::editor::ExternalEditKind::Typing,
+            )
+            .unwrap();
+        doc.wrap.set(Some(false));
+        doc.tab_size.set(Some(6));
+        doc.page_zoom.restore_percent(150);
+        let expected = doc.source.current_body().unwrap().to_utf8();
+        let state = EditorHandoff::capture(&doc).unwrap();
+        let moved =
+            serde_json::from_slice::<EditorHandoff>(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let alias = path.canonicalize().unwrap();
+        let reopened = source_shell
+            .open_canonical_with_view(alias.clone(), None)
+            .unwrap();
+        assert!(Rc::ptr_eq(&reopened, &doc));
+        let destination = Shell::new();
+        let child = moved
+            .attach(
+                &destination,
+                Some(alias.clone()),
+                Some(FileSource::open(&alias).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(child.source.current_body().unwrap().to_utf8(), expected);
+        assert_eq!(
+            child.source.snapshot().unwrap().selections.ranges,
+            edit.snapshot.selections.ranges
+        );
+        assert_eq!(
+            child.source.recovery_format().0,
+            doc.source.recovery_format().0
+        );
+        assert_eq!(child.page_zoom.percent(), 150);
+        assert_eq!(child.wrap.get(), Some(false));
+        assert_eq!(child.tab_size.get(), Some(6));
+        assert!(child.needs_close_confirmation());
+        ATTACHED.set(true);
+        view()
+    }
+
+    #[test]
+    fn dirty_handoff_rebuilds_bom_mixed_eol_while_preserving_disk_bytes_and_source_selection() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("texzi transfer 中文 {nonce}.md"));
+        let original = b"\xef\xbb\xbf# title\r\n\nbody";
+        std::fs::write(&path, original).unwrap();
+        DOCUMENT.with(|stored| *stored.borrow_mut() = Some(path.clone()));
+        ATTACHED.set(false);
+        let size = Size::new(px(335.0), px(240.0));
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, size);
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&nsh_core::element::Root::new::<HandoffFixture>(|| ()));
+        for _ in 0..4 {
+            core.run_component_tasks();
+            let _ = core.commit();
+        }
+        let attached = ATTACHED.get();
+        drop(core);
+        DOCUMENT.with(|stored| stored.borrow_mut().take());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+        assert!(attached);
+    }
 
     #[test]
     fn named_handoff_rejects_a_replacement_even_with_identical_bytes() {

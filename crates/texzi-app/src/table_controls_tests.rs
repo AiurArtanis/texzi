@@ -242,6 +242,158 @@ fn quoted_table_toolbox_six_actions_keep_author_prefix_and_single_undo() {
 }
 
 #[test]
+fn nested_markdown_tables_edit_exact_bytes_at_header_body_and_eof() {
+    runtime(|| {
+        struct Disk(std::path::PathBuf);
+        impl Drop for Disk {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let disk = Disk(std::env::temp_dir().join(format!(
+            "texzi-nested-table-{}-{nonce}.md",
+            std::process::id()
+        )));
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let headline = "| A  | BETA | C |";
+        let separator = "| :---- | ----: | ----- |";
+        let first = "| A1 | B1 | C1 |";
+        let last = "| A2 | B2 | C2 |";
+        let empty = "|  |  |  |";
+        let rows = [headline, separator, first, last];
+        let actions: [(TableAction, &str, &[&str]); 7] = [
+            (
+                TableAction::RowBefore,
+                "BETA",
+                &[empty, separator, headline, first, last],
+            ),
+            (TableAction::DeleteRow, "BETA", &[first, separator, last]),
+            (
+                TableAction::RowAfter,
+                "B2",
+                &[headline, separator, first, last, empty],
+            ),
+            (TableAction::DeleteRow, "B2", &[headline, separator, first]),
+            (
+                TableAction::ColumnBefore,
+                "B1",
+                &[
+                    "| A  |  | BETA | C |",
+                    "| :---- | --- | ----: | ----- |",
+                    "| A1 |  | B1 | C1 |",
+                    "| A2 |  | B2 | C2 |",
+                ],
+            ),
+            (
+                TableAction::ColumnAfter,
+                "B1",
+                &[
+                    "| A  | BETA |  | C |",
+                    "| :---- | ----: | --- | ----- |",
+                    "| A1 | B1 |  | C1 |",
+                    "| A2 | B2 |  | C2 |",
+                ],
+            ),
+            (
+                TableAction::DeleteColumn,
+                "B1",
+                &[
+                    "| A  | C |",
+                    "| :---- | ----- |",
+                    "| A1 | C1 |",
+                    "| A2 | C2 |",
+                ],
+            ),
+        ];
+        for (name, initial, prefix, same_container_neighbor, eol) in [
+            ("list-lf", "- Item text.\n\n", "  ", false, "\n"),
+            (
+                "quote-list-crlf",
+                "> 1. Item text.\n>\n",
+                ">    ",
+                false,
+                "\r\n",
+            ),
+            (
+                "list-quote-lf",
+                "- Item text.\n\n  > Nested quote.\n  >\n",
+                "  > ",
+                false,
+                "\n",
+            ),
+            (
+                "double-quote-neighbor-eof-crlf",
+                "> > Item text.\n> >\n",
+                "> > ",
+                true,
+                "\r\n",
+            ),
+        ] {
+            let display = |lines: &[&str]| {
+                lines
+                    .iter()
+                    .map(|line| format!("{prefix}{line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let lead = if same_container_neighbor {
+                format!("{initial}{}\n> >\n", display(&rows))
+            } else {
+                initial.to_owned()
+            };
+            // No terminal EOL in any case. With an identical prior table,
+            // select the later occurrence and leave the whole first intact.
+            let original = format!("{lead}{}", display(&rows));
+            let wire = original.replace('\n', eol);
+            for (action, marker, expected) in actions {
+                let case = format!("{name}/{action:?}/{marker}");
+                let byte = original.rfind(marker).unwrap();
+                fs::write(&disk.0, &wire).unwrap();
+                let source = NativeView::open_file(&disk.0).unwrap();
+                let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+                gate.to_rich();
+                let snap = source.snapshot().unwrap();
+                let pos = gate
+                    .with_visible_projection(snap.revision, |p| p.rich_position(byte))
+                    .flatten()
+                    .unwrap_or_else(|| panic!("{case}: no exact editable position"));
+                gate.find_rich_select(snap.revision, pos..pos).unwrap();
+                assert!(
+                    crate::table_controls::active_table_cell(&gate.session().state())
+                        .unwrap()
+                        .nested,
+                    "{case}"
+                );
+                let controls = TableControls::new(gate.clone(), source.clone());
+                controls
+                    .begin_at_active()
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+                controls
+                    .apply(action)
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(history(&source), (1, 0), "{case}");
+                let final_wire = format!("{lead}{}", display(expected)).replace('\n', eol);
+                worker
+                    .block_on(source.save_file(disk.0.clone(), true, false))
+                    .unwrap();
+                assert_eq!(fs::read(&disk.0).unwrap(), final_wire.as_bytes(), "{case}");
+                gate.shell_history(true).unwrap();
+                worker
+                    .block_on(source.save_file(disk.0.clone(), true, false))
+                    .unwrap();
+                assert_eq!(fs::read(&disk.0).unwrap(), wire.as_bytes(), "{case} undo");
+            }
+        }
+    });
+}
+
+#[test]
 fn table_actions_preserve_untouched_cell_spelling_padding_markers_and_mixed_eols() {
     runtime(|| {
         let header = r"| A\|B `c`   |  label  | &amp; |";

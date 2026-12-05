@@ -17,13 +17,17 @@ use super::save_status::same_path;
 
 const MAX_PATH_UNITS: usize = 32_768;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(super) struct FileIdentity {
     volume: u64,
     file: [u8; 16],
 }
 
-impl Identity {
+impl FileIdentity {
+    pub(super) fn read(path: &Path) -> io::Result<Self> {
+        Self::of(&open_shared(path)?)
+    }
+
     fn of(file: &File) -> io::Result<Self> {
         let mut identity = FILE_ID_INFO::default();
         // SAFETY: the open file owns the handle, and the output is valid for
@@ -55,15 +59,19 @@ impl Identity {
 
 pub(super) struct FileLocation {
     open: File,
-    identity: Identity,
+    identity: FileIdentity,
     opened_as: PathBuf,
     opened_at: PathBuf,
 }
 
 impl FileLocation {
+    pub(super) fn same_file(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+
     pub(super) fn pin(path: &Path) -> io::Result<Self> {
         let open = open_shared(path)?;
-        let identity = Identity::of(&open)?;
+        let identity = FileIdentity::of(&open)?;
         let opened_at = final_path(&open)?;
         Ok(Self {
             open,
@@ -85,7 +93,7 @@ impl FileLocation {
         // file, keep it. Case-only renames return the new canonical spelling
         // from either handle and can still be observed.
         if let Ok(current) = open_shared(from)
-            && Identity::of(&current)? == self.identity
+            && FileIdentity::of(&current)? == self.identity
             && final_path(&current)? != candidate
         {
             return Ok(None);
@@ -98,7 +106,7 @@ impl FileLocation {
         };
         // A rename or replacement may race the first name query. Reopen the
         // candidate and compare both live handles again before adopting it.
-        if Identity::of(&reopened)? != self.identity
+        if FileIdentity::of(&reopened)? != self.identity
             || final_path(&reopened)? != candidate
             || final_path(&self.open)? != candidate
         {

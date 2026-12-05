@@ -166,6 +166,10 @@ pub(super) fn copy_rectangle(
 }
 
 impl SourceTable {
+    fn is_rectangular(&self) -> bool {
+        self.rows.iter().all(|row| row.cells.len() == self.columns)
+    }
+
     fn parse(block: &Block, source: &str, local_row: Option<usize>) -> Result<Self, String> {
         let body = block.table_source_span(source);
         let raw = source.get(body.clone()).ok_or("表格原文范围无效")?;
@@ -373,6 +377,33 @@ pub(super) fn has_exact_rows(block: &Block, source: &str) -> bool {
     SourceTable::parse(block, source, None).is_ok()
 }
 
+pub(super) fn dimensions_supported(
+    projection: &Projection,
+    position: usize,
+    row: usize,
+) -> Result<bool, String> {
+    let boundary = projection.doc.resolve(position).map_err(super::message)?;
+    let index = boundary.index(0);
+    let block = projection
+        .blocks
+        .get(index)
+        .filter(|block| !block.opaque)
+        .ok_or("当前表格没有可编辑的 Markdown 原文范围。")?;
+    if boundary.depth == 0 && block.node.ty().name() == "table" {
+        SourceTable::parse(block, &projection.source, Some(row)).map(|table| table.is_rectangular())
+    } else {
+        quoted::rectangular(projection, block, index, position, row)
+    }
+}
+
+fn local_row(action: TableAction, row: usize) -> Option<usize> {
+    match action {
+        TableAction::RowAfter => Some(row),
+        TableAction::RowBefore | TableAction::DeleteRow if row > 0 => Some(row),
+        _ => None,
+    }
+}
+
 pub(super) fn transaction_edits(
     projection: &Projection,
     next: &Node,
@@ -443,12 +474,7 @@ pub(super) fn transaction_edits(
             vec![(block.source.clone(), "\n\n".into())],
         ]
     } else if node.ty().name() == "table" {
-        let local_row = match action {
-            TableAction::RowAfter => Some(row),
-            TableAction::RowBefore | TableAction::DeleteRow if row > 0 => Some(row),
-            _ => None,
-        };
-        let table = SourceTable::parse(block, &projection.source, local_row)?;
+        let table = SourceTable::parse(block, &projection.source, local_row(action, row))?;
         vec![table.edits(
             &projection.source,
             row,
