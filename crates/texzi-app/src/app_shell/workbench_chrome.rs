@@ -1,5 +1,5 @@
 use super::*;
-use nsh_core::overlay::Align;
+use nsh_core::{ContextMenuEvent, overlay::Align};
 
 const SPLIT_DOWN_ICON: &str = "M3 5h18v14H3zM3 12h18";
 const SPLIT_RIGHT: &str = "texzi.group.splitRight";
@@ -23,6 +23,13 @@ pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
         move || split.with(Option::is_some) || settings_pane.with(Option::is_some) || handoff.get();
     let click = shell.clone();
     let held = shell.clone();
+    let choose_direction = move || {
+        let command = direction(preferred.get_untracked()).0;
+        if !disabled() && !held.modal.get() && held.blocked(command).is_none() {
+            open.set(true);
+        }
+    };
+    let context_direction = choose_direction.clone();
     let primary = view()
         .h(px(30.0))
         .w(px(28.0))
@@ -34,12 +41,8 @@ pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
         .focusable(true)
         .label(move || direction(preferred.get()).2)
         .disabled(disabled)
-        .on_long_press(move || {
-            let command = direction(preferred.get_untracked()).0;
-            if !held.modal.get() && held.blocked(command).is_none() {
-                open.set(true);
-            }
-        })
+        .on_long_press(choose_direction)
+        .on_context_menu(move |_: &ContextMenuEvent| context_direction())
         .on_press(move || {
             if !open.get_untracked() && !click.modal.get() {
                 click.run(direction(preferred.get_untracked()).0);
@@ -91,7 +94,7 @@ pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
                     .accessibility_label(action)
                     .indicator(text("✓").text_color(|| color("iris")))
                     .child(shell_glyph(icon, 16.0))
-                    .child(text(action))
+                    .child(text(if down { "上下堆叠" } else { "左右并列" }))
                     .on_select(move |_: &()| {
                         if !selected.modal.get() && selected.blocked(command).is_none() {
                             selected.remember_split_axis(down);
@@ -138,7 +141,11 @@ mod tests {
         )
     }
 
-    fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut HashMap<String, NodeId>) {
+    fn settle(
+        core: &mut Core<ApproxTextEngine>,
+        labels: &mut HashMap<String, NodeId>,
+    ) -> Option<NodeId> {
+        let mut cancel = None;
         for _ in 0..6 {
             core.run_component_tasks();
             if let Some(batch) = core.commit() {
@@ -157,11 +164,15 @@ mod tests {
                             labels.insert(label.to_string(), id);
                         }
                         MountItem::Delete { id } => labels.retain(|_, target| *target != id),
+                        MountItem::Events { id, events } if events.contains(EventKind::Cancel) => {
+                            cancel = Some(id);
+                        }
                         _ => {}
                     }
                 }
             }
         }
+        cancel
     }
 
     #[test]
@@ -177,6 +188,23 @@ mod tests {
         let mut labels = HashMap::new();
         settle(&mut core, &mut labels);
         assert_eq!(AXIS.get(), (None, false));
+        let mut menu_cancel = None;
+        for shift in [false, true] {
+            let mut gesture = ContextMenuEvent::default();
+            gesture.modifiers.shift = shift;
+            assert!(core.component_event(
+                labels["向右拆分编辑组"],
+                EventKind::ContextMenu,
+                &EventPayload::ContextMenu(gesture),
+            ));
+            menu_cancel = settle(&mut core, &mut labels).or(menu_cancel);
+            let cancel = menu_cancel.expect("split direction popup accepts Esc");
+            assert!(labels.contains_key("向下拆分编辑组"));
+            assert_eq!(AXIS.get(), (None, false));
+            assert!(core.component_event(cancel, EventKind::Cancel, &EventPayload::None));
+            settle(&mut core, &mut labels);
+            assert_eq!(AXIS.get(), (None, false));
+        }
         assert!(core.component_event(
             labels["向右拆分编辑组"],
             EventKind::LongPress,
