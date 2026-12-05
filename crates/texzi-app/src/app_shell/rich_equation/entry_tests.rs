@@ -13,6 +13,7 @@ const SOURCE: &str = concat!(
     "$$\ns = v \\times t\n$$\n\nGuard.\n",
 );
 const LATEX: &str = r"s = v \times t";
+const EDITOR_FOCUS_SCOPE: &str = "texzi.rich.focus-scope";
 
 thread_local! {
     static GROUPS: RefCell<Option<(Rc<Document>, Rc<Document>)>> = const { RefCell::new(None) };
@@ -52,8 +53,14 @@ fn settle(core: &mut Core<ApproxTextEngine>, controls: &mut Controls) {
             for item in batch.items {
                 match item {
                     MountItem::ViewProps { id, props } => {
-                        if let Some(label) = props.accessibility.label {
-                            controls.insert(id, (label.to_string(), props.accessibility.role));
+                        let name = props.accessibility.label.as_deref().or_else(|| {
+                            props
+                                .test_id
+                                .as_deref()
+                                .filter(|id| *id == EDITOR_FOCUS_SCOPE)
+                        });
+                        if let Some(name) = name {
+                            controls.insert(id, (name.to_owned(), props.accessibility.role));
                         } else {
                             controls.remove(&id);
                         }
@@ -179,21 +186,47 @@ fn formula_entry_stays_below_the_atom_when_its_next_line_is_crowded() {
     );
 }
 
+fn mounted_pane(
+    core: &Core<ApproxTextEngine>,
+    controls: &Controls,
+    point: Point<Points>,
+) -> Bounds<Points> {
+    let panes = controls
+        .iter()
+        .filter(|(_, (name, _))| name == EDITOR_FOCUS_SCOPE)
+        .map(|(&id, _)| {
+            let view = core.measure(id).expect("laid-out editor pane");
+            Bounds::new(view.page, view.frame.size)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(panes.len(), 2, "{panes:?}");
+    let matching = panes
+        .iter()
+        .copied()
+        .filter(|pane| {
+            pane.origin.x <= point.x
+                && point.x < pane.origin.x + pane.size.width
+                && pane.origin.y <= point.y
+                && point.y < pane.origin.y + pane.size.height
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(matching.len(), 1, "formula at {point:?}; panes {panes:?}");
+    matching[0]
+}
+
 fn check_mounted_panel(
     core: &mut Core<ApproxTextEngine>,
     controls: &Controls,
     doc: &Rc<Document>,
     pos: usize,
 ) {
-    let (paper, anchor) = inspect_editor(core, doc, move |doc| {
-        (
-            doc.body.node().expect("mounted editor frame"),
-            doc.gate
-                .session()
-                .page_coords_at_pos(pos)
-                .expect("formula caret"),
-        )
+    let anchor = inspect_editor(core, doc, move |doc| {
+        doc.gate
+            .session()
+            .page_coords_at_pos(pos)
+            .expect("formula caret")
     });
+    let paper = mounted_pane(core, controls, anchor.origin);
     let card_ids = controls
         .iter()
         .filter(|(_, (name, _))| name == "公式编辑")
@@ -201,16 +234,17 @@ fn check_mounted_panel(
         .collect::<Vec<_>>();
     assert_eq!(card_ids.len(), 1);
     let card = core.measure(card_ids[0]).unwrap();
-    let paper = core.measure(paper).unwrap();
     let card_right = card.page.x + card.frame.size.width;
-    let paper_right = paper.page.x + paper.frame.size.width;
-    assert!(card.page.x >= paper.page.x && card_right <= paper_right);
+    let card_bottom = card.page.y + card.frame.size.height;
+    assert!(card.frame.size.width.0 > 0.0 && card.frame.size.height.0 > 0.0);
+    assert!(card.page.x >= paper.origin.x && card_right <= paper.origin.x + paper.size.width);
+    assert!(card.page.y >= paper.origin.y && card_bottom <= paper.origin.y + paper.size.height);
     assert!(
         (card.page.x - anchor.origin.x).0.abs() <= 3.0,
         "card left {:?}, formula start {:?}, pane {:?}",
         card.page,
         anchor.origin,
-        paper.frame.size
+        paper
     );
 }
 
@@ -325,7 +359,7 @@ fn compact_formula_entry_keeps_the_measured_neighbor_clear() {
     let mut controls = Controls::new();
     settle(&mut core, &mut controls);
     let (left, _) = GROUPS.with(|groups| groups.take().expect("mounted narrow groups"));
-    let (end, following, pane) = inspect_editor(&mut core, &left, |doc| {
+    let (start, end, following) = inspect_editor(&mut core, &left, |doc| {
         let session = doc.gate.session();
         let state = session.state();
         let mut first = None;
@@ -337,13 +371,13 @@ fn compact_formula_entry_keeps_the_measured_neighbor_clear() {
         });
         let formula = first.unwrap();
         (
+            session.page_coords_at_pos(formula).unwrap(),
             session.page_coords_at_pos(formula + 1).unwrap(),
             session.page_coords_at_pos(formula + 3).unwrap(),
-            doc.body.node().unwrap(),
         )
     });
-    let pane = core.measure(pane).unwrap();
-    assert!(pane.frame.size.width.0 < 180.0, "{pane:?}");
+    let pane = mounted_pane(&core, &controls, start.origin);
+    assert!(pane.size.width.0 < 180.0, "{pane:?}");
     let button = button_ids(&core, &controls, "编辑公式")[0];
     let button = core.measure(button).unwrap();
     assert!(button.page.y >= end.origin.y + end.size.height - px(1.0));

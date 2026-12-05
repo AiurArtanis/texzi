@@ -4016,7 +4016,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let typography = controls_shell.clone();
                 let zoomed = focus_doc.clone();
                 // Use the native view that owns the editor and its viewport tools.
-                let focus_scope = element_ref();
+                let focus_scope = body;
                 focus_scope.on_focus_in(move || focus_shell.body_focused(&focus_doc, second, true));
                 focus_scope.on_focus_out(move || blur_shell.body_blurred(&blur_doc, second, true));
                 view()
@@ -4047,7 +4047,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             .min_h(px(0.0))
                             .child(
                                 nsh_base::rich_editor::view::rich_editor()
-                                    .element_ref(&body)
                                     .component_ref(&rich_reference)
                                     .editor(rich.session())
                                     .editable(move || !handoff.get())
@@ -4144,7 +4143,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.active_line = Some("bg-(--paper-active-line)".into());
                 let editor = nsh_base::editor::editor()
                     .read_only(move || handoff.get())
-                    .element_ref(&body)
                     .component_ref(&reference)
                     .anchor_wrap_reflow(true)
                     .preserve_small_han_strokes(true)
@@ -4218,6 +4216,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .min_w(px(0.0))
                     .min_h(px(0.0));
                 view()
+                    .element_ref(&body)
                     .flex_row()
                     .size_full()
                     .min_h(px(0.0))

@@ -324,6 +324,82 @@ mod tests {
     thread_local! {
         static DOCUMENT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static ATTACHED: Cell<bool> = const { Cell::new(false) };
+        static MOUNT_RICH: Cell<bool> = const { Cell::new(false) };
+        static MOUNT_PROBE: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn HandoffMountFixture() -> impl IntoElement {
+        let rich = MOUNT_RICH.get();
+        let shell = Shell::new();
+        let doc = shell.add_with_mode(
+            NativeView::fixture("# mount proof\n\n收稿"),
+            Some(r"C:\texzi-test\receiving.md".into()),
+            Some(rich),
+        );
+        assert!(!mounted(&shell, Some(&doc)));
+        MOUNT_PROBE.with(|probe| probe.replace(Some((shell.clone(), doc))));
+        super::super::groups(shell)
+    }
+
+    #[test]
+    fn transferred_document_is_ready_only_after_its_source_or_rich_editor_mounts() {
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, Op,
+            element::{Environment, JsEvent, Root, RustCall, RustOp, ToJs},
+            platform::Os,
+        };
+        let size = Size::new(px(800.0), px(600.0));
+        for rich in [false, true] {
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window: size,
+                ..Default::default()
+            });
+            MOUNT_RICH.set(rich);
+            core.mount_root(&Root::new::<HandoffMountFixture>(|| ()));
+            for _ in 0..12 {
+                core.run_component_tasks();
+                core.run_frame(Instant::now());
+                let _ = core.commit();
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                for event in events {
+                    match event {
+                        JsEvent::Event(
+                            id,
+                            kind @ (EventKind::Layout | EventKind::TextLayout),
+                            payload,
+                        ) => {
+                            core.component_event(id, kind, &payload);
+                        }
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => {
+                            core.component_layout(host, id, &listener, frame);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let (shell, doc) =
+                MOUNT_PROBE.with(|probe| probe.take().expect("destination document"));
+            let result = Rc::new(Cell::new(None));
+            let readback = result.clone();
+            core.apply(Op::Rust(RustOp {
+                call: 1,
+                run: RustCall::Op(Box::new(move |_| {
+                    readback.set(Some((doc.displayed_rich(), mounted(&shell, Some(&doc)))));
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .unwrap();
+            assert_eq!(result.get(), Some((rich, true)));
+        }
     }
 
     #[component]
