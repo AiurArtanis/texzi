@@ -247,6 +247,18 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
+fn fixture_directory(label: &str) -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory =
+        std::env::temp_dir().join(format!("texzi-{label}-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    directory
+}
+
+#[cfg(test)]
 #[path = "file_location/shell_tests.rs"]
 mod shell_tests;
 
@@ -293,9 +305,9 @@ mod tests {
 
     #[test]
     fn alternate_spellings_share_one_entry_but_hard_links_have_independent_save_targets() {
-        let root = tempfile::tempdir().unwrap();
-        let first_path = root.path().join("原稿.md");
-        let other_path = root.path().join("硬链接.md");
+        let root = fixture_directory("硬链接");
+        let first_path = root.join("原稿.md");
+        let other_path = root.join("硬链接.md");
         let first_bytes = b"author\r\nbytes";
         fs::write(&first_path, first_bytes).unwrap();
         fs::hard_link(&first_path, &other_path).unwrap();
@@ -315,6 +327,10 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&other_path).unwrap(), b"other edit\n");
         assert_eq!(fs::read(&first_path).unwrap(), b"first edit\r\n");
+        drop((first, alias, other));
+        fs::remove_file(first_path).unwrap();
+        fs::remove_file(other_path).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

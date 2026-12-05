@@ -1,4 +1,5 @@
 use super::super::{ClosedTab, Document, Shell, render_shell, save_status};
+use super::fixture_directory;
 use nsh_base::editor::{EditorApi, ExternalDocument};
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Op, PayloadValue, ROOT_ID, Size,
@@ -89,11 +90,11 @@ fn assert_paper_mounted(doc: &Document) {
 fn shell_retains_open_file_identity_across_alias_close_reopen_and_move() {
     const ORIGINAL: &str = "甲\r\n第二行\n";
     const REPLACEMENT: &str = "另一个普通文件\r\n";
-    let folder = tempfile::tempdir().unwrap();
-    let original = folder.path().join("原稿 空格.txt");
-    let hard_link = folder.path().join("独立 硬链接.txt");
-    let renamed = folder.path().join("已改名 空格.txt");
-    let nested = folder.path().join("路径别名");
+    let folder = fixture_directory("工作台文件观察");
+    let original = folder.join("原稿 空格.txt");
+    let hard_link = folder.join("独立 硬链接.txt");
+    let renamed = folder.join("已改名 空格.txt");
+    let nested = folder.join("路径别名");
     fs::create_dir(&nested).unwrap();
     fs::write(&original, ORIGINAL).unwrap();
     fs::hard_link(&original, &hard_link).unwrap();
@@ -199,7 +200,14 @@ fn shell_retains_open_file_identity_across_alias_close_reopen_and_move() {
         }
         assert_eq!(separate.path.get().as_ref(), Some(&hard_link_path));
     });
-    assert_eq!(fs::read(renamed).unwrap(), ORIGINAL.as_bytes());
-    assert_eq!(fs::read(hard_link).unwrap(), ORIGINAL.as_bytes());
-    assert_eq!(fs::read(original).unwrap(), REPLACEMENT.as_bytes());
+    assert_eq!(fs::read(&renamed).unwrap(), ORIGINAL.as_bytes());
+    assert_eq!(fs::read(&hard_link).unwrap(), ORIGINAL.as_bytes());
+    assert_eq!(fs::read(&original).unwrap(), REPLACEMENT.as_bytes());
+    drop(core);
+    drop(shell);
+    for path in [renamed, hard_link, original] {
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(nested).unwrap();
+    fs::remove_dir(folder).unwrap();
 }

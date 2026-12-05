@@ -70,7 +70,6 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
         });
         let keys = doc.gate.clone();
         let done = doc.gate.clone();
-        let dismiss = doc.gate.clone();
         let form_focus = element_ref();
         let unfocused = doc.gate.clone();
         form_focus.on_focus_out(move || {
@@ -109,9 +108,6 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
                         "Escape" => finish(&keys, token, None, error),
                         _ => {}
                     }
-                })
-                .on_press_outside(move |_: &Point<Points>| {
-                    dismiss.dismiss_equation(token);
                 })
                 .child(local_glass_surface(px(8.0)))
                 .child(

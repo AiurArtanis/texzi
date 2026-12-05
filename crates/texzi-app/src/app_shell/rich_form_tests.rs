@@ -2,8 +2,7 @@ use super::{Document, NativeView, Shell, editor};
 use crate::rich_projection::Projection;
 use nsh_base::{editor::ExternalDocument, rich_editor::state::TextSelection};
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, Size,
-    ViewKind,
+    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size, ViewKind,
     element::{Environment, Root},
     platform::Os,
     prelude::*,
