@@ -63,6 +63,8 @@ keep their own routing. The texzi Core regression is
 
 The workbench opts in to first-item focus when a controlled application menu opens. Its optional popup decoration sits behind the scrollable items for both levels, so the surrounding shadow stays visible while the item list remains clipped and usable at the window edges.
 
+Menu items expose a named accessibility action that selects the addressed item through the same open and disabled checks as pointer activation. Rich-editor atoms can provide separate display text while preserving the original text for the document model and clipboard. Texzi's formula atom uses this to display supported TeX symbols through NSH's existing Unicode conversion.
+
 The source editor can separately color Markdown quote and emphasis tokens from the built-in grammar. The code block view retains its existing bold and italic styles.
 
 Texzi's rich fence input rule accepts single ASCII language identifiers such as `c++`, `c#` and `objective-c`. Inside a top-level bullet list with a single paragraph in a single item, typing the complete checkbox and its space can promote that bullet to a task. Both rules originated in Texzi's Quiet input experiment. The application verifies the source projection and owns undo.

@@ -450,23 +450,17 @@ fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
         opened.set(true);
         return;
     };
-    let description = format!("「{}」及其内容将移入系统回收站。", display_path(&root));
+    let directory = display_path(&root);
     let current = shell.clone();
     await_shell_modal(
         &shell.owner,
         shell.modal.clone(),
-        || {
-            nsh_base::alert_dialog()
-                .title("删除文件夹？")
-                .description(description)
-                .action("cancel", "取消")
-                .destructive("recycle", "移入回收站")
-                .close_on_escape(true)
-                .close_on_backdrop_press(true)
-                .show()
-        },
+        || workspace_recycle_choice(&shell.draft_dialog_host, directory),
         move |answer| {
-            if !answer.is_ok_and(|r| r.action.as_deref() == Some("recycle")) {
+            if let Err(error) = &answer {
+                current.notice.set(format!("无法打开回收站确认：{error}"));
+            }
+            if !answer.is_ok_and(|recycle| recycle) {
                 opened.set(true);
                 return;
             }
@@ -521,9 +515,164 @@ fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
     );
 }
 
+fn workspace_recycle_choice(
+    host: &ElementRef,
+    directory: String,
+) -> impl Future<Output = Result<bool, String>> + use<> {
+    let options = nsh_base::alert_dialog()
+        .title("删除文件夹？")
+        .description("此文件夹及其内容将移入系统回收站。")
+        .cancel("continue", "取消")
+        .destructive("recycle", "移入回收站")
+        .close_on_escape(true)
+        .close_on_backdrop_press(true);
+    #[cfg(not(test))]
+    {
+        nsh_platform_windows::show_workspace_recycle_confirmation(host, options, directory)
+    }
+    #[cfg(test)]
+    {
+        let _ = host;
+        let description = format!(
+            "{directory}\n{}",
+            options.description.as_deref().unwrap_or_default()
+        );
+        let answer = options.description(description).show();
+        async move { Ok(answer.await?.action.as_deref() == Some("recycle")) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static CONFIRM_ROOT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn WorkspaceConfirmation() -> impl IntoElement {
+        let shell = Shell::new();
+        shell.root.set(CONFIRM_ROOT.with(|root| root.take()));
+        control(shell)
+    }
+
+    #[test]
+    fn workspace_accessibility_select_reaches_its_safe_confirmation() {
+        use nsh_core::{
+            ApproxTextEngine, Command, Core, DialogButtonStyle, EventKind, EventPayload, MountItem,
+            NodeId, PayloadValue, ROOT_ID, Size,
+            element::{Environment, Root},
+            platform::Os,
+        };
+        let name = format!(
+            "texzi-workspace-confirm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        );
+        let folder = std::env::temp_dir().join(name);
+        fs::create_dir(&folder).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(folder.clone());
+        let folder = folder.canonicalize().unwrap();
+        let expected_folder = display_path(&folder);
+        CONFIRM_ROOT.with(|root| root.replace(Some(folder)));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let size = Size::new(px(640.0), px(420.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<WorkspaceConfirmation>(|| ()));
+        let mut trigger: Option<NodeId> = None;
+        let mut item: Option<NodeId> = None;
+        let mut dialog = None;
+        let mut settle =
+            |core: &mut Core<ApproxTextEngine>| {
+                for _ in 0..8 {
+                    core.run_component_tasks();
+                    core.run_frame(std::time::Instant::now());
+                    if let Some(batch) = core.commit() {
+                        for mount in batch.items {
+                            match mount {
+                                MountItem::ViewProps { id, props } => {
+                                    match props.accessibility.label.as_deref() {
+                                        Some("工作区菜单") => trigger = Some(id),
+                                        Some("删除文件夹…") => {
+                                            assert!(props.accessibility.actions.iter().any(
+                                                |action| { action.name.as_ref() == "activate" }
+                                            ));
+                                            item = Some(id);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                MountItem::Command {
+                                    command: Command::Dialog(request),
+                                    ..
+                                } => {
+                                    assert!(dialog.replace(request).is_none());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let mut events = Vec::new();
+                    core.take_events(&mut events);
+                    for event in events {
+                        if let nsh_core::element::JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } = event
+                        {
+                            core.component_layout(host, id, &listener, frame);
+                        }
+                    }
+                }
+                (trigger, item, dialog.take())
+            };
+        let (trigger, _, _) = settle(&mut core);
+        assert!(core.component_event(trigger.unwrap(), EventKind::Press, &EventPayload::None));
+        let (_, item, _) = settle(&mut core);
+        assert!(core.component_event(
+            item.unwrap(),
+            EventKind::AccessibilityAction,
+            &EventPayload::Map(vec![("actionName", PayloadValue::Str("activate".into()))]),
+        ));
+        let (_, _, request) = settle(&mut core);
+        let request = request.expect("workbench confirmation after invoking its menu item");
+        assert_eq!(request.title.as_deref(), Some("删除文件夹？"));
+        assert!(request.message.unwrap().contains(&expected_folder));
+        assert_eq!(request.buttons[0].style, DialogButtonStyle::Cancel);
+        assert_eq!(request.buttons[0].text, "取消");
+        assert_eq!(request.buttons[1].style, DialogButtonStyle::Destructive);
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::Dialog,
+            &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(request.id))),
+                ("index", PayloadValue::Number(0.0)),
+            ]),
+        ));
+        settle(&mut core);
+        assert!(_cleanup.0.is_dir());
+    }
 
     #[test]
     fn history_preserves_most_recent_first_and_only_disambiguates_names() {

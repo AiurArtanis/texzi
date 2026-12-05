@@ -4004,6 +4004,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let table = table_hud::TableHud::new(escape.clone(), focus_doc.clone(), second);
                 let slash = rich_slash::SlashPicker::new(escape.clone(), focus_doc.clone(), second);
                 let equation = rich_equation::layer(escape.clone(), focus_doc.clone(), second);
+                let equation_entries =
+                    rich_equation::edit_entries(escape.clone(), focus_doc.clone(), second);
                 let block_menu = rich_block_menu::handler(
                     escape.clone(), focus_doc.clone(), second, slash.clone(),
                 );
@@ -4071,7 +4073,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             && rich_focus.get() == second
                                             && !switching_mode
                                     })
-                                    .content_layer(rich_equation::edit_entries(escape.clone(), focus_doc.clone(), second))
+                                    .content_layer(equation_entries)
                                     .viewport_layer(table.layer(focus))
                                     .bubble_menu(view().items_start().child(slash.layer()).child(equation))
                                     .bubble_menu_placement(nsh_core::overlay::Placement::Bottom)

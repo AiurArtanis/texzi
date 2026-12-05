@@ -424,7 +424,24 @@ mod tests {
             mounted.settle(&mut core);
             assert_eq!(AXIS.get(), (None, !down));
             mounted.assert_preferred_direction(&core, !down);
-            mounted.click(&mut core, mounted.radio(down));
+            let target = mounted.radio(down);
+            if down {
+                assert!(
+                    mounted.0[&target]
+                        .events
+                        .contains(EventKind::AccessibilityAction)
+                );
+                assert!(core.component_event(
+                    target,
+                    EventKind::AccessibilityAction,
+                    &EventPayload::Map(vec![(
+                        "actionName",
+                        nsh_core::PayloadValue::Str("activate".into()),
+                    )]),
+                ));
+            } else {
+                mounted.click(&mut core, target);
+            }
             mounted.settle(&mut core);
             assert!(!mounted.expanded());
             assert_eq!(AXIS.get(), (Some(down), down));

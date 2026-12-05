@@ -873,9 +873,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             };
             match pattern {
                 UIA_InvokePatternId => {
-                    toggled(a).is_none()
-                        && (s.events.contains(nsh_core::EventKind::Press)
-                            || a.actions.iter().any(|x| &*x.name == "activate"))
+                    let activate = a.actions.iter().any(|x| &*x.name == "activate");
+                    (toggled(a).is_none() && (activate || s.events.contains(nsh_core::EventKind::Press)))
+                        || (a.role == nsh_core::AccessibilityRole::MenuItemRadio && activate)
                 }
                 UIA_TogglePatternId => toggled(a).is_some(),
                 UIA_ExpandCollapsePatternId => a.state.expanded.is_some(),

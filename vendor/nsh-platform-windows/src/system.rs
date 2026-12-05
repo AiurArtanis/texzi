@@ -921,6 +921,7 @@ pub enum RecoveredDraftChoice {
     Discard,
     SaveAs,
     KeepDrafts,
+    Recycle,
 }
 
 /// Optional information shown above and below the recovery explanation.
@@ -967,6 +968,7 @@ impl RecoveredDraftRequest {
                     Some(RecoveredDraftChoice::Continue)
                 }
                 ("discard", DialogButtonStyle::Destructive) => Some(RecoveredDraftChoice::Discard),
+                ("recycle", DialogButtonStyle::Destructive) => Some(RecoveredDraftChoice::Recycle),
                 ("save-as", DialogButtonStyle::Default) => Some(RecoveredDraftChoice::SaveAs),
                 ("keep-drafts", DialogButtonStyle::Default) => {
                     Some(RecoveredDraftChoice::KeepDrafts)
@@ -978,9 +980,12 @@ impl RecoveredDraftRequest {
         actions
             .iter()
             .position(|a| *a == RecoveredDraftChoice::Continue)?;
-        actions
-            .iter()
-            .position(|a| *a == RecoveredDraftChoice::Discard)?;
+        let recycle = actions.contains(&RecoveredDraftChoice::Recycle);
+        if (!recycle && !actions.contains(&RecoveredDraftChoice::Discard))
+            || (recycle && (actions.len() != 2 || resume_save_as))
+        {
+            return None;
+        }
         let save_as = actions
             .iter()
             .position(|a| *a == RecoveredDraftChoice::SaveAs);
@@ -995,7 +1000,7 @@ impl RecoveredDraftRequest {
         let mut actions_and_buttons: Vec<_> = actions.into_iter().zip(buttons).collect();
         actions_and_buttons.sort_by_key(|(action, _)| match action {
             RecoveredDraftChoice::Continue => 0,
-            RecoveredDraftChoice::Discard => 1,
+            RecoveredDraftChoice::Discard | RecoveredDraftChoice::Recycle => 1,
             RecoveredDraftChoice::SaveAs | RecoveredDraftChoice::KeepDrafts => 2,
         });
         let (actions, buttons) = actions_and_buttons.into_iter().unzip();
@@ -1007,7 +1012,7 @@ impl RecoveredDraftRequest {
                 title: options.title.map(|text| text.to_string()),
                 message: options.description.map(|text| text.to_string()),
                 buttons,
-                cancelable: false,
+                cancelable: recycle && options.close_on_backdrop_press.unwrap_or_default(),
                 sheet: false,
                 input: None,
             },
@@ -1017,6 +1022,15 @@ impl RecoveredDraftRequest {
             save_as: save_as.map(|_| 2),
             resume_save_as,
         })
+    }
+
+    fn workspace_recycle(options: AlertDialogOptions, directory: String) -> Option<Self> {
+        let mut request = Self::new(options, false)?;
+        if !request.actions.contains(&RecoveredDraftChoice::Recycle) {
+            return None;
+        }
+        request.details.document = Some(directory);
+        Some(request)
     }
 }
 
@@ -1044,7 +1058,9 @@ pub fn show_recovered_draft_dialog_with_details(
     resume_save_as: bool,
     details: RecoveredDraftDetails,
 ) -> impl Future<Output = Result<Option<RecoveredDraftChoice>, String>> + use<> {
-    let request = RecoveredDraftRequest::new(options, resume_save_as).map(|mut request| {
+    let request = RecoveredDraftRequest::new(options, resume_save_as)
+        .filter(|request| !request.actions.contains(&RecoveredDraftChoice::Recycle))
+        .map(|mut request| {
         request.details = RecoveredDraftDetails {
             badge: details.badge.filter(|text| !text.trim().is_empty()),
             document: details.document.filter(|text| !text.trim().is_empty()),
@@ -1053,6 +1069,25 @@ pub fn show_recovered_draft_dialog_with_details(
         };
         request
     });
+    show_recovered_request(host, request)
+}
+
+/// Shows the window-bound P3 workspace confirmation. Only a live, explicit
+/// Recycle action returns true. Closing the card or cancelling returns false.
+pub fn show_workspace_recycle_confirmation(
+    host: &ElementRef,
+    options: AlertDialogOptions,
+    directory: String,
+) -> impl Future<Output = Result<bool, String>> + use<> {
+    let request = RecoveredDraftRequest::workspace_recycle(options, directory);
+    let answer = show_recovered_request(host, request);
+    async move { Ok(answer.await? == Some(RecoveredDraftChoice::Recycle)) }
+}
+
+fn show_recovered_request(
+    host: &ElementRef,
+    request: Option<RecoveredDraftRequest>,
+) -> impl Future<Output = Result<Option<RecoveredDraftChoice>, String>> + use<> {
     let (send, receive) = oneshot::channel();
     let shown = host.node().zip(request).map(|(host, request)| {
         run_on_main_thread(move || {
@@ -2092,6 +2127,7 @@ mod metrics {
     pub(super) const RECOVERED_DOCUMENT_TOP: f32 = 14.0;
     pub(super) const RECOVERED_DOCUMENT_BOTTOM: f32 = 4.0;
     pub(super) const RECOVERED_DOCUMENT_CARD_MIN: f32 = 190.0;
+    pub(super) const WORKSPACE_RECYCLE_CARD_MIN: f32 = 222.0;
     pub(super) const RECOVERED_BUTTON_HEIGHT: f32 = 33.0;
     pub(super) const RECOVERED_BUTTON_PAD: f32 = 14.0;
     pub(super) const RECOVERED_BUTTON_RADIUS: f32 = 8.5;
@@ -2127,6 +2163,7 @@ enum Part {
 struct RecoveryParts {
     badge: bool,
     document: bool,
+    workspace_recycle: bool,
     summary: bool,
     summary_stats: bool,
     caption_inset: f32,
@@ -2334,7 +2371,12 @@ fn layout_alert(
     let footer_h = footer_top + footer_bottom + buttons_h;
     let body = if recovery {
         let min_body = if details.document {
-            RECOVERED_DOCUMENT_CARD_MIN - footer_h
+            let min_card = if details.workspace_recycle {
+                WORKSPACE_RECYCLE_CARD_MIN
+            } else {
+                RECOVERED_DOCUMENT_CARD_MIN
+            };
+            min_card - footer_h
         } else {
             0.0
         };
@@ -2708,6 +2750,7 @@ impl DialogItem {
                 self.recovered.as_ref().map(|_| RecoveryParts {
                     badge: t.badge.is_some(),
                     document: t.document.is_some(),
+                    workspace_recycle: self.is_workspace_recycle(),
                     summary: t.summary.is_some(),
                     summary_stats: t.summary_stats.is_some(),
                     caption_inset,
@@ -2761,6 +2804,13 @@ impl DialogItem {
             .unwrap_or_else(|| crate::chrome::title_bar_area(hwnd))
             .top
             .0
+    }
+
+    fn is_workspace_recycle(&self) -> bool {
+        matches!(
+            &self.reply,
+            DialogReply::Recovered { actions, .. } if actions.contains(&RecoveredDraftChoice::Recycle)
+        )
     }
 
     fn target(&self, x: f32, y: f32) -> Target {
@@ -3317,10 +3367,7 @@ impl Hosted for DialogItem {
                 let pressed = self.pressed.take();
                 match (pressed, target) {
                     (Some(Target::Button(a)), Target::Button(b)) if a == b => self.answer(a as i32),
-                    // An outside press never closes a recovery choice.
-                    (Some(Target::Outside), Target::Outside)
-                        if self.cancelable && self.recovered.is_none() =>
-                    {
+                    (Some(Target::Outside), Target::Outside) if self.cancelable => {
                         self.answer(-1)
                     }
                     _ => {}
@@ -3616,6 +3663,30 @@ pub(crate) fn show_recovery_for_access_test(
     (serial, reply)
 }
 
+#[cfg(test)]
+pub(crate) fn show_recycle_for_access_test(
+    surface: &Rc<Surface>,
+    directory: &str,
+) -> oneshot::Receiver<RecoveredDraftChoice> {
+    let options = nsh_base::alert_dialog()
+        .title("Recycle workspace?")
+        .description("Windows will move the folder to the Recycle Bin.")
+        .cancel("continue", "Cancel")
+        .destructive("recycle", "Recycle")
+        .close_on_escape(true)
+        .close_on_backdrop_press(true);
+    let request = RecoveredDraftRequest::workspace_recycle(options, directory.to_owned()).unwrap();
+    let (sender, reply) = oneshot::channel();
+    show_dialog_item(
+        surface,
+        ROOT_ID,
+        &request.dialog,
+        Some((&request, sender, false)),
+    )
+    .expect("workspace recycle dialog");
+    reply
+}
+
 /// An ephemeral view of the active card, backed by its actual drawing,
 /// focus and button handlers. UIA retains IDs and resolves this afresh.
 pub(crate) struct RecoveryAccessibility(Rc<DialogItem>);
@@ -3627,6 +3698,10 @@ impl RecoveryAccessibility {
 
     pub(crate) fn labels(&self) -> &[String] {
         &self.0.labels
+    }
+
+    pub(crate) fn is_workspace_recycle(&self) -> bool {
+        self.0.is_workspace_recycle()
     }
 
     pub(crate) fn choice(&self, index: usize) -> Option<RecoveredDraftChoice> {

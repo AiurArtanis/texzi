@@ -60,3 +60,5 @@ A native bitmap and HTML can be advertised together. Read the HTML for the same 
 ## Texzi: confirmed workspace recycling
 
 file_requests::recycle_workspace_folder runs the explicitly approved workspace action on a dedicated STA. The caller pins the ordinary directory by Win32 file identity. The worker revalidates the queued path and the concrete IShellItem in PreDeleteItem. With FOFX_RECYCLEONDELETE, it reports success only when PostDeleteItem returns a successful result and a Recycle Bin item and the operation was not aborted. The generic NSH path request is unchanged. Tests simulate outcomes without sending a delete operation.
+
+The window-bound confirmation exposes the target path, its initially focused Cancel action and a distinct Recycle action through the P3 accessibility provider. Escape and backdrop dismissal cannot produce Recycle. A checked menu radio item can advertise Invoke when it declares a named activation action, so an accessibility client can select the exact row and still read its checked state.

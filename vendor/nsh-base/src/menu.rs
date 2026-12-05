@@ -41,7 +41,8 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityState, Checked, ContextMenuEvent, JsonValue, PointerType, TouchEvent, TouchPhase,
+    AccessibilityActionDef, AccessibilityState, Checked, ContextMenuEvent, JsonValue, PointerType,
+    TouchEvent, TouchPhase,
     element::{OrderWatch, Style, watch_order},
     geometry::Axis,
     keymap::When,
@@ -2811,7 +2812,8 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
             // On its way out a menu takes no presses: the pointer's go
             // through it, and the keyboard's (Return on an item the focus
             // has not left yet) do nothing.
-            if chosen.as_ref().is_some_and(|m| !m.open.get_untracked()) {
+            if disabled.get_untracked() || chosen.as_ref().is_some_and(|m| !m.open.get_untracked())
+            {
                 return;
             }
             cx.emit(MenuItemEvent::Select);
@@ -2825,6 +2827,7 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
     if let (Some(m), Some(key)) = (&hover, key) {
         m.items.add_select(key, select.clone());
     }
+    let activate = select.clone();
     let (indicator, children, role) = (props.indicator, props.children, props.role);
     let (indicator_class, indicator_style) = (props.indicator_class, props.indicator_style);
     // The indicator is a part that takes the item's states, as
@@ -2889,6 +2892,15 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
                 .get()
                 .map(|on| if on { Checked::True } else { Checked::False }),
             ..AccessibilityState::default()
+        })
+        .accessibility_actions(vec![AccessibilityActionDef {
+            name: "activate".into(),
+            label: None,
+        }])
+        .on_accessibility_action(move |name: &str| {
+            if name == "activate" {
+                activate();
+            }
         })
         .element_ref(&node)
         .on_layout(move |_: &Bounds<Points>| {
