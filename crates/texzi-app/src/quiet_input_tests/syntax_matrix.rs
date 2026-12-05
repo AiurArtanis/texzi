@@ -99,7 +99,12 @@ fn replay() {
     };
     let mut case = json!({"id":format!("{id}-{action}"),"source":raw,"caretByte":left,
         "endByte":right,"steps":steps,"bom":fixture["bom"]==true,"requiresEdit":true});
-    if let Some((a, b, inserted)) = edit {
+    if action == "delete" && fixture["protectPairedTagOnDelete"] == true {
+        case["requiresEdit"] = json!(false);
+        case["steps"][0]["statusContains"] = json!("源码");
+        case["steps"][0]["preserveEditorState"] = json!(true);
+        case["final"] = json!(raw);
+    } else if let Some((a, b, inserted)) = edit {
         let mut expected = raw.to_owned();
         expected.replace_range(a..b, inserted);
         case["final"] = Value::String(expected);

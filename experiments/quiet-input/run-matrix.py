@@ -102,6 +102,8 @@ def replay(exe, source, folder, case, level, eol, branch):
         required = {"open", "save-edit", "save-first-undo", "save-restored"}
         if not required.issubset(checkpoints) or checkpoints["open"] != checkpoints["save-restored"]:
             outcome = "incomplete-history"
+    if outcome == "exact" and branch == "delete" and case.get("protectPairedTagOnDelete"):
+        outcome = "protected-unchanged"
     return {"case": case["id"], "level": level, "eol": eol, "action": branch, "exit": code,
             "outcome": outcome, "stages": len(states), "policy": case.get("policy"),
             "receipt": folder.name, "checkpoints": checkpoints}
@@ -160,7 +162,7 @@ def main():
     summary["finished"] = datetime.now(timezone.utc).isoformat()
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False))
-    return int(bool(set(summary["outcomes"]) - {"exact", "edit-history-reopen"}))
+    return int(bool(set(summary["outcomes"]) - {"exact", "edit-history-reopen", "protected-unchanged"}))
 
 
 if __name__ == "__main__":
