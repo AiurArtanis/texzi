@@ -300,9 +300,11 @@ fn side(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size};
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size, ViewKind,
+    };
     use nsh_core::{element::Root, platform::Os};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const FIRST: &str = "编辑组 1：C:\\fixture\\left\\report.md（已保存）";
     const SECOND: &str = "编辑组 2：C:\\fixture\\right\\report.md（已保存）";
@@ -329,7 +331,6 @@ mod tests {
         static SHELF_DOWN: Cell<bool> = const { Cell::new(false) };
         static SHELF_ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
         static SHELF_IDS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
-        static SHELF_STRIP: Cell<Option<NodeId>> = const { Cell::new(None) };
     }
 
     #[component]
@@ -355,8 +356,6 @@ mod tests {
         };
         shell.request_tab_split(tab_actions::Target::Document(second.id), edge);
 
-        let strip = shell.tab_drag.strip;
-        watch_scroll(move || strip.node(), move |_| SHELF_STRIP.set(strip.node()));
         let responsive = shell.clone();
         let inline = shell.clone();
         view().relative().size_full().child(
@@ -480,11 +479,18 @@ mod tests {
     struct ShelfGeometry {
         parents: BTreeMap<NodeId, NodeId>,
         stems: BTreeMap<NodeId, &'static str>,
+        scrolls: BTreeSet<NodeId>,
     }
 
     impl ShelfGeometry {
         fn observe(&mut self, item: &MountItem) {
             match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => {
+                    self.scrolls.insert(*id);
+                }
                 MountItem::Insert { parent, child, .. } => {
                     self.parents.insert(*child, *parent);
                 }
@@ -494,6 +500,7 @@ mod tests {
                 MountItem::Delete { id } => {
                     self.parents.remove(id);
                     self.stems.remove(id);
+                    self.scrolls.remove(id);
                 }
                 MountItem::Text { id, text, .. } => {
                     if let Some(stem) = [LONG_STEM, SHORT_STEM]
@@ -509,13 +516,20 @@ mod tests {
             }
         }
 
+        fn ancestors(&self, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+            std::iter::successors(self.parents.get(&node).copied(), |parent| {
+                self.parents.get(parent).copied()
+            })
+        }
+
+        fn scroll_for_pair(&self, pair: NodeId) -> Option<NodeId> {
+            self.ancestors(pair)
+                .find(|parent| self.scrolls.contains(parent))
+        }
+
         fn text_in_button(&self, button: NodeId, stem: &str) -> NodeId {
             let matching = |(&node, &name): (&NodeId, &&str)| {
-                name == stem
-                    && std::iter::successors(self.parents.get(&node).copied(), |parent| {
-                        self.parents.get(parent).copied()
-                    })
-                    .any(|parent| parent == button)
+                name == stem && self.ancestors(node).any(|parent| parent == button)
             };
             let mut matches = self.stems.iter().filter(|entry| matching(*entry));
             let (&node, _) = matches
@@ -653,7 +667,6 @@ mod tests {
 
         for down in [false, true] {
             SHELF_DOWN.set(down);
-            SHELF_STRIP.set(None);
             let size = Size::new(px(960.0), px(640.0));
             let mut core = Core::new(ApproxTextEngine, size);
             core.set_environment(nsh_core::element::Environment {
@@ -665,6 +678,7 @@ mod tests {
             let mut labels = BTreeMap::new();
             let mut geometry = ShelfGeometry::default();
             let mut widths = Vec::new();
+            let mut list_starts = Vec::new();
             for (width, height) in [
                 (960.0, 640.0),
                 (601.0, 640.0),
@@ -673,16 +687,26 @@ mod tests {
             ] {
                 core.set_viewport(Size::new(px(width), px(height)));
                 settle_geometry(&mut core, &mut labels, Some(&mut geometry));
+                let case = format!("axis={down} client={width}x{height}");
+                let pair_id = *labels
+                    .get(OPEN_PAIR)
+                    .unwrap_or_else(|| panic!("{case}: missing pair"));
+                let slot_id = geometry
+                    .scroll_for_pair(pair_id)
+                    .unwrap_or_else(|| panic!("{case}: pair {pair_id} has no scroll ancestor"));
                 let slot = core
-                    .measure(SHELF_STRIP.get().expect("mounted sidebar list"))
-                    .unwrap();
-                let pair = core.measure(labels[OPEN_PAIR]).unwrap();
+                    .measure(slot_id)
+                    .unwrap_or_else(|| panic!("{case}: scroll {slot_id} was not laid out"));
+                let pair = core
+                    .measure(pair_id)
+                    .unwrap_or_else(|| panic!("{case}: pair {pair_id} was not laid out"));
+                assert!(contains(slot, pair), "{case} slot={slot:?} pair={pair:?}");
                 assert!(
-                    contains(slot, pair),
-                    "axis={down} client={width} slot={slot:?} pair={pair:?}"
+                    (slot.frame.size.width.0 - pair.frame.size.width.0).abs() <= 1.0,
+                    "{case} slot={slot:?} pair={pair:?}"
                 );
-                assert!((slot.frame.size.width.0 - pair.frame.size.width.0).abs() <= 1.0);
                 widths.push(slot.frame.size.width.0);
+                list_starts.push(slot.page.x.0);
 
                 let mut halves = [pair; 2];
                 for (i, stem) in [LONG_STEM, SHORT_STEM].into_iter().enumerate() {
@@ -692,9 +716,13 @@ mod tests {
                         .find(|(label, _)| label.starts_with(&group) && label.contains(stem))
                         .map(|(_, id)| *id)
                         .expect("both independently named halves remain mounted");
-                    let button = core.measure(label).unwrap();
+                    let button = core
+                        .measure(label)
+                        .unwrap_or_else(|| panic!("{case}: button {label} was not laid out"));
                     let text_id = geometry.text_in_button(label, stem);
-                    let text = core.measure(text_id).expect("mounted tab text geometry");
+                    let text = core
+                        .measure(text_id)
+                        .unwrap_or_else(|| panic!("{case}: tab text {text_id} was not laid out"));
                     assert!(
                         contains(pair, button),
                         "axis={down} client={width} button={button:?}"
@@ -725,6 +753,7 @@ mod tests {
             }
             assert!(widths[0] > widths[1] + 20.0);
             assert!((widths[0] - widths[3]).abs() <= 1.0);
+            assert!(list_starts[2] > list_starts[0] + 20.0);
         }
     }
 
