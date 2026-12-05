@@ -837,7 +837,7 @@ mod tests {
             assert!(dialog.cancelable);
             assert_eq!(
                 (dialog.buttons[0].text.as_str(), dialog.buttons[0].style),
-                ("取消", DialogButtonStyle::Default)
+                ("取消", DialogButtonStyle::Cancel)
             );
             assert_eq!(dialog.buttons[1].style, DialogButtonStyle::Destructive);
             let mut payload = vec![("id", PayloadValue::Number(dialog.id as f64))];
