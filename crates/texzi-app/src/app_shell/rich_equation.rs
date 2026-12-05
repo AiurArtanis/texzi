@@ -3,7 +3,11 @@ use super::{
     local_glass_surface,
 };
 use crate::rich_owner::{EquationToken, ModeGate};
-use nsh_core::{KeyCapture, KeyEvent, LiveRegion, SubmitBehavior, keymap::Keystroke, prelude::*};
+use nsh_core::{
+    KeyCapture, KeyEvent, LiveRegion, SubmitBehavior,
+    keymap::{Keystroke, When},
+    prelude::*,
+};
 use std::rc::Rc;
 
 fn finish(
@@ -18,16 +22,6 @@ fn finish(
     match result {
         Ok(()) => gate.session().focus(),
         Err(message) => error.set(Some(message)),
-    }
-}
-
-fn capture_keys(composing: bool) -> KeyCapture {
-    if composing {
-        KeyCapture::None
-    } else {
-        KeyCapture::keys(
-            ["ctrl+enter", "escape"].map(|key| Keystroke::parse_with(key, false).unwrap()),
-        )
     }
 }
 
@@ -78,28 +72,47 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
         cleanup(move || {
             let _ = composing.try_set(false);
         });
-        let keys = doc.gate.clone();
+        let submit = doc.gate.clone();
         let done = doc.gate.clone();
         let form_focus = element_ref();
+        let focused = signal(false);
+        form_focus.on_focus_in(move || focused.set(true));
         let unfocused = doc.gate.clone();
         form_focus.on_focus_out(move || {
-            unfocused.dismiss_equation(token);
+            if focused.try_set(false) {
+                unfocused.dismiss_equation(token);
+            }
         });
-        let handle_key = Rc::new(move |event: &KeyEvent| {
-            if !event.default_prevented
-                || event.repeat
-                || composing.get()
-                || active.get_untracked() != Some(token)
-            {
+        effect(move || {
+            if !focused.get() || composing.get() || active.get() != Some(token) {
                 return;
             }
-            match (event.key.as_ref(), event.modifiers.ctrl) {
-                ("Enter", true) => finish(&keys, token, Some(&draft.get_untracked()), error),
-                ("Escape", false) => finish(&keys, token, None, error),
-                _ => {}
-            }
+            let submit = submit.clone();
+            on_key_with(
+                "ctrl+enter",
+                KeyOptions {
+                    when: When::Always,
+                    over_focused: true,
+                    repeat: false,
+                    ..Default::default()
+                },
+                move |_| {
+                    if focused.get_untracked()
+                        && !composing.get_untracked()
+                        && active.get_untracked() == Some(token)
+                    {
+                        finish(&submit, token, Some(&draft.get_untracked()), error);
+                    }
+                },
+            );
         });
-        let input_key = handle_key.clone();
+        let escape = doc.gate.clone();
+        let cancel = move || {
+            if !composing.get_untracked() && active.get_untracked() == Some(token) {
+                finish(&escape, token, None, error);
+            }
+        };
+        let field_cancel = cancel.clone();
         let width_shell = shell.clone();
         Some(
             view()
@@ -114,8 +127,11 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
                 .child(
                     form_input()
                         .label("编辑 LaTeX 公式")
-                        .capture_keys(move || capture_keys(composing.get()))
-                        .on_key_down(move |event: &KeyEvent| input_key(event))
+                        .on_key_press(move |key: &str| {
+                            if key == "Escape" {
+                                field_cancel();
+                            }
+                        })
                         .auto_focus(true)
                         .select_text_on_focus(true)
                         .multiline(form.block)
@@ -149,8 +165,17 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
                         .app_class(CONTROL_STATES)
                         .accessibility_label("完成公式编辑")
                         .disabled(move || composing.get())
-                        .capture_keys(move || capture_keys(composing.get()))
-                        .on_key_down(move |event: &KeyEvent| handle_key(event))
+                        .capture_keys(KeyCapture::keys([
+                            Keystroke::parse_with("escape", false).unwrap()
+                        ]))
+                        .on_key_down(move |event: &KeyEvent| {
+                            if event.default_prevented
+                                && !event.repeat
+                                && event.key.as_ref() == "Escape"
+                            {
+                                cancel();
+                            }
+                        })
                         .child(text("完成"))
                         .on_press(move |_: &()| {
                             if !composing.get() && active.get_untracked() == Some(token) {

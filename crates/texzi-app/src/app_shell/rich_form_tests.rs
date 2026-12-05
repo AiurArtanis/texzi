@@ -2,12 +2,14 @@ use super::{Document, NativeView, Shell, editor};
 use crate::rich_projection::Projection;
 use nsh_base::{editor::ExternalDocument, rich_editor::state::TextSelection};
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size, ViewKind,
+    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue, ROOT_ID,
+    Size, ViewKind,
     element::{Environment, Root},
+    keymap::{Keymap, Keystroke},
     platform::Os,
     prelude::*,
 };
-use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Instant};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 
 thread_local! {
     static DOCUMENT: RefCell<Option<Rc<Document>>> = RefCell::new(None);
@@ -54,23 +56,26 @@ fn SlashWorkbench() -> impl IntoElement {
 
 #[component]
 fn EquationWorkbench() -> impl IntoElement {
-    workbench("等式 $x$ 保留", |document| {
-        let state = document.gate.session().state();
-        let mut position = None;
-        state.doc().descendants(&mut |node, at, _, _| {
-            if node.ty().name() == "quietEquation" {
-                assert!(position.replace(at).is_none());
-            }
-            true
-        });
-        document.gate.open_equation_at(position.unwrap()).unwrap();
-    })
+    view()
+        .child(workbench("等式 $x$ 保留", |document| {
+            let state = document.gate.session().state();
+            let mut position = None;
+            state.doc().descendants(&mut |node, at, _, _| {
+                if node.ty().name() == "quietEquation" {
+                    assert!(position.replace(at).is_none());
+                }
+                true
+            });
+            document.gate.open_equation_at(position.unwrap()).unwrap();
+        }))
+        .child(nsh_base::button().accessibility_label("公式之外"))
 }
 
 #[derive(Default)]
 struct Controls {
     first_input: Option<NodeId>,
     labels: HashMap<NodeId, String>,
+    keymap: Option<Arc<Keymap>>,
 }
 
 impl Controls {
@@ -95,6 +100,7 @@ impl Controls {
                         MountItem::Delete { id } => {
                             self.labels.remove(&id);
                         }
+                        MountItem::Keymap(keys) => self.keymap = Some(keys),
                         _ => {}
                     }
                 }
@@ -110,6 +116,13 @@ impl Controls {
         let ids = matches.map(|(id, _)| *id).collect::<Vec<_>>();
         assert_eq!(ids.len(), 1, "expected one mounted {label}");
         ids[0]
+    }
+
+    fn input_binding(&self, stroke: &str) -> Option<u32> {
+        self.keymap
+            .as_ref()?
+            .find(Keystroke::parse_with(stroke, false).unwrap(), true, false)
+            .fired()
     }
 }
 
@@ -212,35 +225,11 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
             .source
             .inspect(|store, view| store.history_depth(store.view(view).unwrap().doc).unwrap())
     };
-    let key = |core: &mut Core<ApproxTextEngine>, from: NodeId, name: &str| {
-        let stroke = nsh_core::keymap::Keystroke::parse_with(
-            if name == "Enter" {
-                "ctrl+enter"
-            } else {
-                "escape"
-            },
-            false,
-        )
-        .unwrap();
-        assert!(core.key_captured(from, Some(&stroke)));
-        let mut event = KeyEvent::default();
-        event.key = name.to_owned().into();
-        event.default_prevented = true;
-        event.modifiers.ctrl = name == "Enter";
-        let mut path = Vec::new();
-        core.key_path(from, &mut path);
-        let mut handled = false;
-        for node in path {
-            if core.listens(node, EventKind::KeyDown) {
-                handled |= core.component_event(
-                    node,
-                    EventKind::KeyDown,
-                    &EventPayload::Key(event.clone()),
-                );
-            }
-        }
-        assert!(handled);
-    };
+    assert_eq!(controls.input_binding("ctrl+enter"), None);
+    core.set_states(input, focused);
+    controls.settle(&mut core);
+    assert!(controls.input_binding("ctrl+enter").is_some());
+    assert_eq!(controls.input_binding("enter"), None);
 
     for (count, value) in [(1, "x+1"), (2, "x+2")] {
         assert!(core.component_event(
@@ -260,7 +249,25 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
         assert_eq!(body(), original);
         assert_eq!(history(), (0, 0));
     }
-    key(&mut core, input, "Escape");
+    for composing in [true, false] {
+        assert!(core.component_event(
+            input,
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![("composing", PayloadValue::Bool(composing))]),
+        ));
+        controls.settle(&mut core);
+        assert_eq!(controls.input_binding("ctrl+enter").is_some(), !composing);
+        assert!(core.component_event(
+            input,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]),
+        ));
+        controls.settle(&mut core);
+        assert_eq!(
+            controls.labels.values().any(|name| name == LABEL),
+            composing
+        );
+    }
     controls.settle(&mut core);
     assert!(!controls.labels.values().any(|name| name == LABEL));
     assert_eq!(session.state().selection().head(), equation + 1);
@@ -285,17 +292,22 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
     core.set_states(input, 0);
     controls.settle(&mut core);
     assert_eq!(controls.id(LABEL), input);
-    core.set_states(controls.first_input.expect("editor input"), focused);
+    let outside = controls.id("公式之外");
+    core.set_states(outside, focused);
     core.set_states(done, 0);
     controls.settle(&mut core);
     assert!(!controls.labels.values().any(|name| name == LABEL));
     assert_eq!(body(), original);
     assert_eq!(history(), (0, 0));
+    assert_eq!(controls.input_binding("ctrl+enter"), None);
 
     for complete_with_key in [false, true] {
         document.gate.open_equation_at(equation).unwrap();
         controls.settle(&mut core);
         let input = controls.id(LABEL);
+        core.set_states(input, focused);
+        core.set_states(outside, 0);
+        controls.settle(&mut core);
         assert!(core.component_event(
             input,
             EventKind::ChangeText,
@@ -307,7 +319,14 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
         controls.settle(&mut core);
         assert_eq!(body(), original);
         if complete_with_key {
-            key(&mut core, input, "Enter");
+            let command = controls
+                .input_binding("ctrl+enter")
+                .expect("focused formula shortcut");
+            assert!(core.component_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                &EventPayload::Value(PayloadValue::Number(f64::from(command))),
+            ));
         } else {
             assert!(core.component_event(
                 controls.id("完成公式编辑"),
