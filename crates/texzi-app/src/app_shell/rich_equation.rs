@@ -80,7 +80,13 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
         let unfocused = doc.gate.clone();
         form_focus.on_focus_out(move || {
             if focused.try_set(false) {
-                unfocused.dismiss_equation(token);
+                let unfocused = unfocused.clone();
+                spawn(async move {
+                    let _ = next_frame().await;
+                    if focused.try_get() == Some(false) && active.get_untracked() == Some(token) {
+                        unfocused.dismiss_equation(token);
+                    }
+                });
             }
         });
         effect(move || {

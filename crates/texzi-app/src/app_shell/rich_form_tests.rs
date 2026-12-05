@@ -80,9 +80,15 @@ struct Controls {
 
 impl Controls {
     fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
+        self.drain(core, true);
+    }
+
+    fn drain(&mut self, core: &mut Core<ApproxTextEngine>, display_frame: bool) {
         for _ in 0..8 {
             core.run_component_tasks();
-            core.run_frame(Instant::now());
+            if display_frame {
+                core.run_frame(Instant::now());
+            }
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     match item {
@@ -288,8 +294,10 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
             count: 1
         },
     ));
-    core.set_states(done, focused);
     core.set_states(input, 0);
+    controls.drain(&mut core, false);
+    assert_eq!(controls.id(LABEL), input);
+    core.set_states(done, focused);
     controls.settle(&mut core);
     assert_eq!(controls.id(LABEL), input);
     let outside = controls.id("公式之外");
