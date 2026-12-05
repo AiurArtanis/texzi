@@ -48,9 +48,8 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
     // The slot is built before RichEditor registers its non-reactive component API.
     // Retry at the first mounted frame, then follow its reactive geometry.
     spawn(async move {
-        if next_frame().await.is_ok() {
-            let _ = mounted.try_set(true);
-        }
+        let _ = next_frame().await;
+        let _ = mounted.try_set(true);
     });
     let anchors = {
         let shell = shell.clone();

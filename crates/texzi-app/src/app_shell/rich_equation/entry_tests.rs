@@ -1,9 +1,8 @@
 use super::*;
 use crate::{editor_owner::NativeView, rich_owner::EquationEditor};
 use nsh_core::{
-    AccessibilityRole, ApproxTextEngine, Core, EventKind, EventPayload, JsEvent, MountItem, NodeId,
-    Op,
-    element::{Environment, Root, RustCall, RustOp, ToJs},
+    AccessibilityRole, ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Op,
+    element::{Environment, JsEvent, Root, RustCall, RustOp, ToJs},
     platform::Os,
 };
 use std::{cell::RefCell, collections::BTreeMap, time::Instant};
