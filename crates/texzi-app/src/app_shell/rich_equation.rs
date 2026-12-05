@@ -23,7 +23,7 @@ const CARD_GAP: f32 = 4.0;
 const ENTRY_WIDTH: f32 = 76.0;
 const ENTRY_LABEL_WIDTH: f32 = 54.0;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct FormMetrics {
     padding: f32,
     gap: f32,
