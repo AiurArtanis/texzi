@@ -130,6 +130,19 @@ impl Controls {
             .find(Keystroke::parse_with(stroke, false).unwrap(), true, false)
             .fired()
     }
+
+    fn formula_submit_binding(&self) -> Option<u32> {
+        let shortcut = Keystroke::parse_with("ctrl+enter", false).unwrap();
+        let mut matches = self.keymap.as_ref()?.bindings().iter().filter(|binding| {
+            binding.keystroke == shortcut
+                && binding.in_text
+                && binding.over_focused
+                && !binding.for_focus
+        });
+        let binding = matches.next()?.id;
+        assert!(matches.next().is_none(), "multiple mounted formula shortcuts");
+        Some(binding)
+    }
 }
 
 #[test]
@@ -231,11 +244,14 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
             .source
             .inspect(|store, view| store.history_depth(store.view(view).unwrap().doc).unwrap())
     };
-    assert_eq!(controls.input_binding("ctrl+enter"), None);
+    assert_eq!(controls.formula_submit_binding(), None);
     core.set_states(input, focused);
     controls.settle(&mut core);
-    assert!(controls.input_binding("ctrl+enter").is_some());
-    assert_eq!(controls.input_binding("enter"), None);
+    let first_submit = controls
+        .formula_submit_binding()
+        .expect("focused formula shortcut");
+    assert_eq!(controls.input_binding("ctrl+enter"), Some(first_submit));
+    assert_ne!(controls.input_binding("enter"), Some(first_submit));
 
     for (count, value) in [(1, "x+1"), (2, "x+2")] {
         assert!(core.component_event(
@@ -262,7 +278,11 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
             &EventPayload::Map(vec![("composing", PayloadValue::Bool(composing))]),
         ));
         controls.settle(&mut core);
-        assert_eq!(controls.input_binding("ctrl+enter").is_some(), !composing);
+        let formula_command = controls.formula_submit_binding();
+        assert_eq!(formula_command.is_some(), !composing);
+        if let Some(command) = formula_command {
+            assert_eq!(controls.input_binding("ctrl+enter"), Some(command));
+        }
         assert!(core.component_event(
             input,
             EventKind::KeyPress,
@@ -300,14 +320,19 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
     core.set_states(done, focused);
     controls.settle(&mut core);
     assert_eq!(controls.id(LABEL), input);
+    let focused_submit = controls
+        .formula_submit_binding()
+        .expect("completion button is inside the formula");
+    assert_eq!(controls.input_binding("ctrl+enter"), Some(focused_submit));
     let outside = controls.id("公式之外");
-    core.set_states(outside, focused);
     core.set_states(done, 0);
+    core.set_states(outside, focused);
+    controls.drain(&mut core, false);
+    assert_eq!(controls.formula_submit_binding(), None);
     controls.settle(&mut core);
     assert!(!controls.labels.values().any(|name| name == LABEL));
     assert_eq!(body(), original);
     assert_eq!(history(), (0, 0));
-    assert_eq!(controls.input_binding("ctrl+enter"), None);
 
     for complete_with_key in [false, true] {
         document.gate.open_equation_at(equation).unwrap();
@@ -328,8 +353,9 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
         assert_eq!(body(), original);
         if complete_with_key {
             let command = controls
-                .input_binding("ctrl+enter")
+                .formula_submit_binding()
                 .expect("focused formula shortcut");
+            assert_eq!(controls.input_binding("ctrl+enter"), Some(command));
             assert!(core.component_event(
                 ROOT_ID,
                 EventKind::KeyCommand,

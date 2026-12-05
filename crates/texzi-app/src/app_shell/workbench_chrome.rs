@@ -126,26 +126,32 @@ pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
 mod tests {
     use super::*;
     use nsh_core::{
-        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+        AccessibilityState, ApproxTextEngine, Checked, Core, EventKind, EventMask, EventPayload,
+        MountItem, NodeId, PressEvent,
         desktop::{WindowMode, WindowPlacement, WindowState},
+        element::JsEvent,
+        input::{Press, context_menu_anchor, opens_context_menu},
+        keymap::{Key, Modifiers},
     };
     use std::collections::HashMap;
 
     thread_local! {
         static AXIS: Cell<(Option<bool>, bool)> = const { Cell::new((None, false)) };
-        static MENU_SHOWN: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     #[component]
     fn SplitControls() -> impl IntoElement {
         let shell = Shell::new();
-        shell.add_with_mode(NativeView::fixture("fixture"), None, Some(false));
+        let document = shell.add_with_mode(NativeView::fixture("fixture"), None, Some(false));
         let state = shell.clone();
         effect(move || {
-            AXIS.set((
-                state.visible_split().map(|_| state.split_down.get()),
-                state.preferred_split.get(),
-            ));
+            assert!(Rc::ptr_eq(&state.primary().unwrap(), &document));
+            let split = state.visible_split().map(|second| {
+                assert_eq!(document.id, second.id);
+                assert!(!Rc::ptr_eq(&document, &second));
+                state.split_down.get()
+            });
+            AXIS.set((split, state.preferred_split.get()));
         });
         let close = shell.clone();
         view().child(split_control(shell)).child(
@@ -155,41 +161,133 @@ mod tests {
         )
     }
 
-    fn settle(
-        core: &mut Core<ApproxTextEngine>,
-        labels: &mut HashMap<String, NodeId>,
-    ) -> Option<NodeId> {
-        let mut cancel = None;
-        for _ in 0..6 {
-            core.run_component_tasks();
-            if let Some(batch) = core.commit() {
-                for item in batch.items {
-                    match item {
-                        MountItem::ViewProps { id, props } => {
-                            if let Some(label) = props.accessibility.label {
-                                if label.as_ref() == "选择拆分方向" {
-                                    MENU_SHOWN.set(props.accessibility.state.expanded);
-                                }
-                                labels.insert(label.to_string(), id);
+    #[derive(Default)]
+    struct MountedControl {
+        label: Option<Arc<str>>,
+        role: AccessibilityRole,
+        state: AccessibilityState,
+        events: EventMask,
+    }
+
+    #[derive(Default)]
+    struct Controls(HashMap<NodeId, MountedControl>);
+
+    impl Controls {
+        fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
+            for _ in 0..6 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        match item {
+                            MountItem::ViewProps { id, props } => {
+                                let control = self.0.entry(id).or_default();
+                                control.label = props.accessibility.label;
+                                control.role = props.accessibility.role;
+                                control.state = props.accessibility.state;
                             }
+                            MountItem::AccessibilityLabel { id, label } => {
+                                self.0.entry(id).or_default().label = label;
+                            }
+                            MountItem::Events { id, events } => {
+                                self.0.entry(id).or_default().events = events;
+                            }
+                            MountItem::Delete { id } => {
+                                self.0.remove(&id);
+                            }
+                            _ => {}
                         }
-                        MountItem::AccessibilityLabel {
+                    }
+                }
+                let mut pending = Vec::new();
+                core.take_events(&mut pending);
+                for event in pending {
+                    match event {
+                        JsEvent::LayoutListener {
+                            host,
                             id,
-                            label: Some(label),
-                        } => {
-                            labels.retain(|_, target| *target != id);
-                            labels.insert(label.to_string(), id);
+                            listener,
+                            frame,
+                        } => core.component_layout(host, id, &listener, frame),
+                        JsEvent::Event(id, EventKind::Layout, payload) => {
+                            core.component_event(id, EventKind::Layout, &payload);
                         }
-                        MountItem::Delete { id } => labels.retain(|_, target| *target != id),
-                        MountItem::Events { id, events } if events.contains(EventKind::Cancel) => {
-                            cancel = Some(id);
-                        }
-                        _ => {}
+                        _ => (),
                     }
                 }
             }
         }
-        cancel
+
+        fn named(&self, role: AccessibilityRole, label: &str) -> NodeId {
+            self.0
+                .iter()
+                .find_map(|(&id, control)| {
+                    (control.role == role && control.label.as_deref() == Some(label)).then_some(id)
+                })
+                .unwrap_or_else(|| panic!("{role:?} {label} is not mounted"))
+        }
+
+        fn expanded(&self) -> bool {
+            let trigger = self.named(AccessibilityRole::Button, "选择拆分方向");
+            self.0[&trigger].state.expanded.unwrap()
+        }
+
+        fn radio(&self, down: bool) -> NodeId {
+            self.named(AccessibilityRole::MenuItemRadio, direction(down).2)
+        }
+
+        fn start_press(&self, core: &mut Core<ApproxTextEngine>, node: NodeId) -> Press<()> {
+            let mut press = Press::new((), node, self.0[&node].events, None, 1);
+            if let Some(kind) = press.press_in() {
+                dispatch_press(core, node, kind);
+            }
+            press
+        }
+
+        fn hold(&self, core: &mut Core<ApproxTextEngine>, node: NodeId) -> Press<()> {
+            let mut press = self.start_press(core, node);
+            assert!(press.events.contains(EventKind::LongPress));
+            press.long = true;
+            dispatch_press(core, node, EventKind::LongPress);
+            press
+        }
+
+        fn click(&self, core: &mut Core<ApproxTextEngine>, node: NodeId) {
+            let press = self.start_press(core, node);
+            release(core, press, true, 1);
+        }
+    }
+
+    fn dispatch_press(core: &mut Core<ApproxTextEngine>, node: NodeId, kind: EventKind) {
+        let target = core.measure(node).expect("mounted press target");
+        let position = Point::new(
+            target.frame.size.width * 0.5,
+            target.frame.size.height * 0.5,
+        );
+        let event = EventPayload::Press(PressEvent {
+            position,
+            page_position: target.page + position,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        });
+        let heard = core.component_event(node, kind, &event);
+        if matches!(kind, EventKind::Press | EventKind::LongPress) {
+            assert!(heard);
+        }
+    }
+
+    fn release(
+        core: &mut Core<ApproxTextEngine>,
+        mut press: Press<()>,
+        inside: bool,
+        expected: usize,
+    ) {
+        let node = press.node;
+        let mut delivered = 0;
+        for kind in press.press_out(inside) {
+            dispatch_press(core, node, kind);
+            delivered += usize::from(kind == EventKind::Press);
+        }
+        assert_eq!(delivered, expected);
     }
 
     #[test]
@@ -205,68 +303,109 @@ mod tests {
             window_state: Some(window.clone()),
             ..Default::default()
         };
-        MENU_SHOWN.set(None);
         core.set_environment(environment.clone());
         core.mount_root(&nsh_core::element::Root::new::<SplitControls>(|| ()));
-        let mut labels = HashMap::new();
-        settle(&mut core, &mut labels);
+        let mut mounted = Controls::default();
+        mounted.settle(&mut core);
         assert_eq!(AXIS.get(), (None, false));
-        let primary = labels["向右拆分编辑组"];
-        let mut menu_cancel = None;
-        for shift in [false, true] {
-            let mut gesture = ContextMenuEvent::default();
-            gesture.modifiers.shift = shift;
+        assert!(!mounted.expanded());
+        let primary = mounted.named(AccessibilityRole::Button, direction(false).2);
+        let target = core.measure(primary).unwrap();
+        let anchor = context_menu_anchor(target.frame.size, false);
+        let keyboard =
+            ContextMenuEvent::new(anchor, target.page + anchor, Modifiers::default(), None);
+        let shift_f10 = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        for (menu_key, key, modifiers) in [
+            (true, None, Modifiers::default()),
+            (false, Some(Key::F(10)), shift_f10),
+        ] {
+            assert!(opens_context_menu(menu_key, key, modifiers));
             assert!(core.component_event(
                 primary,
                 EventKind::ContextMenu,
-                &EventPayload::ContextMenu(gesture),
+                &EventPayload::ContextMenu(keyboard),
             ));
-            menu_cancel = settle(&mut core, &mut labels).or(menu_cancel);
-            let cancel = menu_cancel.expect("split direction popup accepts Esc");
-            assert!(labels.contains_key("向下拆分编辑组"));
+            mounted.settle(&mut core);
+            assert!(mounted.expanded());
+            assert_eq!(
+                mounted.0[&mounted.radio(false)].state.checked,
+                Some(Checked::True)
+            );
+            assert_eq!(
+                mounted.0[&mounted.radio(true)].state.checked,
+                Some(Checked::False)
+            );
             assert_eq!(AXIS.get(), (None, false));
+            let cancel = mounted
+                .0
+                .iter()
+                .find_map(|(&node, control)| {
+                    (control.role == AccessibilityRole::Menu
+                        && control.events.contains(EventKind::Cancel))
+                    .then_some(node)
+                })
+                .expect("split direction popup accepts Esc");
             assert!(core.component_event(cancel, EventKind::Cancel, &EventPayload::None));
-            settle(&mut core, &mut labels);
+            mounted.settle(&mut core);
+            assert!(!mounted.expanded());
             assert_eq!(AXIS.get(), (None, false));
         }
-        assert!(core.component_event(primary, EventKind::LongPress, &EventPayload::None));
-        settle(&mut core, &mut labels);
-        assert_eq!(MENU_SHOWN.get(), Some(true));
+
+        let held = mounted.hold(&mut core, primary);
+        mounted.settle(&mut core);
+        assert!(mounted.expanded());
+        assert_eq!(AXIS.get(), (None, false));
         window.focused = false;
         environment.window_state = Some(window.clone());
         core.set_environment(environment.clone());
-        settle(&mut core, &mut labels);
-        assert_eq!(MENU_SHOWN.get(), Some(false));
+        mounted.settle(&mut core);
+        assert!(!mounted.expanded());
+        release(&mut core, held, false, 0);
         assert_eq!(AXIS.get(), (None, false));
         window.focused = true;
         environment.window_state = Some(window);
         core.set_environment(environment);
-        settle(&mut core, &mut labels);
-        assert_eq!(MENU_SHOWN.get(), Some(false));
-        assert!(core.component_event(primary, EventKind::LongPress, &EventPayload::None));
-        settle(&mut core, &mut labels);
-        assert_eq!(AXIS.get(), (None, false));
-        assert!(core.component_event(
-            labels["向下拆分编辑组"],
-            EventKind::Press,
-            &EventPayload::None
-        ));
-        settle(&mut core, &mut labels);
-        assert_eq!(AXIS.get(), (Some(true), true));
-        assert!(core.component_event(
-            labels["结束测试分屏"],
-            EventKind::Press,
-            &EventPayload::None
-        ));
-        settle(&mut core, &mut labels);
-        assert_eq!(AXIS.get(), (None, true));
-        assert!(core.component_event(
-            labels["向下拆分编辑组"],
-            EventKind::Press,
-            &EventPayload::None
-        ));
-        settle(&mut core, &mut labels);
-        assert_eq!(AXIS.get(), (Some(true), true));
+        mounted.settle(&mut core);
+        assert!(!mounted.expanded());
+
+        for down in [true, false] {
+            let held = mounted.hold(&mut core, primary);
+            mounted.settle(&mut core);
+            release(&mut core, held, true, 0);
+            mounted.settle(&mut core);
+            assert!(mounted.expanded());
+            assert_eq!(AXIS.get(), (None, !down));
+            assert_eq!(
+                mounted.0[&mounted.radio(!down)].state.checked,
+                Some(Checked::True)
+            );
+            mounted.click(&mut core, mounted.radio(down));
+            mounted.settle(&mut core);
+            assert!(!mounted.expanded());
+            assert_eq!(AXIS.get(), (Some(down), down));
+
+            let close = mounted.named(AccessibilityRole::Button, "结束测试分屏");
+            mounted.click(&mut core, close);
+            mounted.settle(&mut core);
+            assert_eq!(AXIS.get(), (None, down));
+            // The radio item can still be mounted during the exit transition.
+            // A short press must target the toolbar button with the new label.
+            assert_eq!(
+                mounted.named(AccessibilityRole::Button, direction(down).2),
+                primary
+            );
+            mounted.click(&mut core, primary);
+            mounted.settle(&mut core);
+            assert_eq!(AXIS.get(), (Some(down), down));
+            assert!(!mounted.expanded());
+
+            mounted.click(&mut core, close);
+            mounted.settle(&mut core);
+            assert_eq!(AXIS.get(), (None, down));
+        }
     }
 }
 
