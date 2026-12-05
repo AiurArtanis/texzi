@@ -2,8 +2,8 @@
 use super::{QuickScope, SPOTLIGHT_LABEL, Shell, render_shell};
 use crate::editor_owner::NativeView;
 use nsh_core::{
-    AccessibilityRole, ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Op,
-    PayloadValue, ROOT_ID, Size,
+    AccessibilityRole, ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId,
+    Op, PayloadValue, ROOT_ID, Size,
     element::{Environment, Root, RustCall, RustOp, ToJs},
     keymap::{KeyMatch, Keymap, Keystroke},
     platform::Os,
@@ -95,12 +95,19 @@ struct Harness {
     input: Option<NodeId>,
     scope_buttons: HashMap<String, NodeId>,
     results: Option<(NodeId, u32)>,
+    list: Option<NodeId>,
+    options: HashMap<String, NodeId>,
+    save_caps: std::collections::HashSet<NodeId>,
+    list_scroll: Option<Point<Points>>,
     _runtime: tokio::runtime::Runtime,
 }
 
 impl Harness {
     fn new() -> Self {
-        let size = Size::new(px(800.0), px(640.0));
+        Self::new_at(Size::new(px(800.0), px(640.0)))
+    }
+
+    fn new_at(size: Size<Points>) -> Self {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -123,6 +130,10 @@ impl Harness {
             input: None,
             scope_buttons: HashMap::new(),
             results: None,
+            list: None,
+            options: HashMap::new(),
+            save_caps: Default::default(),
+            list_scroll: None,
             _runtime: runtime,
         };
         harness.settle();
@@ -132,17 +143,21 @@ impl Harness {
     }
 
     fn run(&mut self, command: &str) {
+        let command = command.to_owned();
+        self.with_shell(move |shell| shell.run(&command));
+    }
+
+    fn with_shell(&mut self, update: impl FnOnce(&Rc<Shell>) + 'static) {
         let shell = self
             .shell
             .as_ref()
             .expect("mounted Spotlight shell")
             .clone();
-        let command = command.to_owned();
         self.core
             .apply(Op::Rust(RustOp {
                 call: 100,
                 run: RustCall::Op(Box::new(move |_| {
-                    shell.owner.run(|| shell.run(&command));
+                    shell.owner.run(|| update(&shell));
                     Ok(Box::new(()) as Box<dyn ToJs>)
                 })),
             }))
@@ -189,7 +204,35 @@ impl Harness {
                             self.input = Some(id);
                         }
                         MountItem::Delete { id } if self.input == Some(id) => self.input = None,
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.role == AccessibilityRole::Listbox
+                                && props.accessibility.label.as_deref()
+                                    == Some("文件、命令或设置搜索结果") =>
+                        {
+                            self.list = Some(id);
+                        }
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.role == AccessibilityRole::Option =>
+                        {
+                            self.options.retain(|_, previous| *previous != id);
+                            if let Some(label) = props.accessibility.label {
+                                self.options.insert(label.to_string(), id);
+                            }
+                        }
+                        MountItem::Command {
+                            id,
+                            command: Command::ScrollTo { x, y, .. },
+                        } if self.list == Some(id) => {
+                            let offset = Point::new(x, y);
+                            self.core.set_scroll_offset(id, offset, u32::MAX);
+                            self.list_scroll = Some(offset);
+                        }
                         MountItem::Text { id, text, .. } => {
+                            if text.visible_text() == "Ctrl+S" {
+                                self.save_caps.insert(id);
+                            } else {
+                                self.save_caps.remove(&id);
+                            }
                             if let Some(count) = text
                                 .visible_text()
                                 .strip_suffix(" 项结果")
@@ -202,6 +245,14 @@ impl Harness {
                             if self.results.is_some_and(|(label, _)| id == label) =>
                         {
                             self.results = None;
+                        }
+                        MountItem::Delete { id } => {
+                            if self.list == Some(id) {
+                                self.list = None;
+                                self.list_scroll = None;
+                            }
+                            self.options.retain(|_, node| *node != id);
+                            self.save_caps.remove(&id);
                         }
                         _ => {}
                     }
@@ -422,6 +473,67 @@ fn spotlight_keeps_all_scope_buttons_in_a_240_dip_client() {
             "{key} overlaps the client edge"
         );
     }
+}
+
+#[test]
+fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
+    let mut harness = Harness::new_at(Size::new(px(335.0), px(240.0)));
+    let list = harness.list.expect("Spotlight list");
+    let initial_viewport = harness.core.measure(list).unwrap();
+    let first = harness.core.measure(harness.options["新建文本"]).unwrap();
+    let bottom = |m: &nsh_core::Measurement| m.page.y.0 + m.frame.size.height.0;
+    assert!(first.page.y.0 >= initial_viewport.page.y.0 - 0.5);
+    assert!(bottom(&first) <= bottom(&initial_viewport) + 0.5);
+    harness.with_shell(|shell| shell.quick_notice.set("扫描结束 · 1 个候选".into()));
+    let field = harness.input;
+    harness
+        .core
+        .set_scroll_offset(list, Point::new(px(0.0), px(80.0)), u32::MAX);
+    harness.settle();
+
+    for query in [">", ">texzi.file.", ">texzi.file.save"] {
+        harness.query(query);
+    }
+    assert_eq!(harness.input, field);
+    assert_eq!(harness.state().scope, QuickScope::Commands);
+    assert_eq!(harness.state().query, "texzi.file.save");
+    assert_eq!(harness.results.map(|(_, count)| count), Some(3));
+    let viewport = harness.core.measure(list).unwrap();
+    assert!(viewport.frame.size.height.0 >= 38.0);
+    let save = |harness: &Harness| {
+        harness
+            .core
+            .measure(harness.options["保存"])
+            .expect("mounted actual Save result")
+    };
+    let row = save(&harness);
+    let visible = |m: &nsh_core::Measurement| {
+        m.page.y.0 >= viewport.page.y.0 - 0.5 && bottom(m) <= bottom(&viewport) + 0.5
+    };
+    assert_eq!(row.frame.size.height.0, 38.0);
+    assert!(visible(&row), "Save row {row:?} clipped by {viewport:?}");
+    assert!(
+        harness.save_caps.iter().any(|id| {
+            harness.core.measure(*id).is_some_and(|cap| {
+                cap.page.x.0 >= row.page.x.0
+                    && cap.page.x.0 + cap.frame.size.width.0
+                        <= row.page.x.0 + row.frame.size.width.0
+                    && cap.page.y.0 >= row.page.y.0
+                    && bottom(&cap) <= bottom(&row)
+            })
+        }),
+        "the physical Ctrl+S label sits inside the visible result"
+    );
+
+    let offset = harness.list_scroll.expect("first result scroll").y.0;
+    harness
+        .core
+        .set_scroll_offset(list, Point::new(px(0.0), px(offset + 28.0)), u32::MAX);
+    harness.settle();
+    assert!(save(&harness).page.y.0 < viewport.page.y.0 - 0.5);
+    assert!(harness.press("down").consumed());
+    assert!(harness.press("up").consumed());
+    assert!(visible(&save(&harness)));
 }
 
 #[test]

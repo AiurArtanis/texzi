@@ -73,7 +73,7 @@ The application can style an editable paragraph that begins with an image and ha
 
 From the workspace on Windows x64, run `cargo test --workspace --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1`. Document/source/rich integration, mode switches, focus, Zen Escape, and shortcut arbitration are exercised by texzi's workspace tests. CI builds and packages the same checkout.
 
-- `Command` 提供可选 `scope_page` 与 `on_scope_page`，用于同一 Spotlight 输入和真实结果间的 Tab／Shift+Tab 域切换。域变化选择首个可用结果并复用匹配计数，原有箭头与执行继续使用命令组件。输入法组合期间保留原生 Enter／Esc，并防止逃逸的 Tab 改焦。未传 scope 的 Command 保持既有行为。应用定向验证入口在 `app_shell/spotlight_tests.rs`。
+- `Command` 提供可选 `scope_page` 与 `on_scope_page`，用于同一 Spotlight 输入和真实结果间的 Tab／Shift+Tab 域切换。域变化选择首个可用结果并复用匹配计数，原有箭头与执行继续使用命令组件。输入法组合期间保留原生 Enter／Esc，并防止逃逸的 Tab 改焦。未传 scope 的 Command 保持既有行为。应用定向验证入口在 `app_shell/spotlight_tests.rs`。 窄客户区的 Spotlight 可选启用 `prefer_full_result_rows`。查询或域切换直接显示完整首条结果，上移选中时优先让该行完整可见；手动滚动和其它未启用选项的 Command 保持原有行为。
 
 The optional Rust clipboard parser sees text, HTML and paste mode together. A claimed slice goes straight to the same paste transaction so subsequent markup rules cannot reinterpret its literals. Returning None retains the original parser and plugin chain. File and URI drops retain their own route.
 

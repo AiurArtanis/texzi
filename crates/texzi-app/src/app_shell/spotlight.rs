@@ -329,6 +329,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 .component_ref(&command)
                 .clear_query_on_escape(!spotlight)
                 .scope_page(move || spotlight.then(|| scope.get() as u32))
+                .prefer_full_result_rows(move || short.get())
                 .on_scope_page(move |backward: &bool| {
                     if panel.get_untracked() == "spotlight" {
                         scope.set(scope.get_untracked().page(*backward));

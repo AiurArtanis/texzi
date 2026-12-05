@@ -442,6 +442,11 @@ pub struct CommandProps {
     /// and Shift+Tab request another page. Changing the page starts the
     /// highlight at its first enabled result without changing the query.
     pub scope_page: Prop<Option<u32>>,
+    /// In a compact list, reveal a whole highlighted item ahead of its
+    /// section heading. A changed query or scope aligns its first enabled
+    /// result without reusing the previous list's visible range.
+    #[prop(default)]
+    pub prefer_full_result_rows: Prop<bool>,
     /// Escape clears a nonempty query before closing by default.
     #[prop(default = true)]
     pub clear_query_on_escape: Prop<bool>,
@@ -602,6 +607,7 @@ impl CommandApi {
 struct Palette {
     items: Prop<Vec<CommandItem>>,
     searchable: Prop<bool>,
+    prefer_full_result_rows: Prop<bool>,
     index: Memo<Indexed>,
     shown: Memo<Shown>,
     /// The highlighted item, by its index among the items.
@@ -699,6 +705,17 @@ impl Palette {
                 .filter(|&i| self.shown.with_untracked(|s| s.is_enabled(i)))
         };
         let next = kept.or_else(|| self.shown.with_untracked(|s| s.step(None, Move::First)));
+        if reset && !initial && self.prefer_full_result_rows.get_untracked() {
+            self.reveal.replace(None);
+            self.set_highlight(next, Via::Pointer);
+            if let Some(item) = next {
+                if let Some(row) = self.shown.with_untracked(|s| s.row_of(item)) {
+                    self.scroll_to_start(row);
+                }
+                self.tell_screen_reader(item);
+            }
+            return;
+        }
         let via = if !initial && (reset || next != self.highlight.get_untracked()) {
             Via::Keyboard
         } else {
@@ -723,10 +740,16 @@ impl Palette {
         };
         match self.visible.get() {
             Some(visible) => self.scroll_to(row, visible),
+            None if self.prefer_full_result_rows.get_untracked() => self.scroll_to_start(row),
             None => {
                 self.reveal.replace(Some(row));
             }
         }
+    }
+
+    fn scroll_to_start(self, row: usize) {
+        self.list
+            .scroll_to_index(row as u32, Percentage(0.0), px(0.0), false);
     }
 
     fn scroll_to(self, row: usize, (first, last): (usize, usize)) {
@@ -737,15 +760,12 @@ impl Palette {
             // Up to the item, with its section's header when it is the
             // first of its section.
             let header = row.checked_sub(1).filter(|&r| {
-                self.shown
-                    .with_untracked(|s| matches!(s.rows.get(r), Some(Row::Header { .. })))
+                !self.prefer_full_result_rows.get_untracked()
+                    && self
+                        .shown
+                        .with_untracked(|s| matches!(s.rows.get(r), Some(Row::Header { .. })))
             });
-            self.list.scroll_to_index(
-                header.unwrap_or(row) as u32,
-                Percentage(0.0),
-                px(0.0),
-                false,
-            );
+            self.scroll_to_start(header.unwrap_or(row));
         } else {
             self.list
                 .scroll_to_index(row as u32, Percentage(1.0), px(0.0), false);
@@ -914,6 +934,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
     let palette = Palette {
         items: props.items,
         searchable: props.searchable,
+        prefer_full_result_rows: props.prefer_full_result_rows,
         index,
         shown,
         highlight: signal(None),
@@ -1186,7 +1207,20 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         item_visible_threshold: Some(IN_VIEW),
         ..Viewability::default()
     })
-    .on_viewable_items_change(move |v: &ViewableItems| palette.viewable(v))
+    .on_viewable_items_change(move |v: &ViewableItems| palette.viewable(v));
+    let first_compact_row = if props.prefer_full_result_rows.get_untracked() {
+        shown.with_untracked(|shown| {
+            shown
+                .step(None, Move::First)
+                .and_then(|item| shown.row_of(item))
+        })
+    } else {
+        None
+    };
+    let rows = match first_compact_row {
+        Some(row) => rows.initial_scroll_index(row),
+        None => rows,
+    }
     .element_ref(&palette.list);
     let list = scroll()
         .role(AccessibilityRole::Listbox)
