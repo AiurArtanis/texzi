@@ -98,6 +98,7 @@ struct Harness {
     list: Option<NodeId>,
     list_layout: Option<Bounds<Points>>,
     options: BTreeMap<NodeId, String>,
+    option_nodes: HashSet<NodeId>,
     parents: HashMap<NodeId, NodeId>,
     hidden: HashSet<NodeId>,
     active_descendants: HashMap<NodeId, NodeId>,
@@ -137,6 +138,7 @@ impl Harness {
             list: None,
             list_layout: None,
             options: BTreeMap::new(),
+            option_nodes: HashSet::new(),
             parents: HashMap::new(),
             hidden: HashSet::new(),
             active_descendants: HashMap::new(),
@@ -185,12 +187,14 @@ impl Harness {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
                         if a11y.role == AccessibilityRole::Option {
+                            self.option_nodes.insert(*id);
                             if let Some(label) = a11y.label.as_deref() {
                                 self.options.insert(*id, label.to_owned());
                             } else {
                                 self.options.remove(id);
                             }
                         } else {
+                            self.option_nodes.remove(id);
                             self.options.remove(id);
                         }
                         if a11y.hidden {
@@ -205,6 +209,15 @@ impl Harness {
                         }
                     }
                     match item {
+                        MountItem::AccessibilityLabel { id, label }
+                            if self.option_nodes.contains(&id) =>
+                        {
+                            if let Some(label) = label.as_deref() {
+                                self.options.insert(id, label.to_owned());
+                            } else {
+                                self.options.remove(&id);
+                            }
+                        }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Button
@@ -279,6 +292,7 @@ impl Harness {
                             }
                             self.scope_buttons.retain(|_, node| *node != id);
                             self.options.remove(&id);
+                            self.option_nodes.remove(&id);
                             self.parents.remove(&id);
                             self.hidden.remove(&id);
                             self.active_descendants.remove(&id);
