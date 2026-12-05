@@ -349,6 +349,11 @@ mod tests {
             element::{Environment, JsEvent, Root, RustCall, RustOp, ToJs},
             platform::Os,
         };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime_guard = runtime.enter();
         let size = Size::new(px(800.0), px(600.0));
         for rich in [false, true] {
             let mut core = Core::new(ApproxTextEngine, size);
@@ -393,12 +398,16 @@ mod tests {
             core.apply(Op::Rust(RustOp {
                 call: 1,
                 run: RustCall::Op(Box::new(move |_| {
-                    readback.set(Some((doc.displayed_rich(), mounted(&shell, Some(&doc)))));
+                    readback.set(Some((
+                        doc.displayed_rich(),
+                        doc.body.node().is_some(),
+                        mounted(&shell, Some(&doc)),
+                    )));
                     Ok(Box::new(()) as Box<dyn ToJs>)
                 })),
             }))
             .unwrap();
-            assert_eq!(result.get(), Some((rich, true)));
+            assert_eq!(result.get(), Some((rich, true, true)));
         }
     }
 
