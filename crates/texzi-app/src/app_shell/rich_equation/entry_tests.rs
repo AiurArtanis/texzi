@@ -9,7 +9,8 @@ use std::{cell::RefCell, collections::BTreeMap, time::Instant};
 
 const SOURCE: &str = concat!(
     "First display:\r\n\r\n$$\r\ns = v \\times t\r\n$$\r\n\r\n",
-    "Second display:\n\n$$\ns = v \\times t\n$$\n\nGuard.\n",
+    "A deliberately long neighboring line of ordinary text must wrap in a narrow split pane.\n\n",
+    "$$\ns = v \\times t\n$$\n\nGuard.\n",
 );
 const LATEX: &str = r"s = v \times t";
 
@@ -131,6 +132,88 @@ fn open_formula(core: &mut Core<ApproxTextEngine>, doc: &Rc<Document>) -> Option
     inspect_editor(core, doc, |doc| doc.gate.equation_editor())
 }
 
+fn box_at(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
+    Bounds::new(Point::new(px(x), px(y)), Size::new(px(width), px(height)))
+}
+
+#[test]
+fn formula_panel_uses_the_content_column_and_flips_inside_its_own_pane() {
+    let wide = Size::new(px(900.0), px(560.0));
+    assert_eq!(
+        card_frame(wide, box_at(65.0, 180.0, 90.0, 24.0), 81.0),
+        box_at(65.0, 208.0, 448.0, 81.0)
+    );
+    assert_eq!(
+        card_frame(wide, box_at(65.0, 510.0, 90.0, 24.0), 81.0),
+        box_at(65.0, 425.0, 448.0, 81.0)
+    );
+    let narrow = Size::new(px(154.0), px(190.0));
+    assert_eq!(
+        card_frame(narrow, box_at(36.0, 150.0, 75.0, 24.0), 81.0),
+        box_at(4.0, 65.0, 148.0, 81.0)
+    );
+}
+
+#[test]
+fn formula_entry_stays_below_the_atom_when_its_next_line_is_crowded() {
+    let formula = box_at(65.0, 90.0, 78.0, 24.0);
+    assert_eq!(
+        entry_frame(px(450.0), formula, None),
+        box_at(65.0, 114.0, 76.0, 20.0)
+    );
+    assert_eq!(
+        entry_frame(px(450.0), formula, Some(box_at(65.0, 120.0, 230.0, 24.0))),
+        box_at(299.0, 114.0, 76.0, 20.0)
+    );
+    assert_eq!(
+        entry_frame(px(264.0), formula, Some(box_at(65.0, 120.0, 190.0, 24.0))),
+        box_at(0.0, 114.0, 61.0, 20.0)
+    );
+    assert_eq!(
+        entry_frame(
+            px(163.0),
+            box_at(16.0, 90.0, 78.0, 24.0),
+            Some(box_at(16.0, 120.0, f32::INFINITY, 24.0)),
+        ),
+        box_at(0.0, 114.0, 12.0, 20.0)
+    );
+}
+
+fn check_mounted_panel(
+    core: &mut Core<ApproxTextEngine>,
+    controls: &Controls,
+    doc: &Rc<Document>,
+    pos: usize,
+) {
+    let (paper, anchor) = inspect_editor(core, doc, move |doc| {
+        (
+            doc.body.node().expect("mounted editor frame"),
+            doc.gate
+                .session()
+                .page_coords_at_pos(pos)
+                .expect("formula caret"),
+        )
+    });
+    let card_ids = controls
+        .iter()
+        .filter(|(_, (name, _))| name == "公式编辑")
+        .map(|(&id, _)| id)
+        .collect::<Vec<_>>();
+    assert_eq!(card_ids.len(), 1);
+    let card = core.measure(card_ids[0]).unwrap();
+    let paper = core.measure(paper).unwrap();
+    let card_right = card.page.x + card.frame.size.width;
+    let paper_right = paper.page.x + paper.frame.size.width;
+    assert!(card.page.x >= paper.page.x && card_right <= paper_right);
+    assert!(
+        (card.page.x - anchor.origin.x).0.abs() <= 3.0,
+        "card left {:?}, formula start {:?}, pane {:?}",
+        card.page,
+        anchor.origin,
+        paper.frame.size
+    );
+}
+
 #[test]
 fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
     let size = Size::new(px(1100.0), px(630.0));
@@ -181,6 +264,7 @@ fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
         );
         press(&mut core, &mut controls, buttons[choice]);
         let form = open_formula(&mut core, &left).expect("left formula opens");
+        check_mounted_panel(&mut core, &controls, &left, expected);
         assert_eq!(form.latex, LATEX);
         assert_eq!(left.gate.session().state().selection().from(), expected);
         assert_eq!(
@@ -200,6 +284,7 @@ fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
     assert_eq!(buttons.len(), 2);
     press(&mut core, &mut controls, buttons[1]);
     let form = open_formula(&mut core, &right).expect("right formula opens");
+    check_mounted_panel(&mut core, &controls, &right, right_positions[1]);
     assert_eq!(form.latex, LATEX);
     assert_eq!(
         right.gate.session().state().selection().from(),
@@ -220,4 +305,53 @@ fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
         );
     }
     assert!(open_formula(&mut core, &left).is_none());
+}
+
+#[test]
+fn compact_formula_entry_keeps_the_measured_neighbor_clear() {
+    let size = Size::new(px(335.0), px(240.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<EquationEntryWorkbench>(|| ()));
+    let mut controls = Controls::new();
+    settle(&mut core, &mut controls);
+    let (left, _) = GROUPS.with(|groups| groups.take().expect("mounted narrow groups"));
+    let (end, following, pane) = inspect_editor(&mut core, &left, |doc| {
+        let session = doc.gate.session();
+        let state = session.state();
+        let mut first = None;
+        state.doc().descendants(&mut |node, pos, _, _| {
+            if node.ty().name() == "quietEquation" && first.is_none() {
+                first = Some(pos);
+            }
+            true
+        });
+        let formula = first.unwrap();
+        (
+            session.page_coords_at_pos(formula + 1).unwrap(),
+            session.page_coords_at_pos(formula + 3).unwrap(),
+            doc.body.node().unwrap(),
+        )
+    });
+    let pane = core.measure(pane).unwrap();
+    assert!(pane.frame.size.width.0 < 180.0, "{pane:?}");
+    let button = button_ids(&core, &controls, "编辑公式")[0];
+    let button = core.measure(button).unwrap();
+    assert!(button.page.y >= end.origin.y + end.size.height - px(1.0));
+    if button.page.y + button.frame.size.height > following.origin.y {
+        assert!(
+            button.page.x + button.frame.size.width <= following.origin.x,
+            "{button:?}"
+        );
+        assert!(button.frame.size.width.0 < ENTRY_MIN_WIDTH);
+    }
 }

@@ -4074,8 +4074,15 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             && !switching_mode
                                     })
                                     .content_layer(equation_entries)
-                                    .viewport_layer(table.layer(focus))
-                                    .bubble_menu(view().items_start().child(slash.layer()).child(equation))
+                                    .viewport_layer(
+                                        view()
+                                            .absolute()
+                                            .inset(px(0.0))
+                                            .pointer_events(PointerEvents::BoxNone)
+                                            .child(table.layer(focus))
+                                            .child(equation),
+                                    )
+                                    .bubble_menu(view().items_start().child(slash.layer()))
                                     .bubble_menu_placement(nsh_core::overlay::Placement::Bottom)
                                     .on_paste_files(move |files: &nsh_base::rich_editor::view::RichEditorPastedFiles| {
                                         paste_gate.paste_quiet_images(image_document_path, files);
