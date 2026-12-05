@@ -629,8 +629,7 @@ fn spotlight_keeps_all_scope_buttons_in_a_240_dip_client() {
     }
 }
 
-#[test]
-fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
+fn assert_short_filtered_save(queries: &[&str], scroll_before_query: bool) {
     let mut harness = Harness::new_at(Size::new(px(335.0), px(240.0)));
     let list = harness.list.expect("Spotlight list");
     let initial_viewport = harness.core.measure(list).unwrap();
@@ -650,11 +649,14 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
     );
     harness.with_shell(|shell| shell.quick_notice.set("扫描结束 · 1 个候选".into()));
     let field = harness.input;
-    let list = harness.list.expect("Spotlight list after scan status");
-    harness.report_scroll(list, Point::new(px(0.0), px(80.0)));
-    harness.settle();
+    let previous_list = harness.list.expect("Spotlight list before the query");
+    assert_eq!(harness.state().scope, QuickScope::All);
+    if scroll_before_query {
+        harness.report_scroll(previous_list, Point::new(px(0.0), px(80.0)));
+        harness.settle();
+    }
 
-    for query in [">", ">texzi.file.", ">texzi.file.save"] {
+    for query in queries {
         harness.query(query);
     }
     assert_eq!(harness.input, field);
@@ -662,6 +664,8 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
     assert_eq!(harness.state().query, "texzi.file.save");
     assert_eq!(harness.results.map(|(_, count)| count), Some(3));
     let list = harness.list.expect("Spotlight list for the command scope");
+    assert_ne!(list, previous_list, "the old result viewport is discarded");
+    assert!(harness.core.measure(previous_list).is_none());
     let viewport = harness.core.measure(list).expect("current list bounds");
     assert!(viewport.frame.size.height.0 >= 38.0);
     let (save_id, row) = harness.option_row("保存", false);
@@ -688,10 +692,16 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
         "the physical Ctrl+S label sits inside the visible result"
     );
 
+    harness.focus_query();
     let offset = harness.list_scroll.expect("first result scroll").y.0;
     harness.report_scroll(list, Point::new(px(0.0), px(offset + 28.0)));
     harness.settle();
     harness.query(">texzi.file.save");
+    assert_eq!(
+        harness.list,
+        Some(list),
+        "the same scope and query keep the scroller"
+    );
     let (_, manually_scrolled) = harness.option_row("保存", true);
     assert!(
         manually_scrolled.page.y.0 < viewport.page.y.0 - 0.5,
@@ -705,6 +715,16 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
         "keyboard-revealed Save row {by_keyboard:?}, result viewport {viewport:?}, scroll {:?}",
         harness.list_scroll
     );
+}
+
+#[test]
+fn spotlight_short_pasted_save_keeps_the_first_row_and_shortcut_visible() {
+    assert_short_filtered_save(&[">texzi.file.save"], false);
+}
+
+#[test]
+fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
+    assert_short_filtered_save(&[">", ">texzi.file.", ">texzi.file.save"], true);
 }
 
 #[test]

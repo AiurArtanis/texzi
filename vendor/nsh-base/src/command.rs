@@ -443,8 +443,8 @@ pub struct CommandProps {
     /// highlight at its first enabled result without changing the query.
     pub scope_page: Prop<Option<u32>>,
     /// In a compact list, reveal a whole highlighted item ahead of its
-    /// section heading. A changed query or scope aligns its first enabled
-    /// result without reusing the previous list's visible range.
+    /// section heading. A changed query or scope opens a fresh result
+    /// viewport for the first enabled item, keeping the search field.
     #[prop(default)]
     pub prefer_full_result_rows: Prop<bool>,
     /// Escape clears a nonempty query before closing by default.
@@ -620,6 +620,8 @@ struct Palette {
     visible: Stored<Option<(usize, usize)>>,
     /// A row to reveal once the list says what is in view.
     reveal: Stored<Option<usize>>,
+    /// Changes only for a new query or scope in a compact result viewport.
+    result_generation: Signal<u64>,
     /// The latest compact search is waiting to place its first result.
     first_pending: Stored<bool>,
     /// The scroll view has reported a usable layout.
@@ -713,7 +715,13 @@ impl Palette {
         if self.prefer_full_result_rows.get_untracked() && (reset || self.first_pending.get()) {
             if reset {
                 self.reveal.replace(None);
+                self.visible.replace(None);
+                self.viewport_ready.replace(false);
                 self.first_pending.replace(true);
+                if !initial {
+                    let next = self.result_generation.get_untracked().wrapping_add(1);
+                    self.result_generation.set(next);
+                }
             }
             self.set_highlight(next, Via::Pointer);
             self.place_first();
@@ -753,7 +761,10 @@ impl Palette {
         }
     }
 
-    fn layout(self, bounds: &Bounds<Points>) {
+    fn layout(self, generation: u64, bounds: &Bounds<Points>) {
+        if generation != self.result_generation.get_untracked() {
+            return;
+        }
         self.viewport_ready.replace(bounds.size.height.0 > 0.0);
         self.place_first();
     }
@@ -805,7 +816,10 @@ impl Palette {
     }
 
     /// The rows wholly in view changed.
-    fn viewable(self, items: &ViewableItems) {
+    fn viewable(self, generation: u64, items: &ViewableItems) {
+        if generation != self.result_generation.get_untracked() {
+            return;
+        }
         self.visible.replace(items.viewable);
         self.place_first();
         if let Some(visible) = items.viewable
@@ -976,6 +990,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         highlighted: stored(None),
         visible: stored(None),
         reveal: stored(None),
+        result_generation: signal(0),
         first_pending: stored(false),
         viewport_ready: stored(false),
         list: element_ref(),
@@ -1233,35 +1248,39 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         render_item: props.render_item,
         render_group: props.render_group,
     };
-    let rows = virtual_list(
-        move || shown.with(|s| s.rows.len()),
-        move |at| row(palette, parts, at),
-    )
-    .keys(move || shown.with(|s| s.keys.clone()))
-    .viewport(ListViewport::Parent)
-    .viewability(Viewability {
-        item_visible_threshold: Some(IN_VIEW),
-        ..Viewability::default()
-    })
-    .on_viewable_items_change(move |v: &ViewableItems| palette.viewable(v))
-    .element_ref(&palette.list);
-    let list = scroll()
-        .role(AccessibilityRole::Listbox)
-        .element_ref(&palette.listbox)
-        .on_layout(move |bounds: &Bounds<Points>| palette.layout(bounds))
-        .optional_label(props.accessibility_label)
-        .accessibility_state(move || AccessibilityState {
-            busy: props.loading.get(),
-            ..AccessibilityState::default()
+    let list = dynamic(move || {
+        let generation = palette.result_generation.get();
+        let rows = virtual_list(
+            move || shown.with(|s| s.rows.len()),
+            move |at| row(palette, parts, at),
+        )
+        .keys(move || shown.with(|s| s.keys.clone()))
+        .viewport(ListViewport::Parent)
+        .viewability(Viewability {
+            item_visible_threshold: Some(IN_VIEW),
+            ..Viewability::default()
         })
-        .flex_shrink(1.0)
-        .min_h(px(0.0))
-        // A command runs on the first tap while the software keyboard is up
-        // for the search field: it does not only dismiss the keyboard.
-        .keyboard_taps(KeyboardTaps::Handled)
-        .app_class(props.list_class)
-        .inline_style(props.list_style)
-        .child(rows);
+        .on_viewable_items_change(move |items: &ViewableItems| palette.viewable(generation, items))
+        .element_ref(&palette.list);
+        scroll()
+            .key(format!("command-results-{generation}"))
+            .role(AccessibilityRole::Listbox)
+            .element_ref(&palette.listbox)
+            .on_layout(move |bounds: &Bounds<Points>| palette.layout(generation, bounds))
+            .optional_label(props.accessibility_label)
+            .accessibility_state(move || AccessibilityState {
+                busy: props.loading.get(),
+                ..AccessibilityState::default()
+            })
+            .flex_shrink(1.0)
+            .min_h(px(0.0))
+            // A command runs on the first tap while the software keyboard is
+            // up for the search field: it does not only dismiss the keyboard.
+            .keyboard_taps(KeyboardTaps::Handled)
+            .app_class(props.list_class)
+            .inline_style(props.list_style)
+            .child(rows)
+    });
     // While a search is under way no item showing is no answer yet, not
     // no match.
     let empty = when(
