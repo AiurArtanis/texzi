@@ -1,6 +1,25 @@
-use super::{Document, STATUS_INSET, Shell, color, form_input, local_glass_surface};
-use nsh_core::{LiveRegion, prelude::*};
+use super::{
+    CONTROL_STATES, Document, STATUS_INSET, Shell, center_action, color, form_input,
+    local_glass_surface,
+};
+use crate::rich_owner::{EquationToken, ModeGate};
+use nsh_core::{KeyCapture, KeyEvent, LiveRegion, SubmitBehavior, keymap::Keystroke, prelude::*};
 use std::rc::Rc;
+
+fn finish(
+    gate: &ModeGate,
+    token: EquationToken,
+    draft: Option<&str>,
+    error: Signal<Option<String>>,
+) {
+    let result = draft
+        .map_or(Ok(()), |text| gate.update_equation(token, text))
+        .and_then(|()| gate.close_equation(token, true));
+    match result {
+        Ok(()) => gate.session().focus(),
+        Err(message) => error.set(Some(message)),
+    }
+}
 
 pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let active_pane = {
@@ -46,17 +65,54 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
         let draft = signal(form.latex);
         let error = signal(None::<String>);
         let composing = doc.controls.equation_composing;
-        cleanup(move || composing.set(false));
-        let update = doc.gate.clone();
-        let close = doc.gate.clone();
+        cleanup(move || {
+            let _ = composing.try_set(false);
+        });
+        let keys = doc.gate.clone();
+        let done = doc.gate.clone();
         let dismiss = doc.gate.clone();
+        let form_focus = element_ref();
+        let unfocused = doc.gate.clone();
+        form_focus.on_focus_out(move || {
+            unfocused.dismiss_equation(token);
+        });
         let width_shell = shell.clone();
         Some(
             view()
+                .element_ref(&form_focus)
                 .relative()
+                .label("公式编辑")
                 .w(move || px((width_shell.content_width() - 2.0 * STATUS_INSET).clamp(0.0, 360.0)))
                 .p(px(6.0))
+                .pt(px(36.0))
                 .gap(px(4.0))
+                .capture_keys(move || {
+                    if composing.get() {
+                        KeyCapture::None
+                    } else {
+                        KeyCapture::keys(
+                            ["ctrl+enter", "escape"]
+                                .map(|key| Keystroke::parse_with(key, false).unwrap()),
+                        )
+                    }
+                })
+                .on_key_down(move |event: &KeyEvent| {
+                    if !event.default_prevented
+                        || event.repeat
+                        || composing.get()
+                        || active.get_untracked() != Some(token)
+                    {
+                        return;
+                    }
+                    match event.key.as_ref() {
+                        "Enter" => finish(&keys, token, Some(&draft.get_untracked()), error),
+                        "Escape" => finish(&keys, token, None, error),
+                        _ => {}
+                    }
+                })
+                .on_press_outside(move |_: &Point<Points>| {
+                    dismiss.dismiss_equation(token);
+                })
                 .child(local_glass_surface(px(8.0)))
                 .child(
                     form_input()
@@ -64,32 +120,40 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
                         .auto_focus(true)
                         .select_text_on_focus(true)
                         .multiline(form.block)
+                        .submit_behavior(if form.block {
+                            SubmitBehavior::Newline
+                        } else {
+                            SubmitBehavior::Submit
+                        })
                         .h(px(if form.block { 88.0 } else { 30.0 }))
                         .value(move || draft.get())
                         .on_composition_change(move |phase: &Composition| {
                             composing.set(phase.composing)
                         })
-                        .on_blur(move |_: &()| {
-                            dismiss.dismiss_equation(token);
-                        })
-                        // The native field sends ChangeText for committed input only.
                         .on_change(move |text: &str| {
                             if active.get_untracked() == Some(token) {
                                 batch(|| {
                                     draft.set(text.to_owned());
-                                    error.set(update.update_equation(token, text).err());
+                                    error.set(None);
                                 });
                             }
-                        })
-                        .on_key_press(move |key: &str| {
-                            if key == "Escape"
-                                && !composing.get()
-                                && active.get_untracked() == Some(token)
-                            {
-                                match close.close_equation(token, true) {
-                                    Ok(()) => close.session().focus(),
-                                    Err(message) => error.set(Some(message)),
-                                }
+                        }),
+                )
+                .child(
+                    center_action(nsh_base::button())
+                        .absolute()
+                        .top(px(6.0))
+                        .right(px(6.0))
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(5.0))
+                        .app_class(CONTROL_STATES)
+                        .accessibility_label("完成公式编辑")
+                        .disabled(move || composing.get())
+                        .child(text("完成"))
+                        .on_press(move |_: &()| {
+                            if !composing.get() && active.get_untracked() == Some(token) {
+                                finish(&done, token, Some(&draft.get_untracked()), error);
                             }
                         }),
                 )

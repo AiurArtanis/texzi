@@ -2,6 +2,79 @@ use super::*;
 use std::collections::VecDeque;
 
 const CHEVRON_RIGHT: &str = "M10 6l6 6-6 6";
+const TAB_SCROLLBAR_LABEL: &str = "横向滚动打开的标签";
+const TAB_SCROLLBAR_HEIGHT: f32 = 5.0;
+
+fn tab_stem(path: &Path) -> Option<String> {
+    path.file_stem()
+        .filter(|stem| !stem.is_empty())
+        .map(|stem| stem.to_string_lossy().into_owned())
+}
+
+pub(super) fn document_tab_title(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+    let full_name = doc.clone();
+    view()
+        .min_w(px(0.0))
+        .flex_shrink(1.0)
+        .overflow_hidden()
+        .child(
+            text(move || {
+                if !shell.is_bookshelf()
+                    && !shell.drawer().get()
+                    && let Some(stem) = doc.path.with(|path| path.as_deref().and_then(tab_stem))
+                {
+                    return stem;
+                }
+                doc.name()
+            })
+            .text_size(px(font_size("label")))
+            .whitespace_nowrap()
+            .number_of_lines(1)
+            .text_overflow(EllipsizeMode::Middle)
+            .tooltip(nsh_base::tooltip().child(text(move || full_name.name()).max_w(px(340.0)))),
+        )
+}
+
+pub(super) fn modern_tab_strip(strip: ElementRef, tabs: impl IntoElement) -> impl IntoElement {
+    view()
+        .relative()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .child(
+            scroll()
+                .element_ref(&strip)
+                .horizontal()
+                .scrollbar(false)
+                .size_full()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .h(px(metric("tabTrack")))
+                        .gap(px(4.0))
+                        .pl(px(metric("splitGap")))
+                        .child(tabs),
+                ),
+        )
+        .child(
+            nsh_base::scrollbar()
+                .scroll(nsh_base::ScrollbarTarget::Ref(strip))
+                .axis(nsh_core::geometry::Axis::Horizontal)
+                .mode(nsh_base::ScrollbarMode::Always)
+                .accessibility_label(TAB_SCROLLBAR_LABEL)
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(TAB_SCROLLBAR_HEIGHT))
+                .pt(px(2.0))
+                .z_index(2)
+                .thumb_class(
+                    "rounded-full bg-(--muted-readable) hover:bg-(--ink-1) active:bg-(--ink-1)",
+                ),
+        )
+}
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum Row {
@@ -487,6 +560,210 @@ pub(super) fn lock_badge() -> View {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, ROOT_ID,
+        TouchEvent, TouchPhase, TouchPoint,
+        element::{Environment, JsEvent, Root, ScrollEvent},
+        platform::Os,
+    };
+
+    const TAB_NAMES: [&str; 4] = ["archive.txt", "多语言文档.md", "draft.v2.txt", "last.txt"];
+    thread_local! {
+        static TAB_SCROLL: Cell<Option<(NodeId, ScrollEvent)>> = const { Cell::new(None) };
+        static ACTIVE_TAB: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    #[component]
+    fn OverflowingTabs() -> impl IntoElement {
+        let shell = Shell::new();
+        shell.sidebar.set(false);
+        shell.compact_drawer.set(false);
+        let strip = element_ref();
+        watch_scroll(
+            move || strip.node(),
+            move |event| {
+                TAB_SCROLL.set(strip.node().map(|node| (node, *event)));
+            },
+        );
+        let tabs = TAB_NAMES.map(|name| {
+            let document = shell.add_with_mode(
+                NativeView::fixture("unchanged"),
+                Some(Path::new(r"C:\texzi-fixture").join(name)),
+                Some(false),
+            );
+            let id = document.id;
+            let activate = shell.clone();
+            let label = save_status::tab_accessibility_label(&shell, &document);
+            nsh_base::button()
+                .w(px(112.0))
+                .flex_shrink_0()
+                .h(px(metric("tab")))
+                .accessibility_label(label)
+                .on_press(move |_: &()| activate.activate_primary(id))
+                .child(document_tab_title(shell.clone(), document))
+                .into_element()
+        });
+        effect(move || {
+            ACTIVE_TAB.with(|name| {
+                *name.borrow_mut() = shell.current().map_or_else(String::new, |doc| doc.name());
+            });
+        });
+        view()
+            .h(px(metric("tabTrack")))
+            .flex_row()
+            .child(modern_tab_strip(
+                strip,
+                view()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .gap(px(4.0))
+                    .children(tabs),
+            ))
+    }
+
+    #[derive(Default)]
+    struct MountedStrip {
+        track: Option<NodeId>,
+        track_frame: Option<Bounds<Points>>,
+        track_takes_input: bool,
+        tabs: Vec<(String, NodeId)>,
+        texts: Vec<String>,
+        last_scroll: Option<(NodeId, Point<Points>)>,
+    }
+
+    impl MountedStrip {
+        fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
+            for _ in 0..8 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        match item {
+                            MountItem::ViewProps { id, props } => {
+                                if let Some(label) = props.accessibility.label {
+                                    if label.as_ref() == TAB_SCROLLBAR_LABEL {
+                                        self.track = Some(id);
+                                        self.track_takes_input =
+                                            props.pointer_events == PointerEvents::Auto;
+                                    } else if TAB_NAMES.iter().any(|name| label.contains(name))
+                                        && !self.tabs.iter().any(|(_, tab)| *tab == id)
+                                    {
+                                        self.tabs.push((label.to_string(), id));
+                                    }
+                                }
+                            }
+                            MountItem::Text { text, .. } => self.texts.push(text.text.clone()),
+                            MountItem::Command {
+                                id,
+                                command: Command::ScrollTo { x, y, .. },
+                            } => {
+                                self.last_scroll = Some((id, Point::new(x, y)));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                for event in events {
+                    match event {
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => {
+                            if self.track == Some(id) {
+                                self.track_frame = Some(frame);
+                            }
+                            core.component_layout(host, id, &listener, frame);
+                        }
+                        JsEvent::Event(id, EventKind::Layout, payload) => {
+                            core.component_event(id, EventKind::Layout, &payload);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        fn press_end(&mut self, core: &mut Core<ApproxTextEngine>, right: bool) {
+            let target = self.track.unwrap();
+            let frame = self.track_frame.unwrap();
+            let x = if right { frame.size.width.0 - 1.0 } else { 1.0 };
+            let location = Point::new(px(x), px(4.0));
+            for (phase, timestamp) in [(TouchPhase::Start, 0.0), (TouchPhase::End, 16.0)] {
+                let touch = TouchEvent {
+                    phase,
+                    timestamp,
+                    points: vec![TouchPoint {
+                        id: 1,
+                        target,
+                        path: vec![target],
+                        page: frame.origin + location,
+                        location,
+                        changed: true,
+                        pointer_type: PointerType::Mouse,
+                        pressure: 0.5,
+                        tilt_x: 0.0,
+                        tilt_y: 0.0,
+                    }],
+                    modifiers: Default::default(),
+                    activated: None,
+                };
+                core.component_event(
+                    ROOT_ID,
+                    EventKind::Touch,
+                    &EventPayload::Touch(Box::new(touch)),
+                );
+                self.settle(core);
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_modern_strip_shows_stems_and_track_reaches_both_real_end_tabs() {
+        let window = Size::new(px(335.0), px(240.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<OverflowingTabs>(|| ()));
+        let mut mounted = MountedStrip::default();
+        mounted.settle(&mut core);
+        assert!(mounted.texts.iter().any(|text| text == "archive"));
+        assert!(mounted.track_takes_input);
+        let (target, metrics) = TAB_SCROLL.get().unwrap();
+        let maximum = metrics.content_size.width.0 - metrics.size.width.0;
+        assert!(maximum > 48.0);
+        let tab = |name: &str| {
+            mounted
+                .tabs
+                .iter()
+                .find(|(label, _)| label.contains(name))
+                .unwrap()
+                .1
+        };
+        let first = tab(TAB_NAMES[0]);
+        let last = tab(TAB_NAMES[3]);
+        for (right, expected, chosen, label) in [
+            (true, maximum, last, TAB_NAMES[3]),
+            (false, 0.0, first, TAB_NAMES[0]),
+        ] {
+            mounted.last_scroll = None;
+            mounted.press_end(&mut core, right);
+            let (scrolled, offset) = mounted.last_scroll.expect("track issued a scroll command");
+            assert_eq!(scrolled, target);
+            assert!((offset.x.0 - expected).abs() < 0.5);
+            core.set_scroll_offset(target, offset, u32::MAX);
+            mounted.settle(&mut core);
+            assert!(core.component_event(chosen, EventKind::Press, &EventPayload::None));
+            mounted.settle(&mut core);
+            ACTIVE_TAB.with(|active| assert_eq!(active.borrow().as_str(), label));
+        }
+        assert_eq!(mounted.tabs.len(), TAB_NAMES.len());
+    }
 
     #[test]
     fn retained_settings_and_pair_use_the_same_visual_cycle_as_the_tabs() {

@@ -184,7 +184,7 @@ fn slash_table_option_confirms_through_its_same_document_size_form() {
 }
 
 #[test]
-fn equation_field_keeps_its_mount_during_updates_and_returns_after_the_object() {
+fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and_history() {
     const LABEL: &str = "编辑 LaTeX 公式";
     let size = Size::new(px(900.0), px(600.0));
     let mut core = Core::new(ApproxTextEngine, size);
@@ -205,6 +205,43 @@ fn equation_field_keeps_its_mount_during_updates_and_returns_after_the_object() 
     let session = document.gate.session();
     let equation = session.state().selection().from();
     let input = controls.id(LABEL);
+    let focused = nsh_core::tailwind::state::FOCUSED;
+    let original = "等式 $x$ 保留";
+    let body = || document.source.snapshot().unwrap().rope.to_string();
+    let history = || {
+        document
+            .source
+            .inspect(|store, view| store.history_depth(store.view(view).unwrap().doc).unwrap())
+    };
+    let key = |core: &mut Core<ApproxTextEngine>, from: NodeId, name: &str| {
+        let stroke = nsh_core::keymap::Keystroke::parse_with(
+            if name == "Enter" {
+                "ctrl+enter"
+            } else {
+                "escape"
+            },
+            false,
+        )
+        .unwrap();
+        assert!(core.key_captured(from, Some(&stroke)));
+        let mut event = KeyEvent::default();
+        event.key = name.to_owned().into();
+        event.default_prevented = true;
+        event.modifiers.ctrl = name == "Enter";
+        let mut path = Vec::new();
+        core.key_path(from, &mut path);
+        let mut handled = false;
+        for node in path {
+            if core.listens(node, EventKind::KeyDown) {
+                handled |= core.component_event(
+                    node,
+                    EventKind::KeyDown,
+                    &EventPayload::Key(event.clone()),
+                );
+            }
+        }
+        assert!(handled);
+    };
 
     for (count, value) in [(1, "x+1"), (2, "x+2")] {
         assert!(core.component_event(
@@ -221,17 +258,72 @@ fn equation_field_keeps_its_mount_during_updates_and_returns_after_the_object() 
             input,
             "input remounted on the same formula"
         );
-        assert_eq!(
-            document.source.snapshot().unwrap().rope.to_string(),
-            format!("等式 ${value}$ 保留"),
-        );
+        assert_eq!(body(), original);
+        assert_eq!(history(), (0, 0));
     }
-    assert!(core.component_event(
-        input,
-        EventKind::KeyPress,
-        &EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]),
-    ));
+    key(&mut core, input, "Escape");
     controls.settle(&mut core);
     assert!(!controls.labels.values().any(|name| name == LABEL));
     assert_eq!(session.state().selection().head(), equation + 1);
+    assert_eq!(body(), original);
+    assert_eq!(history(), (0, 0));
+
+    document.gate.open_equation_at(equation).unwrap();
+    controls.settle(&mut core);
+    let input = controls.id(LABEL);
+    let done = controls.id("完成公式编辑");
+    core.set_states(input, focused);
+    controls.settle(&mut core);
+    assert!(core.component_event(
+        input,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: "cancel after tab".into(),
+            count: 1
+        },
+    ));
+    core.set_states(done, focused);
+    core.set_states(input, 0);
+    controls.settle(&mut core);
+    assert_eq!(controls.id(LABEL), input);
+    core.set_states(controls.first_input.expect("editor input"), focused);
+    core.set_states(done, 0);
+    controls.settle(&mut core);
+    assert!(!controls.labels.values().any(|name| name == LABEL));
+    assert_eq!(body(), original);
+    assert_eq!(history(), (0, 0));
+
+    for complete_with_key in [false, true] {
+        document.gate.open_equation_at(equation).unwrap();
+        controls.settle(&mut core);
+        let input = controls.id(LABEL);
+        assert!(core.component_event(
+            input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "s₀".into(),
+                count: 1
+            },
+        ));
+        controls.settle(&mut core);
+        assert_eq!(body(), original);
+        if complete_with_key {
+            key(&mut core, input, "Enter");
+        } else {
+            assert!(core.component_event(
+                controls.id("完成公式编辑"),
+                EventKind::Press,
+                &EventPayload::None,
+            ));
+        }
+        controls.settle(&mut core);
+        assert!(!controls.labels.values().any(|name| name == LABEL));
+        assert_eq!(body(), "等式 $s₀$ 保留");
+        assert_eq!(history(), (1, 0));
+        assert_eq!(session.state().selection().head(), equation + 1);
+        document.gate.shell_history(true).unwrap();
+        controls.settle(&mut core);
+        assert_eq!(body(), original);
+        assert_eq!(history(), (0, 1));
+    }
 }

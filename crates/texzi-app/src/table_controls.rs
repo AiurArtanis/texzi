@@ -277,7 +277,12 @@ pub(crate) fn action_at_table(
     Ok(tr)
 }
 
-fn cell_in_table(table: &Node, position: usize, row: usize, col: usize) -> Option<usize> {
+pub(crate) fn cell_in_table(
+    table: &Node,
+    position: usize,
+    row: usize,
+    col: usize,
+) -> Option<usize> {
     let cells = table.maybe_child(row)?;
     (col < cells.child_count()).then(|| {
         position

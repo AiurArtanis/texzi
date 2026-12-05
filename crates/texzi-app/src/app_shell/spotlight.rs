@@ -299,13 +299,8 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
     let result_count = signal(None);
     let query_focused = signal(false);
     let active_history: Signal<Option<String>> = signal(None);
-    let native_window = s.window.clone();
-    let height = computed(move || {
-        native_window.state().map_or_else(
-            || nsh_core::element::window().height.0,
-            |state| state.content_bounds.size.height.0,
-        )
-    });
+    let window_shell = s.clone();
+    let height = computed(move || window_shell.content_height());
     let short = computed(move || spotlight && height.get() < 330.0);
     let list_limit = move || {
         if spotlight {

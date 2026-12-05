@@ -1034,6 +1034,74 @@ pub(super) fn can_keep_drafts(shell: &Shell) -> bool {
     enabled(shell) && shell.session.borrow().is_some()
 }
 
+pub(super) async fn retain_closed_tab(shell: &Shell, doc: &Rc<Document>) -> io::Result<()> {
+    let session = shell
+        .session
+        .borrow()
+        .clone()
+        .filter(|_| enabled(shell))
+        .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
+    let (signature, mut bodies) = collect(shell, true);
+    let mut record = signature.0;
+    let id = doc.id;
+    let matches_doc = |revision| {
+        doc.source.dirty_revision() == Some(revision)
+            && shell
+                .docs
+                .with(|docs| docs.iter().any(|current| Rc::ptr_eq(current, doc)))
+    };
+    let revision = signature
+        .1
+        .into_iter()
+        .find(|(entry, _)| *entry == id)
+        .map(|(_, revision)| revision)
+        .filter(|revision| matches_doc(*revision))
+        .ok_or_else(|| io::Error::other("此标签没有可保留的恢复草稿"))?;
+    let tab_index = record
+        .tabs
+        .iter()
+        .position(|tab| tab.id == id)
+        .ok_or_else(|| io::Error::other("此标签已关闭"))?;
+    let capture_index = bodies
+        .iter()
+        .position(|(entry, _)| *entry == id)
+        .ok_or_else(|| io::Error::other("无法捕获此标签的修改"))?;
+    let capture = bodies.swap_remove(capture_index).1;
+    let mut retained = record.tabs.remove(tab_index);
+    let original_path = doc.path.get();
+    if record.active == id {
+        record.active = shell.docs.with(|docs| {
+            docs.iter()
+                .rev()
+                .find(|current| current.id != id)
+                .map_or(0, |current| current.id)
+        });
+    }
+    if record.split.as_ref().is_some_and(|split| split.id == id) {
+        record.split = None;
+    }
+    let disk = session.disk.clone();
+    let sequence = session.sequence.get() + 1;
+    session.sequence.set(sequence);
+    session.closing_with_drafts.set(true);
+    let result = blocking(move || {
+        retained.draft = Some(capture.materialize());
+        record.tabs.push(retained.clone());
+        write_snapshot(&disk, sequence, record, bodies, true)?;
+        Ok::<_, io::Error>(retained)
+    })
+    .await;
+    session.closing_with_drafts.set(false);
+    session.writing.set(false);
+    *session.last.borrow_mut() = None;
+    let retained = result.map_err(io::Error::other)??;
+    if !matches_doc(revision) || doc.path.get() != original_path {
+        return Err(io::Error::other("草稿写入时文档已变化，请重新操作"));
+    }
+    session.retained.borrow_mut().push(retained);
+    Ok(())
+}
+
 pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
     let session = shell
         .session
@@ -1385,6 +1453,10 @@ pub(super) fn apply_scroll(doc: &Document, rich: bool) {
         doc.retained_scroll.set(None);
     }
 }
+
+#[cfg(test)]
+#[path = "session_recovery/closed_tab_tests.rs"]
+mod closed_tab_tests;
 
 #[cfg(test)]
 #[path = "recovery_save_copy_tests.rs"]

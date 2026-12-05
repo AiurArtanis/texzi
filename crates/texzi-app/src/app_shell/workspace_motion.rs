@@ -269,22 +269,161 @@ pub(super) fn page_zoom(shell: &Rc<Shell>, command: Zoom) -> bool {
     true
 }
 
+#[path = "file_drop_plan.rs"]
+mod file_drop_plan;
+pub(super) use file_drop_plan::{Outcome as DropOutcome, Plan as DropPlan};
+
+pub(super) fn drop_blocker(shell: &Shell) -> Option<&'static str> {
+    if shell.modal.get() {
+        Some("请先完成或关闭当前对话框，再拖入文件。")
+    } else if shell.handoff_pending.get() {
+        Some("请等待当前窗口操作完成，再拖入文件。")
+    } else if shell.panel_composing() || shell.current().is_some_and(|doc| doc.gate.busy()) {
+        Some("请先完成或取消中文组合，再拖入文件。")
+    } else {
+        None
+    }
+}
+
+pub(super) fn bind_drop_admission(shell: &Rc<Shell>) -> impl Fn(&Bounds<Points>) + use<> {
+    let anchor = shell.draft_dialog_host;
+    let updated = stored(None::<nsh_core::NodeId>);
+    let available = Arc::new(AtomicBool::new(false));
+    let gate = available.clone();
+    let cache = shell.library_drop.probe.clone();
+    let probe: nsh_platform_windows::FileDropPolicy = Arc::new(move |uris| cache.begin(uris));
+    let shell = Rc::downgrade(shell);
+    effect(move || {
+        let Some(shell) = shell.upgrade() else {
+            gate.store(false, Ordering::Release);
+            return;
+        };
+        // Native surface hit-testing owns modal windows. The shared flag
+        // carries the app's other live input/hand-off gates.
+        let open = !shell.handoff_pending.get()
+            && !shell.panel_composing()
+            && !shell.current().is_some_and(|doc| doc.gate.busy());
+        gate.store(open, Ordering::Release);
+    });
+    move |_: &Bounds<Points>| {
+        let Some(node) = anchor.node() else { return };
+        if updated.replace(Some(node)) == Some(node) {
+            return;
+        }
+        let available = available.clone();
+        let probe = probe.clone();
+        spawn(async move {
+            let registered = run_on_main_thread(move || {
+                nsh_platform_windows::set_file_drop_admission(node, available, probe)
+            })
+            .await;
+            if anchor.node() == Some(node) && !matches!(registered, Ok(true)) {
+                updated.replace(None);
+            }
+        });
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum DropTarget {
     Library,
     Directory(PathBuf),
 }
 
+#[derive(Default)]
+struct DropProbe {
+    current: std::sync::Mutex<Option<DropProbeResult>>,
+}
+
+struct DropProbeResult {
+    id: Arc<()>,
+    uris: Arc<[String]>,
+    offer: Option<file_drop_plan::Offer>,
+}
+
+impl DropProbe {
+    fn begin(self: &Arc<Self>, uris: Vec<String>) -> nsh_platform_windows::FileDropInspection {
+        let id = Arc::new(());
+        let uris: Arc<[String]> = uris.into();
+        if let Ok(mut current) = self.current.lock() {
+            current.replace(DropProbeResult {
+                id: id.clone(),
+                uris: uris.clone(),
+                offer: None,
+            });
+        }
+        let probe = self.clone();
+        Box::new(move || {
+            let offer = DropPlan::inspect(&uris).offer();
+            let allowed = offer.allowed;
+            if let Ok(mut current) = probe.current.lock()
+                && let Some(current) = current
+                    .as_mut()
+                    .filter(|current| Arc::ptr_eq(&current.id, &id))
+            {
+                current.offer = Some(offer);
+            }
+            allowed
+        })
+    }
+
+    fn offer(&self, uris: &[String]) -> Option<file_drop_plan::Offer> {
+        let current = self.current.try_lock().ok()?;
+        current
+            .as_ref()
+            .filter(|current| current.uris.as_ref() == uris)?
+            .offer
+            .clone()
+    }
+}
+
+const DROP_CHECK_REFRESH: std::time::Duration = std::time::Duration::from_millis(32);
+
+fn refresh_drop_offer(shell: &Rc<Shell>, ticket: u64) {
+    if shell.library_drop.update.get() != ticket {
+        return;
+    }
+    let Some(DropStatus::Over {
+        target,
+        uris,
+        offer: None,
+    }) = shell.library_drop.status.get_untracked()
+    else {
+        return;
+    };
+    if let Some(offer) = shell.library_drop.probe.offer(&uris) {
+        shell.library_drop.set(Some(DropStatus::Over {
+            target,
+            uris,
+            offer: Some(offer),
+        }));
+    } else {
+        let weak = Rc::downgrade(shell);
+        set_timeout(DROP_CHECK_REFRESH, move || {
+            if let Some(shell) = weak.upgrade() {
+                refresh_drop_offer(&shell, ticket);
+            }
+        });
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DropStatus {
-    Over { target: DropTarget, allowed: bool },
-    Complete,
-    Failed,
+    Over {
+        target: DropTarget,
+        uris: Arc<[String]>,
+        offer: Option<file_drop_plan::Offer>,
+    },
+    Result {
+        label: String,
+        color: &'static str,
+    },
 }
 
 pub(super) struct LibraryDrop {
     status: Signal<Option<DropStatus>>,
     update: Stored<u64>,
+    probe: Arc<DropProbe>,
 }
 
 impl LibraryDrop {
@@ -292,6 +431,7 @@ impl LibraryDrop {
         Self {
             status: signal(None),
             update: stored(0),
+            probe: Arc::new(DropProbe::default()),
         }
     }
 
@@ -302,25 +442,22 @@ impl LibraryDrop {
         update
     }
 
-    fn shows(&self, target: &DropTarget, allowed: bool) -> bool {
+    fn shows(&self, target: &DropTarget, allowed: bool, blocked: bool) -> bool {
         self.status.with(|status| match status {
             Some(DropStatus::Over {
                 target: current,
-                allowed: valid,
-            }) => *valid == allowed && (target == current || matches!(target, DropTarget::Library)),
+                offer,
+                ..
+            }) if target == current || matches!(target, DropTarget::Library) => {
+                if blocked {
+                    !allowed
+                } else {
+                    offer.as_ref().is_some_and(|offer| offer.allowed == allowed)
+                }
+            }
             _ => false,
         })
     }
-}
-
-fn local_uri(uri: &str) -> bool {
-    url::Url::parse(uri).is_ok_and(|url| {
-        url.scheme() == "file"
-            && url
-                .host_str()
-                .is_none_or(|host| host.eq_ignore_ascii_case("localhost"))
-            && url.to_file_path().is_ok()
-    })
 }
 
 pub(super) fn drop_zone(shell: Rc<Shell>, target: DropTarget, element: View) -> View {
@@ -334,16 +471,14 @@ pub(super) fn drop_zone(shell: Rc<Shell>, target: DropTarget, element: View) -> 
     let drop = shell.clone();
     element
         .on_file_drag_enter(move |event: &FileDragEvent| {
-            let allowed = !event.uris.is_empty()
-                && event.uris.iter().all(|uri| local_uri(uri))
-                && !enter.modal.get()
-                && !enter.handoff_pending.get()
-                && !enter.panel_composing()
-                && !enter.current().is_some_and(|doc| doc.gate.busy());
-            enter.library_drop.set(Some(DropStatus::Over {
+            let uris: Arc<[String]> = event.uris.clone().into();
+            let offer = enter.library_drop.probe.offer(&uris);
+            let ticket = enter.library_drop.set(Some(DropStatus::Over {
                 target: entering.clone(),
-                allowed,
+                uris,
+                offer,
             }));
+            refresh_drop_offer(&enter, ticket);
         })
         .on_file_drag_leave(move || {
             if leave.library_drop.status.with_untracked(|status| {
@@ -353,12 +488,10 @@ pub(super) fn drop_zone(shell: Rc<Shell>, target: DropTarget, element: View) -> 
             }
         })
         .on_file_drop(move |event: &FileDropEvent| {
-            let success = drop.open_dropped(&event.uris);
-            let update = drop.library_drop.set(Some(if success {
-                DropStatus::Complete
-            } else {
-                DropStatus::Failed
-            }));
+            let (label, color) = drop.open_dropped(&event.uris).summary();
+            let update = drop
+                .library_drop
+                .set(Some(DropStatus::Result { label, color }));
             let drop = Rc::downgrade(&drop);
             set_timeout(
                 std::time::Duration::from_millis(DROP_FEEDBACK_MILLIS),
@@ -372,11 +505,19 @@ pub(super) fn drop_zone(shell: Rc<Shell>, target: DropTarget, element: View) -> 
             );
         })
         .child(when(
-            move || valid.library_drop.shows(&painted, true),
+            move || {
+                valid
+                    .library_drop
+                    .shows(&painted, true, drop_blocker(&valid).is_some())
+            },
             || feedback_border("iris"),
         ))
         .child(when(
-            move || invalid.library_drop.shows(&target, false),
+            move || {
+                invalid
+                    .library_drop
+                    .shows(&target, false, drop_blocker(&invalid).is_some())
+            },
             || feedback_border("error-fg"),
         ))
 }
@@ -399,10 +540,24 @@ pub(super) fn drop_feedback(shell: Rc<Shell>) -> impl IntoElement {
     dynamic(move || {
         let status = shell.library_drop.status.get()?;
         let (label, color_token) = match status {
-            DropStatus::Over { allowed: true, .. } => ("释放以打开文件或文件夹", "ink-1"),
-            DropStatus::Over { allowed: false, .. } => ("当前无法打开拖入的项目", "error-fg"),
-            DropStatus::Complete => ("已打开拖入项目", "success-fg"),
-            DropStatus::Failed => ("部分拖入项未打开", "error-fg"),
+            DropStatus::Over { target, offer, .. } => {
+                if let Some(reason) = drop_blocker(&shell) {
+                    (reason.to_owned(), "error-fg")
+                } else if let Some(offer) = offer {
+                    if offer.allowed {
+                        let mut label = offer.hint;
+                        if matches!(target, DropTarget::Directory(_)) {
+                            label.push_str("，保持原文件位置");
+                        }
+                        (label, "ink-1")
+                    } else {
+                        (offer.hint, "error-fg")
+                    }
+                } else {
+                    ("正在检查拖入项目…".into(), "ink-2")
+                }
+            }
+            DropStatus::Result { label, color } => (label, color),
         };
         Some(
             local_glass_surface(px(7.0))
@@ -417,7 +572,7 @@ pub(super) fn drop_feedback(shell: Rc<Shell>) -> impl IntoElement {
                 .child(
                     text(label)
                         .accessible(true)
-                        .number_of_lines(1)
+                        .number_of_lines(2)
                         .text_overflow(EllipsizeMode::Tail)
                         .text_size(px(font_size("meta")))
                         .text_color(move || color(color_token)),
@@ -460,11 +615,10 @@ mod tests {
 
     #[test]
     fn drop_advertisement_does_not_accept_nonlocal_scheme_or_remote_share() {
-        assert!(local_uri(
-            "file:///D:/%E6%96%87%E6%A1%A3%20%E6%B5%8B%E8%AF%95.md"
-        ));
-        assert!(!local_uri("file://files.example/test.md"));
-        assert!(!local_uri("https://example.test/test.md"));
+        use file_drop_plan::local_path;
+        assert!(local_path("file:///D:/%E6%96%87%E6%A1%A3%20%E6%B5%8B%E8%AF%95.md").is_some());
+        assert!(local_path("file://files.example/test.md").is_none());
+        assert!(local_path("https://example.test/test.md").is_none());
     }
 
     const RTL: &str = "שלום עולם טקסט ארוך לקריאה בשורות עם עטיפה חזותית ";

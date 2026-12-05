@@ -692,6 +692,12 @@ fn frame() -> Hsla {
     current_color("paper-subtle")
 }
 
+enum CloseHistory {
+    Remember,
+    SavedCopy(PathBuf),
+    Forget,
+}
+
 fn secondary_foreground() -> Hsla {
     current_color("muted-readable")
 }
@@ -813,9 +819,7 @@ impl Shell {
     }
 
     fn activate_primary(&self, id: u64) {
-        if window_metrics::sidebar_is_drawer(self.content_width()) {
-            self.drawer().set(false);
-        }
+        self.close_navigation_drawer();
         self.leave_editor_document(Some(id));
         if let Some(previous) = self.primary().filter(|previous| previous.id != id) {
             session_recovery::keep_scroll(&previous);
@@ -855,9 +859,7 @@ impl Shell {
         if let Some(previous) = self.current().filter(|previous| previous.id != target) {
             session_recovery::keep_scroll(&previous);
         }
-        if window_metrics::sidebar_is_drawer(self.content_width()) {
-            self.drawer().set(false);
-        }
+        self.close_navigation_drawer();
         pair.suspended = false;
         pair.second_active = second;
         self.shelf_pair.set(Some(pair));
@@ -1362,9 +1364,19 @@ impl Shell {
         self.add(self.owner.run(|| NativeView::new_file(format, eol)), None);
     }
     fn content_width(&self) -> f32 {
-        self.window
-            .state()
-            .map_or(880.0, |state| state.content_bounds.size.width.0)
+        window_metrics::responsive_client_width().unwrap_or_else(|| {
+            self.window
+                .state()
+                .map_or(880.0, |state| state.content_bounds.size.width.0)
+        })
+    }
+
+    fn content_height(&self) -> f32 {
+        window_metrics::responsive_client_height().unwrap_or_else(|| {
+            self.window
+                .state()
+                .map_or(600.0, |state| state.content_bounds.size.height.0)
+        })
     }
 
     fn title_room(&self) -> f32 {
@@ -1436,6 +1448,13 @@ impl Shell {
 
     fn navigation_drawer_open(&self) -> bool {
         window_metrics::sidebar_is_drawer(self.content_width()) && self.drawer().get()
+    }
+
+    fn close_navigation_drawer(&self) {
+        if self.navigation_drawer_open() {
+            workspace_motion::library_transition();
+            self.drawer().set(false);
+        }
     }
 
     fn toggle_files(self: &Rc<Self>) {
@@ -1661,7 +1680,6 @@ impl Shell {
         });
     }
 
-    #[cfg(not(test))]
     fn check_open_file_locations(self: &Rc<Self>) {
         if self.checking_file_locations.get()
             || self.handoff_pending.get()
@@ -1949,8 +1967,8 @@ impl Shell {
         };
         if let Err(error) = self.open_canonical_file(path) {
             self.explain("读取失败", &error);
-        } else if window_metrics::sidebar_is_drawer(self.content_width()) {
-            self.drawer().set(false);
+        } else {
+            self.close_navigation_drawer();
         }
     }
 
@@ -1974,7 +1992,7 @@ impl Shell {
                     .find(|doc| {
                         tracked
                             .get(&doc.id)
-                            .is_some_and(|entry| entry.pinned.same_file(&destination))
+                            .is_some_and(|entry| entry.pinned.same_directory_entry(&destination))
                     })
                     .cloned()
             })
@@ -2178,58 +2196,21 @@ impl Shell {
         Ok(())
     }
 
-    fn open_dropped(self: &Rc<Self>, uris: &[String]) -> bool {
-        if self.modal.get() || self.handoff_pending.get() {
-            return false;
-        }
-        if self.panel_composing() || self.current().is_some_and(|doc| doc.gate.busy()) {
-            self.notice
-                .set("请先完成或取消中文组合，再拖入文件。".into());
-            return false;
-        }
-        let mut folders = Vec::new();
-        let mut failures = Vec::new();
-        for uri in uris {
-            let path = url::Url::parse(uri)
-                .ok()
-                .filter(|url| {
-                    url.scheme() == "file"
-                        && url
-                            .host_str()
-                            .is_none_or(|host| host.eq_ignore_ascii_case("localhost"))
-                })
-                .and_then(|url| url.to_file_path().ok());
-            let Some(path) = path else {
-                failures.push(format!("{uri}：仅支持本地文件和文件夹"));
-                continue;
-            };
-            let result = path.canonicalize().and_then(|canonical| {
-                let entry = canonical.metadata()?;
-                Ok((canonical, entry))
-            });
-            match result {
-                Ok((_, entry)) if entry.is_dir() => match resolve_workspace_root(&path) {
-                    Ok(root) => folders.push(root),
-                    Err(error) => failures.push(error.to_string()),
-                },
-                Ok((canonical, entry)) if entry.is_file() => {
-                    if let Err(error) = self.open_canonical_file(canonical) {
-                        failures.push(format!("{}：{error}", path.display()));
-                    }
-                }
-                Ok(_) => failures.push(format!("{}：不是普通文件或文件夹", path.display())),
-                Err(error) => failures.push(format!("{}：{error}", path.display())),
+    fn open_dropped(self: &Rc<Self>, uris: &[String]) -> workspace_motion::DropOutcome {
+        if let Some(reason) = workspace_motion::drop_blocker(self) {
+            if self.panel_composing() || self.current().is_some_and(|doc| doc.gate.busy()) {
+                self.notice.set(reason.into());
             }
+            return workspace_motion::DropOutcome::refused(reason);
         }
-        match folders.len() {
-            0 => {}
-            1 => self.show_folder(folders.pop().unwrap()),
-            _ => failures.push("一个窗口一次只能打开一个文件夹，已保留原文件树。".into()),
+        let outcome = workspace_motion::DropPlan::inspect(uris).open(
+            |path| self.open_canonical_file(path),
+            |root| self.show_folder(root),
+        );
+        if !outcome.failures.is_empty() {
+            self.explain("部分拖入项未打开", &outcome.failures.join("\n"));
         }
-        if !failures.is_empty() {
-            self.explain("部分拖入项未打开", &failures.join("\n"));
-        }
-        !uris.is_empty() && failures.is_empty()
+        outcome
     }
 
     fn pick(self: &Rc<Self>, folder: bool) {
@@ -2664,37 +2645,7 @@ impl Shell {
                 self.confirm_recovered_close(doc);
                 return;
             }
-            let s = self.clone();
-            await_shell_modal(
-                &self.owner,
-                self.modal.clone(),
-                || {
-                    nsh_base::alert_dialog()
-                        .title("关闭未保存标签")
-                        .description(format!(
-                            "{} 尚未保存。可以继续编辑，或明确放弃内容。",
-                            doc.name()
-                        ))
-                        .cancel("cancel", "继续编辑")
-                        .destructive("discard", "放弃并关闭")
-                        .close_on_escape(true)
-                        .show()
-                },
-                move |result| {
-                    let mut closed = false;
-                    if result.is_ok_and(|r| r.action.as_deref() == Some("discard")) {
-                        match session_recovery::remove_closed_tab(&s, id) {
-                            Ok(()) => {
-                                s.remove(id);
-                                closed = true;
-                            }
-                            Err(error) => s.explain("无法更新恢复记录", &error.to_string()),
-                        }
-                    }
-                    s.restore_editor_focus();
-                    tab_actions::close_finished(&s, target, closed);
-                },
-            );
+            self.confirm_unsaved_tab_close(doc);
         } else {
             self.remove(id);
             session_recovery::checkpoint(self, true);
@@ -2770,9 +2721,10 @@ impl Shell {
     }
 
     fn remove(&self, id: u64) {
-        self.remove_with_reopen(id, None);
+        self.remove_tab(id, CloseHistory::Remember);
     }
-    fn remove_with_reopen(&self, id: u64, reopen: Option<ClosedTab>) {
+    fn remove_tab(&self, id: u64, history: CloseHistory) {
+        let remember_location = matches!(history, CloseHistory::Remember);
         if self
             .recovery_split
             .borrow()
@@ -2794,21 +2746,27 @@ impl Shell {
                 if let Some(large) = &doc.large {
                     large.close();
                 }
-                let reopen = reopen.or_else(|| {
-                    if doc.large.is_some()
-                        || (doc.source.disk_len() >= LARGE_BYTES
-                            && !doc.source.is_dirty().unwrap_or(true))
-                    {
-                        doc.path.get().map(ClosedTab::File)
-                    } else {
-                        None
+                let reopen = match history {
+                    CloseHistory::Remember => {
+                        let reopen_from_disk = doc.large.is_some()
+                            || (doc.source.disk_len() >= LARGE_BYTES
+                                && !doc.source.is_dirty().unwrap_or(true));
+                        Some(match doc.path.get().filter(|_| reopen_from_disk) {
+                            Some(path) => ClosedTab::File(path),
+                            None => ClosedTab::Document(doc),
+                        })
                     }
-                });
-                self.closed
-                    .borrow_mut()
-                    .push(reopen.unwrap_or(ClosedTab::Document(doc)));
+                    CloseHistory::SavedCopy(path) => Some(ClosedTab::File(path)),
+                    CloseHistory::Forget => None,
+                };
+                if let Some(tab) = reopen {
+                    self.closed.borrow_mut().push(tab);
+                }
             }
         });
+        if !remember_location {
+            self.tracked_file_locations.borrow_mut().remove(&id);
+        }
         if self.active.get() == id {
             self.active
                 .set(self.docs.with(|ds| ds.last().map_or(0, |d| d.id)));
@@ -3136,7 +3094,7 @@ impl Shell {
         } else if self.toolbox_visible() {
             self.dismiss_toolbox();
         } else if self.navigation_drawer_open() {
-            self.drawer().set(false);
+            self.close_navigation_drawer();
             self.restore_editor_focus();
         } else if !self.dismiss_quiet_writing() {
             let stamp = self.zen.get().then(|| self.zen_stamp()).flatten();
@@ -4961,8 +4919,8 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
     let outline = s.clone();
     let outline_selected = s.panel;
     let settings = s.clone();
-    let activity_window = s.window.clone();
-    let outline_window = s.window.clone();
+    let activity_window = s.clone();
+    let outline_window = s.clone();
     let settings_selected = s.settings_tab;
     view()
         .element_ref(&s.goto_line.chrome_focus())
@@ -5015,9 +4973,7 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
         .child(when(
             move || {
                 let required = metric("title") + metric("status") + 5.0 * metric("rail") + 7.0;
-                outline_window
-                    .state()
-                    .is_none_or(|state| state.content_bounds.size.height.0 >= required)
+                outline_window.content_height() >= required
             },
             move || {
                 let outline = outline.clone();
@@ -5035,9 +4991,7 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
         .child(when(
             move || {
                 let required = metric("title") + metric("status") + 4.0 * metric("rail") + 7.0;
-                activity_window
-                    .state()
-                    .is_none_or(|state| state.content_bounds.size.height.0 >= required)
+                activity_window.content_height() >= required
             },
             move || {
                 let settings = settings.clone();
@@ -5263,7 +5217,7 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                                 } else if toolbox {
                                     close.dismiss_toolbox();
                                 } else {
-                                    close.drawer().set(false);
+                                    close.close_navigation_drawer();
                                     close.restore_editor_focus();
                                 }
                             })
@@ -5546,19 +5500,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                         })
                     }
                 }))
-                .child(
-                    view()
-                        .min_w(px(0.0))
-                        .flex_shrink(1.0)
-                        .overflow_hidden()
-                        .child(
-                            text(move || tab_name.name())
-                                .text_size(px(font_size("label")))
-                                .whitespace_nowrap()
-                                .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Middle),
-                        ),
-                )
+                .child(tab_actions::document_tab_title(s.clone(), tab_name))
                 .child(when(
                     move || save_status::is_dirty(&tab_document),
                     || {
@@ -5610,23 +5552,10 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
         .flex_shrink_0()
         .items_center()
         .flex_row()
-        .child(
-            scroll()
-                .element_ref(&s.tab_drag.strip)
-                .horizontal()
-                .scrollbar(false)
-                .flex_1()
-                .min_w(px(0.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .h(px(metric("tabTrack")))
-                        .gap(px(4.0))
-                        .pl(px(metric("splitGap")))
-                        .child(workbench_tabs(s, false)),
-                ),
-        )
+        .child(tab_actions::modern_tab_strip(
+            s.tab_drag.strip,
+            workbench_tabs(s, false),
+        ))
         .child(
             icon_button(ADD_ICON, "新建标签", 32.0, 16.0)
                 .ml(px(4.0))
@@ -5819,6 +5748,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .text_color(|| color("ink-1"))
         .text_size(px(font_size("bodyUI")))
         .style_when(move || zen.get(), |style| style.bg(|| color("paper")))
+        .on_layout(workspace_motion::bind_drop_admission(&s))
         .on_file_drop(move |event: &FileDropEvent| {
             drop_shell.open_dropped(&event.uris);
         })

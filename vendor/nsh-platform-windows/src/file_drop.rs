@@ -6,6 +6,11 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 use nsh_core::{EventKind, EventPayload, NodeId, ROOT_ID};
@@ -36,6 +41,96 @@ use crate::{app_window, input, surface::Surface, view::NshView};
 pub(crate) struct State {
     enabled: RefCell<BTreeSet<NodeId>>,
     windows: RefCell<BTreeMap<NodeId, Registration>>,
+    admissions: RefCell<BTreeMap<NodeId, Admission>>,
+}
+
+/// Background work that decides whether the offered paths can be opened.
+pub type FileDropInspection = Box<dyn FnOnce() -> bool + Send>;
+/// Starts an offer on the main thread. This function only queues state; the
+/// returned inspection runs off the OLE thread and can check the filesystem.
+pub type FileDropPolicy = Arc<dyn Fn(Vec<String>) -> FileDropInspection + Send + Sync>;
+
+#[derive(Clone)]
+struct Admission {
+    anchor: NodeId,
+    enabled: Arc<AtomicBool>,
+    begin: FileDropPolicy,
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+fn enqueue_inspection(work: Work) {
+    static WORKERS: OnceLock<Option<mpsc::SyncSender<Work>>> = OnceLock::new();
+    let workers = WORKERS.get_or_init(|| {
+        let (sender, receiver) = mpsc::sync_channel::<Work>(8);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let mut started = false;
+        // Bound competing offers even if one selected volume is momentarily slow.
+        for index in 0..2 {
+            let receiver = receiver.clone();
+            started |= std::thread::Builder::new()
+                .name(format!("nsh-drop-inspect-{index}"))
+                .spawn(move || {
+                    loop {
+                        let next = match receiver.lock() {
+                            Ok(receiver) => receiver.recv(),
+                            Err(_) => return,
+                        };
+                        match next {
+                            Ok(work) => work(),
+                            Err(_) => return,
+                        }
+                    }
+                })
+                .is_ok();
+        }
+        started.then_some(sender)
+    });
+    if let Some(workers) = workers {
+        let _ = workers.try_send(work);
+    }
+}
+
+/// Sets a declared window's local-file admission on the main thread.
+/// DragOver reads a cached decision and the app's current availability.
+/// Without this optional policy the generic NSH file-drop behavior is unchanged.
+pub fn set_file_drop_admission(
+    anchor: NodeId,
+    enabled: Arc<AtomicBool>,
+    begin: FileDropPolicy,
+) -> bool {
+    let Some(surface) = crate::surface::task_surface() else {
+        return false;
+    };
+    register_admission(&surface, anchor, enabled, begin)
+}
+
+fn register_admission(
+    surface: &Surface,
+    anchor: NodeId,
+    enabled: Arc<AtomicBool>,
+    begin: FileDropPolicy,
+) -> bool {
+    let Some(view) = surface.view(anchor).filter(NshView::attached) else {
+        return false;
+    };
+    let owner = app_window::window_of(surface, &view);
+    let admission = Admission {
+        anchor,
+        enabled,
+        begin,
+    };
+    surface
+        .file_drop
+        .admissions
+        .borrow_mut()
+        .insert(owner, admission.clone());
+    if let Some(window) = surface.file_drop.windows.borrow().get(&owner)
+        && window.drag.offered.get()
+    {
+        window.drag.inspect(&admission);
+    }
+    true
 }
 
 struct Registration {
@@ -51,11 +146,25 @@ struct Drag {
     target: RefCell<Option<NshView>>,
     offered: Cell<bool>,
     uris: RefCell<Vec<String>>,
+    payload_admitted: RefCell<Option<Arc<AtomicBool>>>,
 }
 
 impl Drag {
+    fn inspect(&self, policy: &Admission) {
+        let verdict = Arc::new(AtomicBool::new(false));
+        let pending = Arc::downgrade(&verdict);
+        let work = (policy.begin)(self.uris.borrow().clone());
+        self.payload_admitted.replace(Some(verdict));
+        enqueue_inspection(Box::new(move || {
+            if let Some(pending) = pending.upgrade() {
+                pending.store(work(), Ordering::Release);
+            }
+        }));
+    }
+
     fn clear(&self, surface: &Surface) {
         self.offered.set(false);
+        self.payload_admitted.borrow_mut().take();
         self.uris.borrow_mut().clear();
         set_target(surface, self, None);
     }
@@ -157,6 +266,7 @@ fn target_hwnd(surface: &Surface, owner: NodeId) -> Option<HWND> {
 }
 
 pub(crate) fn window_closing(surface: &Surface, owner: NodeId) {
+    surface.file_drop.admissions.borrow_mut().remove(&owner);
     let entry = surface.file_drop.windows.borrow_mut().remove(&owner);
     if let Some(entry) = entry {
         revoke(surface, entry);
@@ -165,6 +275,7 @@ pub(crate) fn window_closing(surface: &Surface, owner: NodeId) {
 
 pub(crate) fn reset(surface: &Surface) {
     surface.file_drop.enabled.borrow_mut().clear();
+    surface.file_drop.admissions.borrow_mut().clear();
     let registrations = std::mem::take(&mut *surface.file_drop.windows.borrow_mut());
     for entry in registrations.into_values() {
         revoke(surface, entry);
@@ -307,6 +418,38 @@ impl Destination {
             .filter(|surface| target_hwnd(surface, self.owner) == Some(self.hwnd))
     }
 
+    fn policy(&self, surface: &Surface) -> Option<Admission> {
+        surface
+            .file_drop
+            .admissions
+            .borrow()
+            .get(&self.owner)
+            .cloned()
+    }
+
+    fn offered_to_app(&self, surface: &Surface) -> bool {
+        let Some(policy) = self.policy(surface) else {
+            return true;
+        };
+        policy.enabled.load(Ordering::Acquire)
+            && surface
+                .view(policy.anchor)
+                .is_some_and(|view| view.attached())
+            && self
+                .drag
+                .payload_admitted
+                .borrow()
+                .as_ref()
+                .is_some_and(|admitted| admitted.load(Ordering::Acquire))
+    }
+
+    fn accepts_final_data(&self, surface: &Surface, uris: &[String]) -> bool {
+        !uris.is_empty()
+            && self.policy(surface).is_none_or(|_| {
+                self.offered_to_app(surface) && uris == self.drag.uris.borrow().as_slice()
+            })
+    }
+
     fn update(
         &self,
         surface: &Surface,
@@ -320,16 +463,19 @@ impl Destination {
         } else {
             None
         };
+        // Keep hover/leave notifications for a rejected payload so the
+        // workbench can explain its policy, while OLE presents no effect.
+        let admitted = next.is_some() && self.offered_to_app(surface);
         set_effect(
             effect,
-            if next.is_some() {
+            if admitted {
                 DROPEFFECT_COPY
             } else {
                 DROPEFFECT_NONE
             },
         );
         set_target(surface, &self.drag, next.clone());
-        next
+        next.filter(|_| admitted)
     }
 }
 
@@ -349,20 +495,24 @@ impl IDropTarget_Impl for Destination_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         if let Some(surface) = self.live_surface() {
+            self.drag.clear(&surface);
             // SAFETY: QueryGetData checks availability without reading files.
             let offered = data
                 .as_ref()
                 .is_some_and(|data| unsafe { data.QueryGetData(&format()) }.is_ok());
             self.drag.offered.set(offered);
-            // Eligibility stays with QueryGetData; the URLs are best effort, so
-            // a source whose CF_HDROP fails to render at entry is still
-            // accepted. CF_HDROP holds filenames only; keep them for target
-            // changes during DragOver, which receives no IDataObject.
+            // CF_HDROP holds filenames only. Keep them for target changes
+            // since DragOver receives no IDataObject.
             *self.drag.uris.borrow_mut() = if offered {
                 data.as_ref().map(files).unwrap_or_default()
             } else {
                 Vec::new()
             };
+            if let Some(policy) = self.policy(&surface)
+                && offered
+            {
+                self.drag.inspect(&policy);
+            }
             self.update(&surface, point, effect);
         } else {
             set_effect(effect, DROPEFFECT_NONE);
@@ -411,7 +561,7 @@ impl IDropTarget_Impl for Destination_Impl {
             if let Some(target) = target.filter(|target| {
                 self.live_surface().is_some()
                     && hit(&surface, self.owner, self.hwnd, point).as_ref() == Some(target)
-            }) && !uris.is_empty()
+            }) && self.accepts_final_data(&surface, &uris)
             {
                 surface.event(
                     target.id(),
@@ -442,7 +592,7 @@ mod tests {
     use windows::{
         Win32::{
             Graphics::Gdi::ClientToScreen,
-            System::Ole::{OleInitialize, OleUninitialize},
+            System::Ole::{DROPEFFECT_MOVE, OleInitialize, OleUninitialize},
             UI::{
                 Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName},
                 WindowsAndMessaging::{DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow},
@@ -606,7 +756,93 @@ mod tests {
                 }
             })
             .collect();
-        assert_eq!(drops, [(22, vec![expected])]);
+        assert_eq!(drops, [(22, vec![expected.clone()])]);
+
+        let available = Arc::new(AtomicBool::new(true));
+        let is_fixture = |uris: &[String]| uris.len() == 1 && uris[0].ends_with(".bin");
+        let local_fixture: FileDropPolicy =
+            Arc::new(move |uris| Box::new(move || is_fixture(&uris)));
+        let hover = |receiver: &IDropTarget, point, mut effect| {
+            // SAFETY: this touches only the registered synthetic receiver.
+            unsafe { receiver.DragOver(MODIFIERKEYS_FLAGS(0), point, &mut effect) }.unwrap();
+            effect
+        };
+        let wait_copy = |receiver: &IDropTarget, point, source_effects| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if hover(receiver, point, source_effects) == DROPEFFECT_COPY {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "background admission did not resolve"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        };
+
+        let (release, gate) = mpsc::sync_channel(1);
+        let gate = Arc::new(Mutex::new(gate));
+        let slow: FileDropPolicy = Arc::new(move |uris| {
+            let gate = gate.clone();
+            Box::new(move || {
+                let released = gate
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .is_ok();
+                released && is_fixture(&uris)
+            })
+        });
+        assert!(register_admission(surface, 22, available.clone(), slow));
+        assert_eq!(enter(&b, point_b), DROPEFFECT_NONE);
+        assert_eq!(hover(&b, point_b, DROPEFFECT_COPY), DROPEFFECT_NONE);
+        // The native callbacks above returned before the filesystem worker
+        // could proceed. A later DragOver consumes the same offer's result.
+        release.send(()).unwrap();
+        wait_copy(&b, point_b, DROPEFFECT_COPY);
+        available.store(false, Ordering::Release);
+        assert_eq!(hover(&b, point_b, DROPEFFECT_COPY), DROPEFFECT_NONE);
+        assert_eq!(drop_at(&b, point_b), DROPEFFECT_NONE);
+        assert!(surface.take_events().is_empty());
+
+        available.store(true, Ordering::Release);
+        let reject: FileDropPolicy = Arc::new(|_| Box::new(|| false));
+        assert!(register_admission(surface, 22, available.clone(), reject));
+        assert_eq!(enter(&b, point_b), DROPEFFECT_NONE);
+        assert_eq!(drop_at(&b, point_b), DROPEFFECT_NONE);
+        assert!(surface.take_events().is_empty());
+        assert_eq!(enter(&a, point_a), DROPEFFECT_COPY);
+        // SAFETY: cancel A without delivering a file to either window.
+        unsafe { a.DragLeave() }.unwrap();
+
+        assert!(register_admission(surface, 22, available, local_fixture));
+        let mut move_only = DROPEFFECT_MOVE;
+        // SAFETY: synchronous Ole calls address the same fixture receiver.
+        unsafe { b.DragEnter(&data, MODIFIERKEYS_FLAGS(0), point_b, &mut move_only) }.unwrap();
+        assert_eq!(move_only, DROPEFFECT_NONE);
+        assert_eq!(hover(&b, point_b, DROPEFFECT_MOVE), DROPEFFECT_NONE);
+        move_only = DROPEFFECT_MOVE;
+        unsafe { b.Drop(&data, MODIFIERKEYS_FLAGS(0), point_b, &mut move_only) }.unwrap();
+        assert_eq!(move_only, DROPEFFECT_NONE);
+        assert!(surface.take_events().is_empty());
+
+        let source_effects = DROPEFFECT(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0);
+        let mut effect = source_effects;
+        unsafe { b.DragEnter(&data, MODIFIERKEYS_FLAGS(0), point_b, &mut effect) }.unwrap();
+        wait_copy(&b, point_b, source_effects);
+        effect = source_effects;
+        unsafe { b.Drop(&data, MODIFIERKEYS_FLAGS(0), point_b, &mut effect) }.unwrap();
+        assert_eq!(effect, DROPEFFECT_COPY);
+        assert_eq!(
+            surface.take_events(),
+            [(
+                22,
+                EventKind::FileDrop,
+                EventPayload::FileDrop(vec![expected])
+            )]
+        );
+        assert_eq!(std::fs::read(&fixture.file).unwrap(), b"A\0B");
 
         let mut mount = surface.mounter.borrow_mut();
         mount.apply(surface, &MountItem::Delete { id: 22 });

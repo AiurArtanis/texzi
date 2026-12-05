@@ -210,3 +210,51 @@ fn installed_table_enter_at_last_row_reports_boundary_without_splitting_or_histo
         assert_eq!(body_audit(&source), before);
     });
 }
+
+#[test]
+fn installed_nested_table_tab_appends_a_source_row_in_one_undo() {
+    use serde_json::json;
+
+    for (id, container, intro, prefix) in [
+        ("list", "bulletList/listItem", "- Item text.\n\n", "  "),
+        ("quote", "blockquote", "> Item text.\n>\n", "> "),
+        (
+            "quote-list",
+            "blockquote/orderedList/listItem",
+            "> 1. Item text.\n>\n",
+            ">    ",
+        ),
+        (
+            "list-quote",
+            "bulletList/listItem/blockquote",
+            "- > Item text.\n  >\n",
+            "  > ",
+        ),
+    ] {
+        let start =
+            format!("{intro}{prefix}| H | V |\n{prefix}| --- | --- |\n{prefix}| left | editable |");
+        let source = format!("{start}\n\nQA-tail\n");
+        let expected = format!("{start}\n{prefix}|  |  |\n\nQA-tail\n");
+        let caret = source.find("editable").unwrap() + "editable".len();
+        let path = format!("doc/{container}/table/tableRow/tableCell/paragraph");
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(
+                &json!({
+                    "id": id,
+                    "source": source,
+                    "caretByte": caret,
+                    "steps": [{
+                        "key": "tab",
+                        "path": path,
+                        "textContent": "",
+                        "offset": 0,
+                        "ownUndo": true
+                    }],
+                    "requiresEdit": true,
+                    "final": expected,
+                }),
+                eol,
+            );
+        }
+    }
+}

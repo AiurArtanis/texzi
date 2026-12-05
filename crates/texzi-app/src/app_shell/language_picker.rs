@@ -267,16 +267,10 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
         let query = shell.language_picker.query;
         let choose = shell.clone();
         let layout = shell.clone();
-        let window = shell.window.clone();
+        let window_shell = shell.clone();
         let bottom = metric("status") + PANEL_GAP;
         let top = metric("title") + PANEL_GAP;
-        let room = computed(move || {
-            window
-                .state()
-                .map_or(600.0, |state| state.content_bounds.size.height.0)
-                - bottom
-                - top
-        });
+        let room = computed(move || window_shell.content_height() - bottom - top);
         let compact = move || {
             room.get() < HEADER_HEIGHT + FILTER_HEIGHT + PANEL_PADDING_BOTTOM + EMPTY_ROW_HEIGHT
         };

@@ -1,0 +1,205 @@
+use super::super::{ClosedTab, Document, Shell, render_shell, save_status};
+use nsh_base::editor::{EditorApi, ExternalDocument};
+use nsh_core::{
+    ApproxTextEngine, Core, EventKind, EventPayload, MountItem, Op, PayloadValue, ROOT_ID, Size,
+    element::{Environment, Root, RustCall, RustOp, ToJs},
+    keymap::{Keymap, Keystroke},
+    platform::Os,
+    prelude::*,
+};
+use std::{
+    cell::RefCell,
+    fs,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+thread_local! {
+    static MOUNTED: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+}
+
+#[component]
+fn FileLocationWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    MOUNTED.with(|mounted| mounted.replace(Some(shell.clone())));
+    render_shell(shell)
+}
+
+fn in_shell<T: 'static>(
+    core: &mut Core<ApproxTextEngine>,
+    shell: &Rc<Shell>,
+    action: impl FnOnce(&Rc<Shell>) -> T + 'static,
+) -> T {
+    let shell = shell.clone();
+    let action = RefCell::new(Some(action));
+    let destination = Rc::new(RefCell::new(None));
+    let output = destination.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            shell.owner.run(|| {
+                output.replace(Some(action.take().unwrap()(&shell)));
+            });
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .unwrap();
+    destination.take().unwrap()
+}
+
+fn pump(core: &mut Core<ApproxTextEngine>, keys: &mut Option<Arc<Keymap>>) {
+    core.run_component_tasks();
+    if let Some(batch) = core.commit() {
+        for item in batch.items {
+            if let MountItem::Keymap(keymap) = item {
+                *keys = Some(keymap);
+            }
+        }
+    }
+}
+
+fn check_locations(
+    core: &mut Core<ApproxTextEngine>,
+    shell: &Rc<Shell>,
+    keys: &mut Option<Arc<Keymap>>,
+) {
+    in_shell(core, shell, |shell| {
+        shell.check_open_file_locations();
+        assert!(shell.checking_file_locations.get());
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shell.checking_file_locations.get() {
+        pump(core, keys);
+        assert!(
+            Instant::now() < deadline,
+            "open-file watcher never finished"
+        );
+        if shell.checking_file_locations.get() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn assert_paper_mounted(doc: &Document) {
+    assert!(doc.reference.api::<EditorApi>().is_some());
+}
+
+#[test]
+fn shell_retains_open_file_identity_across_alias_close_reopen_and_move() {
+    const ORIGINAL: &str = "甲\r\n第二行\n";
+    const REPLACEMENT: &str = "另一个普通文件\r\n";
+    let folder = tempfile::tempdir().unwrap();
+    let original = folder.path().join("原稿 空格.txt");
+    let hard_link = folder.path().join("独立 硬链接.txt");
+    let renamed = folder.path().join("已改名 空格.txt");
+    let nested = folder.path().join("路径别名");
+    fs::create_dir(&nested).unwrap();
+    fs::write(&original, ORIGINAL).unwrap();
+    fs::hard_link(&original, &hard_link).unwrap();
+    let alias = nested.join("..").join(original.file_name().unwrap());
+    let opened = original.canonicalize().unwrap();
+    assert_eq!(alias.canonicalize().unwrap(), opened);
+    assert!(!save_status::same_path(&opened, &alias));
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let size = Size::new(px(1100.0), px(700.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_task_runtime(runtime.handle().clone());
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<FileLocationWorkbench>(|| ()));
+    let mut keys = None;
+    pump(&mut core, &mut keys);
+    let shell = MOUNTED.with(|mounted| mounted.take().unwrap());
+    let link_path = hard_link.canonicalize().unwrap();
+    let (doc, separate, pinned) = in_shell(&mut core, &shell, move |shell| {
+        let doc = shell.open_canonical_with_view(opened, None).unwrap();
+        let duplicate = shell.open_canonical_with_view(alias, None).unwrap();
+        assert!(Rc::ptr_eq(&doc, &duplicate));
+        let separate = shell.open_canonical_with_view(link_path, None).unwrap();
+        assert_ne!(doc.id, separate.id);
+        assert!(!Rc::ptr_eq(&doc, &separate));
+        assert!(!doc.source.is_dirty().unwrap());
+        let pinned = shell.tracked_file_locations.borrow()[&doc.id]
+            .pinned
+            .clone();
+        shell.close_tab(doc.id);
+        assert!(
+            !shell
+                .docs
+                .with(|tabs| tabs.iter().any(|tab| tab.id == doc.id))
+        );
+        assert!(
+            matches!(shell.closed.borrow().last(), Some(ClosedTab::Document(tab))
+            if Rc::ptr_eq(tab, &doc))
+        );
+        (doc, separate, pinned)
+    });
+    check_locations(&mut core, &shell, &mut keys);
+    assert!(Arc::ptr_eq(
+        &pinned,
+        &shell.tracked_file_locations.borrow()[&doc.id].pinned
+    ));
+
+    let key = Keystroke::parse_with("ctrl+shift+t", false).unwrap();
+    let binding = keys
+        .as_ref()
+        .unwrap()
+        .find(key, true, false)
+        .fired()
+        .unwrap();
+    assert!(core.component_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(PayloadValue::Number(binding as f64))
+    ));
+    let reopened = doc.clone();
+    let right = in_shell(&mut core, &shell, move |shell| {
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &reopened));
+        assert!(Arc::ptr_eq(
+            &pinned,
+            &shell.tracked_file_locations.borrow()[&reopened.id].pinned
+        ));
+        let right = shell.mount_split(&reopened, false).unwrap();
+        shell.focus_group(2);
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &right));
+        right
+    });
+    pump(&mut core, &mut keys);
+    let before = in_shell(&mut core, &shell, {
+        let doc = doc.clone();
+        let right = right.clone();
+        move |_| {
+            assert_paper_mounted(&doc);
+            assert_paper_mounted(&right);
+            doc.source.snapshot().unwrap().revision
+        }
+    });
+
+    fs::rename(&original, &renamed).unwrap();
+    fs::write(&original, REPLACEMENT).unwrap();
+    let destination = renamed.canonicalize().unwrap();
+    let hard_link_path = hard_link.canonicalize().unwrap();
+    check_locations(&mut core, &shell, &mut keys);
+    in_shell(&mut core, &shell, move |shell| {
+        assert!(Rc::ptr_eq(&shell.primary().unwrap(), &doc));
+        assert!(Rc::ptr_eq(&shell.visible_split().unwrap(), &right));
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &right));
+        for paper in [doc, right] {
+            assert_paper_mounted(&paper);
+            assert_eq!(paper.path.get().as_ref(), Some(&destination));
+            assert_eq!(paper.source.snapshot().unwrap().revision, before);
+            assert!(!paper.source.is_dirty().unwrap());
+        }
+        assert_eq!(separate.path.get().as_ref(), Some(&hard_link_path));
+    });
+    assert_eq!(fs::read(renamed).unwrap(), ORIGINAL.as_bytes());
+    assert_eq!(fs::read(hard_link).unwrap(), ORIGINAL.as_bytes());
+    assert_eq!(fs::read(original).unwrap(), REPLACEMENT.as_bytes());
+}
