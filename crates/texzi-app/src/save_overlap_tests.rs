@@ -38,6 +38,7 @@ struct EditorState {
     receipt: Option<save_status::SaveReceipt>,
     active: bool,
     rich: bool,
+    pending_mode: Option<bool>,
     rich_focused: bool,
     source_cursor: Option<String>,
     selections: Vec<(usize, usize)>,
@@ -101,6 +102,7 @@ fn SaveOverlapFixture() -> impl IntoElement {
                                 .current()
                                 .is_some_and(|active| Rc::ptr_eq(&active, doc)),
                             rich: doc.displayed_rich(),
+                            pending_mode: doc.pending_mode.get(),
                             rich_focused: doc.displayed_rich() && doc.gate.session().is_focused(),
                             source_cursor: doc.source.cursor_status(),
                             selections: doc
@@ -505,7 +507,10 @@ fn save_as_updates_same_document_views_after_inflight_composition() {
     loop {
         harness.display_frame(&mut core);
         let after = harness.samples(&mut core, &probe);
-        if after.iter().all(|view| !view.rich) {
+        if after
+            .iter()
+            .all(|view| !view.rich && view.pending_mode.is_none())
+        {
             for (view, before) in after.iter().zip(&before) {
                 assert_eq!(view.path.as_deref(), Some(copy.as_path()));
                 assert_eq!(

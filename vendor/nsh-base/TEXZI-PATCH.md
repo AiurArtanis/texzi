@@ -63,6 +63,8 @@ keep their own routing. The texzi Core regression is
 
 The workbench opts in to first-item focus when a controlled application menu opens. Its optional popup decoration sits behind the scrollable items for both levels, so the surrounding shadow stays visible while the item list remains clipped and usable at the window edges.
 
+Menu items expose a named accessibility action that selects the addressed item through the same open and disabled checks as pointer activation. Rich-editor atoms can provide separate display text while preserving the original text for the document model and clipboard. Texzi's formula atom uses this to display supported TeX symbols through NSH's existing Unicode conversion.
+
 The source editor can separately color Markdown quote and emphasis tokens from the built-in grammar. The code block view retains its existing bold and italic styles.
 
 Texzi's rich fence input rule accepts single ASCII language identifiers such as `c++`, `c#` and `objective-c`. Inside a top-level bullet list with a single paragraph in a single item, typing the complete checkbox and its space can promote that bullet to a task. Both rules originated in Texzi's Quiet input experiment. The application verifies the source projection and owns undo.
@@ -71,7 +73,7 @@ The application can style an editable paragraph that begins with an image and ha
 
 From the workspace on Windows x64, run `cargo test --workspace --release --locked --target x86_64-pc-windows-msvc -- --test-threads=1`. Document/source/rich integration, mode switches, focus, Zen Escape, and shortcut arbitration are exercised by texzi's workspace tests. CI builds and packages the same checkout.
 
-- `Command` 提供可选 `scope_page` 与 `on_scope_page`，用于同一 Spotlight 输入和真实结果间的 Tab／Shift+Tab 域切换。域变化选择首个可用结果并复用匹配计数，原有箭头与执行继续使用命令组件。输入法组合期间保留原生 Enter／Esc，并防止逃逸的 Tab 改焦。未传 scope 的 Command 保持既有行为。应用定向验证入口在 `app_shell/spotlight_tests.rs`。
+- `Command` 提供可选 `scope_page` 与 `on_scope_page`，用于同一 Spotlight 输入和真实结果间的 Tab／Shift+Tab 域切换。域变化选择首个可用结果并复用匹配计数，原有箭头与执行继续使用命令组件。输入法组合期间保留原生 Enter／Esc，并防止逃逸的 Tab 改焦。未传 scope 的 Command 保持既有行为。应用定向验证入口在 `app_shell/spotlight_tests.rs`。 窄客户区的 Spotlight 可选启用 `prefer_full_result_rows`。初开按实际列表布局显示完整首条结果，查询或域切换仅重建结果视口并丢弃旧列表的回执，上移选中时优先让该行完整可见；手动滚动和其它未启用选项的 Command 保持原有行为。
 
 The optional Rust clipboard parser sees text, HTML and paste mode together. A claimed slice goes straight to the same paste transaction so subsequent markup rules cannot reinterpret its literals. Returning None retains the original parser and plugin chain. File and URI drops retain their own route.
 
@@ -100,3 +102,9 @@ A list-item grip dropped on the lower, indented side of another item’s own tex
 A table grip retains a selection covering complete rows or columns when pressed inside it. Shift-click extends that selection. A drop and a selecting move-row/column command within a grouped selection carry the picked range and destination so Markdown owners can move the authored cell spellings and delimiters in one transaction. Non-selecting index commands retain their original semantics.
 
 An inline image with a registered NodeView caps its intrinsic attachment width at the measured text column and editor viewport. Resizing a pane changes image geometry without modifying its Markdown width or undo history.
+
+The source and rich editor expose measured paragraph geometry to the Rust workbench for writing assistance. The rich editor also exposes a reading anchor from shaped visible rows. Zoom and tab handoff preserve the same model position, wrapped-row affinity and viewport offset without changing the selection. Model coordinates can be resolved again after a new view mounts.
+
+The table view keeps its stripes and active-cell outline driven by the editor theme and actual cell selection. Deleting rows and columns still uses the existing source-owning transactions.
+
+A schema may reserve display space for an action under a standalone inline atom via the node spec's standaloneActionSpace entry. Its boolean attribute gate and height apply only in editable graphical views, when the atom is the text block's sole child. Texzi uses this for display equations. The space adds no document node or caret position.

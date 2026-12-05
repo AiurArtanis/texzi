@@ -44,6 +44,8 @@ mod settings;
 #[cfg(all(test, windows))]
 mod syntax_matrix_tests;
 #[cfg(windows)]
+mod tab_transfer;
+#[cfg(windows)]
 mod zen_state;
 
 #[cfg(windows)]
@@ -223,12 +225,19 @@ mod app {
     // The native app has one immutable launch request per process.
     static STARTUP: std::sync::OnceLock<crate::workspace::StartupMode> = std::sync::OnceLock::new();
 
+    fn workbench_minimum_client_size() -> Size<Points> {
+        use crate::app_shell::window_metrics::{MIN_CLIENT_HEIGHT, MIN_CLIENT_WIDTH};
+        size(px(MIN_CLIENT_WIDTH), px(MIN_CLIENT_HEIGHT))
+    }
+
     #[component]
     fn Window() -> impl IntoElement {
+        let mut attributes = crate::origami::VisualPreferences::window_attributes();
+        attributes.min_size = Some(Some(workbench_minimum_client_size()));
         nsh_core::element::desktop::window()
             .id("main")
             .title(WINDOW_TITLE)
-            .attributes(crate::origami::VisualPreferences::window_attributes())
+            .attributes(attributes)
             .default_size(size(px(960.0), px(640.0)))
             .content(move || {
                 provide_context(nsh_base::editor::EditorTextAdvance(source_text_advance));
@@ -241,6 +250,7 @@ mod app {
             .set(startup)
             .expect("only one launch request per process");
         let mut main_window = nsh_core::desktop::MainWindowOptions::default();
+        main_window.attributes.min_size = Some(Some(workbench_minimum_client_size()));
         let mut title_bar = nsh_core::desktop::TitleBarOptions::default();
         title_bar.style = nsh_core::desktop::TitleBarStyle::Hidden;
         title_bar.height = Some(px(crate::origami::metric("title")));

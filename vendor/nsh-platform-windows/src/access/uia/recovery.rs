@@ -122,12 +122,17 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
             }),
             UIA_AutomationIdPropertyId => Var::opt_str(match button {
                 Some(i) => match dialog.choice(i) {
+                    Some(RecoveredDraftChoice::Continue) if dialog.is_workspace_recycle() => {
+                        Some("texzi.workspace.recycle.cancel")
+                    }
                     Some(RecoveredDraftChoice::Continue) => Some("texzi.recovery.continue"),
                     Some(RecoveredDraftChoice::Discard) => Some("texzi.recovery.discard"),
                     Some(RecoveredDraftChoice::SaveAs) => Some("texzi.recovery.save-as"),
                     Some(RecoveredDraftChoice::KeepDrafts) => Some("texzi.recovery.keep-drafts"),
+                    Some(RecoveredDraftChoice::Recycle) => Some("texzi.workspace.recycle.confirm"),
                     None => None,
                 },
+                None if dialog.is_workspace_recycle() => Some("texzi.workspace.recycle"),
                 None => Some("texzi.recovery.confirm"),
             }),
             UIA_FullDescriptionPropertyId if button.is_none() => Var::opt_str(dialog.description()),
@@ -231,7 +236,9 @@ impl IInvokeProvider_Impl for Node_Impl {
 mod tests {
     use super::*;
     use crate::access::uia::{Element, Var};
-    use crate::system::{RecoveredDraftDetails, show_recovery_for_access_test};
+    use crate::system::{
+        RecoveredDraftDetails, show_recovery_for_access_test, show_recycle_for_access_test,
+    };
     use nsh_core::{EventKind, MountItem, ROOT_ID, ViewKind};
     use nsh_engine::Environment;
     use windows::{
@@ -287,6 +294,49 @@ mod tests {
     fn name(fragment: &IRawElementProviderFragment) -> String {
         let provider = fragment.cast::<IRawElementProviderSimple>().unwrap();
         property(&provider, UIA_NamePropertyId)
+    }
+
+    #[test]
+    fn workspace_recycle_p3_exposes_the_path_and_invokable_safe_action() {
+        let surface = Surface::new(Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        let root: IRawElementProviderFragment = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let folder = "语法样例 Workspace";
+        let path = r"C:\Synthetic test\语法样例 Workspace";
+        let mut reply = show_recycle_for_access_test(&surface, folder, path);
+        let pane = child(&root, NavigateDirection_FirstChild);
+        assert_eq!(name(&pane), "将文件夹移入回收站？");
+        let description = property(&pane.cast().unwrap(), UIA_FullDescriptionPropertyId);
+        assert_eq!(
+            description.lines().collect::<Vec<_>>(),
+            [
+                folder,
+                path,
+                "此操作会同时关闭当前工作区。你可从系统回收站恢复此文件夹及其内容。",
+            ]
+        );
+        let cancel = child(&pane, NavigateDirection_FirstChild);
+        let recycle = child(&cancel, NavigateDirection_NextSibling);
+        assert_eq!(name(&cancel), "Cancel");
+        assert_eq!(
+            property(&recycle.cast().unwrap(), UIA_AutomationIdPropertyId),
+            "texzi.workspace.recycle.confirm"
+        );
+        assert_eq!(
+            recovery_accessibility(&surface, ROOT_ID).unwrap().focus(),
+            Some(0)
+        );
+        // SAFETY: this is the test surface's actual in-process UIA provider.
+        unsafe { cancel.cast::<IInvokeProvider>().unwrap().Invoke() }.unwrap();
+        surface.ui_thread().dispatch_pending_calls();
+        assert_eq!(reply.try_recv().unwrap(), RecoveredDraftChoice::Continue);
+        assert!(recovery_accessibility(&surface, ROOT_ID).is_none());
     }
 
     #[test]
@@ -416,6 +466,7 @@ mod tests {
             true,
             RecoveredDraftDetails {
                 badge: Some("Recovered in the last session".into()),
+                document: Some("Notes.md".into()),
                 summary: Some("Line 1: Existing draft text".into()),
                 summary_stats: Some("1 line, 19 bytes".into()),
             },
@@ -428,7 +479,7 @@ mod tests {
         );
         assert_eq!(
             property(&current.cast().unwrap(), UIA_FullDescriptionPropertyId),
-            "A new file can keep this draft.\nLine 1: Existing draft text\n1 line, 19 bytes",
+            "Notes.md\nA new file can keep this draft.\nLine 1: Existing draft text\n1 line, 19 bytes",
         );
         assert_eq!(
             recovery_accessibility(&surface, ROOT_ID).unwrap().focus(),

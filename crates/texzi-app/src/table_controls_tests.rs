@@ -87,6 +87,341 @@ fn apply(controls: &TableControls, action: TableAction) {
 }
 
 #[test]
+fn toolbox_inserts_native_three_by_three_table_with_single_undo() {
+    runtime(|| {
+        let raw = "# 起点\r\n\r\n保持末行  \r\n";
+        let source = NativeView::fixture(raw);
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        gate.to_rich();
+        assert!(gate.rich_mode.get());
+        gate.insert_toolbox_table().unwrap();
+        let state = gate.session().state();
+        let table = (0..state.doc().child_count())
+            .map(|i| state.doc().child(i))
+            .find(|node| node.ty().name() == "table")
+            .expect("toolbox really inserted a table");
+        assert_eq!(table.child_count(), 3);
+        for row in 0..3 {
+            let cells = table.child(row);
+            assert_eq!(cells.child_count(), 3);
+            assert!((0..3).all(|i| cells.child(i).ty().name()
+                == if row == 0 { "tableHeader" } else { "tableCell" }));
+        }
+        let after = bytes(&source);
+        assert!(String::from_utf8_lossy(&after).contains("| --- | --- | --- |"));
+        assert!(
+            !String::from_utf8_lossy(&after)
+                .contains(crate::rich_projection::headerless_table_marker())
+        );
+        assert!(after.ends_with("保持末行  \r\n".as_bytes()));
+        assert_eq!(history(&source), (1, 0));
+        gate.shell_history(true).unwrap();
+        assert_eq!(bytes(&source), raw.as_bytes());
+        gate.shell_history(false).unwrap();
+        assert_eq!(bytes(&source), after);
+    });
+}
+
+#[test]
+fn quoted_table_toolbox_six_actions_keep_author_prefix_and_single_undo() {
+    runtime(|| {
+        struct Files(std::path::PathBuf);
+        impl Drop for Files {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(self.0.join("quoted-table.md"));
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fixture = Files(
+            std::env::temp_dir().join(format!("texzi-quoted-table-{}-{nonce}", std::process::id())),
+        );
+        fs::create_dir(&fixture.0).unwrap();
+        let target = fixture.0.join("quoted-table.md");
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let before_quote = "外段 &amp;  \r\n\r\n";
+        let after_quote = ">\r\n> 后文 [旧链接](<neighbors/a b.md>)  \r\n\r\n| H | neighbor |\n| --- | --- |\n| 1 | 2 |\r\n";
+        for action in [
+            TableAction::RowBefore,
+            TableAction::RowAfter,
+            TableAction::DeleteRow,
+            TableAction::ColumnBefore,
+            TableAction::ColumnAfter,
+            TableAction::DeleteColumn,
+        ] {
+            let intro = format!("{before_quote}> 引用前缀\r\n>\r\n");
+            let header = "> | A  | B   | C |\r\n";
+            let separator = "> | :---- | ---: | ----- |\n";
+            let first = "> | a1 | b1   | c1 |\r\n";
+            let second = "> | a2 | b2 | c2  |\r\n";
+            let empty = "> |  |  |  |\r\n";
+            let raw = format!("{intro}{header}{separator}{first}{second}{after_quote}");
+            let expected_table = match action {
+                TableAction::RowBefore => format!("{header}{separator}{empty}{first}{second}"),
+                TableAction::RowAfter => format!("{header}{separator}{first}{empty}{second}"),
+                TableAction::DeleteRow => format!("{header}{separator}{second}"),
+                TableAction::ColumnBefore => concat!(
+                    "> | A  |  | B   | C |\r\n",
+                    "> | :---- | --- | ---: | ----- |\n",
+                    "> | a1 |  | b1   | c1 |\r\n",
+                    "> | a2 |  | b2 | c2  |\r\n",
+                )
+                .to_owned(),
+                TableAction::ColumnAfter => concat!(
+                    "> | A  | B   |  | C |\r\n",
+                    "> | :---- | ---: | --- | ----- |\n",
+                    "> | a1 | b1   |  | c1 |\r\n",
+                    "> | a2 | b2 |  | c2  |\r\n",
+                )
+                .to_owned(),
+                TableAction::DeleteColumn => concat!(
+                    "> | A  | C |\r\n",
+                    "> | :---- | ----- |\n",
+                    "> | a1 | c1 |\r\n",
+                    "> | a2 | c2  |\r\n",
+                )
+                .to_owned(),
+                _ => unreachable!(),
+            };
+            let expected = format!("{intro}{expected_table}{after_quote}");
+            fs::write(&target, raw.as_bytes()).unwrap();
+            let source = NativeView::open_file(&target).unwrap();
+            let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+            gate.to_rich();
+            assert!(gate.rich_mode.get(), "{}", gate.status.get());
+            let before = source.snapshot().unwrap();
+            let byte = before.rope.to_string().find("b1").unwrap();
+            let rich_pos = gate
+                .with_visible_projection(before.revision, |p| p.rich_position(byte))
+                .flatten()
+                .unwrap();
+            gate.find_rich_select(before.revision, rich_pos..rich_pos)
+                .unwrap();
+            let current =
+                crate::table_controls::active_table_cell(&gate.session().state()).unwrap();
+            assert!(current.nested);
+            assert_eq!((current.row, current.column), (1, 1));
+            let controls = TableControls::new(gate.clone(), source.clone());
+            controls.begin_at_active().unwrap();
+            controls
+                .apply(action)
+                .unwrap_or_else(|err| panic!("{action:?}: {err}"));
+            assert_eq!(history(&source), (1, 0), "{action:?}");
+            assert_eq!(bytes(&source), expected.as_bytes(), "{action:?}");
+            assert_eq!(fs::read(&target).unwrap(), raw.as_bytes());
+            worker
+                .block_on(source.save_file(target.clone(), true, false))
+                .unwrap();
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                expected.as_bytes(),
+                "save {action:?}"
+            );
+            let state = gate.session().state();
+            let now = crate::table_controls::active_table_cell(&state).unwrap();
+            let reopened = NativeView::open_file(&target).unwrap();
+            let reopened = ModeGate::new(reopened.clone(), reopened.sibling().unwrap());
+            reopened.to_rich();
+            assert!(reopened.rich_mode.get(), "{}", reopened.status.get());
+            // Fresh editors own distinct Schema allocations. Compare node types,
+            // attributes and marks by their serialized semantics.
+            assert_eq!(
+                reopened.session().state().doc().to_json(),
+                state.doc().to_json(),
+                "reopen {action:?}"
+            );
+            assert_eq!(
+                (now.rows, now.columns),
+                match action {
+                    TableAction::RowBefore | TableAction::RowAfter => (4, 3),
+                    TableAction::DeleteRow => (2, 3),
+                    TableAction::ColumnBefore | TableAction::ColumnAfter => (3, 4),
+                    TableAction::DeleteColumn => (3, 2),
+                    _ => unreachable!(),
+                }
+            );
+            gate.shell_history(true).unwrap();
+            assert_eq!(bytes(&source), raw.as_bytes(), "undo {action:?}");
+            worker
+                .block_on(source.save_file(target.clone(), true, false))
+                .unwrap();
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                raw.as_bytes(),
+                "undo save {action:?}"
+            );
+            gate.shell_history(false).unwrap();
+            assert_eq!(bytes(&source), expected.as_bytes(), "redo {action:?}");
+            worker
+                .block_on(source.save_file(target.clone(), true, false))
+                .unwrap();
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                expected.as_bytes(),
+                "redo save {action:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn nested_markdown_tables_edit_exact_bytes_at_header_body_and_eof() {
+    runtime(|| {
+        struct Disk(std::path::PathBuf);
+        impl Drop for Disk {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let disk = Disk(std::env::temp_dir().join(format!(
+            "texzi-nested-table-{}-{nonce}.md",
+            std::process::id()
+        )));
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let headline = "| A  | BETA | C |";
+        let separator = "| :---- | ----: | ----- |";
+        let first = "| A1 | B1 | C1 |";
+        let last = "| A2 | B2 | C2 |";
+        let empty = "|  |  |  |";
+        let rows = [headline, separator, first, last];
+        let actions: [(TableAction, &str, &[&str]); 7] = [
+            (
+                TableAction::RowBefore,
+                "BETA",
+                &[empty, separator, headline, first, last],
+            ),
+            (TableAction::DeleteRow, "BETA", &[first, separator, last]),
+            (
+                TableAction::RowAfter,
+                "B2",
+                &[headline, separator, first, last, empty],
+            ),
+            (TableAction::DeleteRow, "B2", &[headline, separator, first]),
+            (
+                TableAction::ColumnBefore,
+                "B1",
+                &[
+                    "| A  |  | BETA | C |",
+                    "| :---- | --- | ----: | ----- |",
+                    "| A1 |  | B1 | C1 |",
+                    "| A2 |  | B2 | C2 |",
+                ],
+            ),
+            (
+                TableAction::ColumnAfter,
+                "B1",
+                &[
+                    "| A  | BETA |  | C |",
+                    "| :---- | ----: | --- | ----- |",
+                    "| A1 | B1 |  | C1 |",
+                    "| A2 | B2 |  | C2 |",
+                ],
+            ),
+            (
+                TableAction::DeleteColumn,
+                "B1",
+                &[
+                    "| A  | C |",
+                    "| :---- | ----- |",
+                    "| A1 | C1 |",
+                    "| A2 | C2 |",
+                ],
+            ),
+        ];
+        for (name, initial, prefix, same_container_neighbor, eol) in [
+            ("list-lf", "- Item text.\n\n", "  ", false, "\n"),
+            (
+                "quote-list-crlf",
+                "> 1. Item text.\n>\n",
+                ">    ",
+                false,
+                "\r\n",
+            ),
+            (
+                "list-quote-lf",
+                "- Item text.\n\n  > Nested quote.\n  >\n",
+                "  > ",
+                false,
+                "\n",
+            ),
+            (
+                "double-quote-neighbor-eof-crlf",
+                "> > Item text.\n> >\n",
+                "> > ",
+                true,
+                "\r\n",
+            ),
+        ] {
+            let display = |lines: &[&str]| {
+                lines
+                    .iter()
+                    .map(|line| format!("{prefix}{line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let lead = if same_container_neighbor {
+                format!("{initial}{}\n> >\n", display(&rows))
+            } else {
+                initial.to_owned()
+            };
+            // No terminal EOL in any case. With an identical prior table,
+            // select the later occurrence and leave the whole first intact.
+            let original = format!("{lead}{}", display(&rows));
+            let wire = original.replace('\n', eol);
+            for (action, marker, expected) in actions {
+                let case = format!("{name}/{action:?}/{marker}");
+                let byte = original.rfind(marker).unwrap();
+                fs::write(&disk.0, &wire).unwrap();
+                let source = NativeView::open_file(&disk.0).unwrap();
+                let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+                gate.to_rich();
+                let snap = source.snapshot().unwrap();
+                let pos = gate
+                    .with_visible_projection(snap.revision, |p| p.rich_position(byte))
+                    .flatten()
+                    .unwrap_or_else(|| panic!("{case}: no exact editable position"));
+                gate.find_rich_select(snap.revision, pos..pos).unwrap();
+                assert!(
+                    crate::table_controls::active_table_cell(&gate.session().state())
+                        .unwrap()
+                        .nested,
+                    "{case}"
+                );
+                let controls = TableControls::new(gate.clone(), source.clone());
+                controls
+                    .begin_at_active()
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+                controls
+                    .apply(action)
+                    .unwrap_or_else(|err| panic!("{case}: {err}"));
+                assert_eq!(history(&source), (1, 0), "{case}");
+                let final_wire = format!("{lead}{}", display(expected)).replace('\n', eol);
+                worker
+                    .block_on(source.save_file(disk.0.clone(), true, false))
+                    .unwrap();
+                assert_eq!(fs::read(&disk.0).unwrap(), final_wire.as_bytes(), "{case}");
+                gate.shell_history(true).unwrap();
+                worker
+                    .block_on(source.save_file(disk.0.clone(), true, false))
+                    .unwrap();
+                assert_eq!(fs::read(&disk.0).unwrap(), wire.as_bytes(), "{case} undo");
+            }
+        }
+    });
+}
+
+#[test]
 fn table_actions_preserve_untouched_cell_spelling_padding_markers_and_mixed_eols() {
     runtime(|| {
         let header = r"| A\|B `c`   |  label  | &amp; |";

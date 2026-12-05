@@ -88,6 +88,8 @@ fn FeedbackFixture() -> impl IntoElement {
             .unwrap()
             .set_selections(vec![EditorSelection::caret(EditorPosition::new(0, 70))]);
     };
+    let folder_more = shell.clone();
+    let folder_reset = shell.clone();
     view()
         .size_full()
         .child(render_shell(shell))
@@ -102,6 +104,30 @@ fn FeedbackFixture() -> impl IntoElement {
                 .absolute()
                 .accessibility_label("test.rich.select")
                 .on_press(select_rich),
+        )
+        .child(
+            nsh_base::button()
+                .absolute()
+                .accessibility_label("test.folder-font.apply")
+                .on_press(move |_: &()| {
+                    assert!(folder_more.settings.apply(
+                        settings::FONT_SIZE,
+                        folder_more.root.get().as_deref(),
+                        Some(18.into())
+                    ));
+                }),
+        )
+        .child(
+            nsh_base::button()
+                .absolute()
+                .accessibility_label("test.folder-font.reset")
+                .on_press(move |_: &()| {
+                    assert!(folder_reset.settings.apply(
+                        settings::FONT_SIZE,
+                        folder_reset.root.get().as_deref(),
+                        None
+                    ));
+                }),
         )
 }
 
@@ -281,9 +307,9 @@ impl Mounted {
         CARETS.take().unwrap()
     }
 
-    fn draft_size(&mut self, scope: &str, value: &str) -> (NodeId, EventPayload) {
+    fn draft_size(&mut self, value: &str) -> (NodeId, EventPayload) {
         self.press("设置");
-        self.press(scope);
+        assert!(!self.labels.values().any(|label| label == "当前文件夹"));
         let name = settings::definition(settings::FONT_SIZE)["name"]
             .as_str()
             .unwrap();
@@ -303,8 +329,8 @@ impl Mounted {
         (field, value)
     }
 
-    fn commit_size(&mut self, scope: &str, value: &str, commit: EventKind) {
-        let (field, value) = self.draft_size(scope, value);
+    fn commit_size(&mut self, value: &str, commit: EventKind) {
+        let (field, value) = self.draft_size(value);
         let payload = if commit == EventKind::Blur {
             EventPayload::None
         } else {
@@ -312,12 +338,14 @@ impl Mounted {
         };
         assert!(self.core.component_event(field, commit, &payload));
         self.pump();
+        if commit == EventKind::Blur {
+            self.next_display_frame();
+        }
         self.press("设置");
     }
 
-    fn reset_size(&mut self, scope: &str) {
+    fn reset_size(&mut self) {
         self.press("设置");
-        self.press(scope);
         let name = settings::definition(settings::FONT_SIZE)["name"]
             .as_str()
             .unwrap();
@@ -336,10 +364,10 @@ fn applying_font_size_reflows_the_live_rich_and_source_split() {
         let mut mounted = Mounted::new(860.0, dpi);
         mounted.press("test.rich.select");
         let default_carets = mounted.carets();
-        mounted.commit_size("用户", "12", EventKind::SubmitEditing);
+        mounted.commit_size("12", EventKind::SubmitEditing);
         let small = mounted.rich.unwrap();
         let small_carets = mounted.carets();
-        mounted.commit_size("用户", "24", EventKind::Blur);
+        mounted.commit_size("24", EventKind::Blur);
         let large = mounted.rich.unwrap();
         let large_carets = mounted.carets();
         eprintln!("DPR {dpi}: {small:?} / {small_carets:?} -> {large:?} / {large_carets:?}");
@@ -350,22 +378,22 @@ fn applying_font_size_reflows_the_live_rich_and_source_split() {
         assert!(large_carets.source_line_height > small_carets.source_line_height);
         assert!(large_carets.source_caret_y > small_carets.source_caret_y);
         assert!(large_carets.rich_caret_y > small_carets.rich_caret_y);
-        mounted.commit_size("当前文件夹", "18", EventKind::SubmitEditing);
+        mounted.press("test.folder-font.apply");
         assert_eq!(mounted.rich.unwrap().font, 18.0);
         let folder = mounted.carets();
-        mounted.commit_size("用户", "12", EventKind::SubmitEditing);
+        mounted.commit_size("12", EventKind::SubmitEditing);
         assert_eq!(mounted.rich.unwrap().font, 18.0);
         assert_eq!(
             mounted.carets().source_line_height,
             folder.source_line_height
         );
-        mounted.reset_size("当前文件夹");
+        mounted.press("test.folder-font.reset");
         assert_eq!(mounted.rich.unwrap().font, 12.0);
         assert_eq!(
             mounted.carets().source_line_height,
             small_carets.source_line_height
         );
-        mounted.draft_size("用户", "20");
+        mounted.draft_size("20");
         let primary_tab = mounted
             .labels
             .values()
@@ -374,19 +402,19 @@ fn applying_font_size_reflows_the_live_rich_and_source_split() {
             .clone();
         mounted.press(&primary_tab);
         assert_eq!(mounted.rich.unwrap().font, 20.0);
-        mounted.draft_size("用户", "22");
+        mounted.draft_size("22");
         mounted.key("ctrl+pageup");
         assert_eq!(mounted.rich.unwrap().font, 22.0);
-        mounted.draft_size("用户", "2");
+        mounted.draft_size("2");
         mounted.key("ctrl+pageup");
         assert_eq!(mounted.rich.unwrap().font, 22.0);
-        mounted.reset_size("用户");
+        mounted.reset_size();
         assert_eq!(mounted.rich.unwrap().font, font_size("richBody"));
         assert_eq!(
             mounted.carets().source_line_height,
             default_carets.source_line_height
         );
-        mounted.commit_size("用户", "22", EventKind::SubmitEditing);
+        mounted.commit_size("22", EventKind::SubmitEditing);
         mounted.press(&mounted.plain_tab());
         assert_eq!(mounted.plain_font, Some(22.0));
     }

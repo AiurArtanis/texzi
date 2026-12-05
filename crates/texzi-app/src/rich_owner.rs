@@ -160,6 +160,27 @@ impl RichOwner {
             }
             enter_table(state, dispatch)
         });
+        let table_tab: BoxCommand = Arc::new(move |state, dispatch| {
+            let Some(target) = crate::table_navigation::nested_last_cell(state) else {
+                return false;
+            };
+            let Some(owner) = owner(id) else {
+                return false;
+            };
+            if !owner.session.is_editable() {
+                return false;
+            }
+            if owner.native.is_composing() || owner.session.composing() {
+                return true;
+            }
+            if let Some(dispatch) = dispatch {
+                match target.append(state) {
+                    Ok(tr) => dispatch(tr),
+                    Err(error) => owner.status.set(error),
+                }
+            }
+            true
+        });
         let mut plugins = vec![
             rich_links::plugin(
                 move |link| {
@@ -176,6 +197,7 @@ impl RichOwner {
             ),
             keymap(vec![
                 ("Enter".into(), table_enter),
+                ("Tab".into(), table_tab),
                 ("Mod-z".into(), undo),
                 ("Mod-y".into(), redo.clone()),
                 ("Mod-Shift-z".into(), redo),

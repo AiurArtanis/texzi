@@ -2511,7 +2511,7 @@ dependencies = [
 
 [[package]]
 name = "texzi-app"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "fdl_core",
  "imara-diff",
@@ -2520,9 +2520,11 @@ dependencies = [
  "nsh-base",
  "nsh-core",
  "nsh-platform-windows",
+ "proc-macro2",
  "serde",
  "serde_json",
  "sha2",
+ "syn 2.0.119",
  "texzi-document",
  "texzi-search",
  "tokio",

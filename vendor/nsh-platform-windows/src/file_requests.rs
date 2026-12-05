@@ -8,8 +8,10 @@
 //! waits in it. Core requests answer as root `FileRequest` events. The
 //! recovery confirmation's save picker answers its own waiting task.
 
+mod checked_trash;
 mod save_types;
 
+pub use checked_trash::recycle_workspace_folder;
 pub use save_types::with_document_save_types;
 
 use std::{

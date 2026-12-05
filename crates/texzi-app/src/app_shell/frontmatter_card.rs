@@ -326,21 +326,34 @@ fn card(
                                 },
                             ))
                             .child(
-                                action()
-                                    .accessibility_label(move || {
-                                        Some(SharedString::from(if state.show_yaml.get() {
+                                view()
+                                    .role(AccessibilityRole::Button)
+                                    .h(px(26.0))
+                                    .px(px(7.0))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.0))
+                                    .border(border_width)
+                                    .border_color(|| color("chrome-edge"))
+                                    .bg(|| color("paper"))
+                                    .app_class(CONTROL_STATES)
+                                    .style_when(
+                                        move || state.show_yaml.get(),
+                                        |style| style.bg(|| color("pill-active")),
+                                    )
+                                    .accessibility_state(move || nsh_core::AccessibilityState {
+                                        selected: state.show_yaml.get(),
+                                        ..Default::default()
+                                    })
+                                    .label(move || {
+                                        if state.show_yaml.get() {
                                             "返回笔记属性"
                                         } else {
                                             "显示只读 YAML 原文"
-                                        }))
-                                    })
-                                    .child(text(move || {
-                                        if state.show_yaml.get() {
-                                            "返回属性"
-                                        } else {
-                                            "{ } YAML"
                                         }
-                                    }))
+                                    })
+                                    .child(text("{ } YAML").text_size(px(font_size("meta"))))
                                     .on_press(move |_: &()| {
                                         state.search_hit.set(None);
                                         state.show_yaml.update(|show| *show = !*show);
@@ -407,6 +420,7 @@ fn raw_lines(raw: &str) -> Vec<Range<usize>> {
 
 fn raw_preview(raw: String, state: State) -> impl IntoElement {
     let lines = Rc::new(raw_lines(&raw));
+    let scalar_lines = Rc::new(yaml_scalar_lines(&raw, &lines));
     let count = lines.len();
     let raw: Rc<str> = raw.into();
     let list = element_ref();
@@ -433,11 +447,12 @@ fn raw_preview(raw: String, state: State) -> impl IntoElement {
         move |at: Position| {
             let raw = raw.clone();
             let lines = lines.clone();
+            let scalar_lines = scalar_lines.clone();
             dynamic(move || {
                 let index = at.index();
                 let line = raw.get(lines.get(index)?.clone())?;
                 Some(
-                    highlighted_text(line.to_owned(), SearchTarget::RawLine(index), state)
+                    yaml_preview_line(line, index, state, scalar_lines[index])
                         .min_h(px(RAW_LINE_HEIGHT))
                         .px(px(10.0))
                         .app_class("font-mono")
@@ -457,6 +472,304 @@ fn raw_preview(raw: String, state: State) -> impl IntoElement {
     .border(border_width)
     .border_color(|| color("chrome-edge"))
     .bg(|| color("paper"))
+}
+
+fn yaml_scalar_lines(raw: &str, lines: &[Range<usize>]) -> Vec<bool> {
+    // The first nonblank continuation establishes indentation when the
+    // indicator omitted an explicit width. Blank lines do not end a scalar.
+    let mut scalar: Option<(usize, Option<usize>)> = None;
+    lines
+        .iter()
+        .map(|range| {
+            let line = &raw[range.clone()];
+            let indent = line.bytes().take_while(|&byte| byte == b' ').count();
+            if let Some((base, width)) = scalar.as_mut() {
+                if line.trim().is_empty() {
+                    return true;
+                }
+                if indent >= width.unwrap_or(*base + 1) {
+                    width.get_or_insert(indent);
+                    return true;
+                }
+            }
+            scalar = yaml_scalar_indicator(line, indent);
+            false
+        })
+        .collect()
+}
+
+fn yaml_scalar_indicator(line: &str, indent: usize) -> Option<(usize, Option<usize>)> {
+    let body = &line[indent..];
+    let (base, value) = if let Some(rest) = body.strip_prefix("- ") {
+        if rest.starts_with(['|', '>']) {
+            (indent, rest)
+        } else {
+            let colon = yaml_roles(line)
+                .into_iter()
+                .find(|(span, role)| *role == YamlRole::Punctuation && &line[span.clone()] == ":")?
+                .0;
+            (indent + 2, line.get(colon.end..)?.trim_start())
+        }
+    } else if body.starts_with(['|', '>']) {
+        (indent, body)
+    } else {
+        if body.starts_with(['{', '[']) {
+            return None;
+        }
+        let colon = yaml_roles(line)
+            .into_iter()
+            .find(|(span, role)| *role == YamlRole::Punctuation && &line[span.clone()] == ":")?
+            .0;
+        (indent, line.get(colon.end..)?.trim_start())
+    };
+    let tail = value.strip_prefix(['|', '>'])?;
+    let (indicators, suffix) = tail.split_at(tail.find(char::is_whitespace).unwrap_or(tail.len()));
+    let suffix = suffix.trim_start();
+    if !suffix.is_empty() && !suffix.starts_with('#') {
+        return None;
+    }
+    let mut width = None;
+    let mut chomp = false;
+    for byte in indicators.bytes() {
+        match byte {
+            b'1'..=b'9' if width.is_none() => width = Some(base + usize::from(byte - b'0')),
+            b'+' | b'-' if !chomp => chomp = true,
+            _ => return None,
+        }
+    }
+    Some((base, width))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum YamlRole {
+    Key,
+    Value,
+    Punctuation,
+    Comment,
+}
+
+impl YamlRole {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Key => "syn-kw",
+            Self::Value => "syn-str",
+            Self::Punctuation => "number-readable",
+            Self::Comment => "comment-readable",
+        }
+    }
+}
+
+// The preview is a byte-preserving display of the existing raw projection.
+// Its local lexical colors never parse or serialize authored YAML.
+fn yaml_roles(line: &str) -> Vec<(Range<usize>, YamlRole)> {
+    use YamlRole::*;
+    if matches!(line.trim_end(), "---" | "...") {
+        return vec![(0..line.len(), Comment)];
+    }
+    let mut characters = line.char_indices().peekable();
+    let mut parts = Vec::new();
+    let mut plain = 0;
+    let mut previous = None;
+    let mut mapping_start = true;
+    let mut flow = Vec::new();
+    while let Some((at, ch)) = characters.next() {
+        let role = match ch {
+            '#' if previous.is_none_or(char::is_whitespace) => {
+                if plain < at {
+                    parts.push((plain..at, Value));
+                }
+                parts.push((at..line.len(), Comment));
+                return parts;
+            }
+            '\'' | '"'
+                if previous.is_none_or(|c: char| c.is_whitespace() || "[{,:".contains(c)) =>
+            {
+                while let Some((_, next)) = characters.next() {
+                    if next == '\\' && ch == '"' {
+                        characters.next();
+                    } else if next == ch {
+                        if ch == '\'' && characters.peek().is_some_and(|(_, c)| *c == ch) {
+                            characters.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                previous = Some(ch);
+                continue;
+            }
+            ':' if mapping_start
+                && characters
+                    .peek()
+                    .is_none_or(|(_, c)| c.is_whitespace() || "[{".contains(*c))
+                && !line[plain..at].trim().is_empty() =>
+            {
+                parts.push((plain..at, Key));
+                parts.push((at..at + 1, Punctuation));
+                plain = at + 1;
+                mapping_start = false;
+                previous = Some(ch);
+                continue;
+            }
+            '[' | '{' => {
+                flow.push(ch);
+                mapping_start = ch == '{';
+                Punctuation
+            }
+            ']' | '}' => {
+                flow.pop();
+                mapping_start = false;
+                Punctuation
+            }
+            ',' if !flow.is_empty() => {
+                mapping_start = flow.last() == Some(&'{');
+                Punctuation
+            }
+            '-' if previous.is_none_or(char::is_whitespace)
+                && line[..at].trim().is_empty()
+                && characters.peek().is_some_and(|(_, c)| c.is_whitespace()) =>
+            {
+                Punctuation
+            }
+            _ => {
+                previous = Some(ch);
+                continue;
+            }
+        };
+        if plain < at {
+            parts.push((plain..at, Value));
+        }
+        parts.push((at..at + ch.len_utf8(), role));
+        plain = at + ch.len_utf8();
+        previous = Some(ch);
+    }
+    if plain < line.len() {
+        parts.push((plain..line.len(), Value));
+    }
+    parts
+}
+
+#[cfg(test)]
+#[test]
+fn yaml_preview_uses_original_ranges_for_flow_keys_quoted_values_and_comments() {
+    let source = "标题: { '键:名': \"带#字\", 地址: https://example.org/x#hash } # 备注";
+    let roles = yaml_roles(source);
+    assert_eq!(
+        roles
+            .iter()
+            .map(|(range, _)| &source[range.clone()])
+            .collect::<String>(),
+        source
+    );
+    assert_eq!(
+        roles
+            .iter()
+            .filter_map(
+                |(range, role)| (*role == YamlRole::Key).then(|| source[range.clone()].trim())
+            )
+            .collect::<Vec<_>>(),
+        ["标题", "'键:名'", "地址"],
+    );
+    assert_eq!(
+        roles
+            .last()
+            .map(|(range, role)| (&source[range.clone()], *role)),
+        Some(("# 备注", YamlRole::Comment))
+    );
+    assert_eq!(raw_lines("---\r\n标题: 主文\r\n---"), [0..3, 5..19, 21..24]);
+}
+
+#[cfg(test)]
+#[test]
+fn yaml_block_scalars_keep_colons_and_hashes_as_values_until_the_dedent() {
+    let source = "---\r\nliteral: |2- # header comment\r\n  x: # literal symbols\r\n  - item: still a scalar\n\r\nnext: normal # comment\nfolded: >+\r\n    title: # folded text\n    # literal line\n  next_key: normal\r\n---";
+    let lines = raw_lines(source);
+    let scalars = yaml_scalar_lines(source, &lines);
+    let value_lines = lines
+        .iter()
+        .zip(scalars)
+        .filter_map(|(range, scalar)| scalar.then(|| &source[range.clone()]))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        value_lines,
+        [
+            "  x: # literal symbols",
+            "  - item: still a scalar",
+            "",
+            "    title: # folded text",
+            "    # literal line"
+        ]
+    );
+    assert!(
+        yaml_roles("next: normal # comment")
+            .iter()
+            .any(|(_, role)| *role == YamlRole::Comment)
+    );
+    assert_eq!(yaml_scalar_indicator("  - >", 2), Some((2, None)));
+    assert_eq!(
+        yaml_scalar_indicator("  - item: >2+", 2),
+        Some((4, Some(6)))
+    );
+}
+
+fn yaml_fragment(value: &str, role: YamlRole, matched: bool) -> Text {
+    text(value.to_owned())
+        .text_color(move || color(role.token()))
+        .when(role == YamlRole::Key, |part| {
+            part.font_weight(FontWeight::BOLD)
+        })
+        .style_when(
+            move || {
+                role == YamlRole::Punctuation
+                    && tokens().number("workbench-high-contrast") == Some(1.0)
+            },
+            |part| part.font_weight(FontWeight::SEMIBOLD),
+        )
+        .when(matched, |part| {
+            part.bg(|| color("apricot-soft"))
+                .text_color(|| color("warning-fg"))
+                .underline()
+        })
+}
+
+fn yaml_preview_line(line: &str, index: usize, state: State, scalar: bool) -> Text {
+    let line = line.to_owned();
+    let roles = if scalar {
+        vec![(0..line.len(), YamlRole::Value)]
+    } else {
+        yaml_roles(&line)
+    };
+    text("").label(line.clone()).child(dynamic(move || {
+        let matched = state.search_hit.with(|hit| {
+            hit.as_ref()
+                .filter(|hit| {
+                    hit.target == SearchTarget::RawLine(index)
+                        && line.get(hit.bytes.clone()).is_some()
+                })
+                .map(|hit| hit.bytes.clone())
+        });
+        let mut composed = text("");
+        for (span, role) in &roles {
+            let intersection = matched
+                .as_ref()
+                .map(|hit| span.start.max(hit.start)..span.end.min(hit.end))
+                .filter(|overlap| !overlap.is_empty());
+            if let Some(overlap) = intersection {
+                for (range, matched) in [
+                    (span.start..overlap.start, false),
+                    (overlap.clone(), true),
+                    (overlap.end..span.end, false),
+                ] {
+                    if !range.is_empty() {
+                        composed = composed.child(yaml_fragment(&line[range], *role, matched));
+                    }
+                }
+            } else {
+                composed = composed.child(yaml_fragment(&line[span.clone()], *role, false));
+            }
+        }
+        composed
+    }))
 }
 
 fn properties(
@@ -535,17 +848,21 @@ fn property(
         .min_w(px(0.0))
         .min_h(px(29.0))
         .when(!stacked, |row| row.flex_row().items_start())
-        .gap(px(if stacked { 2.0 } else { 8.0 }))
+        .gap(px(if stacked { 2.0 } else { 4.0 }))
         .px(px(7.0))
         .py(px(5.0))
         .rounded(px(6.0))
         .bg(|| color("glass-solid"))
         .text_size(px(font_size("label")))
         .child(
-            search_text(field.key.clone(), SearchTarget::Key(index), state)
-                .when(!stacked, |key| {
-                    key.w(px(96.0)).max_w(relative(0.42)).flex_shrink_0()
-                })
+            text("")
+                .child(search_text(
+                    field.key.clone(),
+                    SearchTarget::Key(index),
+                    state,
+                ))
+                .child(text("："))
+                .when(!stacked, |key| key.max_w(relative(0.42)).flex_shrink_0())
                 .text_color(|| color("muted-readable")),
         )
         .child(

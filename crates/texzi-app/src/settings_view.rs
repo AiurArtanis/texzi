@@ -58,6 +58,7 @@ pub(super) struct SettingsView {
     folder_scope: Signal<bool>,
     target: Signal<Option<&'static str>>,
     font_size_draft: Signal<Option<FieldDraft>>,
+    tab_focused: Signal<bool>,
     field: ElementRef,
     pub search: ElementRef,
     composing_input: Signal<Option<&'static str>>,
@@ -122,6 +123,7 @@ impl SettingsView {
             folder_scope: signal(false),
             target: signal(None),
             font_size_draft: signal(None),
+            tab_focused: signal(false),
             field: element_ref(),
             search: element_ref(),
             composing_input: signal(None),
@@ -177,6 +179,10 @@ impl SettingsView {
 
     pub(super) fn discard_font_size_draft(&self) {
         self.font_size_draft.set(None);
+    }
+
+    pub(super) fn set_tab_focused(&self, focused: bool) {
+        self.tab_focused.set(focused);
     }
 }
 
@@ -333,7 +339,7 @@ fn palette_choice(
                         .bg(|| color("iris"))
                         .text_color(|| color("on-primary"))
                         .accessible(false)
-                        .child(text("✓").text_size(px(11.0)))
+                        .child(text("✓").text_size(px(11.0)).font_weight(FontWeight::BOLD))
                 })),
         )
         .child(
@@ -463,6 +469,52 @@ struct FieldDraft {
     text: String,
 }
 
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct Handoff {
+    category: String,
+    query: String,
+    target: Option<String>,
+    font_size: Option<String>,
+}
+
+impl SettingsView {
+    pub(super) fn handoff(&self) -> Handoff {
+        Handoff {
+            category: self.section.get_untracked().to_owned(),
+            query: self.query.get_untracked(),
+            target: self.target.get_untracked().map(str::to_owned),
+            font_size: self
+                .font_size_draft
+                .get_untracked()
+                .and_then(|draft| draft.root.is_none().then_some(draft.text)),
+        }
+    }
+
+    pub(super) fn receive_handoff(&self, handoff: &Handoff) -> bool {
+        let Some(category) = CATEGORIES
+            .iter()
+            .copied()
+            .find(|category| *category == handoff.category)
+        else {
+            return false;
+        };
+        let target = handoff
+            .target
+            .as_deref()
+            .and_then(|id| settings::ENABLED.iter().copied().find(|known| *known == id));
+        self.section.set(category);
+        self.query.set(handoff.query.clone());
+        self.target.set(target);
+        self.font_size_draft.set(
+            handoff
+                .font_size
+                .clone()
+                .map(|text| FieldDraft { root: None, text }),
+        );
+        true
+    }
+}
+
 fn commit_field(
     settings: &settings::Settings,
     id: &'static str,
@@ -536,6 +588,7 @@ fn control(
                 draft.set(None);
             }
         });
+        let tab_focused = state.tab_focused;
         let commit = Rc::new(move || {
             commit_field(&settings, id, selected_root(&state, root).as_deref(), draft);
         });
@@ -583,7 +636,14 @@ fn control(
             .on_submit(move |_: &str| commit())
             .on_blur(move |_: &()| {
                 update_composition(composing, id, false);
-                blur();
+                let seen = draft.get_untracked();
+                let blur = blur.clone();
+                spawn(async move {
+                    let _ = next_frame().await;
+                    if !tab_focused.get_untracked() && draft.get_untracked() == seen {
+                        blur();
+                    }
+                });
             })
             .into_element();
     }
@@ -965,7 +1025,6 @@ pub(super) fn content(
     narrow: Signal<bool>,
 ) -> impl IntoElement {
     let query = state.query;
-    let folder = state.folder_scope;
     let target = state.target;
     let composing = state.composing_input;
     cleanup(move || update_composition(composing, SEARCH_INPUT, false));
@@ -1013,24 +1072,6 @@ pub(super) fn content(
                                 text("设置")
                                     .text_size(px(20.0))
                                     .font_weight(FontWeight::SEMIBOLD),
-                            )
-                            .child(
-                                segment_panel()
-                                    .child(
-                                        choice("用户", move || {
-                                            !folder.get() || root.get().is_none()
-                                        })
-                                        .accessibility_label("用户")
-                                        .on_press(move |_: &()| folder.set(false)),
-                                    )
-                                    .child(when(
-                                        move || root.get().is_some(),
-                                        move || {
-                                            choice("当前文件夹", move || folder.get())
-                                                .accessibility_label("当前文件夹")
-                                                .on_press(move |_: &()| folder.set(true))
-                                        },
-                                    )),
                             ),
                     )
                     .child(
@@ -1373,20 +1414,13 @@ mod tests {
             };
             let search = measure("搜索设置");
             let count = measure("1 项匹配");
-            let scope = measure("当前文件夹");
+            assert!(!labels.contains_key("当前文件夹"));
             assert!(count.page.x.0 >= search.page.x.0 + search.frame.size.width.0);
             assert!(count.page.y.0 >= search.page.y.0);
             assert!(
                 count.page.y.0 + count.frame.size.height.0
                     <= search.page.y.0 + search.frame.size.height.0
             );
-            if narrow {
-                assert!(search.page.y.0 >= scope.page.y.0 + scope.frame.size.height.0);
-            } else {
-                let search_center = search.page.y.0 + search.frame.size.height.0 / 2.0;
-                let scope_center = scope.page.y.0 + scope.frame.size.height.0 / 2.0;
-                assert!((search_center - scope_center).abs() <= 1.0);
-            }
             if setting == settings::PALETTE {
                 let cards = PaletteId::ALL.map(|palette| measure(palette.label()));
                 for card in &cards {

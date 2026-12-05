@@ -50,10 +50,14 @@ pub(super) struct EditorView {
     tabs: Option<u32>,
     selection: Option<(Vec<(usize, usize)>, usize)>,
     scroll: Option<(f32, f32)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    zoom_percent: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reading_anchor: Option<super::workspace_motion::PortableReadingAnchor>,
 }
 
 impl EditorView {
-    fn capture(doc: &Document) -> Self {
+    pub(super) fn capture(doc: &Document) -> Self {
         let displayed = doc.displayed_rich();
         let rich = doc.pending_mode.get().unwrap_or(displayed)
             && doc.source.disk_len() <= super::large_file::SOURCE_ONLY_BYTES;
@@ -62,6 +66,8 @@ impl EditorView {
             wrap: doc.wrap.get(),
             tabs: doc.tab_size.get(),
             selection: doc.gate.recovery_selection().map(|s| (s.ranges, s.primary)),
+            zoom_percent: (doc.page_zoom.percent() != 100).then(|| doc.page_zoom.percent()),
+            reading_anchor: super::workspace_motion::PortableReadingAnchor::capture(doc),
             scroll: (displayed == rich)
                 .then(|| scroll_position(doc))
                 .flatten()
@@ -80,10 +86,13 @@ impl EditorView {
             tabs: None,
             selection: None,
             scroll: None,
+            zoom_percent: None,
+            reading_anchor: None,
         });
         if view.rich != rich {
             view.rich = rich;
             view.scroll = None;
+            view.reading_anchor = None;
         }
         view
     }
@@ -108,6 +117,8 @@ impl EditorView {
     }
 
     pub(super) fn restore_in_mode(&self, doc: &Document, rich: bool) {
+        doc.page_zoom
+            .restore_percent(self.zoom_percent.unwrap_or(100));
         doc.wrap.set(self.wrap);
         doc.tab_size
             .set(self.tabs.filter(|width| (1..=8).contains(width)));
@@ -120,6 +131,15 @@ impl EditorView {
 
     pub(super) fn has_scroll(&self) -> bool {
         self.scroll.is_some()
+    }
+
+    pub(super) fn restore_reading_anchor(&self, doc: &Document) {
+        if self.rich == doc.displayed_rich()
+            && let Some(anchor) = &self.reading_anchor
+            && anchor.restore(doc)
+        {
+            doc.retained_scroll.set(None);
+        }
     }
 }
 
@@ -219,6 +239,80 @@ impl DraftCapture {
             disk_sha256: self.baseline.as_deref().map(digest),
             legacy_wire_sha256,
         }
+    }
+}
+
+/// The state handed to a new editor process. Path and disk identity are checked
+/// separately before the receiver mounts this body.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct EditorHandoff {
+    pub(super) view: EditorView,
+    body: Draft,
+    language: String,
+}
+
+impl EditorHandoff {
+    pub(super) fn capture(doc: &Document) -> Result<Self, String> {
+        let body = doc.source.current_body().ok_or("文档内容尚未载入")?;
+        PreparedFile::check_recovery_size(body.source().len_bytes())?;
+        let (format, baseline) = doc.source.recovery_format();
+        Ok(Self {
+            view: EditorView::capture(doc),
+            body: DraftCapture {
+                body,
+                format,
+                baseline,
+            }
+            .materialize(),
+            language: doc.language_mode.get().id().to_owned(),
+        })
+    }
+
+    pub(super) fn attach(
+        &self,
+        shell: &Rc<Shell>,
+        path: Option<PathBuf>,
+        pinned: Option<FileSource>,
+    ) -> Result<Rc<Document>, String> {
+        let original = match (path.as_deref(), pinned) {
+            (Some(path), Some(file)) => Some(
+                self.body
+                    .verified_baseline(&file, path, MAX_EDIT_BYTES, &AtomicBool::new(false))
+                    .ok_or("原文件已在磁盘上更改，请保留原标签后重试")?,
+            ),
+            (None, None) if self.body.disk_sha256.is_none() => None,
+            _ => return Err("无法确认原文件身份".into()),
+        };
+        let (format, eol) = self.body.format.restore();
+        let source = shell.owner.run(|| {
+            NativeView::recover_file(
+                self.body.text.clone(),
+                format,
+                eol,
+                original,
+                self.body.legacy_wire_sha256,
+            )
+        })?;
+        self.view.restore_source(&source);
+        let language = super::source_highlight::LanguageMode::choices()
+            .find(|mode| mode.id() == self.language)
+            .ok_or("文档语言模式无效")?;
+        let id = shell.next.get();
+        shell.next.set(id + 1);
+        let doc = shell.make_document(id, source, path, None, false);
+        doc.language_mode.set(language);
+        if self.view.rich {
+            if !doc.is_markdown() {
+                return Err("交接内容无法进入富文本".into());
+            }
+            doc.gate.to_rich();
+            if !doc.displayed_rich() {
+                return Err(doc.gate.status.get());
+            }
+        }
+        self.view.restore_view(&doc);
+        doc.auto_save.ignore_restored(doc.source.dirty_revision());
+        Ok(doc)
     }
 }
 
@@ -673,7 +767,12 @@ fn select_startup(
     startup: &StartupMode,
     recovery_enabled: bool,
 ) -> io::Result<RecoveryStartup> {
-    if !recovery_enabled || matches!(startup, StartupMode::Explicit(_)) {
+    if !recovery_enabled
+        || matches!(
+            startup,
+            StartupMode::Explicit(_) | StartupMode::TabTransfer(_)
+        )
+    {
         // An explicit window gets its own lease before looking at any previous window.
         return Ok(RecoveryStartup {
             disk: claim_new_window(directory)?,
@@ -703,7 +802,9 @@ fn select_startup(
             files.sort_unstable_by(|a, b| b.cmp(a));
             files.into_iter().map(|(_, id)| id).collect()
         }
-        StartupMode::Explicit(_) => unreachable!("explicit startup returned above"),
+        StartupMode::Explicit(_) | StartupMode::TabTransfer(_) => {
+            unreachable!("explicit startup returned above")
+        }
     };
 
     let mut chosen = None;
@@ -861,7 +962,11 @@ pub(super) fn checkpoint(shell: &Rc<Shell>, force: bool) {
     let Some(session) = shell.session.borrow().clone() else {
         return;
     };
-    if !enabled(shell) || session.closing_with_drafts.get() || !force && session.writing.get() {
+    if !enabled(shell)
+        || shell.handoff_pending.get()
+        || session.closing_with_drafts.get()
+        || !force && session.writing.get()
+    {
         return;
     }
     let (signature, bodies) = collect(shell, true);
@@ -927,6 +1032,74 @@ fn write_snapshot(
 
 pub(super) fn can_keep_drafts(shell: &Shell) -> bool {
     enabled(shell) && shell.session.borrow().is_some()
+}
+
+pub(super) async fn retain_closed_tab(shell: &Shell, doc: &Rc<Document>) -> io::Result<()> {
+    let session = shell
+        .session
+        .borrow()
+        .clone()
+        .filter(|_| enabled(shell))
+        .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
+    let (signature, mut bodies) = collect(shell, true);
+    let mut record = signature.0;
+    let id = doc.id;
+    let matches_doc = |revision| {
+        doc.source.dirty_revision() == Some(revision)
+            && shell
+                .docs
+                .with(|docs| docs.iter().any(|current| Rc::ptr_eq(current, doc)))
+    };
+    let revision = signature
+        .1
+        .into_iter()
+        .find(|(entry, _)| *entry == id)
+        .map(|(_, revision)| revision)
+        .filter(|revision| matches_doc(*revision))
+        .ok_or_else(|| io::Error::other("此标签没有可保留的恢复草稿"))?;
+    let tab_index = record
+        .tabs
+        .iter()
+        .position(|tab| tab.id == id)
+        .ok_or_else(|| io::Error::other("此标签已关闭"))?;
+    let capture_index = bodies
+        .iter()
+        .position(|(entry, _)| *entry == id)
+        .ok_or_else(|| io::Error::other("无法捕获此标签的修改"))?;
+    let capture = bodies.swap_remove(capture_index).1;
+    let mut retained = record.tabs.remove(tab_index);
+    let original_path = doc.path.get();
+    if record.active == id {
+        record.active = shell.docs.with(|docs| {
+            docs.iter()
+                .rev()
+                .find(|current| current.id != id)
+                .map_or(0, |current| current.id)
+        });
+    }
+    if record.split.as_ref().is_some_and(|split| split.id == id) {
+        record.split = None;
+    }
+    let disk = session.disk.clone();
+    let sequence = session.sequence.get() + 1;
+    session.sequence.set(sequence);
+    session.closing_with_drafts.set(true);
+    let result = blocking(move || {
+        retained.draft = Some(capture.materialize());
+        record.tabs.push(retained.clone());
+        write_snapshot(&disk, sequence, record, bodies, true)?;
+        Ok::<_, io::Error>(retained)
+    })
+    .await;
+    session.closing_with_drafts.set(false);
+    session.writing.set(false);
+    *session.last.borrow_mut() = None;
+    let retained = result.map_err(io::Error::other)??;
+    if !matches_doc(revision) || doc.path.get() != original_path {
+        return Err(io::Error::other("草稿写入时文档已变化，请重新操作"));
+    }
+    session.retained.borrow_mut().push(retained);
+    Ok(())
 }
 
 pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
@@ -1282,6 +1455,10 @@ pub(super) fn apply_scroll(doc: &Document, rich: bool) {
 }
 
 #[cfg(test)]
+#[path = "session_recovery/closed_tab_tests.rs"]
+mod closed_tab_tests;
+
+#[cfg(test)]
 #[path = "recovery_save_copy_tests.rs"]
 mod save_copy_tests;
 
@@ -1474,6 +1651,8 @@ mod tests {
                 tabs: Some(8),
                 selection: Some((vec![(2, 6)], 0)),
                 scroll: Some((0.0, 20.0)),
+                zoom_percent: None,
+                reading_anchor: None,
             },
             draft: Some(Draft {
                 text: "private draft\r\nsecond\n".into(),

@@ -7,6 +7,7 @@ use std::{
 pub const NEW_WINDOW: &str = "--texzi-new-window";
 pub const RESUME_WINDOW: &str = "--texzi-restore-window=";
 pub const STARTUP_FAULT: &str = "--tx00-fail-window-create";
+pub const TAB_TRANSFER: &str = "--texzi-tab-transfer=";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GotoRequest {
@@ -53,6 +54,7 @@ pub enum StartupMode {
     RestoreAll,
     RestoreWindow(String),
     Explicit(StartupLaunchRequest),
+    TabTransfer(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,6 +75,23 @@ pub fn parse_gui_args(
     let mut resume = None;
     let mut positional = false;
     let mut args = args.into_iter();
+    let first = args.next();
+    if let Some(token) = first
+        .as_ref()
+        .and_then(|arg| arg.to_str())
+        .and_then(|arg| arg.strip_prefix(TAB_TRANSFER))
+    {
+        if args.next().is_some()
+            || token.len() != 64
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        {
+            return Err(LaunchError("无效的标签交接编号".into()));
+        }
+        return Ok(StartupMode::TabTransfer(token.to_owned()));
+    }
+    let mut args = first.into_iter().chain(args);
     while let Some(arg) = args.next() {
         if positional {
             request.files.push(arg.into());
@@ -360,6 +379,20 @@ mod tests {
             "--workspace 需要一个文件夹路径"
         );
         assert!(parse(&["--workspace", r".\--goto", "--", "--workspace"]).is_ok());
+    }
+
+    #[test]
+    fn tab_handoff_accepts_only_one_opaque_token() {
+        let token = "ab73".repeat(16);
+        let flag = format!("{TAB_TRANSFER}{token}");
+        assert_eq!(parse(&[&flag]).unwrap(), StartupMode::TabTransfer(token));
+        assert!(parse(&[&flag, "notes.md"]).is_err());
+        assert!(parse(&[NEW_WINDOW, &flag]).is_err());
+        assert!(parse(&["--texzi-tab-transfer=../draft.json"]).is_err());
+        assert!(matches!(
+            parse(&["--", &flag]).unwrap(),
+            StartupMode::Explicit(_)
+        ));
     }
 
     #[test]

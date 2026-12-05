@@ -1,10 +1,37 @@
 use super::*;
 
+const OPEN_PAIR: &str = "打开成对编辑组";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Placement {
     Single,
     Combined,
     RepresentedInCombined,
+}
+
+/// The bookshelf keeps the original pair while showing an independent file.
+/// Its two documents and the secondary view stay owned by `Shell`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ShelfPair {
+    pub(super) primary: u64,
+    pub(super) secondary: u64,
+    pub(super) second_active: bool,
+    pub(super) suspended: bool,
+}
+
+impl ShelfPair {
+    pub(super) fn new(primary: u64, secondary: u64, second_active: bool) -> Self {
+        Self {
+            primary,
+            secondary,
+            second_active,
+            suspended: false,
+        }
+    }
+
+    pub(super) fn placement(self, id: u64) -> Placement {
+        placement(id, self.primary, Some(self.secondary))
+    }
 }
 
 pub(super) fn placement(id: u64, primary: u64, secondary: Option<u64>) -> Placement {
@@ -26,57 +53,127 @@ pub(super) fn render(
     first: Rc<Document>,
     second: Rc<Document>,
 ) -> impl IntoElement {
+    paired(shell, first, second, false)
+}
+
+pub(super) fn render_shelf(
+    shell: Rc<Shell>,
+    first: Rc<Document>,
+    second: Rc<Document>,
+) -> impl IntoElement {
+    paired(shell, first, second, true)
+}
+
+fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bool) -> View {
     let width = shell.clone();
     let settings_tab = shell.settings_tab;
+    let down = shell.split_down;
+    let primary = first.id;
+    let selected_shell = shell.clone();
+    let activate = shell.clone();
     view()
         .relative()
-        .h(px(metric("tab")))
-        .w(move || {
-            px(if width.compact_menu() {
-                220.0
+        .h(move || {
+            px(if shelf && down.get() {
+                metric("tab") * 2.0
             } else {
-                1.7 * metric("tabLimit")
+                metric("tab")
+            })
+        })
+        .when(!shelf, |pair| {
+            pair.w(move || {
+                px(if width.compact_menu() {
+                    220.0
+                } else {
+                    1.7 * metric("tabLimit")
+                })
             })
         })
         .flex_shrink_0()
         .flex_row()
         .items_center()
+        .when(shelf, |pair| {
+            pair.w_full()
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
+                .focusable(true)
+                .role(AccessibilityRole::Group)
+                .label(OPEN_PAIR)
+                .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
+                .on_press(move || {
+                    if activate.handoff_pending.get() || activate.modal.get() {
+                        return;
+                    }
+                    let Some(pair) = activate.shelf_pair.get_untracked().filter(|pair| pair.primary == primary) else {
+                        return;
+                    };
+                    let second = if pair.suspended {
+                        pair.second_active
+                    } else {
+                        activate.second_active.get_untracked()
+                    };
+                    activate.activate_shelf_pair(primary, second);
+                })
+        })
+        .style_when(move || shelf && down.get(), |pair| pair.flex_col())
         .px(px(2.0))
         .gap(px(2.0))
         .rounded(px(metric("tabRadius")))
         .border(border_width)
         .border_color(divider)
         .bg(move || {
-            if settings_tab.get() == SettingsTab::Active {
+            if settings_tab.get() == SettingsTab::Active
+                || shelf
+                    && selected_shell
+                        .shelf_pair
+                        .get()
+                        .is_some_and(|pair| pair.suspended)
+            {
                 rgba(0).into()
             } else {
                 current_color("tab-active-bg")
             }
         })
-        .child(side(shell.clone(), first, false))
+        .child(side(shell.clone(), first, false, shelf, primary))
         .child(
             view()
-                .w(px(1.0))
-                .h(px(14.0))
+                .w(move || px(if shelf && down.get() { 24.0 } else { 1.0 }))
+                .h(move || px(if shelf && down.get() { 1.0 } else { 14.0 }))
                 .flex_shrink_0()
                 .bg(divider)
                 .pointer_events(PointerEvents::None),
         )
-        .child(side(shell, second, true))
+        .child(side(shell, second, true, shelf, primary))
 }
 
-fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+fn side(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    shelf: bool,
+    primary: u64,
+) -> impl IntoElement {
     let activate = shell.clone();
     let close = shell.clone();
-    let closing_doc = doc.clone();
+    let locking = shell.clone();
     let naming_doc = doc.clone();
     let path = doc.path;
     let group = if second { 2 } else { 1 };
     let id = doc.id;
+    let target = if second {
+        tab_actions::Target::Secondary(id)
+    } else {
+        tab_actions::Target::Document(id)
+    };
     let settings_tab = shell.settings_tab;
     let second_active = shell.second_active;
-    let selected =
-        move || settings_tab.get() != SettingsTab::Active && second_active.get() == second;
+    let down = shell.split_down;
+    let pair = shell.shelf_pair;
+    let selected = move || {
+        settings_tab.get() != SettingsTab::Active
+            && second_active.get() == second
+            && !(shelf && pair.get().is_some_and(|pair| pair.suspended))
+    };
     let icon = move || {
         if let Some(kind) = path.with(|path| path.as_deref().and_then(file_kind)) {
             file_type_chip(kind).into_element()
@@ -93,6 +190,7 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             .unwrap_or_else(|| format!("未命名-{id}"))
     })
     .min_w(px(0.0))
+    .when(shelf, |label| label.flex_shrink(1.0).whitespace_nowrap())
     .text_size(px(font_size("label")))
     .number_of_lines(1)
     .text_overflow(EllipsizeMode::Tail);
@@ -133,6 +231,13 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         })
         .selected(selected)
         .on_press(move |_: &()| {
+            if activate.handoff_pending.get() {
+                return;
+            }
+            if shelf {
+                activate.activate_shelf_pair(primary, second);
+                return;
+            }
             let from_settings = activate.settings_active();
             activate.focus_group(group);
             if from_settings {
@@ -146,51 +251,70 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     };
     let half = view()
         .group_named(TAB_CLOSE_GROUP)
+        .w_full()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
         .flex_row()
-        .items_center();
-    let close_button = tab_close_button(
-        shell,
-        if second {
-            "关闭编辑组 2"
-        } else {
-            "关闭编辑组 1 的标签"
-        },
-        selected,
+        .items_center()
+        .style_when(
+            move || shelf && down.get(),
+            |half| half.w_full().h(px(metric("tab") - 2.0)),
+        );
+    let close_button = when(
+        move || locking.tab_actions.locked(target),
+        tab_actions::lock_badge,
+    )
+    .otherwise({
+        let shell = shell.clone();
         move || {
-            if close.modal.get() || closing_doc.gate.busy() {
-                return;
-            }
-            if second {
-                close.leave_second_group();
-            } else {
-                close.close_tab(id);
-            }
-            if !close.modal.get() {
-                close.restore_editor_focus();
-            }
-        },
-    );
-    if second {
+            let close = close.clone();
+            tab_close_button(
+                shell.clone(),
+                if second {
+                    "关闭编辑组 2"
+                } else {
+                    "关闭编辑组 1 的标签"
+                },
+                selected,
+                move || tab_actions::request_close(&close, target),
+            )
+        }
+    });
+    let half = if second {
         half.child(button).child(close_button)
     } else {
         half.child(close_button).child(button)
-    }
+    };
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .style_when(
+            move || shelf && down.get(),
+            |style| style.w_full().h(px(metric("tab") - 2.0)),
+        )
+        .child(tab_actions::decorate(shell, target, half))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size};
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size, ViewKind,
+    };
     use nsh_core::{element::Root, platform::Os};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const FIRST: &str = "编辑组 1：C:\\fixture\\left\\report.md（已保存）";
     const SECOND: &str = "编辑组 2：C:\\fixture\\right\\report.md（已保存）";
     const REPLACED: &str = "编辑组 1：C:\\fixture\\left\\replaced.md（已保存）";
     const REPLACE_DOCUMENT: &str = "replace fixture document";
+    const OTHER: &str = "测试独立文档";
+    const SETTINGS: &str = "测试依次进入设置";
+    const NEXT: &str = "测试轮换到下一纸面";
+    const LONG_STEM: &str = "有一段需要截断但可访问名称仍完整保留的编辑资料";
+    const SHORT_STEM: &str = "右半";
 
     #[derive(Clone, Copy)]
     struct ShownTabs {
@@ -204,6 +328,101 @@ mod tests {
         static SHOWN_TABS: Cell<ShownTabs> = const { Cell::new(ShownTabs {
             active: 0, primary: 0, secondary: None, secondary_still_open: false,
         }) };
+        static SHELF_DOWN: Cell<bool> = const { Cell::new(false) };
+        static SHELF_ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
+        static SHELF_IDS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+    }
+
+    #[component]
+    fn ShelfPairGeometryFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+        let [first, second] = [LONG_STEM, SHORT_STEM].map(|stem| {
+            shell.add_with_mode(
+                NativeView::fixture("unchanged"),
+                Some(Path::new(r"C:\fixture").join(format!("{stem}.md"))),
+                Some(false),
+            )
+        });
+        shell.activate_primary(first.id);
+        let edge = if SHELF_DOWN.get() {
+            tab_drag::Edge::Bottom
+        } else {
+            tab_drag::Edge::Right
+        };
+        shell.request_tab_split(tab_actions::Target::Document(second.id), edge);
+
+        let responsive = shell.clone();
+        let inline = shell.clone();
+        view().relative().size_full().child(
+            when(
+                move || !window_metrics::sidebar_is_drawer(responsive.content_width()),
+                move || file_sidebar(inline.clone(), false),
+            )
+            .otherwise(move || file_sidebar(shell.clone(), true)),
+        )
+    }
+
+    #[component]
+    fn ShelfPairFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+        let first = shell.add_with_mode(
+            NativeView::fixture("left"),
+            Some(r"C:\fixture\left\report.md".into()),
+            Some(false),
+        );
+        let second = shell.add_with_mode(
+            NativeView::fixture("right"),
+            Some(r"C:\fixture\right\report.md".into()),
+            Some(false),
+        );
+        let other = shell.add_with_mode(NativeView::fixture("other"), None, Some(false));
+        SHELF_IDS.set([first.id, second.id, other.id]);
+        shell.activate_primary(first.id);
+        let edge = if SHELF_DOWN.get() {
+            tab_drag::Edge::Bottom
+        } else {
+            tab_drag::Edge::Right
+        };
+        shell.request_tab_split(tab_actions::Target::Document(second.id), edge);
+        assert_eq!(shell.split_down.get(), SHELF_DOWN.get());
+        let watched = shell.clone();
+        effect(move || SHELF_ACTIVE.set(watched.current().map(|doc| doc.id)));
+        let pick_other = shell.clone();
+        let preferences = shell.clone();
+        let cycle = shell.clone();
+        view()
+            .child(render_shelf(shell, first, second))
+            .child(
+                nsh_base::button()
+                    .accessibility_label(OTHER)
+                    .on_press(move |_: &()| {
+                        pick_other.activate_primary(other.id);
+                    }),
+            )
+            .child(
+                nsh_base::button()
+                    .accessibility_label(SETTINGS)
+                    .on_press(move |_: &()| {
+                        preferences.show_settings();
+                    }),
+            )
+            .child(
+                nsh_base::button()
+                    .accessibility_label(NEXT)
+                    .on_press(move |_: &()| {
+                        cycle.step_document_tab(true);
+                    }),
+            )
     }
 
     #[component]
@@ -253,13 +472,95 @@ mod tests {
     }
 
     fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut BTreeMap<String, NodeId>) {
+        settle_geometry(core, labels, None);
+    }
+
+    #[derive(Default)]
+    struct ShelfGeometry {
+        parents: BTreeMap<NodeId, NodeId>,
+        stems: BTreeMap<NodeId, &'static str>,
+        scrolls: BTreeSet<NodeId>,
+    }
+
+    impl ShelfGeometry {
+        fn observe(&mut self, item: &MountItem) {
+            match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => {
+                    self.scrolls.insert(*id);
+                }
+                MountItem::Insert { parent, child, .. } => {
+                    self.parents.insert(*child, *parent);
+                }
+                MountItem::Remove { id } => {
+                    self.parents.remove(id);
+                }
+                MountItem::Delete { id } => {
+                    self.parents.remove(id);
+                    self.stems.remove(id);
+                    self.scrolls.remove(id);
+                }
+                MountItem::Text { id, text, .. } => {
+                    if let Some(stem) = [LONG_STEM, SHORT_STEM]
+                        .into_iter()
+                        .find(|stem| text.text.as_str() == *stem)
+                    {
+                        self.stems.insert(*id, stem);
+                    } else {
+                        self.stems.remove(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn ancestors(&self, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+            std::iter::successors(self.parents.get(&node).copied(), |parent| {
+                self.parents.get(parent).copied()
+            })
+        }
+
+        fn scroll_for_pair(&self, pair: NodeId) -> Option<NodeId> {
+            self.ancestors(pair)
+                .find(|parent| self.scrolls.contains(parent))
+        }
+
+        fn text_in_button(&self, button: NodeId, stem: &str) -> NodeId {
+            let matching = |(&node, &name): (&NodeId, &&str)| {
+                name == stem && self.ancestors(node).any(|parent| parent == button)
+            };
+            let mut matches = self.stems.iter().filter(|entry| matching(*entry));
+            let (&node, _) = matches
+                .next()
+                .unwrap_or_else(|| panic!("stem {stem:?} under button {button}"));
+            assert!(
+                matches.next().is_none(),
+                "duplicate stem under button {button}"
+            );
+            node
+        }
+    }
+
+    fn settle_geometry(
+        core: &mut Core<ApproxTextEngine>,
+        labels: &mut BTreeMap<String, NodeId>,
+        mut geometry: Option<&mut ShelfGeometry>,
+    ) {
         for _ in 0..4 {
             core.run_component_tasks();
             if let Some(batch) = core.commit() {
                 for item in batch.items {
+                    if let Some(geometry) = geometry.as_deref_mut() {
+                        geometry.observe(&item);
+                    }
                     match item {
                         MountItem::ViewProps { id, props } => {
                             if let Some(label) = props.accessibility.label {
+                                if label.as_ref() == OPEN_PAIR {
+                                    assert_eq!(props.focusable, Some(true));
+                                }
                                 labels.insert(label.to_string(), id);
                             }
                         }
@@ -303,6 +604,157 @@ mod tests {
             file_stem(Path::new("未命名-2")).as_deref(),
             Some("未命名-2")
         );
+    }
+
+    #[test]
+    fn suspended_shelf_preserves_the_two_original_document_identities() {
+        let pair = ShelfPair {
+            suspended: true,
+            ..ShelfPair::new(7, 11, true)
+        };
+        assert_eq!(pair.placement(7), Placement::Combined);
+        assert_eq!(pair.placement(11), Placement::RepresentedInCombined);
+        assert_eq!(pair.placement(19), Placement::Single);
+        assert!(pair.second_active);
+    }
+
+    #[test]
+    fn focusable_bookshelf_pair_resumes_its_last_half_on_both_axes() {
+        for down in [false, true] {
+            SHELF_DOWN.set(down);
+            let size = Size::new(px(720.0), px(520.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(nsh_core::element::Environment {
+                os: Os::Windows,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<ShelfPairFixture>(|| ()));
+            let mut labels = BTreeMap::new();
+            settle(&mut core, &mut labels);
+            let [first, second, other] = SHELF_IDS.get();
+            let mut press = |name, expected| {
+                assert!(core.component_event(labels[name], EventKind::Press, &EventPayload::None));
+                settle(&mut core, &mut labels);
+                assert_eq!(SHELF_ACTIVE.get(), expected, "axis={down} target={name}");
+            };
+            press(SECOND, Some(second));
+            press(OTHER, Some(other));
+            press(OPEN_PAIR, Some(second));
+            press(FIRST, Some(first));
+            press(OTHER, Some(other));
+            press(SETTINGS, None);
+            press(OPEN_PAIR, Some(first));
+            press(NEXT, Some(second));
+            press(SETTINGS, None);
+            press(OPEN_PAIR, Some(second));
+        }
+    }
+
+    #[test]
+    fn bookshelf_pair_and_its_controls_stay_inside_the_live_sidebar_scroll_slot() {
+        fn contains(container: nsh_core::Measurement, item: nsh_core::Measurement) -> bool {
+            let tolerance = px(1.0);
+            item.frame.size.width.0 > 0.0
+                && item.frame.size.height.0 > 0.0
+                && item.page.x >= container.page.x - tolerance
+                && item.page.y >= container.page.y - tolerance
+                && item.page.x + item.frame.size.width
+                    <= container.page.x + container.frame.size.width + tolerance
+                && item.page.y + item.frame.size.height
+                    <= container.page.y + container.frame.size.height + tolerance
+        }
+
+        for down in [false, true] {
+            SHELF_DOWN.set(down);
+            let size = Size::new(px(960.0), px(640.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(nsh_core::element::Environment {
+                os: Os::Windows,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<ShelfPairGeometryFixture>(|| ()));
+            let mut labels = BTreeMap::new();
+            let mut geometry = ShelfGeometry::default();
+            let mut widths = Vec::new();
+            let mut list_starts = Vec::new();
+            for (width, height) in [
+                (960.0, 640.0),
+                (601.0, 640.0),
+                (335.0, 240.0),
+                (960.0, 640.0),
+            ] {
+                core.set_viewport(Size::new(px(width), px(height)));
+                settle_geometry(&mut core, &mut labels, Some(&mut geometry));
+                let case = format!("axis={down} client={width}x{height}");
+                let pair_id = *labels
+                    .get(OPEN_PAIR)
+                    .unwrap_or_else(|| panic!("{case}: missing pair"));
+                let slot_id = geometry
+                    .scroll_for_pair(pair_id)
+                    .unwrap_or_else(|| panic!("{case}: pair {pair_id} has no scroll ancestor"));
+                let slot = core
+                    .measure(slot_id)
+                    .unwrap_or_else(|| panic!("{case}: scroll {slot_id} was not laid out"));
+                let pair = core
+                    .measure(pair_id)
+                    .unwrap_or_else(|| panic!("{case}: pair {pair_id} was not laid out"));
+                assert!(contains(slot, pair), "{case} slot={slot:?} pair={pair:?}");
+                assert!(
+                    (slot.frame.size.width.0 - pair.frame.size.width.0).abs() <= 1.0,
+                    "{case} slot={slot:?} pair={pair:?}"
+                );
+                widths.push(slot.frame.size.width.0);
+                list_starts.push(slot.page.x.0);
+
+                let mut halves = [pair; 2];
+                for (i, stem) in [LONG_STEM, SHORT_STEM].into_iter().enumerate() {
+                    let group = format!("编辑组 {}：", i + 1);
+                    let label = labels
+                        .iter()
+                        .find(|(label, _)| label.starts_with(&group) && label.contains(stem))
+                        .map(|(_, id)| *id)
+                        .expect("both independently named halves remain mounted");
+                    let button = core
+                        .measure(label)
+                        .unwrap_or_else(|| panic!("{case}: button {label} was not laid out"));
+                    let text_id = geometry.text_in_button(label, stem);
+                    let text = core
+                        .measure(text_id)
+                        .unwrap_or_else(|| panic!("{case}: tab text {text_id} was not laid out"));
+                    assert!(
+                        contains(pair, button),
+                        "axis={down} client={width} button={button:?}"
+                    );
+                    assert!(
+                        contains(button, text),
+                        "axis={down} client={width} stem={stem:?} button={button:?} text={text:?}"
+                    );
+                    halves[i] = button;
+                }
+                if down {
+                    assert!(
+                        halves[0].page.y + halves[0].frame.size.height
+                            <= halves[1].page.y + px(1.0)
+                    );
+                } else {
+                    assert!(
+                        halves[0].page.x + halves[0].frame.size.width <= halves[1].page.x + px(1.0)
+                    );
+                }
+                for close in ["关闭编辑组 1 的标签", "关闭编辑组 2"] {
+                    let button = core.measure(labels[close]).unwrap();
+                    assert!(
+                        contains(pair, button),
+                        "axis={down} client={width} close={close}"
+                    );
+                }
+            }
+            assert!(widths[0] > widths[1] + 20.0);
+            assert!((widths[0] - widths[3]).abs() <= 1.0);
+            assert!(list_starts[2] > list_starts[0] + 20.0);
+        }
     }
 
     #[test]

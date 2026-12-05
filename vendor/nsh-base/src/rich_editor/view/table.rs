@@ -331,6 +331,10 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .border_b(px(1.0))
         .border_color(move || theme().border)
         .when(header, |v| v.bg(move || theme().muted))
+        .style_when(
+            move || !header && at.get().2 % 2 == 0 && tokens().color("paper-subtle").is_some(),
+            |style| style.bg(move || tokens().color("paper-subtle").unwrap_or(theme().background)),
+        )
         .child(when(selected, move || {
             part(
                 view()

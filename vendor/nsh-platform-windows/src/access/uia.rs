@@ -35,7 +35,7 @@ use windows::{
     core::{BOOL, BSTR, Error, HRESULT, IUnknown, IUnknownImpl, PCWSTR, Result, implement},
 };
 
-use super::{Control, Exposed, Part, part, toggled};
+use super::{Control, Exposed, Part, menu_radio_selection, part, selection_item_selected, toggled};
 use crate::{
     geom::Mat4,
     surface::Surface,
@@ -873,14 +873,16 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             };
             match pattern {
                 UIA_InvokePatternId => {
-                    toggled(a).is_none()
-                        && (s.events.contains(nsh_core::EventKind::Press)
-                            || a.actions.iter().any(|x| &*x.name == "activate"))
+                    let activate = a.actions.iter().any(|x| &*x.name == "activate");
+                    (toggled(a).is_none()
+                        && (activate || s.events.contains(nsh_core::EventKind::Press)))
+                        || (a.role == nsh_core::AccessibilityRole::MenuItemRadio && activate)
                 }
                 UIA_TogglePatternId => toggled(a).is_some(),
                 UIA_ExpandCollapsePatternId => a.state.expanded.is_some(),
                 UIA_SelectionItemPatternId => {
-                    a.state.selected
+                    menu_radio_selection(a).is_some()
+                        || a.state.selected
                         || matches!(
                             control,
                             Control::TabItem
@@ -931,6 +933,10 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 Var::opt_str(view.state().props.accessibility.description.as_deref())
             }
             UIA_IsEnabledPropertyId => Var::bool(!view.state().props.accessibility.state.disabled),
+            UIA_SelectionItemIsSelectedPropertyId if control == Control::MenuItem => {
+                menu_radio_selection(&view.state().props.accessibility)
+                    .map_or_else(Var::empty, Var::bool)
+            }
             UIA_IsKeyboardFocusablePropertyId => Var::bool(
                 control.focusable() || view.state().events.contains(nsh_core::EventKind::Press),
             ),
@@ -1229,8 +1235,17 @@ impl Element_Impl {
     /// Selects (or deselects) as a tap would.
     fn select(&self, select: bool) -> Result<()> {
         let t = self.enabled()?;
-        if t.view.state().props.accessibility.state.selected == select {
-            return Ok(());
+        {
+            let state = t.view.state();
+            let accessibility = &state.props.accessibility;
+            if selection_item_selected(accessibility) == select {
+                return Ok(());
+            }
+            if !select && menu_radio_selection(accessibility).is_some() {
+                // A radio menu choice can be replaced by another option.
+                // Deselecting it must never execute the item's command.
+                return Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)));
+            }
         }
         if super::activate(&t.surface, &t.view) {
             Ok(())
@@ -1272,12 +1287,20 @@ impl ISelectionItemProvider_Impl for Element_Impl {
 
     fn IsSelected(&self) -> Result<BOOL> {
         let t = self.target()?;
-        Ok(t.view.state().props.accessibility.state.selected.into())
+        Ok(selection_item_selected(&t.view.state().props.accessibility).into())
     }
 
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
         let t = self.target()?;
-        match super::parent_element(&t.view) {
+        let mut parents =
+            std::iter::successors(super::parent_element(&t.view), super::parent_element);
+        let parent = if menu_radio_selection(&t.view.state().props.accessibility).is_some() {
+            // A scroll pane or group can sit between a menu and its choices.
+            parents.find(|view| control_of(view) == Some(Control::Menu))
+        } else {
+            parents.next()
+        };
+        match parent {
             Some(p) => Ok(simple(self.key, Some(&p))),
             None => none(),
         }
@@ -1386,6 +1409,209 @@ fn control_type(c: Control) -> UIA_CONTROLTYPE_ID {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::{
+        Accessibility, AccessibilityActionDef, AccessibilityRole, AccessibilityState, EventKind,
+        EventPayload, MountItem, PayloadValue, ViewProps,
+    };
+    use windows::core::Interface;
+
+    fn mount_control(
+        surface: &Rc<Surface>,
+        id: NodeId,
+        parent: NodeId,
+        kind: ViewKind,
+        accessibility: Accessibility,
+    ) -> NshView {
+        let mut mounter = surface.mounter.borrow_mut();
+        for item in [
+            MountItem::Create { id, kind },
+            MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            },
+            MountItem::ViewProps {
+                id,
+                props: Box::new(ViewProps {
+                    accessibility,
+                    ..Default::default()
+                }),
+            },
+        ] {
+            mounter.apply(surface, &item);
+        }
+        mounter.views.get(id).unwrap()
+    }
+
+    fn assert_activate_event(surface: &Surface, expected: NodeId) {
+        let events = surface.take_events();
+        assert!(matches!(
+            events.as_slice(),
+            [(node, EventKind::AccessibilityAction, EventPayload::Map(args))]
+                if *node == expected
+                    && matches!(args.as_slice(),
+                        [("actionName", PayloadValue::Str(action))] if action == "activate")
+        ));
+    }
+
+    #[test]
+    fn radio_menu_providers_expose_both_choices_and_keep_invoke_separate() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let menu = mount_control(
+            &surface,
+            2,
+            ROOT_ID,
+            ViewKind::View,
+            Accessibility {
+                role: AccessibilityRole::Menu,
+                ..Default::default()
+            },
+        );
+        let scroll = mount_control(
+            &surface,
+            3,
+            menu.id(),
+            ViewKind::Scroll,
+            Accessibility::default(),
+        );
+        let first = mount_control(
+            &surface,
+            4,
+            scroll.id(),
+            ViewKind::View,
+            radio(Checked::True),
+        );
+        let second = mount_control(
+            &surface,
+            5,
+            scroll.id(),
+            ViewKind::View,
+            radio(Checked::False),
+        );
+        let checkbox = mount_control(
+            &surface,
+            6,
+            scroll.id(),
+            ViewKind::View,
+            Accessibility {
+                role: AccessibilityRole::MenuItemCheckbox,
+                ..radio(Checked::True)
+            },
+        );
+
+        let provider = |view: &NshView| simple(surface.key(), Some(view));
+        // SAFETY: every COM interface belongs to this in-process, windowless fixture.
+        unsafe {
+            assert!(
+                provider(&checkbox)
+                    .GetPatternProvider(UIA_SelectionItemPatternId)
+                    .is_err()
+            );
+            let radios = [&first, &second].map(|row| {
+                let raw = provider(row);
+                let selection = raw
+                    .GetPatternProvider(UIA_SelectionItemPatternId)
+                    .unwrap()
+                    .cast::<ISelectionItemProvider>()
+                    .unwrap();
+                let invoke = raw
+                    .GetPatternProvider(UIA_InvokePatternId)
+                    .unwrap()
+                    .cast::<IInvokeProvider>()
+                    .unwrap();
+                let toggle = raw
+                    .GetPatternProvider(UIA_TogglePatternId)
+                    .unwrap()
+                    .cast::<IToggleProvider>()
+                    .unwrap();
+                let container = selection.SelectionContainer().unwrap();
+                let container_type = Var(container
+                    .GetPropertyValue(UIA_ControlTypePropertyId)
+                    .unwrap());
+                let inner = &*container_type.0.Anonymous.Anonymous;
+                assert_eq!(inner.vt, VT_I4);
+                assert_eq!(inner.Anonymous.lVal, UIA_MenuControlTypeId.0);
+                (raw, selection, invoke, toggle)
+            });
+            for (i, row) in [&first, &second].into_iter().enumerate() {
+                assert_radio_selection(&radios[i].0, &radios[i].1, &radios[i].3, i == 0);
+                super::super::update(&surface, row);
+                assert_eq!(row.state().access.spec.as_ref().unwrap().selected, i == 0);
+            }
+            radios[0].1.Select().unwrap();
+            radios[1].1.RemoveFromSelection().unwrap();
+            assert_eq!(
+                radios[0].1.RemoveFromSelection().unwrap_err().code(),
+                HRESULT(UIA_E_INVALIDOPERATION as i32)
+            );
+            assert!(surface.take_events().is_empty());
+
+            radios[0].2.Invoke().unwrap();
+            assert_activate_event(&surface, first.id());
+            radios[1].1.Select().unwrap();
+            assert_activate_event(&surface, second.id());
+
+            first.state_mut().props.accessibility.state.selected = true;
+            first.state_mut().props.accessibility.state.checked = Some(Checked::False);
+            second.state_mut().props.accessibility.state.checked = Some(Checked::True);
+            for (i, row) in [&first, &second].into_iter().enumerate() {
+                assert_radio_selection(&radios[i].0, &radios[i].1, &radios[i].3, i == 1);
+                super::super::update(&surface, row);
+                assert_eq!(row.state().access.spec.as_ref().unwrap().selected, i == 1);
+            }
+            radios[1].1.AddToSelection().unwrap();
+            assert!(surface.take_events().is_empty());
+        }
+    }
+
+    fn radio(checked: Checked) -> Accessibility {
+        Accessibility {
+            role: AccessibilityRole::MenuItemRadio,
+            state: AccessibilityState {
+                checked: Some(checked),
+                ..Default::default()
+            },
+            actions: vec![AccessibilityActionDef {
+                name: "activate".into(),
+                label: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn assert_radio_selection(
+        raw: &IRawElementProviderSimple,
+        selection: &ISelectionItemProvider,
+        toggle: &IToggleProvider,
+        selected: bool,
+    ) {
+        // SAFETY: the test retains the real in-process provider throughout the reads.
+        unsafe {
+            assert_eq!(selection.IsSelected().unwrap(), BOOL::from(selected));
+            assert_eq!(
+                toggle.ToggleState().unwrap(),
+                toggle_state(Some(if selected {
+                    Checked::True
+                } else {
+                    Checked::False
+                }))
+            );
+            let value = Var(raw
+                .GetPropertyValue(UIA_SelectionItemIsSelectedPropertyId)
+                .unwrap());
+            let inner = &*value.0.Anonymous.Anonymous;
+            assert_eq!(inner.vt, VT_BOOL);
+            assert_eq!(
+                inner.Anonymous.boolVal,
+                if selected {
+                    VARIANT_TRUE
+                } else {
+                    VARIANT_FALSE
+                }
+            );
+        }
+    }
 
     #[test]
     fn aria_properties_name_current_and_invalid() {

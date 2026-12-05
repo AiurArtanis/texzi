@@ -11,16 +11,6 @@ pub(super) enum Selection {
     Group(MenuGroup),
 }
 
-impl Selection {
-    fn anchored_to(self, group: Option<MenuGroup>) -> bool {
-        match (self, group) {
-            (_, None) | (Self::Root, Some(MenuGroup::File)) => true,
-            (Self::Root, _) => false,
-            (Self::Group(active), Some(anchor)) => active == anchor,
-        }
-    }
-}
-
 pub(super) fn bind_group_navigation(shell: Rc<Shell>) {
     effect(move || {
         if shell.compact_menu() || shell.zen.get() || shell.modal.get() {
@@ -154,44 +144,23 @@ fn finish(
     });
 }
 
-pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoElement {
+pub(super) fn anchored(shell: Rc<Shell>, icon: impl IntoElement) -> impl IntoElement {
     let selection = shell.open_title_menu;
-    let open = move || {
-        selection
-            .get()
-            .is_some_and(|selection| selection.anchored_to(group))
-    };
-    let label = group.map_or("菜单", |g| g.label().split_once('(').unwrap().0);
+    let open = move || selection.with(Option::is_some);
     let trigger = view()
-        .w(px(TITLE_MENU_WIDTH))
+        .w(px(TITLE_ICON_WIDTH))
         .h(px(27.0))
-        .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(3.0))
         .app_class(CONTROL_STATES)
         .rounded(px(7.0))
-        .bg(move || {
-            color(if open() {
-                "selected-bg"
-            } else if group.is_none() {
-                "paper-subtle"
-            } else {
-                "control-face"
-            })
-        })
-        .text_color(|| color("control-text"))
+        .style_when(open, |style| style.bg(|| color("selected-bg")))
         // Pointer users keep the editor focus until the menu records it.
         .focusable(false)
         .window_drag(false)
         .role(AccessibilityRole::Button)
-        .label(label)
-        .child(text(label).text_size(px(font_size("label"))))
-        .child(
-            group
-                .is_none()
-                .then(|| shell_glyph(CHEVRON_DOWN_ICON, 10.0)),
-        );
+        .label("菜单")
+        .child(icon);
     let toggle = shell.clone();
     let layout = shell.clone();
     nsh_base::menu()
@@ -200,7 +169,7 @@ pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoE
         .offset(px(5.0))
         .margin(px(5.0))
         .popup_class(move || {
-            let width = if group.is_none() && selection.get() == Some(Selection::Root) {
+            let width = if selection.get() == Some(Selection::Root) {
                 // Keep the next level inside the same workbench without
                 // covering the parent rows or their right-pointing arrows.
                 (layout.content_width() - TITLE_ICON_WIDTH - COMPACT_SUBMENU_WIDTH - 12.0)
@@ -218,7 +187,7 @@ pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoE
         .on_open_change(move |event: &nsh_base::MenuEvent| {
             if let nsh_base::MenuEvent::OpenChange(requested, reason) = event {
                 if *requested {
-                    toggle.show_title_menu(group);
+                    toggle.show_title_menu(None);
                 } else if open() {
                     let (generation, target) = close(&toggle);
                     if matches!(
@@ -232,14 +201,9 @@ pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoE
                 }
             }
         })
-        .child(dynamic(move || {
-            match selection
-                .get()
-                .filter(|selection| selection.anchored_to(group))?
-            {
-                Selection::Root => Some(root_items(shell.clone(), group.is_none())),
-                Selection::Group(group) => Some(group_items(shell.clone(), group)),
-            }
+        .child(dynamic(move || match selection.get()? {
+            Selection::Root => Some(root_items(shell.clone(), shell.compact_menu())),
+            Selection::Group(group) => Some(group_items(shell.clone(), group)),
         }))
 }
 
@@ -301,6 +265,7 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
     let files = shell.clone();
     let search = shell.clone();
     let toolbox = shell.clone();
+    let outline = shell.clone();
     let settings = shell.clone();
     menu_surface()
         .children(MenuGroup::ALL.into_iter().map(|group| {
@@ -338,6 +303,11 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
             })
         }))
         .child(compact.then(|| {
+            item("文档大纲", None, false, true, move || {
+                outline.run(crate::native_menu::OUTLINE_COMMAND)
+            })
+        }))
+        .child(compact.then(|| {
             item("设置", None, false, true, move || {
                 settings.show_settings()
             })
@@ -348,49 +318,51 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
 fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
     let commands = crate::native_menu::commands();
     if group == MenuGroup::Mode {
-        let command = commands
-            .iter()
-            .find(|c| c.id == crate::native_menu::ZEN_COMMAND)
-            .expect("focus-mode command");
-        let selected = shell.zen;
-        let unavailable = shell.blocked(crate::native_menu::ZEN_COMMAND);
+        use super::writing_modes::Mode;
+        use crate::native_menu::{
+            QUIET_WRITING_COMMAND, TYPEWRITER_COMMAND, WRITING_SPOTLIGHT_COMMAND, ZEN_COMMAND,
+        };
         return menu_surface()
-            .child(
-                nsh_base::menu_item()
-                    .accessibility_label(command.name.clone())
-                    .accessibility_description(unavailable.clone().map(SharedString::from))
-                    .checked(move || Some(selected.get()))
-                    .disabled(unavailable.is_some())
-                    .rounded(px(7.0))
-                    .app_class(CONTROL_STATES)
-                    .child(
-                        row()
-                            .child(when(move || selected.get(), || text("✓")))
-                            .child(row_label(command.name.clone()))
-                            .child(
-                                text(
-                                    crate::native_menu::displayed_key(command)
-                                        .unwrap_or_default()
-                                        .to_owned(),
-                                )
-                                .text_size(px(10.0)),
-                            ),
-                    )
-                    .on_select(move |_: &()| shell.run(crate::native_menu::ZEN_COMMAND)),
+            .children(
+                [
+                    (TYPEWRITER_COMMAND, Mode::Typewriter),
+                    (WRITING_SPOTLIGHT_COMMAND, Mode::Spotlight),
+                    (ZEN_COMMAND, Mode::Focus),
+                    (QUIET_WRITING_COMMAND, Mode::Quiet),
+                ]
+                .map(|(id, mode)| {
+                    let command = commands
+                        .iter()
+                        .find(|command| command.id == id)
+                        .expect("writing mode command");
+                    let status = shell.clone();
+                    let run = shell.clone();
+                    let selected = move || status.writing_mode_active(mode);
+                    let mark = selected.clone();
+                    let unavailable = shell.blocked(id);
+                    nsh_base::menu_item()
+                        .accessibility_label(command.name.clone())
+                        .accessibility_description(unavailable.clone().map(SharedString::from))
+                        .checked(move || Some(selected()))
+                        .disabled(unavailable.is_some())
+                        .rounded(px(7.0))
+                        .app_class(CONTROL_STATES)
+                        .child(
+                            row()
+                                .child(when(mark, || text("✓")))
+                                .child(row_label(command.name.clone()))
+                                .child(
+                                    text(
+                                        crate::native_menu::displayed_key(command)
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                    )
+                                    .text_size(px(10.0)),
+                                ),
+                        )
+                        .on_select(move |_: &()| run.run(id))
+                }),
             )
-            .children(crate::native_menu::PLANNED_MODES.iter().map(|&name| {
-                nsh_base::menu_item()
-                    .accessibility_label(name)
-                    .accessibility_description("即将上线")
-                    .disabled(true)
-                    .rounded(px(7.0))
-                    .app_class(CONTROL_STATES)
-                    .child(
-                        row()
-                            .child(row_label(name))
-                            .child(text("即将上线").text_size(px(10.0))),
-                    )
-            }))
             .into_element();
     }
     let mut items = Vec::new();

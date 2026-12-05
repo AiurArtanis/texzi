@@ -35,7 +35,7 @@
 //! (presses; [`activate`] sends the press as a tap would, or the
 //! `activate` action), Toggle (`accessibilityState.checked`),
 //! ExpandCollapse (`expanded`), SelectionItem (tabs, radios, options,
-//! `selected`), RangeValue (the `accessibilityValue` of sliders, progress
+//! `selected`; radio menu items' `checked`), RangeValue (sliders, progress
 //! bars, ...), Value (inputs) and Scroll (scroll views).
 //!
 //! Events are raised only while a client listens (`UiaClientsAreListening`,
@@ -347,6 +347,19 @@ pub(crate) fn toggled(a: &Accessibility) -> Option<Checked> {
     a.state.checked.or(a.state.pressed)
 }
 
+/// The checked choice of a radio menu item, including an unchecked choice.
+fn menu_radio_selection(a: &Accessibility) -> Option<bool> {
+    if a.role == Role::MenuItemRadio {
+        a.state.checked.map(|checked| checked == Checked::True)
+    } else {
+        None
+    }
+}
+
+fn selection_item_selected(a: &Accessibility) -> bool {
+    menu_radio_selection(a).unwrap_or(a.state.selected)
+}
+
 /// How the view of `s` takes part in the tree (its own state only).
 pub(crate) fn part(s: &ViewState) -> Part {
     let a = &s.props.accessibility;
@@ -564,7 +577,7 @@ fn spec_of(s: &ViewState) -> Spec {
         help: help_of(a, control),
         description: a.description.clone(),
         disabled: a.state.disabled,
-        selected: a.state.selected,
+        selected: selection_item_selected(a),
         checked: toggled(a),
         expanded: a.state.expanded,
         busy: a.state.busy,

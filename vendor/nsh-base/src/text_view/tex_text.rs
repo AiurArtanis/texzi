@@ -24,6 +24,62 @@ pub(super) fn tex_text(tex: &str) -> String {
     text
 }
 
+/// A one-line formula preview using the terminal renderer's Unicode
+/// symbols. Unsupported TeX stays in its original spelling.
+pub fn formula_preview(tex: &str) -> String {
+    if tex.len() <= 4096 && simple_formula(tex) {
+        tex_text(tex)
+    } else {
+        tex.to_owned()
+    }
+}
+
+fn simple_formula(mut source: &str) -> bool {
+    let mut script_base = false;
+    let mut converted = false;
+    while let Some(ch) = source.chars().next() {
+        source = &source[ch.len_utf8()..];
+        match ch {
+            '\\' => {
+                let length = source.bytes().take_while(u8::is_ascii_alphabetic).count();
+                let (command, rest) = source.split_at(length);
+                if symbol(command).is_none() {
+                    return false;
+                }
+                source = rest;
+                script_base = true;
+                converted = true;
+            }
+            '_' | '^' if script_base => {
+                let arg = source.trim_start_matches(' ');
+                let (digits, rest) = if let Some(group) = arg.strip_prefix('{') {
+                    let Some(parts) = group.split_once('}') else {
+                        return false;
+                    };
+                    parts
+                } else if let Some(digit) = arg.chars().next() {
+                    arg.split_at(digit.len_utf8())
+                } else {
+                    return false;
+                };
+                let number = digits.strip_prefix(['+', '-']).unwrap_or(digits);
+                if number.is_empty() || !number.bytes().all(|digit| digit.is_ascii_digit()) {
+                    return false;
+                }
+                source = rest;
+                script_base = false;
+                converted = true;
+            }
+            ' ' => {}
+            c if c.is_alphanumeric() || matches!(c, ')' | ']') => script_base = true,
+            '+' | '-' | '−' | '×' | '÷' | '·' | '=' | '<' | '>' | '≤' | '≥' | '≠' | '(' | '['
+            | '.' | ',' | '/' | '!' | ':' => script_base = false,
+            _ => return false,
+        }
+    }
+    converted
+}
+
 struct Reader {
     chars: Vec<char>,
     at: usize,
@@ -301,7 +357,35 @@ fn symbol(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::tex_text;
+    use super::{formula_preview, tex_text};
+
+    #[test]
+    fn equation_preview_keeps_the_tex_token_boundaries() {
+        for (source, expected) in [
+            (r"s = v \times t", "s = v × t"),
+            (r"s = v \times t + s_{0}", "s = v × t + s₀"),
+            (r"s = v \times t + s_0", "s = v × t + s₀"),
+            (r"\alpha^2 + x_1 \leq y", "α² + x₁ ≤ y"),
+            ("s₀", "s₀"),
+        ] {
+            assert_eq!(formula_preview(source), expected);
+        }
+
+        for source in [
+            r"u \timesfoo w",
+            r"u \\times w",
+            r"\text{\times}",
+            r"\frac{x}{y} \times z",
+            r"s_{0",
+            r"s_{i} \times t",
+            r"s_0^2",
+            "s_0\n\\times t",
+        ] {
+            assert_eq!(formula_preview(source), source);
+        }
+        let oversized = format!("{} \\times t", "a".repeat(4096));
+        assert_eq!(formula_preview(&oversized), oversized);
+    }
 
     #[test]
     fn formulas_read_as_text() {

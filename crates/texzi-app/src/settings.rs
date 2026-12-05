@@ -26,6 +26,8 @@ pub const DEFAULT_ENCODING: &str = "files.defaultEncoding";
 pub const DEFAULT_EOL: &str = "files.defaultEol";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
 pub const MARKDOWN_AUTO_CJK_SPACING: &str = "markdown.autoCjkSpacing";
+pub const WORKBENCH_LAYOUT: &str = "workbench.layout";
+pub const SPLIT_DIRECTION: &str = "workbench.splitDirection";
 pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
 pub const MINIMAP: &str = "editor.minimap";
@@ -47,6 +49,8 @@ pub const ENABLED: &[&str] = &[
     DEFAULT_EOL,
     MARKDOWN_VIEW,
     MARKDOWN_AUTO_CJK_SPACING,
+    WORKBENCH_LAYOUT,
+    SPLIT_DIRECTION,
     TAB_CLOSE,
     AUTO_SAVE,
     MINIMAP,

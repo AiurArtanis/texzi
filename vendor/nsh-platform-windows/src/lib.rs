@@ -82,12 +82,15 @@ pub use crate::chrome::{
 pub use crate::decor::local_glass::{
     LocalGlassStyle, refresh_local_glass_pressure, set_local_glass,
 };
-pub use crate::file_requests::{pick_recovered_draft_save_path, with_document_save_types};
+pub use crate::file_drop::{FileDropInspection, FileDropPolicy, set_file_drop_admission};
+pub use crate::file_requests::{
+    pick_recovered_draft_save_path, recycle_workspace_folder, with_document_save_types,
+};
 pub use crate::image::pasted_raster_mime;
 pub use crate::surface::node_presentation;
 pub use crate::system::{
     RecoveredDraftChoice, RecoveredDraftDetails, show_recovered_draft_dialog,
-    show_recovered_draft_dialog_with_details,
+    show_recovered_draft_dialog_with_details, show_workspace_recycle_confirmation,
 };
 pub use crate::window::{
     ZenFullScreen, app_window_has_transparent_composition, enter_zen_full_screen,

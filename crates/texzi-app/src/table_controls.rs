@@ -5,7 +5,7 @@ use nsh_base::{
     editor::ExternalDocument,
     rich_editor::{
         commands::BoxCommand,
-        model::{Fragment, Node},
+        model::{Fragment, Node, ResolvedPos},
         state::{EditorState, TextSelection, Transaction, TransactionOrigin},
         tables::{CellSelection, Rect, TableRect, commands as tables, selected_rect},
         view::TableAnchor,
@@ -96,10 +96,44 @@ pub(crate) fn action_transaction(
     col: usize,
     action: TableAction,
 ) -> Result<Transaction, String> {
-    let position = cell_position(state.doc(), block, row, col).ok_or("表格位置已失效")?;
-    let old = state.doc().child(block);
+    if block >= state.doc().child_count() {
+        return Err("表格位置已失效".into());
+    }
+    let table_pos = (0..block).map(|i| state.doc().child(i).node_size()).sum();
+    action_at_table(state, block, table_pos, row, col, action, false)
+}
+
+pub(crate) fn action_at_table(
+    state: &EditorState,
+    block: usize,
+    table_pos: usize,
+    row: usize,
+    col: usize,
+    action: TableAction,
+    nested: bool,
+) -> Result<Transaction, String> {
+    let old = state
+        .doc()
+        .node_at(table_pos)
+        .filter(|node| node.ty().name() == "table")
+        .ok_or("表格位置已失效")?;
+    let position = cell_in_table(&old, table_pos, row, col).ok_or("表格位置已失效")?;
     let rows = old.child_count();
     let columns = old.child(0).child_count();
+    if nested
+        && (!matches!(
+            action,
+            TableAction::RowBefore
+                | TableAction::RowAfter
+                | TableAction::DeleteRow
+                | TableAction::ColumnBefore
+                | TableAction::ColumnAfter
+                | TableAction::DeleteColumn
+        ) || action == TableAction::DeleteRow && rows == 1
+            || action == TableAction::DeleteColumn && columns == 1)
+    {
+        return Err("引用中的表格必须保留一行和一列。".into());
+    }
     if columns == 0
         || (0..rows).any(|r| {
             let cells = old.child(r);
@@ -119,14 +153,11 @@ pub(crate) fn action_transaction(
         return Err("该表格包含跨行、跨列或复杂内容，请编辑源码".into());
     }
     if action == TableAction::CancelHeader {
-        return cancel_header_transaction(state, block, row, col, old);
+        return cancel_header_transaction(state, block, row, col, &old);
     }
     let mut selection = state.tr();
     selection.set_selection(TextSelection::create(state.doc(), position, None));
     let selected = state.apply(selection).map_err(|error| error.to_string())?;
-    let table_pos = (0..block)
-        .map(|i| state.doc().child(i).node_size())
-        .sum::<usize>();
     let deleting = action == TableAction::DeleteTable
         || action == TableAction::DeleteRow && rows == 1
         || action == TableAction::DeleteColumn && columns == 1;
@@ -200,7 +231,7 @@ pub(crate) fn action_transaction(
             _ => {}
         }
         let header = action == TableAction::Header || row_has_header(old.child(0));
-        let table = tr.doc().child(block).clone();
+        let table = tr.doc().node_at(table_pos).ok_or("表格结果位置无效")?;
         let mut row_pos = table_pos + 1;
         for r in 0..table.child_count() {
             let rich_row = table.child(r);
@@ -228,7 +259,7 @@ pub(crate) fn action_transaction(
             }
             row_pos += rich_row.node_size();
         }
-        let current = tr.doc().child(block);
+        let current = tr.doc().node_at(table_pos).ok_or("表格结果位置无效")?;
         let target_row = if action == TableAction::Header {
             0
         } else {
@@ -236,11 +267,38 @@ pub(crate) fn action_transaction(
         };
         let target_col = col.min(current.child(0).child_count() - 1);
         let caret =
-            cell_position(tr.doc(), block, target_row, target_col).ok_or("表格结果位置无效")?;
+            cell_in_table(&current, table_pos, target_row, target_col).ok_or("表格结果位置无效")?;
         tr.set_selection(TextSelection::create(tr.doc(), caret, None));
     }
     stamp_action(&mut tr, block, row, col, action);
+    if nested {
+        tr.set_meta(META, json!({"block": block, "table": table_pos, "row": row, "column": col, "action": action.name()}));
+    }
     Ok(tr)
+}
+
+pub(crate) fn cell_in_table(
+    table: &Node,
+    position: usize,
+    row: usize,
+    col: usize,
+) -> Option<usize> {
+    let cells = table.maybe_child(row)?;
+    (col < cells.child_count()).then(|| {
+        position
+            + 4
+            + (0..row).map(|r| table.child(r).node_size()).sum::<usize>()
+            + (0..col).map(|c| cells.child(c).node_size()).sum::<usize>()
+    })
+}
+
+pub(crate) fn table_container_supported(boundary: &ResolvedPos) -> bool {
+    (1..=boundary.depth).all(|depth| {
+        matches!(
+            boundary.node(depth).ty().name(),
+            "blockquote" | "bulletList" | "orderedList" | "listItem" | "taskList" | "taskItem"
+        )
+    })
 }
 
 fn cancel_header_transaction(
@@ -283,6 +341,40 @@ pub(crate) fn active_header_cell(state: &EditorState, table: &TableRect) -> Opti
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveTableCell {
+    pub(crate) anchor: TableAnchor,
+    pub(crate) row: usize,
+    pub(crate) column: usize,
+    pub(crate) rows: usize,
+    pub(crate) columns: usize,
+    pub(crate) nested: bool,
+}
+
+pub(crate) fn active_table_cell(state: &EditorState) -> Option<ActiveTableCell> {
+    let table = selected_rect(state)?;
+    let active = active_header_cell(state, &table)?;
+    let offset = *table
+        .map
+        .map
+        .get(active.top * table.map.width + active.left)?;
+    Some(ActiveTableCell {
+        anchor: TableAnchor {
+            revision: state.revision(),
+            table: table.table_start.checked_sub(1)?,
+            cell: table.table_start.checked_add(offset)?,
+        },
+        row: active.top,
+        column: active.left,
+        rows: table.map.height,
+        columns: table.map.width,
+        nested: state
+            .doc()
+            .maybe_child(state.selection().resolved_head().index(0))
+            != Some(&table.table),
+    })
+}
+
 fn row_has_header(row: &Node) -> bool {
     (0..row.child_count()).any(|column| row.child(column).ty().name() == "tableHeader")
 }
@@ -299,6 +391,8 @@ struct Draft {
     revision: u64,
     doc: Node,
     block: usize,
+    table_pos: usize,
+    nested: bool,
     row: usize,
     column: usize,
     header_cell: (usize, usize),
@@ -321,6 +415,14 @@ impl TableControls {
         })
     }
     pub(crate) fn begin(&self) -> Result<(), String> {
+        self.begin_with_target(false)
+    }
+
+    pub(crate) fn begin_at_active(&self) -> Result<(), String> {
+        self.begin_with_target(true)
+    }
+
+    fn begin_with_target(&self, use_active_cell: bool) -> Result<(), String> {
         if self.gate.busy() {
             return Err("请先完成或取消中文组合，再编辑表格".into());
         }
@@ -334,31 +436,40 @@ impl TableControls {
             return Err("表格版本已变化，请重新打开面板".into());
         }
         let rect = selected_rect(&state).ok_or("请先将光标放在表格单元格中")?;
-        let mut base = 0;
-        let block = (0..state.doc().child_count())
-            .find(|i| {
-                let at = base;
-                base += state.doc().child(*i).node_size();
-                at + 1 == rect.table_start
-            })
-            .ok_or("嵌套表格请编辑源码")?;
+        let table_pos = rect.table_start.checked_sub(1).ok_or("表格位置已失效")?;
+        let boundary = state
+            .doc()
+            .resolve(table_pos)
+            .map_err(|error| error.to_string())?;
+        let block = boundary.index(0);
+        let nested = boundary.depth > 0;
+        if nested && (!use_active_cell || !table_container_supported(&boundary)) {
+            return Err("当前嵌套表格需要在纯文本视图编辑。".into());
+        }
         let active = active_header_cell(&state, &rect).ok_or("表格选区位置已失效")?;
-        let (row, column) = (rect.rect.top, rect.rect.left);
+        let (row, column) = if use_active_cell {
+            (active.top, active.left)
+        } else {
+            (rect.rect.top, rect.rect.left)
+        };
         let header_cell = (active.top, active.left);
-        let cell = cell_position(state.doc(), block, active.top, active.left)
+        let cell = cell_in_table(&rect.table, table_pos, active.top, active.left)
             .and_then(|position| position.checked_sub(2))
             .ok_or("无法定位当前表格单元格")?;
-        let header_action = if row_has_header(state.doc().child(block).child(active.top)) {
+        let header_action = if row_has_header(rect.table.child(active.top)) {
             TableAction::CancelHeader
         } else {
             TableAction::Header
         };
-        let header_enabled = (header_action == TableAction::Header || active.top == 0)
+        let header_enabled = !nested
+            && (header_action == TableAction::Header || active.top == 0)
             && projection.supports_table_header_edit(block);
         *self.draft.borrow_mut() = Some(Draft {
             revision: snapshot.revision,
             doc: state.doc().clone(),
             block,
+            table_pos,
+            nested,
             row,
             column,
             header_cell,
@@ -458,7 +569,15 @@ impl TableControls {
             TableAction::AlignLeft => alignment(&state, Some("left")),
             TableAction::AlignCenter => alignment(&state, Some("center")),
             TableAction::AlignRight => alignment(&state, Some("right")),
-            _ => action_transaction(&state, draft.block, row, column, action),
+            _ => action_at_table(
+                &state,
+                draft.block,
+                draft.table_pos,
+                row,
+                column,
+                action,
+                draft.nested,
+            ),
         }?;
         drop(draft_guard);
         self.gate.status.set(String::new());

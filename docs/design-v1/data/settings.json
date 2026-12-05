@@ -1216,6 +1216,34 @@
       "priority": "P0"
     },
     {
+      "id": "workbench.layout",
+      "category": "窗口与标签",
+      "name": "工作台布局",
+      "description": "现代布局在编辑区上方显示标签，书架布局把打开的文档放进左侧。",
+      "type": "enum",
+      "options": [
+        {"value": "modern", "label": "现代"},
+        {"value": "bookshelf", "label": "书架"}
+      ],
+      "default": "modern",
+      "apply": "立即生效",
+      "scope": ["user"]
+    },
+    {
+      "id": "workbench.splitDirection",
+      "category": "窗口与标签",
+      "name": "默认分屏方向",
+      "description": "单击分屏按钮使用此方向，也可长按按钮选择方向。",
+      "type": "enum",
+      "options": [
+        {"value": "right", "label": "左右并列"},
+        {"value": "down", "label": "上下堆叠"}
+      ],
+      "default": "right",
+      "apply": "立即生效",
+      "scope": ["user"]
+    },
+    {
       "id": "workbench.tabCloseButton",
       "category": "窗口与标签",
       "name": "标签关闭按钮",

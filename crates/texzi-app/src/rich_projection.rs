@@ -223,6 +223,14 @@ impl Projection {
         })
     }
 
+    pub(crate) fn table_dimensions_supported(
+        &self,
+        table_position: usize,
+        row: usize,
+    ) -> Result<bool, String> {
+        table_structures::dimensions_supported(self, table_position, row)
+    }
+
     pub fn verified_table_transaction(
         &self,
         next: &Node,

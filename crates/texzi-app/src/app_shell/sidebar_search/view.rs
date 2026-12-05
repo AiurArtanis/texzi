@@ -23,7 +23,6 @@ fn option(
     };
     let disabled = s.clone();
     let tint = selected.clone();
-    let edge = selected.clone();
     let run = s.clone();
     let explain = s.clone();
     center_action(nsh_base::button())
@@ -53,13 +52,7 @@ fn option(
         .flex_shrink_0()
         .rounded(px(5.0))
         .selected(selected.clone())
-        .border_color(move || {
-            if edge() && border_width().0 <= 1.0 {
-                color("iris-border")
-            } else {
-                quiet_control_edge()
-            }
-        })
+        .border_color(quiet_control_edge)
         .bg(move || {
             color(if tint() {
                 "selected-bg"
@@ -69,7 +62,7 @@ fn option(
         })
         .text_color(move || color(if selected() { "selected-text" } else { "ink-2" }))
         .disabled(move || {
-            if disabled.root.with(Option::is_none)
+            if !folder_scope(&disabled)
                 && !disabled
                     .current()
                     .is_some_and(|doc| doc.editable_body_ready())
@@ -134,7 +127,8 @@ fn search_hint(content: impl IntoElement) -> nsh_base::TooltipElement {
 }
 
 fn header(s: &Rc<Shell>) -> impl IntoElement {
-    let root = s.root;
+    let scope_shell = s.clone();
+    let folder = computed(move || folder_scope(&scope_shell));
     let flags = s.search_flags;
     let help = signal(false);
     let close = s.clone();
@@ -146,7 +140,7 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
         .justify_between()
         .child(
             text(move || {
-                if root.with(Option::is_some) {
+                if folder.get() {
                     "文件夹搜索"
                 } else {
                     "当前文件搜索"
@@ -177,7 +171,7 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
                         view()
                             .gap(px(5.0))
                             .child(text(move || {
-                                if root.with(Option::is_some) {
+                                if folder.get() {
                                     "搜索当前文件夹内受支持的 UTF-8 文本。"
                                 } else {
                                     "默认搜索整个文档。在正文选择文字后，可按「选区」限定范围。富文本开启正则会切到纯文本。"
@@ -194,7 +188,7 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
                 ),
             ).child(dynamic(move || {
                 let close = close.clone();
-                let label = if root.with(Option::is_some) {
+                let label = if folder.get() {
                     "关闭文件夹搜索"
                 } else {
                     "关闭当前文件搜索"
@@ -204,25 +198,87 @@ fn header(s: &Rc<Shell>) -> impl IntoElement {
         )
 }
 
+fn scope_segments(s: &Rc<Shell>) -> impl IntoElement {
+    view()
+        .h(px(29.0))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .p(px(2.0))
+        .rounded(px(7.0))
+        .bg(recessed_surface)
+        .children(
+            [
+                (SearchScope::CurrentFile, "当前文件"),
+                (SearchScope::Folder, "文件夹"),
+            ]
+            .into_iter()
+            .map(|(choice, label)| {
+                let chosen = s.clone();
+                let active = move || folder_scope(&chosen) == (choice == SearchScope::Folder);
+                let mark = active.clone();
+                let tint = active.clone();
+                let run = s.clone();
+                let root = s.root;
+                let composing = s.search_composing;
+                center_action(nsh_base::button())
+                    .accessibility_label(label)
+                    .test_id(if choice == SearchScope::Folder {
+                        "search.scope.folder"
+                    } else {
+                        "search.scope.current"
+                    })
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(25.0))
+                    .rounded(px(5.0))
+                    .app_class(CONTROL_STATES)
+                    .selected(mark)
+                    .bg(move || {
+                        if tint() {
+                            color("pill-active")
+                        } else {
+                            AdaptiveColor::TRANSPARENT
+                        }
+                    })
+                    .text_color(move || color(if active() { "selected-text" } else { "ink-2" }))
+                    .disabled(move || {
+                        composing.get()
+                            || (choice == SearchScope::Folder && root.with(Option::is_none))
+                    })
+                    .child(text(label).text_size(px(font_size("meta"))))
+                    .on_press(move |_: &()| {
+                        if !composing.get()
+                            && (choice != SearchScope::Folder || root.with(Option::is_some))
+                        {
+                            run.search_scope.set(choice);
+                        }
+                    })
+            }),
+        )
+}
+
 fn scope_summary(s: &Rc<Shell>) -> impl IntoElement {
     let scope = s.clone();
     dynamic(move || {
-        let (name, full, kind, scoped) = if let Some(path) = scope.root.get() {
-            (root_name(&path), display_path(&path), "文件夹", false)
-        } else if let Some(doc) = scope.current() {
-            let name = doc.name();
-            let full = doc
-                .path
-                .with(|path| path.as_deref().map(display_path))
-                .unwrap_or_else(|| name.clone());
-            if doc.editable_body_ready() {
-                (name, full, "全文", find_panel::sidebar_scope(&scope).0)
+        let (name, full, kind, scoped) =
+            if let Some(path) = scope.root.get().filter(|_| folder_scope(&scope)) {
+                (root_name(&path), display_path(&path), "文件夹", false)
+            } else if let Some(doc) = scope.current() {
+                let name = doc.name();
+                let full = doc
+                    .path
+                    .with(|path| path.as_deref().map(display_path))
+                    .unwrap_or_else(|| name.clone());
+                if doc.editable_body_ready() {
+                    (name, full, "全文", find_panel::sidebar_scope(&scope).0)
+                } else {
+                    (name, full, "只读分页", false)
+                }
             } else {
-                (name, full, "只读分页", false)
-            }
-        } else {
-            (String::new(), String::new(), "没有活动文件", false)
-        };
+                (String::new(), String::new(), "没有活动文件", false)
+            };
         let scope_label = if scoped {
             find_panel::sidebar_scope_lines(&scope).map_or_else(
                 || "限定选区 · 待选择".into(),
@@ -266,9 +322,10 @@ fn scope_summary(s: &Rc<Shell>) -> impl IntoElement {
 }
 
 fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> impl IntoElement {
-    let root = s.root;
+    let scope_shell = s.clone();
+    let folder = computed(move || folder_scope(&scope_shell));
     let query = s.search_query;
-    let search_input = element_ref();
+    let search_input = s.folder_search_input;
     let query_focused = signal(false);
     let input_shell = s.clone();
     let clear = s.clone();
@@ -310,18 +367,18 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
             let edit = input_shell.clone();
             let preedit = input_shell.clone();
             let submit = input_shell.clone();
-            let folder = root.with(Option::is_some);
+            let in_folder = folder.get();
             input()
                 .element_ref(&search_input)
                 .h(px(28.0))
                 .flex_1()
                 .min_w(px(0.0))
-                .label(if folder {
+                .label(if in_folder {
                     "文件夹搜索文字"
                 } else {
                     "当前文件搜索文字"
                 })
-                .placeholder(if folder {
+                .placeholder(if in_folder {
                     "搜索文件中的文字"
                 } else {
                     "搜索当前文件"
@@ -372,7 +429,8 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
 }
 
 fn operations(s: &Rc<Shell>, busy: Memo<bool>, available: Memo<bool>) -> impl IntoElement {
-    let root = s.root;
+    let scope_shell = s.clone();
+    let folder = computed(move || folder_scope(&scope_shell));
     let select = s.clone();
     let submit = s.clone();
     let stop = s.clone();
@@ -397,7 +455,7 @@ fn operations(s: &Rc<Shell>, busy: Memo<bool>, available: Memo<bool>) -> impl In
                 .child(option(s, Toggle::Word, "ab", "整词"))
                 .child(option(s, Toggle::Regex, ".*", "正则表达式"))
                 .child(when(
-                    move || root.with(Option::is_none),
+                    move || !folder.get(),
                     move || {
                         let show = select.clone();
                         view()
@@ -429,7 +487,7 @@ fn operations(s: &Rc<Shell>, busy: Memo<bool>, available: Memo<bool>) -> impl In
                 folder_search_button("取消", false)
                     .accessibility_label("取消搜索")
                     .on_press(move |_: &()| {
-                        if root.with(Option::is_some) {
+                        if folder.get() {
                             if let Some(flag) = run.search_cancel.borrow().as_ref() {
                                 flag.store(true, Ordering::Release);
                                 run.search_notice.set("正在取消目录搜索…".into());
@@ -443,18 +501,20 @@ fn operations(s: &Rc<Shell>, busy: Memo<bool>, available: Memo<bool>) -> impl In
 }
 
 pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
-    let root = s.root;
+    let replace = s.folder_replace.clone();
+    let scope_shell = s.clone();
+    let folder = computed(move || folder_scope(&scope_shell));
     let query = s.search_query;
     let availability = s.clone();
     let available = computed(move || {
-        root.with(Option::is_some)
+        folder.get()
             || availability
                 .current()
                 .is_some_and(|doc| doc.editable_body_ready())
     });
     let task = s.clone();
     let busy = computed(move || {
-        if root.with(Option::is_some) {
+        if folder.get() {
             task.searching.get()
         } else {
             find_panel::sidebar_pending(&task).0
@@ -473,7 +533,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         if query.with(String::is_empty) {
             return QUERY_PROMPT.into();
         }
-        if root.with(Option::is_none) {
+        if !folder.get() {
             return find_panel::sidebar_pending(&status).1;
         }
         if folder_current(&status) {
@@ -487,7 +547,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
     });
     let invalid = computed(move || message.with(|status| invalid_search_pattern(status)));
     let selected = s.sidebar_selected;
-    let file_matches = move || root.with(Option::is_none) && selected.with(Option::is_some);
+    let file_matches = move || !folder.get() && selected.with(Option::is_some);
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -495,9 +555,11 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
         .pb(px(10.0))
         .gap(px(6.0))
         .child(header(&s))
+        .child(scope_segments(&s))
         .child(scope_summary(&s))
         .child(query_field(&s, available, invalid))
         .child(operations(&s, busy, available))
+        .child(replace.view(&s))
         .child(
             view()
                 .flex_row()
@@ -528,7 +590,12 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
                 .text_size(px(font_size("meta")))
                 .text_color(secondary_foreground)
         }))
-        .child(scroll().flex_1().min_h(px(0.0)).child(grouped_results(&s)))
+        .child(
+            scroll()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(grouped_results(&s, replace)),
+        )
         .child(
             scroll()
                 .max_h(relative(0.35))
@@ -563,11 +630,11 @@ fn root_name(path: &Path) -> String {
         .unwrap_or_else(|| display_path(path))
 }
 
-fn grouped_results(s: &Rc<Shell>) -> impl IntoElement {
+fn grouped_results(s: &Rc<Shell>, replace: super::replace::Controller) -> impl IntoElement {
     let results = s.clone();
     let selected = s.sidebar_selected;
     dynamic(move || {
-        let root = results.root.get();
+        let root = results.root.get().filter(|_| folder_scope(&results));
         let (hits, choose): (Vec<SearchHit>, Rc<dyn Fn(&Rc<Shell>, &SearchHit)>) = if root.is_some()
         {
             if !folder_current(&results) {
@@ -603,6 +670,7 @@ fn grouped_results(s: &Rc<Shell>) -> impl IntoElement {
                 files.push((hit.path.clone(), vec![hit]));
             }
         }
+        let replace = replace.clone();
         Some(
             view()
                 .gap(px(8.0))
@@ -678,63 +746,100 @@ fn grouped_results(s: &Rc<Shell>) -> impl IntoElement {
                                     })
                                 })
                             };
-                            nsh_base::button()
-                                .min_h(px(27.0))
-                                .selected(is_picked.clone())
-                                .bg(move || {
-                                    color(if is_picked() { "selected-bg" } else { "paper" })
-                                })
+                            let marker = is_picked.clone();
+                            let row_selected = is_picked.clone();
+                            let active_hit = is_picked.clone();
+                            view()
                                 .w_full()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .border_t(border_width)
-                                .border_color(divider)
-                                .app_class(CONTROL_STATES)
-                                .accessibility_label(format!(
-                                    "{} 第 {} 行第 {} 列，{}",
-                                    display_path(relative),
-                                    hit.line,
-                                    hit.column,
-                                    hit.text
-                                ))
+                                .gap(px(4.0))
+                                .bg(move || {
+                                    color(if row_selected() {
+                                        "selected-bg"
+                                    } else {
+                                        "paper"
+                                    })
+                                })
                                 .child(
-                                    text(hit.line.to_string())
+                                    view()
+                                        .w(px(2.5))
+                                        .h(px(19.0))
                                         .flex_shrink_0()
-                                        .px(px(5.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .tabular_nums()
-                                        .text_size(px(font_size("meta")))
-                                        .text_color(secondary_foreground),
-                                )
-                                .child(
-                                    text("")
-                                        .child(text(hit.text[..hit.matched.start].to_owned()))
-                                        .child(
-                                            text(if !hit.matched.is_empty() {
-                                                hit.text[hit.matched.clone()].to_owned()
-                                            } else if hit.source_match.is_empty() {
-                                                "│".into()
+                                        .rounded(px(1.0))
+                                        .bg(move || {
+                                            if marker() {
+                                                color("iris")
                                             } else {
-                                                "↵".into()
-                                            })
-                                            .bg(|| color("apricot-soft"))
-                                            .text_color(|| color("warning-fg"))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .underline(),
-                                        )
-                                        .child(text(hit.text[hit.matched.end..].to_owned()))
-                                        .min_w(px(0.0))
-                                        .flex_1()
-                                        .text_size(px(font_size("meta")))
-                                        .font_family("Cascadia Mono, Consolas, monospace")
-                                        .number_of_lines(2)
-                                        .text_overflow(EllipsizeMode::Tail),
+                                                AdaptiveColor::TRANSPARENT
+                                            }
+                                        }),
                                 )
-                                .on_press(move |_: &()| open(&shell, &hit))
+                                .child(root.as_ref().map(|_| replace.check(&hit)))
+                                .child(
+                                    nsh_base::button()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .min_h(px(27.0))
+                                        .selected(is_picked)
+                                        .w_full()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .pr(px(6.0))
+                                        .py(px(3.0))
+                                        .app_class(CONTROL_STATES)
+                                        .accessibility_label(format!(
+                                            "{} 第 {} 行第 {} 列，{}",
+                                            display_path(relative),
+                                            hit.line,
+                                            hit.column,
+                                            hit.text
+                                        ))
+                                        .child(
+                                            text(hit.line.to_string())
+                                                .w(px(28.0))
+                                                .flex_shrink_0()
+                                                .number_of_lines(1)
+                                                .text_overflow(EllipsizeMode::Head)
+                                                .tabular_nums()
+                                                .text_size(px(font_size("meta")))
+                                                .text_color(secondary_foreground),
+                                        )
+                                        .child(
+                                            text("")
+                                                .child(text(
+                                                    hit.text[..hit.matched.start].to_owned(),
+                                                ))
+                                                .child(
+                                                    text(if !hit.matched.is_empty() {
+                                                        hit.text[hit.matched.clone()].to_owned()
+                                                    } else if hit.source_match.is_empty() {
+                                                        "│".into()
+                                                    } else {
+                                                        "↵".into()
+                                                    })
+                                                    .bg(move || {
+                                                        color(if active_hit() {
+                                                            "active-hit-bg"
+                                                        } else {
+                                                            "apricot-soft"
+                                                        })
+                                                    })
+                                                    .text_color(|| color("warning-fg"))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .underline(),
+                                                )
+                                                .child(text(hit.text[hit.matched.end..].to_owned()))
+                                                .min_w(px(0.0))
+                                                .flex_1()
+                                                .text_size(px(font_size("meta")))
+                                                .font_family("Cascadia Mono, Consolas, monospace")
+                                                .number_of_lines(2)
+                                                .text_overflow(EllipsizeMode::Tail),
+                                        )
+                                        .on_press(move |_: &()| open(&shell, &hit)),
+                                )
                         }))
                 })),
         )

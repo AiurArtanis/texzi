@@ -217,6 +217,7 @@ fn schedule(shell: &Rc<Shell>, doc: &Document, generation: u64, delay: Duration)
                 return;
             };
             if shell.modal.get()
+                || shell.handoff_pending.get()
                 || shell.saving_explicitly.get()
                 || shell.auto_saving.get().is_some()
             {

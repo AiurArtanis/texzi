@@ -7,16 +7,45 @@ pub(super) struct WindowSession {
     pub(super) changing: Signal<bool>,
     previous: Signal<Option<WindowPlacement>>,
     queued_toggle: Cell<bool>,
-    scroll_before: RefCell<Vec<PaneScroll>>,
     #[cfg(not(test))]
     native: Cell<Option<nsh_platform_windows::ZenFullScreen>>,
 }
 
-struct PaneScroll {
+pub(super) struct PaneScroll {
     document: std::rc::Weak<Document>,
     rich: bool,
     x: f32,
     y: f32,
+}
+
+pub(super) fn capture_panes(shell: &Shell) -> Vec<PaneScroll> {
+    [shell.primary(), shell.split.get()]
+        .into_iter()
+        .flatten()
+        .filter_map(|document| {
+            let (x, y) = session_recovery::scroll_position(&document)?;
+            Some(PaneScroll {
+                document: Rc::downgrade(&document),
+                rich: document.displayed_rich(),
+                x,
+                y,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn restore_panes(shell: &Shell, scrolls: Vec<PaneScroll>) {
+    for scroll in scrolls {
+        if let Some(document) = scroll.document.upgrade()
+            && shell.contains_view(&document)
+            && document.displayed_rich() == scroll.rich
+        {
+            document
+                .retained_scroll
+                .set(Some((scroll.rich, scroll.x, scroll.y)));
+            session_recovery::apply_scroll(&document, scroll.rich);
+        }
+    }
 }
 
 impl WindowSession {
@@ -25,7 +54,6 @@ impl WindowSession {
             changing: signal(false),
             previous: signal(None),
             queued_toggle: Cell::new(false),
-            scroll_before: RefCell::new(Vec::new()),
             #[cfg(not(test))]
             native: Cell::new(None),
         }
@@ -61,34 +89,24 @@ impl Shell {
         if self.zen.get_untracked() == enter || self.zen_window.changing.get_untracked() {
             return;
         }
-
-        if enter {
-            let scrolls = [self.primary(), self.split.get()]
-                .into_iter()
-                .flatten()
-                .filter_map(|document| {
-                    let (x, y) = session_recovery::scroll_position(&document)?;
-                    Some(PaneScroll {
-                        document: Rc::downgrade(&document),
-                        rich: document.displayed_rich(),
-                        x,
-                        y,
-                    })
-                })
-                .collect();
-            self.zen_window.scroll_before.replace(scrolls);
-        }
+        let Some(epoch) = self.begin_writing_transition() else {
+            return;
+        };
+        let created = enter && self.capture_writing_origin();
 
         // Core tests exercise the product's shortcut routing without an AppWindow.
         #[cfg(test)]
-        self.apply_zen_view(enter);
+        {
+            let _ = created;
+            self.apply_zen_view(enter, epoch);
+        }
 
         #[cfg(not(test))]
         {
             let Some(host) = self.draft_dialog_host.node() else {
-                if enter {
-                    self.zen_window.scroll_before.take();
-                }
+                self.writing_modes.entering_quiet.set(false);
+                self.abort_writing_origin(created);
+                self.finish_writing_transition(epoch);
                 self.notice
                     .set("当前窗口尚未就绪，无法切换全屏 Zen。".into());
                 return;
@@ -103,30 +121,37 @@ impl Shell {
             let weak = Rc::downgrade(self);
             self.owner.run(|| {
                 spawn(async move {
-                    let result = run_on_main_thread(move || {
-                        if enter {
+                    let (focus, result) = run_on_main_thread(move || {
+                        let focus = created
+                            .then(|| nsh_platform_windows::focused_text_menu_target(host))
+                            .flatten();
+                        let result = if enter {
                             nsh_platform_windows::enter_zen_full_screen(host).map(Some)
                         } else if let Some(session) = current_session {
                             nsh_platform_windows::exit_zen_full_screen(host, session).map(|()| None)
                         } else {
                             Err("全屏会话已失效")
-                        }
+                        };
+                        (focus, result)
                     })
                     .await
-                    .unwrap_or(Err("窗口线程未响应"));
+                    .unwrap_or((None, Err("窗口线程未响应")));
                     let Some(shell) = weak.upgrade() else {
                         return;
                     };
                     match result {
                         Ok(native) => {
                             shell.zen_window.native.set(native);
-                            shell.apply_zen_view(enter);
+                            shell.capture_writing_focus(epoch, focus);
+                            shell.apply_zen_view(enter, epoch);
                         }
                         Err(reason) => {
                             shell.zen_window.queued_toggle.set(false);
+                            shell.writing_modes.entering_quiet.set(false);
+                            shell.abort_writing_origin(created);
+                            shell.finish_writing_transition(epoch);
                             if enter {
                                 shell.zen_window.previous.set(None);
-                                shell.zen_window.scroll_before.take();
                             }
                             let action = if enter { "进入" } else { "退出" };
                             shell
@@ -141,7 +166,9 @@ impl Shell {
     }
 
     pub(super) fn toggle_zen(self: &Rc<Self>) {
-        if self.zen_window.changing.get_untracked() {
+        if self.zen_window.changing.get_untracked()
+            || self.writing_modes.changing_layout.get_untracked()
+        {
             self.zen_window
                 .queued_toggle
                 .set(!self.zen_window.queued_toggle.get());
@@ -150,19 +177,34 @@ impl Shell {
         }
     }
 
-    fn apply_zen_view(self: &Rc<Self>, enter: bool) {
+    pub(super) fn resume_queued_zen(self: &Rc<Self>) {
+        if !self.writing_modes.changing_layout.get_untracked()
+            && self.zen_window.queued_toggle.replace(false)
+        {
+            self.run(crate::native_menu::ZEN_COMMAND);
+        }
+    }
+
+    fn apply_zen_view(self: &Rc<Self>, enter: bool, epoch: u64) {
         // The in-document panel is mounted under the editor and survives a
         // Zen layout change. Leave focus with its current owner.
         let keep_find = find_panel::owns_open_panel(self);
-        if enter && !keep_find && !self.panel.get_untracked().is_empty() {
+        let panel = self.panel.get_untracked();
+        if enter && !keep_find && !matches!(panel.as_str(), "" | "folder" | "outline") {
             self.close_panel();
         }
         self.zen_exit.reset();
+        if enter && self.writing_modes.layout.get() == writing_modes::Layout::Quiet {
+            self.writing_modes.layout.set(writing_modes::Layout::Normal);
+        } else if !enter && self.writing_modes.entering_quiet.replace(false) {
+            self.writing_modes.layout.set(writing_modes::Layout::Quiet);
+        }
         self.zen.set(enter);
         if self.notice.get_untracked() == ESC_HINT {
             self.notice.set(String::new());
         }
-        let refocus = (!keep_find
+        let refocus = (enter
+            && !keep_find
             && !self.modal.get()
             && self.window.state().is_none_or(|state| state.focused))
         .then(|| {
@@ -174,12 +216,13 @@ impl Shell {
                 self.goto_line.focus_epoch(),
             )
         });
-        let queued = self.zen_window.queued_toggle.replace(false);
-        let scrolls = if enter {
-            Vec::new()
-        } else {
-            self.zen_window.scroll_before.take()
-        };
+        let staying_in_writing_layout =
+            enter || self.writing_modes.layout.get() == writing_modes::Layout::Quiet;
+        let focus_epoch = self.goto_line.focus_epoch();
+        #[cfg(test)]
+        if staying_in_writing_layout {
+            self.finish_writing_transition(epoch);
+        }
         let shell = Rc::downgrade(self);
         self.owner.run(|| {
             spawn(async move {
@@ -198,22 +241,14 @@ impl Shell {
                 {
                     shell.focus_active_page();
                 }
-                if !shell.zen.get() {
-                    for scroll in scrolls {
-                        if let Some(document) = scroll.document.upgrade()
-                            && shell.contains_view(&document)
-                            && document.displayed_rich() == scroll.rich
-                        {
-                            document
-                                .retained_scroll
-                                .set(Some((scroll.rich, scroll.x, scroll.y)));
-                            session_recovery::apply_scroll(&document, scroll.rich);
-                        }
-                    }
+                if staying_in_writing_layout {
+                    shell.finish_writing_transition(epoch);
+                } else {
+                    // The first new layout is in place before restoring the
+                    // pre-session focus receiver and per-view scroll.
+                    shell.complete_writing_transition(epoch, focus_epoch).await;
                 }
-                if queued {
-                    shell.run(crate::native_menu::ZEN_COMMAND);
-                }
+                shell.resume_queued_zen();
             });
         });
     }

@@ -14,6 +14,7 @@ mod math;
 mod parts;
 mod selection;
 mod tex_text;
+pub use tex_text::formula_preview;
 mod view;
 
 /// Makes formulas typeset in a web runtime: the gate of its side module

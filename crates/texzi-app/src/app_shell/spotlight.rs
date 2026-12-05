@@ -1,0 +1,618 @@
+use super::*;
+
+const COMPATIBILITY_COMMANDS: [&str; 2] =
+    ["texzi.commandPalette.open", "texzi.navigation.quickOpen"];
+
+const QUICK_ACTIONS: [&str; 4] = [
+    "texzi.file.new",
+    "texzi.file.open",
+    "texzi.folder.open",
+    "texzi.settings.open",
+];
+
+fn spotlight_commands() -> Vec<crate::native_menu::Command> {
+    crate::native_menu::commands()
+        .into_iter()
+        .filter_map(|mut command| {
+            if COMPATIBILITY_COMMANDS.contains(&command.id.as_str())
+                || command.id == "texzi.navigation.spotlight"
+            {
+                return None;
+            }
+            let shell_keys = SHELL_SHORTCUTS
+                .iter()
+                .filter(|(_, id)| *id == command.id)
+                .map(|(key, _)| crate::native_menu::shortcut_label(key))
+                .collect::<Vec<_>>();
+            if !shell_keys.is_empty() {
+                command.keys = shell_keys;
+            } else if command.id == "texzi.group.focusIndex" {
+                command.keys = vec!["Ctrl+1".into(), "Ctrl+2".into()];
+            } else {
+                command
+                    .keys
+                    .retain(|key| !key.chars().any(char::is_whitespace));
+            }
+            Some(command)
+        })
+        .collect()
+}
+
+fn results_height(height: f32, short: bool, active_path: bool, notice: bool, details: bool) -> f32 {
+    let search = if short { 38.0 } else { 44.0 };
+    let scopes = 37.0;
+    let footer = if short { 40.0 } else { 48.0 };
+    let extra = if active_path { 20.0 } else { 0.0 }
+        + if notice { 24.0 } else { 0.0 }
+        + if details && !short { 90.0 } else { 0.0 };
+    (height - metric("spotTop") - search - scopes - footer - extra - 12.0).clamp(0.0, 256.0)
+}
+
+fn spotlight_shortcut_cap(label: impl Into<SharedString>, spotlight: bool) -> View {
+    shortcut_cap(label).when(spotlight, |cap| {
+        cap.border_color(quiet_control_edge).bg(recessed_surface)
+    })
+}
+
+fn spotlight_scopes(
+    active: Signal<QuickScope>,
+    composing: Signal<bool>,
+    command: nsh_core::element::ComponentRef<nsh_base::Command>,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_wrap()
+        .px(px(12.0))
+        .pt(px(4.0))
+        .pb(px(6.0))
+        .gap(px(4.0))
+        .children(
+            [
+                (QuickScope::All, "全部"),
+                (QuickScope::Files, "文件"),
+                (QuickScope::History, "历史"),
+                (QuickScope::Commands, "命令"),
+            ]
+            .into_iter()
+            .map(|(scope, label)| {
+                center_action(nsh_base::button())
+                    .h(px(27.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .border(border_width)
+                    .border_color(quiet_control_edge)
+                    .bg(move || {
+                        if active.get() == scope {
+                            current_color("pill-active")
+                        } else {
+                            rgba(0).into()
+                        }
+                    })
+                    .text_color(move || {
+                        color(if active.get() == scope {
+                            "selected-text"
+                        } else {
+                            "ink-2"
+                        })
+                    })
+                    .app_class(CONTROL_STATES)
+                    .selected(move || active.get() == scope)
+                    .accessibility_label(format!("搜索范围：{label}"))
+                    .child(text(label).text_size(px(font_size("meta"))))
+                    .on_press(move |_: &()| {
+                        if composing.get_untracked() {
+                            return;
+                        }
+                        active.set(scope);
+                        if let Some(api) = command.api::<nsh_base::CommandApi>() {
+                            api.focus();
+                        }
+                    })
+            }),
+        )
+}
+
+fn spotlight_match(label: &str, query: &str) -> impl IntoElement + use<> {
+    let base = text("")
+        .number_of_lines(2)
+        .text_overflow(EllipsizeMode::Tail);
+    let query = query.trim();
+    if !query.is_empty() {
+        // ASCII folding preserves byte offsets even when the title also contains CJK.
+        let offset = if query.is_ascii() {
+            label.to_ascii_lowercase().find(&query.to_ascii_lowercase())
+        } else {
+            label.find(query)
+        };
+        if let Some(start) = offset {
+            let end = start + query.len();
+            return base
+                .child(text(label[..start].to_owned()))
+                .child(
+                    text(label[start..end].to_owned())
+                        .text_color(|| color("warning-fg"))
+                        .bg(|| color("apricot-soft"))
+                        .underline()
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(text(label[end..].to_owned()));
+        }
+    }
+    base.child(text(label.to_owned()))
+}
+
+pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
+    let query = s.palette_query;
+    let scope = s.quick_scope;
+    let panel = s.panel;
+    let command = s.quick_command;
+    let composing = s.quick_composing;
+    let compact = s.compact_menu();
+    let row_root = s.root;
+    let files = quick_lists_files(mode);
+    let spotlight = mode == "spotlight";
+    let registry = if spotlight {
+        spotlight_commands()
+    } else if !files {
+        crate::native_menu::commands()
+    } else {
+        Vec::new()
+    };
+    let candidates = s.clone();
+    // Background scans may add or reorder rows while the same input is
+    // focused. Give a path the same ID for this popup's lifetime.
+    let candidate_ids = stored(std::collections::HashMap::<PathBuf, usize>::new());
+    let file_candidates = computed(move || {
+        let mut paths = std::collections::HashMap::<SharedString, PathBuf>::new();
+        if !files {
+            return (Vec::new(), Vec::new(), paths);
+        }
+        let active = scope.get();
+        let docs = candidates.docs.get();
+        let mut known = docs.iter().filter_map(|d| d.path.get()).collect::<Vec<_>>();
+        let mut entries = docs
+            .iter()
+            .map(|d| {
+                let id: SharedString = format!("file:{}", d.id).into();
+                let display_path = d.path.get();
+                let keywords = display_path
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>();
+                paths.extend(display_path.map(|path| (id.clone(), path)));
+                nsh_base::CommandItem::new(id, d.name())
+                    .keywords(keywords)
+                    .group(if !spotlight {
+                        "已打开"
+                    } else if active == QuickScope::Files {
+                        "已打开文件"
+                    } else {
+                        "文件"
+                    })
+            })
+            .collect::<Vec<_>>();
+        let root = candidates.root.get();
+        let folder = candidates
+            .current()
+            .and_then(|doc| doc.path.get())
+            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .filter(|path| root.as_ref().is_some_and(|root| path.starts_with(root)))
+            .or_else(|| root.clone());
+        let mut history = Vec::new();
+        let mut add = |path: PathBuf,
+                       relative_label: Option<String>,
+                       group: &'static str,
+                       historical: bool| {
+            if !historical {
+                if known
+                    .iter()
+                    .any(|old| old.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
+                {
+                    return;
+                }
+                known.push(path.clone());
+            }
+            let index = candidate_ids.with(|ids| {
+                let next = ids.len();
+                *ids.entry(path.clone()).or_insert(next)
+            });
+            let prefix = if historical { "history" } else { "quick" };
+            let id: SharedString = format!("{prefix}:{index}").into();
+            let keyword = path.to_string_lossy().into_owned();
+            let filename = path.file_name().map_or_else(
+                || keyword.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            // Command exposes this label on the keyboard/pointer Option itself.
+            // A workspace candidate carries its unique, root-relative label;
+            // render_item can still show its basename and directory separately.
+            let title = relative_label
+                .unwrap_or_else(|| if spotlight { filename } else { keyword.clone() });
+            paths.insert(id.clone(), path);
+            let item = nsh_base::CommandItem::new(id, title)
+                .keywords([keyword])
+                .group(group);
+            if historical {
+                history.push(item)
+            } else {
+                entries.push(item)
+            }
+        };
+        for path in candidates.recent.get() {
+            add(
+                path,
+                None,
+                if spotlight { "历史" } else { "最近打开" },
+                spotlight,
+            );
+        }
+        if candidates.quick_origin.get() == root {
+            let indexed = candidates.quick_files.get();
+            let in_folder =
+                |file: &crate::quick_open::Candidate| file.path.parent() == folder.as_deref();
+            if spotlight && active == QuickScope::Files {
+                for file in indexed.iter().filter(|file| in_folder(file)) {
+                    add(
+                        file.path.clone(),
+                        Some(file.display.clone()),
+                        "文件夹内文件",
+                        false,
+                    );
+                }
+                for file in indexed.iter().filter(|file| !in_folder(file)) {
+                    add(
+                        file.path.clone(),
+                        Some(file.display.clone()),
+                        "工作区文件",
+                        false,
+                    );
+                }
+            } else {
+                for file in indexed {
+                    add(
+                        file.path,
+                        Some(file.display),
+                        if spotlight {
+                            "文件"
+                        } else {
+                            "当前文件夹"
+                        },
+                        false,
+                    );
+                }
+            }
+        }
+        (entries, history, paths)
+    });
+    let settings = if spotlight {
+        settings_view::spotlight_entries().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let command_shell = s.clone();
+    let run = s.clone();
+    let cancel = s.clone();
+    let search = s.clone();
+    let notice = s.quick_notice;
+    let scanning = s.quick_scanning;
+    let scan_details = signal(false);
+    let result_count = signal(None);
+    let query_focused = signal(false);
+    let active_history: Signal<Option<String>> = signal(None);
+    let window_shell = s.clone();
+    let height = computed(move || window_shell.content_height());
+    let short = computed(move || spotlight && height.get() < 330.0);
+    let list_limit = move || {
+        if spotlight {
+            results_height(
+                height.get(),
+                short.get(),
+                active_history.with(Option::is_some),
+                notice.with(|notice| !notice.summary.is_empty()),
+                scan_details.get() && notice.with(|notice| !notice.detail.is_empty()),
+            )
+        } else {
+            256.0
+        }
+    };
+    let stop = s.clone();
+    let description = local_glass_description("muted-readable");
+    let content = view()
+        .rounded(px(15.0))
+        .overflow_hidden()
+        .p(border_width)
+        .child(spotlight.then(|| view().h(px(2.0)).flex_shrink_0().bg(move || {
+            if query_focused.get() { color("ring") } else { AdaptiveColor::TRANSPARENT }
+        })))
+        .child(
+            nsh_base::command()
+                .component_ref(&command)
+                .clear_query_on_escape(!spotlight)
+                .scope_page(move || spotlight.then(|| scope.get() as u32))
+                .prefer_full_result_rows(move || short.get())
+                .on_scope_page(move |backward: &bool| {
+                    if panel.get_untracked() == "spotlight" {
+                        scope.set(scope.get_untracked().page(*backward));
+                    }
+                })
+                .on_highlight_change(move |id: &Option<SharedString>| {
+                    active_history.set(id.as_ref().filter(|id| id.starts_with("history:")).and_then(|id| {
+                        file_candidates.with_untracked(|(_, _, paths)| paths.get(id).map(|path| display_path(path)))
+                    }));
+                })
+                .on_result_count_change(move |count: &u32| {
+                    if result_count.get_untracked() != Some(*count) {
+                        result_count.set(Some(*count));
+                    }
+                })
+                .items(move || {
+                    if !files {
+                        let folded = query.with(|query| query.trim().to_lowercase());
+                        return palette_commands(&command_shell, &registry, &folded, false);
+                    }
+                    let active = scope.get();
+                    if !spotlight || active == QuickScope::Files {
+                        return file_candidates.with(|(files, _, _)| files.clone());
+                    }
+                    if active == QuickScope::History {
+                        return file_candidates.with(|(_, history, _)| history.clone());
+                    }
+                    let folded = query.with(|query| query.trim().to_lowercase());
+                    let commands = palette_commands(&command_shell, &registry, &folded, true);
+                    let mut items = Vec::new();
+                    if active == QuickScope::All {
+                        for id in QUICK_ACTIONS {
+                            if let Some(item) = commands.iter().find(|item| item.id.as_ref() == id) {
+                                let mut item = item.clone().group("快捷操作");
+                                item.id = format!("action:{}", item.id).into();
+                                items.push(item);
+                            }
+                        }
+                        file_candidates.with(|(files, history, _)| {
+                            items.extend(files.iter().cloned());
+                            items.extend(history.iter().cloned());
+                        });
+                    }
+                    items.extend(commands.into_iter()
+                        .filter(|item| active != QuickScope::All || !QUICK_ACTIONS.contains(&item.id.as_ref()))
+                        .map(|item| item.group("命令")));
+                    items.extend(settings.iter().cloned().map(|item| item.group("命令")));
+                    items
+                })
+                .accessibility_label(match mode {
+                    "spotlight" => "文件、命令或设置搜索结果",
+                    "files" => "文件搜索结果",
+                    _ => "命令搜索结果",
+                })
+                .query(move || Some(query.get().into()))
+                .placeholder(match mode {
+                    "spotlight" => "搜索文件、命令或设置…",
+                    "files" => "搜索文件…（> 查找命令）",
+                    _ => "搜索命令名称或 ID",
+                })
+                .auto_focus(true)
+                .loading(move || {
+                    files && scanning.get()
+                        && (!spotlight || matches!(scope.get(), QuickScope::All | QuickScope::Files))
+                })
+                .search_class("h-8 flex-1 min-w-0")
+                .search_style(move |style| style.placeholder_color(description))
+                .search_bar_class(if spotlight { "" } else { INPUT_FOCUS_WITHIN })
+                .search_bar_style(move |s| {
+                    let s = s.h(px(if short.get() { 38.0 } else { 44.0 }))
+                        .flex_row()
+                        .items_center()
+                        .px(px(if compact { 2.0 } else { 12.0 }))
+                        .gap(px(8.0))
+                        .rounded(px(12.0));
+                    if spotlight {
+                        s
+                    } else {
+                        s.border_b(border_width).border_color(divider)
+                    }
+                })
+                .when(!compact, |command| {
+                    command
+                        .search_prefix(view().text_color(|| color("iris")).child(shell_glyph(SEARCH_ICON, 16.0)))
+                        .search_suffix(spotlight_shortcut_cap("Esc", spotlight))
+                })
+                .search_accessibility_label(match mode {
+                    "spotlight" => SPOTLIGHT_LABEL,
+                    "files" => "搜索文件",
+                    _ => "搜索命令",
+                })
+                .list_style(move |style| style.max_h(px(list_limit())).min_h(px(0.0)))
+                .item_class(if spotlight {
+                    "border-l-2 border-l-transparent focus:border-l-primary focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)"
+                } else {
+                    "focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)"
+                })
+                .item_style(move |s| {
+                    let row = s.mx(px(6.0)).px(px(8.0)).rounded(px(8.0));
+                    if spotlight { row.h(px(38.0)) } else { row.py(px(6.0)) }
+                })
+                .group_style(|s| s.px(px(12.0)).py(px(4.0)).text_size(px(font_size("meta")))
+                    .font_weight(FontWeight::SEMIBOLD).text_color(description))
+                .render_item(move |entry: &nsh_base::CommandEntry| {
+                    let is_setting = entry.id.starts_with("setting:");
+                    let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:") || entry.id.starts_with("history:");
+                    let glyph = if is_setting {
+                        SETTINGS_ICON
+                    } else if is_file {
+                        FILES_ICON
+                    } else if entry.id.starts_with("texzi.group.") || entry.id.starts_with("texzi.window.") {
+                        SPLIT_ICON
+                    } else {
+                        SOURCE_ICON
+                    };
+                    let caps = entry.shortcut.as_ref().map(|keys| {
+                        keys.split(" / ").take(if compact { 1 } else { 3 })
+                            .map(|key| spotlight_shortcut_cap(key.to_owned(), spotlight))
+                            .collect::<Vec<_>>()
+                    }).unwrap_or_default();
+                    let result_path = spotlight.then(|| file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned())).flatten();
+                    let label = result_path.as_deref()
+                        .and_then(Path::file_name)
+                        .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| entry.label.clone());
+                    let path = result_path
+                        .map(|path| {
+                            let absolute = display_path(&path);
+                            let parent = path.parent();
+                            let visible = if entry.id.starts_with("history:") {
+                                parent.map(display_path).unwrap_or_else(|| absolute.clone())
+                            } else {
+                                row_root.with_untracked(|root| {
+                                    parent.and_then(|parent| root.as_deref().and_then(|root| parent.strip_prefix(root).ok()))
+                                        .map(|relative| if relative.as_os_str().is_empty() { ".".into() } else { display_path(relative) })
+                                        .or_else(|| parent.map(display_path))
+                                        .unwrap_or_else(|| absolute.clone())
+                                })
+                            };
+                            (visible, absolute)
+                        });
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .min_h(px(if entry.disabled { 22.0 } else { 30.0 }))
+                        .gap(px(8.0))
+                        .child(view().w(px(26.0)).h(px(if entry.disabled { 20.0 } else { 26.0 })).flex_shrink_0()
+                            .items_center().justify_center().rounded(px(6.0))
+                            .bg(|| color("iris-soft")).text_color(|| color("selected-text"))
+                            .child(shell_glyph(glyph, 15.0)))
+                        .child(view().min_w(px(0.0)).flex_1().child(dynamic(move || {
+                            query.with(|query| spotlight_match(&label, query))
+                        })))
+                        .child(path.map(|(visible, absolute)| {
+                            text(visible).label(absolute).accessible(true)
+                                .max_w(px(if compact { 105.0 } else { 230.0 })).min_w(px(34.0))
+                                .number_of_lines(1).text_overflow(EllipsizeMode::Head)
+                                .text_size(px(font_size("meta"))).text_color(description)
+                        }))
+                        .child((!caps.is_empty()).then(|| {
+                            view().flex_row().gap(px(3.0)).flex_shrink_0().children(caps)
+                        }))
+                })
+                .empty(text("没有匹配结果").px(px(12.0)).py(px(3.0)).text_color(description))
+                .on_query_focus(move |focused: &bool| {
+                    query_focused.set(*focused);
+                    if !focused {
+                        composing.set(false);
+                    }
+                })
+                .on_query_composition(move |active: &bool| {
+                    composing.set(*active);
+                })
+                .on_query_change(move |q: &SharedString| {
+                    if let Some(command) = (files && !composing.get_untracked()).then(|| q.strip_prefix('>')).flatten() {
+                        query.set(command.trim_start().to_owned());
+                        if spotlight {
+                            scope.set(QuickScope::Commands);
+                        } else {
+                            search.panel.set("commands".into());
+                        }
+                    } else {
+                        query.set(q.to_string());
+                    }
+                })
+                .on_select(move |id: &SharedString| {
+                    if composing.get() {
+                        return;
+                    }
+                    let selected_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(id).cloned());
+                    run.hide_quick();
+                    if let Some(id) = id.strip_prefix("file:").and_then(|s| s.parse::<u64>().ok()) {
+                        if !run.focus_open_document(id) {
+                            run.restore_editor_focus();
+                        }
+                    } else if let Some(path) = selected_path {
+                        run.open(&path);
+                        run.restore_editor_focus();
+                    } else if let Some(setting) = id.strip_prefix("setting:") {
+                        if let Some(setting) = settings::ENABLED.iter().copied().find(|item| *item == setting) {
+                            run.run_checked("texzi.navigation.quickOpen", |shell| {
+                                shell.settings_view.locate(setting);
+                                shell.open_settings(true);
+                            });
+                        }
+                    } else {
+                        run.run(id.strip_prefix("action:").unwrap_or(id));
+                        if run.panel.get().is_empty()
+                            && !run.modal.get()
+                            && !run.current().is_some_and(|d| d.controls.open())
+                        {
+                            run.restore_editor_focus();
+                        }
+                    }
+                })
+                .on_cancel(move |_: &()| cancel.close_panel()),
+        )
+        .child(spotlight.then(|| spotlight_scopes(scope, composing, command)))
+        .child(dynamic(move || active_history.get().map(|path| {
+            text(path.clone()).accessible(true).label(path).role(AccessibilityRole::Text)
+                .w_full().px(px(12.0)).text_size(px(font_size("meta"))).text_color(description)
+                .number_of_lines(1).text_overflow(EllipsizeMode::Head)
+        })))
+        .child(
+            view()
+                .gap(px(4.0))
+                .px(px(12.0))
+                .py(px(6.0))
+                .border_t(border_width)
+                .border_color(move || {
+                    if spotlight { quiet_control_edge() } else { color("chrome-edge") }
+                })
+                .child(view().flex_row().flex_wrap().items_center().justify_between().gap(px(4.0))
+                    .child(spotlight.then(|| {
+                        text(move || result_count.get().map_or_else(String::new, |count| {
+                            format!("{count} 项结果")
+                        }))
+                        .text_color(description)
+                        .text_size(px(font_size("meta")))
+                        .tabular_nums()
+                    }))
+                    .child(text(move || {
+                        if short.get() {
+                            "Tab 切换 · ↑↓ 选择 · Enter 执行 · Esc 关闭"
+                        } else if spotlight {
+                            "Tab / Shift+Tab 切换范围 · ↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
+                        } else {
+                            "↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
+                        }
+                    })
+                        .text_color(description).text_size(px(font_size("meta"))))
+                    .child(when(move || files && scanning.get(), move || {
+                        let stop = stop.clone();
+                        center_action(nsh_base::button()).flex_shrink_0()
+                            .child(text("取消目录扫描").text_size(px(font_size("meta"))))
+                            .on_press(move |_: &()| stop.cancel_quick(true))
+                    })))
+                .child(when(move || files && notice.with(|status| !status.summary.is_empty()), move || {
+                    view().flex_row().items_center().gap(px(6.0))
+                        .child(text(move || notice.with(|status| {
+                            if status.counts.is_empty() {
+                                status.summary.clone()
+                            } else {
+                                format!("{} · {}", status.summary, status.counts)
+                            }
+                        }))
+                        .flex_1().min_w(px(0.0)).text_color(description).text_size(px(font_size("meta")))
+                            .number_of_lines(1).text_overflow(EllipsizeMode::Tail))
+                        .child(when(move || !short.get() && notice.with(|status| !status.detail.is_empty()),
+                            move || scan_detail_button("目录扫描详情", scan_details)))
+                }))
+                .child(when(
+                    move || files && !short.get() && scan_details.get() && notice.with(|status| !status.detail.is_empty()),
+                    move || scroll().max_h(px(90.0)).min_h(px(0.0)).child(
+                        view().gap(px(3.0)).text_color(description).text_size(px(font_size("meta")))
+                            .child(text(move || notice.with(|status| status.budget.clone())))
+                            .child(text(move || notice.with(|status| status.detail.clone())))
+                    ),
+                )),
+        );
+    // Clip the controls after the glass has sampled the surrounding workbench.
+    view()
+        .relative()
+        .child(local_glass_surface(px(15.0)))
+        .child(content)
+}

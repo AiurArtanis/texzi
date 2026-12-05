@@ -921,6 +921,7 @@ pub enum RecoveredDraftChoice {
     Discard,
     SaveAs,
     KeepDrafts,
+    Recycle,
 }
 
 /// Optional information shown above and below the recovery explanation.
@@ -928,6 +929,8 @@ pub enum RecoveredDraftChoice {
 pub struct RecoveredDraftDetails {
     /// Short status text, displayed before the confirmation title.
     pub badge: Option<String>,
+    /// The document affected by the confirmation, shown below the title.
+    pub document: Option<String>,
     /// A single-line preview of the recovered content.
     pub summary: Option<String>,
     /// Optional line and byte counts shown beside the preview.
@@ -937,6 +940,7 @@ pub struct RecoveredDraftDetails {
 struct RecoveredDraftRequest {
     dialog: Dialog,
     details: RecoveredDraftDetails,
+    workspace_path: Option<String>,
     actions: Vec<RecoveredDraftChoice>,
     keep: usize,
     save_as: Option<usize>,
@@ -965,6 +969,7 @@ impl RecoveredDraftRequest {
                     Some(RecoveredDraftChoice::Continue)
                 }
                 ("discard", DialogButtonStyle::Destructive) => Some(RecoveredDraftChoice::Discard),
+                ("recycle", DialogButtonStyle::Destructive) => Some(RecoveredDraftChoice::Recycle),
                 ("save-as", DialogButtonStyle::Default) => Some(RecoveredDraftChoice::SaveAs),
                 ("keep-drafts", DialogButtonStyle::Default) => {
                     Some(RecoveredDraftChoice::KeepDrafts)
@@ -976,9 +981,12 @@ impl RecoveredDraftRequest {
         actions
             .iter()
             .position(|a| *a == RecoveredDraftChoice::Continue)?;
-        actions
-            .iter()
-            .position(|a| *a == RecoveredDraftChoice::Discard)?;
+        let recycle = actions.contains(&RecoveredDraftChoice::Recycle);
+        if (!recycle && !actions.contains(&RecoveredDraftChoice::Discard))
+            || (recycle && (actions.len() != 2 || resume_save_as))
+        {
+            return None;
+        }
         let save_as = actions
             .iter()
             .position(|a| *a == RecoveredDraftChoice::SaveAs);
@@ -993,7 +1001,7 @@ impl RecoveredDraftRequest {
         let mut actions_and_buttons: Vec<_> = actions.into_iter().zip(buttons).collect();
         actions_and_buttons.sort_by_key(|(action, _)| match action {
             RecoveredDraftChoice::Continue => 0,
-            RecoveredDraftChoice::Discard => 1,
+            RecoveredDraftChoice::Discard | RecoveredDraftChoice::Recycle => 1,
             RecoveredDraftChoice::SaveAs | RecoveredDraftChoice::KeepDrafts => 2,
         });
         let (actions, buttons) = actions_and_buttons.into_iter().unzip();
@@ -1005,16 +1013,31 @@ impl RecoveredDraftRequest {
                 title: options.title.map(|text| text.to_string()),
                 message: options.description.map(|text| text.to_string()),
                 buttons,
-                cancelable: false,
+                cancelable: recycle && options.close_on_backdrop_press.unwrap_or_default(),
                 sheet: false,
                 input: None,
             },
             details: RecoveredDraftDetails::default(),
+            workspace_path: None,
             actions,
             keep: 0,
             save_as: save_as.map(|_| 2),
             resume_save_as,
         })
+    }
+
+    fn workspace_recycle(
+        options: AlertDialogOptions,
+        name: String,
+        directory: String,
+    ) -> Option<Self> {
+        let mut request = Self::new(options, false)?;
+        if !request.actions.contains(&RecoveredDraftChoice::Recycle) {
+            return None;
+        }
+        request.details.document = Some(name);
+        request.workspace_path = Some(directory);
+        Some(request)
     }
 }
 
@@ -1042,14 +1065,37 @@ pub fn show_recovered_draft_dialog_with_details(
     resume_save_as: bool,
     details: RecoveredDraftDetails,
 ) -> impl Future<Output = Result<Option<RecoveredDraftChoice>, String>> + use<> {
-    let request = RecoveredDraftRequest::new(options, resume_save_as).map(|mut request| {
-        request.details = RecoveredDraftDetails {
-            badge: details.badge.filter(|text| !text.trim().is_empty()),
-            summary: details.summary.filter(|text| !text.trim().is_empty()),
-            summary_stats: details.summary_stats.filter(|text| !text.trim().is_empty()),
-        };
-        request
-    });
+    let request = RecoveredDraftRequest::new(options, resume_save_as)
+        .filter(|request| !request.actions.contains(&RecoveredDraftChoice::Recycle))
+        .map(|mut request| {
+            request.details = RecoveredDraftDetails {
+                badge: details.badge.filter(|text| !text.trim().is_empty()),
+                document: details.document.filter(|text| !text.trim().is_empty()),
+                summary: details.summary.filter(|text| !text.trim().is_empty()),
+                summary_stats: details.summary_stats.filter(|text| !text.trim().is_empty()),
+            };
+            request
+        });
+    show_recovered_request(host, request)
+}
+
+/// Shows the window-bound P3 workspace confirmation. Only a live, explicit
+/// Recycle action returns true. Closing the card or cancelling returns false.
+pub fn show_workspace_recycle_confirmation(
+    host: &ElementRef,
+    options: AlertDialogOptions,
+    name: String,
+    directory: String,
+) -> impl Future<Output = Result<bool, String>> + use<> {
+    let request = RecoveredDraftRequest::workspace_recycle(options, name, directory);
+    let answer = show_recovered_request(host, request);
+    async move { Ok(answer.await? == Some(RecoveredDraftChoice::Recycle)) }
+}
+
+fn show_recovered_request(
+    host: &ElementRef,
+    request: Option<RecoveredDraftRequest>,
+) -> impl Future<Output = Result<Option<RecoveredDraftChoice>, String>> + use<> {
     let (send, receive) = oneshot::channel();
     let shown = host.node().zip(request).map(|(host, request)| {
         run_on_main_thread(move || {
@@ -2050,7 +2096,15 @@ impl RecoveredDraftStyle {
                 request.dialog.title.as_deref(),
             ),
             description: spoken(
-                request.dialog.message.as_deref(),
+                spoken(
+                    spoken(
+                        request.details.document.as_deref(),
+                        request.workspace_path.as_deref(),
+                    )
+                    .as_deref(),
+                    request.dialog.message.as_deref(),
+                )
+                .as_deref(),
                 spoken(
                     request.details.summary.as_deref(),
                     request.details.summary_stats.as_deref(),
@@ -2082,6 +2136,12 @@ mod metrics {
     pub(super) const RECOVERED_FOOTER_PAD_START: f32 = 10.0;
     pub(super) const RECOVERED_FOOTER_PAD_END: f32 = 20.0;
     pub(super) const RECOVERED_TITLE_GAP: f32 = 6.0;
+    pub(super) const RECOVERED_DOCUMENT_TOP: f32 = 14.0;
+    pub(super) const RECOVERED_DOCUMENT_BOTTOM: f32 = 4.0;
+    pub(super) const RECOVERED_DOCUMENT_CARD_MIN: f32 = 190.0;
+    pub(super) const WORKSPACE_RECYCLE_CARD_MIN: f32 = 222.0;
+    pub(super) const WORKSPACE_PATH_MIN: f32 = 36.0;
+    pub(super) const WORKSPACE_PATH_GAP: f32 = 8.0;
     pub(super) const RECOVERED_BUTTON_HEIGHT: f32 = 33.0;
     pub(super) const RECOVERED_BUTTON_PAD: f32 = 14.0;
     pub(super) const RECOVERED_BUTTON_RADIUS: f32 = 8.5;
@@ -2106,6 +2166,8 @@ mod metrics {
 enum Part {
     Badge,
     Title,
+    Document,
+    WorkspacePath,
     Message,
     Summary,
     SummaryStats,
@@ -2115,6 +2177,9 @@ enum Part {
 #[derive(Default)]
 struct RecoveryParts {
     badge: bool,
+    document: bool,
+    workspace_recycle: bool,
+    workspace_path: bool,
     summary: bool,
     summary_stats: bool,
     caption_inset: f32,
@@ -2131,6 +2196,8 @@ struct Geometry {
     separator: Option<Bounds<Points>>,
     badge: Option<Bounds<Points>>,
     title: Option<Bounds<Points>>,
+    document: Option<Bounds<Points>>,
+    workspace_path: Option<Bounds<Points>>,
     message: Option<Bounds<Points>>,
     summary: Option<Bounds<Points>>,
     summary_excerpt: Option<Bounds<Points>>,
@@ -2150,6 +2217,8 @@ impl Geometry {
         };
         self.summary
             .or(self.message)
+            .or(self.workspace_path)
+            .or(self.document)
             .or(self.title)
             .or(self.badge)
             .map_or(0.0, |last| {
@@ -2223,6 +2292,17 @@ fn layout_alert(
     } else {
         0.0
     };
+    let document_h = if details.document {
+        measure(Part::Document, inner).1
+    } else {
+        0.0
+    };
+    let workspace_path_h = if details.workspace_path {
+        let path_width = (inner - 2.0 * SUMMARY_PAD_X).max(0.0);
+        (measure(Part::WorkspacePath, path_width).1 + 2.0 * SUMMARY_PAD_Y).max(WORKSPACE_PATH_MIN)
+    } else {
+        0.0
+    };
     let message_h = if message {
         measure(Part::Message, inner).1
     } else {
@@ -2256,12 +2336,14 @@ fn layout_alert(
     } else {
         0.0
     };
-    let badge_gap = if details.badge && (title || message || details.summary) {
+    let badge_gap = if details.badge && (title || details.document || message || details.summary) {
         BADGE_GAP
     } else {
         0.0
     };
-    let gap = if title && message {
+    let gap = if title && details.document {
+        RECOVERED_DOCUMENT_TOP
+    } else if title && message {
         if recovery {
             RECOVERED_TITLE_GAP
         } else {
@@ -2270,12 +2352,34 @@ fn layout_alert(
     } else {
         0.0
     };
-    let summary_gap = if details.summary && (title || message) {
+    let document_gap = if details.document && details.workspace_path {
+        WORKSPACE_PATH_GAP
+    } else if details.document && message {
+        RECOVERED_DOCUMENT_BOTTOM
+    } else {
+        0.0
+    };
+    let path_gap = if details.workspace_path && message {
+        WORKSPACE_PATH_GAP
+    } else {
+        0.0
+    };
+    let summary_gap = if details.summary && (title || details.document || message) {
         SUMMARY_GAP
     } else {
         0.0
     };
-    let text_h = badge_h + badge_gap + title_h + gap + message_h + summary_gap + summary_h;
+    let text_h = badge_h
+        + badge_gap
+        + title_h
+        + gap
+        + document_h
+        + document_gap
+        + workspace_path_h
+        + path_gap
+        + message_h
+        + summary_gap
+        + summary_h;
     let buttons_h = if row {
         button_height
     } else {
@@ -2299,7 +2403,18 @@ fn layout_alert(
     };
     let footer_h = footer_top + footer_bottom + buttons_h;
     let body = if recovery {
+        let min_body = if details.document {
+            let min_card = if details.workspace_recycle {
+                WORKSPACE_RECYCLE_CARD_MIN
+            } else {
+                RECOVERED_DOCUMENT_CARD_MIN
+            };
+            min_card - footer_h
+        } else {
+            0.0
+        };
         (text_h + RECOVERED_TOP_PAD + RECOVERED_BODY_PAD_END)
+            .max(min_body)
             .min((window_height - footer_h).max(0.0))
     } else {
         text_h + 2.0 * PAD
@@ -2351,7 +2466,9 @@ fn layout_alert(
         .collect();
     let body_y = y + body_top;
     let title_y = body_y + badge_h + badge_gap;
-    let message_y = title_y + title_h + gap;
+    let document_y = title_y + title_h + gap;
+    let workspace_path_y = document_y + document_h + document_gap;
+    let message_y = workspace_path_y + workspace_path_h + path_gap;
     let summary_y = message_y + message_h + summary_gap;
     Geometry {
         cards: vec![card],
@@ -2361,6 +2478,12 @@ fn layout_alert(
             .badge
             .then(|| rect(x + PAD, body_y, badge_w, badge_h)),
         title: title.then(|| rect(x + PAD, title_y, inner, title_h)),
+        document: details
+            .document
+            .then(|| rect(x + PAD, document_y, inner, document_h)),
+        workspace_path: details
+            .workspace_path
+            .then(|| rect(x + PAD, workspace_path_y, inner, workspace_path_h)),
         message: message.then(|| rect(x + PAD, message_y, inner, message_h)),
         summary: details
             .summary
@@ -2478,6 +2601,8 @@ fn layout_sheet(
         separator: (has_text && options > 0).then(|| rect(x, options_y + header, width, 1.0)),
         badge: None,
         title: title.then(|| rect(x + SHEET_TEXT_PAD, title_y, text_w, title_h)),
+        document: None,
+        workspace_path: None,
         message: message.then(|| {
             rect(
                 x + SHEET_TEXT_PAD,
@@ -2554,6 +2679,8 @@ enum Target {
 struct DialogTexts {
     badge: Option<Label>,
     title: Option<Label>,
+    document: Option<Label>,
+    workspace_path: Option<Label>,
     message: Option<Label>,
     summary: Option<Label>,
     summary_stats: Option<Label>,
@@ -2636,6 +2763,8 @@ impl DialogItem {
             let label = match part {
                 Part::Badge => t.badge.as_ref(),
                 Part::Title => t.title.as_ref(),
+                Part::Document => t.document.as_ref(),
+                Part::WorkspacePath => t.workspace_path.as_ref(),
                 Part::Message => t.message.as_ref(),
                 Part::Summary => t.summary.as_ref(),
                 Part::SummaryStats => t.summary_stats.as_ref(),
@@ -2660,6 +2789,9 @@ impl DialogItem {
                 t.buttons.len(),
                 self.recovered.as_ref().map(|_| RecoveryParts {
                     badge: t.badge.is_some(),
+                    document: t.document.is_some(),
+                    workspace_recycle: self.is_workspace_recycle(),
+                    workspace_path: t.workspace_path.is_some(),
                     summary: t.summary.is_some(),
                     summary_stats: t.summary_stats.is_some(),
                     caption_inset,
@@ -2675,6 +2807,15 @@ impl DialogItem {
         }
         if let (Some(l), Some(r)) = (&t.title, geometry.title) {
             l.fit(r.size.width.0, r.size.height.0);
+        }
+        if let (Some(l), Some(r)) = (&t.document, geometry.document) {
+            l.fit(r.size.width.0, r.size.height.0);
+        }
+        if let (Some(l), Some(r)) = (&t.workspace_path, geometry.workspace_path) {
+            l.fit(
+                r.size.width.0 - 2.0 * metrics::SUMMARY_PAD_X,
+                r.size.height.0 - 2.0 * metrics::SUMMARY_PAD_Y,
+            );
         }
         if let (Some(l), Some(r)) = (&t.message, geometry.message) {
             l.fit(r.size.width.0, r.size.height.0);
@@ -2710,6 +2851,13 @@ impl DialogItem {
             .unwrap_or_else(|| crate::chrome::title_bar_area(hwnd))
             .top
             .0
+    }
+
+    fn is_workspace_recycle(&self) -> bool {
+        matches!(
+            &self.reply,
+            DialogReply::Recovered { actions, .. } if actions.contains(&RecoveredDraftChoice::Recycle)
+        )
     }
 
     fn target(&self, x: f32, y: f32) -> Target {
@@ -3074,6 +3222,41 @@ impl Hosted for DialogItem {
                 if self.sheet { p.secondary } else { p.text },
             );
         }
+        if let (Some(l), Some(r)) = (&t.document, g.document) {
+            let ink = if self.is_workspace_recycle() {
+                p.text
+            } else {
+                p.secondary
+            };
+            l.draw(cx, r.origin.x.0, r.origin.y.0 - offset, ink);
+        }
+        if let (Some(label), Some(bounds)) = (&t.workspace_path, g.workspace_path) {
+            let (paper, edge) = match contrast {
+                Some(contrast) => (contrast.window, contrast.text),
+                None if cx.dark => (Color(0x1619_23ff), Color(0xffff_ff13)),
+                None => (Color(0xfcfc_feff), Color(0x1a20_3410)),
+            };
+            let r = rect(
+                bounds.origin.x.0,
+                bounds.origin.y.0 - offset,
+                bounds.size.width.0,
+                bounds.size.height.0,
+            );
+            fill_rounded(cx, r, SUMMARY_RADIUS, paper);
+            stroke_rounded(
+                cx,
+                r,
+                SUMMARY_RADIUS,
+                edge,
+                if contrast.is_some() { 1.5 } else { 1.0 },
+            );
+            label.draw(
+                cx,
+                r.origin.x.0 + SUMMARY_PAD_X,
+                r.origin.y.0 + SUMMARY_PAD_Y,
+                p.text,
+            );
+        }
         if let (Some(l), Some(r)) = (&t.message, g.message) {
             l.draw(
                 cx,
@@ -3263,12 +3446,7 @@ impl Hosted for DialogItem {
                 let pressed = self.pressed.take();
                 match (pressed, target) {
                     (Some(Target::Button(a)), Target::Button(b)) if a == b => self.answer(a as i32),
-                    // An outside press never closes a recovery choice.
-                    (Some(Target::Outside), Target::Outside)
-                        if self.cancelable && self.recovered.is_none() =>
-                    {
-                        self.answer(-1)
-                    }
+                    (Some(Target::Outside), Target::Outside) if self.cancelable => self.answer(-1),
                     _ => {}
                 }
                 self.invalidate();
@@ -3322,6 +3500,9 @@ fn show_dialog_item(
         (20.0, 600, DWRITE_TEXT_ALIGNMENT_LEADING)
     };
     let details = recovery.as_ref().map(|(request, _, _)| &request.details);
+    let workspace_path = recovery
+        .as_ref()
+        .and_then(|(request, _, _)| request.workspace_path.as_deref());
     let texts = DialogTexts {
         badge: details
             .and_then(|details| details.badge.as_deref())
@@ -3331,6 +3512,19 @@ fn show_dialog_item(
             .title
             .as_deref()
             .and_then(|t| Label::new(t, title_size * fs, title_weight, text_align, true)),
+        document: details
+            .and_then(|details| details.document.as_deref())
+            .and_then(|text| {
+                Label::new(
+                    text,
+                    13.0 * fs,
+                    if workspace_path.is_some() { 550 } else { 400 },
+                    text_align,
+                    true,
+                )
+            }),
+        workspace_path: workspace_path
+            .and_then(|text| Label::new(text, 12.0 * fs, 400, text_align, true)),
         message: dialog.message.as_deref().and_then(|t| {
             let label = Label::new(
                 t,
@@ -3559,6 +3753,33 @@ pub(crate) fn show_recovery_for_access_test(
     (serial, reply)
 }
 
+#[cfg(test)]
+pub(crate) fn show_recycle_for_access_test(
+    surface: &Rc<Surface>,
+    name: &str,
+    directory: &str,
+) -> oneshot::Receiver<RecoveredDraftChoice> {
+    let options = nsh_base::alert_dialog()
+        .title("将文件夹移入回收站？")
+        .description("此操作会同时关闭当前工作区。你可从系统回收站恢复此文件夹及其内容。")
+        .cancel("continue", "Cancel")
+        .destructive("recycle", "Recycle")
+        .close_on_escape(true)
+        .close_on_backdrop_press(true);
+    let request =
+        RecoveredDraftRequest::workspace_recycle(options, name.to_owned(), directory.to_owned())
+            .unwrap();
+    let (sender, reply) = oneshot::channel();
+    show_dialog_item(
+        surface,
+        ROOT_ID,
+        &request.dialog,
+        Some((&request, sender, false)),
+    )
+    .expect("workspace recycle dialog");
+    reply
+}
+
 /// An ephemeral view of the active card, backed by its actual drawing,
 /// focus and button handlers. UIA retains IDs and resolves this afresh.
 pub(crate) struct RecoveryAccessibility(Rc<DialogItem>);
@@ -3570,6 +3791,10 @@ impl RecoveryAccessibility {
 
     pub(crate) fn labels(&self) -> &[String] {
         &self.0.labels
+    }
+
+    pub(crate) fn is_workspace_recycle(&self) -> bool {
+        self.0.is_workspace_recycle()
     }
 
     pub(crate) fn choice(&self, index: usize) -> Option<RecoveredDraftChoice> {
@@ -4062,6 +4287,8 @@ mod tests {
             let text = match part {
                 Part::Badge => "Recovered draft",
                 Part::Title => "Title",
+                Part::Document => "Untitled draft",
+                Part::WorkspacePath => r"C:\Synthetic test\Workspace",
                 Part::Message => "A message that is quite long, long enough to wrap twice or more",
                 Part::Summary => "A preview of the actual recovered document",
                 Part::SummaryStats => "8 lines, 88 bytes",
@@ -4364,6 +4591,95 @@ mod tests {
     }
 
     #[test]
+    fn named_draft_confirmation_separates_title_document_and_explanation() {
+        let layout = |size| {
+            layout_alert(
+                size,
+                true,
+                true,
+                3,
+                Some(RecoveryParts {
+                    document: true,
+                    caption_inset: 38.0,
+                    ..Default::default()
+                }),
+                &measure(&["Keep", "Discard", "Save draft"]),
+            )
+        };
+        let bottom = |r: Bounds<Points>| r.origin.y.0 + r.size.height.0;
+        let wide = layout((960.0, 640.0));
+        let card = wide.cards[0];
+        let title = wide.title.unwrap();
+        let document = wide.document.unwrap();
+        let message = wide.message.unwrap();
+        assert_eq!(card.size.width.0, 420.0);
+        assert!((190.0..=192.0).contains(&card.size.height.0));
+        assert_eq!(document.origin.y.0 - bottom(title), 14.0);
+        assert_eq!(message.origin.y.0 - bottom(document), 4.0);
+        assert!(wide.row && wide.body_viewport.is_none());
+        let narrow = layout((335.0, 240.0));
+        let clip = narrow.body_viewport.expect("scrollable confirmation body");
+        assert!(narrow.body_travel() > 0.0 && !narrow.row);
+        assert!(narrow.cards[0].origin.y.0 >= 38.0 + metrics::GUTTER);
+        assert!(narrow.buttons.iter().all(|button| {
+            button.origin.y.0 >= bottom(clip) && bottom(*button) <= 240.0 - metrics::GUTTER
+        }));
+    }
+
+    #[test]
+    fn workspace_recycle_keeps_the_directory_name_path_and_actions_distinct() {
+        let layout = |size| {
+            layout_alert(
+                size,
+                true,
+                true,
+                2,
+                Some(RecoveryParts {
+                    document: true,
+                    workspace_recycle: true,
+                    workspace_path: true,
+                    caption_inset: 38.0,
+                    ..Default::default()
+                }),
+                &|part, width| match part {
+                    Part::Title | Part::Document => (width, 20.0),
+                    Part::WorkspacePath => (width, if width < 300.0 { 120.0 } else { 20.0 }),
+                    Part::Message => (width, 40.0),
+                    Part::Button(_) => (68.0, 16.0),
+                    Part::Badge | Part::Summary | Part::SummaryStats => unreachable!(),
+                },
+            )
+        };
+        let bottom = |r: Bounds<Points>| r.origin.y.0 + r.size.height.0;
+        let wide = layout((960.0, 640.0));
+        let card = wide.cards[0];
+        let title = wide.title.unwrap();
+        let name = wide.document.unwrap();
+        let path = wide.workspace_path.unwrap();
+        let message = wide.message.unwrap();
+        assert!(bottom(title) < name.origin.y.0);
+        assert!(bottom(name) < path.origin.y.0);
+        assert!(bottom(path) < message.origin.y.0);
+        assert_eq!(path.size.width.0, card.size.width.0 - 2.0 * metrics::PAD);
+        assert_eq!(path.size.height.0, metrics::WORKSPACE_PATH_MIN);
+        assert!(card.size.height.0 >= metrics::WORKSPACE_RECYCLE_CARD_MIN);
+
+        let compact = layout((335.0, 240.0));
+        let clip = compact
+            .body_viewport
+            .expect("scrollable path and explanation");
+        assert!(compact.body_travel() > 0.0);
+        assert_eq!(compact.cards[0].origin.y.0, 38.0 + metrics::GUTTER);
+        assert_eq!(
+            compact.body_travel() + bottom(clip),
+            bottom(compact.message.unwrap())
+        );
+        assert!(compact.buttons.iter().all(|button| {
+            button.origin.y.0 >= bottom(clip) && bottom(*button) <= 240.0 - metrics::GUTTER
+        }));
+    }
+
+    #[test]
     fn wide_recovery_card_aligns_content_width_actions_and_summary_stats() {
         let g = layout_alert(
             (960.0, 843.0),
@@ -4375,6 +4691,7 @@ mod tests {
                 summary: true,
                 summary_stats: true,
                 caption_inset: 38.0,
+                ..Default::default()
             }),
             &measure(&["Continue", "Discard draft", "Save As"]),
         );
@@ -4406,7 +4723,11 @@ mod tests {
             3,
             Some(RecoveryParts::default()),
             &|part, width| match part {
-                Part::Badge | Part::Summary | Part::SummaryStats => unreachable!(),
+                Part::Badge
+                | Part::Document
+                | Part::WorkspacePath
+                | Part::Summary
+                | Part::SummaryStats => unreachable!(),
                 Part::Title => (width, 56.0),
                 Part::Message => (width, 416.0),
                 Part::Button(_) => (130.0, 16.0),
@@ -4439,6 +4760,7 @@ mod tests {
             &|part, width| match part {
                 Part::Badge => (100.0, 18.0),
                 Part::Title => (width, 38.0),
+                Part::Document | Part::WorkspacePath => unreachable!(),
                 Part::Message => (width, 125.0),
                 Part::Summary | Part::SummaryStats => (width, 18.0),
                 Part::Button(_) => (130.0, 16.0),
@@ -4469,6 +4791,7 @@ mod tests {
         let measure = |part, width| match part {
             Part::Badge => (100.0, 18.0),
             Part::Title => (width, 42.0),
+            Part::Document | Part::WorkspacePath => unreachable!(),
             Part::Message => (width, 124.0),
             Part::Summary | Part::SummaryStats => (width, 18.0),
             Part::Button(_) => (88.0, 16.0),

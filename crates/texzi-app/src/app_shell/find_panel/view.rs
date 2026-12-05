@@ -74,8 +74,6 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
         move || {
             let s = s.clone();
             let doc = doc.clone();
-            let mode_doc = doc.clone();
-            let zen = s.zen;
             bindings(&s);
             let st = &s.find_panel;
             let query = st.query;
@@ -371,13 +369,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 ));
             view()
                 .absolute()
-                .top(move || {
-                    px(if !zen.get() && can_show_mode_button(&mode_doc) {
-                        MODE_CONTROLS_TOP + mode_capsule_height() + 6.0
-                    } else {
-                        40.0
-                    })
-                })
+                .top(px(10.0))
                 .left(px(metric("findInset")))
                 .right(px(metric("findInset")))
                 .items_end()

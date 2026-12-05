@@ -71,6 +71,7 @@ impl RecoveredClose {
             } else {
                 "恢复草稿 · 只读预览".into()
             }),
+            document: None,
             summary,
             summary_stats,
         }
@@ -101,6 +102,108 @@ fn draft_summary(draft: &Document) -> (Option<String>, Option<String>) {
 }
 
 impl Shell {
+    pub(super) fn confirm_unsaved_tab_close(self: &Rc<Self>, draft: Rc<Document>) {
+        let name = draft.name();
+        let path = draft.path.get();
+        let revision = draft.source.dirty_revision();
+        let target = tab_actions::Target::Document(draft.id);
+        let allow_recovery = revision.is_some() && session_recovery::can_keep_drafts(self);
+        let mut dialog = nsh_base::alert_dialog()
+            .title("关闭前保留未保存内容")
+            .description(if allow_recovery {
+                "可以将修改保留为恢复草稿，或放弃修改。"
+            } else {
+                "此窗口无法保留恢复草稿。关闭会丢失未保存的修改。"
+            })
+            .cancel("continue", "继续编辑")
+            .destructive("discard", "放弃并关闭")
+            .close_on_escape(true);
+        if allow_recovery {
+            dialog = dialog.action("keep-drafts", "保留草稿并关闭");
+        }
+        self.modal.set(true);
+        let shell = self.clone();
+        self.owner.run(|| {
+            spawn(async move {
+                let choice = shell.unsaved_tab_close_choice(dialog, &name).await;
+                let mut closed = false;
+                let live = shell
+                    .docs
+                    .with(|docs| docs.iter().any(|doc| Rc::ptr_eq(doc, &draft)))
+                    && draft.source.dirty_revision() == revision
+                    && draft.path.get() == path
+                    && !draft.gate.busy()
+                    && draft.needs_close_confirmation();
+                let result = match choice {
+                    Ok(Some(RecoveredDraftChoice::Discard)) if live => {
+                        session_recovery::remove_closed_tab(&shell, draft.id)
+                            .map(|()| Some(format!("已放弃草稿：{name}")))
+                    }
+                    Ok(Some(RecoveredDraftChoice::KeepDrafts)) if live && allow_recovery => {
+                        session_recovery::retain_closed_tab(&shell, &draft)
+                            .await
+                            .map(|()| Some(format!("已保留恢复草稿：{name}")))
+                    }
+                    Ok(Some(RecoveredDraftChoice::Discard | RecoveredDraftChoice::KeepDrafts)) => {
+                        Err(std::io::Error::other("标签状态已变化，请重新确认"))
+                    }
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(std::io::Error::other(error)),
+                };
+                shell.modal.set(false);
+                match result {
+                    Ok(Some(message)) => {
+                        shell.remove_tab(draft.id, CloseHistory::Forget);
+                        shell.notice.set(message);
+                        session_recovery::checkpoint(&shell, true);
+                        closed = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => shell.explain("无法关闭未保存标签", &error.to_string()),
+                }
+                shell.restore_editor_focus();
+                tab_actions::close_finished(&shell, target, closed);
+            });
+        });
+    }
+
+    async fn unsaved_tab_close_choice(
+        &self,
+        dialog: nsh_base::AlertDialogOptions,
+        document: &str,
+    ) -> Result<Option<RecoveredDraftChoice>, String> {
+        #[cfg(not(test))]
+        {
+            self.owner
+                .run(|| {
+                    nsh_platform_windows::show_recovered_draft_dialog_with_details(
+                        &self.draft_dialog_host,
+                        dialog,
+                        false,
+                        nsh_platform_windows::RecoveredDraftDetails {
+                            document: Some(document.to_owned()),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .await
+        }
+        #[cfg(test)]
+        {
+            let description = format!(
+                "{document}\n{}",
+                dialog.description.as_deref().unwrap_or_default()
+            );
+            let dialog = dialog.description(description);
+            let answer = self.owner.run(|| dialog.show()).await?;
+            Ok(match answer.action.as_deref() {
+                Some("discard") => Some(RecoveredDraftChoice::Discard),
+                Some("keep-drafts") => Some(RecoveredDraftChoice::KeepDrafts),
+                _ => None,
+            })
+        }
+    }
+
     pub(super) fn watch_draft_close_focus(self: &Rc<Self>) {
         let shell = self.clone();
         effect(move || {
@@ -137,6 +240,8 @@ impl Shell {
             spawn(async move {
                 let result = shell.recovered_close(&pending).await;
                 shell.modal.set(false);
+                let target = tab_actions::Target::Document(pending.draft.id);
+                tab_actions::close_finished(&shell, target, !tab_actions::exists(&shell, target));
                 if let Err(error) = result {
                     shell.explain("无法关闭恢复草稿", &error);
                 } else if !shell.current().is_some_and(|doc| doc.gate.busy()) {
@@ -158,7 +263,7 @@ impl Shell {
                 {
                     session_recovery::remove_closed_tab(self, pending.draft.id)
                         .map_err(|error| format!("无法更新恢复记录：{error}"))?;
-                    self.remove(pending.draft.id);
+                    self.remove_tab(pending.draft.id, CloseHistory::Forget);
                     return Ok(());
                 }
                 Some(RecoveredDraftChoice::SaveAs) => {
@@ -188,7 +293,7 @@ impl Shell {
                             )
                         },
                     )?;
-                    self.remove_with_reopen(pending.draft.id, Some(ClosedTab::File(path)));
+                    self.remove_tab(pending.draft.id, CloseHistory::SavedCopy(path));
                     self.notice.set(format!("已另存为 {location}，已关闭草稿"));
                     return Ok(());
                 }

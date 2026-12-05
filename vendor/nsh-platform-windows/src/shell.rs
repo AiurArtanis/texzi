@@ -383,13 +383,16 @@ pub(crate) type TrackSizes = (Option<(i32, i32)>, Option<(i32, i32)>);
 /// takes `extra` pixels, at `scale` pixels per point; `None` where the
 /// app sets none.
 pub(crate) fn track_sizes(attrs: &Attrs, scale: f32, extra: (i32, i32)) -> TrackSizes {
-    let outer = |s: Size<Points>| {
+    let outer = |s: Size<Points>, round: fn(f32) -> f32| {
         (
-            (s.width.0 * scale).round() as i32 + extra.0,
-            (s.height.0 * scale).round() as i32 + extra.1,
+            round(s.width.0 * scale) as i32 + extra.0,
+            round(s.height.0 * scale) as i32 + extra.1,
         )
     };
-    (attrs.min_size.map(outer), attrs.max_size.map(outer))
+    (
+        attrs.min_size.map(|s| outer(s, f32::ceil)),
+        attrs.max_size.map(|s| outer(s, f32::round)),
+    )
 }
 
 /// How the user asked to close a window, from what came before its
@@ -710,15 +713,15 @@ fn clamp_size(hwnd: HWND, attrs: &Attrs) {
 
 /// A content size of `size` pixels within `attrs`' limits at `scale`.
 pub(crate) fn clamped(size: (i32, i32), attrs: &Attrs, scale: f32) -> (i32, i32) {
-    let px = |v: Points| (v.0 * scale).round() as i32;
+    let (min, max) = track_sizes(attrs, scale, (0, 0));
     let (mut w, mut h) = size;
-    if let Some(min) = attrs.min_size {
-        w = w.max(px(min.width));
-        h = h.max(px(min.height));
+    if let Some((width, height)) = min {
+        w = w.max(width);
+        h = h.max(height);
     }
-    if let Some(max) = attrs.max_size {
-        w = w.min(px(max.width).max(1));
-        h = h.min(px(max.height).max(1));
+    if let Some((width, height)) = max {
+        w = w.min(width.max(1));
+        h = h.min(height.max(1));
     }
     (w.max(1), h.max(1))
 }
@@ -1219,6 +1222,26 @@ mod tests {
         let (min, max) = track_sizes(&attrs, 1.5, (16, 39));
         assert_eq!(min, Some((466, 339)));
         assert_eq!(max, None);
+
+        let workbench = Attrs {
+            min_size: Some(size(px(335.0), px(240.0))),
+            ..Default::default()
+        };
+        assert_eq!(track_sizes(&workbench, 1.75, (16, 39)).0, Some((603, 459)));
+        assert_eq!(track_sizes(&workbench, 1.25, (16, 39)).0, Some((435, 339)));
+    }
+
+    #[test]
+    fn placement_and_tracking_share_the_fractional_dpi_client_minimum() {
+        let workbench = Attrs {
+            min_size: Some(size(px(335.0), px(240.0))),
+            ..Default::default()
+        };
+        let extra = (16, 39);
+        let limits = track_sizes(&workbench, 1.75, extra).0.unwrap();
+        assert_eq!(clamped((586, 419), &workbench, 1.75), (587, 420));
+        assert_eq!((limits.0 - extra.0, limits.1 - extra.1), (587, 420));
+        assert_eq!(clamped((587, 420), &workbench, 1.75), (587, 420));
     }
 
     #[test]

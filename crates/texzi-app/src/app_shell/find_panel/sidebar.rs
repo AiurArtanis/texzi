@@ -12,7 +12,7 @@ pub(super) struct LocalSession {
 }
 
 pub(super) fn showing(s: &Shell) -> bool {
-    s.panel.get() == "folder" && s.root.with(Option::is_none)
+    s.panel.get() == "folder" && !sidebar_search::folder_scope(s)
 }
 
 pub(super) fn card_visibility(

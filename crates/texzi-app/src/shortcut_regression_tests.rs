@@ -433,6 +433,8 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     core.set_environment(environment);
     core.mount_root(&Root::new::<SavePickerFixture>(|| ()));
     let title_menu = Cell::new(None);
+    let workspace_menu = Cell::new(None);
+    let sidebar = Cell::new(None);
     let search_nodes = |core: &mut Core<ApproxTextEngine>| {
         let mut nodes = Vec::new();
         for _ in 0..5 {
@@ -443,6 +445,8 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
                         match props.accessibility.label.as_deref() {
                             Some(super::SPOTLIGHT_LABEL) if !nodes.contains(&id) => nodes.push(id),
                             Some("菜单") => title_menu.set(Some(id)),
+                            Some("工作区菜单") => workspace_menu.set(Some(id)),
+                            Some("切换侧边栏") => sidebar.set(Some(id)),
                             _ => {}
                         }
                     }
@@ -473,7 +477,11 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     assert_eq!(nodes.len(), 1);
     let trigger = nodes[0];
     let button = core.measure(trigger).unwrap();
+    let workspace = core.measure(workspace_menu.get().unwrap()).unwrap();
+    let sidebar = core.measure(sidebar.get().unwrap()).unwrap();
     assert_eq!(button.frame.size.width, px(32.0));
+    assert_eq!(workspace.page.x + workspace.frame.size.width, button.page.x);
+    assert_eq!(button.page.x + button.frame.size.width, sidebar.page.x);
     assert!(button.page.x.0 + button.frame.size.width.0 < 321.0 - 138.0);
     assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
     let nodes = search_nodes(&mut core);
@@ -721,7 +729,7 @@ fn DualMarkdownGlassFixture() -> impl IntoElement {
     assert_ne!(first.id, second.id);
     assert!(first.displayed_rich() && second.displayed_rich());
     assert!(shell.mode_glass_allowed());
-    shell.open_quick("spotlight");
+    shell.open_spotlight(super::QuickScope::All);
     assert!(!shell.mode_glass_allowed());
     shell.close_panel();
     assert!(shell.mode_glass_allowed());
@@ -1376,6 +1384,11 @@ impl Harness {
         }
     }
 
+    fn display_frame(&mut self) {
+        self.core.run_frame(std::time::Instant::now());
+        self.flush();
+    }
+
     fn matched(&self, text: &str, repeat: bool) -> KeyMatch {
         let stroke = Keystroke::parse_with(text, false).unwrap();
         self.keys
@@ -1832,6 +1845,7 @@ fn zen_double_escape_reaches_the_shell_with_a_focused_source_input() {
     assert!(!fixture.probe.zen.get());
     assert!(!fixture.probe.zen_armed.get());
     assert_eq!(fixture.matched("escape", false), KeyMatch::None);
+    fixture.display_frame();
 
     let source = fixture.probe.source.borrow().as_ref().unwrap().clone();
     let selections = || source.snapshot().unwrap().selections.ranges;
@@ -1859,6 +1873,7 @@ fn zen_double_escape_reaches_the_shell_with_a_focused_source_input() {
             KeyMatch::Notify(_)
         ));
         assert!(!fixture.probe.zen.get());
+        fixture.display_frame();
     }
 
     assert!(fixture.press("f8", false).consumed());
@@ -1971,6 +1986,7 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
     transaction.set_selection(GapCursor::create(before_rule));
     session.update_state(state.apply(transaction).unwrap());
     fixture.flush();
+    fixture.display_frame();
     assert!(session.state().selection().is_gap_cursor());
     assert!(fixture.press("f8", false).consumed());
     assert_eq!(fixture.press("escape", false), escape);
@@ -2213,11 +2229,11 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
         },
     ));
     let (_, labels) = drain(&mut core);
-    let command = labels
-        .iter()
-        .find(|(_, name)| *name == "搜索命令")
-        .map(|(id, _)| *id)
-        .unwrap();
+    assert_eq!(
+        labels.get(&spotlight).map(String::as_str),
+        Some(super::SPOTLIGHT_LABEL)
+    );
+    let command = spotlight;
     assert!(core.component_event(command, EventKind::Focus, &EventPayload::None));
     composition(&mut core, command, true);
     let (keys, _) = drain(&mut core);
@@ -2227,7 +2243,7 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
     );
     assert!(core.measure(command).is_some());
     composition(&mut core, command, false);
-    for (count, keyword) in [(1, "源码"), (2, "所见即所得"), (3, "纯文本"), (4, "富文本")]
+    for (count, keyword) in [(2, "源码"), (3, "所见即所得"), (4, "纯文本"), (5, "富文本")]
     {
         assert!(core.component_event(
             command,
@@ -2249,7 +2265,7 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
         EventKind::ChangeText,
         &EventPayload::Text {
             text: "外观主题设置".into(),
-            count: 5,
+            count: 6,
         },
     ));
     let (keys, _) = drain(&mut core);

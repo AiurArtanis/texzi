@@ -657,6 +657,48 @@ impl Ed {
         (offset >= 0.0 && offset + state.line_height().0 <= height).then_some(offset)
     }
 
+    // Visible band of the editable paragraph, in viewport coordinates.
+    pub(crate) fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
+        self.text_rev.get();
+        self.sel_rev.get();
+        let viewport = self.viewport.get();
+        let height = viewport.height.0;
+        let y = (self.rows_top.get() - self.scroll_y.get()).0;
+        let state = self.st.borrow();
+        let line = state.buffer.line_of(state.primary_head());
+        // The layout of a viewport-sized neighborhood is sufficient: when
+        // the paragraph continues past it, its band reaches that view edge.
+        let line_height = state.line_height().0.max(1.0);
+        let visible = ((height / line_height).ceil() as usize + 2).min(1024);
+        let blank = |line: usize| {
+            state.buffer.line_len(line) <= 256 && state.buffer.line_text(line).trim().is_empty()
+        };
+        let line_band = |line: usize, end: bool| {
+            let byte = if end {
+                state.buffer.line_end(line)
+            } else {
+                state.buffer.line_start(line)
+            };
+            state.caret_point(byte).y.0 + y
+        };
+        let mut first = line;
+        let mut last = line;
+        if !blank(line) {
+            while first > line.saturating_sub(visible) && !blank(first - 1) {
+                first -= 1;
+            }
+            let bottom = line
+                .saturating_add(visible)
+                .min(state.buffer.line_count() - 1);
+            while last < bottom && !blank(last + 1) {
+                last += 1;
+            }
+        }
+        let top = line_band(first, false).clamp(0.0, height);
+        let bottom = (line_band(last, true) + line_height).clamp(0.0, height);
+        (top < bottom && height > 0.0).then_some((top, bottom, height))
+    }
+
     pub(crate) fn reveal_primary_caret(&self, viewport_top: Option<f32>) {
         let (point, line_height) = {
             let mut state = self.st.borrow_mut();

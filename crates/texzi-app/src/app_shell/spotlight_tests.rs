@@ -2,14 +2,20 @@
 use super::{QuickScope, SPOTLIGHT_LABEL, Shell, render_shell};
 use crate::editor_owner::NativeView;
 use nsh_core::{
-    AccessibilityRole, ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
-    PayloadValue, ROOT_ID, Size,
-    element::{Environment, Root},
+    AccessibilityRole, ApproxTextEngine, Command, Core, EventKind, EventPayload, Measurement,
+    MountItem, NodeId, Op, PayloadValue, ROOT_ID, Size,
+    element::{Environment, JsEvent, Root, RustCall, RustOp, ToJs},
     keymap::{KeyMatch, Keymap, Keystroke},
     platform::Os,
     prelude::*,
 };
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 const QUERY: &str = "scope-key-fixture";
 const FIRST: &str = "scope-key-fixture-a.txt";
@@ -17,6 +23,8 @@ const SECOND: &str = "scope-key-fixture-b.txt";
 
 thread_local! {
     static OBSERVER: RefCell<Option<Observation>> = const { RefCell::new(None) };
+    static TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    static PAIR: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone)]
@@ -25,6 +33,8 @@ struct State {
     panel: String,
     query: String,
     current: Option<String>,
+    current_path: Option<PathBuf>,
+    pair: Option<super::split_tabs::ShelfPair>,
     split: Option<bool>,
     settings: bool,
 }
@@ -34,17 +44,29 @@ type Observation = Rc<RefCell<Option<State>>>;
 #[component]
 fn SpotlightKeyboardFixture() -> impl IntoElement {
     let shell = Shell::new();
+    TEST_SHELL.with(|slot| slot.replace(Some(shell.clone())));
+    let paired = PAIR.with(|paired| paired.replace(false));
+    let first_name = if paired { "west/同名.md" } else { FIRST };
+    let second_name = if paired { "east/同名.md" } else { SECOND };
     let first = shell.add_with_mode(
         NativeView::fixture("first file"),
-        Some(format!("C:/texzi-test/{FIRST}").into()),
+        Some(format!("C:/texzi-test/{first_name}").into()),
         Some(false),
     );
-    shell.add_with_mode(
+    let second = shell.add_with_mode(
         NativeView::fixture("second file"),
-        Some(format!("C:/texzi-test/{SECOND}").into()),
+        Some(format!("C:/texzi-test/{second_name}").into()),
         Some(false),
     );
     shell.activate_primary(first.id);
+    if paired {
+        let secondary = shell.secondary_document_view(&second).unwrap();
+        shell.split.set(Some(secondary));
+        shell.shelf_pair.set(Some(super::split_tabs::ShelfPair::new(
+            first.id, second.id, false,
+        )));
+        shell.second_active.set(false);
+    }
     let observer = OBSERVER.with(|slot| slot.borrow_mut().take().unwrap());
     let observed_shell = shell.clone();
     effect(move || {
@@ -53,6 +75,8 @@ fn SpotlightKeyboardFixture() -> impl IntoElement {
             panel: observed_shell.panel.get(),
             query: observed_shell.palette_query.get(),
             current: observed_shell.current().map(|doc| doc.name()),
+            current_path: observed_shell.current().and_then(|doc| doc.path.get()),
+            pair: observed_shell.shelf_pair.get(),
             split: observed_shell
                 .split
                 .with(|doc| doc.as_ref().map(|_| observed_shell.split_down.get())),
@@ -65,16 +89,36 @@ fn SpotlightKeyboardFixture() -> impl IntoElement {
 struct Harness {
     core: Core<ApproxTextEngine>,
     observation: Observation,
+    shell: Option<Rc<Shell>>,
     keys: Option<Arc<Keymap>>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
+    scope_buttons: HashMap<String, NodeId>,
     results: Option<(NodeId, u32)>,
+    list: Option<NodeId>,
+    list_layout: Option<Bounds<Points>>,
+    options: BTreeMap<NodeId, String>,
+    option_nodes: HashSet<NodeId>,
+    parents: HashMap<NodeId, NodeId>,
+    hidden: HashSet<NodeId>,
+    active_descendants: HashMap<NodeId, NodeId>,
+    save_caps: HashSet<NodeId>,
+    list_scroll: Option<Point<Points>>,
+    _runtime: tokio::runtime::Runtime,
 }
 
 impl Harness {
     fn new() -> Self {
-        let size = Size::new(px(800.0), px(640.0));
+        Self::new_at(Size::new(px(800.0), px(640.0)))
+    }
+
+    fn new_at(size: Size<Points>) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
         let mut environment = Environment::default();
         environment.os = Os::Windows;
         environment.window = size;
@@ -85,14 +129,50 @@ impl Harness {
         let mut harness = Self {
             core,
             observation,
+            shell: None,
             keys: None,
             trigger: None,
             input: None,
+            scope_buttons: HashMap::new(),
             results: None,
+            list: None,
+            list_layout: None,
+            options: BTreeMap::new(),
+            option_nodes: HashSet::new(),
+            parents: HashMap::new(),
+            hidden: HashSet::new(),
+            active_descendants: HashMap::new(),
+            save_caps: HashSet::new(),
+            list_scroll: None,
+            _runtime: runtime,
         };
         harness.settle();
+        harness.shell = TEST_SHELL.with(|slot| slot.borrow_mut().take());
         harness.reopen();
         harness
+    }
+
+    fn run(&mut self, command: &str) {
+        let command = command.to_owned();
+        self.with_shell(move |shell| shell.run(&command));
+    }
+
+    fn with_shell(&mut self, update: impl FnOnce(&Rc<Shell>) + 'static) {
+        let shell = self
+            .shell
+            .as_ref()
+            .expect("mounted Spotlight shell")
+            .clone();
+        self.core
+            .apply(Op::Rust(RustOp {
+                call: 100,
+                run: RustCall::Op(Box::new(move |_| {
+                    shell.owner.run(|| update(&shell));
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .unwrap();
+        self.settle();
     }
 
     fn state(&self) -> State {
@@ -104,7 +184,40 @@ impl Harness {
             self.core.run_component_tasks();
             if let Some(batch) = self.core.commit() {
                 for item in batch.items {
+                    if let MountItem::ViewProps { id, props } = &item {
+                        let a11y = &props.accessibility;
+                        if a11y.role == AccessibilityRole::Option {
+                            self.option_nodes.insert(*id);
+                            if let Some(label) = a11y.label.as_deref() {
+                                self.options.insert(*id, label.to_owned());
+                            } else {
+                                self.options.remove(id);
+                            }
+                        } else {
+                            self.option_nodes.remove(id);
+                            self.options.remove(id);
+                        }
+                        if a11y.hidden {
+                            self.hidden.insert(*id);
+                        } else {
+                            self.hidden.remove(id);
+                        }
+                        if let Some(active) = a11y.active_descendant {
+                            self.active_descendants.insert(*id, active);
+                        } else {
+                            self.active_descendants.remove(id);
+                        }
+                    }
                     match item {
+                        MountItem::AccessibilityLabel { id, label }
+                            if self.option_nodes.contains(&id) =>
+                        {
+                            if let Some(label) = label.as_deref() {
+                                self.options.insert(id, label.to_owned());
+                            } else {
+                                self.options.remove(&id);
+                            }
+                        }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Button
@@ -113,13 +226,44 @@ impl Harness {
                         {
                             self.trigger = Some(id);
                         }
+                        MountItem::ViewProps { id, props }
+                            if props
+                                .accessibility
+                                .label
+                                .as_deref()
+                                .is_some_and(|label| label.starts_with("搜索范围：")) =>
+                        {
+                            self.scope_buttons
+                                .insert(props.accessibility.label.unwrap().to_string(), id);
+                        }
                         MountItem::Input { id, config }
                             if config.placeholder == "搜索文件、命令或设置…" =>
                         {
                             self.input = Some(id);
                         }
-                        MountItem::Delete { id } if self.input == Some(id) => self.input = None,
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.role == AccessibilityRole::Listbox
+                                && props.accessibility.label.as_deref()
+                                    == Some("文件、命令或设置搜索结果") =>
+                        {
+                            self.list = Some(id);
+                        }
+                        MountItem::Command {
+                            id,
+                            command: Command::ScrollTo { x, y, .. },
+                        } if self.list == Some(id) => {
+                            self.report_scroll(id, Point::new(x, y));
+                        }
+                        MountItem::ScrollBy { id, dx, dy } if self.list == Some(id) => {
+                            let offset = self.list_scroll.unwrap_or(Point::new(px(0.0), px(0.0)));
+                            self.report_scroll(id, Point::new(offset.x + dx, offset.y + dy));
+                        }
                         MountItem::Text { id, text, .. } => {
+                            if text.visible_text() == "Ctrl+S" {
+                                self.save_caps.insert(id);
+                            } else {
+                                self.save_caps.remove(&id);
+                            }
                             if let Some(count) = text
                                 .visible_text()
                                 .strip_suffix(" 项结果")
@@ -128,16 +272,147 @@ impl Harness {
                                 self.results = Some((id, count));
                             }
                         }
-                        MountItem::Delete { id }
-                            if self.results.is_some_and(|(label, _)| id == label) =>
-                        {
-                            self.results = None;
+                        MountItem::Insert { parent, child, .. } => {
+                            self.parents.insert(child, parent);
+                        }
+                        MountItem::Remove { id } => {
+                            self.parents.remove(&id);
+                        }
+                        MountItem::Delete { id } => {
+                            if self.list == Some(id) {
+                                self.list = None;
+                                self.list_layout = None;
+                                self.list_scroll = None;
+                            }
+                            if self.input == Some(id) {
+                                self.input = None;
+                            }
+                            if self.results.is_some_and(|(label, _)| id == label) {
+                                self.results = None;
+                            }
+                            self.scope_buttons.retain(|_, node| *node != id);
+                            self.options.remove(&id);
+                            self.option_nodes.remove(&id);
+                            self.parents.remove(&id);
+                            self.hidden.remove(&id);
+                            self.active_descendants.remove(&id);
+                            self.save_caps.remove(&id);
                         }
                         _ => {}
                     }
                 }
             }
+            let mut events = Vec::new();
+            self.core.take_events(&mut events);
+            for event in events {
+                match event {
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        self.core.component_layout(host, id, &listener, frame);
+                    }
+                    JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame))
+                        if self.list == Some(id) =>
+                    {
+                        assert!(self.core.component_event(
+                            id,
+                            EventKind::Layout,
+                            &EventPayload::Layout(frame),
+                        ));
+                        self.list_layout = Some(frame);
+                    }
+                    JsEvent::Event(id, kind @ EventKind::ViewableItemsChange, payload) => {
+                        self.core.component_event(id, kind, &payload);
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
+
+    fn is_exposed_within(&self, mut id: NodeId, ancestor: NodeId) -> bool {
+        loop {
+            if self.hidden.contains(&id) {
+                return false;
+            }
+            let Some(parent) = self.parents.get(&id).copied() else {
+                return false;
+            };
+            if parent == ancestor {
+                return !self.hidden.contains(&ancestor);
+            }
+            id = parent;
+        }
+    }
+
+    fn option_row(&self, label: &str, allow_offscreen: bool) -> (NodeId, Measurement) {
+        let list = self.list.expect("current mounted Spotlight Listbox");
+        let viewport = self
+            .core
+            .measure(list)
+            .expect("current Spotlight Listbox bounds");
+        let nodes: Vec<_> = self
+            .options
+            .iter()
+            .map(|(&id, name)| {
+                let exposed = self.is_exposed_within(id, list);
+                let frame = self.core.measure(id);
+                let intersects = exposed
+                    && frame.as_ref().is_some_and(|frame| {
+                        frame.page.y.0 < viewport.page.y.0 + viewport.frame.size.height.0
+                            && frame.page.y.0 + frame.frame.size.height.0 > viewport.page.y.0
+                            && frame.page.x.0 < viewport.page.x.0 + viewport.frame.size.width.0
+                            && frame.page.x.0 + frame.frame.size.width.0 > viewport.page.x.0
+                    });
+                (
+                    id,
+                    name.as_str(),
+                    self.parents.get(&id).copied(),
+                    exposed,
+                    frame,
+                    intersects,
+                )
+            })
+            .collect();
+        let found: Vec<_> = nodes
+            .iter()
+            .filter_map(|&(id, name, _, exposed, frame, intersects)| {
+                if name == label && exposed {
+                    frame.map(|frame| (id, frame, intersects))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let visible: Vec<_> = found.iter().filter(|row| row.2).copied().collect();
+        if let [(id, frame, _)] = visible.as_slice() {
+            return (*id, *frame);
+        }
+        if visible.is_empty()
+            && allow_offscreen
+            && let [(id, frame, _)] = found.as_slice()
+        {
+            return (*id, *frame);
+        }
+        let active = self.input.and_then(|id| self.active_descendants.get(&id));
+        panic!(
+            "expected a unique {} option {label:?} in Listbox {list} {viewport:?}; layout {:?}, scroll {:?}, active {active:?}; nodes (id, label, parent, exposed in current list, frame, intersects): {nodes:?}",
+            if allow_offscreen {
+                "located"
+            } else {
+                "visible"
+            },
+            self.list_layout,
+            self.list_scroll,
+        );
+    }
+
+    fn report_scroll(&mut self, id: NodeId, offset: Point<Points>) {
+        self.core.set_scroll_offset(id, offset, u32::MAX);
+        self.list_scroll = Some(offset);
     }
 
     fn input_event(&mut self, kind: EventKind, payload: EventPayload) {
@@ -215,13 +490,13 @@ fn spotlight_cycles_both_ways_and_keeps_the_query_and_ime_target() {
     harness.query(QUERY);
     assert_eq!(harness.state().scope, QuickScope::All);
     for (key, expected) in [
-        ("tab", QuickScope::Commands),
         ("tab", QuickScope::Files),
-        ("tab", QuickScope::Settings),
+        ("tab", QuickScope::History),
+        ("tab", QuickScope::Commands),
         ("tab", QuickScope::All),
-        ("shift+tab", QuickScope::Settings),
-        ("shift+tab", QuickScope::Files),
         ("shift+tab", QuickScope::Commands),
+        ("shift+tab", QuickScope::History),
+        ("shift+tab", QuickScope::Files),
         ("shift+tab", QuickScope::All),
     ] {
         assert!(harness.press(key).consumed());
@@ -258,7 +533,7 @@ fn spotlight_cycles_both_ways_and_keeps_the_query_and_ime_target() {
 
     harness.composition(false);
     assert!(harness.press("tab").consumed());
-    assert_eq!(harness.state().scope, QuickScope::Commands);
+    assert_eq!(harness.state().scope, QuickScope::Files);
     assert!(harness.press("escape").consumed());
     assert!(harness.state().panel.is_empty());
     assert_eq!(harness.state().current.as_deref(), Some(FIRST));
@@ -270,8 +545,7 @@ fn spotlight_applies_arrow_and_enter_to_real_scoped_results() {
     let mut harness = Harness::new();
     assert_eq!(harness.state().current.as_deref(), Some(FIRST));
     harness.query(QUERY);
-    assert!(harness.press("shift+tab").consumed()); // Settings
-    assert!(harness.press("shift+tab").consumed()); // Files
+    assert!(harness.press("tab").consumed()); // Files
     assert_eq!(harness.state().scope, QuickScope::Files);
     assert!(harness.press("up").consumed());
     assert!(harness.press("down").consumed());
@@ -286,7 +560,7 @@ fn spotlight_applies_arrow_and_enter_to_real_scoped_results() {
     // Both directions exist in All and Commands. Scope paging must reset
     // the Down-selected second result even though its ID still exists.
     assert!(harness.press("down").consumed());
-    assert!(harness.press("tab").consumed());
+    assert!(harness.press("shift+tab").consumed());
     assert!(harness.press("enter").consumed());
     assert_eq!(harness.state().split, Some(false));
     assert!(harness.state().panel.is_empty());
@@ -296,4 +570,192 @@ fn spotlight_applies_arrow_and_enter_to_real_scoped_results() {
     assert!(harness.press("shift+tab").consumed());
     assert!(harness.press("enter").consumed());
     assert!(harness.state().settings);
+}
+
+#[test]
+fn former_command_and_file_entries_reuse_spotlight_with_no_recursive_result() {
+    let mut harness = Harness::new();
+    assert!(harness.press("escape").consumed());
+    harness.run("texzi.commandPalette.open");
+    assert_eq!(
+        (harness.state().panel.as_str(), harness.state().scope),
+        ("spotlight", QuickScope::Commands)
+    );
+    harness.focus_query();
+    let input = harness.input;
+    for command in ["texzi.commandPalette.open", "texzi.navigation.quickOpen"] {
+        harness.query(command);
+        assert_eq!(harness.results.map(|(_, count)| count), Some(0));
+    }
+    harness.run("texzi.commandPalette.open");
+    assert_eq!(harness.input, input);
+    assert_eq!(harness.state().query, "texzi.navigation.quickOpen");
+
+    harness.run("texzi.navigation.quickOpen");
+    assert_eq!(
+        (harness.state().panel.as_str(), harness.state().scope),
+        ("spotlight", QuickScope::Files)
+    );
+    harness.focus_query();
+    harness.query(QUERY);
+    assert_eq!(harness.results.map(|(_, count)| count), Some(2));
+    let input = harness.input;
+    harness.run("texzi.navigation.quickOpen");
+    assert_eq!(harness.input, input);
+    assert_eq!(harness.state().query, QUERY);
+    assert!(harness.press("escape").consumed());
+    assert!(harness.press("mod+k").consumed());
+    assert_eq!(
+        (harness.state().panel.as_str(), harness.state().scope),
+        ("spotlight", QuickScope::All)
+    );
+}
+
+#[test]
+fn spotlight_keeps_all_scope_buttons_in_a_240_dip_client() {
+    let mut harness = Harness::new();
+    harness.core.set_viewport(Size::new(px(335.0), px(240.0)));
+    harness.settle();
+    assert_eq!(harness.scope_buttons.len(), 4);
+    let input = harness.core.measure(harness.input.unwrap()).unwrap();
+    for key in ["全部", "文件", "历史", "命令"] {
+        let id = harness.scope_buttons[&format!("搜索范围：{key}")];
+        let rect = harness.core.measure(id).unwrap();
+        assert!(rect.page.y.0 >= input.page.y.0 + input.frame.size.height.0);
+        assert!(
+            rect.page.y.0 + rect.frame.size.height.0 <= 240.0,
+            "{key} overlaps the client edge"
+        );
+    }
+}
+
+fn assert_short_filtered_save(queries: &[&str], scroll_before_query: bool) {
+    let mut harness = Harness::new_at(Size::new(px(335.0), px(240.0)));
+    let list = harness.list.expect("Spotlight list");
+    let initial_viewport = harness.core.measure(list).unwrap();
+    assert_eq!(
+        harness.list_layout.map(|rect| rect.size),
+        Some(initial_viewport.frame.size),
+        "the real Listbox reported its client geometry to Command"
+    );
+    let (_, first) = harness.option_row("新建文本", false);
+    let bottom = |m: &nsh_core::Measurement| m.page.y.0 + m.frame.size.height.0;
+    assert!(
+        first.page.y.0 >= initial_viewport.page.y.0 - 0.5
+            && bottom(&first) <= bottom(&initial_viewport) + 0.5,
+        "opened at 335×240: first row {first:?}, result viewport {initial_viewport:?}, layout {:?}, scroll {:?}",
+        harness.list_layout,
+        harness.list_scroll
+    );
+    harness.with_shell(|shell| shell.quick_notice.set("扫描结束 · 1 个候选".into()));
+    let field = harness.input;
+    let previous_list = harness.list.expect("Spotlight list before the query");
+    assert_eq!(harness.state().scope, QuickScope::All);
+    if scroll_before_query {
+        harness.report_scroll(previous_list, Point::new(px(0.0), px(80.0)));
+        harness.settle();
+    }
+
+    for query in queries {
+        harness.query(query);
+    }
+    assert_eq!(harness.input, field);
+    assert_eq!(harness.state().scope, QuickScope::Commands);
+    assert_eq!(harness.state().query, "texzi.file.save");
+    assert_eq!(harness.results.map(|(_, count)| count), Some(3));
+    let list = harness.list.expect("Spotlight list for the command scope");
+    assert_ne!(list, previous_list, "the old result viewport is discarded");
+    assert!(harness.core.measure(previous_list).is_none());
+    let viewport = harness.core.measure(list).expect("current list bounds");
+    assert!(viewport.frame.size.height.0 >= 38.0);
+    let (save_id, row) = harness.option_row("保存", false);
+    let visible = |m: &nsh_core::Measurement| {
+        m.page.y.0 >= viewport.page.y.0 - 0.5 && bottom(m) <= bottom(&viewport) + 0.5
+    };
+    assert_eq!(row.frame.size.height.0, 38.0);
+    assert!(
+        visible(&row),
+        "filtered Save row {row:?}, result viewport {viewport:?}, scroll {:?}",
+        harness.list_scroll
+    );
+    assert!(
+        harness.save_caps.iter().any(|id| {
+            harness.is_exposed_within(*id, save_id)
+                && harness.core.measure(*id).is_some_and(|cap| {
+                    cap.page.x.0 >= row.page.x.0
+                        && cap.page.x.0 + cap.frame.size.width.0
+                            <= row.page.x.0 + row.frame.size.width.0
+                        && cap.page.y.0 >= row.page.y.0
+                        && bottom(&cap) <= bottom(&row)
+                })
+        }),
+        "the physical Ctrl+S label sits inside the visible result"
+    );
+
+    harness.focus_query();
+    let offset = harness.list_scroll.expect("first result scroll").y.0;
+    harness.report_scroll(list, Point::new(px(0.0), px(offset + 28.0)));
+    harness.settle();
+    harness.query(">texzi.file.save");
+    assert_eq!(
+        harness.list,
+        Some(list),
+        "the same scope and query keep the scroller"
+    );
+    let (_, manually_scrolled) = harness.option_row("保存", true);
+    assert!(
+        manually_scrolled.page.y.0 < viewport.page.y.0 - 0.5,
+        "same query unexpectedly moved {manually_scrolled:?} within {viewport:?}"
+    );
+    assert!(harness.press("down").consumed());
+    assert!(harness.press("up").consumed());
+    let (_, by_keyboard) = harness.option_row("保存", false);
+    assert!(
+        visible(&by_keyboard),
+        "keyboard-revealed Save row {by_keyboard:?}, result viewport {viewport:?}, scroll {:?}",
+        harness.list_scroll
+    );
+}
+
+#[test]
+fn spotlight_short_pasted_save_keeps_the_first_row_and_shortcut_visible() {
+    assert_short_filtered_save(&[">texzi.file.save"], false);
+}
+
+#[test]
+fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
+    assert_short_filtered_save(&[">", ">texzi.file.", ">texzi.file.save"], true);
+}
+
+#[test]
+fn spotlight_file_result_focuses_second_same_named_tab_without_dismantling_pair() {
+    PAIR.with(|paired| paired.set(true));
+    let mut harness = Harness::new();
+    let pair = harness.state().pair.unwrap();
+    assert_eq!(
+        harness.state().current_path.as_deref(),
+        Some(Path::new("C:/texzi-test/west/同名.md"))
+    );
+    harness.query("east");
+    assert!(harness.press("tab").consumed());
+    assert_eq!(harness.state().scope, QuickScope::Files);
+    assert_eq!(harness.results.map(|(_, count)| count), Some(1));
+    assert!(harness.press("down").consumed());
+    assert!(harness.press("enter").consumed());
+    let after = harness.state();
+    assert!(after.panel.is_empty());
+    assert_eq!(
+        after.current_path.as_deref(),
+        Some(Path::new("C:/texzi-test/east/同名.md"))
+    );
+    let after_pair = after.pair.unwrap();
+    assert_eq!(
+        (
+            after_pair.primary,
+            after_pair.secondary,
+            after_pair.suspended
+        ),
+        (pair.primary, pair.secondary, false)
+    );
+    assert!(after_pair.second_active);
 }
