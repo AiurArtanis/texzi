@@ -21,6 +21,16 @@ fn finish(
     }
 }
 
+fn capture_keys(composing: bool) -> KeyCapture {
+    if composing {
+        KeyCapture::None
+    } else {
+        KeyCapture::keys(
+            ["ctrl+enter", "escape"].map(|key| Keystroke::parse_with(key, false).unwrap()),
+        )
+    }
+}
+
 pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let active_pane = {
         let shell = shell.clone();
@@ -75,6 +85,21 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
         form_focus.on_focus_out(move || {
             unfocused.dismiss_equation(token);
         });
+        let handle_key = Rc::new(move |event: &KeyEvent| {
+            if !event.default_prevented
+                || event.repeat
+                || composing.get()
+                || active.get_untracked() != Some(token)
+            {
+                return;
+            }
+            match (event.key.as_ref(), event.modifiers.ctrl) {
+                ("Enter", true) => finish(&keys, token, Some(&draft.get_untracked()), error),
+                ("Escape", false) => finish(&keys, token, None, error),
+                _ => {}
+            }
+        });
+        let input_key = handle_key.clone();
         let width_shell = shell.clone();
         Some(
             view()
@@ -85,34 +110,12 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
                 .p(px(6.0))
                 .pt(px(36.0))
                 .gap(px(4.0))
-                .capture_keys(move || {
-                    if composing.get() {
-                        KeyCapture::None
-                    } else {
-                        KeyCapture::keys(
-                            ["ctrl+enter", "escape"]
-                                .map(|key| Keystroke::parse_with(key, false).unwrap()),
-                        )
-                    }
-                })
-                .on_key_down(move |event: &KeyEvent| {
-                    if !event.default_prevented
-                        || event.repeat
-                        || composing.get()
-                        || active.get_untracked() != Some(token)
-                    {
-                        return;
-                    }
-                    match event.key.as_ref() {
-                        "Enter" => finish(&keys, token, Some(&draft.get_untracked()), error),
-                        "Escape" => finish(&keys, token, None, error),
-                        _ => {}
-                    }
-                })
                 .child(local_glass_surface(px(8.0)))
                 .child(
                     form_input()
                         .label("编辑 LaTeX 公式")
+                        .capture_keys(move || capture_keys(composing.get()))
+                        .on_key_down(move |event: &KeyEvent| input_key(event))
                         .auto_focus(true)
                         .select_text_on_focus(true)
                         .multiline(form.block)
@@ -146,6 +149,8 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
                         .app_class(CONTROL_STATES)
                         .accessibility_label("完成公式编辑")
                         .disabled(move || composing.get())
+                        .capture_keys(move || capture_keys(composing.get()))
+                        .on_key_down(move |event: &KeyEvent| handle_key(event))
                         .child(text("完成"))
                         .on_press(move |_: &()| {
                             if !composing.get() && active.get_untracked() == Some(token) {

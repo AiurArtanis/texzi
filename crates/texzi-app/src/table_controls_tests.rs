@@ -154,9 +154,41 @@ fn quoted_table_toolbox_six_actions_keep_author_prefix_and_single_undo() {
             TableAction::ColumnAfter,
             TableAction::DeleteColumn,
         ] {
-            let raw = format!(
-                "{before_quote}> 引用前缀\r\n>\r\n> | A  | B   | C |\r\n> | :---- | ---: | ----- |\n> | a1 | b1   | c1 |\r\n> | a2 | b2 | c2  |\r\n{after_quote}"
-            );
+            let intro = format!("{before_quote}> 引用前缀\r\n>\r\n");
+            let header = "> | A  | B   | C |\r\n";
+            let separator = "> | :---- | ---: | ----- |\n";
+            let first = "> | a1 | b1   | c1 |\r\n";
+            let second = "> | a2 | b2 | c2  |\r\n";
+            let empty = "> |  |  |  |\r\n";
+            let raw = format!("{intro}{header}{separator}{first}{second}{after_quote}");
+            let expected_table = match action {
+                TableAction::RowBefore => format!("{header}{separator}{empty}{first}{second}"),
+                TableAction::RowAfter => format!("{header}{separator}{first}{empty}{second}"),
+                TableAction::DeleteRow => format!("{header}{separator}{second}"),
+                TableAction::ColumnBefore => concat!(
+                    "> | A  |  | B   | C |\r\n",
+                    "> | :---- | --- | ---: | ----- |\n",
+                    "> | a1 |  | b1   | c1 |\r\n",
+                    "> | a2 |  | b2 | c2  |\r\n",
+                )
+                .to_owned(),
+                TableAction::ColumnAfter => concat!(
+                    "> | A  | B   |  | C |\r\n",
+                    "> | :---- | ---: | --- | ----- |\n",
+                    "> | a1 | b1   |  | c1 |\r\n",
+                    "> | a2 | b2 |  | c2  |\r\n",
+                )
+                .to_owned(),
+                TableAction::DeleteColumn => concat!(
+                    "> | A  | C |\r\n",
+                    "> | :---- | ----- |\n",
+                    "> | a1 | c1 |\r\n",
+                    "> | a2 | c2  |\r\n",
+                )
+                .to_owned(),
+                _ => unreachable!(),
+            };
+            let expected = format!("{intro}{expected_table}{after_quote}");
             fs::write(&target, raw.as_bytes()).unwrap();
             let source = NativeView::open_file(&target).unwrap();
             let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
@@ -180,35 +212,27 @@ fn quoted_table_toolbox_six_actions_keep_author_prefix_and_single_undo() {
                 .apply(action)
                 .unwrap_or_else(|err| panic!("{action:?}: {err}"));
             assert_eq!(history(&source), (1, 0), "{action:?}");
-            let after = bytes(&source);
+            assert_eq!(bytes(&source), expected.as_bytes(), "{action:?}");
             assert_eq!(fs::read(&target).unwrap(), raw.as_bytes());
             worker
                 .block_on(source.save_file(target.clone(), true, false))
                 .unwrap();
-            assert_eq!(fs::read(&target).unwrap(), after, "save {action:?}");
-            let saved = std::str::from_utf8(&after).unwrap();
-            assert!(saved.starts_with(before_quote), "{action:?}: {saved:?}");
-            assert!(saved.ends_with(after_quote), "{action:?}: {saved:?}");
-            assert!(
-                saved.contains("a2") && saved.contains("c2  |"),
-                "{action:?}: {saved:?}"
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                expected.as_bytes(),
+                "save {action:?}"
             );
-            if !matches!(action, TableAction::DeleteColumn) {
-                assert!(saved.contains("> | :---- | ---: | ----- |\n"));
-            } else {
-                assert!(!saved.contains("b1") && !saved.contains("b2"));
-            }
-            if matches!(action, TableAction::RowBefore | TableAction::RowAfter) {
-                assert!(saved.contains("> |  |  |  |"), "{action:?}: {saved:?}");
-            }
             let state = gate.session().state();
             let now = crate::table_controls::active_table_cell(&state).unwrap();
             let reopened = NativeView::open_file(&target).unwrap();
             let reopened = ModeGate::new(reopened.clone(), reopened.sibling().unwrap());
             reopened.to_rich();
+            assert!(reopened.rich_mode.get(), "{}", reopened.status.get());
+            // Fresh editors own distinct Schema allocations. Compare node types,
+            // attributes and marks by their serialized semantics.
             assert_eq!(
-                reopened.session().state().doc(),
-                state.doc(),
+                reopened.session().state().doc().to_json(),
+                state.doc().to_json(),
                 "reopen {action:?}"
             );
             assert_eq!(
@@ -232,11 +256,15 @@ fn quoted_table_toolbox_six_actions_keep_author_prefix_and_single_undo() {
                 "undo save {action:?}"
             );
             gate.shell_history(false).unwrap();
-            assert_eq!(bytes(&source), after, "redo {action:?}");
+            assert_eq!(bytes(&source), expected.as_bytes(), "redo {action:?}");
             worker
                 .block_on(source.save_file(target.clone(), true, false))
                 .unwrap();
-            assert_eq!(fs::read(&target).unwrap(), after, "redo save {action:?}");
+            assert_eq!(
+                fs::read(&target).unwrap(),
+                expected.as_bytes(),
+                "redo save {action:?}"
+            );
         }
     });
 }

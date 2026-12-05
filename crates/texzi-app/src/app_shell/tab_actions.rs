@@ -238,10 +238,17 @@ pub(super) fn step(shell: &Rc<Shell>, forward: bool) -> bool {
     } else {
         Target::Document(shell.active.get())
     };
-    let mut list = targets(shell);
-    if shell.zen.get() {
-        list.retain(|target| *target != Target::Settings);
-    }
+    let list = if shell.zen.get() {
+        // A hidden second paper is not a tab stop in Focus mode.
+        if shell.second_active.get() {
+            return false;
+        }
+        shell
+            .docs
+            .with(|docs| docs.iter().map(|doc| Target::Document(doc.id)).collect())
+    } else {
+        targets(shell)
+    };
     let Some(next) = cycle(&list, current, forward) else {
         return false;
     };
@@ -561,11 +568,12 @@ pub(super) fn lock_badge() -> View {
 mod tests {
     use super::*;
     use nsh_core::{
-        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, ROOT_ID,
-        TouchEvent, TouchPhase, TouchPoint,
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, PressEvent,
+        ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
         element::{Environment, JsEvent, Root, ScrollEvent},
         platform::Os,
     };
+    use std::collections::HashSet;
 
     const TAB_NAMES: [&str; 4] = ["archive.txt", "多语言文档.md", "draft.v2.txt", "last.txt"];
     thread_local! {
@@ -576,57 +584,45 @@ mod tests {
     #[component]
     fn OverflowingTabs() -> impl IntoElement {
         let shell = Shell::new();
+        let preferences = shell.settings.clone();
+        crate::origami::install(move || preferences.palette());
         shell.sidebar.set(false);
         shell.compact_drawer.set(false);
-        let strip = element_ref();
+        let strip = shell.tab_drag.strip;
         watch_scroll(
             move || strip.node(),
             move |event| {
                 TAB_SCROLL.set(strip.node().map(|node| (node, *event)));
             },
         );
-        let tabs = TAB_NAMES.map(|name| {
-            let document = shell.add_with_mode(
+        let blank = shell.primary().unwrap();
+        let [first, ..] = TAB_NAMES.map(|name| {
+            shell.add_with_mode(
                 NativeView::fixture("unchanged"),
                 Some(Path::new(r"C:\texzi-fixture").join(name)),
                 Some(false),
-            );
-            let id = document.id;
-            let activate = shell.clone();
-            let label = save_status::tab_accessibility_label(&shell, &document);
-            nsh_base::button()
-                .w(px(112.0))
-                .flex_shrink_0()
-                .h(px(metric("tab")))
-                .accessibility_label(label)
-                .on_press(move |_: &()| activate.activate_primary(id))
-                .child(document_tab_title(shell.clone(), document))
-                .into_element()
+            )
         });
+        shell.remove(blank.id);
+        shell.activate_primary(first.id);
+        let observed = shell.clone();
         effect(move || {
             ACTIVE_TAB.with(|name| {
-                *name.borrow_mut() = shell.current().map_or_else(String::new, |doc| doc.name());
+                *name.borrow_mut() = observed
+                    .current()
+                    .map_or_else(String::new, |doc| doc.name());
             });
         });
-        view()
-            .h(px(metric("tabTrack")))
-            .flex_row()
-            .child(modern_tab_strip(
-                strip,
-                view()
-                    .flex_row()
-                    .flex_shrink_0()
-                    .gap(px(4.0))
-                    .children(tabs),
-            ))
+        tab_bar(shell)
     }
 
     #[derive(Default)]
     struct MountedStrip {
         track: Option<NodeId>,
-        track_frame: Option<Bounds<Points>>,
         track_takes_input: bool,
-        tabs: Vec<(String, NodeId)>,
+        parents: HashMap<NodeId, NodeId>,
+        filled: HashSet<NodeId>,
+        tabs: HashMap<&'static str, NodeId>,
         texts: Vec<String>,
         last_scroll: Option<(NodeId, Point<Points>)>,
     }
@@ -644,11 +640,26 @@ mod tests {
                                         self.track = Some(id);
                                         self.track_takes_input =
                                             props.pointer_events == PointerEvents::Auto;
-                                    } else if TAB_NAMES.iter().any(|name| label.contains(name))
-                                        && !self.tabs.iter().any(|(_, tab)| *tab == id)
+                                    } else if let Some(name) =
+                                        TAB_NAMES.into_iter().find(|name| label.contains(name))
                                     {
-                                        self.tabs.push((label.to_string(), id));
+                                        self.tabs.insert(name, id);
                                     }
+                                }
+                            }
+                            MountItem::Insert { parent, child, .. } => {
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } | MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.filled.remove(&id);
+                                self.tabs.retain(|_, tab| *tab != id);
+                            }
+                            MountItem::ViewStyle { id, style } => {
+                                if style.background_color.is_transparent() {
+                                    self.filled.remove(&id);
+                                } else {
+                                    self.filled.insert(id);
                                 }
                             }
                             MountItem::Text { text, .. } => self.texts.push(text.text.clone()),
@@ -672,9 +683,6 @@ mod tests {
                             listener,
                             frame,
                         } => {
-                            if self.track == Some(id) {
-                                self.track_frame = Some(frame);
-                            }
                             core.component_layout(host, id, &listener, frame);
                         }
                         JsEvent::Event(id, EventKind::Layout, payload) => {
@@ -686,11 +694,31 @@ mod tests {
             }
         }
 
+        fn has_visible_thumb(&self, core: &Core<ApproxTextEngine>) -> bool {
+            self.filled.iter().any(|id| {
+                if !core.measure(*id).is_some_and(|bounds| {
+                    bounds.frame.size.width.0 > 0.0 && bounds.frame.size.height.0 > 0.0
+                }) {
+                    return false;
+                }
+                let mut node = *id;
+                while let Some(&parent) = self.parents.get(&node) {
+                    if self.track == Some(parent) {
+                        return true;
+                    }
+                    node = parent;
+                }
+                false
+            })
+        }
+
         fn press_end(&mut self, core: &mut Core<ApproxTextEngine>, right: bool) {
             let target = self.track.unwrap();
-            let frame = self.track_frame.unwrap();
-            let x = if right { frame.size.width.0 - 1.0 } else { 1.0 };
-            let location = Point::new(px(x), px(4.0));
+            let track = core.measure(target).expect("mounted scrollbar track");
+            let size = track.frame.size;
+            assert!(size.width.0 > 48.0 && size.height.0 >= TAB_SCROLLBAR_HEIGHT);
+            let x = if right { size.width.0 - 1.0 } else { 1.0 };
+            let location = Point::new(px(x), size.height * 0.7);
             for (phase, timestamp) in [(TouchPhase::Start, 0.0), (TouchPhase::End, 16.0)] {
                 let touch = TouchEvent {
                     phase,
@@ -699,7 +727,7 @@ mod tests {
                         id: 1,
                         target,
                         path: vec![target],
-                        page: frame.origin + location,
+                        page: track.page + location,
                         location,
                         changed: true,
                         pointer_type: PointerType::Mouse,
@@ -734,23 +762,21 @@ mod tests {
         mounted.settle(&mut core);
         assert!(mounted.texts.iter().any(|text| text == "archive"));
         assert!(mounted.track_takes_input);
+        assert!(
+            mounted.has_visible_thumb(&core),
+            "the scroll thumb must be painted"
+        );
         let (target, metrics) = TAB_SCROLL.get().unwrap();
         let maximum = metrics.content_size.width.0 - metrics.size.width.0;
         assert!(maximum > 48.0);
-        let tab = |name: &str| {
-            mounted
-                .tabs
-                .iter()
-                .find(|(label, _)| label.contains(name))
-                .unwrap()
-                .1
-        };
-        let first = tab(TAB_NAMES[0]);
-        let last = tab(TAB_NAMES[3]);
-        for (right, expected, chosen, label) in [
-            (true, maximum, last, TAB_NAMES[3]),
-            (false, 0.0, first, TAB_NAMES[0]),
-        ] {
+        assert_eq!(mounted.tabs.len(), TAB_NAMES.len());
+        let viewport = core.measure(target).unwrap();
+        let left = viewport.page.x;
+        let right_edge = left + viewport.frame.size.width;
+        assert!(core.measure(mounted.tabs[TAB_NAMES[3]]).unwrap().page.x >= right_edge);
+        ACTIVE_TAB.with(|active| assert_eq!(active.borrow().as_str(), TAB_NAMES[0]));
+        for (right, expected, label) in [(true, maximum, TAB_NAMES[3]), (false, 0.0, TAB_NAMES[0])]
+        {
             mounted.last_scroll = None;
             mounted.press_end(&mut core, right);
             let (scrolled, offset) = mounted.last_scroll.expect("track issued a scroll command");
@@ -758,11 +784,24 @@ mod tests {
             assert!((offset.x.0 - expected).abs() < 0.5);
             core.set_scroll_offset(target, offset, u32::MAX);
             mounted.settle(&mut core);
-            assert!(core.component_event(chosen, EventKind::Press, &EventPayload::None));
+            let chosen = mounted.tabs[label];
+            let tab = core.measure(chosen).unwrap();
+            let size = tab.frame.size;
+            assert!(tab.page.x.0 >= left.0 - 0.5);
+            assert!((tab.page.x + size.width).0 <= right_edge.0 + 0.5);
+            let position = Point::new(size.width * 0.5, size.height * 0.5);
+            let event = EventPayload::Press(PressEvent {
+                position,
+                page_position: tab.page + position,
+                modifiers: Default::default(),
+                clicks: 1,
+            });
+            core.component_event(chosen, EventKind::PressDown, &event);
+            core.component_event(chosen, EventKind::PressUp, &event);
+            assert!(core.component_event(chosen, EventKind::Press, &event));
             mounted.settle(&mut core);
             ACTIVE_TAB.with(|active| assert_eq!(active.borrow().as_str(), label));
         }
-        assert_eq!(mounted.tabs.len(), TAB_NAMES.len());
     }
 
     #[test]

@@ -40,6 +40,8 @@ fn CloseTabWorkbench() -> impl IntoElement {
     } = FIXTURE.with(|fixture| fixture.take().unwrap());
     let shell = Shell::new();
     assert!(enabled(&shell));
+    let startup = shell.current().expect("startup blank");
+    assert!(startup.path.get().is_none() && !startup.needs_close_confirmation());
     for (name, edit) in [(A, A_CHANGE), (B, B_CHANGE), (NEIGHBOR, "")] {
         let path = folder.join(name).canonicalize().unwrap();
         let source = NativeView::open_file(&path).unwrap();
@@ -60,6 +62,7 @@ fn CloseTabWorkbench() -> impl IntoElement {
                 .unwrap();
         }
     }
+    shell.remove_tab(startup.id, super::super::CloseHistory::Forget);
     shell.activate_primary(tab(&shell, B).id);
     let (signature, bodies) = collect(&shell, true);
     write_snapshot(&disk, 1, signature.0, bodies, true).unwrap();

@@ -1541,6 +1541,7 @@ mod tests {
         let mut core = Core::new(ApproxTextEngine, Size::new(px(320.0), px(240.0)));
         core.mount_root(&Root::new::<ReplacementReservationFixture>(|| ()));
         core.run_component_tasks();
+        let _ = core.commit();
         assert!(
             done.get(),
             "replacement reservation assertions executed in the mounted shell"

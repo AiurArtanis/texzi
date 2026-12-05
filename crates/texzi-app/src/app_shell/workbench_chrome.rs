@@ -15,6 +15,16 @@ fn direction(down: bool) -> (&'static str, &'static str, &'static str) {
 
 pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
     let open = signal(false);
+    let window = shell.window.clone();
+    let was_focused = Cell::new(false);
+    effect(move || {
+        if let Some(state) = window.state()
+            && was_focused.replace(state.focused)
+            && !state.focused
+        {
+            open.set(false);
+        }
+    });
     let preferred = shell.preferred_split;
     let split = shell.split;
     let settings_pane = shell.settings_pane;
@@ -115,11 +125,15 @@ pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nsh_core::{ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId};
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+        desktop::{WindowMode, WindowPlacement, WindowState},
+    };
     use std::collections::HashMap;
 
     thread_local! {
         static AXIS: Cell<(Option<bool>, bool)> = const { Cell::new((None, false)) };
+        static MENU_SHOWN: Cell<Option<bool>> = const { Cell::new(None) };
     }
 
     #[component]
@@ -153,6 +167,9 @@ mod tests {
                     match item {
                         MountItem::ViewProps { id, props } => {
                             if let Some(label) = props.accessibility.label {
+                                if label.as_ref() == "选择拆分方向" {
+                                    MENU_SHOWN.set(props.accessibility.state.expanded);
+                                }
                                 labels.insert(label.to_string(), id);
                             }
                         }
@@ -179,21 +196,28 @@ mod tests {
     fn split_hold_opens_menu_without_splitting_and_choice_sets_the_axis() {
         let size = Size::new(px(700.0), px(520.0));
         let mut core = Core::new(ApproxTextEngine, size);
-        core.set_environment(nsh_core::element::Environment {
+        let bounds = Bounds::new(Point::default(), size);
+        let mut window = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        window.focused = true;
+        let mut environment = nsh_core::element::Environment {
             os: nsh_core::platform::Os::Windows,
             window: size,
+            window_state: Some(window.clone()),
             ..Default::default()
-        });
+        };
+        MENU_SHOWN.set(None);
+        core.set_environment(environment.clone());
         core.mount_root(&nsh_core::element::Root::new::<SplitControls>(|| ()));
         let mut labels = HashMap::new();
         settle(&mut core, &mut labels);
         assert_eq!(AXIS.get(), (None, false));
+        let primary = labels["向右拆分编辑组"];
         let mut menu_cancel = None;
         for shift in [false, true] {
             let mut gesture = ContextMenuEvent::default();
             gesture.modifiers.shift = shift;
             assert!(core.component_event(
-                labels["向右拆分编辑组"],
+                primary,
                 EventKind::ContextMenu,
                 &EventPayload::ContextMenu(gesture),
             ));
@@ -205,11 +229,21 @@ mod tests {
             settle(&mut core, &mut labels);
             assert_eq!(AXIS.get(), (None, false));
         }
-        assert!(core.component_event(
-            labels["向右拆分编辑组"],
-            EventKind::LongPress,
-            &EventPayload::None
-        ));
+        assert!(core.component_event(primary, EventKind::LongPress, &EventPayload::None));
+        settle(&mut core, &mut labels);
+        assert_eq!(MENU_SHOWN.get(), Some(true));
+        window.focused = false;
+        environment.window_state = Some(window.clone());
+        core.set_environment(environment.clone());
+        settle(&mut core, &mut labels);
+        assert_eq!(MENU_SHOWN.get(), Some(false));
+        assert_eq!(AXIS.get(), (None, false));
+        window.focused = true;
+        environment.window_state = Some(window);
+        core.set_environment(environment);
+        settle(&mut core, &mut labels);
+        assert_eq!(MENU_SHOWN.get(), Some(false));
+        assert!(core.component_event(primary, EventKind::LongPress, &EventPayload::None));
         settle(&mut core, &mut labels);
         assert_eq!(AXIS.get(), (None, false));
         assert!(core.component_event(

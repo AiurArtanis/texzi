@@ -6984,8 +6984,8 @@ mod tests {
 
     #[component]
     fn EditorCleanupFixture() -> impl IntoElement {
-        let document = Owner::detached();
-        let (laid_out, focus) = document.run(|| (signal(true), signal(Some(false))));
+        let (document, (laid_out, focus)) =
+            nsh_core::element::create_root(|| (signal(true), signal(Some(false))));
         source_editor_unmounted(laid_out, focus);
         assert!(!laid_out.get());
         assert_eq!(focus.get(), None);
@@ -6994,11 +6994,17 @@ mod tests {
         source_editor_unmounted(laid_out, focus);
         assert_eq!(focus.get(), Some(true));
 
+        let (editor_view, ()) = nsh_core::element::create_root(|| {
+            cleanup(move || {
+                source_editor_unmounted(laid_out, focus);
+                clear_editor_focus(focus, true);
+                EDITOR_CLEANUP_CHECKED.set(true);
+            })
+        });
         document.dispose();
         assert!(laid_out.try_get().is_none());
-        source_editor_unmounted(laid_out, focus);
-        clear_editor_focus(focus, true);
-        EDITOR_CLEANUP_CHECKED.set(true);
+        assert!(focus.try_get().is_none());
+        editor_view.dispose();
         view()
     }
 

@@ -227,7 +227,7 @@ fn installed_nested_table_tab_appends_a_source_row_in_one_undo() {
         (
             "list-quote",
             "bulletList/listItem/blockquote",
-            "- > Item text.\n  >\n",
+            "- Item text.\n\n  > Nested quote.\n  >\n",
             "  > ",
         ),
     ] {
