@@ -209,9 +209,15 @@ fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
         left.gate.session().state().selection().to_json(),
         left_before
     );
-    assert_eq!(
-        left.source.current_body().unwrap().to_utf8(),
-        SOURCE.as_bytes()
-    );
+    for doc in [&left, &right] {
+        assert_eq!(
+            inspect_editor(&mut core, doc, |doc| doc
+                .source
+                .current_body()
+                .unwrap()
+                .to_utf8()),
+            SOURCE.as_bytes()
+        );
+    }
     assert!(open_formula(&mut core, &left).is_none());
 }
