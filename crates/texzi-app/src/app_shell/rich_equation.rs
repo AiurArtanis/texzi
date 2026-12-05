@@ -155,16 +155,10 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
                         }),
                 )
                 .child(
-                    center_action(nsh_base::button())
+                    view()
                         .absolute()
                         .top(px(6.0))
                         .right(px(6.0))
-                        .h(px(26.0))
-                        .px(px(10.0))
-                        .rounded(px(5.0))
-                        .app_class(CONTROL_STATES)
-                        .accessibility_label("完成公式编辑")
-                        .disabled(move || composing.get())
                         .capture_keys(KeyCapture::keys([
                             Keystroke::parse_with("escape", false).unwrap()
                         ]))
@@ -176,12 +170,21 @@ pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl I
                                 cancel();
                             }
                         })
-                        .child(text("完成"))
-                        .on_press(move |_: &()| {
-                            if !composing.get() && active.get_untracked() == Some(token) {
-                                finish(&done, token, Some(&draft.get_untracked()), error);
-                            }
-                        }),
+                        .child(
+                            center_action(nsh_base::button())
+                                .h(px(26.0))
+                                .px(px(10.0))
+                                .rounded(px(5.0))
+                                .app_class(CONTROL_STATES)
+                                .accessibility_label("完成公式编辑")
+                                .disabled(move || composing.get())
+                                .child(text("完成"))
+                                .on_press(move |_: &()| {
+                                    if !composing.get() && active.get_untracked() == Some(token) {
+                                        finish(&done, token, Some(&draft.get_untracked()), error);
+                                    }
+                                }),
+                        ),
                 )
                 .child(when(
                     move || error.with(Option::is_some),
