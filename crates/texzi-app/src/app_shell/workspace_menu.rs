@@ -216,10 +216,14 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
     let root = s.root;
     let history = s.workspace_history;
     let menu = s.clone();
+    let focus = s.clone();
     nsh_base::menu()
         .open(move || Some(opened.get()))
         .on_open_change(move |event: &nsh_base::MenuEvent| {
             if let nsh_base::MenuEvent::OpenChange(open, _) = event {
+                if *open && is_quick_panel(&focus.panel.get_untracked()) {
+                    focus.close_panel();
+                }
                 opened.set(*open);
             }
         })
@@ -232,33 +236,39 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
             view()
                 .h(px(28.0))
                 .w_full()
+                .min_w(px(0.0))
                 .flex_row()
-                .px(px(8.0))
-                .gap(px(6.0))
+                .px(px(4.0))
+                .gap(px(4.0))
                 .items_center()
+                .window_drag(false)
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
                 .label("工作区菜单")
-                .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0))
-                .child(shell_glyph(FOLDER_ICON, 15.0))
-                .child(
-                    text(move || {
-                        root.with(|root| {
-                            root.as_deref()
-                                .map(|path| {
-                                    path.file_name()
-                                        .map(|name| name.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| display_path(path))
-                                })
-                                .unwrap_or_else(|| "工作区".into())
+                .child(shell_glyph(FOLDER_ICON, 18.0))
+                .child(when(
+                    move || !s.compact_menu(),
+                    move || {
+                        text(move || {
+                            root.with(|root| {
+                                root.as_deref()
+                                    .map(|path| {
+                                        path.file_name()
+                                            .map(|name| name.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| display_path(path))
+                                    })
+                                    .unwrap_or_else(|| "工作区".into())
+                            })
                         })
-                    })
-                    .text_size(px(font_size("label")))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .min_w(px(0.0))
-                    .number_of_lines(1)
-                    .text_overflow(EllipsizeMode::Tail),
-                ),
+                        .text_size(px(font_size("label")))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_overflow(EllipsizeMode::Tail)
+                    },
+                ))
+                .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0)),
         )
         .child(dynamic(move || {
             let current = root.get();

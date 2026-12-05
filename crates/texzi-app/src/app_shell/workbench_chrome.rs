@@ -90,6 +90,7 @@ pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
         .child(dynamic(move || {
             view().p(px(4.0)).children([false, true].map(|down| {
                 let selected = shell.clone();
+                let is_preferred = computed(move || preferred.get() == down);
                 let (command, icon, action) = direction(down);
                 nsh_base::menu_item()
                     .w_full()
@@ -99,10 +100,19 @@ pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
                     .gap(px(8.0))
                     .px(px(7.0))
                     .app_class(CONTROL_STATES)
-                    .checked(move || Some(preferred.get() == down))
+                    .checked(move || Some(is_preferred.get()))
                     .role(AccessibilityRole::MenuItemRadio)
                     .accessibility_label(action)
-                    .indicator(text("✓").text_color(|| color("iris")))
+                    .indicator(
+                        view()
+                            .w(px(12.0))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .child(when(is_preferred, || {
+                                text("✓").text_color(|| color("iris"))
+                            })),
+                    )
                     .child(shell_glyph(icon, 16.0))
                     .child(text(if down { "上下堆叠" } else { "左右并列" }))
                     .on_select(move |_: &()| {
@@ -133,7 +143,7 @@ mod tests {
         input::{Press, context_menu_anchor, opens_context_menu},
         keymap::{Key, Modifiers},
     };
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     thread_local! {
         static AXIS: Cell<(Option<bool>, bool)> = const { Cell::new((None, false)) };
@@ -170,7 +180,10 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Controls(HashMap<NodeId, MountedControl>);
+    struct Controls {
+        nodes: HashMap<NodeId, MountedControl>,
+        check_marks: HashSet<NodeId>,
+    }
 
     impl Controls {
         fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
@@ -180,19 +193,27 @@ mod tests {
                     for item in batch.items {
                         match item {
                             MountItem::ViewProps { id, props } => {
-                                let control = self.0.entry(id).or_default();
+                                let control = self.nodes.entry(id).or_default();
                                 control.label = props.accessibility.label;
                                 control.role = props.accessibility.role;
                                 control.state = props.accessibility.state;
                             }
                             MountItem::AccessibilityLabel { id, label } => {
-                                self.0.entry(id).or_default().label = label;
+                                self.nodes.entry(id).or_default().label = label;
                             }
                             MountItem::Events { id, events } => {
-                                self.0.entry(id).or_default().events = events;
+                                self.nodes.entry(id).or_default().events = events;
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                if text.visible_text() == "✓" {
+                                    self.check_marks.insert(id);
+                                } else {
+                                    self.check_marks.remove(&id);
+                                }
                             }
                             MountItem::Delete { id } => {
-                                self.0.remove(&id);
+                                self.nodes.remove(&id);
+                                self.check_marks.remove(&id);
                             }
                             _ => {}
                         }
@@ -218,7 +239,7 @@ mod tests {
         }
 
         fn named(&self, role: AccessibilityRole, label: &str) -> NodeId {
-            self.0
+            self.nodes
                 .iter()
                 .find_map(|(&id, control)| {
                     (control.role == role && control.label.as_deref() == Some(label)).then_some(id)
@@ -228,15 +249,48 @@ mod tests {
 
         fn expanded(&self) -> bool {
             let trigger = self.named(AccessibilityRole::Button, "选择拆分方向");
-            self.0[&trigger].state.expanded.unwrap()
+            self.nodes[&trigger].state.expanded.unwrap()
         }
 
         fn radio(&self, down: bool) -> NodeId {
             self.named(AccessibilityRole::MenuItemRadio, direction(down).2)
         }
 
+        fn assert_preferred_direction(&self, core: &Core<ApproxTextEngine>, preferred: bool) {
+            assert!(self.expanded());
+            for down in [false, true] {
+                let radio = self.radio(down);
+                let selected = down == preferred;
+                assert_eq!(
+                    self.nodes[&radio].state.checked,
+                    Some(if selected {
+                        Checked::True
+                    } else {
+                        Checked::False
+                    })
+                );
+                let row = core.measure(radio).expect("mounted direction row");
+                let marks = self
+                    .check_marks
+                    .iter()
+                    .filter_map(|&id| core.measure(id))
+                    .filter(|mark| {
+                        let center_x = mark.page.x + mark.frame.size.width * 0.5;
+                        let center_y = mark.page.y + mark.frame.size.height * 0.5;
+                        mark.frame.size.width.0 > 0.0
+                            && mark.frame.size.height.0 > 0.0
+                            && center_x >= row.page.x
+                            && center_x < row.page.x + row.frame.size.width
+                            && center_y >= row.page.y
+                            && center_y < row.page.y + row.frame.size.height
+                    })
+                    .count();
+                assert_eq!(marks, usize::from(selected), "{:?}", direction(down).2);
+            }
+        }
+
         fn start_press(&self, core: &mut Core<ApproxTextEngine>, node: NodeId) -> Press<()> {
-            let mut press = Press::new((), node, self.0[&node].events, None, 1);
+            let mut press = Press::new((), node, self.nodes[&node].events, None, 1);
             if let Some(kind) = press.press_in() {
                 dispatch_press(core, node, kind);
             }
@@ -329,18 +383,10 @@ mod tests {
                 &EventPayload::ContextMenu(keyboard),
             ));
             mounted.settle(&mut core);
-            assert!(mounted.expanded());
-            assert_eq!(
-                mounted.0[&mounted.radio(false)].state.checked,
-                Some(Checked::True)
-            );
-            assert_eq!(
-                mounted.0[&mounted.radio(true)].state.checked,
-                Some(Checked::False)
-            );
+            mounted.assert_preferred_direction(&core, false);
             assert_eq!(AXIS.get(), (None, false));
             let cancel = mounted
-                .0
+                .nodes
                 .iter()
                 .find_map(|(&node, control)| {
                     (control.role == AccessibilityRole::Menu
@@ -376,12 +422,8 @@ mod tests {
             mounted.settle(&mut core);
             release(&mut core, held, true, 0);
             mounted.settle(&mut core);
-            assert!(mounted.expanded());
             assert_eq!(AXIS.get(), (None, !down));
-            assert_eq!(
-                mounted.0[&mounted.radio(!down)].state.checked,
-                Some(Checked::True)
-            );
+            mounted.assert_preferred_direction(&core, !down);
             mounted.click(&mut core, mounted.radio(down));
             mounted.settle(&mut core);
             assert!(!mounted.expanded());
@@ -406,6 +448,12 @@ mod tests {
             mounted.settle(&mut core);
             assert_eq!(AXIS.get(), (None, down));
         }
+        mounted.click(
+            &mut core,
+            mounted.named(AccessibilityRole::Button, "选择拆分方向"),
+        );
+        mounted.settle(&mut core);
+        mounted.assert_preferred_direction(&core, false);
     }
 }
 

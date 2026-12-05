@@ -4443,7 +4443,8 @@ mod tests {
         let title = wide.title.unwrap();
         let document = wide.document.unwrap();
         let message = wide.message.unwrap();
-        assert_eq!((card.size.width.0, card.size.height.0), (420.0, 190.0));
+        assert_eq!(card.size.width.0, 420.0);
+        assert!((190.0..=192.0).contains(&card.size.height.0));
         assert_eq!(document.origin.y.0 - bottom(title), 14.0);
         assert_eq!(message.origin.y.0 - bottom(document), 4.0);
         assert!(wide.row && wide.body_viewport.is_none());

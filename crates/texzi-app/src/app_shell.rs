@@ -94,7 +94,9 @@ use crate::origami::{
     font_size, form_input, input_focus, local_glass_description, local_glass_surface,
     local_glass_surface_when, metric, shell_border, shell_divider,
 };
-const TITLE_ICON_WIDTH: f32 = 42.0;
+const TITLE_ICON_WIDTH: f32 = 44.0;
+const TITLE_WORKSPACE_BUTTON: f32 = 32.0;
+const TITLE_COMPACT_WORKSPACE: f32 = 106.0;
 const TITLE_MENU_WIDTH: f32 = 50.0;
 const TITLE_SEARCH_GAP: f32 = 10.0;
 const TITLE_DRAG_MIN: f32 = 18.0;
@@ -1396,42 +1398,18 @@ impl Shell {
                     + 64.0
     }
 
-    fn title_menu_end(&self) -> f32 {
-        let count = if self.compact_menu() {
-            1
-        } else {
-            MenuGroup::ALL.len()
-        };
-        TITLE_ICON_WIDTH + TITLE_MENU_WIDTH * count as f32
-    }
-
-    fn title_search_width(&self) -> Points {
-        let room = self.title_room() - self.title_menu_end() - TITLE_SEARCH_GAP - TITLE_DRAG_MIN;
-        let desired = if self.compact_menu() {
-            metric("field")
-        } else if self.is_bookshelf() {
-            168.0
-        } else {
-            360.0
-        };
-        let reserve = if self.is_bookshelf() && !self.compact_menu() {
-            134.0
-        } else {
-            0.0
-        };
-        px((room - reserve).clamp(0.0, desired))
-    }
-
-    fn title_search_left(&self) -> f32 {
-        let after_menu = self.title_menu_end() + TITLE_SEARCH_GAP;
-        if self.compact_menu() || self.is_bookshelf() {
-            return after_menu;
+    fn title_workspace_slot(&self) -> f32 {
+        if self.compact_menu() {
+            return TITLE_COMPACT_WORKSPACE;
         }
-        let search = self.title_search_width().0;
-        let centered = self.content_width() * 0.55 - search / 2.0;
-        centered
-            .min(self.title_room() - search - TITLE_DRAG_MIN)
-            .max(after_menu)
+        let width = self.content_width();
+        let preferred = if window_metrics::sidebar_is_drawer(width) {
+            window_metrics::DEFAULT_SIDEBAR_WIDTH
+        } else {
+            window_metrics::sidebar_width(width, self.sidebar_width.get(), false)
+        };
+        let room = self.title_room() - TITLE_ICON_WIDTH - TITLE_DRAG_MIN - 84.0;
+        preferred.min(room).max(TITLE_COMPACT_WORKSPACE)
     }
 
     fn drawer(&self) -> Signal<bool> {
@@ -4269,15 +4247,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let shell = breadcrumb_shell.clone();
                 move || !zen.get() && !shell.is_bookshelf()
             },
-            move || {
-                view()
-                    .px(px(10.0))
-                    .flex_shrink_0()
-                    .child(breadcrumbs::render_document(
-                        breadcrumb_shell.clone(),
-                        breadcrumb_doc.clone(),
-                    ))
-            },
+            move || document_path_row(breadcrumb_shell.clone(), breadcrumb_doc.clone(), second),
         ))
         .child(when(
             move || !zen.get(),
@@ -4300,6 +4270,30 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 .child(find_panel::overlay(s.clone(), doc))
                 .child(text_transform_panel::overlay(s, second)),
         )
+}
+
+fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    let pane = shell.clone();
+    let split = shell.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .px(px(10.0))
+        .flex_shrink_0()
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(breadcrumbs::render_document(shell, doc)),
+        )
+        .child(when(
+            move || {
+                !pane.compact_menu()
+                    && !pane.settings_active()
+                    && pane.second_active.get() == second
+            },
+            move || workbench_chrome::split_control(split.clone()),
+        ))
 }
 
 fn breadcrumb_text(path: &Path, workspace: Option<&Path>) -> String {
@@ -4604,14 +4598,7 @@ fn groups(s: Rc<Shell>) -> AnyElement {
                                 let shell = path_shell.clone();
                                 move || !zen.get() && !shell.is_bookshelf()
                             },
-                            move || {
-                                view().px(px(10.0)).flex_shrink_0().child(
-                                    breadcrumbs::render_document(
-                                        path_shell.clone(),
-                                        path_doc.clone(),
-                                    ),
-                                )
-                            },
+                            move || document_path_row(path_shell.clone(), path_doc.clone(), false),
                         ))
                         .child(large_file::viewer(
                             primary.clone(),
@@ -4673,153 +4660,129 @@ fn title_bar(
 ) -> impl IntoElement {
     let focus_scope = shell.goto_line.chrome_focus();
     let window = shell.window.clone();
+    let workspace = shell.clone();
     let search = shell.clone();
-    let width = shell.clone();
-    let keycap_width = shell.clone();
-    let offset = shell.clone();
-    let compact = shell.clone();
-    let trigger = shell.clone();
+    let sidebar = shell.clone();
+    let sidebar_command = shell.clone();
     let shelf_path = shell.clone();
     let shelf_switch = shell.clone();
-    let menus = shell.clone();
+    let modern_tab_bar = shell.clone();
+    let modern = shell.clone();
     let preferences = shell.settings.clone();
     let panel = shell.panel;
-    let query = shell.palette_query;
-    let compact_menus = computed(move || shell.compact_menu());
     view()
-        .element_ref(&focus_scope)
-        .flex_row()
-        .items_center()
-        .h(px(metric("title")))
+        .relative()
         .flex_shrink_0()
-        .pr(move || window.title_bar().right)
-        .border_b(shell_border)
-        .border_color(shell_divider)
-        .window_drag(true)
-        .child(title_icon(preferences))
-        .child(dynamic(move || {
-            let mut row = view()
-                .flex_row()
-                .flex_shrink_0()
-                .on_layout(move |bounds: &Bounds<Points>| menu_bounds.set(Some(*bounds)))
-                .role(AccessibilityRole::Menubar);
-            if compact_menus.get() {
-                row = row.child(title_menu::anchored(menus.clone(), None));
-            } else {
-                for group in MenuGroup::ALL {
-                    row = row.child(title_menu::anchored(menus.clone(), Some(group)));
-                }
-            }
-            row
-        }))
         .child(
             view()
-                .w(move || width.title_search_width())
-                .min_w(px(0.0))
-                .ml(move || px(offset.title_search_left() - offset.title_menu_end()))
-                .h(move || {
-                    px(if trigger.compact_menu() {
-                        metric("menuHit")
-                    } else {
-                        27.0
-                    })
-                })
-                .on_layout(move |bounds: &Bounds<Points>| quick_trigger.set(Some(*bounds)))
-                .window_drag(false)
+                .element_ref(&focus_scope)
+                .flex_row()
+                .items_center()
+                .h(px(metric("title")))
+                .flex_shrink_0()
+                .pr(move || window.title_bar().right)
+                .border_b(shell_border)
+                .border_color(shell_divider)
+                .window_drag(true)
                 .child(
                     view()
-                        .size_full()
-                        .px(px(8.0))
                         .flex_row()
-                        .gap(px(6.0))
                         .items_center()
-                        .overflow_hidden()
-                        .app_class(CONTROL_STATES)
-                        .rounded(px(8.0))
-                        .border(shell_border)
-                        .border_color(shell_divider)
-                        .bg(move || {
-                            if is_quick_panel(&panel.get()) {
-                                color("iris-soft")
-                            } else {
-                                color("paper").opacity(0.52)
-                            }
-                        })
-                        .focusable(true)
-                        .role(AccessibilityRole::Button)
-                        .label(SPOTLIGHT_LABEL)
+                        .flex_shrink_0()
+                        .on_layout(move |bounds: &Bounds<Points>| menu_bounds.set(Some(*bounds)))
+                        .child(title_menu::anchored(shell.clone(), title_icon(preferences)))
                         .child(
                             view()
-                                .text_color(|| color("iris"))
-                                .child(shell_glyph(SEARCH_ICON, 14.0)),
-                        )
-                        .child(when(
-                            move || !compact.compact_menu(),
-                            move || {
-                                text(move || {
-                                    if is_quick_panel(&panel.get()) && !query.with(String::is_empty)
-                                    {
-                                        query.get()
-                                    } else {
-                                        "搜索文件或命令…".to_owned()
-                                    }
+                                .w(move || {
+                                    px(workspace.title_workspace_slot()
+                                        - 2.0 * TITLE_WORKSPACE_BUTTON)
                                 })
-                                .flex_1()
                                 .min_w(px(0.0))
-                                .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Tail)
-                                .text_color(secondary_foreground)
-                                .text_size(px(font_size("meta")))
-                            },
-                        ))
-                        .child(when(
-                            move || keycap_width.title_search_width().0 >= 240.0,
-                            || {
-                                shortcut_cap("Ctrl+K")
-                                    .border(shell_border)
-                                    .border_color(shell_divider)
-                            },
-                        ))
+                                .window_drag(false)
+                                .child(workspace_menu::control(shell.clone())),
+                        ),
+                )
+                .child(
+                    view()
+                        .w(px(TITLE_WORKSPACE_BUTTON))
+                        .flex_shrink_0()
+                        .on_layout(move |bounds: &Bounds<Points>| quick_trigger.set(Some(*bounds)))
+                        .window_drag(false)
+                        .child(
+                            icon_button(SEARCH_ICON, SPOTLIGHT_LABEL, TITLE_WORKSPACE_BUTTON, 18.0)
+                                .style_when(
+                                    move || is_quick_panel(&panel.get()),
+                                    |style| style.bg(|| color("iris-soft")),
+                                )
+                                .on_press(move |_: &()| {
+                                    if is_quick_panel(&search.panel.get()) {
+                                        search.close_panel();
+                                    } else {
+                                        search.run("texzi.navigation.spotlight");
+                                    }
+                                }),
+                        ),
+                )
+                .child(
+                    view().flex_shrink_0().window_drag(false).child(
+                        icon_button(
+                            "M3 5h18v14H3zM9 5v14",
+                            "切换侧边栏",
+                            TITLE_WORKSPACE_BUTTON,
+                            18.0,
+                        )
+                        .style_when(
+                            move || sidebar.drawer().get(),
+                            |style| style.text_color(|| color("iris")),
+                        )
                         .on_press(move |_: &()| {
-                            if is_quick_panel(&search.panel.get()) {
-                                search.close_panel();
-                            } else {
-                                search.run("texzi.navigation.spotlight");
+                            if is_quick_panel(&sidebar_command.panel.get_untracked()) {
+                                sidebar_command.close_panel();
                             }
+                            sidebar_command.run("texzi.sidebar.toggle");
                         }),
-                ),
-        )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(TITLE_DRAG_MIN))
-                .h_full()
-                .justify_center()
+                    ),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(TITLE_DRAG_MIN))
+                        .h_full()
+                        .justify_center()
+                        .child(when(
+                            {
+                                let shell = shelf_path.clone();
+                                move || shell.is_bookshelf() && !shell.compact_menu()
+                            },
+                            move || breadcrumbs::render(shelf_path.clone()),
+                        )),
+                )
                 .child(when(
                     {
-                        let shell = shelf_path.clone();
+                        let shell = shelf_switch.clone();
                         move || shell.is_bookshelf() && !shell.compact_menu()
                     },
-                    move || breadcrumbs::render(shelf_path.clone()),
+                    move || bookshelf_controls(shelf_switch.clone()),
                 )),
         )
         .child(when(
-            {
-                let shell = shelf_switch.clone();
-                move || shell.is_bookshelf() && !shell.compact_menu()
-            },
-            move || bookshelf_controls(shelf_switch.clone()),
+            move || !modern.is_bookshelf(),
+            move || tab_bar(modern_tab_bar.clone()),
         ))
 }
 
 fn bookshelf_controls(shell: Rc<Shell>) -> impl IntoElement {
+    let width = shell.clone();
     view()
         .flex_row()
         .flex_shrink_0()
         .window_drag(false)
         .child(open_files_popup(shell.clone()))
         .child(workbench_chrome::split_control(shell.clone()))
-        .child(workbench_layout_button(shell))
+        .child(when(
+            move || !width.compact_menu(),
+            move || workbench_layout_button(shell.clone()),
+        ))
 }
 
 fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
@@ -4898,16 +4861,10 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
 }
 
 fn title_icon(preferences: Rc<settings::Settings>) -> impl IntoElement {
-    view()
-        .w(px(TITLE_ICON_WIDTH))
-        .items_center()
-        .justify_center()
-        .child(
-            image(move || crate::palette_icons::badge(preferences.palette()))
-                .w(px(20.0))
-                .h(px(20.0))
-                .accessible(false),
-        )
+    image(move || crate::palette_icons::badge(preferences.palette()))
+        .w(px(20.0))
+        .h(px(20.0))
+        .accessible(false)
 }
 
 fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
@@ -5545,13 +5502,32 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
 fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
     let new_tab = s.clone();
     let split_tab = s.clone();
+    let split_in_tabs = s.clone();
     let layout = s.clone();
+    let expanded = s.clone();
+    let compact = s.clone();
+    let left = s.clone();
+    let right = s.window.clone();
     view()
         .element_ref(&s.goto_line.chrome_focus())
         .h(px(metric("tabTrack")))
         .flex_shrink_0()
         .items_center()
         .flex_row()
+        .window_drag(false)
+        .style_when(
+            move || !expanded.compact_menu(),
+            |style| {
+                let left = left.clone();
+                let right = right.clone();
+                style
+                    .absolute()
+                    .top_0()
+                    .left(move || px(TITLE_ICON_WIDTH + left.title_workspace_slot()))
+                    .right(move || px(right.title_bar().right.0 + TITLE_DRAG_MIN))
+                    .h(px(metric("title")))
+            },
+        )
         .child(tab_actions::modern_tab_strip(
             s.tab_drag.strip,
             workbench_tabs(s, false),
@@ -5561,8 +5537,14 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                 .ml(px(4.0))
                 .on_press(move |_: &()| new_tab.run("texzi.file.new")),
         )
-        .child(workbench_layout_button(layout))
-        .child(workbench_chrome::split_control(split_tab))
+        .child(when(
+            move || !compact.compact_menu(),
+            move || workbench_layout_button(layout.clone()),
+        ))
+        .child(when(
+            move || split_in_tabs.compact_menu() || split_in_tabs.settings_active(),
+            move || workbench_chrome::split_control(split_tab.clone()),
+        ))
 }
 
 fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
@@ -5664,8 +5646,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let toolbar = s.clone();
     let compact_shelf = s.clone();
     let shelf_strip = s.clone();
-    let tabs = s.clone();
-    let tab_layout = s.clone();
     let side = s.clone();
     let compact_side = s.clone();
     let activity = s.clone();
@@ -5815,10 +5795,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(when(
-                            move || !zen.get() && !tab_layout.is_bookshelf(),
-                            move || tab_bar(tabs.clone()),
-                        ))
                         .child(
                             view()
                                 .relative()
@@ -6535,10 +6511,7 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                     .child(text("打开文件夹"))
                     .on_press(move |_: &()| open.run("texzi.folder.open")),
             );
-        return view()
-            .child(workspace_menu::control(s.clone()))
-            .child(empty)
-            .into_element();
+        return empty.into_element();
     };
     let expanded = s.expanded.get();
     let mut rows = vec![];
@@ -6548,7 +6521,6 @@ fn folder(s: Rc<Shell>) -> AnyElement {
         .flex_1()
         .child(
             view()
-                .child(workspace_menu::control(s.clone()))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
                 .child(each(
                     move || rows.clone(),

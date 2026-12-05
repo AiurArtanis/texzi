@@ -433,6 +433,8 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     core.set_environment(environment);
     core.mount_root(&Root::new::<SavePickerFixture>(|| ()));
     let title_menu = Cell::new(None);
+    let workspace_menu = Cell::new(None);
+    let sidebar = Cell::new(None);
     let search_nodes = |core: &mut Core<ApproxTextEngine>| {
         let mut nodes = Vec::new();
         for _ in 0..5 {
@@ -443,6 +445,8 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
                         match props.accessibility.label.as_deref() {
                             Some(super::SPOTLIGHT_LABEL) if !nodes.contains(&id) => nodes.push(id),
                             Some("菜单") => title_menu.set(Some(id)),
+                            Some("工作区菜单") => workspace_menu.set(Some(id)),
+                            Some("切换侧边栏") => sidebar.set(Some(id)),
                             _ => {}
                         }
                     }
@@ -473,7 +477,11 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     assert_eq!(nodes.len(), 1);
     let trigger = nodes[0];
     let button = core.measure(trigger).unwrap();
+    let workspace = core.measure(workspace_menu.get().unwrap()).unwrap();
+    let sidebar = core.measure(sidebar.get().unwrap()).unwrap();
     assert_eq!(button.frame.size.width, px(32.0));
+    assert_eq!(workspace.page.x + workspace.frame.size.width, button.page.x);
+    assert_eq!(button.page.x + button.frame.size.width, sidebar.page.x);
     assert!(button.page.x.0 + button.frame.size.width.0 < 321.0 - 138.0);
     assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
     let nodes = search_nodes(&mut core);

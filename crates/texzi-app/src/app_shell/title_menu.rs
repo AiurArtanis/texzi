@@ -11,16 +11,6 @@ pub(super) enum Selection {
     Group(MenuGroup),
 }
 
-impl Selection {
-    fn anchored_to(self, group: Option<MenuGroup>) -> bool {
-        match (self, group) {
-            (_, None) | (Self::Root, Some(MenuGroup::File)) => true,
-            (Self::Root, _) => false,
-            (Self::Group(active), Some(anchor)) => active == anchor,
-        }
-    }
-}
-
 pub(super) fn bind_group_navigation(shell: Rc<Shell>) {
     effect(move || {
         if shell.compact_menu() || shell.zen.get() || shell.modal.get() {
@@ -154,44 +144,23 @@ fn finish(
     });
 }
 
-pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoElement {
+pub(super) fn anchored(shell: Rc<Shell>, icon: impl IntoElement) -> impl IntoElement {
     let selection = shell.open_title_menu;
-    let open = move || {
-        selection
-            .get()
-            .is_some_and(|selection| selection.anchored_to(group))
-    };
-    let label = group.map_or("菜单", |g| g.label().split_once('(').unwrap().0);
+    let open = move || selection.with(Option::is_some);
     let trigger = view()
-        .w(px(TITLE_MENU_WIDTH))
+        .w(px(TITLE_ICON_WIDTH))
         .h(px(27.0))
-        .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(3.0))
         .app_class(CONTROL_STATES)
         .rounded(px(7.0))
-        .bg(move || {
-            color(if open() {
-                "selected-bg"
-            } else if group.is_none() {
-                "paper-subtle"
-            } else {
-                "control-face"
-            })
-        })
-        .text_color(|| color("control-text"))
+        .style_when(open, |style| style.bg(|| color("selected-bg")))
         // Pointer users keep the editor focus until the menu records it.
         .focusable(false)
         .window_drag(false)
         .role(AccessibilityRole::Button)
-        .label(label)
-        .child(text(label).text_size(px(font_size("label"))))
-        .child(
-            group
-                .is_none()
-                .then(|| shell_glyph(CHEVRON_DOWN_ICON, 10.0)),
-        );
+        .label("菜单")
+        .child(icon);
     let toggle = shell.clone();
     let layout = shell.clone();
     nsh_base::menu()
@@ -200,7 +169,7 @@ pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoE
         .offset(px(5.0))
         .margin(px(5.0))
         .popup_class(move || {
-            let width = if group.is_none() && selection.get() == Some(Selection::Root) {
+            let width = if selection.get() == Some(Selection::Root) {
                 // Keep the next level inside the same workbench without
                 // covering the parent rows or their right-pointing arrows.
                 (layout.content_width() - TITLE_ICON_WIDTH - COMPACT_SUBMENU_WIDTH - 12.0)
@@ -218,7 +187,7 @@ pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoE
         .on_open_change(move |event: &nsh_base::MenuEvent| {
             if let nsh_base::MenuEvent::OpenChange(requested, reason) = event {
                 if *requested {
-                    toggle.show_title_menu(group);
+                    toggle.show_title_menu(None);
                 } else if open() {
                     let (generation, target) = close(&toggle);
                     if matches!(
@@ -232,14 +201,9 @@ pub(super) fn anchored(shell: Rc<Shell>, group: Option<MenuGroup>) -> impl IntoE
                 }
             }
         })
-        .child(dynamic(move || {
-            match selection
-                .get()
-                .filter(|selection| selection.anchored_to(group))?
-            {
-                Selection::Root => Some(root_items(shell.clone(), group.is_none())),
-                Selection::Group(group) => Some(group_items(shell.clone(), group)),
-            }
+        .child(dynamic(move || match selection.get()? {
+            Selection::Root => Some(root_items(shell.clone(), group.is_none())),
+            Selection::Group(group) => Some(group_items(shell.clone(), group)),
         }))
 }
 
