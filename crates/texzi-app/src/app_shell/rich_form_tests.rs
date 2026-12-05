@@ -140,7 +140,10 @@ impl Controls {
                 && !binding.for_focus
         });
         let binding = matches.next()?.id;
-        assert!(matches.next().is_none(), "multiple mounted formula shortcuts");
+        assert!(
+            matches.next().is_none(),
+            "multiple mounted formula shortcuts"
+        );
         Some(binding)
     }
 }
