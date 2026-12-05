@@ -44,11 +44,21 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
     const HEIGHT: Points = px(20.0);
     const WIDTH: Points = px(76.0);
     let width = signal(px(0.0));
+    let mounted = signal(false);
+    // The slot is built before RichEditor registers its non-reactive component API.
+    // Retry at the first mounted frame, then follow its reactive geometry.
+    spawn(async move {
+        if next_frame().await.is_ok() {
+            let _ = mounted.try_set(true);
+        }
+    });
     let anchors = {
         let shell = shell.clone();
         let doc = doc.clone();
         computed(move || {
-            if !active_editor(&shell, &doc, second)
+            let width = width.get();
+            if (!mounted.get() && width.0 <= 0.0)
+                || !active_editor(&shell, &doc, second)
                 || doc.controls.open()
                 || doc.gate.equation_editor().is_some()
             {
@@ -75,7 +85,7 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
                     let crowded = session.coords_at_pos(entry.pos + 3).is_some_and(|next| {
                         next.origin.y > end.origin.y && next.origin.y < bottom + HEIGHT
                     });
-                    let origin = if crowded && right + WIDTH <= width.get() {
+                    let origin = if crowded && right + WIDTH <= width {
                         Point::new(right, px((bottom - HEIGHT).0.max(0.0)))
                     } else {
                         below

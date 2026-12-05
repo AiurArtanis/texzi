@@ -1,8 +1,9 @@
 use super::*;
-use crate::editor_owner::NativeView;
+use crate::{editor_owner::NativeView, rich_owner::EquationEditor};
 use nsh_core::{
-    AccessibilityRole, ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
-    element::{Environment, Root},
+    AccessibilityRole, ApproxTextEngine, Core, EventKind, EventPayload, JsEvent, MountItem, NodeId,
+    Op,
+    element::{Environment, Root, RustCall, RustOp, ToJs},
     platform::Os,
 };
 use std::{cell::RefCell, collections::BTreeMap, time::Instant};
@@ -38,19 +39,13 @@ fn EquationEntryWorkbench() -> impl IntoElement {
                 .accessibility_label("测试切换到右组")
                 .on_press(move |_: &()| switch.focus_group(2)),
         )
-        .child(
-            view()
-                .flex_row()
-                .flex_1()
-                .child(super::super::editor(shell.clone(), left, false))
-                .child(super::super::editor(shell, right, true)),
-        )
+        .child(super::super::groups(shell))
 }
 
 type Controls = BTreeMap<NodeId, (String, AccessibilityRole)>;
 
 fn settle(core: &mut Core<ApproxTextEngine>, controls: &mut Controls) {
-    for _ in 0..8 {
+    for _ in 0..12 {
         core.run_component_tasks();
         core.run_frame(Instant::now());
         if let Some(batch) = core.commit() {
@@ -68,6 +63,24 @@ fn settle(core: &mut Core<ApproxTextEngine>, controls: &mut Controls) {
                     }
                     _ => {}
                 }
+            }
+        }
+        let mut events = Vec::new();
+        core.take_events(&mut events);
+        for event in events {
+            match event {
+                JsEvent::Event(id, kind @ (EventKind::Layout | EventKind::TextLayout), payload) => {
+                    core.component_event(id, kind, &payload);
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    core.component_layout(host, id, &listener, frame);
+                }
+                _ => {}
             }
         }
     }
@@ -94,6 +107,29 @@ fn button_ids(core: &Core<ApproxTextEngine>, controls: &Controls, label: &str) -
 fn press(core: &mut Core<ApproxTextEngine>, controls: &mut Controls, id: NodeId) {
     assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
     settle(core, controls);
+}
+
+fn inspect_editor<T: 'static>(
+    core: &mut Core<ApproxTextEngine>,
+    doc: &Rc<Document>,
+    read: impl Fn(&Document) -> T + 'static,
+) -> T {
+    let doc = doc.clone();
+    let result = Rc::new(RefCell::new(None));
+    let output = result.clone();
+    core.apply(Op::Rust(RustOp {
+        call: 1,
+        run: RustCall::Op(Box::new(move |_| {
+            output.replace(Some(read(&doc)));
+            Ok(Box::new(()) as Box<dyn ToJs>)
+        })),
+    }))
+    .unwrap();
+    result.take().expect("mounted editor inspection")
+}
+
+fn open_formula(core: &mut Core<ApproxTextEngine>, doc: &Rc<Document>) -> Option<EquationEditor> {
+    inspect_editor(core, doc, |doc| doc.gate.equation_editor())
 }
 
 #[test]
@@ -130,12 +166,22 @@ fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
     let right_positions = positions(&right);
     let initial_right = right.gate.session().state().selection().to_json();
 
-    for expected in left_positions {
+    let visible = inspect_editor(&mut core, &left, |doc| {
+        doc.rich_reference
+            .api::<RichEditorApi>()
+            .unwrap()
+            .visible_document_range()
+    })
+    .expect("left rich viewport has real measured text");
+    for (choice, expected) in left_positions.into_iter().enumerate() {
         let buttons = button_ids(&core, &controls, "编辑公式");
-        assert_eq!(buttons.len(), 2);
-        let choice = usize::from(expected != positions(&left)[0]);
+        assert_eq!(
+            buttons.len(),
+            2,
+            "left viewport {visible:?}; labels {controls:?}"
+        );
         press(&mut core, &mut controls, buttons[choice]);
-        let form = left.gate.equation_editor().expect("left formula opens");
+        let form = open_formula(&mut core, &left).expect("left formula opens");
         assert_eq!(form.latex, LATEX);
         assert_eq!(left.gate.session().state().selection().from(), expected);
         assert_eq!(
@@ -154,7 +200,7 @@ fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
     let buttons = button_ids(&core, &controls, "编辑公式");
     assert_eq!(buttons.len(), 2);
     press(&mut core, &mut controls, buttons[1]);
-    let form = right.gate.equation_editor().expect("right formula opens");
+    let form = open_formula(&mut core, &right).expect("right formula opens");
     assert_eq!(form.latex, LATEX);
     assert_eq!(
         right.gate.session().state().selection().from(),
@@ -168,5 +214,5 @@ fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
         left.source.current_body().unwrap().to_utf8(),
         SOURCE.as_bytes()
     );
-    assert!(left.gate.equation_editor().is_none());
+    assert!(open_formula(&mut core, &left).is_none());
 }
