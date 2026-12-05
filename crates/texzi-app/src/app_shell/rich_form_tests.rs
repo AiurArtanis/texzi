@@ -15,7 +15,7 @@ thread_local! {
     static DOCUMENT: RefCell<Option<Rc<Document>>> = RefCell::new(None);
 }
 
-fn workbench(source: &str, initialize: impl FnOnce(&Document)) -> AnyElement {
+fn workbench(source: &str, initialize: impl FnOnce(&Document)) -> (Rc<Document>, AnyElement) {
     let shell = Shell::new();
     let document = shell.add_with_mode(
         NativeView::fixture(source),
@@ -29,10 +29,11 @@ fn workbench(source: &str, initialize: impl FnOnce(&Document)) -> AnyElement {
     DOCUMENT.with(|slot| {
         slot.replace(Some(document.clone()));
     });
-    view()
+    let workbench = view()
         .size_full()
-        .child(editor(shell, document, false))
-        .into_element()
+        .child(editor(shell, document.clone(), false))
+        .into_element();
+    (document, workbench)
 }
 
 #[component]
@@ -52,23 +53,38 @@ fn SlashWorkbench() -> impl IntoElement {
         selection.set_selection(TextSelection::create(state.doc(), start, None));
         session.dispatch(selection).unwrap();
     })
+    .1
 }
 
 #[component]
 fn EquationWorkbench() -> impl IntoElement {
+    let (document, body) = workbench("等式 $x$ 保留", |document| {
+        let state = document.gate.session().state();
+        let mut position = None;
+        state.doc().descendants(&mut |node, at, _, _| {
+            if node.ty().name() == "quietEquation" {
+                assert!(position.replace(at).is_none());
+            }
+            true
+        });
+        document.gate.open_equation_at(position.unwrap()).unwrap();
+    });
+    let equation = document.gate.session().state().selection().from();
+    let reopen = document.gate.clone();
+    let undo = document.gate.clone();
     view()
-        .child(workbench("等式 $x$ 保留", |document| {
-            let state = document.gate.session().state();
-            let mut position = None;
-            state.doc().descendants(&mut |node, at, _, _| {
-                if node.ty().name() == "quietEquation" {
-                    assert!(position.replace(at).is_none());
-                }
-                true
-            });
-            document.gate.open_equation_at(position.unwrap()).unwrap();
-        }))
+        .child(body)
         .child(nsh_base::button().accessibility_label("公式之外"))
+        .child(
+            nsh_base::button()
+                .accessibility_label("重新编辑测试公式")
+                .on_press(move |_: &()| reopen.open_equation_at(equation).unwrap()),
+        )
+        .child(
+            nsh_base::button()
+                .accessibility_label("撤销测试公式")
+                .on_press(move |_: &()| undo.shell_history(true).unwrap()),
+        )
 }
 
 #[derive(Default)]
@@ -129,6 +145,11 @@ impl Controls {
             .as_ref()?
             .find(Keystroke::parse_with(stroke, false).unwrap(), true, false)
             .fired()
+    }
+
+    fn press(&mut self, core: &mut Core<ApproxTextEngine>, label: &str) {
+        assert!(core.component_event(self.id(label), EventKind::Press, &EventPayload::None));
+        self.settle(core);
     }
 
     fn formula_submit_binding(&self) -> Option<u32> {
@@ -303,8 +324,7 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
     assert_eq!(body(), original);
     assert_eq!(history(), (0, 0));
 
-    document.gate.open_equation_at(equation).unwrap();
-    controls.settle(&mut core);
+    controls.press(&mut core, "重新编辑测试公式");
     let input = controls.id(LABEL);
     let done = controls.id("完成公式编辑");
     core.set_states(input, focused);
@@ -338,8 +358,7 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
     assert_eq!(history(), (0, 0));
 
     for complete_with_key in [false, true] {
-        document.gate.open_equation_at(equation).unwrap();
-        controls.settle(&mut core);
+        controls.press(&mut core, "重新编辑测试公式");
         let input = controls.id(LABEL);
         core.set_states(input, focused);
         core.set_states(outside, 0);
@@ -376,8 +395,7 @@ fn equation_draft_waits_for_completion_or_ctrl_enter_and_escape_keeps_source_and
         assert_eq!(body(), "等式 $s₀$ 保留");
         assert_eq!(history(), (1, 0));
         assert_eq!(session.state().selection().head(), equation + 1);
-        document.gate.shell_history(true).unwrap();
-        controls.settle(&mut core);
+        controls.press(&mut core, "撤销测试公式");
         assert_eq!(body(), original);
         assert_eq!(history(), (0, 1));
     }
