@@ -427,7 +427,7 @@ mod tests {
             let target = mounted.radio(down);
             if down {
                 assert!(
-                    mounted.0[&target]
+                    mounted.nodes[&target]
                         .events
                         .contains(EventKind::AccessibilityAction)
                 );
