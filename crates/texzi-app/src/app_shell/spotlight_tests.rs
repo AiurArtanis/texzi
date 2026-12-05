@@ -534,6 +534,7 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
     );
     harness.with_shell(|shell| shell.quick_notice.set("扫描结束 · 1 个候选".into()));
     let field = harness.input;
+    let list = harness.list.expect("Spotlight list after scan status");
     harness.report_scroll(list, Point::new(px(0.0), px(80.0)));
     harness.settle();
 
@@ -544,7 +545,8 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
     assert_eq!(harness.state().scope, QuickScope::Commands);
     assert_eq!(harness.state().query, "texzi.file.save");
     assert_eq!(harness.results.map(|(_, count)| count), Some(3));
-    let viewport = harness.core.measure(list).unwrap();
+    let list = harness.list.expect("Spotlight list for the command scope");
+    let viewport = harness.core.measure(list).expect("current list bounds");
     assert!(viewport.frame.size.height.0 >= 38.0);
     let save = |harness: &Harness| {
         harness
