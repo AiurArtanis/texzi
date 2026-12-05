@@ -243,7 +243,7 @@ impl Workbench {
             .collect()
     }
 
-    fn await_dialog(&mut self, title: &str) -> (u32, Vec<String>) {
+    fn await_dialog(&mut self, title: &str, description: Option<&str>) -> (u32, Vec<String>) {
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
             for command in self.pump() {
@@ -255,6 +255,9 @@ impl Workbench {
                             .unwrap_or_default()
                             .starts_with(title)
                     );
+                    if let Some(description) = description {
+                        assert_eq!(dialog.message.as_deref(), Some(description));
+                    }
                     return (
                         dialog.id,
                         dialog
@@ -284,7 +287,10 @@ impl Workbench {
 
     fn close_a(&mut self) -> (u32, Vec<String>) {
         self.in_shell(|shell| shell.close_tab(tab(shell, A).id));
-        let dialog = self.await_dialog("关闭未保存标签「A.txt」");
+        let dialog = self.await_dialog(
+            "关闭前保留未保存内容",
+            Some("A.txt\n可以将修改保留为恢复草稿，或放弃修改。"),
+        );
         for label in ["继续编辑", "放弃并关闭", "保留草稿并关闭"] {
             assert!(dialog.1.iter().any(|button| button == label));
         }
@@ -413,7 +419,7 @@ fn failed_real_recovery_write_keeps_the_two_live_drafts_and_neighbour_untouched(
     fs::create_dir(&temporary).unwrap();
     let dialog = workbench.close_a();
     workbench.choose(dialog, "保留草稿并关闭");
-    let failure = workbench.await_dialog("无法关闭未保存标签");
+    let failure = workbench.await_dialog("无法关闭未保存标签", None);
     assert_eq!(workbench.in_shell(|shell| tabs(shell)), initial);
     assert_eq!(fs::read(&workbench.disk.path).unwrap(), before);
     assert!(workbench.in_shell(|shell| {

@@ -71,6 +71,7 @@ impl RecoveredClose {
             } else {
                 "恢复草稿 · 只读预览".into()
             }),
+            document: None,
             summary,
             summary_stats,
         }
@@ -108,7 +109,7 @@ impl Shell {
         let target = tab_actions::Target::Document(draft.id);
         let allow_recovery = revision.is_some() && session_recovery::can_keep_drafts(self);
         let mut dialog = nsh_base::alert_dialog()
-            .title(format!("关闭未保存标签「{name}」？"))
+            .title("关闭前保留未保存内容")
             .description(if allow_recovery {
                 "可以将修改保留为恢复草稿，或放弃修改。"
             } else {
@@ -124,7 +125,7 @@ impl Shell {
         let shell = self.clone();
         self.owner.run(|| {
             spawn(async move {
-                let choice = shell.unsaved_tab_close_choice(dialog).await;
+                let choice = shell.unsaved_tab_close_choice(dialog, &name).await;
                 let mut closed = false;
                 let live = shell
                     .docs
@@ -169,21 +170,31 @@ impl Shell {
     async fn unsaved_tab_close_choice(
         &self,
         dialog: nsh_base::AlertDialogOptions,
+        document: &str,
     ) -> Result<Option<RecoveredDraftChoice>, String> {
         #[cfg(not(test))]
         {
             self.owner
                 .run(|| {
-                    nsh_platform_windows::show_recovered_draft_dialog(
+                    nsh_platform_windows::show_recovered_draft_dialog_with_details(
                         &self.draft_dialog_host,
                         dialog,
                         false,
+                        nsh_platform_windows::RecoveredDraftDetails {
+                            document: Some(document.to_owned()),
+                            ..Default::default()
+                        },
                     )
                 })
                 .await
         }
         #[cfg(test)]
         {
+            let description = format!(
+                "{document}\n{}",
+                dialog.description.as_deref().unwrap_or_default()
+            );
+            let dialog = dialog.description(description);
             let answer = self.owner.run(|| dialog.show()).await?;
             Ok(match answer.action.as_deref() {
                 Some("discard") => Some(RecoveredDraftChoice::Discard),

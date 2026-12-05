@@ -928,6 +928,8 @@ pub enum RecoveredDraftChoice {
 pub struct RecoveredDraftDetails {
     /// Short status text, displayed before the confirmation title.
     pub badge: Option<String>,
+    /// The document affected by the confirmation, shown below the title.
+    pub document: Option<String>,
     /// A single-line preview of the recovered content.
     pub summary: Option<String>,
     /// Optional line and byte counts shown beside the preview.
@@ -1045,6 +1047,7 @@ pub fn show_recovered_draft_dialog_with_details(
     let request = RecoveredDraftRequest::new(options, resume_save_as).map(|mut request| {
         request.details = RecoveredDraftDetails {
             badge: details.badge.filter(|text| !text.trim().is_empty()),
+            document: details.document.filter(|text| !text.trim().is_empty()),
             summary: details.summary.filter(|text| !text.trim().is_empty()),
             summary_stats: details.summary_stats.filter(|text| !text.trim().is_empty()),
         };
@@ -2050,7 +2053,11 @@ impl RecoveredDraftStyle {
                 request.dialog.title.as_deref(),
             ),
             description: spoken(
-                request.dialog.message.as_deref(),
+                spoken(
+                    request.details.document.as_deref(),
+                    request.dialog.message.as_deref(),
+                )
+                .as_deref(),
                 spoken(
                     request.details.summary.as_deref(),
                     request.details.summary_stats.as_deref(),
@@ -2082,6 +2089,9 @@ mod metrics {
     pub(super) const RECOVERED_FOOTER_PAD_START: f32 = 10.0;
     pub(super) const RECOVERED_FOOTER_PAD_END: f32 = 20.0;
     pub(super) const RECOVERED_TITLE_GAP: f32 = 6.0;
+    pub(super) const RECOVERED_DOCUMENT_TOP: f32 = 14.0;
+    pub(super) const RECOVERED_DOCUMENT_BOTTOM: f32 = 4.0;
+    pub(super) const RECOVERED_DOCUMENT_CARD_MIN: f32 = 190.0;
     pub(super) const RECOVERED_BUTTON_HEIGHT: f32 = 33.0;
     pub(super) const RECOVERED_BUTTON_PAD: f32 = 14.0;
     pub(super) const RECOVERED_BUTTON_RADIUS: f32 = 8.5;
@@ -2106,6 +2116,7 @@ mod metrics {
 enum Part {
     Badge,
     Title,
+    Document,
     Message,
     Summary,
     SummaryStats,
@@ -2115,6 +2126,7 @@ enum Part {
 #[derive(Default)]
 struct RecoveryParts {
     badge: bool,
+    document: bool,
     summary: bool,
     summary_stats: bool,
     caption_inset: f32,
@@ -2131,6 +2143,7 @@ struct Geometry {
     separator: Option<Bounds<Points>>,
     badge: Option<Bounds<Points>>,
     title: Option<Bounds<Points>>,
+    document: Option<Bounds<Points>>,
     message: Option<Bounds<Points>>,
     summary: Option<Bounds<Points>>,
     summary_excerpt: Option<Bounds<Points>>,
@@ -2150,6 +2163,7 @@ impl Geometry {
         };
         self.summary
             .or(self.message)
+            .or(self.document)
             .or(self.title)
             .or(self.badge)
             .map_or(0.0, |last| {
@@ -2223,6 +2237,11 @@ fn layout_alert(
     } else {
         0.0
     };
+    let document_h = if details.document {
+        measure(Part::Document, inner).1
+    } else {
+        0.0
+    };
     let message_h = if message {
         measure(Part::Message, inner).1
     } else {
@@ -2256,12 +2275,14 @@ fn layout_alert(
     } else {
         0.0
     };
-    let badge_gap = if details.badge && (title || message || details.summary) {
+    let badge_gap = if details.badge && (title || details.document || message || details.summary) {
         BADGE_GAP
     } else {
         0.0
     };
-    let gap = if title && message {
+    let gap = if title && details.document {
+        RECOVERED_DOCUMENT_TOP
+    } else if title && message {
         if recovery {
             RECOVERED_TITLE_GAP
         } else {
@@ -2270,12 +2291,25 @@ fn layout_alert(
     } else {
         0.0
     };
-    let summary_gap = if details.summary && (title || message) {
+    let document_gap = if details.document && message {
+        RECOVERED_DOCUMENT_BOTTOM
+    } else {
+        0.0
+    };
+    let summary_gap = if details.summary && (title || details.document || message) {
         SUMMARY_GAP
     } else {
         0.0
     };
-    let text_h = badge_h + badge_gap + title_h + gap + message_h + summary_gap + summary_h;
+    let text_h = badge_h
+        + badge_gap
+        + title_h
+        + gap
+        + document_h
+        + document_gap
+        + message_h
+        + summary_gap
+        + summary_h;
     let buttons_h = if row {
         button_height
     } else {
@@ -2299,7 +2333,13 @@ fn layout_alert(
     };
     let footer_h = footer_top + footer_bottom + buttons_h;
     let body = if recovery {
+        let min_body = if details.document {
+            RECOVERED_DOCUMENT_CARD_MIN - footer_h
+        } else {
+            0.0
+        };
         (text_h + RECOVERED_TOP_PAD + RECOVERED_BODY_PAD_END)
+            .max(min_body)
             .min((window_height - footer_h).max(0.0))
     } else {
         text_h + 2.0 * PAD
@@ -2351,7 +2391,8 @@ fn layout_alert(
         .collect();
     let body_y = y + body_top;
     let title_y = body_y + badge_h + badge_gap;
-    let message_y = title_y + title_h + gap;
+    let document_y = title_y + title_h + gap;
+    let message_y = document_y + document_h + document_gap;
     let summary_y = message_y + message_h + summary_gap;
     Geometry {
         cards: vec![card],
@@ -2361,6 +2402,9 @@ fn layout_alert(
             .badge
             .then(|| rect(x + PAD, body_y, badge_w, badge_h)),
         title: title.then(|| rect(x + PAD, title_y, inner, title_h)),
+        document: details
+            .document
+            .then(|| rect(x + PAD, document_y, inner, document_h)),
         message: message.then(|| rect(x + PAD, message_y, inner, message_h)),
         summary: details
             .summary
@@ -2478,6 +2522,7 @@ fn layout_sheet(
         separator: (has_text && options > 0).then(|| rect(x, options_y + header, width, 1.0)),
         badge: None,
         title: title.then(|| rect(x + SHEET_TEXT_PAD, title_y, text_w, title_h)),
+        document: None,
         message: message.then(|| {
             rect(
                 x + SHEET_TEXT_PAD,
@@ -2554,6 +2599,7 @@ enum Target {
 struct DialogTexts {
     badge: Option<Label>,
     title: Option<Label>,
+    document: Option<Label>,
     message: Option<Label>,
     summary: Option<Label>,
     summary_stats: Option<Label>,
@@ -2636,6 +2682,7 @@ impl DialogItem {
             let label = match part {
                 Part::Badge => t.badge.as_ref(),
                 Part::Title => t.title.as_ref(),
+                Part::Document => t.document.as_ref(),
                 Part::Message => t.message.as_ref(),
                 Part::Summary => t.summary.as_ref(),
                 Part::SummaryStats => t.summary_stats.as_ref(),
@@ -2660,6 +2707,7 @@ impl DialogItem {
                 t.buttons.len(),
                 self.recovered.as_ref().map(|_| RecoveryParts {
                     badge: t.badge.is_some(),
+                    document: t.document.is_some(),
                     summary: t.summary.is_some(),
                     summary_stats: t.summary_stats.is_some(),
                     caption_inset,
@@ -2674,6 +2722,9 @@ impl DialogItem {
             );
         }
         if let (Some(l), Some(r)) = (&t.title, geometry.title) {
+            l.fit(r.size.width.0, r.size.height.0);
+        }
+        if let (Some(l), Some(r)) = (&t.document, geometry.document) {
             l.fit(r.size.width.0, r.size.height.0);
         }
         if let (Some(l), Some(r)) = (&t.message, geometry.message) {
@@ -3074,6 +3125,9 @@ impl Hosted for DialogItem {
                 if self.sheet { p.secondary } else { p.text },
             );
         }
+        if let (Some(l), Some(r)) = (&t.document, g.document) {
+            l.draw(cx, r.origin.x.0, r.origin.y.0 - offset, p.secondary);
+        }
         if let (Some(l), Some(r)) = (&t.message, g.message) {
             l.draw(
                 cx,
@@ -3331,6 +3385,9 @@ fn show_dialog_item(
             .title
             .as_deref()
             .and_then(|t| Label::new(t, title_size * fs, title_weight, text_align, true)),
+        document: details
+            .and_then(|details| details.document.as_deref())
+            .and_then(|text| Label::new(text, 13.0 * fs, 400, text_align, true)),
         message: dialog.message.as_deref().and_then(|t| {
             let label = Label::new(
                 t,
@@ -4062,6 +4119,7 @@ mod tests {
             let text = match part {
                 Part::Badge => "Recovered draft",
                 Part::Title => "Title",
+                Part::Document => "Untitled draft",
                 Part::Message => "A message that is quite long, long enough to wrap twice or more",
                 Part::Summary => "A preview of the actual recovered document",
                 Part::SummaryStats => "8 lines, 88 bytes",
@@ -4364,6 +4422,41 @@ mod tests {
     }
 
     #[test]
+    fn named_draft_confirmation_separates_title_document_and_explanation() {
+        let layout = |size| {
+            layout_alert(
+                size,
+                true,
+                true,
+                3,
+                Some(RecoveryParts {
+                    document: true,
+                    caption_inset: 38.0,
+                    ..Default::default()
+                }),
+                &measure(&["Keep", "Discard", "Save draft"]),
+            )
+        };
+        let bottom = |r: Bounds<Points>| r.origin.y.0 + r.size.height.0;
+        let wide = layout((960.0, 640.0));
+        let card = wide.cards[0];
+        let title = wide.title.unwrap();
+        let document = wide.document.unwrap();
+        let message = wide.message.unwrap();
+        assert_eq!((card.size.width.0, card.size.height.0), (420.0, 190.0));
+        assert_eq!(document.origin.y.0 - bottom(title), 14.0);
+        assert_eq!(message.origin.y.0 - bottom(document), 4.0);
+        assert!(wide.row && wide.body_viewport.is_none());
+        let narrow = layout((335.0, 240.0));
+        let clip = narrow.body_viewport.expect("scrollable confirmation body");
+        assert!(narrow.body_travel() > 0.0 && !narrow.row);
+        assert!(narrow.cards[0].origin.y.0 >= 38.0 + metrics::GUTTER);
+        assert!(narrow.buttons.iter().all(|button| {
+            button.origin.y.0 >= bottom(clip) && bottom(*button) <= 240.0 - metrics::GUTTER
+        }));
+    }
+
+    #[test]
     fn wide_recovery_card_aligns_content_width_actions_and_summary_stats() {
         let g = layout_alert(
             (960.0, 843.0),
@@ -4375,6 +4468,7 @@ mod tests {
                 summary: true,
                 summary_stats: true,
                 caption_inset: 38.0,
+                ..Default::default()
             }),
             &measure(&["Continue", "Discard draft", "Save As"]),
         );
@@ -4406,7 +4500,7 @@ mod tests {
             3,
             Some(RecoveryParts::default()),
             &|part, width| match part {
-                Part::Badge | Part::Summary | Part::SummaryStats => unreachable!(),
+                Part::Badge | Part::Document | Part::Summary | Part::SummaryStats => unreachable!(),
                 Part::Title => (width, 56.0),
                 Part::Message => (width, 416.0),
                 Part::Button(_) => (130.0, 16.0),
@@ -4439,6 +4533,7 @@ mod tests {
             &|part, width| match part {
                 Part::Badge => (100.0, 18.0),
                 Part::Title => (width, 38.0),
+                Part::Document => unreachable!(),
                 Part::Message => (width, 125.0),
                 Part::Summary | Part::SummaryStats => (width, 18.0),
                 Part::Button(_) => (130.0, 16.0),
@@ -4469,6 +4564,7 @@ mod tests {
         let measure = |part, width| match part {
             Part::Badge => (100.0, 18.0),
             Part::Title => (width, 42.0),
+            Part::Document => unreachable!(),
             Part::Message => (width, 124.0),
             Part::Summary | Part::SummaryStats => (width, 18.0),
             Part::Button(_) => (88.0, 16.0),

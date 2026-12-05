@@ -416,6 +416,7 @@ mod tests {
             true,
             RecoveredDraftDetails {
                 badge: Some("Recovered in the last session".into()),
+                document: Some("Notes.md".into()),
                 summary: Some("Line 1: Existing draft text".into()),
                 summary_stats: Some("1 line, 19 bytes".into()),
             },
@@ -428,7 +429,7 @@ mod tests {
         );
         assert_eq!(
             property(&current.cast().unwrap(), UIA_FullDescriptionPropertyId),
-            "A new file can keep this draft.\nLine 1: Existing draft text\n1 line, 19 bytes",
+            "Notes.md\nA new file can keep this draft.\nLine 1: Existing draft text\n1 line, 19 bytes",
         );
         assert_eq!(
             recovery_accessibility(&surface, ROOT_ID).unwrap().focus(),
