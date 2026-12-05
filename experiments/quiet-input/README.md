@@ -44,7 +44,15 @@ For example, run `cargo test --locked -j1 -p texzi-app --bin texzi-app wiki_proj
 
 ## Historical experiment and timing
 
-The released **v0.5.0-exp** used editing rules written in Texzi. At that revision Quiet ran as an external comparison. The [25 historical scenarios](cases.json) and [v0.4.3 comparison](v050-sync.md) retain their original revisions and expected outputs. A `|` or `‹…›` in that historical corpus marks the caret or selection. The runner removes those markers before creating a file.
+The archived **v0.5.0-exp** release used editing rules written in Texzi. At that revision Quiet ran as an external comparison. Markdown fixes, regression tests and Windows packages are now maintained on the main product line. The [25 historical scenarios](cases.json) and [v0.4.3 comparison](v050-sync.md) retain their original revisions and expected outputs. A `|` or `‹…›` in that historical corpus marks the caret or selection. The runner removes those markers before creating a file.
+
+To replay those 25 scenarios against the current mounted editor and Store, run the following at the repository root:
+
+```powershell
+python experiments/quiet-input/run-matrix.py --cases experiments/quiet-input/cases.json --out "$env:TEMP/texzi-historical-01"
+```
+
+This runs each case with LF and CRLF. Each row records the disk bytes and SHA-256 for the seed, the edited save, the first Undo save and the fully restored save. Some input rules have two history entries. The first Undo then removes the structural conversion and the next removes the input. The test reopens the saved file at each edit or Undo checkpoint and compares its parsed document to the editor state.
 
 For repeated timing, pass the optimized test executable printed by Cargo to `sample-events.ps1`, along with a fresh output directory. Use a machine with an available measurement slot. The script retains the warm-up separately, checks for compiler processes throughout each round, and saves the raw per-event durations. The summary describes the final input event in each sequence. Dispatch ends when the component event returns. The second interval ends after one component-task drain and Core commit. File setup, save and reload are outside these intervals. Neither interval measures Win32 TSF, a swap-chain Present or display latency.
 

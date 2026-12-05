@@ -13,6 +13,8 @@ use nsh_base::rich_editor::{
 use serde_json::Value;
 
 pub(super) const NODE: &str = "tableInlineSource";
+mod html_pairs;
+pub(super) use html_pairs::protect_html_pairs;
 // The disposable token is parsed as inline HTML by the Markdown reader,
 // which keeps it as literal text. Its opening and closing punctuation keep
 // CommonMark's delimiter flanking identical to the original table phrase.

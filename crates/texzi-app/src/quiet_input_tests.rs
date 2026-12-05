@@ -19,7 +19,7 @@ use nsh_core::{
 use std::{
     cell::RefCell,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Instant, SystemTime},
 };
@@ -51,9 +51,22 @@ fn QuietWorkbench() -> impl IntoElement {
             f(&source, &gate);
         }))
 }
+fn historical_cases() -> Vec<serde_json::Value> {
+    serde_json::from_str(include_str!("../../../experiments/quiet-input/cases.json")).unwrap()
+}
+
+fn record_historical_disk(stage: &str, path: &Path) {
+    if std::env::var_os("TEXZI_PARITY_INPUT").is_some() {
+        let disk = fs::read_to_string(path).unwrap();
+        eprintln!(
+            "QUIET_PARITY {}",
+            serde_json::json!({"stage": stage, "state": {"disk": disk}})
+        );
+    }
+}
+
 fn run(id: &str, eol: &str) {
-    let mut cases: Vec<serde_json::Value> =
-        serde_json::from_str(include_str!("../../../experiments/quiet-input/cases.json")).unwrap();
+    let mut cases = historical_cases();
     cases.extend(
         serde_json::from_str::<Vec<serde_json::Value>>(include_str!(
             "../../../experiments/quiet-input/parity-input.json"
@@ -103,6 +116,9 @@ pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
     let file = dir.join("fixture.md");
     let _cleanup = FixtureFile(file.clone());
     fs::write(&file, &original).unwrap();
+    if case.get("steps").is_none() {
+        record_historical_disk("open", &file);
+    }
     FILE.with(|p| *p.borrow_mut() = file.clone());
     let rt = Rc::new(
         tokio::runtime::Builder::new_current_thread()
@@ -592,6 +608,7 @@ pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
         assert_eq!(caret.parent().content().size(), 0);
     }
     let disk = fs::read_to_string(&file).unwrap();
+    record_historical_disk("save-edit", &file);
     eprintln!(
         "quiet {id} eol={eol:?} dispatch_us={micros} events_us={timings:?} actual={disk:?} kind={}",
         after.doc().child(0).ty().name()
@@ -656,12 +673,14 @@ pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
         rt.block_on(source.save_file(path.clone(), true, false))
             .unwrap();
         reopen(undo.doc());
+        record_historical_disk("save-first-undo", &path);
         for _ in 1..depth {
             gate.shell_history(true).unwrap();
         }
         rt.block_on(source.save_file(path.clone(), true, false))
             .unwrap();
         reopen(before.doc());
+        record_historical_disk("save-restored", &path);
     });
     assert_eq!(fs::read(&file).unwrap(), original.as_bytes());
     if let Some(expected) = case["expected"].as_str() {

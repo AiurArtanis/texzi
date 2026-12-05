@@ -60,6 +60,11 @@ $licenses = Join-Path $package 'licenses'
 New-Item -Path $licenses -ItemType Directory | Out-Null
 
 Copy-Item -LiteralPath $executables -Destination $package
+$appVersion = ($metadata.packages | Where-Object name -CEQ 'texzi-app').version
+$reportedVersion = @(& (Join-Path $package 'texzi.exe') --version)
+if ($reportedVersion.Count -ne 1 -or $reportedVersion[0] -cne "texzi $appVersion") {
+    throw "Packaged texzi --version must report texzi $appVersion."
+}
 python scripts/verify-windows-identity.py --exe (Join-Path $package 'texzi-app.exe') `
     --cli-exe (Join-Path $package 'texzi.exe') --ico crates/texzi-app/assets/app.ico `
     --report (Join-Path $OutputDirectory 'windows-identity.json')
@@ -92,6 +97,7 @@ if ($Target -ne $windowsTarget) {
 
 @(
     "commit=$commit"
+    "version=$appVersion"
     "target=$Target"
     "run=$runId"
     "attempt=$runAttempt"

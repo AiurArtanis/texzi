@@ -98,6 +98,12 @@ def replay(exe, source, folder, case, level, eol, branch):
             checkpoints[stage] = {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
     outcome = ("timeout" if code is None else
                classify(code, states, log, branch, eol, case.get("bom", False)))
+    if code == 0 and branch == "sequence" and "steps" not in case:
+        required = {"open", "save-edit", "save-first-undo", "save-restored"}
+        if not required.issubset(checkpoints) or checkpoints["open"] != checkpoints["save-restored"]:
+            outcome = "incomplete-history"
+    if outcome == "exact" and branch == "delete" and case.get("protectPairedTagOnDelete"):
+        outcome = "protected-unchanged"
     return {"case": case["id"], "level": level, "eol": eol, "action": branch, "exit": code,
             "outcome": outcome, "stages": len(states), "policy": case.get("policy"),
             "receipt": folder.name, "checkpoints": checkpoints}
@@ -106,7 +112,7 @@ def replay(exe, source, folder, case, level, eol, branch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", type=Path, help="use an existing Windows application test harness; otherwise build it with Cargo")
-    parser.add_argument("--cases", type=Path, default=HERE / "parity-input.json", help="priority sequences or a shared syntax/action matrix")
+    parser.add_argument("--cases", type=Path, default=HERE / "parity-input.json", help="historical fixtures, priority sequences or a syntax/action matrix")
     parser.add_argument("--out", type=Path, required=True, help="new evidence directory")
     parser.add_argument("--id", action="append", help="repeat to select multiple syntax IDs")
     parser.add_argument("--branch", action="append", help="repeat to select multiple action branches")
@@ -156,7 +162,7 @@ def main():
     summary["finished"] = datetime.now(timezone.utc).isoformat()
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False))
-    return int(bool(set(summary["outcomes"]) - {"exact", "edit-history-reopen"}))
+    return int(bool(set(summary["outcomes"]) - {"exact", "edit-history-reopen", "protected-unchanged"}))
 
 
 if __name__ == "__main__":

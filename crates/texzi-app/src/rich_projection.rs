@@ -518,6 +518,13 @@ impl Projection {
         if &self.doc == next {
             return Ok(vec![]);
         }
+        for tr in applied {
+            for (before, step) in tr.docs.iter().zip(&tr.steps) {
+                if let Some(step) = step.as_any().downcast_ref::<ReplaceStep>() {
+                    table_inline::protect_html_pairs(before, step)?;
+                }
+            }
+        }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if let [step] = steps.as_slice()
             && let Some((edits, verified)) = heading_deletion::edit(self, next, step.as_ref())

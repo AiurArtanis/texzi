@@ -13,7 +13,7 @@ use std::{
     io::{self, Write},
 };
 
-const PRODUCT_VERSION: &str = "0.5.1";
+const PRODUCT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HELP: &str = "\
 Texzi — Windows 文本编辑器命令行

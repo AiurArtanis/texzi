@@ -21,11 +21,14 @@ fn sequence() {
     let mut matches = cases.iter().filter(|case| case["id"] == id);
     let case = matches.next().expect("exact requested fixture ID");
     assert!(matches.next().is_none(), "fixture ID must be unique");
-    assert!(
-        case["steps"]
-            .as_array()
-            .is_some_and(|steps| steps.len() <= 64)
-    );
+    if let Some(steps) = case.get("steps") {
+        assert!(steps.as_array().is_some_and(|steps| steps.len() <= 64));
+    } else {
+        assert!(
+            super::historical_cases().contains(case),
+            "legacy actions must match a checked-in historical fixture"
+        );
+    }
     let eol = match env::var("TEXZI_PARITY_EOL").unwrap().as_str() {
         "LF" => "\n",
         "CRLF" => "\r\n",
@@ -96,7 +99,12 @@ fn replay() {
     };
     let mut case = json!({"id":format!("{id}-{action}"),"source":raw,"caretByte":left,
         "endByte":right,"steps":steps,"bom":fixture["bom"]==true,"requiresEdit":true});
-    if let Some((a, b, inserted)) = edit {
+    if action == "delete" && fixture["protectPairedTagOnDelete"] == true {
+        case["requiresEdit"] = json!(false);
+        case["steps"][0]["statusContains"] = json!("源码");
+        case["steps"][0]["preserveEditorState"] = json!(true);
+        case["final"] = json!(raw);
+    } else if let Some((a, b, inserted)) = edit {
         let mut expected = raw.to_owned();
         expected.replace_range(a..b, inserted);
         case["final"] = Value::String(expected);

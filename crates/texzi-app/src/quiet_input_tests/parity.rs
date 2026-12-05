@@ -3,6 +3,8 @@ use super::*;
 use serde_json::{Value, json};
 use std::path::Path;
 
+mod table_html_atoms;
+
 fn endings(value: &str) -> Vec<&str> {
     let mut result = Vec::new();
     let mut last = 0;
@@ -163,6 +165,23 @@ pub(super) fn replay(
             act(Command::Key(step["key"].as_str().unwrap()))
         };
         record(&stage, &now);
+        if step["preserveEditorState"] == true {
+            for field in [
+                "raw",
+                "model",
+                "revision",
+                "selection",
+                "dirty",
+                "undos",
+                "redos",
+                "sourceRanges",
+                "cellRectangle",
+            ] {
+                if now[field] != prior[field] {
+                    faults.push(format!("{stage}: protected edit changed {field}"));
+                }
+            }
+        }
         if step["unpublished"] == true
             && (now["revision"] != prior["revision"]
                 || now["raw"] != prior["raw"]
