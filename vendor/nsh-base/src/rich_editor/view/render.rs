@@ -2460,8 +2460,8 @@ fn sink(rv: Rv) -> impl IntoElement {
 }
 
 impl Rv {
-    /// The text inline leaf `node` is drawn as: its type's `render_text` (a
-    /// mention's `@name`), unless its node view, an image or a
+    /// The text inline leaf `node` is drawn as: its type's `display_text`
+    /// or `render_text`, unless its node view, an image or a
     /// one-character `leaf_text` draws it. It stays one position, however
     /// many characters it shows.
     fn leaf_text(&self, node: &Node) -> Option<String> {
@@ -2473,8 +2473,9 @@ impl Rv {
         {
             return None;
         }
-        spec.render_text
+        spec.display_text
             .as_ref()
+            .or(spec.render_text.as_ref())
             .map(|render| render.text(node))
             .filter(|t| !t.is_empty())
     }

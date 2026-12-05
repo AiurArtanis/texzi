@@ -180,6 +180,9 @@ pub struct NodeSpec {
     /// The text nodes of this type count as in plain text (Tiptap's
     /// `renderText`); none counts their content.
     pub render_text: Option<TextRender>,
+    /// The optional visual text for a rich editor inline leaf. It takes
+    /// precedence over the exported plain text in layout and painting only.
+    pub display_text: Option<TextRender>,
     /// Free-form metadata for frameworks built on the kernel (unknown keys
     /// of the JSON form land here).
     pub extra: Attrs,
@@ -207,6 +210,7 @@ impl Default for NodeSpec {
             parse_dom: Vec::new(),
             to_dom: None,
             render_text: None,
+            display_text: None,
             extra: Attrs::new(),
         }
     }
@@ -536,6 +540,7 @@ impl SchemaSpec {
                     parse_dom: parse_dom_from_json(n)?,
                     to_dom: to_dom_from_json(n)?,
                     render_text: str_field(n, "renderText")?.map(TextRender::Template),
+                    display_text: None,
                     extra: extra(n, NODE_KEYS),
                 },
             ));

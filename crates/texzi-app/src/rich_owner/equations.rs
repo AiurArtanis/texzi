@@ -23,6 +23,12 @@ pub(crate) struct EquationEditor {
     pub(crate) latex: String,
     pub(crate) block: bool,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EquationEntry {
+    owner: u64,
+    revision: u64,
+    pub(crate) pos: usize,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Form {
     field: EquationEditor,
@@ -151,6 +157,57 @@ impl ModeGate {
             .ok()
             .map(|(f, _)| f.field)
     }
+    pub(crate) fn visible_display_equations(&self, visible: Range<usize>) -> Vec<EquationEntry> {
+        if !self.rich_mode.get() {
+            return Vec::new();
+        }
+        let Some(owner) = self.active.borrow().clone() else {
+            return Vec::new();
+        };
+        let revision = owner.revision.get();
+        let state = owner.session.state();
+        let limit = state.doc().content().size();
+        let from = visible.start.saturating_sub(1).min(limit);
+        let to = visible.end.saturating_add(1).min(limit);
+        let mut entries = Vec::new();
+        if from < to {
+            state.doc().nodes_between(from, to, &mut |node, pos, _, _| {
+                if entries.len() >= 32 {
+                    return false;
+                }
+                if node.ty().name() == projection::NODE
+                    && node
+                        .attrs()
+                        .get("display")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                {
+                    entries.push(EquationEntry {
+                        owner: owner.id,
+                        revision,
+                        pos,
+                    });
+                }
+                true
+            });
+        }
+        entries
+    }
+
+    pub(crate) fn open_equation_entry(&self, entry: EquationEntry) -> Result<(), String> {
+        if !self.rich_mode.get_untracked() {
+            return Err(STALE.into());
+        }
+        let owner = self.active.borrow().clone().ok_or(STALE)?;
+        if owner.id != entry.owner
+            || owner.revision.get_untracked() != entry.revision
+            || owner.native.snapshot()?.revision != entry.revision
+        {
+            return Err(STALE.into());
+        }
+        owner.open_equation(entry.pos)
+    }
+
     pub(crate) fn open_equation_at(&self, pos: usize) -> Result<(), String> {
         if !self.rich_mode.get_untracked() {
             return Err(STALE.into());

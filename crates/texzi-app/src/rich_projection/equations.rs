@@ -18,6 +18,9 @@ use quiet_core::{
 use serde_json::{Value, json};
 use std::ops::Range;
 
+#[cfg(test)]
+mod display_tests;
+
 pub(crate) const NODE: &str = "quietEquation";
 pub(crate) const META: &str = "texzi.quiet.equation.field";
 pub(crate) const TYPED: &str = "texzi.quiet.equation.typed";
@@ -58,15 +61,32 @@ pub(super) fn extension() -> Extension {
                 ]))
             }),
         );
-        spec.render_text = Some(TextRender::new(|n| {
-            n.attrs()
-                .get("latex")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        }));
+        spec.render_text = Some(TextRender::new(|n| latex(n).to_owned()));
+        spec.display_text = Some(TextRender::new(display_latex));
         spec
     })
+}
+
+fn latex(node: &Node) -> &str {
+    node.attrs()
+        .get("latex")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+}
+
+fn display_latex(node: &Node) -> String {
+    let normalized = latex(node);
+    let raw = node.attrs().get("source").and_then(Value::as_str);
+    // Markdown import intentionally folds doubled escapes into the editor's
+    // LaTeX value. The presentation must still distinguish authored `\\times`.
+    let authored = raw
+        .filter(|raw| raw.len() <= 4096)
+        .and_then(|raw| {
+            let display = node.attrs().get("display")?.as_bool()?;
+            Some(&raw[body_range(raw, normalized, display)?])
+        })
+        .unwrap_or(normalized);
+    nsh_base::text_view::formula_preview(authored)
 }
 
 pub(crate) fn node(

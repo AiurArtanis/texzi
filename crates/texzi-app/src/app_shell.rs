@@ -4071,6 +4071,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             && rich_focus.get() == second
                                             && !switching_mode
                                     })
+                                    .content_layer(rich_equation::edit_entries(escape.clone(), focus_doc.clone(), second))
                                     .viewport_layer(table.layer(focus))
                                     .bubble_menu(view().items_start().child(slash.layer()).child(equation))
                                     .bubble_menu_placement(nsh_core::overlay::Placement::Bottom)

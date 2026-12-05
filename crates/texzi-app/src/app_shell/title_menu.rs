@@ -202,7 +202,7 @@ pub(super) fn anchored(shell: Rc<Shell>, icon: impl IntoElement) -> impl IntoEle
             }
         })
         .child(dynamic(move || match selection.get()? {
-            Selection::Root => Some(root_items(shell.clone(), group.is_none())),
+            Selection::Root => Some(root_items(shell.clone(), shell.compact_menu())),
             Selection::Group(group) => Some(group_items(shell.clone(), group)),
         }))
 }

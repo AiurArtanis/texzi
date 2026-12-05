@@ -3,12 +3,16 @@ use super::{
     local_glass_surface,
 };
 use crate::rich_owner::{EquationToken, ModeGate};
+use nsh_base::rich_editor::view::RichEditorApi;
 use nsh_core::{
-    KeyCapture, KeyEvent, LiveRegion, SubmitBehavior,
+    KeyCapture, KeyEvent, LiveRegion, PointerEvents, SubmitBehavior,
     keymap::{Keystroke, When},
     prelude::*,
 };
 use std::rc::Rc;
+
+#[cfg(test)]
+mod entry_tests;
 
 fn finish(
     gate: &ModeGate,
@@ -25,20 +29,108 @@ fn finish(
     }
 }
 
+fn active_editor(shell: &Shell, doc: &Rc<Document>, second: bool) -> bool {
+    shell.second_active.get() == second
+        && shell
+            .current()
+            .is_some_and(|current| Rc::ptr_eq(doc, &current))
+        && !shell.modal.get()
+        && shell.panel.with(|panel| panel.is_empty())
+        && doc.pending_mode.get().is_none()
+        && doc.gate.session().is_editable()
+}
+
+pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    const HEIGHT: Points = px(20.0);
+    const WIDTH: Points = px(76.0);
+    let width = signal(px(0.0));
+    let anchors = {
+        let shell = shell.clone();
+        let doc = doc.clone();
+        computed(move || {
+            if !active_editor(&shell, &doc, second)
+                || doc.controls.open()
+                || doc.gate.equation_editor().is_some()
+            {
+                return Vec::new();
+            }
+            let Some(api) = doc.rich_reference.api::<RichEditorApi>() else {
+                return Vec::new();
+            };
+            let Some(visible) = api.visible_document_range() else {
+                return Vec::new();
+            };
+            let session = doc.gate.session();
+            doc.gate
+                .visible_display_equations(visible)
+                .into_iter()
+                .filter_map(|entry| {
+                    let begin = session.coords_at_pos(entry.pos)?;
+                    let end = session.coords_at_pos(entry.pos + 1)?;
+                    let bottom = end.origin.y + end.size.height;
+                    let below = Point::new(px(begin.origin.x.0.max(0.0)), bottom);
+                    // In crowded prose, keep the button clear of the next
+                    // block when it fits at the end of the formula line.
+                    let right = end.origin.x + px(6.0);
+                    let crowded = session.coords_at_pos(entry.pos + 3).is_some_and(|next| {
+                        next.origin.y > end.origin.y && next.origin.y < bottom + HEIGHT
+                    });
+                    let origin = if crowded && right + WIDTH <= width.get() {
+                        Point::new(right, px((bottom - HEIGHT).0.max(0.0)))
+                    } else {
+                        below
+                    };
+                    Some((entry, origin))
+                })
+                .collect::<Vec<_>>()
+        })
+    };
+    view()
+        .absolute()
+        .inset(px(0.0))
+        .pointer_events(PointerEvents::BoxNone)
+        .on_layout(move |bounds: &Bounds<Points>| {
+            if width.get_untracked() != bounds.size.width {
+                width.set(bounds.size.width);
+            }
+        })
+        .child(dynamic(move || {
+            anchors
+                .get()
+                .into_iter()
+                .map(|(entry, point)| {
+                    let shell = shell.clone();
+                    let doc = doc.clone();
+                    center_action(nsh_base::button())
+                        .test_id("texzi.rich.equation-edit")
+                        .absolute()
+                        .top(point.y)
+                        .left(point.x)
+                        .w(WIDTH)
+                        .h(HEIGHT)
+                        .rounded(px(10.0))
+                        .bg(|| color("pill-hover"))
+                        .app_class(CONTROL_STATES)
+                        .accessibility_label("编辑公式")
+                        .child(text("编辑公式").text_size(px(11.0)))
+                        .on_press(move |_: &()| {
+                            if active_editor(&shell, &doc, second)
+                                && !doc.controls.open()
+                                && let Err(error) = doc.gate.open_equation_entry(entry)
+                            {
+                                doc.gate.status.set(error);
+                            }
+                        })
+                })
+                .collect::<Vec<_>>()
+        }))
+}
+
 pub(super) fn layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let active_pane = {
         let shell = shell.clone();
         let doc = doc.clone();
-        computed(move || {
-            shell.second_active.get() == second
-                && shell
-                    .current()
-                    .is_some_and(|current| Rc::ptr_eq(&doc, &current))
-                && !shell.modal.get()
-                && shell.panel.with(|panel| panel.is_empty())
-                && doc.pending_mode.get().is_none()
-                && doc.gate.session().is_editable()
-        })
+        computed(move || active_editor(&shell, &doc, second))
     };
     let active = {
         let gate = doc.gate.clone();
