@@ -741,6 +741,20 @@ enum Kind {
     Container,
 }
 
+/// Editable text blocks consisting of one inline atom may reserve room for
+/// that atom's content-layer action, below the shaped text.
+fn standalone_action_space(node: &Node) -> Option<Points> {
+    let atom = node.first_child()?;
+    if node.child_count() != 1 || !atom.is_inline() || !atom.is_atom() {
+        return None;
+    }
+    let space = atom.ty().spec().extra.get("standaloneActionSpace")?;
+    let attribute = space.get("attribute")?.as_str()?;
+    let height = space.get("height")?.as_f64()? as f32;
+    (height.is_finite() && height > 0.0 && atom.attrs().get(attribute)?.as_bool()?)
+        .then(|| px(height))
+}
+
 /// A block: its node's part, and its content.
 fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let first = item.get_untracked();
@@ -1012,6 +1026,23 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         return wrapper.child(holder(content)).into_element();
     }
     let block = wrapper.children(content);
+    let block = if !terminal && first.node.is_textblock() {
+        block.child(dynamic(move || {
+            if !props.editable.get() {
+                return None;
+            }
+            let height = item.with(|item| standalone_action_space(&item.node))?;
+            Some(
+                view()
+                    .h(height)
+                    .flex_shrink_0()
+                    .pointer_events(PointerEvents::None)
+                    .accessible(false),
+            )
+        }))
+    } else {
+        block
+    };
     if let Some(frame) = scroll_frame {
         let layout_rv = rv.clone();
         let geo = rv.geo.clone();

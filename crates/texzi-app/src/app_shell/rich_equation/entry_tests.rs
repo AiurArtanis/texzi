@@ -15,8 +15,14 @@ const SOURCE: &str = concat!(
 const LATEX: &str = r"s = v \times t";
 const EDITOR_FOCUS_SCOPE: &str = "texzi.rich.focus-scope";
 
+struct Workbench {
+    left: Rc<Document>,
+    right: Rc<Document>,
+    read_only: Signal<bool>,
+}
+
 thread_local! {
-    static GROUPS: RefCell<Option<(Rc<Document>, Rc<Document>)>> = const { RefCell::new(None) };
+    static WORKBENCH: RefCell<Option<Workbench>> = const { RefCell::new(None) };
 }
 
 #[component]
@@ -31,7 +37,13 @@ fn EquationEntryWorkbench() -> impl IntoElement {
     right.gate.to_rich();
     assert!(right.displayed_rich());
     shell.second_active.set(false);
-    GROUPS.with(|groups| groups.replace(Some((left.clone(), right.clone()))));
+    WORKBENCH.with(|workbench| {
+        workbench.replace(Some(Workbench {
+            left,
+            right,
+            read_only: shell.handoff_pending,
+        }))
+    });
     let switch = shell.clone();
     view()
         .size_full()
@@ -162,28 +174,34 @@ fn formula_panel_uses_the_content_column_and_flips_inside_its_own_pane() {
 }
 
 #[test]
-fn formula_entry_stays_below_the_atom_when_its_next_line_is_crowded() {
-    let formula = box_at(65.0, 90.0, 78.0, 24.0);
+fn formula_entry_keeps_the_content_column_in_wide_and_narrow_panes() {
     assert_eq!(
-        entry_frame(px(450.0), formula, None),
+        entry_frame(px(450.0), box_at(65.0, 90.0, 78.0, 24.0)),
         box_at(65.0, 114.0, 76.0, 20.0)
     );
     assert_eq!(
-        entry_frame(px(450.0), formula, Some(box_at(65.0, 120.0, 230.0, 24.0))),
-        box_at(299.0, 114.0, 76.0, 20.0)
+        entry_frame(px(156.0), box_at(16.0, 90.0, 78.0, 24.0)),
+        box_at(16.0, 114.0, 76.0, 20.0)
     );
     assert_eq!(
-        entry_frame(px(264.0), formula, Some(box_at(65.0, 120.0, 190.0, 24.0))),
-        box_at(0.0, 114.0, 61.0, 20.0)
+        entry_frame(px(82.0), box_at(16.0, 90.0, 78.0, 24.0)),
+        box_at(16.0, 114.0, 66.0, 20.0)
     );
-    assert_eq!(
-        entry_frame(
-            px(163.0),
-            box_at(16.0, 90.0, 78.0, 24.0),
-            Some(box_at(16.0, 120.0, f32::INFINITY, 24.0)),
-        ),
-        box_at(0.0, 114.0, 12.0, 20.0)
-    );
+}
+
+#[test]
+fn short_formula_card_bounds_its_actual_header_and_input() {
+    let viewport = Size::new(px(242.0), px(58.0));
+    let metrics = form_metrics(viewport.height.0, 52.0);
+    assert_eq!(form_metrics(560.0, 34.0).height(), 81.0);
+    assert_eq!(metrics.height(), 51.0);
+    assert_eq!(metrics.input, 20.0);
+
+    let frame = card_frame(viewport, box_at(16.0, 18.0, 78.0, 24.0), metrics.height());
+    let input_bottom =
+        frame.origin.y.0 + metrics.padding + metrics.header + metrics.gap + metrics.input;
+    assert!(frame.origin.y.0 >= PANE_INSET);
+    assert!(input_bottom <= viewport.height.0 - PANE_INSET - metrics.padding);
 }
 
 fn mounted_pane(
@@ -265,7 +283,8 @@ fn visible_equation_buttons_open_the_matching_atom_in_each_edit_group() {
     core.mount_root(&Root::new::<EquationEntryWorkbench>(|| ()));
     let mut controls = Controls::new();
     settle(&mut core, &mut controls);
-    let (left, right) = GROUPS.with(|groups| groups.take().expect("mounted editor panes"));
+    let Workbench { left, right, .. } =
+        WORKBENCH.with(|workbench| workbench.take().expect("mounted editor panes"));
     let positions = |doc: &Document| {
         let state = doc.gate.session().state();
         let mut positions = Vec::new();
@@ -358,8 +377,10 @@ fn compact_formula_entry_keeps_the_measured_neighbor_clear() {
     core.mount_root(&Root::new::<EquationEntryWorkbench>(|| ()));
     let mut controls = Controls::new();
     settle(&mut core, &mut controls);
-    let (left, _) = GROUPS.with(|groups| groups.take().expect("mounted narrow groups"));
-    let (start, end, following) = inspect_editor(&mut core, &left, |doc| {
+    let Workbench {
+        left, read_only, ..
+    } = WORKBENCH.with(|workbench| workbench.take().expect("mounted narrow groups"));
+    let (pos, start, end, following) = inspect_editor(&mut core, &left, |doc| {
         let session = doc.gate.session();
         let state = session.state();
         let mut first = None;
@@ -371,6 +392,7 @@ fn compact_formula_entry_keeps_the_measured_neighbor_clear() {
         });
         let formula = first.unwrap();
         (
+            formula,
             session.page_coords_at_pos(formula).unwrap(),
             session.page_coords_at_pos(formula + 1).unwrap(),
             session.page_coords_at_pos(formula + 3).unwrap(),
@@ -378,14 +400,60 @@ fn compact_formula_entry_keeps_the_measured_neighbor_clear() {
     });
     let pane = mounted_pane(&core, &controls, start.origin);
     assert!(pane.size.width.0 < 180.0, "{pane:?}");
-    let button = button_ids(&core, &controls, "编辑公式")[0];
-    let button = core.measure(button).unwrap();
+    let entry = button_ids(&core, &controls, "编辑公式")[0];
+    let button = core.measure(entry).unwrap();
+    let gap = (following.origin.y - end.origin.y - end.size.height).0;
+    assert!(
+        (button.page.x - start.origin.x).0.abs() <= 1.0,
+        "{button:?}"
+    );
     assert!(button.page.y >= end.origin.y + end.size.height - px(1.0));
-    if button.page.y + button.frame.size.height > following.origin.y {
-        assert!(
-            button.page.x + button.frame.size.width <= following.origin.x,
-            "{button:?}"
-        );
-        assert!(button.frame.size.width.0 < ENTRY_MIN_WIDTH);
-    }
+    assert!(
+        button.page.y + button.frame.size.height <= following.origin.y + px(1.0),
+        "entry {button:?}, next text {following:?}"
+    );
+
+    press(&mut core, &mut controls, entry);
+    assert_eq!(open_formula(&mut core, &left).unwrap().latex, LATEX);
+    let find = |label: &str| {
+        let (&id, _) = controls
+            .iter()
+            .find(|(_, (name, _))| name == label)
+            .unwrap();
+        let measured = core.measure(id).unwrap();
+        Bounds::new(measured.page, measured.frame.size)
+    };
+    let card = find("公式编辑");
+    let input = find("编辑 LaTeX 公式");
+    assert!(card.origin.x >= pane.origin.x && card.origin.y >= pane.origin.y);
+    assert!(card.origin.x + card.size.width <= pane.origin.x + pane.size.width);
+    assert!(card.origin.y + card.size.height <= pane.origin.y + pane.size.height);
+    assert!(input.size.height.0 > 0.0);
+    assert!(input.origin.y + input.size.height < card.origin.y + card.size.height);
+    assert!(
+        input.origin.x >= card.origin.x
+            && input.origin.x + input.size.width <= card.origin.x + card.size.width
+    );
+
+    let done = button_ids(&core, &controls, "完成公式编辑")[0];
+    press(&mut core, &mut controls, done);
+    inspect_editor(&mut core, &left, move |_| read_only.set(true));
+    settle(&mut core, &mut controls);
+    assert!(button_ids(&core, &controls, "编辑公式").is_empty());
+    let read_only_gap = inspect_editor(&mut core, &left, move |doc| {
+        let session = doc.gate.session();
+        let end = session.page_coords_at_pos(pos + 1).unwrap();
+        let following = session.page_coords_at_pos(pos + 3).unwrap();
+        (following.origin.y - end.origin.y - end.size.height).0
+    });
+    assert!((gap - read_only_gap - DISPLAY_EQUATION_ACTION_HEIGHT).abs() <= 1.0);
+
+    assert_eq!(
+        inspect_editor(&mut core, &left, |doc| doc
+            .source
+            .current_body()
+            .unwrap()
+            .to_utf8()),
+        SOURCE.as_bytes()
+    );
 }

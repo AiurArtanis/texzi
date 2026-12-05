@@ -22,6 +22,7 @@ use std::ops::Range;
 mod display_tests;
 
 pub(crate) const NODE: &str = "quietEquation";
+pub(crate) const DISPLAY_EQUATION_ACTION_HEIGHT: f32 = 20.0;
 pub(crate) const META: &str = "texzi.quiet.equation.field";
 pub(crate) const TYPED: &str = "texzi.quiet.equation.typed";
 const UNSAFE: &str = "此 LaTeX 无法按原公式边界保真写入，已保留原文";
@@ -63,6 +64,10 @@ pub(super) fn extension() -> Extension {
         );
         spec.render_text = Some(TextRender::new(|n| latex(n).to_owned()));
         spec.display_text = Some(TextRender::new(display_latex));
+        spec.extra.insert(
+            "standaloneActionSpace".into(),
+            json!({ "attribute": "display", "height": DISPLAY_EQUATION_ACTION_HEIGHT }),
+        );
         spec
     })
 }

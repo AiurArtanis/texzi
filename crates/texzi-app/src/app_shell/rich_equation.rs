@@ -1,7 +1,10 @@
 use super::{
     CONTROL_STATES, Document, Shell, center_action, color, form_input, local_glass_surface,
 };
-use crate::rich_owner::{EquationToken, ModeGate};
+use crate::{
+    rich_owner::{EquationToken, ModeGate},
+    rich_projection::equations::DISPLAY_EQUATION_ACTION_HEIGHT,
+};
 use nsh_base::rich_editor::view::{EditorSession, RichEditorApi};
 use nsh_core::{
     KeyCapture, KeyEvent, LiveRegion, PointerEvents, SubmitBehavior,
@@ -18,9 +21,48 @@ const CARD_MIN_WIDTH: f32 = 148.0;
 const PANE_INSET: f32 = 2.0;
 const CARD_GAP: f32 = 4.0;
 const ENTRY_WIDTH: f32 = 76.0;
-const ENTRY_MIN_WIDTH: f32 = 54.0;
-const COMPACT_ENTRY_WIDTH: f32 = 12.0;
-const ENTRY_HEIGHT: f32 = 20.0;
+const ENTRY_LABEL_WIDTH: f32 = 54.0;
+
+#[derive(Clone, Copy)]
+struct FormMetrics {
+    padding: f32,
+    gap: f32,
+    header: f32,
+    input: f32,
+}
+
+impl FormMetrics {
+    fn chrome(self) -> f32 {
+        2.0 * self.padding + self.gap + self.header
+    }
+
+    fn height(self) -> f32 {
+        self.chrome() + self.input
+    }
+}
+
+fn form_metrics(viewport_height: f32, preferred_input: f32) -> FormMetrics {
+    let usable = (viewport_height - 2.0 * PANE_INSET).max(0.0);
+    let mut metrics = if viewport_height > 0.0 && usable < 69.0 {
+        FormMetrics {
+            padding: 4.0,
+            gap: 3.0,
+            header: 20.0,
+            input: preferred_input.min(20.0),
+        }
+    } else {
+        FormMetrics {
+            padding: 8.0,
+            gap: 5.0,
+            header: 26.0,
+            input: preferred_input,
+        }
+    };
+    if viewport_height > 0.0 {
+        metrics.input = metrics.input.min((usable - metrics.chrome()).max(0.0));
+    }
+    metrics
+}
 
 fn formula_bounds(session: &EditorSession, pos: usize) -> Option<Bounds<Points>> {
     let start = session.coords_at_pos(pos)?;
@@ -54,66 +96,15 @@ fn card_frame(viewport: Size<Points>, formula: Bounds<Points>, height: f32) -> B
     )
 }
 
-fn following_text_band(session: &EditorSession, pos: usize) -> Option<Bounds<Points>> {
-    let state = session.state();
-    // An isolated formula paragraph has one atom. The next content position
-    // follows the atom, the paragraph close and the next block open.
-    let next = pos + 3;
-    let resolved = state.doc().resolve(next).ok()?;
-    if !resolved.parent().is_textblock() {
-        return None;
-    }
-    let first = session.coords_at_pos(next)?;
-    let last = session.coords_at_pos(resolved.end(resolved.depth))?;
-    // A wrapped following paragraph occupies the rest of the first row.
-    let end_x = if first.origin.y == last.origin.y {
-        last.origin.x
-    } else {
-        px(f32::INFINITY)
-    };
-    Some(Bounds::new(
-        first.origin,
-        Size::new(end_x - first.origin.x, first.size.height),
-    ))
-}
-
-fn entry_frame(
-    pane_width: Points,
-    formula: Bounds<Points>,
-    next: Option<Bounds<Points>>,
-) -> Bounds<Points> {
+fn entry_frame(pane_width: Points, formula: Bounds<Points>) -> Bounds<Points> {
     let right = pane_width.0.max(0.0);
-    let width = right.min(ENTRY_WIDTH);
-    let mut left = formula.origin.x.0.clamp(0.0, right - width);
-    let top = (formula.origin.y + formula.size.height).0;
-    let mut width = width;
-    if let Some(next) = next.filter(|next| {
-        next.origin.y > formula.origin.y
-            && next.origin.y.0 < top + ENTRY_HEIGHT
-            && next.origin.x.0 < left + width
-            && (next.origin.x + next.size.width).0 > left
-    }) {
-        // Keep the entry below the formula even when it shares the
-        // following row's height. Use the unoccupied side of that row.
-        let beside = (next.origin.x + next.size.width).0 + CARD_GAP;
-        let free_before = (next.origin.x.0 - CARD_GAP).max(0.0);
-        if beside + ENTRY_MIN_WIDTH <= right {
-            left = beside;
-            width = (right - beside).min(ENTRY_WIDTH);
-        } else if free_before >= ENTRY_MIN_WIDTH {
-            width = free_before.min(ENTRY_WIDTH);
-            left = free_before - width;
-        } else if beside + COMPACT_ENTRY_WIDTH <= right {
-            left = beside;
-            width = (right - beside).min(24.0);
-        } else if free_before >= COMPACT_ENTRY_WIDTH {
-            width = free_before.min(24.0);
-            left = free_before - width;
-        }
-    }
+    let left = formula.origin.x.0.clamp(0.0, right);
     Bounds::new(
-        Point::new(px(left), px(top)),
-        Size::new(px(width), px(ENTRY_HEIGHT)),
+        Point::new(px(left), formula.origin.y + formula.size.height),
+        Size::new(
+            px((right - left).min(ENTRY_WIDTH)),
+            px(DISPLAY_EQUATION_ACTION_HEIGHT),
+        ),
     )
 }
 
@@ -138,6 +129,7 @@ fn active_editor(shell: &Shell, doc: &Rc<Document>, second: bool) -> bool {
             .current()
             .is_some_and(|current| Rc::ptr_eq(doc, &current))
         && !shell.modal.get()
+        && !shell.handoff_pending.get()
         && shell.panel.with(|panel| panel.is_empty())
         && doc.pending_mode.get().is_none()
         && doc.gate.session().is_editable()
@@ -176,8 +168,8 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
                 .into_iter()
                 .filter_map(|entry| {
                     let formula = formula_bounds(&session, entry.pos)?;
-                    let next = following_text_band(&session, entry.pos);
-                    Some((entry, entry_frame(width, formula, next)))
+                    let frame = entry_frame(width, formula);
+                    (frame.size.width.0 > 0.0).then_some((entry, frame))
                 })
                 .collect::<Vec<_>>()
         })
@@ -210,7 +202,7 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
                         .app_class(CONTROL_STATES)
                         .accessibility_label("编辑公式")
                         .child(
-                            text(if frame.size.width.0 < ENTRY_MIN_WIDTH {
+                            text(if frame.size.width.0 < ENTRY_LABEL_WIDTH {
                                 "✎"
                             } else {
                                 "编辑公式"
@@ -335,7 +327,7 @@ fn form(
         };
         let field_cancel = cancel.clone();
         let pos = doc.gate.session().state().selection().from();
-        let field_height = computed(move || {
+        let metrics = computed(move || {
             let pane = viewport.get();
             let normal = 34.0;
             let rows = if form.block {
@@ -344,12 +336,7 @@ fn form(
             } else {
                 0
             };
-            let preferred = normal + rows as f32 * 18.0;
-            if pane.height.0 > 0.0 {
-                preferred.min((pane.height.0 - 51.0).max(22.0))
-            } else {
-                preferred
-            }
+            form_metrics(pane.height.0, normal + rows as f32 * 18.0)
         });
         let measured_height = signal(0.0_f32);
         let frame_doc = doc.clone();
@@ -362,8 +349,7 @@ fn form(
             }
             let mut anchor = formula_bounds(&frame_doc.gate.session(), pos)?;
             anchor.origin.y = anchor.origin.y - px(api.scroll_top());
-            // 26 DIP header + 5 DIP gap + two 8 DIP insets.
-            let needed = (47.0 + field_height.get()).max(measured_height.get());
+            let needed = metrics.get().height().max(measured_height.get());
             Some(card_frame(pane, anchor, needed))
         });
         Some(
@@ -388,15 +374,15 @@ fn form(
                     }
                 })
                 .label("公式编辑")
-                .p(px(8.0))
-                .gap(px(5.0))
+                .p(move || px(metrics.get().padding))
+                .gap(move || px(metrics.get().gap))
                 .child(local_glass_surface(px(8.0)))
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .h(px(26.0))
+                        .h(move || px(metrics.get().header))
                         .gap(px(4.0))
                         .capture_keys(KeyCapture::keys([
                             Keystroke::parse_with("escape", false).unwrap()
@@ -419,7 +405,7 @@ fn form(
                             center_action(nsh_base::button())
                                 .flex_shrink_0()
                                 .w(px(48.0))
-                                .h(px(26.0))
+                                .h(move || px(metrics.get().header))
                                 .rounded(px(5.0))
                                 .app_class(CONTROL_STATES)
                                 .accessibility_label("完成公式编辑")
@@ -449,7 +435,7 @@ fn form(
                             SubmitBehavior::Submit
                         })
                         .font_family("Cascadia Mono, Consolas, monospace")
-                        .h(move || px(field_height.get()))
+                        .h(move || px(metrics.get().input))
                         .value(move || draft.get())
                         .on_composition_change(move |phase: &Composition| {
                             composing.set(phase.composing)

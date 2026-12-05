@@ -106,3 +106,5 @@ An inline image with a registered NodeView caps its intrinsic attachment width a
 The source and rich editor expose measured paragraph geometry to the Rust workbench for writing assistance. The rich editor also exposes a reading anchor from shaped visible rows. Zoom and tab handoff preserve the same model position, wrapped-row affinity and viewport offset without changing the selection. Model coordinates can be resolved again after a new view mounts.
 
 The table view keeps its stripes and active-cell outline driven by the editor theme and actual cell selection. Deleting rows and columns still uses the existing source-owning transactions.
+
+A schema may reserve display space for an action under a standalone inline atom via the node spec's standaloneActionSpace entry. Its boolean attribute gate and height apply only in editable graphical views, when the atom is the text block's sole child. Texzi uses this for display equations. The space adds no document node or caret position.
