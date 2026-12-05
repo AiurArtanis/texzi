@@ -190,7 +190,7 @@ fn side(
             .unwrap_or_else(|| format!("未命名-{id}"))
     })
     .min_w(px(0.0))
-    .when(shelf, |label| label.whitespace_nowrap())
+    .when(shelf, |label| label.flex_shrink(1.0).whitespace_nowrap())
     .text_size(px(font_size("label")))
     .number_of_lines(1)
     .text_overflow(EllipsizeMode::Tail);
@@ -330,7 +330,6 @@ mod tests {
         static SHELF_ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
         static SHELF_IDS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
         static SHELF_STRIP: Cell<Option<NodeId>> = const { Cell::new(None) };
-        static SHELF_STEMS: RefCell<BTreeMap<&'static str, NodeId>> = RefCell::default();
     }
 
     #[component]
@@ -474,10 +473,74 @@ mod tests {
     }
 
     fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut BTreeMap<String, NodeId>) {
+        settle_geometry(core, labels, None);
+    }
+
+    #[derive(Default)]
+    struct ShelfGeometry {
+        parents: BTreeMap<NodeId, NodeId>,
+        stems: BTreeMap<NodeId, &'static str>,
+    }
+
+    impl ShelfGeometry {
+        fn observe(&mut self, item: &MountItem) {
+            match item {
+                MountItem::Insert { parent, child, .. } => {
+                    self.parents.insert(*child, *parent);
+                }
+                MountItem::Remove { id } => {
+                    self.parents.remove(id);
+                }
+                MountItem::Delete { id } => {
+                    self.parents.remove(id);
+                    self.stems.remove(id);
+                }
+                MountItem::Text { id, text, .. } => {
+                    if let Some(stem) = [LONG_STEM, SHORT_STEM]
+                        .into_iter()
+                        .find(|stem| text.text.as_str() == *stem)
+                    {
+                        self.stems.insert(*id, stem);
+                    } else {
+                        self.stems.remove(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn text_in_button(&self, button: NodeId, stem: &str) -> NodeId {
+            let matching = |(&node, &name): (&NodeId, &&str)| {
+                name == stem
+                    && std::iter::successors(self.parents.get(&node).copied(), |parent| {
+                        self.parents.get(parent).copied()
+                    })
+                    .any(|parent| parent == button)
+            };
+            let mut matches = self.stems.iter().filter(|entry| matching(*entry));
+            let (&node, _) = matches
+                .next()
+                .unwrap_or_else(|| panic!("stem {stem:?} under button {button}"));
+            assert!(
+                matches.next().is_none(),
+                "duplicate stem under button {button}"
+            );
+            node
+        }
+    }
+
+    fn settle_geometry(
+        core: &mut Core<ApproxTextEngine>,
+        labels: &mut BTreeMap<String, NodeId>,
+        mut geometry: Option<&mut ShelfGeometry>,
+    ) {
         for _ in 0..4 {
             core.run_component_tasks();
             if let Some(batch) = core.commit() {
                 for item in batch.items {
+                    if let Some(geometry) = geometry.as_deref_mut() {
+                        geometry.observe(&item);
+                    }
                     match item {
                         MountItem::ViewProps { id, props } => {
                             if let Some(label) = props.accessibility.label {
@@ -494,19 +557,7 @@ mod tests {
                             labels.retain(|_, node| *node != id);
                             labels.insert(label.to_string(), id);
                         }
-                        MountItem::Text { id, text, .. } => {
-                            if let Some(stem) = [LONG_STEM, SHORT_STEM]
-                                .into_iter()
-                                .find(|stem| text.text.as_str() == *stem)
-                            {
-                                SHELF_STEMS.with(|names| names.borrow_mut().insert(stem, id));
-                            }
-                        }
-                        MountItem::Delete { id } => {
-                            labels.retain(|_, node| *node != id);
-                            SHELF_STEMS
-                                .with(|names| names.borrow_mut().retain(|_, node| *node != id));
-                        }
+                        MountItem::Delete { id } => labels.retain(|_, node| *node != id),
                         _ => {}
                     }
                 }
@@ -603,7 +654,6 @@ mod tests {
         for down in [false, true] {
             SHELF_DOWN.set(down);
             SHELF_STRIP.set(None);
-            SHELF_STEMS.with(|names| names.borrow_mut().clear());
             let size = Size::new(px(960.0), px(640.0));
             let mut core = Core::new(ApproxTextEngine, size);
             core.set_environment(nsh_core::element::Environment {
@@ -613,6 +663,7 @@ mod tests {
             });
             core.mount_root(&Root::new::<ShelfPairGeometryFixture>(|| ()));
             let mut labels = BTreeMap::new();
+            let mut geometry = ShelfGeometry::default();
             let mut widths = Vec::new();
             for (width, height) in [
                 (960.0, 640.0),
@@ -621,7 +672,7 @@ mod tests {
                 (960.0, 640.0),
             ] {
                 core.set_viewport(Size::new(px(width), px(height)));
-                settle(&mut core, &mut labels);
+                settle_geometry(&mut core, &mut labels, Some(&mut geometry));
                 let slot = core
                     .measure(SHELF_STRIP.get().expect("mounted sidebar list"))
                     .unwrap();
@@ -642,16 +693,15 @@ mod tests {
                         .map(|(_, id)| *id)
                         .expect("both independently named halves remain mounted");
                     let button = core.measure(label).unwrap();
-                    let text = core
-                        .measure(SHELF_STEMS.with(|names| names.borrow()[stem]))
-                        .unwrap();
+                    let text_id = geometry.text_in_button(label, stem);
+                    let text = core.measure(text_id).expect("mounted tab text geometry");
                     assert!(
                         contains(pair, button),
                         "axis={down} client={width} button={button:?}"
                     );
                     assert!(
                         contains(button, text),
-                        "axis={down} client={width} stem={stem:?}"
+                        "axis={down} client={width} stem={stem:?} button={button:?} text={text:?}"
                     );
                     halves[i] = button;
                 }
