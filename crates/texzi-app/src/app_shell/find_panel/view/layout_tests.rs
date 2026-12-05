@@ -49,13 +49,25 @@ fn SplitFindFixture() -> impl IntoElement {
                 .min_w(px(0.0))
                 .relative()
                 .child(
-                    mode_button(shell.clone(), doc.clone(), false, Some(computed(|| true)))
-                        .label("编辑模式")
-                        .absolute()
-                        .right(px(16.0))
-                        .top(px(MODE_CONTROLS_TOP)),
+                    view()
+                        .h(px(39.0))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .pr(px(8.0))
+                        .child(
+                            mode_button(shell.clone(), doc.clone(), false, Some(computed(|| true)))
+                                .label("编辑模式"),
+                        ),
                 )
-                .child(overlay(shell, doc)),
+                .child(
+                    view()
+                        .relative()
+                        .min_h(px(0.0))
+                        .flex_1()
+                        .child(overlay(shell, doc)),
+                ),
         )
 }
 

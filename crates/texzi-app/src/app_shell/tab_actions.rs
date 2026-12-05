@@ -150,7 +150,12 @@ pub(super) fn interactions_blocked(shell: &Shell) -> bool {
 }
 
 pub(super) fn step(shell: &Rc<Shell>, forward: bool) -> bool {
-    if interactions_blocked(shell) {
+    if shell.modal.get()
+        || shell.handoff_pending.get()
+        || !shell.panel.with(String::is_empty)
+        || shell.panel_composing()
+        || shell.current().is_some_and(|doc| doc.gate.busy())
+    {
         return false;
     }
     let current = if shell.settings_active() {
@@ -160,7 +165,10 @@ pub(super) fn step(shell: &Rc<Shell>, forward: bool) -> bool {
     } else {
         Target::Document(shell.active.get())
     };
-    let list = targets(shell);
+    let mut list = targets(shell);
+    if shell.zen.get() {
+        list.retain(|target| *target != Target::Settings);
+    }
     let Some(next) = cycle(&list, current, forward) else {
         return false;
     };

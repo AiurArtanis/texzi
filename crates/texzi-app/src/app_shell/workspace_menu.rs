@@ -598,9 +598,10 @@ mod tests {
     #[test]
     fn cancel_and_dismissed_recycle_confirmation_emit_no_system_mutation() {
         use nsh_core::{
-            ApproxTextEngine, Core, DialogButtonStyle, EventKind, EventPayload, MountItem,
+            ApproxTextEngine, Core, DialogButtonStyle, EventKind, EventPayload, MountItem, Op,
             PayloadValue, ROOT_ID, Size,
-            element::{Environment, Root},
+            element::{Environment, Root, RustCall, RustOp, ToJs},
+            platform::Os,
         };
         let base = std::env::temp_dir().canonicalize().unwrap();
         let nonce = std::time::SystemTime::now()
@@ -627,6 +628,7 @@ mod tests {
         let size = Size::new(px(800.0), px(600.0));
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
+            os: Os::Windows,
             window: size,
             file_requests: true,
             ..Default::default()
@@ -679,10 +681,17 @@ mod tests {
                     ..
                 }
             )));
-            let shell = observed.borrow();
-            let shell = shell.as_ref().unwrap();
-            assert!(!shell.modal.get());
-            assert_eq!(shell.root.get_untracked(), Some(root.clone()));
+            let state = observed.borrow().as_ref().unwrap().clone();
+            let expected = root.clone();
+            core.apply(Op::Rust(RustOp {
+                call: 100,
+                run: RustCall::Op(Box::new(move |_| {
+                    assert!(!state.modal.get());
+                    assert_eq!(state.root.get_untracked(), Some(expected.clone()));
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .unwrap();
             assert_eq!(fs::read(&file).unwrap(), b"must keep");
         }
     }

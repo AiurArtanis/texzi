@@ -186,7 +186,7 @@ pub(super) struct LargeFile {
     pending_seek: Signal<Option<(LinePosition, Position)>>,
     rows: usize,
     page_cancel: RefCell<Option<Arc<AtomicBool>>>,
-    path: PathBuf,
+    path: RefCell<PathBuf>,
     len: u64,
     initial_rich: bool,
     pub(super) restored_view: Option<session_recovery::EditorView>,
@@ -204,6 +204,10 @@ pub(super) struct LargeFile {
 }
 
 impl LargeFile {
+    pub(super) fn moved_to(&self, path: PathBuf) {
+        self.path.replace(path);
+    }
+
     pub(super) fn has_visible_preview(&self) -> bool {
         self.page.with(Option::is_some) || self.byte_preview.with(Option::is_some)
     }
@@ -248,7 +252,7 @@ impl LargeFile {
             pending_seek: signal(None),
             rows: prefs.rows,
             page_cancel: Default::default(),
-            path,
+            path: RefCell::new(path),
             len,
             initial_rich,
             restored_view,
@@ -854,7 +858,7 @@ impl Shell {
         let shell = self.clone();
         self.owner.run(|| {
             spawn(async move {
-                let path = job.large.path.clone();
+                let path = job.large.path.borrow().clone();
                 let cancel = job.cancel.clone();
                 let source = job.large.source.clone();
                 let encoding = job.large.choice.get();
@@ -896,7 +900,8 @@ impl Shell {
                         .and_then(|r| r)
                         .and_then(|(mut data, mut named)| {
                             if named
-                                && let Err(error) = job.large.source.verify_path(&job.large.path)
+                                && let Err(error) =
+                                    job.large.source.verify_path(&job.large.path.borrow())
                             {
                                 if job.large.restored_draft.get_untracked().is_none() {
                                     return Err(PrepareError::Other(error.to_string()));
@@ -914,7 +919,7 @@ impl Shell {
                                 .map_err(PrepareError::Other)
                         }) {
                         Ok((source, named)) => {
-                            let path = named.then(|| job.large.path.clone());
+                            let path = named.then(|| job.large.path.borrow().clone());
                             let startup_goto = job.large.startup_goto.take();
                             let start_rich =
                                 named && job.large.initial_rich && startup_goto.is_none();

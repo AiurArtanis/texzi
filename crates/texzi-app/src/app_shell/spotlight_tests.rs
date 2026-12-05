@@ -2,9 +2,9 @@
 use super::{QuickScope, SPOTLIGHT_LABEL, Shell, render_shell};
 use crate::editor_owner::NativeView;
 use nsh_core::{
-    AccessibilityRole, ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId,
+    AccessibilityRole, ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Op,
     PayloadValue, ROOT_ID, Size,
-    element::{Environment, Root},
+    element::{Environment, Root, RustCall, RustOp, ToJs},
     keymap::{KeyMatch, Keymap, Keystroke},
     platform::Os,
     prelude::*,
@@ -95,12 +95,18 @@ struct Harness {
     input: Option<NodeId>,
     scope_buttons: HashMap<String, NodeId>,
     results: Option<(NodeId, u32)>,
+    _runtime: tokio::runtime::Runtime,
 }
 
 impl Harness {
     fn new() -> Self {
         let size = Size::new(px(800.0), px(640.0));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
         let mut environment = Environment::default();
         environment.os = Os::Windows;
         environment.window = size;
@@ -117,6 +123,7 @@ impl Harness {
             input: None,
             scope_buttons: HashMap::new(),
             results: None,
+            _runtime: runtime,
         };
         harness.settle();
         harness.shell = TEST_SHELL.with(|slot| slot.borrow_mut().take());
@@ -125,8 +132,21 @@ impl Harness {
     }
 
     fn run(&mut self, command: &str) {
-        let shell = self.shell.as_ref().expect("mounted Spotlight shell");
-        shell.owner.run(|| shell.run(command));
+        let shell = self
+            .shell
+            .as_ref()
+            .expect("mounted Spotlight shell")
+            .clone();
+        let command = command.to_owned();
+        self.core
+            .apply(Op::Rust(RustOp {
+                call: 100,
+                run: RustCall::Op(Box::new(move |_| {
+                    shell.owner.run(|| shell.run(&command));
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .unwrap();
         self.settle();
     }
 

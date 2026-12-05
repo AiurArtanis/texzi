@@ -160,7 +160,7 @@ fn sidebar_search_controls_leave_the_query_its_own_row_and_keep_a_real_selection
 }
 
 thread_local! {
-    static STICKY_QUERY_FIXTURE: RefCell<Option<(PathBuf, Rc<RefCell<Option<Rc<Shell>>>>)>> = const { RefCell::new(None) };
+    static STICKY_QUERY_FIXTURE: RefCell<Option<(PathBuf, Rc<RefCell<String>>)>> = const { RefCell::new(None) };
 }
 
 #[component]
@@ -178,7 +178,10 @@ fn SidebarStickyQueryFixture() -> impl IntoElement {
     shell.search_scope.set(SearchScope::CurrentFile);
     shell.search_query.set("needle".into());
     shell.run("texzi.find.inFolder");
-    observation.replace(Some(shell.clone()));
+    let query = shell.search_query;
+    effect(move || {
+        observation.replace(query.get());
+    });
     view().size_full().child(panel(shell))
 }
 
@@ -201,7 +204,7 @@ fn both_search_scopes_keep_query_but_folder_hides_selection() {
         }
     }
     let _cleanup = Cleanup(root.clone());
-    let observed = Rc::new(RefCell::new(None));
+    let observed = Rc::new(RefCell::new(String::new()));
     STICKY_QUERY_FIXTURE.with(|fixture| fixture.replace(Some((root, observed.clone()))));
     let mut core = Core::new(ApproxTextEngine, Size::new(px(232.0), px(550.0)));
     core.set_environment(Environment {
@@ -216,11 +219,10 @@ fn both_search_scopes_keep_query_but_folder_hides_selection() {
     settle(&mut core, &mut names);
     assert!(names.contains_key("搜索文件中的文字"));
     assert!(!names.contains_key(SELECTION));
-    let shell = observed.borrow().as_ref().unwrap().clone();
-    assert_eq!(shell.search_query.get_untracked(), "needle");
+    assert_eq!(observed.borrow().as_str(), "needle");
     assert!(core.component_event(names["当前文件"], EventKind::Press, &EventPayload::None));
     settle(&mut core, &mut names);
     assert!(names.contains_key(FIELD));
     assert!(names.contains_key(SELECTION));
-    assert_eq!(shell.search_query.get_untracked(), "needle");
+    assert_eq!(observed.borrow().as_str(), "needle");
 }

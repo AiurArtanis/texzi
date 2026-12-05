@@ -199,7 +199,10 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
             .filter(|path| root.as_ref().is_some_and(|root| path.starts_with(root)))
             .or_else(|| root.clone());
         let mut history = Vec::new();
-        let mut add = |path: PathBuf, group: &'static str, historical: bool| {
+        let mut add = |path: PathBuf,
+                       relative_label: Option<String>,
+                       group: &'static str,
+                       historical: bool| {
             if !historical {
                 if known
                     .iter()
@@ -220,7 +223,11 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 || keyword.clone(),
                 |name| name.to_string_lossy().into_owned(),
             );
-            let title = if spotlight { filename } else { keyword.clone() };
+            // Command exposes this label on the keyboard/pointer Option itself.
+            // A workspace candidate carries its unique, root-relative label;
+            // render_item can still show its basename and directory separately.
+            let title = relative_label
+                .unwrap_or_else(|| if spotlight { filename } else { keyword.clone() });
             paths.insert(id.clone(), path);
             let item = nsh_base::CommandItem::new(id, title)
                 .keywords([keyword])
@@ -232,7 +239,12 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
             }
         };
         for path in candidates.recent.get() {
-            add(path, if spotlight { "历史" } else { "最近打开" }, spotlight);
+            add(
+                path,
+                None,
+                if spotlight { "历史" } else { "最近打开" },
+                spotlight,
+            );
         }
         if candidates.quick_origin.get() == root {
             let indexed = candidates.quick_files.get();
@@ -240,15 +252,26 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 |file: &crate::quick_open::Candidate| file.path.parent() == folder.as_deref();
             if spotlight && active == QuickScope::Files {
                 for file in indexed.iter().filter(|file| in_folder(file)) {
-                    add(file.path.clone(), "文件夹内文件", false);
+                    add(
+                        file.path.clone(),
+                        Some(file.display.clone()),
+                        "文件夹内文件",
+                        false,
+                    );
                 }
                 for file in indexed.iter().filter(|file| !in_folder(file)) {
-                    add(file.path.clone(), "工作区文件", false);
+                    add(
+                        file.path.clone(),
+                        Some(file.display.clone()),
+                        "工作区文件",
+                        false,
+                    );
                 }
             } else {
                 for file in indexed {
                     add(
                         file.path,
+                        Some(file.display),
                         if spotlight {
                             "文件"
                         } else {
@@ -431,8 +454,12 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             .map(|key| spotlight_shortcut_cap(key.to_owned(), spotlight))
                             .collect::<Vec<_>>()
                     }).unwrap_or_default();
-                    let label = entry.label.clone();
-                    let path = spotlight.then(|| file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned())).flatten()
+                    let result_path = spotlight.then(|| file_candidates.with_untracked(|(_, _, paths)| paths.get(&entry.id).cloned())).flatten();
+                    let label = result_path.as_deref()
+                        .and_then(Path::file_name)
+                        .map(|name| SharedString::from(name.to_string_lossy().into_owned()))
+                        .unwrap_or_else(|| entry.label.clone());
+                    let path = result_path
                         .map(|path| {
                             let absolute = display_path(&path);
                             let parent = path.parent();

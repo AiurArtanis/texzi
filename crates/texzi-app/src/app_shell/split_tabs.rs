@@ -1,5 +1,7 @@
 use super::*;
 
+const OPEN_PAIR: &str = "打开成对编辑组";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Placement {
     Single,
@@ -68,6 +70,7 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
     let down = shell.split_down;
     let primary = first.id;
     let selected_shell = shell.clone();
+    let activate = shell.clone();
     view()
         .relative()
         .h(move || {
@@ -87,7 +90,27 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
         .flex_shrink_0()
         .flex_row()
         .items_center()
-        .when(shelf, |pair| pair.w_full())
+        .when(shelf, |pair| {
+            pair.w_full()
+                .focusable(true)
+                .role(AccessibilityRole::Group)
+                .label(OPEN_PAIR)
+                .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
+                .on_press(move || {
+                    if activate.handoff_pending.get() || activate.modal.get() {
+                        return;
+                    }
+                    let Some(pair) = activate.shelf_pair.get_untracked().filter(|pair| pair.primary == primary) else {
+                        return;
+                    };
+                    let second = if pair.suspended {
+                        pair.second_active
+                    } else {
+                        activate.second_active.get_untracked()
+                    };
+                    activate.activate_shelf_pair(primary, second);
+                })
+        })
         .style_when(move || shelf && down.get(), |pair| pair.flex_col())
         .px(px(2.0))
         .gap(px(2.0))
@@ -280,6 +303,9 @@ mod tests {
     const SECOND: &str = "编辑组 2：C:\\fixture\\right\\report.md（已保存）";
     const REPLACED: &str = "编辑组 1：C:\\fixture\\left\\replaced.md（已保存）";
     const REPLACE_DOCUMENT: &str = "replace fixture document";
+    const OTHER: &str = "测试独立文档";
+    const SETTINGS: &str = "测试依次进入设置";
+    const NEXT: &str = "测试轮换到下一纸面";
 
     #[derive(Clone, Copy)]
     struct ShownTabs {
@@ -293,6 +319,67 @@ mod tests {
         static SHOWN_TABS: Cell<ShownTabs> = const { Cell::new(ShownTabs {
             active: 0, primary: 0, secondary: None, secondary_still_open: false,
         }) };
+        static SHELF_DOWN: Cell<bool> = const { Cell::new(false) };
+        static SHELF_ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
+        static SHELF_IDS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+    }
+
+    #[component]
+    fn ShelfPairFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+        let first = shell.add_with_mode(
+            NativeView::fixture("left"),
+            Some(r"C:\fixture\left\report.md".into()),
+            Some(false),
+        );
+        let second = shell.add_with_mode(
+            NativeView::fixture("right"),
+            Some(r"C:\fixture\right\report.md".into()),
+            Some(false),
+        );
+        let other = shell.add_with_mode(NativeView::fixture("other"), None, Some(false));
+        SHELF_IDS.set([first.id, second.id, other.id]);
+        shell.activate_primary(first.id);
+        let edge = if SHELF_DOWN.get() {
+            tab_drag::Edge::Bottom
+        } else {
+            tab_drag::Edge::Right
+        };
+        shell.request_tab_split(tab_actions::Target::Document(second.id), edge);
+        assert_eq!(shell.split_down.get(), SHELF_DOWN.get());
+        let watched = shell.clone();
+        effect(move || SHELF_ACTIVE.set(watched.current().map(|doc| doc.id)));
+        let pick_other = shell.clone();
+        let preferences = shell.clone();
+        let cycle = shell.clone();
+        view()
+            .child(render_shelf(shell, first, second))
+            .child(
+                nsh_base::button()
+                    .accessibility_label(OTHER)
+                    .on_press(move |_: &()| {
+                        pick_other.activate_primary(other.id);
+                    }),
+            )
+            .child(
+                nsh_base::button()
+                    .accessibility_label(SETTINGS)
+                    .on_press(move |_: &()| {
+                        preferences.show_settings();
+                    }),
+            )
+            .child(
+                nsh_base::button()
+                    .accessibility_label(NEXT)
+                    .on_press(move |_: &()| {
+                        cycle.step_document_tab(true);
+                    }),
+            )
     }
 
     #[component]
@@ -349,6 +436,9 @@ mod tests {
                     match item {
                         MountItem::ViewProps { id, props } => {
                             if let Some(label) = props.accessibility.label {
+                                if label.as_ref() == OPEN_PAIR {
+                                    assert_eq!(props.focusable, Some(true));
+                                }
                                 labels.insert(label.to_string(), id);
                             }
                         }
@@ -404,6 +494,39 @@ mod tests {
         assert_eq!(pair.placement(11), Placement::RepresentedInCombined);
         assert_eq!(pair.placement(19), Placement::Single);
         assert!(pair.second_active);
+    }
+
+    #[test]
+    fn focusable_bookshelf_pair_resumes_its_last_half_on_both_axes() {
+        for down in [false, true] {
+            SHELF_DOWN.set(down);
+            let size = Size::new(px(720.0), px(520.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(nsh_core::element::Environment {
+                os: Os::Windows,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<ShelfPairFixture>(|| ()));
+            let mut labels = BTreeMap::new();
+            settle(&mut core, &mut labels);
+            let [first, second, other] = SHELF_IDS.get();
+            let mut press = |name, expected| {
+                assert!(core.component_event(labels[name], EventKind::Press, &EventPayload::None));
+                settle(&mut core, &mut labels);
+                assert_eq!(SHELF_ACTIVE.get(), expected, "axis={down} target={name}");
+            };
+            press(SECOND, Some(second));
+            press(OTHER, Some(other));
+            press(OPEN_PAIR, Some(second));
+            press(FIRST, Some(first));
+            press(OTHER, Some(other));
+            press(SETTINGS, None);
+            press(OPEN_PAIR, Some(first));
+            press(NEXT, Some(second));
+            press(SETTINGS, None);
+            press(OPEN_PAIR, Some(second));
+        }
     }
 
     #[test]

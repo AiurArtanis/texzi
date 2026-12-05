@@ -1,7 +1,7 @@
 //! A bounded rewrite of one actual table, authorized by replay rather than by
 //! metadata. All other blocks and every source byte outside its span survive.
 use super::{Block, Projection, parse_options, table_header::MARKER};
-use crate::table_controls::{META, TableAction, action_transaction};
+use crate::table_controls::{META, TableAction, action_at_table, action_transaction};
 use markdown::mdast;
 use nsh_base::rich_editor::{
     model::Node,
@@ -12,6 +12,7 @@ use std::ops::Range;
 type SourceEdit = (Range<usize>, String);
 pub(super) mod grip_move;
 mod matrix;
+mod quoted;
 pub(super) use matrix::matrix_edits;
 
 pub(super) struct SourceRow {
@@ -392,6 +393,7 @@ pub(super) fn transaction_edits(
             .ok_or("表格操作位置无效")
     };
     let index = number("block")?;
+    let nested = meta.get("table").map(|_| number("table")).transpose()?;
     let row = number("row")?;
     let col = number("column")?;
     let action = meta["action"]
@@ -407,7 +409,7 @@ pub(super) fn transaction_edits(
     }
     let block = &projection.blocks[index];
     if block.opaque
-        || block.node.ty().name() != "table"
+        || nested.is_none() && block.node.ty().name() != "table"
         || projection
             .blocks
             .iter()
@@ -422,12 +424,19 @@ pub(super) fn transaction_edits(
         EditorStateConfig::new(next.ty().schema().clone()).doc(projection.doc.clone()),
     )
     .map_err(|e| e.to_string())?;
-    let expected = action_transaction(&state, index, row, col, action)?;
+    let expected = match nested {
+        Some(at) => action_at_table(&state, index, at, row, col, action, true)?,
+        None => action_transaction(&state, index, row, col, action)?,
+    };
     if expected.doc() != next {
         return Err("表格结果与命令不符，原文未变".into());
     }
     let node = next.child(index);
-    let candidates = if node.ty().name() == "paragraph" && node.content().size() == 0 {
+    let candidates = if let Some(at) = nested {
+        vec![quoted::edits(
+            projection, block, index, at, row, col, action,
+        )?]
+    } else if node.ty().name() == "paragraph" && node.content().size() == 0 {
         vec![
             vec![(block.source.clone(), String::new())],
             vec![(block.source.clone(), "\n".into())],

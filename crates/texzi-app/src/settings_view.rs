@@ -1414,20 +1414,13 @@ mod tests {
             };
             let search = measure("搜索设置");
             let count = measure("1 项匹配");
-            let scope = measure("当前文件夹");
+            assert!(!labels.contains_key("当前文件夹"));
             assert!(count.page.x.0 >= search.page.x.0 + search.frame.size.width.0);
             assert!(count.page.y.0 >= search.page.y.0);
             assert!(
                 count.page.y.0 + count.frame.size.height.0
                     <= search.page.y.0 + search.frame.size.height.0
             );
-            if narrow {
-                assert!(search.page.y.0 >= scope.page.y.0 + scope.frame.size.height.0);
-            } else {
-                let search_center = search.page.y.0 + search.frame.size.height.0 / 2.0;
-                let scope_center = scope.page.y.0 + scope.frame.size.height.0 / 2.0;
-                assert!((search_center - scope_center).abs() <= 1.0);
-            }
             if setting == settings::PALETTE {
                 let cards = PaletteId::ALL.map(|palette| measure(palette.label()));
                 for card in &cards {

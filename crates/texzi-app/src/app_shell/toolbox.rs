@@ -407,6 +407,10 @@ const TABLE_COLUMNS: &[(&str, TableAction)] = &[
 
 fn last_dimension(action: TableAction, cell: ActiveTableCell) -> Option<&'static str> {
     match action {
+        TableAction::DeleteRow if cell.rows == 1 && cell.nested => Some("引用中的表格须保留一行。"),
+        TableAction::DeleteColumn if cell.columns == 1 && cell.nested => {
+            Some("引用中的表格须保留一列。")
+        }
         TableAction::DeleteRow if cell.rows == 1 => Some("只有一行。可在更多操作中删除整个表格。"),
         TableAction::DeleteColumn if cell.columns == 1 => {
             Some("只有一列。可在更多操作中删除整个表格。")
@@ -466,7 +470,7 @@ fn applicable_table_controls(shell: Rc<Shell>, doc: Rc<Document>, active: Active
     .element_ref(&focus)
     .child(group("行", TABLE_ROWS))
     .child(group("列", TABLE_COLUMNS))
-    .child(
+    .child((!active.nested).then(|| {
         toolbox_button("更多表格操作")
             .disabled(move || !ready_for_more())
             .on_press(move |_: &()| {
@@ -478,6 +482,6 @@ fn applicable_table_controls(shell: Rc<Shell>, doc: Rc<Document>, active: Active
                 } else if shell.compact_menu() {
                     shell.toolbox_open.set(false);
                 }
-            }),
-    )
+            })
+    }))
 }

@@ -51,6 +51,25 @@ fn scoped_path(root: &Path, candidate: &Path) -> Option<PathBuf> {
     exact.starts_with(root).then_some(exact)
 }
 
+fn resolved_segments(root: &Path, document: &Path) -> Option<(PathBuf, Vec<Segment>)> {
+    if !root.is_absolute()
+        || !document.is_absolute()
+        || document
+            .components()
+            .any(|part| part == Component::ParentDir)
+    {
+        return None;
+    }
+    let exact_root = root.canonicalize().ok()?;
+    let exact_document = scoped_path(&exact_root, document)?;
+    if !exact_document.is_file() {
+        return None;
+    }
+    let mut trail = segments(&exact_root, &exact_document)?;
+    trail.last_mut()?.label = document.file_name()?.to_string_lossy().into_owned();
+    Some((exact_root, trail))
+}
+
 fn directory_entries(root: &Path, directory: &Path) -> Result<(Vec<Entry>, bool), &'static str> {
     let canonical = scoped_path(root, directory).ok_or("目录已移动或不在当前工作区")?;
     let items = fs::read_dir(canonical).map_err(|_| "无法读取此文件夹")?;
@@ -109,7 +128,10 @@ fn directory_menu(shell: Rc<Shell>, root: PathBuf, directory: PathBuf) -> View {
                         .accessibility_label(item.name.clone())
                         .child(menu_label(item.name))
                         .on_select(move |_: &()| {
-                            let current_root = open.root.get_untracked();
+                            let current_root = open
+                                .root
+                                .get_untracked()
+                                .and_then(|path| path.canonicalize().ok());
                             if current_root.as_deref() != Some(root.as_path()) {
                                 return;
                             }
@@ -215,11 +237,16 @@ pub(super) fn render_document(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoE
 }
 
 fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElement {
-    dynamic(move || {
-        let root = shell.root.get()?;
-        let doc = document.clone().or_else(|| shell.current())?;
+    let source = shell.clone();
+    let fixed_document = document.clone();
+    let resolved = computed(move || {
+        let root = source.root.get()?;
+        let doc = fixed_document.clone().or_else(|| source.current())?;
         let path = doc.path.get()?;
-        let mut trail = segments(&root, &path)?;
+        resolved_segments(&root, &path)
+    });
+    dynamic(move || {
+        let (root, mut trail) = resolved.get()?;
         let full_path = trail
             .iter()
             .map(|s| s.label.as_str())
@@ -227,12 +254,12 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElem
             .join(" › ");
         let mut children = Vec::new();
         let mut available_width = shell.content_width();
-        if document.is_some()
+        if let Some(doc) = document.as_ref()
             && !shell.split_down.get()
             && let Some(second) = shell.visible_split()
         {
             let left = shell.split_share.get();
-            available_width *= if Rc::ptr_eq(&doc, &second) {
+            available_width *= if Rc::ptr_eq(doc, &second) {
                 1.0 - left
             } else {
                 left
@@ -307,5 +334,68 @@ mod tests {
             segments(root, &Path::new("notes-other").join("outside.md")),
             None
         );
+    }
+
+    #[test]
+    fn canonical_workspace_accepts_a_real_save_dialog_spelling() {
+        let instance = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch = std::env::temp_dir().join(format!(
+            "texzi-breadcrumbs-{}-{instance}",
+            std::process::id()
+        ));
+        let root = scratch.join("中文 工作区");
+        let folder = root.join("使用 指南");
+        let file = folder.join("草稿 Q.md");
+        let outside = scratch.join("根外对照.md");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(&file, "content").unwrap();
+        fs::write(&outside, "outside").unwrap();
+
+        let exact = file.canonicalize().unwrap();
+        let native = exact.to_str().unwrap();
+        let plain = if let Some(unc) = native.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{unc}"))
+        } else {
+            PathBuf::from(
+                native
+                    .strip_prefix(r"\\?\")
+                    .expect("Windows canonical path is verbatim"),
+            )
+        };
+        let root_exact = root.canonicalize().unwrap();
+        let (menu_root, trail) = resolved_segments(&root_exact, &plain).unwrap();
+        assert_eq!(menu_root, root_exact);
+        assert_eq!(
+            trail
+                .iter()
+                .map(|part| part.label.as_str())
+                .collect::<Vec<_>>(),
+            ["中文 工作区", "使用 指南", "草稿 Q.md"],
+        );
+        assert_eq!(trail.last().unwrap().browse, folder.canonicalize().unwrap());
+        assert_eq!(resolved_segments(&root, &exact), Some((menu_root, trail)));
+        assert!(resolved_segments(&root_exact, &plain.with_file_name("无此文件.md")).is_none());
+        assert!(resolved_segments(&root_exact, &outside).is_none());
+        assert!(
+            resolved_segments(
+                &root_exact,
+                &plain
+                    .parent()
+                    .unwrap()
+                    .join("..")
+                    .join("使用 指南")
+                    .join("草稿 Q.md")
+            )
+            .is_none()
+        );
+
+        fs::remove_file(outside).unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(folder).unwrap();
+        fs::remove_dir(root).unwrap();
+        fs::remove_dir(scratch).unwrap();
     }
 }

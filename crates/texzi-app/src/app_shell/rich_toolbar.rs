@@ -1,4 +1,7 @@
 use super::*;
+use std::collections::BTreeMap;
+
+type FormatAvailability = BTreeMap<&'static str, Result<(), String>>;
 
 #[derive(Clone, Copy)]
 struct Tool {
@@ -31,6 +34,7 @@ const TOOLS: [Tool; 4] = [
 ];
 const LINK_GLYPH: &str =
     "M10 13a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-6-6l-1 1m2 5a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 6 6l1-1";
+const LINK_COMMAND: &str = "texzi.markdown.insertLink";
 
 pub(super) fn toolbar(
     shell: Rc<Shell>,
@@ -74,6 +78,18 @@ pub(super) fn toolbar(
                     move || {
                         let link_shell = tools_shell.clone();
                         let link_doc = tools_doc.clone();
+                        let active_shell = tools_shell.clone();
+                        let active_doc = tools_doc.clone();
+                        let availability = computed(move || {
+                            let ids = [
+                                TOOLS[0].id,
+                                TOOLS[1].id,
+                                TOOLS[2].id,
+                                TOOLS[3].id,
+                                LINK_COMMAND,
+                            ];
+                            format_availability(&active_shell, &active_doc, &ids)
+                        });
                         let held = tools_doc.clone();
                         let focus = tools_doc
                             .auto_save
@@ -85,11 +101,24 @@ pub(super) fn toolbar(
                             .gap(px(1.0))
                             .min_w(px(0.0))
                             .children(TOOLS.into_iter().map(|tool| {
-                                format_tool(tools_shell.clone(), tools_doc.clone(), second, tool)
+                                format_tool(
+                                    tools_shell.clone(),
+                                    tools_doc.clone(),
+                                    second,
+                                    tool,
+                                    availability,
+                                )
                             }))
                             .child(when(
                                 move || show_link.get(),
-                                move || link_tool(link_shell.clone(), link_doc.clone(), second),
+                                move || {
+                                    link_tool(
+                                        link_shell.clone(),
+                                        link_doc.clone(),
+                                        second,
+                                        availability,
+                                    )
+                                },
                             ))
                     },
                 ))
@@ -116,13 +145,18 @@ pub(super) fn toolbar(
     )
 }
 
-fn link_tool(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
-    let state = doc.clone();
-    let stage = shell.clone();
+fn link_tool(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    availability: Memo<FormatAvailability>,
+) -> impl IntoElement {
+    let unavailable = tool_hint(availability, LINK_COMMAND);
     icon_button(LINK_GLYPH, "插入或编辑链接", 29.0, 16.0)
-        .disabled(move || !can_link(&stage, &state))
+        .disabled(move || unavailable.get().is_some())
+        .accessibility_hint(move || unavailable.get())
         .on_press(move |_: &()| {
-            if !can_link(&shell, &doc) {
+            if format_unavailable(&shell, &doc, LINK_COMMAND).is_some() {
                 return;
             }
             if shell.second_active.get() != second {
@@ -132,22 +166,30 @@ fn link_tool(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElem
         })
 }
 
-fn can_link(shell: &Shell, doc: &Document) -> bool {
-    !shell.modal.get()
-        && !doc.controls.open()
-        && doc.pending_mode.get().is_none()
-        && doc.displayed_rich()
-        && doc.editable_body_ready()
-        && !doc.gate.busy()
-        && doc.gate.session().is_editable()
+fn tool_hint(
+    availability: Memo<FormatAvailability>,
+    id: &'static str,
+) -> Memo<Option<SharedString>> {
+    computed(move || {
+        availability.with(|items| {
+            items
+                .get(id)?
+                .as_ref()
+                .err()
+                .cloned()
+                .map(SharedString::from)
+        })
+    })
 }
 
-fn format_tool(shell: Rc<Shell>, doc: Rc<Document>, second: bool, tool: Tool) -> impl IntoElement {
-    let availability_shell = shell.clone();
-    let availability_doc = doc.clone();
-    let unavailable = computed(move || {
-        format_unavailable(&availability_shell, &availability_doc, tool.id).map(SharedString::from)
-    });
+fn format_tool(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    tool: Tool,
+    availability: Memo<FormatAvailability>,
+) -> impl IntoElement {
+    let unavailable = tool_hint(availability, tool.id);
     icon_button(tool.glyph, tool.label, 29.0, 16.0)
         .disabled(move || unavailable.get().is_some())
         .accessibility_hint(move || unavailable.get())
@@ -162,11 +204,23 @@ fn format_tool(shell: Rc<Shell>, doc: Rc<Document>, second: bool, tool: Tool) ->
         })
 }
 
-fn format_unavailable(shell: &Shell, doc: &Document, command: &str) -> Option<String> {
+pub(super) fn format_unavailable(shell: &Shell, doc: &Document, command: &str) -> Option<String> {
+    format_availability(shell, doc, &[command])
+        .remove(command)
+        .and_then(Result::err)
+}
+
+pub(super) fn format_availability<'a>(
+    shell: &Shell,
+    doc: &Document,
+    ids: &[&'a str],
+) -> BTreeMap<&'a str, Result<(), String>> {
     if shell.modal.get() || doc.controls.open() || doc.pending_mode.get().is_some() {
-        return Some("请先完成当前编辑操作。".into());
+        return ids
+            .iter()
+            .map(|&id| (id, Err("请先完成当前编辑操作。".into())))
+            .collect();
     }
-    doc.gate.selection_view().track_selection();
-    crate::rich_commands::availability(&doc.gate, &doc.source, command, doc.editable_body_ready())
-        .err()
+    let _ = doc.gate.selection_view().has_selection();
+    crate::rich_commands::availability_all(&doc.gate, &doc.source, doc.editable_body_ready(), ids)
 }

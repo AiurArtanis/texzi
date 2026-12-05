@@ -1,6 +1,7 @@
 //! Application shell. Native menus and the palette share command identities.
 mod breadcrumbs;
 mod draft_close;
+mod file_location;
 pub(crate) mod find_panel;
 mod frontmatter_card;
 mod fullscreen_zen;
@@ -68,6 +69,7 @@ use sidebar_search::{Flags as SearchFlags, panel as folder_search_panel};
 use std::os::windows::fs::MetadataExt;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     io::Read,
     ops::Range,
     path::{Path, PathBuf},
@@ -104,6 +106,11 @@ struct QuickFocusOrigin {
     second: bool,
     rich: bool,
     selection: Option<(u64, ExternalSelections)>,
+}
+
+struct TrackedFileLocation {
+    path: PathBuf,
+    pinned: Arc<file_location::FileLocation>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -407,6 +414,18 @@ enum FormatAction {
     Indent(bool),
 }
 
+impl FormatAction {
+    fn command_id(self) -> Option<&'static str> {
+        match self {
+            Self::Command(id) => Some(id),
+            Self::Link => Some("texzi.markdown.insertLink"),
+            Self::CodeLanguage => Some("texzi.markdown.setCodeLanguage"),
+            Self::ExitCode => Some("texzi.markdown.exitCodeBlock"),
+            _ => None,
+        }
+    }
+}
+
 const COPY_MARKDOWN: &str = "texzi.markdown.copyMarkdown";
 
 const FORMAT_ACTIONS: &[(&str, FormatAction)] = &[
@@ -624,6 +643,8 @@ struct Shell {
     library_launcher: ElementRef,
     folder_search_input: ElementRef,
     folder_replace: sidebar_search::ReplaceController,
+    tracked_file_locations: RefCell<HashMap<u64, TrackedFileLocation>>,
+    checking_file_locations: Cell<bool>,
     writing_modes: writing_modes::State,
     split_down: Signal<bool>,
     preferred_split: Signal<bool>,
@@ -1103,6 +1124,8 @@ impl Shell {
             library_launcher: element_ref(),
             folder_search_input: element_ref(),
             folder_replace: sidebar_search::ReplaceController::new(),
+            tracked_file_locations: RefCell::new(HashMap::new()),
+            checking_file_locations: Cell::new(false),
             writing_modes: writing_modes::State::new(),
             split_down: signal(false),
             preferred_split: signal(false),
@@ -1380,7 +1403,7 @@ impl Shell {
             360.0
         };
         let reserve = if self.is_bookshelf() && !self.compact_menu() {
-            106.0
+            134.0
         } else {
             0.0
         };
@@ -1569,6 +1592,9 @@ impl Shell {
             .run(component_ref::<nsh_base::rich_editor::view::RichEditor>);
         let controls = self.owner.run(|| RichControlSet::new(&gate, &source));
         let wrap = self.owner.run(|| signal(None));
+        if let Some(named) = path.get_untracked() {
+            self.pin_file_location(id, &named);
+        }
         Rc::new(Document {
             id,
             path,
@@ -1602,6 +1628,111 @@ impl Shell {
             self.panel.set(String::new());
         }
         self.notice.set(String::new());
+    }
+
+    fn pin_file_location(&self, id: u64, path: &Path) {
+        if let Ok(pinned) = file_location::FileLocation::pin(path) {
+            self.tracked_file_locations.borrow_mut().insert(
+                id,
+                TrackedFileLocation {
+                    path: path.to_owned(),
+                    pinned: Arc::new(pinned),
+                },
+            );
+        }
+    }
+
+    #[cfg(not(test))]
+    fn watch_open_file_locations(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.owner.run(|| {
+            set_timeout(std::time::Duration::from_millis(950), move || {
+                if let Some(shell) = weak.upgrade() {
+                    shell.check_open_file_locations();
+                    shell.watch_open_file_locations();
+                }
+            });
+        });
+    }
+
+    #[cfg(not(test))]
+    fn check_open_file_locations(self: &Rc<Self>) {
+        if self.checking_file_locations.get()
+            || self.handoff_pending.get()
+            || self.saving_explicitly.get()
+            || self.auto_saving.get().is_some()
+            || self.folder_replace.in_progress()
+        {
+            return;
+        }
+        let docs = self.docs.get();
+        let mut tracked = self.tracked_file_locations.borrow_mut();
+        tracked.retain(|id, _| docs.iter().any(|doc| doc.id == *id));
+        let inputs: Vec<_> = tracked
+            .iter()
+            .map(|(&id, entry)| (id, entry.path.clone(), entry.pinned.clone()))
+            .collect();
+        drop(tracked);
+        if inputs.is_empty() {
+            return;
+        }
+        self.checking_file_locations.set(true);
+        let weak = Rc::downgrade(self);
+        self.owner.run(|| {
+            spawn(async move {
+                let found = blocking(move || {
+                    inputs
+                        .into_iter()
+                        .filter_map(|(id, old, pin)| {
+                            let new = pin.moved_path(&old).ok().flatten()?;
+                            Some((id, old, pin, new))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+                let Some(shell) = weak.upgrade() else { return };
+                shell.checking_file_locations.set(false);
+                let Ok(found) = found else { return };
+                if shell.handoff_pending.get()
+                    || shell.saving_explicitly.get()
+                    || shell.auto_saving.get().is_some()
+                    || shell.folder_replace.in_progress()
+                {
+                    return;
+                }
+                let mut changed = false;
+                for (id, old, pin, new) in found {
+                    let still_original = shell
+                        .tracked_file_locations
+                        .borrow()
+                        .get(&id)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.pinned, &pin));
+                    let doc = shell.docs.with(|docs| {
+                        docs.iter()
+                            .find(|doc| doc.id == id && doc.path.get().as_ref() == Some(&old))
+                            .cloned()
+                    });
+                    if still_original && let Some(doc) = doc {
+                        if let Some(large) = &doc.large {
+                            large.moved_to(new.clone());
+                        }
+                        shell.tracked_file_locations.borrow_mut().insert(
+                            id,
+                            TrackedFileLocation {
+                                path: new.clone(),
+                                pinned: pin,
+                            },
+                        );
+                        shell.bind_saved_path(&doc, &new);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    shell.expanded.update(|_| {});
+                    session_recovery::checkpoint(&shell, true);
+                }
+            });
+        });
     }
     fn settings_blocks_command(&self, id: &str) -> bool {
         self.settings_active()
@@ -2318,6 +2449,7 @@ impl Shell {
         });
     }
     fn record_save(&self, doc: &Document, path: &Path, revision: Option<u64>, newer_edits: bool) {
+        self.pin_file_location(doc.id, path);
         self.last_save_receipt.set(Some(save_status::SaveReceipt {
             doc_id: doc.id,
             saved_path: path.to_owned(),
@@ -2327,6 +2459,10 @@ impl Shell {
     }
     fn close_window(self: &Rc<Self>) {
         if self.modal.get() || self.handoff_pending.get() {
+            return;
+        }
+        if self.folder_replace.in_progress() {
+            self.notice.set("跨文件替换或撤回完成后可关闭窗口。".into());
             return;
         }
         if self.saving_explicitly.get() {
@@ -2544,8 +2680,40 @@ impl Shell {
 
     fn reopen_closed_tab(self: &Rc<Self>) {
         let closed = self.closed.borrow_mut().pop();
+        let named_path = match &closed {
+            Some(ClosedTab::Document(doc)) => doc.path.get(),
+            Some(ClosedTab::File(path)) => Some(path.clone()),
+            None => None,
+        };
+        if let Some(path) = &named_path
+            && (self.folder_replace.reserves(path, None)
+                || texzi_document::files::paged::FileSource::open(path)
+                    .is_ok_and(|file| self.folder_replace.reserves(path, Some(&file))))
+        {
+            if let Some(closed) = closed {
+                self.closed.borrow_mut().push(closed);
+            }
+            self.notice
+                .set("此文件正在执行跨文件替换或撤回，请稍后再重新打开。".into());
+            return;
+        }
         match closed {
             Some(ClosedTab::Document(doc)) => {
+                if let Some(path) = named_path
+                    && !doc.needs_close_confirmation()
+                    && self.folder_replace.was_written(&path)
+                {
+                    let view = session_recovery::EditorView::capture(&doc);
+                    let opened = path
+                        .canonicalize()
+                        .map_err(|error| error.to_string())
+                        .and_then(|path| self.open_canonical_with_view(path, Some(view)));
+                    if let Err(error) = opened {
+                        self.closed.borrow_mut().push(ClosedTab::Document(doc));
+                        self.explain("无法重新打开文件", &error);
+                    }
+                    return;
+                }
                 // Save As can bind a plain-text path just before the tab closes.
                 // The retained editor can reconcile its selection before mounting.
                 doc.language_mode
@@ -2558,7 +2726,16 @@ impl Shell {
                 self.activate_primary(id);
                 self.restore_editor_focus();
             }
-            Some(ClosedTab::File(path)) => self.open(&path),
+            Some(ClosedTab::File(path)) => {
+                let result = path
+                    .canonicalize()
+                    .map_err(|error| error.to_string())
+                    .and_then(|path| self.open_canonical_file(path));
+                if let Err(error) = result {
+                    self.closed.borrow_mut().push(ClosedTab::File(path));
+                    self.explain("无法重新打开文件", &error);
+                }
+            }
             None => self.notice.set("没有已关闭标签".into()),
         }
     }
@@ -3395,12 +3572,37 @@ impl Shell {
                 if !can_open() {
                     return;
                 }
+                let ids: Vec<_> = FORMAT_ACTIONS
+                    .iter()
+                    .filter_map(|(_, action)| action.command_id())
+                    .collect();
+                let availability = rich_toolbar::format_availability(&shell, &doc, &ids);
                 let items = FORMAT_ACTIONS
                     .iter()
                     .map(|&(label, action)| {
                         let shell = shell.clone();
                         let doc = doc.clone();
-                        MenuItem::new(label).on_select(move || shell.format_action(&doc, action))
+                        let reason = action
+                            .command_id()
+                            .and_then(|id| availability.get(id))
+                            .and_then(|state| state.as_ref().err());
+                        let caption = reason.map_or_else(
+                            || label.to_owned(),
+                            |reason| format!("{label} · {reason}"),
+                        );
+                        MenuItem::new(caption)
+                            .disabled(reason.is_some())
+                            .on_select(move || {
+                                if shell.second_active.get() == second
+                                    && !shell.escape_blocked()
+                                    && !shell.handoff_pending.get()
+                                    && action.command_id().is_none_or(|id| {
+                                        rich_toolbar::format_unavailable(&shell, &doc, id).is_none()
+                                    })
+                                {
+                                    shell.format_action(&doc, action);
+                                }
+                            })
                     })
                     .collect();
                 shell.zen_exit.reset();
@@ -4405,7 +4607,31 @@ fn groups(s: Rc<Shell>) -> AnyElement {
         dynamic(move || {
             primary.primary().map(|doc| {
                 let content = if let Some(large) = &doc.large {
-                    large_file::viewer(primary.clone(), doc.clone(), large.clone()).into_element()
+                    let path_shell = primary.clone();
+                    let path_doc = doc.clone();
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(when(
+                            {
+                                let shell = path_shell.clone();
+                                move || !zen.get() && !shell.is_bookshelf()
+                            },
+                            move || {
+                                view().px(px(10.0)).flex_shrink_0().child(
+                                    breadcrumbs::render_document(
+                                        path_shell.clone(),
+                                        path_doc.clone(),
+                                    ),
+                                )
+                            },
+                        ))
+                        .child(large_file::viewer(
+                            primary.clone(),
+                            doc.clone(),
+                            large.clone(),
+                        ))
+                        .into_element()
                 } else {
                     editor(primary.clone(), doc, false).into_element()
                 };
@@ -4445,6 +4671,8 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
         StartupMode::TabTransfer(token) => tab_handoff::receive(&shell, token),
         _ => {}
     }
+    #[cfg(not(test))]
+    shell.watch_open_file_locations();
     provide_context(crate::origami::VisualPreferences::watch(
         shell.draft_dialog_host,
     ));
@@ -4602,8 +4830,72 @@ fn bookshelf_controls(shell: Rc<Shell>) -> impl IntoElement {
         .flex_row()
         .flex_shrink_0()
         .window_drag(false)
+        .child(open_files_popup(shell.clone()))
         .child(workbench_chrome::split_control(shell.clone()))
         .child(workbench_layout_button(shell))
+}
+
+fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
+    nsh_base::menu()
+        .focus_first_on_programmatic_open(true)
+        .align(Align::End)
+        .offset(px(5.0))
+        .popup_class("w-[224px] rounded-xl")
+        .popup_decoration(|_| local_glass_surface(px(12.0)))
+        .trigger(
+            view()
+                .w(px(28.0))
+                .h(px(30.0))
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .app_class(CONTROL_STATES)
+                .label("打开的文件")
+                .child(shell_glyph(FILES_ICON, 16.0)),
+        )
+        .child(dynamic(move || {
+            let documents = shell.docs.get();
+            let mut entries: Vec<_> = documents
+                .into_iter()
+                .map(|doc| {
+                    let focus = shell.clone();
+                    let id = doc.id;
+                    let title = save_status::tab_accessibility_label(&shell, &doc);
+                    nsh_base::menu_item()
+                        .accessibility_label(title)
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(7.0))
+                        .rounded(px(6.0))
+                        .app_class(CONTROL_STATES)
+                        .child(
+                            text(doc.name())
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Middle),
+                        )
+                        .on_select(move |_: &()| {
+                            focus.focus_open_document(id);
+                        })
+                        .into_element()
+                })
+                .collect();
+            if shell.settings_tab.get() != SettingsTab::Closed {
+                let settings = shell.clone();
+                entries.push(
+                    nsh_base::menu_item()
+                        .w_full()
+                        .h(px(30.0))
+                        .px(px(7.0))
+                        .app_class(CONTROL_STATES)
+                        .child(text("设置"))
+                        .on_select(move |_: &()| settings.show_settings())
+                        .into_element(),
+                );
+            }
+            scroll()
+                .max_h(px(142.0))
+                .child(view().p(px(4.0)).children(entries))
+        }))
 }
 
 fn title_icon(preferences: Rc<settings::Settings>) -> impl IntoElement {
@@ -6745,7 +7037,10 @@ mod tests {
         let mut core =
             nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(335.0), px(240.0)));
         core.mount_root(&nsh_core::element::Root::new::<EditorCleanupFixture>(|| ()));
-        core.run_component_tasks();
+        for _ in 0..4 {
+            core.run_component_tasks();
+            let _ = core.commit();
+        }
         assert!(EDITOR_CLEANUP_CHECKED.get());
     }
 

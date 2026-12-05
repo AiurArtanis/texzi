@@ -534,7 +534,13 @@ mod tests {
 
     #[test]
     fn writing_layouts_keep_the_active_split_and_preserve_source() {
-        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        let size = Size::new(px(800.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::Windows,
+            window: size,
+            ..Default::default()
+        });
         core.mount_root(&Root::new::<WritingModesFixture>(|| ()));
         let labels: std::collections::HashMap<_, _> = (0..8)
             .filter_map(|_| core.commit())
@@ -551,6 +557,8 @@ mod tests {
         let original = labels["writing original library"];
         core.set_states(original, FOCUSED);
         core.component_event(original, EventKind::Focus, &EventPayload::None);
+        // Core publishes focus-within observers on the native commit.
+        let _ = core.commit();
         core.run_component_tasks();
         let button = labels["writing mode test"];
         assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
