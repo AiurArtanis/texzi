@@ -5278,7 +5278,13 @@ fn bookshelf_tabs(shell: Rc<Shell>) -> impl IntoElement {
                 .element_ref(&shell.tab_drag.strip)
                 .max_h(px(180.0))
                 .min_h(px(0.0))
-                .child(view().gap(px(3.0)).child(workbench_tabs(shell, true))),
+                .child(
+                    view()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .gap(px(3.0))
+                        .child(workbench_tabs(shell, true)),
+                ),
         )
 }
 

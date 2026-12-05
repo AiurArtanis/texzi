@@ -80,11 +80,13 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 metric("tab")
             })
         })
-        .w(move || {
-            px(if width.compact_menu() {
-                220.0
-            } else {
-                1.7 * metric("tabLimit")
+        .when(!shelf, |pair| {
+            pair.w(move || {
+                px(if width.compact_menu() {
+                    220.0
+                } else {
+                    1.7 * metric("tabLimit")
+                })
             })
         })
         .flex_shrink_0()
@@ -92,6 +94,8 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
         .items_center()
         .when(shelf, |pair| {
             pair.w_full()
+                .min_w(px(0.0))
+                .max_w(relative(1.0))
                 .focusable(true)
                 .role(AccessibilityRole::Group)
                 .label(OPEN_PAIR)
@@ -186,6 +190,7 @@ fn side(
             .unwrap_or_else(|| format!("未命名-{id}"))
     })
     .min_w(px(0.0))
+    .when(shelf, |label| label.whitespace_nowrap())
     .text_size(px(font_size("label")))
     .number_of_lines(1)
     .text_overflow(EllipsizeMode::Tail);
@@ -306,6 +311,8 @@ mod tests {
     const OTHER: &str = "测试独立文档";
     const SETTINGS: &str = "测试依次进入设置";
     const NEXT: &str = "测试轮换到下一纸面";
+    const LONG_STEM: &str = "有一段需要截断但可访问名称仍完整保留的编辑资料";
+    const SHORT_STEM: &str = "右半";
 
     #[derive(Clone, Copy)]
     struct ShownTabs {
@@ -322,6 +329,44 @@ mod tests {
         static SHELF_DOWN: Cell<bool> = const { Cell::new(false) };
         static SHELF_ACTIVE: Cell<Option<u64>> = const { Cell::new(None) };
         static SHELF_IDS: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+        static SHELF_STRIP: Cell<Option<NodeId>> = const { Cell::new(None) };
+        static SHELF_STEMS: RefCell<BTreeMap<&'static str, NodeId>> = RefCell::default();
+    }
+
+    #[component]
+    fn ShelfPairGeometryFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+        let [first, second] = [LONG_STEM, SHORT_STEM].map(|stem| {
+            shell.add_with_mode(
+                NativeView::fixture("unchanged"),
+                Some(Path::new(r"C:\fixture").join(format!("{stem}.md"))),
+                Some(false),
+            )
+        });
+        shell.activate_primary(first.id);
+        let edge = if SHELF_DOWN.get() {
+            tab_drag::Edge::Bottom
+        } else {
+            tab_drag::Edge::Right
+        };
+        shell.request_tab_split(tab_actions::Target::Document(second.id), edge);
+
+        let strip = shell.tab_drag.strip;
+        watch_scroll(move || strip.node(), move |_| SHELF_STRIP.set(strip.node()));
+        let responsive = shell.clone();
+        let inline = shell.clone();
+        view().relative().size_full().child(
+            when(
+                move || !window_metrics::sidebar_is_drawer(responsive.content_width()),
+                move || file_sidebar(inline.clone(), false),
+            )
+            .otherwise(move || file_sidebar(shell.clone(), true)),
+        )
     }
 
     #[component]
@@ -449,7 +494,19 @@ mod tests {
                             labels.retain(|_, node| *node != id);
                             labels.insert(label.to_string(), id);
                         }
-                        MountItem::Delete { id } => labels.retain(|_, node| *node != id),
+                        MountItem::Text { id, text, .. } => {
+                            if let Some(stem) = [LONG_STEM, SHORT_STEM]
+                                .into_iter()
+                                .find(|stem| text.text.as_str() == *stem)
+                            {
+                                SHELF_STEMS.with(|names| names.borrow_mut().insert(stem, id));
+                            }
+                        }
+                        MountItem::Delete { id } => {
+                            labels.retain(|_, node| *node != id);
+                            SHELF_STEMS
+                                .with(|names| names.borrow_mut().retain(|_, node| *node != id));
+                        }
                         _ => {}
                     }
                 }
@@ -526,6 +583,98 @@ mod tests {
             press(NEXT, Some(second));
             press(SETTINGS, None);
             press(OPEN_PAIR, Some(second));
+        }
+    }
+
+    #[test]
+    fn bookshelf_pair_and_its_controls_stay_inside_the_live_sidebar_scroll_slot() {
+        fn contains(container: nsh_core::Measurement, item: nsh_core::Measurement) -> bool {
+            let tolerance = px(1.0);
+            item.frame.size.width.0 > 0.0
+                && item.frame.size.height.0 > 0.0
+                && item.page.x >= container.page.x - tolerance
+                && item.page.y >= container.page.y - tolerance
+                && item.page.x + item.frame.size.width
+                    <= container.page.x + container.frame.size.width + tolerance
+                && item.page.y + item.frame.size.height
+                    <= container.page.y + container.frame.size.height + tolerance
+        }
+
+        for down in [false, true] {
+            SHELF_DOWN.set(down);
+            SHELF_STRIP.set(None);
+            SHELF_STEMS.with(|names| names.borrow_mut().clear());
+            let size = Size::new(px(960.0), px(640.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(nsh_core::element::Environment {
+                os: Os::Windows,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<ShelfPairGeometryFixture>(|| ()));
+            let mut labels = BTreeMap::new();
+            let mut widths = Vec::new();
+            for (width, height) in [
+                (960.0, 640.0),
+                (601.0, 640.0),
+                (335.0, 240.0),
+                (960.0, 640.0),
+            ] {
+                core.set_viewport(Size::new(px(width), px(height)));
+                settle(&mut core, &mut labels);
+                let slot = core
+                    .measure(SHELF_STRIP.get().expect("mounted sidebar list"))
+                    .unwrap();
+                let pair = core.measure(labels[OPEN_PAIR]).unwrap();
+                assert!(
+                    contains(slot, pair),
+                    "axis={down} client={width} slot={slot:?} pair={pair:?}"
+                );
+                assert!((slot.frame.size.width.0 - pair.frame.size.width.0).abs() <= 1.0);
+                widths.push(slot.frame.size.width.0);
+
+                let mut halves = [pair; 2];
+                for (i, stem) in [LONG_STEM, SHORT_STEM].into_iter().enumerate() {
+                    let group = format!("编辑组 {}：", i + 1);
+                    let label = labels
+                        .iter()
+                        .find(|(label, _)| label.starts_with(&group) && label.contains(stem))
+                        .map(|(_, id)| *id)
+                        .expect("both independently named halves remain mounted");
+                    let button = core.measure(label).unwrap();
+                    let text = core
+                        .measure(SHELF_STEMS.with(|names| names.borrow()[stem]))
+                        .unwrap();
+                    assert!(
+                        contains(pair, button),
+                        "axis={down} client={width} button={button:?}"
+                    );
+                    assert!(
+                        contains(button, text),
+                        "axis={down} client={width} stem={stem:?}"
+                    );
+                    halves[i] = button;
+                }
+                if down {
+                    assert!(
+                        halves[0].page.y + halves[0].frame.size.height
+                            <= halves[1].page.y + px(1.0)
+                    );
+                } else {
+                    assert!(
+                        halves[0].page.x + halves[0].frame.size.width <= halves[1].page.x + px(1.0)
+                    );
+                }
+                for close in ["关闭编辑组 1 的标签", "关闭编辑组 2"] {
+                    let button = core.measure(labels[close]).unwrap();
+                    assert!(
+                        contains(pair, button),
+                        "axis={down} client={width} close={close}"
+                    );
+                }
+            }
+            assert!(widths[0] > widths[1] + 20.0);
+            assert!((widths[0] - widths[3]).abs() <= 1.0);
         }
     }
 
