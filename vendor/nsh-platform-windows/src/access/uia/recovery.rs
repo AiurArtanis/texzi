@@ -307,12 +307,20 @@ mod tests {
             window: ROOT_ID,
         }
         .into();
-        let path = r"C:\Synthetic test\Workspace";
-        let mut reply = show_recycle_for_access_test(&surface, path);
+        let folder = "语法样例 Workspace";
+        let path = r"C:\Synthetic test\语法样例 Workspace";
+        let mut reply = show_recycle_for_access_test(&surface, folder, path);
         let pane = child(&root, NavigateDirection_FirstChild);
-        assert_eq!(name(&pane), "Recycle workspace?");
+        assert_eq!(name(&pane), "将文件夹移入回收站？");
         let description = property(&pane.cast().unwrap(), UIA_FullDescriptionPropertyId);
-        assert_eq!(description.lines().next(), Some(path));
+        assert_eq!(
+            description.lines().collect::<Vec<_>>(),
+            [
+                folder,
+                path,
+                "此操作会同时关闭当前工作区。你可从系统回收站恢复此文件夹及其内容。",
+            ]
+        );
         let cancel = child(&pane, NavigateDirection_FirstChild);
         let recycle = child(&cancel, NavigateDirection_NextSibling);
         assert_eq!(name(&cancel), "Cancel");
@@ -320,7 +328,10 @@ mod tests {
             property(&recycle.cast().unwrap(), UIA_AutomationIdPropertyId),
             "texzi.workspace.recycle.confirm"
         );
-        assert_eq!(recovery_accessibility(&surface, ROOT_ID).unwrap().focus(), Some(0));
+        assert_eq!(
+            recovery_accessibility(&surface, ROOT_ID).unwrap().focus(),
+            Some(0)
+        );
         // SAFETY: this is the test surface's actual in-process UIA provider.
         unsafe { cancel.cast::<IInvokeProvider>().unwrap().Invoke() }.unwrap();
         surface.ui_thread().dispatch_pending_calls();

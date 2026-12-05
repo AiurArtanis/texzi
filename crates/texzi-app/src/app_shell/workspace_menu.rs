@@ -451,11 +451,15 @@ fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
         return;
     };
     let directory = display_path(&root);
+    let name = root.file_name().map_or_else(
+        || directory.clone(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let current = shell.clone();
     await_shell_modal(
         &shell.owner,
         shell.modal.clone(),
-        || workspace_recycle_choice(&shell.draft_dialog_host, directory),
+        || workspace_recycle_choice(&shell.draft_dialog_host, name, directory),
         move |answer| {
             if let Err(error) = &answer {
                 current.notice.set(format!("无法打开回收站确认：{error}"));
@@ -517,24 +521,25 @@ fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
 
 fn workspace_recycle_choice(
     host: &ElementRef,
+    name: String,
     directory: String,
 ) -> impl Future<Output = Result<bool, String>> + use<> {
     let options = nsh_base::alert_dialog()
-        .title("删除文件夹？")
-        .description("此文件夹及其内容将移入系统回收站。")
+        .title("将文件夹移入回收站？")
+        .description("此操作会同时关闭当前工作区。你可从系统回收站恢复此文件夹及其内容。")
         .cancel("continue", "取消")
         .destructive("recycle", "移入回收站")
         .close_on_escape(true)
         .close_on_backdrop_press(true);
     #[cfg(not(test))]
     {
-        nsh_platform_windows::show_workspace_recycle_confirmation(host, options, directory)
+        nsh_platform_windows::show_workspace_recycle_confirmation(host, options, name, directory)
     }
     #[cfg(test)]
     {
         let _ = host;
         let description = format!(
-            "{directory}\n{}",
+            "{name}\n{directory}\n{}",
             options.description.as_deref().unwrap_or_default()
         );
         let answer = options.description(description).show();
@@ -573,7 +578,7 @@ mod tests {
                 .unwrap()
                 .as_nanos(),
         );
-        let folder = std::env::temp_dir().join(name);
+        let folder = std::env::temp_dir().join(&name);
         fs::create_dir(&folder).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
@@ -657,8 +662,15 @@ mod tests {
         ));
         let (_, _, request) = settle(&mut core);
         let request = request.expect("workbench confirmation after invoking its menu item");
-        assert_eq!(request.title.as_deref(), Some("删除文件夹？"));
-        assert!(request.message.unwrap().contains(&expected_folder));
+        assert_eq!(request.title.as_deref(), Some("将文件夹移入回收站？"));
+        assert_eq!(
+            request.message.unwrap().lines().collect::<Vec<_>>(),
+            [
+                name.as_str(),
+                expected_folder.as_str(),
+                "此操作会同时关闭当前工作区。你可从系统回收站恢复此文件夹及其内容。",
+            ]
+        );
         assert_eq!(request.buttons[0].style, DialogButtonStyle::Cancel);
         assert_eq!(request.buttons[0].text, "取消");
         assert_eq!(request.buttons[1].style, DialogButtonStyle::Destructive);
