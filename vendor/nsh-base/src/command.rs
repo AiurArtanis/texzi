@@ -620,6 +620,10 @@ struct Palette {
     visible: Stored<Option<(usize, usize)>>,
     /// A row to reveal once the list says what is in view.
     reveal: Stored<Option<usize>>,
+    /// The latest compact search is waiting to place its first result.
+    first_pending: Stored<bool>,
+    /// The scroll view has reported a usable layout.
+    viewport_ready: Stored<bool>,
     /// The list, which scrolls its scroll view to a row.
     list: ElementRef,
     /// Where the pointer last was over the rows.
@@ -686,6 +690,7 @@ impl Palette {
             .shown
             .with_untracked(|shown| shown.step(self.highlight.get_untracked(), by));
         if next.is_some() {
+            self.first_pending.replace(false);
             self.set_highlight(next, Via::Keyboard);
         }
     }
@@ -705,13 +710,14 @@ impl Palette {
                 .filter(|&i| self.shown.with_untracked(|s| s.is_enabled(i)))
         };
         let next = kept.or_else(|| self.shown.with_untracked(|s| s.step(None, Move::First)));
-        if reset && !initial && self.prefer_full_result_rows.get_untracked() {
-            self.reveal.replace(None);
+        if self.prefer_full_result_rows.get_untracked() && (reset || self.first_pending.get()) {
+            if reset {
+                self.reveal.replace(None);
+                self.first_pending.replace(true);
+            }
             self.set_highlight(next, Via::Pointer);
-            if let Some(item) = next {
-                if let Some(row) = self.shown.with_untracked(|s| s.row_of(item)) {
-                    self.scroll_to_start(row);
-                }
+            self.place_first();
+            if !initial && let Some(item) = next {
                 self.tell_screen_reader(item);
             }
             return;
@@ -747,6 +753,32 @@ impl Palette {
         }
     }
 
+    fn layout(self, bounds: &Bounds<Points>) {
+        self.viewport_ready.replace(bounds.size.height.0 > 0.0);
+        self.place_first();
+    }
+
+    fn place_first(self) {
+        if !self.first_pending.get() || !self.viewport_ready.get() || self.list.node().is_none() {
+            return;
+        }
+        if !self.prefer_full_result_rows.get_untracked() {
+            self.first_pending.replace(false);
+            return;
+        }
+        // The current search owns the pending placement. Resolve the row
+        // here because a query, scope or item update can rebuild the list
+        // before its first layout or without submitting a wholly visible row.
+        if let Some(row) = self
+            .highlight
+            .get_untracked()
+            .and_then(|item| self.shown.with_untracked(|shown| shown.row_of(item)))
+        {
+            self.first_pending.replace(false);
+            self.scroll_to_start(row);
+        }
+    }
+
     fn scroll_to_start(self, row: usize) {
         self.list
             .scroll_to_index(row as u32, Percentage(0.0), px(0.0), false);
@@ -775,6 +807,7 @@ impl Palette {
     /// The rows wholly in view changed.
     fn viewable(self, items: &ViewableItems) {
         self.visible.replace(items.viewable);
+        self.place_first();
         if let Some(visible) = items.viewable
             && let Some(row) = self.reveal.replace(None)
         {
@@ -816,6 +849,7 @@ impl Palette {
             .items
             .with_untracked(|items| items.get(item).is_some_and(|i| !i.disabled));
         if enabled && self.highlight.get_untracked() != Some(item) {
+            self.first_pending.replace(false);
             self.set_highlight(Some(item), Via::Pointer);
         }
     }
@@ -942,6 +976,8 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         highlighted: stored(None),
         visible: stored(None),
         reveal: stored(None),
+        first_pending: stored(false),
+        viewport_ready: stored(false),
         list: element_ref(),
         pointer: stored(None),
         typeahead: stored(Typeahead::default()),
@@ -1207,24 +1243,12 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         item_visible_threshold: Some(IN_VIEW),
         ..Viewability::default()
     })
-    .on_viewable_items_change(move |v: &ViewableItems| palette.viewable(v));
-    let first_compact_row = if props.prefer_full_result_rows.get_untracked() {
-        shown.with_untracked(|shown| {
-            shown
-                .step(None, Move::First)
-                .and_then(|item| shown.row_of(item))
-        })
-    } else {
-        None
-    };
-    let rows = match first_compact_row {
-        Some(row) => rows.initial_scroll_index(row),
-        None => rows,
-    }
+    .on_viewable_items_change(move |v: &ViewableItems| palette.viewable(v))
     .element_ref(&palette.list);
     let list = scroll()
         .role(AccessibilityRole::Listbox)
         .element_ref(&palette.listbox)
+        .on_layout(move |bounds: &Bounds<Points>| palette.layout(bounds))
         .optional_label(props.accessibility_label)
         .accessibility_state(move || AccessibilityState {
             busy: props.loading.get(),

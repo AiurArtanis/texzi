@@ -4,7 +4,7 @@ use crate::editor_owner::NativeView;
 use nsh_core::{
     AccessibilityRole, ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId,
     Op, PayloadValue, ROOT_ID, Size,
-    element::{Environment, Root, RustCall, RustOp, ToJs},
+    element::{Environment, JsEvent, Root, RustCall, RustOp, ToJs},
     keymap::{KeyMatch, Keymap, Keystroke},
     platform::Os,
     prelude::*,
@@ -223,9 +223,11 @@ impl Harness {
                             id,
                             command: Command::ScrollTo { x, y, .. },
                         } if self.list == Some(id) => {
-                            let offset = Point::new(x, y);
-                            self.core.set_scroll_offset(id, offset, u32::MAX);
-                            self.list_scroll = Some(offset);
+                            self.report_scroll(id, Point::new(x, y));
+                        }
+                        MountItem::ScrollBy { id, dx, dy } if self.list == Some(id) => {
+                            let offset = self.list_scroll.unwrap_or(Point::new(px(0.0), px(0.0)));
+                            self.report_scroll(id, Point::new(offset.x + dx, offset.y + dy));
                         }
                         MountItem::Text { id, text, .. } => {
                             if text.visible_text() == "Ctrl+S" {
@@ -258,7 +260,30 @@ impl Harness {
                     }
                 }
             }
+            let mut events = Vec::new();
+            self.core.take_events(&mut events);
+            for event in events {
+                match event {
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        self.core.component_layout(host, id, &listener, frame);
+                    }
+                    JsEvent::Event(id, kind @ EventKind::ViewableItemsChange, payload) => {
+                        self.core.component_event(id, kind, &payload);
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
+
+    fn report_scroll(&mut self, id: NodeId, offset: Point<Points>) {
+        self.core.set_scroll_offset(id, offset, u32::MAX);
+        self.list_scroll = Some(offset);
     }
 
     fn input_event(&mut self, kind: EventKind, payload: EventPayload) {
@@ -482,13 +507,15 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
     let initial_viewport = harness.core.measure(list).unwrap();
     let first = harness.core.measure(harness.options["新建文本"]).unwrap();
     let bottom = |m: &nsh_core::Measurement| m.page.y.0 + m.frame.size.height.0;
-    assert!(first.page.y.0 >= initial_viewport.page.y.0 - 0.5);
-    assert!(bottom(&first) <= bottom(&initial_viewport) + 0.5);
+    assert!(
+        first.page.y.0 >= initial_viewport.page.y.0 - 0.5
+            && bottom(&first) <= bottom(&initial_viewport) + 0.5,
+        "opened at 335×240: first row {first:?}, result viewport {initial_viewport:?},          scroll {:?}",
+        harness.list_scroll
+    );
     harness.with_shell(|shell| shell.quick_notice.set("扫描结束 · 1 个候选".into()));
     let field = harness.input;
-    harness
-        .core
-        .set_scroll_offset(list, Point::new(px(0.0), px(80.0)), u32::MAX);
+    harness.report_scroll(list, Point::new(px(0.0), px(80.0)));
     harness.settle();
 
     for query in [">", ">texzi.file.", ">texzi.file.save"] {
@@ -511,7 +538,11 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
         m.page.y.0 >= viewport.page.y.0 - 0.5 && bottom(m) <= bottom(&viewport) + 0.5
     };
     assert_eq!(row.frame.size.height.0, 38.0);
-    assert!(visible(&row), "Save row {row:?} clipped by {viewport:?}");
+    assert!(
+        visible(&row),
+        "filtered Save row {row:?}, result viewport {viewport:?}, scroll {:?}",
+        harness.list_scroll
+    );
     assert!(
         harness.save_caps.iter().any(|id| {
             harness.core.measure(*id).is_some_and(|cap| {
@@ -526,14 +557,22 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
     );
 
     let offset = harness.list_scroll.expect("first result scroll").y.0;
-    harness
-        .core
-        .set_scroll_offset(list, Point::new(px(0.0), px(offset + 28.0)), u32::MAX);
+    harness.report_scroll(list, Point::new(px(0.0), px(offset + 28.0)));
     harness.settle();
-    assert!(save(&harness).page.y.0 < viewport.page.y.0 - 0.5);
+    harness.query(">texzi.file.save");
+    let manually_scrolled = save(&harness);
+    assert!(
+        manually_scrolled.page.y.0 < viewport.page.y.0 - 0.5,
+        "same query unexpectedly moved {manually_scrolled:?} within {viewport:?}"
+    );
     assert!(harness.press("down").consumed());
     assert!(harness.press("up").consumed());
-    assert!(visible(&save(&harness)));
+    let by_keyboard = save(&harness);
+    assert!(
+        visible(&by_keyboard),
+        "keyboard-revealed Save row {by_keyboard:?}, result viewport {viewport:?}, scroll {:?}",
+        harness.list_scroll
+    );
 }
 
 #[test]
