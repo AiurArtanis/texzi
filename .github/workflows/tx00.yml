@@ -30,7 +30,7 @@ jobs:
           path: logging-test-evidence/*
           if-no-files-found: error
   release:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.oracle_only }}
+    if: ${{ github.ref != 'refs/heads/experiment/quiet-markdown-input' && (github.event_name != 'workflow_dispatch' || !inputs.oracle_only) }}
     needs: logging-contract
     runs-on: windows-2022
     steps:

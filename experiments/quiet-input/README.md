@@ -1,5 +1,7 @@
 # Quiet Markdown input experiment
 
+**Archived branch.** Use [Texzi main](https://github.com/AiurArtanis/texzi/tree/main) for maintained builds and Quiet Markdown editing. The final standalone experiment is [v0.5.0-exp](https://github.com/AiurArtanis/texzi/releases/tag/v0.5.0-exp) at [d30c1d0](https://github.com/AiurArtanis/texzi/commit/d30c1d0eb4489ec22e92724aa45df34f74538471). The cases and commands below document the historical comparison.
+
 The [v0.4.3 comparison and v0.5.0 integration boundaries](v050-sync.md) cover heading limits and literal closing fences inside code.
 
 The shared cases in [cases.json](cases.json) exercise opening Markdown, placing a caret or selection, editing, saving, reopening and undoing. The two runners use the same source bytes in both LF and CRLF. The `|` and `‹…›` characters in the case definitions mark caret and selection positions. They are removed before creating the files.
@@ -30,6 +32,6 @@ python experiments/quiet-input/run_quiet_oracle.py <quiet-checkout> <new-externa
 
 The runner copies the pinned core and its required embedded guides and verifies the resolved dependency identities against upstream Cargo.lock. It constructs a Core for each input and uses the editor's shortcut, paste and history APIs. It passes the latest disk contents to the writer's `original` option at every save. `oracle.ndjson` contains the initial node kind, the actual edited file, the first Undo file and whether all Undo steps returned to the original. The committed-character case represents the final text only. The upstream GPUI host and the installed input method are outside this runner.
 
-## Replaying after a stable patch
+## Replaying a historical comparison
 
-Record the accepted stable commit and the current experiment commit. Bring the stable changes into this experiment branch, then run both suites on identical case definitions. Preserve separate results for the historical Texzi issue baseline `1cfe74e`, the v0.4.1 experiment start `8591acd`, and the new candidate. If the expected behavior changes, record the specific caret, raw bytes and Undo stage that changed before updating a fixture. A future migration decision also needs independent Windows keyboard and installed-IME evidence.
+Record the exact stable and experiment commits, then run both suites on identical case definitions. Preserve separate results for the historical Texzi issue baseline `1cfe74e`, the v0.4.1 experiment start `8591acd`, and the replay. Record the specific caret, raw bytes and Undo stage for any behavior difference. The original migration gate also covered independent Windows keyboard and installed-IME evidence.
