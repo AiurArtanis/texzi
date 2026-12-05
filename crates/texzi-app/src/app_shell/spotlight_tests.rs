@@ -96,6 +96,7 @@ struct Harness {
     scope_buttons: HashMap<String, NodeId>,
     results: Option<(NodeId, u32)>,
     list: Option<NodeId>,
+    list_layout: Option<Bounds<Points>>,
     options: HashMap<String, NodeId>,
     save_caps: std::collections::HashSet<NodeId>,
     list_scroll: Option<Point<Points>>,
@@ -131,6 +132,7 @@ impl Harness {
             scope_buttons: HashMap::new(),
             results: None,
             list: None,
+            list_layout: None,
             options: HashMap::new(),
             save_caps: Default::default(),
             list_scroll: None,
@@ -251,6 +253,7 @@ impl Harness {
                         MountItem::Delete { id } => {
                             if self.list == Some(id) {
                                 self.list = None;
+                                self.list_layout = None;
                                 self.list_scroll = None;
                             }
                             self.options.retain(|_, node| *node != id);
@@ -271,6 +274,16 @@ impl Harness {
                         frame,
                     } => {
                         self.core.component_layout(host, id, &listener, frame);
+                    }
+                    JsEvent::Event(id, EventKind::Layout, EventPayload::Layout(frame))
+                        if self.list == Some(id) =>
+                    {
+                        assert!(self.core.component_event(
+                            id,
+                            EventKind::Layout,
+                            &EventPayload::Layout(frame),
+                        ));
+                        self.list_layout = Some(frame);
                     }
                     JsEvent::Event(id, kind @ EventKind::ViewableItemsChange, payload) => {
                         self.core.component_event(id, kind, &payload);
@@ -505,12 +518,18 @@ fn spotlight_short_filtered_save_keeps_the_first_row_and_shortcut_visible() {
     let mut harness = Harness::new_at(Size::new(px(335.0), px(240.0)));
     let list = harness.list.expect("Spotlight list");
     let initial_viewport = harness.core.measure(list).unwrap();
+    assert_eq!(
+        harness.list_layout.map(|rect| rect.size),
+        Some(initial_viewport.frame.size),
+        "the real Listbox reported its client geometry to Command"
+    );
     let first = harness.core.measure(harness.options["新建文本"]).unwrap();
     let bottom = |m: &nsh_core::Measurement| m.page.y.0 + m.frame.size.height.0;
     assert!(
         first.page.y.0 >= initial_viewport.page.y.0 - 0.5
             && bottom(&first) <= bottom(&initial_viewport) + 0.5,
-        "opened at 335×240: first row {first:?}, result viewport {initial_viewport:?},          scroll {:?}",
+        "opened at 335×240: first row {first:?}, result viewport {initial_viewport:?}, layout {:?}, scroll {:?}",
+        harness.list_layout,
         harness.list_scroll
     );
     harness.with_shell(|shell| shell.quick_notice.set("扫描结束 · 1 个候选".into()));
