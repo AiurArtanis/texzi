@@ -1,8 +1,10 @@
 //! The sidebar searches either one folder on disk or the active editor pane.
+mod replace;
 #[cfg(test)]
 mod tests;
 mod view;
 use super::*;
+pub(super) use replace::Controller as ReplaceController;
 use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
 use texzi_search::{
@@ -10,6 +12,16 @@ use texzi_search::{
     pcre::{Budget, RegexQuery, RegexSubject, SearchWindow},
 };
 pub(super) use view::panel;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchScope {
+    CurrentFile,
+    Folder,
+}
+
+pub(super) fn folder_scope(shell: &Shell) -> bool {
+    shell.search_scope.get() == SearchScope::Folder && shell.root.with(Option::is_some)
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Flags {
@@ -41,16 +53,17 @@ impl Flags {
 }
 
 pub(super) fn install(s: &Rc<Shell>) {
+    s.folder_replace.install(s);
     let weak = Rc::downgrade(s);
     effect(move || {
         let Some(s) = weak.upgrade() else { return };
         let panel = s.panel.get();
-        let root = s.root.get();
+        let folder = folder_scope(&s);
         let query = s.search_query.get();
         let _flags = s.search_flags.get();
         let composing = s.search_composing.get();
         untracked(|| {
-            if panel == "folder" && root.is_some() && !composing && !query.is_empty() {
+            if panel == "folder" && folder && !composing && !query.is_empty() {
                 if !folder_current(&s) {
                     run_folder(&s, true);
                 }
@@ -82,6 +95,7 @@ pub(super) fn folder_current(s: &Shell) -> bool {
     s.search_origin.with(|origin| {
         origin.as_ref().is_some_and(|(root, q, opts)| {
             s.panel.get() == "folder"
+                && folder_scope(s)
                 && s.root.with(|r| r.as_ref() == Some(root))
                 && s.search_query.with(|v| v == q)
                 && s.search_flags.get() == *opts
@@ -91,6 +105,9 @@ pub(super) fn folder_current(s: &Shell) -> bool {
 }
 
 pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
+    if !folder_scope(s) {
+        return;
+    }
     let Some(root) = s.root.get() else { return };
     let query = s.search_query.get();
     let flags = s.search_flags.get();
@@ -148,6 +165,7 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
 pub(super) struct FileStamp {
     length: usize,
     digest: [u8; 32],
+    raw_digest: Option<[u8; 32]>,
 }
 
 impl FileStamp {
@@ -159,11 +177,24 @@ impl FileStamp {
         Self {
             length: rope.len_bytes(),
             digest: hash.finalize().into(),
+            raw_digest: None,
         }
     }
 
+    fn include_original(mut self, bytes: &[u8]) -> Self {
+        self.raw_digest = Some(Sha256::digest(bytes).into());
+        self
+    }
+
     pub(super) fn matches(&self, rope: &Rope) -> bool {
-        rope.len_bytes() == self.length && *self == Self::new(rope)
+        rope.len_bytes() == self.length && self.digest == Self::new(rope).digest
+    }
+
+    fn matches_original(&self, original: &Self) -> bool {
+        self.length == original.length
+            && self.digest == original.digest
+            && self.raw_digest.is_some()
+            && self.raw_digest == original.raw_digest
     }
 }
 
@@ -300,6 +331,83 @@ impl Matcher {
     }
 }
 
+#[derive(Default)]
+pub(super) struct SearchReport {
+    failure: Option<String>,
+    pub(super) hits: Vec<SearchHit>,
+    pub(super) scanned: usize,
+    skipped: usize,
+    unsupported: usize,
+    large: usize,
+    ignored: usize,
+    limited: bool,
+    pub(super) cancelled: bool,
+    errors: Vec<String>,
+}
+
+impl SearchReport {
+    fn skip(&mut self, path: &Path, error: std::io::Error) {
+        self.skipped += 1;
+        if self.errors.len() < 20 {
+            self.errors.push(format!("{}：{error}", path.display()));
+        }
+    }
+
+    pub(super) fn status(&self) -> SearchStatus {
+        let completion = if self.cancelled {
+            "已取消"
+        } else {
+            "搜索完成"
+        };
+        let mut summary = self
+            .failure
+            .clone()
+            .unwrap_or_else(|| format!("{completion} · 命中 {} 处", self.hits.len()));
+        if self.limited {
+            summary.push_str(" · 结果不完整");
+        }
+        let counts = format!(
+            "已读 {} 个 UTF-8 文本 · 跳过 {} 项",
+            self.scanned, self.skipped
+        );
+        let budget = format!(
+            "上限 {FOLDER_SEARCH_ENTRIES} 项 · {FOLDER_SEARCH_HITS} 处 · {} MiB/文件",
+            FOLDER_SEARCH_BYTES / (1024 * 1024)
+        );
+        let mut detail = format!(
+            "二进制或非 UTF-8 {} · 超限 {} · 忽略 {}",
+            self.unsupported, self.large, self.ignored
+        );
+        let other = self
+            .skipped
+            .saturating_sub(self.unsupported + self.large + self.ignored);
+        if other > 0 {
+            detail.push_str(&format!(" · 链接或不可读 {other}"));
+        }
+        if !self.errors.is_empty() {
+            detail.push('\n');
+            detail.push_str(&self.errors.join("\n"));
+        }
+        SearchStatus {
+            summary,
+            counts,
+            budget,
+            detail,
+        }
+    }
+}
+
+fn ignored(path: &Path, root: &Path) -> bool {
+    path.strip_prefix(root)
+        .ok()
+        .and_then(|relative| relative.components().next())
+        .is_some_and(|segment| {
+            [".git", "node_modules", "target"]
+                .iter()
+                .any(|name| segment.as_os_str().eq_ignore_ascii_case(name))
+        })
+}
+
 pub(super) fn scan_folder(
     root: PathBuf,
     query: String,
@@ -334,7 +442,7 @@ pub(super) fn scan_folder(
             }
         }
     };
-    let mut pending = vec![root];
+    let mut pending = vec![root.clone()];
     let mut seen = 0;
     while let Some(path) = pending.pop() {
         if cancelled() {
@@ -346,6 +454,11 @@ pub(super) fn scan_folder(
             break;
         }
         seen += 1;
+        if ignored(&path, &root) {
+            result.skipped += 1;
+            result.ignored += 1;
+            continue;
+        }
         let meta = match std::fs::symlink_metadata(&path) {
             Ok(v) => v,
             Err(error) => {
@@ -383,8 +496,13 @@ pub(super) fn scan_folder(
             }
             continue;
         }
-        if !meta.is_file() || meta.len() > FOLDER_SEARCH_BYTES as u64 {
+        if !meta.is_file() {
             result.skipped += 1;
+            continue;
+        }
+        if meta.len() > FOLDER_SEARCH_BYTES as u64 {
+            result.skipped += 1;
+            result.large += 1;
             continue;
         }
         let mut bytes = Vec::new();
@@ -395,12 +513,19 @@ pub(super) fn scan_folder(
             result.skip(&path, error);
             continue;
         }
-        if bytes.len() > FOLDER_SEARCH_BYTES || bytes.contains(&0) {
+        if bytes.len() > FOLDER_SEARCH_BYTES {
             result.skipped += 1;
+            result.large += 1;
+            continue;
+        }
+        if bytes.contains(&0) {
+            result.skipped += 1;
+            result.unsupported += 1;
             continue;
         }
         let Ok(text) = std::str::from_utf8(&bytes) else {
             result.skipped += 1;
+            result.unsupported += 1;
             continue;
         };
         // Share the editor's byte coordinates for mixed line endings and UTF-8 BOM.
@@ -419,7 +544,7 @@ pub(super) fn scan_folder(
             &cancel,
         ) {
             Ok(Matches { ranges, more }) if !ranges.is_empty() => {
-                let stamp = Arc::new(FileStamp::new(&rope));
+                let stamp = Arc::new(FileStamp::new(&rope).include_original(&bytes));
                 result.hits.extend(
                     ranges
                         .into_iter()

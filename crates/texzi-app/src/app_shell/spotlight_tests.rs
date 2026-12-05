@@ -9,7 +9,13 @@ use nsh_core::{
     platform::Os,
     prelude::*,
 };
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 const QUERY: &str = "scope-key-fixture";
 const FIRST: &str = "scope-key-fixture-a.txt";
@@ -17,6 +23,8 @@ const SECOND: &str = "scope-key-fixture-b.txt";
 
 thread_local! {
     static OBSERVER: RefCell<Option<Observation>> = const { RefCell::new(None) };
+    static TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    static PAIR: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone)]
@@ -25,6 +33,8 @@ struct State {
     panel: String,
     query: String,
     current: Option<String>,
+    current_path: Option<PathBuf>,
+    pair: Option<super::split_tabs::ShelfPair>,
     split: Option<bool>,
     settings: bool,
 }
@@ -34,17 +44,29 @@ type Observation = Rc<RefCell<Option<State>>>;
 #[component]
 fn SpotlightKeyboardFixture() -> impl IntoElement {
     let shell = Shell::new();
+    TEST_SHELL.with(|slot| slot.replace(Some(shell.clone())));
+    let paired = PAIR.with(|paired| paired.replace(false));
+    let first_name = if paired { "west/同名.md" } else { FIRST };
+    let second_name = if paired { "east/同名.md" } else { SECOND };
     let first = shell.add_with_mode(
         NativeView::fixture("first file"),
-        Some(format!("C:/texzi-test/{FIRST}").into()),
+        Some(format!("C:/texzi-test/{first_name}").into()),
         Some(false),
     );
-    shell.add_with_mode(
+    let second = shell.add_with_mode(
         NativeView::fixture("second file"),
-        Some(format!("C:/texzi-test/{SECOND}").into()),
+        Some(format!("C:/texzi-test/{second_name}").into()),
         Some(false),
     );
     shell.activate_primary(first.id);
+    if paired {
+        let secondary = shell.secondary_document_view(&second).unwrap();
+        shell.split.set(Some(secondary));
+        shell.shelf_pair.set(Some(super::split_tabs::ShelfPair::new(
+            first.id, second.id, false,
+        )));
+        shell.second_active.set(false);
+    }
     let observer = OBSERVER.with(|slot| slot.borrow_mut().take().unwrap());
     let observed_shell = shell.clone();
     effect(move || {
@@ -53,6 +75,8 @@ fn SpotlightKeyboardFixture() -> impl IntoElement {
             panel: observed_shell.panel.get(),
             query: observed_shell.palette_query.get(),
             current: observed_shell.current().map(|doc| doc.name()),
+            current_path: observed_shell.current().and_then(|doc| doc.path.get()),
+            pair: observed_shell.shelf_pair.get(),
             split: observed_shell
                 .split
                 .with(|doc| doc.as_ref().map(|_| observed_shell.split_down.get())),
@@ -65,9 +89,11 @@ fn SpotlightKeyboardFixture() -> impl IntoElement {
 struct Harness {
     core: Core<ApproxTextEngine>,
     observation: Observation,
+    shell: Option<Rc<Shell>>,
     keys: Option<Arc<Keymap>>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
+    scope_buttons: HashMap<String, NodeId>,
     results: Option<(NodeId, u32)>,
 }
 
@@ -85,14 +111,23 @@ impl Harness {
         let mut harness = Self {
             core,
             observation,
+            shell: None,
             keys: None,
             trigger: None,
             input: None,
+            scope_buttons: HashMap::new(),
             results: None,
         };
         harness.settle();
+        harness.shell = TEST_SHELL.with(|slot| slot.borrow_mut().take());
         harness.reopen();
         harness
+    }
+
+    fn run(&mut self, command: &str) {
+        let shell = self.shell.as_ref().expect("mounted Spotlight shell");
+        shell.owner.run(|| shell.run(command));
+        self.settle();
     }
 
     fn state(&self) -> State {
@@ -112,6 +147,21 @@ impl Harness {
                                     == Some(SPOTLIGHT_LABEL) =>
                         {
                             self.trigger = Some(id);
+                        }
+                        MountItem::ViewProps { id, props }
+                            if props
+                                .accessibility
+                                .label
+                                .as_deref()
+                                .is_some_and(|label| label.starts_with("搜索范围：")) =>
+                        {
+                            self.scope_buttons
+                                .insert(props.accessibility.label.unwrap().to_string(), id);
+                        }
+                        MountItem::Delete { id }
+                            if self.scope_buttons.values().any(|node| *node == id) =>
+                        {
+                            self.scope_buttons.retain(|_, node| *node != id);
                         }
                         MountItem::Input { id, config }
                             if config.placeholder == "搜索文件、命令或设置…" =>
@@ -215,13 +265,13 @@ fn spotlight_cycles_both_ways_and_keeps_the_query_and_ime_target() {
     harness.query(QUERY);
     assert_eq!(harness.state().scope, QuickScope::All);
     for (key, expected) in [
-        ("tab", QuickScope::Commands),
         ("tab", QuickScope::Files),
-        ("tab", QuickScope::Settings),
+        ("tab", QuickScope::History),
+        ("tab", QuickScope::Commands),
         ("tab", QuickScope::All),
-        ("shift+tab", QuickScope::Settings),
-        ("shift+tab", QuickScope::Files),
         ("shift+tab", QuickScope::Commands),
+        ("shift+tab", QuickScope::History),
+        ("shift+tab", QuickScope::Files),
         ("shift+tab", QuickScope::All),
     ] {
         assert!(harness.press(key).consumed());
@@ -258,7 +308,7 @@ fn spotlight_cycles_both_ways_and_keeps_the_query_and_ime_target() {
 
     harness.composition(false);
     assert!(harness.press("tab").consumed());
-    assert_eq!(harness.state().scope, QuickScope::Commands);
+    assert_eq!(harness.state().scope, QuickScope::Files);
     assert!(harness.press("escape").consumed());
     assert!(harness.state().panel.is_empty());
     assert_eq!(harness.state().current.as_deref(), Some(FIRST));
@@ -270,8 +320,7 @@ fn spotlight_applies_arrow_and_enter_to_real_scoped_results() {
     let mut harness = Harness::new();
     assert_eq!(harness.state().current.as_deref(), Some(FIRST));
     harness.query(QUERY);
-    assert!(harness.press("shift+tab").consumed()); // Settings
-    assert!(harness.press("shift+tab").consumed()); // Files
+    assert!(harness.press("tab").consumed()); // Files
     assert_eq!(harness.state().scope, QuickScope::Files);
     assert!(harness.press("up").consumed());
     assert!(harness.press("down").consumed());
@@ -286,7 +335,7 @@ fn spotlight_applies_arrow_and_enter_to_real_scoped_results() {
     // Both directions exist in All and Commands. Scope paging must reset
     // the Down-selected second result even though its ID still exists.
     assert!(harness.press("down").consumed());
-    assert!(harness.press("tab").consumed());
+    assert!(harness.press("shift+tab").consumed());
     assert!(harness.press("enter").consumed());
     assert_eq!(harness.state().split, Some(false));
     assert!(harness.state().panel.is_empty());
@@ -296,4 +345,94 @@ fn spotlight_applies_arrow_and_enter_to_real_scoped_results() {
     assert!(harness.press("shift+tab").consumed());
     assert!(harness.press("enter").consumed());
     assert!(harness.state().settings);
+}
+
+#[test]
+fn former_command_and_file_entries_reuse_spotlight_with_no_recursive_result() {
+    let mut harness = Harness::new();
+    assert!(harness.press("escape").consumed());
+    harness.run("texzi.commandPalette.open");
+    assert_eq!(
+        (harness.state().panel.as_str(), harness.state().scope),
+        ("spotlight", QuickScope::Commands)
+    );
+    harness.focus_query();
+    let input = harness.input;
+    for command in ["texzi.commandPalette.open", "texzi.navigation.quickOpen"] {
+        harness.query(command);
+        assert_eq!(harness.results.map(|(_, count)| count), Some(0));
+    }
+    harness.run("texzi.commandPalette.open");
+    assert_eq!(harness.input, input);
+    assert_eq!(harness.state().query, "texzi.navigation.quickOpen");
+
+    harness.run("texzi.navigation.quickOpen");
+    assert_eq!(
+        (harness.state().panel.as_str(), harness.state().scope),
+        ("spotlight", QuickScope::Files)
+    );
+    harness.focus_query();
+    harness.query(QUERY);
+    assert_eq!(harness.results.map(|(_, count)| count), Some(2));
+    let input = harness.input;
+    harness.run("texzi.navigation.quickOpen");
+    assert_eq!(harness.input, input);
+    assert_eq!(harness.state().query, QUERY);
+    assert!(harness.press("escape").consumed());
+    assert!(harness.press("mod+k").consumed());
+    assert_eq!(
+        (harness.state().panel.as_str(), harness.state().scope),
+        ("spotlight", QuickScope::All)
+    );
+}
+
+#[test]
+fn spotlight_keeps_all_scope_buttons_in_a_240_dip_client() {
+    let mut harness = Harness::new();
+    harness.core.set_viewport(Size::new(px(335.0), px(240.0)));
+    harness.settle();
+    assert_eq!(harness.scope_buttons.len(), 4);
+    let input = harness.core.measure(harness.input.unwrap()).unwrap();
+    for key in ["全部", "文件", "历史", "命令"] {
+        let id = harness.scope_buttons[&format!("搜索范围：{key}")];
+        let rect = harness.core.measure(id).unwrap();
+        assert!(rect.page.y.0 >= input.page.y.0 + input.frame.size.height.0);
+        assert!(
+            rect.page.y.0 + rect.frame.size.height.0 <= 240.0,
+            "{key} overlaps the client edge"
+        );
+    }
+}
+
+#[test]
+fn spotlight_file_result_focuses_second_same_named_tab_without_dismantling_pair() {
+    PAIR.with(|paired| paired.set(true));
+    let mut harness = Harness::new();
+    let pair = harness.state().pair.unwrap();
+    assert_eq!(
+        harness.state().current_path.as_deref(),
+        Some(Path::new("C:/texzi-test/west/同名.md"))
+    );
+    harness.query("east");
+    assert!(harness.press("tab").consumed());
+    assert_eq!(harness.state().scope, QuickScope::Files);
+    assert_eq!(harness.results.map(|(_, count)| count), Some(1));
+    assert!(harness.press("down").consumed());
+    assert!(harness.press("enter").consumed());
+    let after = harness.state();
+    assert!(after.panel.is_empty());
+    assert_eq!(
+        after.current_path.as_deref(),
+        Some(Path::new("C:/texzi-test/east/同名.md"))
+    );
+    let after_pair = after.pair.unwrap();
+    assert_eq!(
+        (
+            after_pair.primary,
+            after_pair.secondary,
+            after_pair.suspended
+        ),
+        (pair.primary, pair.secondary, false)
+    );
+    assert!(after_pair.second_active);
 }

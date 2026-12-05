@@ -1,0 +1,172 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+struct Tool {
+    id: &'static str,
+    label: &'static str,
+    glyph: &'static str,
+}
+
+const TOOLS: [Tool; 4] = [
+    Tool {
+        id: "texzi.markdown.bold",
+        label: "粗体",
+        glyph: "M7 5h6a3.5 3.5 0 0 1 0 7H7m0 0h7a3.5 3.5 0 0 1 0 7H7V5",
+    },
+    Tool {
+        id: "texzi.markdown.italic",
+        label: "斜体",
+        glyph: "M11 5h8M5 19h8M15 5l-6 14",
+    },
+    Tool {
+        id: "texzi.markdown.strikethrough",
+        label: "删除线",
+        glyph: "M17 7a6 6 0 0 0-5-2C7 5 6 9 10 11m4 2c5 1 4 6-2 6a6 6 0 0 1-5-2M4 12h16",
+    },
+    Tool {
+        id: "texzi.markdown.inlineCode",
+        label: "行内代码",
+        glyph: "M8 7l-5 5 5 5m8-10 5 5-5 5M14 4l-4 16",
+    },
+];
+const LINK_GLYPH: &str =
+    "M10 13a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-6-6l-1 1m2 5a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 6 6l1-1";
+
+pub(super) fn toolbar(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    wide: Memo<bool>,
+) -> impl IntoElement {
+    let visible = doc.clone();
+    when(
+        move || can_show_mode_button(&visible),
+        move || {
+            let rich = doc.gate.rich_mode;
+            let show_tools = signal(false);
+            let show_link = signal(false);
+            let tools_shell = shell.clone();
+            let tools_doc = doc.clone();
+            let format_shell = shell.clone();
+            let format_doc = doc.clone();
+            view()
+                .role(AccessibilityRole::Group)
+                .label("编辑工具栏")
+                .min_w(px(0.0))
+                .flex_shrink_0()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .h(px(39.0))
+                .px(px(8.0))
+                .on_layout(move |bounds: &Bounds<Points>| {
+                    let show = bounds.size.width.0 >= 236.0;
+                    let link = bounds.size.width.0 >= 280.0;
+                    if show_tools.get_untracked() != show {
+                        show_tools.set(show);
+                    }
+                    if show_link.get_untracked() != link {
+                        show_link.set(link);
+                    }
+                })
+                .child(when(
+                    move || rich.get() && show_tools.get(),
+                    move || {
+                        let link_shell = tools_shell.clone();
+                        let link_doc = tools_doc.clone();
+                        let held = tools_doc.clone();
+                        let focus = tools_doc
+                            .auto_save
+                            .control_focus(move || held.controls.open());
+                        view()
+                            .element_ref(&focus)
+                            .flex_row()
+                            .items_center()
+                            .gap(px(1.0))
+                            .min_w(px(0.0))
+                            .children(TOOLS.into_iter().map(|tool| {
+                                format_tool(tools_shell.clone(), tools_doc.clone(), second, tool)
+                            }))
+                            .child(when(
+                                move || show_link.get(),
+                                move || link_tool(link_shell.clone(), link_doc.clone(), second),
+                            ))
+                    },
+                ))
+                .child(view().flex_1().min_w(px(0.0)))
+                .child(when(
+                    move || rich.get(),
+                    move || {
+                        let held = format_doc.clone();
+                        let focus = format_doc
+                            .auto_save
+                            .control_focus(move || held.controls.open());
+                        view()
+                            .element_ref(&focus)
+                            .flex_shrink_0()
+                            .child(format_button(
+                                format_shell.clone(),
+                                format_doc.clone(),
+                                second,
+                            ))
+                    },
+                ))
+                .child(mode_button(shell.clone(), doc.clone(), second, Some(wide)))
+        },
+    )
+}
+
+fn link_tool(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    let state = doc.clone();
+    let stage = shell.clone();
+    icon_button(LINK_GLYPH, "插入或编辑链接", 29.0, 16.0)
+        .disabled(move || !can_link(&stage, &state))
+        .on_press(move |_: &()| {
+            if !can_link(&shell, &doc) {
+                return;
+            }
+            if shell.second_active.get() != second {
+                shell.focus_group(if second { 2 } else { 1 });
+            }
+            shell.format_action(&doc, FormatAction::Link);
+        })
+}
+
+fn can_link(shell: &Shell, doc: &Document) -> bool {
+    !shell.modal.get()
+        && !doc.controls.open()
+        && doc.pending_mode.get().is_none()
+        && doc.displayed_rich()
+        && doc.editable_body_ready()
+        && !doc.gate.busy()
+        && doc.gate.session().is_editable()
+}
+
+fn format_tool(shell: Rc<Shell>, doc: Rc<Document>, second: bool, tool: Tool) -> impl IntoElement {
+    let availability_shell = shell.clone();
+    let availability_doc = doc.clone();
+    let unavailable = computed(move || {
+        format_unavailable(&availability_shell, &availability_doc, tool.id).map(SharedString::from)
+    });
+    icon_button(tool.glyph, tool.label, 29.0, 16.0)
+        .disabled(move || unavailable.get().is_some())
+        .accessibility_hint(move || unavailable.get())
+        .on_press(move |_: &()| {
+            if format_unavailable(&shell, &doc, tool.id).is_some() {
+                return;
+            }
+            if shell.second_active.get() != second {
+                shell.focus_group(if second { 2 } else { 1 });
+            }
+            shell.format_action(&doc, FormatAction::Command(tool.id));
+        })
+}
+
+fn format_unavailable(shell: &Shell, doc: &Document, command: &str) -> Option<String> {
+    if shell.modal.get() || doc.controls.open() || doc.pending_mode.get().is_some() {
+        return Some("请先完成当前编辑操作。".into());
+    }
+    doc.gate.selection_view().track_selection();
+    crate::rich_commands::availability(&doc.gate, &doc.source, command, doc.editable_body_ready())
+        .err()
+}

@@ -721,7 +721,7 @@ fn DualMarkdownGlassFixture() -> impl IntoElement {
     assert_ne!(first.id, second.id);
     assert!(first.displayed_rich() && second.displayed_rich());
     assert!(shell.mode_glass_allowed());
-    shell.open_quick("spotlight");
+    shell.open_spotlight(super::QuickScope::All);
     assert!(!shell.mode_glass_allowed());
     shell.close_panel();
     assert!(shell.mode_glass_allowed());

@@ -87,6 +87,42 @@ fn apply(controls: &TableControls, action: TableAction) {
 }
 
 #[test]
+fn toolbox_inserts_native_three_by_three_table_with_single_undo() {
+    runtime(|| {
+        let raw = "# 起点\r\n\r\n保持末行  \r\n";
+        let source = NativeView::fixture(raw);
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        gate.to_rich();
+        assert!(gate.rich_mode.get());
+        gate.insert_toolbox_table().unwrap();
+        let state = gate.session().state();
+        let table = (0..state.doc().child_count())
+            .map(|i| state.doc().child(i))
+            .find(|node| node.ty().name() == "table")
+            .expect("toolbox really inserted a table");
+        assert_eq!(table.child_count(), 3);
+        for row in 0..3 {
+            let cells = table.child(row);
+            assert_eq!(cells.child_count(), 3);
+            assert!((0..3).all(|i| cells.child(i).ty().name()
+                == if row == 0 { "tableHeader" } else { "tableCell" }));
+        }
+        let after = bytes(&source);
+        assert!(String::from_utf8_lossy(&after).contains("| --- | --- | --- |"));
+        assert!(
+            !String::from_utf8_lossy(&after)
+                .contains(crate::rich_projection::headerless_table_marker())
+        );
+        assert!(after.ends_with("保持末行  \r\n".as_bytes()));
+        assert_eq!(history(&source), (1, 0));
+        gate.shell_history(true).unwrap();
+        assert_eq!(bytes(&source), raw.as_bytes());
+        gate.shell_history(false).unwrap();
+        assert_eq!(bytes(&source), after);
+    });
+}
+
+#[test]
 fn table_actions_preserve_untouched_cell_spelling_padding_markers_and_mixed_eols() {
     runtime(|| {
         let header = r"| A\|B `c`   |  label  | &amp; |";

@@ -55,3 +55,7 @@ The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23
 The native scheduling regression is `app_window::tests::a_nested_workbench_paint_wakes_the_window_after_the_active_frame`. To run it on Windows, copy `examples/gallery/fonts/Pacifico-Regular.ttf` from the pinned NSH source to the same path in an isolated texzi checkout. Two upstream unit tests embed that gallery asset when compiling the platform test binary. Run `cargo test --locked -p nsh-platform-windows --lib app_window::tests::a_nested_workbench_paint_wakes_the_window_after_the_active_frame -- --exact --test-threads=1`.
 
 A native bitmap and HTML can be advertised together. Read the HTML for the same clipboard sequence as the other formats on paste, keeping file-manager paths on their own route.
+
+## Texzi: confirmed workspace recycling
+
+file_requests::recycle_workspace_folder runs the explicitly approved workspace action on a dedicated STA. The caller pins the ordinary directory by Win32 file identity. The worker revalidates the queued path and the concrete IShellItem in PreDeleteItem. With FOFX_RECYCLEONDELETE, it reports success only when PostDeleteItem returns a successful result and a Recycle Bin item and the operation was not aborted. The generic NSH path request is unchanged. Tests simulate outcomes without sending a delete operation.

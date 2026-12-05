@@ -1,0 +1,689 @@
+//! Workspace history, switching menu and the explicit Recycle Bin action.
+use super::*;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::windows::{
+    fs::{MetadataExt, OpenOptionsExt},
+    io::AsRawHandle,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx,
+};
+
+const RECENT_COUNT: usize = 5;
+const HISTORY_LIMIT: usize = 32;
+const REPARSE: u32 = 0x400;
+
+fn history_path() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|path| path.join("texzi").join("workspaces.json"))
+}
+
+fn read_history(file: &Path) -> io::Result<(Vec<PathBuf>, Option<Vec<u8>>)> {
+    let input = match File::open(file) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
+        Err(e) => return Err(e),
+    };
+    const MAX_BYTES: u64 = 128 * 1024;
+    let mut bytes = Vec::new();
+    input.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BYTES as usize {
+        return Err(io::Error::other("工作区历史过大"));
+    }
+    let mut paths: Vec<PathBuf> = serde_json::from_slice(&bytes)?;
+    paths.retain(|path| path.is_absolute());
+    paths.truncate(HISTORY_LIMIT);
+    Ok((paths, Some(bytes)))
+}
+
+fn remember_path(paths: &mut Vec<PathBuf>, path: &Path) {
+    paths.retain(|entry| !same_path(entry, path));
+    paths.insert(0, path.to_owned());
+    paths.truncate(HISTORY_LIMIT);
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+}
+
+pub(super) fn initial_history() -> Vec<PathBuf> {
+    history_path()
+        .and_then(|path| read_history(&path).ok())
+        .map(|(paths, _)| paths)
+        .unwrap_or_default()
+}
+
+fn persist_history(file: &Path, path: &Path, add: bool) -> io::Result<()> {
+    let parent = file
+        .parent()
+        .ok_or(io::Error::other("工作区历史目录无效"))?;
+    fs::create_dir_all(parent)?;
+    // Two instances can add/remove entries without discarding each other's history.
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(parent.join("workspaces.lock"))?;
+    lock.lock()?;
+    let (mut paths, previous) = read_history(file)?;
+    if add {
+        remember_path(&mut paths, path);
+    } else {
+        paths.retain(|entry| !same_path(entry, path));
+    }
+    let bytes = serde_json::to_vec(&paths)?;
+    if previous.as_deref() == Some(&bytes) {
+        return Ok(());
+    }
+    texzi_document::files::save::write(file, &bytes, previous.as_deref())
+}
+
+fn queue_history(shell: &Shell, path: &Path, add: bool) {
+    let Some(file) = history_path() else { return };
+    let path = path.to_owned();
+    shell.owner.run(|| {
+        spawn(async move {
+            match blocking(move || persist_history(&file, &path, add)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => log::warn!("未能更新工作区历史：{error}"),
+                Err(error) => log::warn!("工作区历史任务未完成：{error}"),
+            }
+        })
+    });
+}
+
+pub(super) fn remember(shell: &Shell, path: &Path) {
+    shell
+        .workspace_history
+        .update(|paths| remember_path(paths, path));
+    queue_history(shell, path, true);
+}
+
+#[derive(Clone)]
+struct Entry {
+    path: PathBuf,
+    label: String,
+    current: bool,
+}
+
+fn entries(history: Vec<PathBuf>, current: Option<&Path>) -> Vec<Entry> {
+    let label = |path: &Path| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_path(path))
+    };
+    let mut paths = Vec::new();
+    if let Some(current) = current {
+        paths.push(current.to_owned());
+    }
+    for path in history {
+        if !paths.iter().any(|old| same_path(old, &path)) {
+            paths.push(path);
+        }
+    }
+    let names: Vec<_> = paths.iter().map(|p| label(p)).collect();
+    paths
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let name = &names[index];
+            let duplicate = names
+                .iter()
+                .filter(|other| other.eq_ignore_ascii_case(name))
+                .take(2)
+                .count()
+                > 1;
+            let label = match path.parent().filter(|_| duplicate) {
+                Some(parent) => format!("{name}  {}", display_path(parent)),
+                None => name.clone(),
+            };
+            Entry {
+                current: current.is_some_and(|current| same_path(current, &path)),
+                label,
+                path,
+            }
+        })
+        .collect()
+}
+
+fn row(label: impl Into<SharedString>) -> View {
+    view()
+        .min_h(px(31.0))
+        .w_full()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .child(
+            text(label.into())
+                .flex_1()
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_overflow(EllipsizeMode::Middle)
+                .text_size(px(font_size("meta"))),
+        )
+}
+
+fn separator() -> impl IntoElement {
+    nsh_base::menu_separator()
+        .h(px(1.0))
+        .mx(px(6.0))
+        .my(px(3.0))
+        .bg(quiet_divider_color)
+}
+
+fn action(
+    label: &'static str,
+    destructive: bool,
+    disabled: bool,
+    on_select: impl Fn() + 'static,
+) -> impl IntoElement {
+    nsh_base::menu_item()
+        .accessibility_label(label)
+        .disabled(disabled)
+        .rounded(px(7.0))
+        .app_class(CONTROL_STATES)
+        .child(row(label).when(destructive, |row| row.text_color(|| color("error-fg"))))
+        .on_select(move |_: &()| on_select())
+}
+
+fn workspace_row(shell: &Rc<Shell>, entry: Entry) -> impl IntoElement + use<> {
+    let switch = shell.clone();
+    let current = entry.current;
+    let title = display_path(&entry.path);
+    nsh_base::menu_item()
+        .accessibility_label(title)
+        .checked(current.then_some(true))
+        .rounded(px(7.0))
+        .app_class(CONTROL_STATES)
+        .child(row(entry.label).child(current.then(|| text("✓").text_color(|| color("iris")))))
+        .on_select(move |_: &()| {
+            if !current {
+                switch.open_folder(&entry.path);
+            }
+        })
+}
+
+pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
+    let opened = signal(false);
+    let root = s.root;
+    let history = s.workspace_history;
+    let menu = s.clone();
+    nsh_base::menu()
+        .open(move || Some(opened.get()))
+        .on_open_change(move |event: &nsh_base::MenuEvent| {
+            if let nsh_base::MenuEvent::OpenChange(open, _) = event {
+                opened.set(*open);
+            }
+        })
+        .placement(Placement::Bottom)
+        .align(Align::Start)
+        .offset(px(4.0))
+        .popup_class("w-[232px] rounded-xl")
+        .popup_decoration(|_| local_glass_surface(px(12.0)))
+        .trigger(
+            view()
+                .h(px(28.0))
+                .w_full()
+                .flex_row()
+                .px(px(8.0))
+                .gap(px(6.0))
+                .items_center()
+                .rounded(px(6.0))
+                .app_class(CONTROL_STATES)
+                .label("工作区菜单")
+                .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0))
+                .child(shell_glyph(FOLDER_ICON, 15.0))
+                .child(
+                    text(move || {
+                        root.with(|root| {
+                            root.as_deref()
+                                .map(|path| {
+                                    path.file_name()
+                                        .map(|name| name.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| display_path(path))
+                                })
+                                .unwrap_or_else(|| "工作区".into())
+                        })
+                    })
+                    .text_size(px(font_size("label")))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .min_w(px(0.0))
+                    .number_of_lines(1)
+                    .text_overflow(EllipsizeMode::Tail),
+                ),
+        )
+        .child(dynamic(move || {
+            let current = root.get();
+            let ready = current.is_some();
+            let choices = entries(history.get(), current.as_deref());
+            let others: Vec<_> = choices
+                .iter()
+                .filter(|entry| !entry.current)
+                .cloned()
+                .collect();
+            let overflow = others.len() > RECENT_COUNT;
+            let open = menu.clone();
+            let delete = menu.clone();
+            let close = menu.clone();
+            let nested = menu.clone();
+            let choose = menu.clone();
+            view()
+                .w_full()
+                .p(px(6.0))
+                .gap(px(1.0))
+                .child(action("打开文件夹", false, false, move || {
+                    open.run("texzi.folder.open")
+                }))
+                .child(action("删除文件夹…", true, !ready, move || {
+                    confirm_trash(&delete, opened)
+                }))
+                .child(separator())
+                .child(
+                    text("切换工作区")
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .text_color(local_glass_description("muted-readable"))
+                        .text_size(px(font_size("meta"))),
+                )
+                .children(
+                    others
+                        .into_iter()
+                        .take(RECENT_COUNT)
+                        .map(|entry| workspace_row(&choose, entry)),
+                )
+                .child(overflow.then(|| {
+                    nsh_base::submenu()
+                        .offset(px(4.0))
+                        .popup_class("w-[232px] rounded-xl")
+                        .trigger(
+                            row("… 所有工作区")
+                                .label("所有工作区")
+                                .child(shell_glyph("M10 6l6 6-6 6", 10.0)),
+                        )
+                        .child(
+                            view()
+                                .w_full()
+                                .p(px(6.0))
+                                .gap(px(1.0))
+                                .child(
+                                    text("所有工作区")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .text_color(local_glass_description("muted-readable"))
+                                        .text_size(px(font_size("meta"))),
+                                )
+                                .children(
+                                    choices
+                                        .into_iter()
+                                        .map(move |entry| workspace_row(&nested, entry)),
+                                ),
+                        )
+                }))
+                .child(separator())
+                .child(action("关闭工作区", true, !ready, move || {
+                    close.run("texzi.folder.close")
+                }))
+        }))
+}
+
+fn ordinary_folder(path: &Path) -> io::Result<File> {
+    use std::path::{Component, Prefix};
+    let is_local = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    );
+    if !is_local || path.file_name().is_none() {
+        return Err(io::Error::other("卷根目录或网络文件夹无法移入回收站"));
+    }
+    for component in path
+        .ancestors()
+        .take_while(|folder| folder.file_name().is_some())
+    {
+        let meta = fs::symlink_metadata(component)?;
+        if !meta.is_dir() || meta.file_attributes() & REPARSE != 0 {
+            return Err(io::Error::other("工作区目录已变更或通过重解析点连接"));
+        }
+    }
+    let file = File::options()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & REPARSE != 0 {
+        return Err(io::Error::other("原工作区目录已变更"));
+    }
+    Ok(file)
+}
+
+fn file_id(file: &File) -> Option<(u64, [u8; 16])> {
+    let mut id = FILE_ID_INFO::default();
+    // SAFETY: the file owns the handle and the destination has the FileIdInfo size.
+    let status = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            std::ptr::from_mut(&mut id).cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    (status != 0 && id.FileId.Identifier != [0; 16])
+        .then_some((id.VolumeSerialNumber, id.FileId.Identifier))
+}
+
+fn path_might_belong(path: Option<&Path>, root: &Path, canonical_root: Option<&Path>) -> bool {
+    let Some(path) = path else { return true };
+    if path.ancestors().any(|parent| same_path(parent, root)) {
+        return true;
+    }
+    let (Ok(canonical_path), Some(canonical_root)) = (path.canonicalize(), canonical_root) else {
+        // A missing or inaccessible location cannot establish that the draft
+        // is outside the workspace about to be recycled.
+        return true;
+    };
+    canonical_path
+        .ancestors()
+        .any(|parent| same_path(parent, canonical_root))
+}
+
+fn open_workspace_document(shell: &Shell, root: &Path) -> bool {
+    let canonical_root = root.canonicalize().ok();
+    let within = |doc: &Document| {
+        (doc.needs_close_confirmation() || doc.gate.busy())
+            && doc
+                .path
+                .with(|path| path_might_belong(path.as_deref(), root, canonical_root.as_deref()))
+    };
+    shell.docs.with(|docs| docs.iter().any(|doc| within(doc)))
+        || shell.split.with(|doc| doc.as_deref().is_some_and(within))
+}
+
+fn confirm_trash(shell: &Rc<Shell>, opened: Signal<bool>) {
+    let Some(root) = shell.root.get() else { return };
+    if shell.modal.get()
+        || shell.saving_explicitly.get()
+        || shell.auto_saving.get().is_some()
+        || shell.panel_composing()
+    {
+        return;
+    }
+    if shell.folder_replace.reserves_inside(&root) {
+        shell
+            .notice
+            .set("该工作区正在执行跨文件替换或撤回，请稍后重试。".into());
+        opened.set(true);
+        return;
+    }
+    if open_workspace_document(shell, &root) {
+        shell
+            .notice
+            .set("请先保存工作区中的修改，再移入回收站。".into());
+        opened.set(true);
+        return;
+    }
+    let Ok(original) = ordinary_folder(&root) else {
+        shell.notice.set("当前文件夹无法移入回收站。".into());
+        opened.set(true);
+        return;
+    };
+    let Some(identity) = file_id(&original) else {
+        shell.notice.set("无法确认原工作区文件夹。".into());
+        opened.set(true);
+        return;
+    };
+    let description = format!("「{}」及其内容将移入系统回收站。", display_path(&root));
+    let current = shell.clone();
+    await_shell_modal(
+        &shell.owner,
+        shell.modal.clone(),
+        || {
+            nsh_base::alert_dialog()
+                .title("删除文件夹？")
+                .description(description)
+                .action("cancel", "取消")
+                .destructive("recycle", "移入回收站")
+                .close_on_escape(true)
+                .close_on_backdrop_press(true)
+                .show()
+        },
+        move |answer| {
+            if !answer.is_ok_and(|r| r.action.as_deref() == Some("recycle")) {
+                opened.set(true);
+                return;
+            }
+            let shell = current.clone();
+            current.owner.run(|| {
+                if shell.root.get().as_ref() != Some(&root)
+                    || shell.folder_replace.reserves_inside(&root)
+                    || open_workspace_document(&shell, &root)
+                    || shell.saving_explicitly.get()
+                    || shell.auto_saving.get().is_some()
+                    || shell.panel_composing()
+                    || ordinary_folder(&root).ok().as_ref().and_then(file_id) != Some(identity)
+                {
+                    shell.notice.set("工作区已变化，请重新确认。".into());
+                    if shell.root.get().as_ref() == Some(&root) {
+                        opened.set(true);
+                    }
+                    return;
+                }
+                shell.modal.set(true);
+                let path = PathBuf::from(display_path(&root));
+                spawn(async move {
+                    let result =
+                        nsh_platform_windows::recycle_workspace_folder(path, move |candidate| {
+                            // Keep the confirmed object pinned and reject a path
+                            // that was retargeted before the worker consumes it.
+                            file_id(&original) == Some(identity)
+                                && ordinary_folder(candidate).ok().as_ref().and_then(file_id)
+                                    == Some(identity)
+                        })
+                        .await;
+                    shell.modal.set(false);
+                    match result {
+                        Ok(()) => {
+                            if shell.root.get().as_ref() == Some(&root) {
+                                shell.close_workspace();
+                            }
+                            shell.workspace_history.update(|paths| {
+                                paths.retain(|path| !same_path(path, &root));
+                            });
+                            queue_history(&shell, &root, false);
+                            shell.notice.set("文件夹已移入回收站。".into());
+                        }
+                        Err(error) => {
+                            shell.notice.set(format!("无法移入回收站：{error}"));
+                            opened.set(true);
+                        }
+                    }
+                });
+            });
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_preserves_most_recent_first_and_only_disambiguates_names() {
+        let first = PathBuf::from(r"D:\个人\文档");
+        let second = PathBuf::from(r"E:\团队\文档");
+        let current = PathBuf::from(r"D:\项目\当前");
+        let mut saved = vec![current.clone(), first.clone()];
+        remember_path(&mut saved, &second);
+        remember_path(&mut saved, &first);
+        let choices = entries(saved, Some(&current));
+        assert_eq!(choices.len(), 3);
+        assert_eq!(choices[0].label, "当前");
+        assert!(choices[0].current);
+        assert_eq!(choices[1].path, first);
+        assert!(choices[1].label.contains("个人"));
+        assert_eq!(choices[2].path, second);
+        assert!(choices[2].label.contains("团队"));
+    }
+
+    #[test]
+    fn workspace_draft_membership_accepts_ordinary_save_as_and_canonical_names() {
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = base.join(format!(
+            "texzi-workspace-identity-{}-{nonce}",
+            std::process::id()
+        ));
+        let root = base.join("工作区");
+        fs::create_dir_all(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(base.clone());
+        let inside = root.join("保存为.txt");
+        let external = base.join("外部.txt");
+        for file in [&inside, &external] {
+            fs::write(file, b"synthetic").unwrap();
+        }
+        let ordinary_inside = PathBuf::from(display_path(&inside));
+        let ordinary_root = PathBuf::from(display_path(&root));
+        let canonical = root.canonicalize().unwrap();
+        assert!(path_might_belong(
+            Some(&ordinary_inside),
+            &root,
+            Some(&canonical)
+        ));
+        assert!(path_might_belong(
+            Some(&inside),
+            &ordinary_root,
+            Some(&canonical)
+        ));
+        assert!(!path_might_belong(Some(&external), &root, Some(&canonical)));
+        assert!(path_might_belong(
+            Some(&base.join("待保存.txt")),
+            &root,
+            Some(&canonical)
+        ));
+        assert!(path_might_belong(None, &root, Some(&canonical)));
+        assert_eq!(fs::read(&inside).unwrap(), b"synthetic");
+    }
+
+    thread_local! {
+        static CANCEL_PROBE: RefCell<Option<(PathBuf, Rc<RefCell<Option<Rc<Shell>>>>)>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn RecycleCancelFixture() -> impl IntoElement {
+        let (root, observation) = CANCEL_PROBE.with(|probe| probe.borrow_mut().take().unwrap());
+        let shell = Shell::new();
+        shell.root.set(Some(root));
+        observation.replace(Some(shell.clone()));
+        let opened = signal(false);
+        view().on_press(move |_: &()| confirm_trash(&shell, opened))
+    }
+
+    #[test]
+    fn cancel_and_dismissed_recycle_confirmation_emit_no_system_mutation() {
+        use nsh_core::{
+            ApproxTextEngine, Core, DialogButtonStyle, EventKind, EventPayload, MountItem,
+            PayloadValue, ROOT_ID, Size,
+            element::{Environment, Root},
+        };
+        let base = std::env::temp_dir().canonicalize().unwrap();
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = base.join(format!(
+            "texzi-recycle-cancel-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("合成.txt");
+        fs::write(&file, b"must keep").unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(root.clone());
+
+        let observed = Rc::new(RefCell::new(None));
+        CANCEL_PROBE.with(|probe| probe.replace(Some((root.clone(), observed.clone()))));
+        let size = Size::new(px(800.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            window: size,
+            file_requests: true,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<RecycleCancelFixture>(|| ()));
+        let turns = |core: &mut Core<ApproxTextEngine>| {
+            let mut items = Vec::new();
+            for _ in 0..4 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    items.extend(batch.items);
+                }
+            }
+            items
+        };
+        let trigger = turns(&mut core)
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        for answer in [Some(0.0), None] {
+            assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+            let dialog = turns(&mut core)
+                .into_iter()
+                .find_map(|item| match item {
+                    MountItem::Command {
+                        command: nsh_core::Command::Dialog(dialog),
+                        ..
+                    } => Some(dialog),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(dialog.cancelable);
+            assert_eq!(
+                (dialog.buttons[0].text.as_str(), dialog.buttons[0].style),
+                ("取消", DialogButtonStyle::Default)
+            );
+            assert_eq!(dialog.buttons[1].style, DialogButtonStyle::Destructive);
+            let mut payload = vec![("id", PayloadValue::Number(dialog.id as f64))];
+            if let Some(index) = answer {
+                payload.push(("index", PayloadValue::Number(index)));
+            }
+            assert!(core.component_event(ROOT_ID, EventKind::Dialog, &EventPayload::Map(payload)));
+            assert!(turns(&mut core).iter().all(|item| !matches!(
+                item,
+                MountItem::Command {
+                    command: nsh_core::Command::FileRequest { .. },
+                    ..
+                }
+            )));
+            let shell = observed.borrow();
+            let shell = shell.as_ref().unwrap();
+            assert!(!shell.modal.get());
+            assert_eq!(shell.root.get_untracked(), Some(root.clone()));
+            assert_eq!(fs::read(&file).unwrap(), b"must keep");
+        }
+    }
+}

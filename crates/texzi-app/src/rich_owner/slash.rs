@@ -311,6 +311,20 @@ impl ModeGate {
         let o = self.checked_slash_target(target)?;
         insert::table(&o, rows, columns)
     }
+
+    pub(crate) fn insert_toolbox_table(&self) -> Result<(), String> {
+        if !self.rich_mode.get_untracked() || self.busy() {
+            return Err("请先完成当前操作，再插入表格".into());
+        }
+        let owner = self.active.borrow().clone().ok_or(STALE)?;
+        if !owner.session.is_editable() {
+            return Err("当前文档仅供阅读".into());
+        }
+        if nsh_base::rich_editor::tables::selected_rect(&owner.session.state()).is_some() {
+            return Err("请先将光标移出当前表格".into());
+        }
+        insert::insert_table(&owner, 3, 3, true)
+    }
     pub(crate) fn insert_slash_image(
         &self,
         target: &SlashTarget,

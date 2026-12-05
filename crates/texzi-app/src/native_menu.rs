@@ -31,6 +31,11 @@ pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
     ("mod+g", "texzi.navigation.gotoLine"),
     ("mod+pagedown", "texzi.tab.next"),
     ("mod+pageup", "texzi.tab.previous"),
+    ("mod+tab", "texzi.tab.next"),
+    ("mod+shift+tab", "texzi.tab.previous"),
+    ("mod+=", "texzi.view.pageZoomIn"),
+    ("mod+-", "texzi.view.pageZoomOut"),
+    ("mod+0", "texzi.view.pageZoomReset"),
     ("mod+f", "texzi.find.open"),
     ("mod+n", "texzi.file.new"),
     ("alt+z", "texzi.editor.toggleWrap"),
@@ -55,7 +60,10 @@ pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
 ];
 pub(super) const ZEN_STROKE: &str = "f11";
 pub(super) const ZEN_COMMAND: &str = "texzi.view.toggleZen";
-pub(super) const PLANNED_MODES: &[&str] = &["打字机模式", "聚光灯模式", "安静模式"];
+pub(super) const TYPEWRITER_COMMAND: &str = "texzi.view.toggleTypewriter";
+pub(super) const WRITING_SPOTLIGHT_COMMAND: &str = "texzi.view.toggleWritingSpotlight";
+pub(super) const QUIET_WRITING_COMMAND: &str = "texzi.view.toggleQuietWriting";
+pub(super) const OUTLINE_COMMAND: &str = "texzi.navigation.toggleOutline";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuGroup {
@@ -100,12 +108,18 @@ impl MenuGroup {
             ],
             Self::Appearance => &[
                 "texzi.sidebar.toggle",
+                OUTLINE_COMMAND,
                 "texzi.editor.toggleWrap",
                 "",
                 "texzi.appearance.light",
                 "texzi.appearance.dark",
             ],
-            Self::Mode => &[ZEN_COMMAND],
+            Self::Mode => &[
+                TYPEWRITER_COMMAND,
+                WRITING_SPOTLIGHT_COMMAND,
+                ZEN_COMMAND,
+                QUIET_WRITING_COMMAND,
+            ],
         }
     }
 }
@@ -341,13 +355,6 @@ pub(super) fn entries(
         }
         entries.push(item);
     }
-    if group == MenuGroup::Mode {
-        entries.extend(
-            PLANNED_MODES
-                .iter()
-                .map(|name| MenuItem::new(format!("{name} · 即将上线")).disabled(true)),
-        );
-    }
     entries
 }
 
@@ -449,7 +456,7 @@ mod tests {
     #[test]
     fn every_native_menu_entry_resolves_and_its_accelerator_parses() {
         let commands = commands();
-        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 4, 1]) {
+        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 5, 4]) {
             let items = group.commands().iter().filter(|id| !id.is_empty());
             assert_eq!(items.clone().count(), expected_count, "{}", group.label());
             for id in items {
@@ -517,11 +524,6 @@ mod tests {
                 "texzi.find.replaceOpen",
             ]
         );
-        assert!(PLANNED_MODES.iter().all(|name| {
-            commands
-                .iter()
-                .all(|command| command.name.as_str() != *name)
-        }));
         assert!(SHELL_SHORTCUTS.contains(&("mod+h", "texzi.find.replaceOpen")));
         for id in ["texzi.file.saveAll", "texzi.help.guide"] {
             assert!(commands.iter().any(|command| command.id == id));

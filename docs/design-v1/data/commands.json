@@ -1921,6 +1921,55 @@
       }
     },
     {
+      "id": "texzi.view.pageZoomIn",
+      "name": "放大正文",
+      "category": "视图",
+      "defaultKeys": ["Ctrl+="],
+      "keywords": ["页面缩放", "zoom"]
+    },
+    {
+      "id": "texzi.view.pageZoomOut",
+      "name": "缩小正文",
+      "category": "视图",
+      "defaultKeys": ["Ctrl+-"],
+      "keywords": ["页面缩放", "zoom"]
+    },
+    {
+      "id": "texzi.view.pageZoomReset",
+      "name": "恢复正文缩放",
+      "category": "视图",
+      "defaultKeys": ["Ctrl+0"],
+      "keywords": ["页面缩放", "zoom"]
+    },
+    {
+      "id": "texzi.navigation.toggleOutline",
+      "name": "文档大纲",
+      "category": "导航",
+      "defaultKeys": [],
+      "keywords": ["标题", "符号", "outline"]
+    },
+    {
+      "id": "texzi.view.toggleTypewriter",
+      "name": "打字机模式",
+      "category": "视图",
+      "defaultKeys": [],
+      "keywords": ["光标居中", "typewriter"]
+    },
+    {
+      "id": "texzi.view.toggleWritingSpotlight",
+      "name": "聚光灯模式",
+      "category": "视图",
+      "defaultKeys": [],
+      "keywords": ["当前段落", "spotlight"]
+    },
+    {
+      "id": "texzi.view.toggleQuietWriting",
+      "name": "安静模式",
+      "category": "视图",
+      "defaultKeys": [],
+      "keywords": ["写作", "quiet"]
+    },
+    {
       "id": "texzi.navigation.gotoLine",
       "name": "转到行/列",
       "category": "导航",

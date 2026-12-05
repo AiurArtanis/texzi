@@ -102,13 +102,22 @@ function Edit-AndWaitForSave([string]$Path) {
     } | Out-Null
 }
 
+function Assert-NoDisposedSignalPanic([string]$OutputText, [string]$ErrorText) {
+    $panic = 'a signal read or written after its owner was disposed'
+    if ($OutputText.Contains($panic) -or $ErrorText.Contains($panic)) {
+        throw 'The workbench used a disposed editor signal during the startup or shutdown probe.'
+    }
+}
+
 $start = [Diagnostics.ProcessStartInfo]::new((Resolve-Path -LiteralPath $Exe).Path)
 $start.UseShellExecute = $false
 $start.WorkingDirectory = $folder
 $start.Environment['LOCALAPPDATA'] = $local
 $start.Environment['APPDATA'] = $roaming
+$start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $proc = [Diagnostics.Process]::Start($start)
+$stdout = $proc.StandardOutput.ReadToEndAsync()
 $stderr = $proc.StandardError.ReadToEndAsync()
 $phase = 'visible workbench'
 try {
@@ -155,6 +164,8 @@ try {
     $phase = 'clean process exit'
     if (![TexziStartup]::Close($handle)) { throw 'Failed to request close on the workbench.' }
     if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) { throw 'The workbench did not exit cleanly.' }
+    if (!$stdout.Wait(5000) -or !$stderr.Wait(5000)) { throw 'Workbench diagnostics did not finish after exit.' }
+    Assert-NoDisposedSignalPanic $stdout.Result $stderr.Result
     Write-Host "Verified Windows workbench PID $($proc.Id), Markdown modes, on-disk edits to both fixtures and clean exit."
 } catch {
     Write-Host "Startup check failed during $phase."
@@ -165,6 +176,7 @@ try {
         $proc.Kill()
         if (!$proc.WaitForExit(5000)) { throw "The isolated process $($proc.Id) did not stop." }
     }
+    if ($stdout.IsCompletedSuccessfully) { Write-Host $stdout.Result }
     if ($stderr.IsCompletedSuccessfully) { Write-Host $stderr.Result }
     $proc.Dispose()
 }

@@ -102,7 +102,7 @@ impl Separator {
     fn allowed(&self) -> bool {
         !self.shell.modal.get()
             && !self.shell.settings_active()
-            && self.shell.split.with(Option::is_some)
+            && self.shell.visible_split().is_some()
             && !self
                 .shell
                 .current()
@@ -399,7 +399,10 @@ pub(super) fn groups<E: IntoElement>(
         Axis::Horizontal
     };
     let gap = metric("splitGap");
-    let split = shell.split;
+    let visible = computed({
+        let shell = shell.clone();
+        move || shell.visible_split().is_some()
+    });
     let zen = shell.zen;
     let direction = if !down && layout_rtl() { -1.0 } else { 1.0 };
     let separator = Rc::new(Separator {
@@ -416,7 +419,7 @@ pub(super) fn groups<E: IntoElement>(
     let first_share = {
         let separator = separator.clone();
         computed(move || {
-            if split.with(Option::is_some) {
+            if visible.get() {
                 let layout = separator.layout();
                 layout.share(layout.first)
             } else {
@@ -430,7 +433,7 @@ pub(super) fn groups<E: IntoElement>(
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .px(move || px(if zen.get() { 0.0 } else { gap }))
+        .px(move || px(if zen.get() { 0.0 } else { 4.0 }))
         .pb(move || px(if zen.get() { 0.0 } else { gap }))
         .child(
             view()
@@ -440,18 +443,12 @@ pub(super) fn groups<E: IntoElement>(
                 .min_h(px(0.0))
                 .on_layout(move |bounds: &Bounds<Points>| measured.set_extent(bounds))
                 .child(pane().flex_grow(move || first_share.get()).child(primary))
-                .child(when(
-                    move || split.with(Option::is_some),
-                    move || handle(separator.clone()),
-                ))
-                .child(when(
-                    move || split.with(Option::is_some),
-                    move || {
-                        pane()
-                            .flex_grow(move || 1.0 - first_share.get())
-                            .child(second())
-                    },
-                )),
+                .child(when(visible, move || handle(separator.clone())))
+                .child(when(visible, move || {
+                    pane()
+                        .flex_grow(move || 1.0 - first_share.get())
+                        .child(second())
+                })),
         )
         .into_element()
 }

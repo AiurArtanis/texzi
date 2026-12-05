@@ -137,6 +137,8 @@ impl Shell {
             spawn(async move {
                 let result = shell.recovered_close(&pending).await;
                 shell.modal.set(false);
+                let target = tab_actions::Target::Document(pending.draft.id);
+                tab_actions::close_finished(&shell, target, !tab_actions::exists(&shell, target));
                 if let Err(error) = result {
                     shell.explain("无法关闭恢复草稿", &error);
                 } else if !shell.current().is_some_and(|doc| doc.gate.busy()) {

@@ -544,6 +544,12 @@ pub struct EditorApi {
 }
 
 impl EditorApi {
+    /// Visible top and bottom of the current paragraph and the height of
+    /// the viewport, in device-independent pixels.
+    pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
+        self.ed.paragraph_viewport()
+    }
+
     /// The first one-based line where a windowed highlighter lost context
     /// because of its line budget, if the highlighter has reached such a line.
     pub fn first_highlight_limit_line(&self) -> Option<usize> {

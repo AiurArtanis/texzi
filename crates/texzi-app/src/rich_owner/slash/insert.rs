@@ -266,11 +266,28 @@ pub(super) fn table(o: &RichOwner, rows: usize, columns: usize) -> Result<(), St
     if rows == 0 || columns == 0 || rows > 9 || columns > 9 {
         return Err("斜线表格可选择 1–9 行和列".into());
     }
+    insert_table(o, rows, columns, false)
+}
+
+pub(super) fn insert_table(
+    o: &RichOwner,
+    rows: usize,
+    columns: usize,
+    header: bool,
+) -> Result<(), String> {
     let state = o.session.state();
-    let table =
-        nsh_base::rich_editor::tables::commands::create_table(state.schema(), rows, columns, false)
-            .ok_or(UNMAPPED)?;
-    let mut source = format!("{}\n", crate::rich_projection::headerless_table_marker());
+    let table = nsh_base::rich_editor::tables::commands::create_table(
+        state.schema(),
+        rows,
+        columns,
+        header,
+    )
+    .ok_or(UNMAPPED)?;
+    let mut source = if header {
+        String::new()
+    } else {
+        format!("{}\n", crate::rich_projection::headerless_table_marker())
+    };
     let line = format!("{}|", "| ".repeat(columns));
     let delim = format!("{}|", "| --- ".repeat(columns));
     source.push_str(&line);

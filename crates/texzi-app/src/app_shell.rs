@@ -1,4 +1,5 @@
 //! Application shell. Native menus and the palette share command identities.
+mod breadcrumbs;
 mod draft_close;
 pub(crate) mod find_panel;
 mod frontmatter_card;
@@ -7,12 +8,14 @@ mod goto_line;
 mod language_picker;
 mod large_file;
 mod line_endings;
+mod outline_panel;
 mod rich_block_menu;
 mod rich_equation;
 #[cfg(test)]
 mod rich_form_tests;
 mod rich_slash;
 mod rich_slash_insert;
+mod rich_toolbar;
 mod save_status;
 #[cfg(test)]
 mod settings_feedback_tests;
@@ -21,13 +24,22 @@ mod sidebar_search;
 mod source_highlight;
 mod split_tabs;
 mod splitter;
+mod spotlight;
 #[cfg(test)]
 mod spotlight_tests;
+mod tab_actions;
+mod tab_drag;
+mod tab_handoff;
 mod table_hud;
 mod text_transform_panel;
 mod title_menu;
 mod toolbox;
 mod wiki_navigation;
+pub(crate) mod window_metrics;
+mod workbench_chrome;
+mod workspace_menu;
+mod workspace_motion;
+mod writing_modes;
 mod zen_count;
 use crate::editor_owner::SaveError;
 use crate::native_menu::{MenuGroup, SHELL_SHORTCUTS};
@@ -36,7 +48,7 @@ use crate::workspace::{StartupLaunchRequest, StartupMode, resolve_workspace_root
 use crate::{editor_owner::NativeView, rich_owner::ModeGate};
 use large_file::{LARGE_BYTES, LargeFile};
 use nsh_base::{
-    editor::{Editor, EditorApi, EditorCommand, ExternalDocument},
+    editor::{Editor, EditorApi, EditorCommand, ExternalDocument, ExternalSelections},
     rich_editor::view::RichEditorApi,
 };
 use nsh_core::{
@@ -59,7 +71,7 @@ use std::{
     io::Read,
     ops::Range,
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -86,6 +98,13 @@ const TITLE_SEARCH_GAP: f32 = 10.0;
 const TITLE_DRAG_MIN: f32 = 18.0;
 const SPOTLIGHT_LABEL: &str = "搜索文件、命令或设置";
 const NO_PAGED_PREVIEW: &str = "当前文档没有可用的只读分页入口。";
+
+struct QuickFocusOrigin {
+    document: Weak<Document>,
+    second: bool,
+    rich: bool,
+    selection: Option<(u64, ExternalSelections)>,
+}
 
 #[derive(Clone, PartialEq)]
 struct SearchHit {
@@ -175,60 +194,6 @@ const FOLDER_SEARCH_ENTRIES: usize = 2000;
 const FOLDER_SEARCH_HITS: usize = 200;
 const FOLDER_SEARCH_BYTES: usize = 1024 * 1024;
 
-#[derive(Default)]
-struct SearchReport {
-    failure: Option<String>,
-    hits: Vec<SearchHit>,
-    scanned: usize,
-    skipped: usize,
-    limited: bool,
-    cancelled: bool,
-    errors: Vec<String>,
-}
-
-impl SearchReport {
-    fn skip(&mut self, path: &Path, error: std::io::Error) {
-        self.skipped += 1;
-        if self.errors.len() < 20 {
-            self.errors.push(format!("{}：{error}", path.display()));
-        }
-    }
-    fn status(&self) -> SearchStatus {
-        let completion = if self.cancelled {
-            "已取消"
-        } else {
-            "搜索完成"
-        };
-        let mut summary = self
-            .failure
-            .clone()
-            .unwrap_or_else(|| format!("{completion} · 命中 {} 处", self.hits.len()));
-        if self.limited {
-            summary.push_str(" · 结果不完整");
-        }
-        let counts = format!(
-            "已读 {} 个 UTF-8 文本 · 跳过 {} 项",
-            self.scanned, self.skipped
-        );
-        let budget = format!(
-            "上限 {FOLDER_SEARCH_ENTRIES} 项 · {FOLDER_SEARCH_HITS} 处 · {} MiB/文件",
-            FOLDER_SEARCH_BYTES / (1024 * 1024)
-        );
-        let mut detail =
-            String::from("已读统计仅含 UTF-8 文本。跳过链接、非 UTF-8、二进制、大文件及不可读项。");
-        if !self.errors.is_empty() {
-            detail.push('\n');
-            detail.push_str(&self.errors.join("\n"));
-        }
-        SearchStatus {
-            summary,
-            counts,
-            budget,
-            detail,
-        }
-    }
-}
-
 fn is_markdown(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
@@ -305,6 +270,7 @@ struct Document {
     pending_mode: Signal<Option<bool>>,
     import_complete: Cell<bool>,
     body: ElementRef,
+    page_zoom: workspace_motion::PageZoom,
 }
 impl Document {
     fn editable_body_ready(&self) -> bool {
@@ -611,6 +577,7 @@ struct Shell {
     closed: RefCell<Vec<ClosedTab>>,
     imports: large_file::ImportQueue,
     root: Signal<Option<PathBuf>>,
+    workspace_history: Signal<Vec<PathBuf>>,
     failed_root: Signal<Option<WorkspaceIssue>>,
     sidebar: Signal<bool>,
     toolbox_open: Signal<bool>,
@@ -627,7 +594,7 @@ struct Shell {
     palette_query: Signal<String>,
     quick_scope: Signal<QuickScope>,
     quick_generation: Cell<u64>,
-    quick_focus_origin: Cell<Option<(u64, bool)>>,
+    quick_focus_origin: RefCell<Option<QuickFocusOrigin>>,
     quick_command: ComponentRef<nsh_base::Command>,
     quick_composing: Signal<bool>,
     open_title_menu: Signal<Option<title_menu::Selection>>,
@@ -645,11 +612,26 @@ struct Shell {
     saving_explicitly: Signal<bool>,
     last_save_receipt: Signal<Option<save_status::SaveReceipt>>,
     split: Signal<Option<Rc<Document>>>,
+    shelf_pair: Signal<Option<split_tabs::ShelfPair>>,
+    tab_actions: tab_actions::State,
+    tab_drag: tab_drag::State,
+    handoff_pending: Signal<bool>,
+    library_drop: workspace_motion::LibraryDrop,
+    settings_pane: Signal<Option<tab_drag::Edge>>,
+    quiet_drawer: Signal<bool>,
+    sidebar_focus: Signal<bool>,
+    sidebar_host: ElementRef,
+    library_launcher: ElementRef,
+    folder_search_input: ElementRef,
+    folder_replace: sidebar_search::ReplaceController,
+    writing_modes: writing_modes::State,
     split_down: Signal<bool>,
+    preferred_split: Signal<bool>,
     split_share: Signal<f32>,
     second_active: Signal<bool>,
     expanded: Signal<Vec<PathBuf>>,
     hits: Signal<Vec<SearchHit>>,
+    search_scope: Signal<sidebar_search::SearchScope>,
     search_query: Signal<String>,
     search_origin: Signal<Option<(PathBuf, String, SearchFlags)>>,
     search_flags: Signal<SearchFlags>,
@@ -719,9 +701,17 @@ impl Shell {
 
     fn selected_document(&self) -> Option<Rc<Document>> {
         if self.second_active.get() {
-            self.split.get().or_else(|| self.primary())
+            self.visible_split().or_else(|| self.primary())
         } else {
             self.primary()
+        }
+    }
+
+    fn visible_split(&self) -> Option<Rc<Document>> {
+        if self.shelf_pair.get().is_some_and(|pair| pair.suspended) {
+            None
+        } else {
+            self.split.get()
         }
     }
 
@@ -780,6 +770,7 @@ impl Shell {
         }
         if close {
             self.settings_view.discard_font_size_draft();
+            self.settings_pane.set(None);
         }
         self.settings_tab.set(if close {
             SettingsTab::Closed
@@ -801,14 +792,85 @@ impl Shell {
     }
 
     fn activate_primary(&self, id: u64) {
-        self.compact_drawer.set(false);
+        if window_metrics::sidebar_is_drawer(self.content_width()) {
+            self.drawer().set(false);
+        }
         self.leave_editor_document(Some(id));
         if let Some(previous) = self.primary().filter(|previous| previous.id != id) {
             session_recovery::keep_scroll(&previous);
         }
+        if let Some(mut pair) = self.shelf_pair.get_untracked() {
+            if self.is_bookshelf() || pair.suspended {
+                if !pair.suspended {
+                    pair.second_active = self.second_active.get_untracked();
+                    if let Some(secondary) = self.visible_split() {
+                        session_recovery::keep_scroll(&secondary);
+                    }
+                }
+                pair.suspended = id != pair.primary;
+            } else {
+                pair.primary = id;
+            }
+            self.shelf_pair.set(Some(pair));
+        }
         self.active.set(id);
         self.second_active.set(false);
         self.show_documents();
+    }
+
+    fn activate_shelf_pair(self: &Rc<Self>, primary: u64, second: bool) {
+        let Some(mut pair) = self
+            .shelf_pair
+            .get_untracked()
+            .filter(|pair| pair.primary == primary)
+        else {
+            return;
+        };
+        if self.split.get_untracked().is_none() {
+            return;
+        }
+        let target = if second { pair.secondary } else { pair.primary };
+        self.leave_editor_document(Some(target));
+        if let Some(previous) = self.current().filter(|previous| previous.id != target) {
+            session_recovery::keep_scroll(&previous);
+        }
+        if window_metrics::sidebar_is_drawer(self.content_width()) {
+            self.drawer().set(false);
+        }
+        pair.suspended = false;
+        pair.second_active = second;
+        self.shelf_pair.set(Some(pair));
+        self.active.set(primary);
+        self.second_active.set(second);
+        self.show_documents();
+        self.restore_editor_focus();
+    }
+
+    fn focus_open_document(self: &Rc<Self>, id: u64) -> bool {
+        if self.handoff_pending.get() || self.modal.get() {
+            return false;
+        }
+        if let Some(pair) = self.shelf_pair.get_untracked()
+            && (id == pair.primary || id == pair.secondary)
+        {
+            let second = if pair.primary == pair.secondary {
+                if pair.suspended {
+                    pair.second_active
+                } else {
+                    self.second_active.get()
+                }
+            } else {
+                id == pair.secondary
+            };
+            self.activate_shelf_pair(pair.primary, second);
+            return true;
+        }
+        if !self.docs.with(|docs| docs.iter().any(|doc| doc.id == id)) {
+            return false;
+        }
+        self.activate_primary(id);
+        self.restore_editor_focus();
+        true
     }
 
     fn leave_editor_document(&self, next: Option<u64>) {
@@ -818,9 +880,10 @@ impl Shell {
     }
 
     fn body_blurred(&self, doc: &Document, second: bool, rich: bool) {
-        if doc.editing_focus.get_untracked() == Some(rich) {
-            doc.editing_focus.set(None);
+        if !self.owner.is_live() {
+            return;
         }
+        clear_editor_focus(doc.editing_focus, rich);
         let same_document_switch = self.current().is_some_and(|current| {
             current.id == doc.id
                 && (self.second_active.get() != second
@@ -833,16 +896,22 @@ impl Shell {
     }
 
     fn body_focused(&self, doc: &Rc<Document>, second: bool, rich: bool) {
+        if !self.owner.is_live() {
+            return;
+        }
         self.goto_line.advance_focus();
         let shown = if second {
-            self.split.get()
+            self.visible_split()
         } else {
             self.primary()
         };
-        if !self.settings_active()
+        if (!self.settings_active() || self.settings_pane.get().is_some())
             && shown.is_some_and(|shown| Rc::ptr_eq(&shown, doc))
             && doc.displayed_rich() == rich
         {
+            if self.settings_pane.get().is_some() {
+                self.settings_tab.set(SettingsTab::Inactive);
+            }
             self.leave_editor_document(Some(doc.id));
             self.second_active.set(second);
             doc.editing_focus.set(Some(rich));
@@ -853,36 +922,51 @@ impl Shell {
     fn leave_second_group(&self) {
         self.leave_editor_document(self.primary().map(|doc| doc.id));
         self.split.set(None);
+        self.shelf_pair.set(None);
         self.recovery_split.borrow_mut().take();
         self.second_active.set(false);
     }
 
     fn step_document_tab(self: &Rc<Self>, forward: bool) {
-        if self.settings_active() {
-            let target = self
-                .docs
-                .with(|docs| (if forward { docs.first() } else { docs.last() }).map(|doc| doc.id));
-            if let Some(target) = target {
-                self.activate_primary(target);
-            }
-        } else if self.second_active.get() {
-            self.notice
-                .set("当前编辑组只有一个标签，已保持当前组".into());
-        } else {
-            let target = self.docs.with(|docs| {
-                let at = docs.iter().position(|doc| doc.id == self.active.get())?;
-                let next = if forward { at + 1 } else { at + docs.len() - 1 };
-                Some(docs[next % docs.len()].id)
-            });
-            if let Some(target) = target {
-                self.activate_primary(target);
-            }
-        }
-        self.restore_editor_focus();
+        tab_actions::step(self, forward);
     }
 
     fn preference(&self, id: &str) -> serde_json::Value {
         self.settings.effective(id, self.root.get().as_deref()).0
+    }
+
+    fn is_bookshelf(&self) -> bool {
+        self.is_quiet_writing() || self.preference(settings::WORKBENCH_LAYOUT) == "bookshelf"
+    }
+
+    fn is_quiet_writing(&self) -> bool {
+        self.writing_modes.layout.get() == writing_modes::Layout::Quiet
+    }
+
+    fn toggle_workbench_layout(&self) {
+        let layout = if self.preference(settings::WORKBENCH_LAYOUT) == "bookshelf" {
+            "modern"
+        } else {
+            "bookshelf"
+        };
+        if !self
+            .settings
+            .apply(settings::WORKBENCH_LAYOUT, None, Some(layout.into()))
+        {
+            self.notice
+                .set(self.settings.error.get().unwrap_or_default());
+        }
+    }
+
+    fn remember_split_axis(&self, down: bool) {
+        let direction = if down { "down" } else { "right" };
+        if !self
+            .settings
+            .apply(settings::SPLIT_DIRECTION, None, Some(direction.into()))
+        {
+            self.notice
+                .set(self.settings.error.get().unwrap_or_default());
+        }
     }
 
     fn source_wrap(&self, doc: &Document) -> bool {
@@ -972,12 +1056,13 @@ impl Shell {
             closed: RefCell::new(vec![]),
             imports: Default::default(),
             root: signal(None),
+            workspace_history: signal(workspace_menu::initial_history()),
             failed_root: signal(None),
             sidebar: signal(true),
             toolbox_open: signal(false),
-            sidebar_width: signal(metric("sidebar")),
+            sidebar_width: signal(window_metrics::DEFAULT_SIDEBAR_WIDTH),
             compact_drawer: signal(false),
-            sidebar_drag_start: signal(232.0),
+            sidebar_drag_start: signal(window_metrics::DEFAULT_SIDEBAR_WIDTH),
             notice: signal(String::new()),
             panel: signal(String::new()),
             line_endings_target: Cell::new(None),
@@ -988,7 +1073,7 @@ impl Shell {
             palette_query: signal(String::new()),
             quick_scope: signal(QuickScope::All),
             quick_generation: Cell::new(0),
-            quick_focus_origin: Cell::new(None),
+            quick_focus_origin: RefCell::new(None),
             quick_command: component_ref(),
             quick_composing: signal(false),
             open_title_menu: signal(None),
@@ -1006,11 +1091,26 @@ impl Shell {
             saving_explicitly: signal(false),
             last_save_receipt: signal(None),
             split: signal(None),
+            shelf_pair: signal(None),
+            tab_actions: tab_actions::State::new(),
+            tab_drag: tab_drag::State::new(),
+            handoff_pending: signal(false),
+            library_drop: workspace_motion::LibraryDrop::new(),
+            settings_pane: signal(None),
+            quiet_drawer: signal(false),
+            sidebar_focus: signal(false),
+            sidebar_host: element_ref(),
+            library_launcher: element_ref(),
+            folder_search_input: element_ref(),
+            folder_replace: sidebar_search::ReplaceController::new(),
+            writing_modes: writing_modes::State::new(),
             split_down: signal(false),
+            preferred_split: signal(false),
             split_share: signal(splitter::EQUAL_SHARE),
             second_active: signal(false),
             expanded: signal(vec![]),
             hits: signal(vec![]),
+            search_scope: signal(sidebar_search::SearchScope::Folder),
             search_query: signal(String::new()),
             search_origin: signal(None),
             search_flags: signal(SearchFlags::default()),
@@ -1027,6 +1127,12 @@ impl Shell {
             quick_notice: signal(SearchStatus::default()),
             quick_scanning: signal(false),
             quick_cancel: RefCell::new(None),
+        });
+        let split_preference = s.clone();
+        effect(move || {
+            split_preference
+                .preferred_split
+                .set(split_preference.preference(settings::SPLIT_DIRECTION) == "down");
         });
         s.track_zen_window_placement();
         let preferences = s.clone();
@@ -1196,7 +1302,10 @@ impl Shell {
         on_key("escape", move |_| escape.handle_escape());
         let source_escape = {
             let escape = s.clone();
-            computed(move || escape.zen_source_escape())
+            computed(move || {
+                escape.zen_source_escape()
+                    || (escape.navigation_drawer_open() && escape.panel.get().is_empty())
+            })
         };
         let escape = s.clone();
         effect(move || {
@@ -1265,15 +1374,22 @@ impl Shell {
         let room = self.title_room() - self.title_menu_end() - TITLE_SEARCH_GAP - TITLE_DRAG_MIN;
         let desired = if self.compact_menu() {
             metric("field")
+        } else if self.is_bookshelf() {
+            168.0
         } else {
             360.0
         };
-        px(room.clamp(0.0, desired))
+        let reserve = if self.is_bookshelf() && !self.compact_menu() {
+            106.0
+        } else {
+            0.0
+        };
+        px((room - reserve).clamp(0.0, desired))
     }
 
     fn title_search_left(&self) -> f32 {
         let after_menu = self.title_menu_end() + TITLE_SEARCH_GAP;
-        if self.compact_menu() {
+        if self.compact_menu() || self.is_bookshelf() {
             return after_menu;
         }
         let search = self.title_search_width().0;
@@ -1284,20 +1400,38 @@ impl Shell {
     }
 
     fn drawer(&self) -> Signal<bool> {
-        if self.compact_menu() {
-            self.compact_drawer
+        if window_metrics::sidebar_is_drawer(self.content_width()) {
+            if self.is_quiet_writing() {
+                self.quiet_drawer
+            } else {
+                self.compact_drawer
+            }
         } else {
             self.sidebar
         }
     }
 
+    fn navigation_drawer_open(&self) -> bool {
+        window_metrics::sidebar_is_drawer(self.content_width()) && self.drawer().get()
+    }
+
     fn toggle_files(self: &Rc<Self>) {
+        if self.is_quiet_writing() {
+            if window_metrics::sidebar_is_drawer(self.content_width()) {
+                workspace_motion::library_transition();
+                self.quiet_drawer.update(|open| *open = !*open);
+                if !self.quiet_drawer.get() {
+                    self.restore_editor_focus();
+                }
+            }
+            return;
+        }
         if self.toolbox_open.get_untracked() {
             self.toolbox_open.set(false);
             self.drawer().set(true);
             return;
         }
-        if self.panel.get() == "folder" {
+        if matches!(self.panel.get().as_str(), "folder" | "outline") {
             self.close_panel();
             self.drawer().set(true);
         } else if self.settings_active() {
@@ -1309,7 +1443,25 @@ impl Shell {
     }
 
     fn toolbox_visible(&self) -> bool {
-        self.toolbox_open.get() && !self.zen.get() && !self.settings_active()
+        self.toolbox_open.get()
+            && !self.zen.get()
+            && !self.settings_active()
+            && !self.is_quiet_writing()
+    }
+
+    fn toggle_outline(self: &Rc<Self>) {
+        if self.escape_blocked() || self.zen.get() {
+            return;
+        }
+        if self.panel.with(|panel| panel == "outline") {
+            self.close_panel();
+            return;
+        }
+        self.close_panel();
+        self.compact_drawer.set(false);
+        self.toolbox_open.set(false);
+        self.show_documents();
+        self.panel.set("outline".into());
     }
 
     fn show_title_menu(self: &Rc<Self>, group: Option<MenuGroup>) {
@@ -1439,6 +1591,7 @@ impl Shell {
             pending_mode: self.owner.run(|| signal(None)),
             import_complete: Cell::new(false),
             body: self.owner.run(element_ref),
+            page_zoom: self.owner.run(workspace_motion::PageZoom::new),
         })
     }
     fn show_new(&self, doc: Rc<Document>) {
@@ -1460,6 +1613,9 @@ impl Shell {
     fn blocked(&self, id: &str) -> Option<String> {
         if id == text_transform_panel::COMMAND {
             return text_transform_panel::command_block_reason(self);
+        }
+        if id == crate::native_menu::OUTLINE_COMMAND && self.zen.get() {
+            return Some("请先退出专注模式。".into());
         }
         if id == "texzi.view.openPagedPreview" && !large_file::current_page_available(self) {
             return Some(NO_PAGED_PREVIEW.into());
@@ -1647,6 +1803,8 @@ impl Shell {
         };
         if let Err(error) = self.open_canonical_file(path) {
             self.explain("读取失败", &error);
+        } else if window_metrics::sidebar_is_drawer(self.content_width()) {
+            self.drawer().set(false);
         }
     }
 
@@ -1659,6 +1817,9 @@ impl Shell {
         path: PathBuf,
         restored_view: Option<session_recovery::EditorView>,
     ) -> Result<Rc<Document>, String> {
+        if self.folder_replace.reserves(&path, None) || self.handoff_pending.get() {
+            return Err("此文件正在执行替换、撤回或标签交接，请稍后再打开。".into());
+        }
         if let Some(doc) = self.docs.with(|ds| {
             ds.iter()
                 .find(|d| {
@@ -1670,12 +1831,16 @@ impl Shell {
                 .cloned()
         }) {
             self.remember(&path);
-            self.activate_primary(doc.id);
-            self.restore_editor_focus();
+            if !self.focus_open_document(doc.id) {
+                return Err("当前窗口暂不能切换已打开的标签。".into());
+            }
             return Ok(doc);
         }
         let file =
             texzi_document::files::paged::FileSource::open(&path).map_err(|e| e.to_string())?;
+        if self.folder_replace.reserves(&path, Some(&file)) {
+            return Err("此文件正在执行跨文件替换或撤回，请稍后再打开。".into());
+        }
         if file.len >= LARGE_BYTES
             || restored_view.is_some()
                 && session_recovery::restoring_archived_original(self, self.next.get(), &path)
@@ -1727,6 +1892,7 @@ impl Shell {
 
     fn show_folder(&self, path: PathBuf) {
         self.failed_root.set(None);
+        workspace_menu::remember(self, &path);
         self.root.set(Some(path));
         self.sidebar.set(true);
         self.drawer().set(true);
@@ -1857,14 +2023,14 @@ impl Shell {
         Ok(())
     }
 
-    fn open_dropped(self: &Rc<Self>, uris: &[String]) {
-        if self.modal.get() {
-            return;
+    fn open_dropped(self: &Rc<Self>, uris: &[String]) -> bool {
+        if self.modal.get() || self.handoff_pending.get() {
+            return false;
         }
         if self.panel_composing() || self.current().is_some_and(|doc| doc.gate.busy()) {
             self.notice
                 .set("请先完成或取消中文组合，再拖入文件。".into());
-            return;
+            return false;
         }
         let mut folders = Vec::new();
         let mut failures = Vec::new();
@@ -1908,6 +2074,7 @@ impl Shell {
         if !failures.is_empty() {
             self.explain("部分拖入项未打开", &failures.join("\n"));
         }
+        !uris.is_empty() && failures.is_empty()
     }
 
     fn pick(self: &Rc<Self>, folder: bool) {
@@ -2028,6 +2195,12 @@ impl Shell {
                     choose_path = false;
                 }
                 let path = destination.as_ref().unwrap();
+                if self.folder_replace.reserves(path, None)
+                    || texzi_document::files::paged::FileSource::open(path)
+                        .is_ok_and(|file| self.folder_replace.reserves(path, Some(&file)))
+                {
+                    return Err("此文件正在执行跨文件替换或撤回，请稍后再保存。".into());
+                }
                 let replace = original.as_deref() == Some(path.as_path());
                 let pending_notice = format!("正在保存 {}", doc.name());
                 self.notice.set(pending_notice.clone());
@@ -2153,7 +2326,7 @@ impl Shell {
         }));
     }
     fn close_window(self: &Rc<Self>) {
-        if self.modal.get() {
+        if self.modal.get() || self.handoff_pending.get() {
             return;
         }
         if self.saving_explicitly.get() {
@@ -2262,23 +2435,55 @@ impl Shell {
             }
         }
     }
+    fn request_close_target(self: &Rc<Self>, target: tab_actions::Target) {
+        use tab_actions::Target;
+        if self.modal.get() || self.saving_explicitly.get() || self.tab_actions.locked(target) {
+            tab_actions::close_finished(self, target, false);
+            return;
+        }
+        match target {
+            Target::Document(id) => self.close_tab(id),
+            Target::Secondary(id) => {
+                let live = self
+                    .split
+                    .get()
+                    .is_some_and(|doc| doc.id == id && !doc.gate.busy());
+                if live {
+                    self.leave_second_group();
+                    self.restore_editor_focus();
+                }
+                tab_actions::close_finished(self, target, live);
+            }
+            Target::Settings => {
+                self.dismiss_settings(true);
+                tab_actions::close_finished(self, target, true);
+            }
+        }
+    }
+
     fn close_tab(self: &Rc<Self>, id: u64) {
+        let target = tab_actions::Target::Document(id);
         if self.modal.get() {
+            tab_actions::close_finished(self, target, false);
             return;
         }
         if self.saving_explicitly.get() {
             self.notice.set("保存完成后可关闭标签".into());
+            tab_actions::close_finished(self, target, false);
             return;
         }
         if self.auto_saving.get() == Some(id) {
             self.notice.set("自动保存完成后可关闭此标签".into());
+            tab_actions::close_finished(self, target, false);
             return;
         }
         let Some(doc) = self.docs.with(|ds| ds.iter().find(|d| d.id == id).cloned()) else {
+            tab_actions::close_finished(self, target, true);
             return;
         };
         if doc.gate.busy() {
             self.notice.set("请先完成或取消中文组合".into());
+            tab_actions::close_finished(self, target, false);
             return;
         }
         if let Some(second) = self.split.get().filter(|d| d.id == id) {
@@ -2288,8 +2493,10 @@ impl Shell {
                 }
             });
             self.split.set(None);
+            self.shelf_pair.set(None);
             self.second_active.set(false);
             self.active.set(id);
+            tab_actions::close_finished(self, target, true);
             return;
         }
         if doc.needs_close_confirmation() {
@@ -2314,18 +2521,24 @@ impl Shell {
                         .show()
                 },
                 move |result| {
+                    let mut closed = false;
                     if result.is_ok_and(|r| r.action.as_deref() == Some("discard")) {
                         match session_recovery::remove_closed_tab(&s, id) {
-                            Ok(()) => s.remove(id),
+                            Ok(()) => {
+                                s.remove(id);
+                                closed = true;
+                            }
                             Err(error) => s.explain("无法更新恢复记录", &error.to_string()),
                         }
                     }
                     s.restore_editor_focus();
+                    tab_actions::close_finished(&s, target, closed);
                 },
             );
         } else {
             self.remove(id);
             session_recovery::checkpoint(self, true);
+            tab_actions::close_finished(self, target, true);
         }
     }
 
@@ -2362,8 +2575,11 @@ impl Shell {
         {
             self.recovery_split.borrow_mut().take();
         }
-        if self.split.with(|d| d.as_ref().is_some_and(|d| d.id == id)) {
+        if self.split.with(|d| d.as_ref().is_some_and(|d| d.id == id))
+            || self.shelf_pair.get().is_some_and(|pair| pair.primary == id)
+        {
             self.split.set(None);
+            self.shelf_pair.set(None);
             self.second_active.set(false);
         }
         self.docs.update(|ds| {
@@ -2453,7 +2669,7 @@ impl Shell {
         Ok(())
     }
     fn split_editor(self: &Rc<Self>, down: bool) {
-        if self.split.get().is_some() {
+        if self.split.get().is_some() || self.settings_pane.get().is_some() {
             self.notice
                 .set("继续新建编辑组尚未完成，已保留当前两组和原布局".into());
             return;
@@ -2475,6 +2691,72 @@ impl Shell {
         }
     }
 
+    fn request_tab_split(self: &Rc<Self>, target: tab_actions::Target, edge: tab_drag::Edge) {
+        use tab_actions::Target;
+        if self.split.get().is_some()
+            || self.settings_pane.get().is_some()
+            || tab_actions::interactions_blocked(self)
+        {
+            return;
+        }
+        if target == Target::Settings && self.settings_tab.get() != SettingsTab::Closed {
+            self.settings_pane.set(Some(edge));
+            self.settings_tab.set(SettingsTab::Active);
+            self.restore_editor_focus();
+            return;
+        }
+        let Target::Document(id) = target else {
+            return;
+        };
+        let Some(document) = self
+            .docs
+            .with(|docs| docs.iter().find(|doc| doc.id == id).cloned())
+        else {
+            return;
+        };
+        let Some(active) = self.primary() else {
+            return;
+        };
+        if !document.editable_body_ready()
+            || !active.editable_body_ready()
+            || document.gate.busy()
+            || active.gate.busy()
+        {
+            self.notice.set("所选标签当前不能拆分。".into());
+            return;
+        }
+        if id == active.id {
+            self.split_editor(edge.down());
+            if edge.first() && self.visible_split().is_some() {
+                self.focus_group(1);
+            }
+            return;
+        }
+        session_recovery::keep_scroll(&document);
+        session_recovery::keep_scroll(&active);
+        let (first, second) = if edge.first() {
+            (document, active)
+        } else {
+            (active, document)
+        };
+        self.activate_primary(first.id);
+        self.split_share.set(splitter::EQUAL_SHARE);
+        self.split_down.set(edge.down());
+        self.shelf_pair.set(Some(split_tabs::ShelfPair::new(
+            first.id,
+            second.id,
+            !edge.first(),
+        )));
+        self.split.set(Some(second));
+        self.focus_group(if edge.first() { 1 } else { 2 });
+        self.restore_editor_focus();
+        session_recovery::checkpoint(self, true);
+    }
+
+    fn request_tab_detach(self: &Rc<Self>, target: tab_actions::Target) {
+        tab_handoff::send(self, target);
+    }
+
     fn mount_split(self: &Rc<Self>, doc: &Rc<Document>, down: bool) -> Option<Rc<Document>> {
         if !doc.editable_body_ready() || self.split.get().is_some() {
             return None;
@@ -2488,6 +2770,11 @@ impl Shell {
         };
         self.split_share.set(splitter::EQUAL_SHARE);
         self.split.set(Some(second.clone()));
+        self.shelf_pair.set(Some(split_tabs::ShelfPair::new(
+            self.active.get(),
+            second.id,
+            false,
+        )));
         self.split_down.set(down);
         Some(second)
     }
@@ -2520,6 +2807,7 @@ impl Shell {
             pending_mode: signal(None),
             import_complete: Cell::new(doc.import_complete.get()),
             body: element_ref(),
+            page_zoom: workspace_motion::PageZoom::new(),
         }))
     }
     fn focus_group(&self, index: u8) {
@@ -2529,12 +2817,12 @@ impl Shell {
                 .set(format!("编辑组 {index} 不存在，未创建新文档"));
             return;
         }
-        if index == 2 && self.split.get().is_none() {
+        if index == 2 && self.visible_split().is_none() {
             self.notice.set("编辑组 2 不存在，未创建新文档".into());
             return;
         }
         let next = if index == 2 {
-            self.split.get()
+            self.visible_split()
         } else {
             self.primary()
         };
@@ -2603,7 +2891,7 @@ impl Shell {
     }
 
     fn handle_rich_escape(self: &Rc<Self>, document: u64, second: bool) {
-        if self.zen.get()
+        if (self.zen.get() || self.navigation_drawer_open())
             && self.second_active.get() == second
             && self
                 .current()
@@ -2618,6 +2906,12 @@ impl Shell {
             self.zen_exit.escape(None, true);
             return;
         }
+        if tab_drag::cancel(self)
+            || tab_actions::cancel_close(self)
+            || workspace_motion::cancel_drop(self)
+        {
+            return;
+        }
         if self.panel.get() == goto_line::PANEL {
             self.zen_exit.escape(None, true);
             goto_line::escape(self);
@@ -2627,12 +2921,18 @@ impl Shell {
         } else if self.panel.get() == text_transform_panel::PANEL {
             self.zen_exit.escape(None, true);
             text_transform_panel::escape(self);
-        } else if !self.panel.get().is_empty() {
+        } else if !self.panel.get().is_empty()
+            && !(self.is_quiet_writing()
+                && matches!(self.panel.get().as_str(), "outline" | "folder"))
+        {
             self.zen_exit.escape(None, true);
             self.close_panel();
         } else if self.toolbox_visible() {
             self.dismiss_toolbox();
-        } else {
+        } else if self.navigation_drawer_open() {
+            self.drawer().set(false);
+            self.restore_editor_focus();
+        } else if !self.dismiss_quiet_writing() {
             let stamp = self.zen.get().then(|| self.zen_stamp()).flatten();
             match self.zen_exit.escape(stamp, false) {
                 crate::zen_state::EscapeAction::Exit => self.set_zen(false),
@@ -2654,7 +2954,7 @@ impl Shell {
         let owned_editor_panel = find_panel::is_open(&panel)
             || matches!(
                 panel.as_str(),
-                goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL
+                goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL | "outline"
             );
         if panel == line_endings::PANEL {
             self.line_endings_target.set(None);
@@ -2697,22 +2997,42 @@ impl Shell {
             self.restore_editor_focus();
         }
     }
-    fn close_quick_on_press_outside(self: &Rc<Self>, workbench_focused: Signal<bool>) {
+    fn close_quick_on_press_outside(
+        self: &Rc<Self>,
+        position: &Point<Points>,
+        workbench_focused: Signal<bool>,
+    ) {
         if !is_quick_panel(&self.panel.get()) {
             return;
         }
+        let origin_body = self
+            .quick_focus_origin
+            .borrow()
+            .as_ref()
+            .and_then(|origin| origin.document.upgrade())
+            .map(|doc| doc.body);
+        let position = *position;
         let generation = self.quick_generation.get();
         self.hide_quick();
 
-        // Keep the focus assigned by this press. A press on blank space
-        // clears the search field without giving focus to another control.
         let shell = Rc::downgrade(self);
         self.owner.run(|| {
             spawn(async move {
                 let _ = next_frame().await;
+                let in_origin_body = if let Some(body) = origin_body {
+                    body.measure().await.is_some_and(|measured| {
+                        Bounds {
+                            origin: measured.page,
+                            size: measured.frame.size,
+                        }
+                        .contains(&position)
+                    })
+                } else {
+                    false
+                };
                 if let Some(shell) = shell.upgrade()
                     && shell.quick_generation.get() == generation
-                    && !workbench_focused.get()
+                    && (in_origin_body || !workbench_focused.get())
                     && shell.panel.get().is_empty()
                     && !shell.modal.get()
                     && shell.open_title_menu.get().is_none()
@@ -2733,23 +3053,39 @@ impl Shell {
     }
 
     fn focus_quick_origin(&self) {
+        let origin = self.quick_focus_origin.take();
         if !self.settings_active()
-            && let Some((id, second)) = self.quick_focus_origin.get()
+            && let Some(origin) = origin
         {
-            let still_open = if second {
-                self.split.get()
+            let still_open = if origin.second {
+                self.visible_split()
             } else {
                 self.primary()
             };
-            if still_open.is_some_and(|doc| doc.id == id) {
-                self.focus_group(if second { 2 } else { 1 });
+            if let Some(doc) = still_open.filter(|doc| {
+                origin
+                    .document
+                    .upgrade()
+                    .is_some_and(|before| Rc::ptr_eq(&before, doc))
+            }) {
+                if doc.displayed_rich() == origin.rich
+                    && let Some((revision, selection)) = origin.selection
+                    && let Ok(snapshot) = doc.gate.selection_view().snapshot()
+                    && snapshot.revision == revision
+                {
+                    let _ =
+                        doc.gate
+                            .selection_view()
+                            .select(revision, snapshot.view_epoch, selection);
+                }
+                self.focus_group(if origin.second { 2 } else { 1 });
                 return;
             }
         }
         self.focus_active_page();
     }
     fn search_folder(self: &Rc<Self>) {
-        if self.root.with(Option::is_some) {
+        if sidebar_search::folder_scope(self) {
             sidebar_search::run_folder(self, false);
         } else {
             find_panel::sidebar_submit(self);
@@ -2764,7 +3100,7 @@ impl Shell {
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
             log::info!("TX_SHELL_COMMAND id={id} modal={}", self.modal.get());
         }
-        if self.modal.get() || self.panel_composing() {
+        if self.modal.get() || self.panel_composing() || self.handoff_pending.get() {
             return;
         }
         if self.settings_blocks_command(id) {
@@ -2794,31 +3130,35 @@ impl Shell {
         }
         self.owner.run(|| action(self));
     }
-    fn open_quick(self: &Rc<Self>, mode: &str) {
-        if !is_quick_panel(&self.panel.get()) {
-            self.quick_focus_origin
-                .set(self.current().map(|doc| (doc.id, self.second_active.get())));
+    fn open_spotlight(self: &Rc<Self>, scope: QuickScope) {
+        if self.panel.with(|panel| panel == "spotlight") {
+            self.quick_scope.set(scope);
+            if let Some(api) = self.quick_command.api::<nsh_base::CommandApi>() {
+                api.focus();
+            }
+            return;
         }
+        self.quick_focus_origin.replace(self.current().map(|doc| {
+            QuickFocusOrigin {
+                document: Rc::downgrade(&doc),
+                second: self.second_active.get(),
+                rich: doc.displayed_rich(),
+                selection: doc
+                    .gate
+                    .selection_view()
+                    .snapshot()
+                    .ok()
+                    .map(|snapshot| (snapshot.revision, snapshot.selections)),
+            }
+        }));
         self.quick_generation
             .set(self.quick_generation.get().wrapping_add(1));
         self.palette_query.set(String::new());
-        self.quick_scope.set(QuickScope::All);
-        let same_mode = self.panel.get() == mode;
-        if !same_mode {
-            self.quick_composing.set(false);
-        }
-        if quick_lists_files(mode) {
-            self.quick_files.set(vec![]);
-            self.quick_notice.set("正在准备文件候选".into());
-        }
-        if !same_mode {
-            self.panel.set(mode.into());
-        } else if quick_lists_files(mode) {
-            self.start_quick(self.root.get());
-        }
-        if same_mode && let Some(api) = self.quick_command.api::<nsh_base::CommandApi>() {
-            api.focus();
-        }
+        self.quick_scope.set(scope);
+        self.quick_composing.set(false);
+        self.quick_files.set(vec![]);
+        self.quick_notice.set("正在准备文件候选".into());
+        self.panel.set("spotlight".into());
     }
     fn run_ready(self: &Rc<Self>, id: &str) {
         if let Some(option) = find_panel::Toggle::command(id) {
@@ -2837,19 +3177,48 @@ impl Shell {
             line_endings::COMMAND => line_endings::open(self),
             "texzi.file.saveAll" => self.save(true,false),
             "texzi.folder.close"=>self.close_workspace(),
-            "texzi.window.close"=>self.close_window(),"texzi.tab.close"=>if self.settings_active(){self.dismiss_settings(true);}else if self.second_active.get(){self.leave_second_group();}else{self.close_tab(self.active.get());},
+            "texzi.window.close"=>self.close_window(),"texzi.tab.close"=> {
+                let target = if self.settings_active() {
+                    tab_actions::Target::Settings
+                } else if let Some(doc) = self.visible_split().filter(|_| self.second_active.get()) {
+                    tab_actions::Target::Secondary(doc.id)
+                } else {
+                    tab_actions::Target::Document(self.active.get())
+                };
+                tab_actions::request_close(self, target);
+            },
             "texzi.window.new"=>match session_recovery::spawn_blank_window(){Ok(())=>self.notice.set("已启动新的 texzi 窗口".into()),Err(e)=>self.explain("新建窗口失败",&e.to_string())},
             "texzi.group.splitRight"|"texzi.group.splitDown"=>self.split_editor(id.ends_with("Down")),
             "texzi.group.joinAll"=>{self.leave_second_group();self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());},
             "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
-            "texzi.sidebar.toggle"=>if self.toolbox_visible(){self.dismiss_toolbox()}else{self.drawer().update(|v|*v=!*v)},"texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前纯文本视图：自动换行已开启"}else{"当前纯文本视图：自动换行已关闭"}.into());},
+            "texzi.sidebar.toggle"=> {
+                workspace_motion::library_transition();
+                if self.toolbox_visible() {
+                    self.dismiss_toolbox();
+                } else {
+                    let drawer = self.drawer();
+                    let closing = drawer.get();
+                    drawer.set(!closing);
+                    if closing && window_metrics::sidebar_is_drawer(self.content_width()) {
+                        self.restore_editor_focus();
+                    }
+                }
+            },
+            "texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前纯文本视图：自动换行已开启"}else{"当前纯文本视图：自动换行已关闭"}.into());},
+            "texzi.view.pageZoomIn" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::In); },
+            "texzi.view.pageZoomOut" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::Out); },
+            "texzi.view.pageZoomReset" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::Reset); },
             "texzi.view.toggleZen"=>self.toggle_zen(),
+            crate::native_menu::TYPEWRITER_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Typewriter),
+            crate::native_menu::WRITING_SPOTLIGHT_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Spotlight),
+            crate::native_menu::QUIET_WRITING_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Quiet),
+            crate::native_menu::OUTLINE_COMMAND => self.toggle_outline(),
             "texzi.view.exitZen"=>self.set_zen(false),
             "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
-            "texzi.commandPalette.open"=>self.open_quick("commands"),
-            "texzi.navigation.spotlight"=>self.open_quick("spotlight"),
-            "texzi.navigation.quickOpen"=>self.open_quick("files"),
+            "texzi.commandPalette.open"=>self.open_spotlight(QuickScope::Commands),
+            "texzi.navigation.spotlight"=>self.open_spotlight(QuickScope::All),
+            "texzi.navigation.quickOpen"=>self.open_spotlight(QuickScope::Files),
             "texzi.settings.open"=>{self.settings_view.open_appearance();self.open_settings(true);},
             "texzi.view.openPagedPreview"=>large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
@@ -3111,7 +3480,7 @@ impl Shell {
             FormatAction::Paragraph => doc.controls.blocks.begin(),
             FormatAction::Link => doc.controls.resources.begin(ResourceKind::Link),
             FormatAction::Image => doc.controls.resources.begin(ResourceKind::Image),
-            FormatAction::Table => doc.controls.table.begin(),
+            FormatAction::Table => return self.open_table_toolbox(doc),
             FormatAction::CodeLanguage => doc.controls.code.begin(),
             FormatAction::ExitCode => doc.controls.code.exit(),
             FormatAction::Indent(outdent) => doc.controls.code.indent(outdent),
@@ -3165,6 +3534,13 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.sidebar.toggle"
                 | "texzi.editor.toggleWrap"
                 | "texzi.view.toggleZen"
+                | "texzi.view.pageZoomIn"
+                | "texzi.view.pageZoomOut"
+                | "texzi.view.pageZoomReset"
+                | crate::native_menu::TYPEWRITER_COMMAND
+                | crate::native_menu::WRITING_SPOTLIGHT_COMMAND
+                | crate::native_menu::QUIET_WRITING_COMMAND
+                | crate::native_menu::OUTLINE_COMMAND
                 | "texzi.view.exitZen"
                 | "texzi.view.toggleFullScreen"
                 | "texzi.commandPalette.open"
@@ -3260,7 +3636,19 @@ fn source_command(id: &str) -> Option<EditorCommand> {
         _ => return None,
     })
 }
+fn clear_editor_focus(focus: Signal<Option<bool>>, rich: bool) {
+    if untracked(|| focus.try_get()) == Some(Some(rich)) {
+        focus.try_set(None);
+    }
+}
+
+fn source_editor_unmounted(laid_out: Signal<bool>, focus: Signal<Option<bool>>) {
+    laid_out.try_set(false);
+    clear_editor_focus(focus, false);
+}
+
 fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    let handoff = s.handoff_pending;
     let spacing = s.settings.clone();
     let spacing_gate = doc.gate.clone();
     effect(move || {
@@ -3295,6 +3683,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let tab_doc = doc.clone();
     let size_shell = s.clone();
     let height_shell = s.clone();
+    let size_doc = doc.clone();
+    let height_doc = doc.clone();
     let font_shell = s.clone();
     let map_shell = s.clone();
     let map_source = doc.source.clone();
@@ -3321,17 +3711,15 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let image_document_path = doc.path;
     let controls_owner = s.owner;
     let controls_shell = s.clone();
-    let show_path = doc.clone();
     let breadcrumb_doc = doc.clone();
     let breadcrumb_shell = s.clone();
+    let toolbar_doc = doc.clone();
+    let toolbar_shell = s.clone();
     let path = doc.path;
     let root = s.root;
     let zen_doc = doc.clone();
     let status_doc = doc.clone();
-    let mode_doc = doc.clone();
     let zen = s.zen;
-    let format_doc = doc.clone();
-    let format_shell = s.clone();
     let markdown_doc = doc.clone();
     let markdown = computed(move || markdown_doc.is_markdown());
     let column_shell = s.clone();
@@ -3343,13 +3731,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     });
     let paper_width = signal(px(0.0));
     let wide_paper = computed(move || paper_width.get().0 >= 740.0 && !zen.get());
-    let right_inset = move || {
-        px(if markdown.get() && !zen.get() {
-            mode_capsule_width(wide_paper.get()) + 24.0
-        } else {
-            14.0
-        })
-    };
     let table_display_width = computed(move || {
         wide_paper
             .get()
@@ -3440,11 +3821,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let focus_doc = rich_focus_doc.clone();
                 let editing_focus = focus_doc.editing_focus;
                 let switching_mode = focus_doc.pending_mode.get_untracked().is_some();
-                cleanup(move || {
-                    if editing_focus.get_untracked() == Some(true) {
-                        editing_focus.set(None);
-                    }
-                });
+                cleanup(move || clear_editor_focus(editing_focus, true));
                 let blur_shell = focus_shell.clone();
                 let blur_doc = focus_doc.clone();
                 let focus: Rc<dyn Fn()> =
@@ -3468,6 +3845,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let image_document_path = focus_doc.path;
                 let rich_escape = table.clone();
                 let typography = controls_shell.clone();
+                let zoomed = focus_doc.clone();
                 // Use the native view that owns the editor and its viewport tools.
                 let focus_scope = element_ref();
                 focus_scope.on_focus_in(move || focus_shell.body_focused(&focus_doc, second, true));
@@ -3503,6 +3881,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .element_ref(&body)
                                     .component_ref(&rich_reference)
                                     .editor(rich.session())
+                                    .editable(move || !handoff.get())
                                     .outline_folding(true)
                                     .block_drag_handles(true)
                                     .on_block_menu_request(block_menu)
@@ -3516,7 +3895,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                         crate::app::rich_classes_for_editor(
                                             wide_paper.get(),
                                             zen.get(),
-                                            typography.rich_body_font_size(),
+                                            typography.rich_body_font_size() * zoomed.page_zoom.scale(),
                                         )
                                     })
                                     .table_display_width(move || table_display_width.get())
@@ -3555,12 +3934,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let laid_out = focus_doc.source_editor_laid_out;
                 let editing_focus = focus_doc.editing_focus;
                 let switching_mode = focus_doc.pending_mode.get_untracked().is_some();
-                cleanup(move || {
-                    laid_out.set(false);
-                    if editing_focus.get_untracked() == Some(false) {
-                        editing_focus.set(None);
-                    }
-                });
+                cleanup(move || source_editor_unmounted(laid_out, editing_focus));
                 let blur_shell = focus_shell.clone();
                 let blur_doc = focus_doc.clone();
                 let lines_shell = lines_shell.clone();
@@ -3592,6 +3966,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());
                 classes.active_line = Some("bg-(--paper-active-line)".into());
                 let editor = nsh_base::editor::editor()
+                    .read_only(move || handoff.get())
                     .element_ref(&body)
                     .component_ref(&reference)
                     .anchor_wrap_reflow(true)
@@ -3651,8 +4026,14 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         !wrap_limited.get() && wrap_shell.source_wrap_preference(&wrap_doc)
                     })
                     .font_family(move || Some(SharedString::from(font_shell.source_font_family())))
-                    .font_size(move || px(size_shell.source_font_size()))
-                    .line_height(move || px(height_shell.source_font_size() * 1.5))
+                    .font_size({
+                        let doc = size_doc.clone();
+                        move || px(size_shell.source_font_size() * doc.page_zoom.scale())
+                    })
+                    .line_height({
+                        let doc = height_doc.clone();
+                        move || px(height_shell.source_font_size() * doc.page_zoom.scale() * 1.5)
+                    })
                     .line_numbers(move || lines_shell.preference(settings::LINE_NUMBERS) == true)
                     .w_full()
                     .flex_1()
@@ -3677,7 +4058,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 .absolute()
                 .top(px(12.0))
                 .left(px(16.0))
-                .right(right_inset)
+                .right(px(14.0))
                 .z_index(1)
                 .pointer_events(PointerEvents::None)
                 .child(
@@ -3695,82 +4076,41 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         .rounded(px(metric("paperRadius")))
         .overflow_hidden()
         .child(when(
-            move || {
-                !zen.get()
-                    && (!breadcrumb_shell.compact_menu() || current_panel.get() == "folder")
-                    && path.with(Option::is_some)
-                    && !show_path.displayed_rich()
+            {
+                let shell = breadcrumb_shell.clone();
+                move || !zen.get() && !shell.is_bookshelf()
             },
             move || {
-                let breadcrumb_doc = breadcrumb_doc.clone();
                 view()
-                    .bg(|| color("paper"))
+                    .px(px(10.0))
                     .flex_shrink_0()
-                    .child(
-                        view()
-                            .h(px(29.0))
-                            .justify_center()
-                            .pl(px(14.0))
-                            .pr(right_inset)
-                            .border_b(border_width)
-                            .border_color(divider)
-                            .child(
-                                text(move || {
-                                    let Some(path) = path.get() else {
-                                        return String::new();
-                                    };
-                                    let mut label = breadcrumb_text(&path, root.get().as_deref());
-                                    if current_panel.get() == "folder"
-                                        && let Some(hit) = folder_match.get().filter(|hit| {
-                                            hit.document == document && hit.second == second
-                                        })
-                                    {
-                                        breadcrumb_doc.source.track();
-                                        if breadcrumb_doc
-                                            .source
-                                            .snapshot()
-                                            .is_ok_and(|source| source.revision == hit.revision)
-                                        {
-                                            label.push_str(&format!(
-                                                " · 已定位至第 {} 行",
-                                                hit.range.start.line + 1
-                                            ));
-                                        }
-                                    }
-                                    label
-                                })
-                                .text_color(secondary_foreground)
-                                .text_size(px(font_size("meta")))
-                                .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Middle),
-                            ),
-                    )
-                    .child(view().h(px(12.0)))
-            },
-        ))
-        .child(content)
-        .child(find_panel::overlay(s.clone(), doc.clone()))
-        .child(text_transform_panel::overlay(s.clone(), second))
-        .child(when(
-            move || rich_mode.get() && !zen.get(),
-            move || {
-                format_button(format_shell.clone(), format_doc.clone(), second)
-                    .absolute()
-                    .top(px(MODE_CONTROLS_TOP))
-                    .right(move || px(mode_capsule_width(wide_paper.get()) + 21.0))
-                    .z_index(1)
+                    .child(breadcrumbs::render_document(
+                        breadcrumb_shell.clone(),
+                        breadcrumb_doc.clone(),
+                    ))
             },
         ))
         .child(when(
-            move || !zen.get() && can_show_mode_button(&mode_doc),
+            move || !zen.get(),
             move || {
-                mode_button(s.clone(), doc.clone(), second, Some(wide_paper))
-                    .absolute()
-                    .top(px(MODE_CONTROLS_TOP))
-                    .right(px(16.0))
-                    .z_index(1)
+                rich_toolbar::toolbar(
+                    toolbar_shell.clone(),
+                    toolbar_doc.clone(),
+                    second,
+                    wide_paper,
+                )
             },
         ))
+        .child(
+            view()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .child(content)
+                .child(writing_modes::editor_layer(s.clone(), doc.clone(), second))
+                .child(find_panel::overlay(s.clone(), doc))
+                .child(text_transform_panel::overlay(s, second)),
+        )
 }
 
 fn breadcrumb_text(path: &Path, workspace: Option<&Path>) -> String {
@@ -4011,11 +4351,14 @@ fn format_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
 }
 
 fn document_paper(
+    shell: Rc<Shell>,
+    second: bool,
     content: impl IntoElement,
     active: impl Fn() -> bool + 'static,
     zen: Signal<bool>,
 ) -> impl IntoElement {
     view()
+        .relative()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
@@ -4047,6 +4390,7 @@ fn document_paper(
             },
         )
         .child(content)
+        .child(workbench_chrome::active_pane_marker(shell, second))
 }
 
 fn groups(s: Rc<Shell>) -> AnyElement {
@@ -4065,14 +4409,22 @@ fn groups(s: Rc<Shell>) -> AnyElement {
                 } else {
                     editor(primary.clone(), doc, false).into_element()
                 };
-                document_paper(content, move || !second_active.get(), zen)
+                document_paper(
+                    primary.clone(),
+                    false,
+                    content,
+                    move || !second_active.get(),
+                    zen,
+                )
             })
         }),
         move || {
             let second = second.clone();
             dynamic(move || {
-                second.split.get().map(|doc| {
+                second.visible_split().map(|doc| {
                     document_paper(
+                        second.clone(),
+                        true,
                         editor(second.clone(), doc, true),
                         move || second_active.get(),
                         zen,
@@ -4088,8 +4440,10 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
     if let Err(error) = session_recovery::start(&shell, startup) {
         shell.notice.set(format!("无法启用会话恢复 · {error}"));
     }
-    if let StartupMode::Explicit(request) = startup {
-        shell.open_launch_request(request);
+    match startup {
+        StartupMode::Explicit(request) => shell.open_launch_request(request),
+        StartupMode::TabTransfer(token) => tab_handoff::receive(&shell, token),
+        _ => {}
     }
     provide_context(crate::origami::VisualPreferences::watch(
         shell.draft_dialog_host,
@@ -4110,6 +4464,8 @@ fn title_bar(
     let offset = shell.clone();
     let compact = shell.clone();
     let trigger = shell.clone();
+    let shelf_path = shell.clone();
+    let shelf_switch = shell.clone();
     let menus = shell.clone();
     let preferences = shell.settings.clone();
     let panel = shell.panel;
@@ -4190,7 +4546,7 @@ fn title_bar(
                                     {
                                         query.get()
                                     } else {
-                                        "搜索文件、命令或设置…".to_owned()
+                                        "搜索文件或命令…".to_owned()
                                     }
                                 })
                                 .flex_1()
@@ -4218,7 +4574,36 @@ fn title_bar(
                         }),
                 ),
         )
-        .child(view().flex_1().min_w(px(TITLE_DRAG_MIN)).h_full())
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(TITLE_DRAG_MIN))
+                .h_full()
+                .justify_center()
+                .child(when(
+                    {
+                        let shell = shelf_path.clone();
+                        move || shell.is_bookshelf() && !shell.compact_menu()
+                    },
+                    move || breadcrumbs::render(shelf_path.clone()),
+                )),
+        )
+        .child(when(
+            {
+                let shell = shelf_switch.clone();
+                move || shell.is_bookshelf() && !shell.compact_menu()
+            },
+            move || bookshelf_controls(shelf_switch.clone()),
+        ))
+}
+
+fn bookshelf_controls(shell: Rc<Shell>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .flex_shrink_0()
+        .window_drag(false)
+        .child(workbench_chrome::split_control(shell.clone()))
+        .child(workbench_layout_button(shell))
 }
 
 fn title_icon(preferences: Rc<settings::Settings>) -> impl IntoElement {
@@ -4236,10 +4621,15 @@ fn title_icon(preferences: Rc<settings::Settings>) -> impl IntoElement {
 
 fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
     let files = s.clone();
+    let files_ref = s.library_launcher;
     let search = s.clone();
     let toolbox = s.clone();
     let toolbox_selection = s.clone();
+    let outline = s.clone();
+    let outline_selected = s.panel;
     let settings = s.clone();
+    let activity_window = s.window.clone();
+    let outline_window = s.window.clone();
     let settings_selected = s.settings_tab;
     view()
         .element_ref(&s.goto_line.chrome_focus())
@@ -4252,12 +4642,13 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
             FILES_ICON,
             "资源管理器",
             34.0,
+            Some(files_ref),
             {
                 let s = s.clone();
                 move || {
                     !s.settings_active()
                         && s.drawer().get()
-                        && s.panel.get() != "folder"
+                        && !matches!(s.panel.get().as_str(), "folder" | "outline")
                         && !s.toolbox_visible()
                 }
             },
@@ -4275,6 +4666,7 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
                 SEARCH_ICON,
                 label,
                 34.0,
+                None,
                 move || panel.get() == "folder",
                 move || search.run("texzi.find.inFolder"),
             )
@@ -4283,16 +4675,48 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
             TOOLBOX_ICON,
             "文字工具箱",
             32.0,
+            None,
             move || toolbox_selection.toolbox_visible(),
             move || toolbox.toggle_toolbox(),
         ))
+        .child(when(
+            move || {
+                let required = metric("title") + metric("status") + 5.0 * metric("rail") + 7.0;
+                outline_window
+                    .state()
+                    .is_none_or(|state| state.content_bounds.size.height.0 >= required)
+            },
+            move || {
+                let outline = outline.clone();
+                activity_icon(
+                    OUTLINE_ICON,
+                    "文档大纲",
+                    34.0,
+                    None,
+                    move || outline_selected.with(|panel| panel == "outline"),
+                    move || outline.toggle_outline(),
+                )
+            },
+        ))
         .child(view().flex_1().min_h(px(0.0)))
-        .child(activity_icon(
-            SETTINGS_ICON,
-            "设置",
-            34.0,
-            move || settings_selected.get() == SettingsTab::Active,
-            move || settings.show_settings(),
+        .child(when(
+            move || {
+                let required = metric("title") + metric("status") + 4.0 * metric("rail") + 7.0;
+                activity_window
+                    .state()
+                    .is_none_or(|state| state.content_bounds.size.height.0 >= required)
+            },
+            move || {
+                let settings = settings.clone();
+                activity_icon(
+                    SETTINGS_ICON,
+                    "设置",
+                    34.0,
+                    None,
+                    move || settings_selected.get() == SettingsTab::Active,
+                    move || settings.show_settings(),
+                )
+            },
         ))
 }
 
@@ -4300,6 +4724,7 @@ fn activity_icon(
     path: &'static str,
     label: &'static str,
     target_size: f32,
+    anchor: Option<ElementRef>,
     selected: impl Fn() -> bool + Clone + 'static,
     activate: impl Fn() + 'static,
 ) -> impl IntoElement {
@@ -4313,6 +4738,9 @@ fn activity_icon(
         .justify_center()
         .child(
             icon_button(path, label, target_size, metric("railIcon"))
+                .when(anchor.is_some(), |button| {
+                    button.element_ref(&anchor.unwrap())
+                })
                 .bg(move || {
                     if surface() {
                         selected_surface()
@@ -4344,6 +4772,7 @@ fn activity_icon(
 
 const FOLDER_ICON: &str = "M3 6h7l2 3h9v10H3z";
 const SPLIT_ICON: &str = "M3 5h18v14H3zM12 5v14";
+const OUTLINE_ICON: &str = "M4 6h16M8 12h12M12 18h8";
 const FILES_ICON: &str = "M7 5V3h8l4 4v12h-2M15 3v5h4M5 7h10v14H5z";
 const SEARCH_ICON: &str = "M15.5 15.5L21 21M17.5 10.5a7 7 0 1 1-14 0 7 7 0 0 1 14 0";
 const TOOLBOX_ICON: &str = "M3 8h18v12H3zM8 8V4h8v4M3 13h18M10 12v3h4v-3";
@@ -4398,36 +4827,52 @@ fn icon_button(
 }
 
 fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
+    let drop = s.clone();
     let close = s.clone();
     let header = s.clone();
     let panel = s.panel;
     // An editor overlay can change `panel` without changing the sidebar.
     // Keep a visible toolbox mounted so its initial focus never replaces it.
-    let folder_search = computed(move || panel.get() == "folder");
+    let folder_shell = s.clone();
+    let outline_shell = s.clone();
+    let folder_search =
+        computed(move || !folder_shell.is_quiet_writing() && panel.get() == "folder");
+    let outline = computed(move || {
+        !outline_shell.is_quiet_writing() && panel.with(|panel| panel == "outline")
+    });
     let width = s.sidebar_width;
     let start = s.sidebar_drag_start;
-    let window = s.window.clone();
+    let layout = s.clone();
     let max_width = move || {
-        window.state().map_or(560.0, |state| {
-            let reserve = if compact { 28.0 } else { 244.0 };
-            (state.content_bounds.size.width.0 - reserve).clamp(160.0, 560.0)
-        })
+        let width = layout.content_width() - if compact { metric("rail") } else { 0.0 };
+        window_metrics::sidebar_width(width, f32::INFINITY, compact)
     };
     let layout_max = max_width.clone();
     let visible_width = move || width.get().min(layout_max());
     let drag_start_width = visible_width.clone();
-    view()
-        .element_ref(&s.goto_line.chrome_focus())
+    let sidebar = view()
+        .element_ref(&s.sidebar_host)
         .relative()
         .style_when(
             move || compact,
             |style| {
                 style
                     .absolute()
-                    .left_0()
+                    .left(px(metric("rail")))
                     .top(px(0.0))
                     .bottom(px(0.0))
                     .z_index(2)
+            },
+        )
+        .style_when(
+            move || compact && border_width().0 <= 1.0,
+            |style| {
+                style.shadow([nsh_core::BoxShadow {
+                    offset_x: px(4.0),
+                    blur: px(14.0),
+                    color: nsh_core::Color(0x00000025),
+                    ..Default::default()
+                }])
             },
         )
         .w(move || px(visible_width()))
@@ -4456,7 +4901,9 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     .justify_between()
                     .child(
                         text(move || {
-                            if header.toolbox_visible() {
+                            if outline.get() {
+                                "文档大纲"
+                            } else if header.toolbox_visible() {
                                 "文字工具箱"
                             } else {
                                 "资源管理器"
@@ -4469,17 +4916,21 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     .child(dynamic(move || {
                         let close = close.clone();
                         let toolbox = close.toolbox_visible();
-                        (compact || toolbox).then(|| {
-                            let label = if toolbox {
+                        (compact || toolbox || outline.get()).then(|| {
+                            let label = if outline.get() {
+                                "关闭文档大纲"
+                            } else if toolbox {
                                 "关闭文字工具箱"
                             } else {
                                 "关闭资源管理器"
                             };
                             icon_button(CLOSE_ICON, label, 24.0, 12.0).on_press(move |_: &()| {
-                                if toolbox {
+                                if outline.get() {
+                                    close.close_panel();
+                                } else if toolbox {
                                     close.dismiss_toolbox();
                                 } else {
-                                    close.compact_drawer.set(false);
+                                    close.drawer().set(false);
                                     close.restore_editor_focus();
                                 }
                             })
@@ -4490,6 +4941,8 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
         .child(dynamic(move || {
             if folder_search.get() {
                 folder_search_panel(s.clone()).into_element()
+            } else if outline.get() {
+                outline_panel::panel(s.clone()).into_element()
             } else if s.toolbox_visible() {
                 toolbox::panel(s.clone())
             } else {
@@ -4498,6 +4951,16 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     .min_h(px(0.0))
                     .px(px(8.0))
                     .pb(px(8.0))
+                    .child(when(
+                        {
+                            let shell = s.clone();
+                            move || shell.is_bookshelf()
+                        },
+                        {
+                            let shell = s.clone();
+                            move || bookshelf_tabs(shell.clone())
+                        },
+                    ))
                     .child(folder(s.clone()))
                     .into_element()
             }
@@ -4508,12 +4971,63 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                 .accessibility_label("调整资源管理器宽度")
                 .on_drag_start(move || start.set(drag_start_width()))
                 .on_drag_move(move |offset: &Points| {
-                    width.set((start.get_untracked() + offset.0).clamp(160.0, max_width()));
+                    let limit = max_width();
+                    let next =
+                        (start.get_untracked() + offset.0).clamp(160.0_f32.min(limit), limit);
+                    if next != width.get_untracked().min(limit) {
+                        width.set(next);
+                    }
                 }),
-        )
+        );
+    workspace_motion::drop_zone(drop, workspace_motion::DropTarget::Library, sidebar)
 }
 
 const TAB_CLOSE_GROUP: &str = "workbench-tab";
+
+fn workbench_layout_button(shell: Rc<Shell>) -> impl IntoElement {
+    dynamic(move || {
+        let switch = shell.clone();
+        let (icon, label) = if shell.is_bookshelf() {
+            ("M3 4h18v16H3zM8 4v16M8 8h13", "切换到现代布局")
+        } else {
+            (
+                "M3 4h18v16H3zM12 4v16M5 8h5m-5 4h5m-5 4h5",
+                "切换到书架布局",
+            )
+        };
+        icon_button(icon, label, 28.0, 16.0)
+            .flex_shrink_0()
+            .disabled(shell.is_quiet_writing())
+            .on_press(move |_: &()| switch.toggle_workbench_layout())
+    })
+}
+
+fn bookshelf_tabs(shell: Rc<Shell>) -> impl IntoElement {
+    let new_tab = shell.clone();
+    view()
+        .min_h(px(0.0))
+        .gap(px(3.0))
+        .child(
+            view().flex_row().items_center().children([
+                text("打开的文件")
+                    .flex_1()
+                    .px(px(6.0))
+                    .text_size(px(font_size("meta")))
+                    .text_color(secondary_foreground)
+                    .into_element(),
+                icon_button(ADD_ICON, "新建标签", 24.0, 14.0)
+                    .on_press(move |_: &()| new_tab.run("texzi.file.new"))
+                    .into_element(),
+            ]),
+        )
+        .child(
+            scroll()
+                .element_ref(&shell.tab_drag.strip)
+                .max_h(px(180.0))
+                .min_h(px(0.0))
+                .child(view().gap(px(3.0)).child(workbench_tabs(shell, true))),
+        )
+}
 
 fn tab_close_button(
     shell: Rc<Shell>,
@@ -4550,10 +5064,18 @@ fn tab_ribbon() -> impl IntoElement {
     )
 }
 
-fn settings_tab_button(shell: Rc<Shell>) -> impl IntoElement {
+fn settings_tab_button(shell: Rc<Shell>) -> View {
     let settings_tab = shell.settings_tab;
     let open = shell.clone();
     let close = shell.clone();
+    let lock_state = shell.clone();
+    let focused = shell.settings_view.clone();
+    let blurred = focused.clone();
+    let tab_focus = element_ref();
+    tab_focus.on_focus_in(move || focused.set_tab_focused(true));
+    tab_focus.on_focus_out(move || blurred.set_tab_focused(false));
+    let target = tab_actions::Target::Settings;
+    let locked = computed(move || lock_state.tab_actions.locked(target));
     view()
         .relative()
         .group_named(TAB_CLOSE_GROUP)
@@ -4586,16 +5108,28 @@ fn settings_tab_button(shell: Rc<Shell>) -> impl IntoElement {
                     })
                 })
                 .accessibility_label("设置标签")
+                .element_ref(&tab_focus)
                 .selected(move || settings_tab.get() == SettingsTab::Active)
-                .on_press(move |_: &()| open.show_settings())
+                .on_press(move |_: &()| {
+                    if !open.handoff_pending.get() {
+                        open.show_settings();
+                    }
+                })
                 .child(shell_glyph(SETTINGS_ICON, 14.0))
                 .child(text("设置").text_size(px(font_size("label")))),
         )
-        .child(tab_close_button(
-            shell,
-            "关闭设置标签",
-            move || settings_tab.get() == SettingsTab::Active,
-            move || close.dismiss_settings(true),
+        .child(when(locked, tab_actions::lock_badge))
+        .child(when(
+            move || !locked.get(),
+            move || {
+                let close = close.clone();
+                tab_close_button(
+                    shell.clone(),
+                    "关闭设置标签",
+                    move || settings_tab.get() == SettingsTab::Active,
+                    move || tab_actions::request_close(&close, target),
+                )
+            },
         ))
         .child(when(
             move || settings_tab.get() == SettingsTab::Active,
@@ -4603,13 +5137,19 @@ fn settings_tab_button(shell: Rc<Shell>) -> impl IntoElement {
         ))
 }
 
-fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl IntoElement {
+fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
     let tab_name_shell = s.clone();
     let active = s.active;
     let settings_tab = s.settings_tab;
     let tab = s.clone();
     let close = s.clone();
-    let id = tab_document.get_untracked().id;
+    let id = tab_document.id;
+    let lock_state = s.clone();
+    let target = tab_actions::Target::Document(id);
+    let locked = computed(move || lock_state.tab_actions.locked(target));
+    let tab_label = tab_document.clone();
+    let tab_kind = tab_document.clone();
+    let tab_name = tab_document.clone();
     view()
         .relative()
         .group_named(TAB_CLOSE_GROUP)
@@ -4655,13 +5195,14 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                     )
                 })
                 .accessibility_label(move || {
-                    Some(SharedString::from(tab_document.with(|document| {
-                        save_status::tab_accessibility_label(&tab_name_shell, document)
-                    })))
+                    Some(SharedString::from(save_status::tab_accessibility_label(
+                        &tab_name_shell,
+                        &tab_label,
+                    )))
                 })
                 .selected(move || active.get() == id && settings_tab.get() != SettingsTab::Active)
                 .child(dynamic(move || {
-                    let current = tab_document.get();
+                    let current = &tab_kind;
                     if current.large.is_some() || current.source.disk_len() >= LARGE_BYTES {
                         Some(large_file_chip("大文件".into()).into_element())
                     } else {
@@ -4678,7 +5219,7 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                         .flex_shrink(1.0)
                         .overflow_hidden()
                         .child(
-                            text(move || tab_document.with(|document| document.name()))
+                            text(move || tab_name.name())
                                 .text_size(px(font_size("label")))
                                 .whitespace_nowrap()
                                 .number_of_lines(1)
@@ -4686,7 +5227,7 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                         ),
                 )
                 .child(when(
-                    move || tab_document.with(|doc| save_status::is_dirty(doc)),
+                    move || save_status::is_dirty(&tab_document),
                     || {
                         view()
                             .w(px(6.0))
@@ -4697,6 +5238,9 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                     },
                 ))
                 .on_press(move |_: &()| {
+                    if tab.handoff_pending.get() {
+                        return;
+                    }
                     let from_settings = tab.settings_active();
                     tab.activate_primary(id);
                     if from_settings {
@@ -4704,11 +5248,18 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
                     }
                 }),
         )
-        .child(tab_close_button(
-            close.clone(),
-            "关闭此标签",
-            move || active.get() == id && settings_tab.get() != SettingsTab::Active,
-            move || close.close_tab(id),
+        .child(when(locked, tab_actions::lock_badge))
+        .child(when(
+            move || !locked.get(),
+            move || {
+                let close = close.clone();
+                tab_close_button(
+                    close.clone(),
+                    "关闭此标签",
+                    move || active.get() == id && settings_tab.get() != SettingsTab::Active,
+                    move || tab_actions::request_close(&close, target),
+                )
+            },
         ))
         .child(when(
             move || active.get() == id && settings_tab.get() != SettingsTab::Active,
@@ -4717,13 +5268,9 @@ fn document_tab(s: Rc<Shell>, tab_document: ReadSignal<Rc<Document>>) -> impl In
 }
 
 fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
-    let docs = s.docs;
-    let active = s.active;
-    let settings_tab = s.settings_tab;
-    let preferences_tab = s.clone();
     let new_tab = s.clone();
-    let split = s.split;
     let split_tab = s.clone();
+    let layout = s.clone();
     view()
         .element_ref(&s.goto_line.chrome_focus())
         .h(px(metric("tabTrack")))
@@ -4732,6 +5279,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
         .flex_row()
         .child(
             scroll()
+                .element_ref(&s.tab_drag.strip)
                 .horizontal()
                 .scrollbar(false)
                 .flex_1()
@@ -4743,35 +5291,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                         .h(px(metric("tabTrack")))
                         .gap(px(4.0))
                         .pl(px(metric("splitGap")))
-                        .child(each(
-                            move || docs.get(),
-                            |doc: &Rc<Document>| doc.id,
-                            move |doc, _| {
-                                let id = doc.get_untracked().id;
-                                let display = computed(move || {
-                                    split_tabs::placement(
-                                        id,
-                                        active.get(),
-                                        split.with(|doc| doc.as_ref().map(|doc| doc.id)),
-                                    )
-                                });
-                                let shell = s.clone();
-                                dynamic(move || match display.get() {
-                                    split_tabs::Placement::Single => {
-                                        Some(document_tab(shell.clone(), doc).into_element())
-                                    }
-                                    split_tabs::Placement::Combined => split.get().map(|second| {
-                                        split_tabs::render(shell.clone(), doc.get(), second)
-                                            .into_element()
-                                    }),
-                                    split_tabs::Placement::RepresentedInCombined => None,
-                                })
-                            },
-                        ))
-                        .child(when(
-                            move || settings_tab.get() != SettingsTab::Closed,
-                            move || settings_tab_button(preferences_tab.clone()),
-                        )),
+                        .child(workbench_tabs(s, false)),
                 ),
         )
         .child(
@@ -4779,37 +5299,151 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                 .ml(px(4.0))
                 .on_press(move |_: &()| new_tab.run("texzi.file.new")),
         )
-        .child(
-            icon_button(SPLIT_ICON, "向右拆分编辑组", 32.0, 16.0)
-                .mr(px(4.0))
-                .disabled(move || split.get().is_some())
-                .on_press(move |_: &()| split_tab.run("texzi.group.splitRight")),
-        )
+        .child(workbench_layout_button(layout))
+        .child(workbench_chrome::split_control(split_tab))
+}
+
+fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
+    use tab_actions::{Row, Target};
+    let order = shell.clone();
+    each(
+        move || tab_actions::rows(&order),
+        |row| *row,
+        move |row, _| {
+            let shell = shell.clone();
+            dynamic(move || {
+                let Row::Document(id) = row.get() else {
+                    let button = settings_tab_button(shell.clone());
+                    return Some(
+                        tab_actions::decorate(shell.clone(), Target::Settings, button)
+                            .into_element(),
+                    );
+                };
+                let doc = shell
+                    .docs
+                    .with(|docs| docs.iter().find(|doc| doc.id == id).cloned())?;
+                if shelf
+                    && shell
+                        .shelf_pair
+                        .get()
+                        .is_some_and(|pair| pair.primary == id)
+                    && let Some(second) = shell.split.get()
+                {
+                    return Some(
+                        split_tabs::render_shelf(shell.clone(), doc, second).into_element(),
+                    );
+                }
+                if !shelf
+                    && shell.active.get() == id
+                    && let Some(second) = shell.visible_split()
+                {
+                    return Some(split_tabs::render(shell.clone(), doc, second).into_element());
+                }
+                let button = document_tab(shell.clone(), doc)
+                    .when(shelf, |tab| tab.w_full().max_w(relative(1.0)));
+                Some(
+                    tab_actions::decorate(shell.clone(), Target::Document(id), button)
+                        .into_element(),
+                )
+            })
+        },
+    )
+}
+
+fn restore_sidebar_after_resize(shell: Rc<Shell>) {
+    let panel = shell.panel.get_untracked();
+    let epoch = shell.goto_line.focus_epoch();
+    let source = shell.current();
+    let owner = shell.owner;
+    owner.run(|| {
+        spawn(async move {
+            let _ = next_frame().await;
+            if shell.modal.get()
+                || shell.goto_line.focus_epoch() != epoch
+                || shell.panel.get_untracked() != panel
+                || shell.current().as_ref().map(Rc::as_ptr) != source.as_ref().map(Rc::as_ptr)
+                || shell.window.state().is_some_and(|window| !window.focused)
+            {
+                return;
+            }
+            #[cfg(not(test))]
+            if let Some(host) = shell.draft_dialog_host.node()
+                && run_on_main_thread(move || nsh_platform_windows::focused_text_menu_target(host))
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                return;
+            }
+            if shell.goto_line.focus_epoch() != epoch || shell.panel.get_untracked() != panel {
+                return;
+            }
+            if panel == "folder" && shell.folder_search_input.node().is_some() {
+                shell.folder_search_input.focus();
+            } else if panel.is_empty() && shell.library_launcher.node().is_some() {
+                shell.library_launcher.focus();
+            } else {
+                shell.focus_active_page();
+            }
+        });
+    });
 }
 
 fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let preferences = s.settings.clone();
     crate::origami::install(move || preferences.palette());
+    s.bind_writing_focus_anchor(s.library_launcher);
+    s.bind_writing_focus_anchor(s.folder_search_input);
+    let sidebar_focus = s.sidebar_focus;
+    s.sidebar_host.on_focus_in(move || sidebar_focus.set(true));
+    s.sidebar_host
+        .on_focus_out(move || sidebar_focus.set(false));
     let toolbar = s.clone();
+    let compact_shelf = s.clone();
+    let shelf_strip = s.clone();
     let tabs = s.clone();
+    let tab_layout = s.clone();
     let side = s.clone();
     let compact_side = s.clone();
     let activity = s.clone();
-    let show_activity = s.clone();
     let content = s.clone();
     let settings_side = s.clone();
     let preferences_side = s.clone();
     let preferences_page = s.clone();
     let settings_tab = s.settings_tab;
+    let settings_pane = s.settings_pane;
+    let settings_group_focus = element_ref();
+    let settings_group = s.clone();
+    settings_group_focus.on_focus_in(move || {
+        if settings_group.settings_pane.get().is_some() {
+            settings_group.leave_editor_document(None);
+            settings_group.settings_tab.set(SettingsTab::Active);
+        }
+    });
     let narrow = signal(false);
     let stack_settings_categories = signal(false);
     let settings_size = signal(None::<Size<Points>>);
     let editor_width = signal(None::<Points>);
     let layout = s.clone();
     let compact_menus = stored(layout.compact_menu());
+    let was_drawer = stored(window_metrics::sidebar_is_drawer(layout.content_width()));
     effect(move || {
         let width = layout.content_width();
         let compact = layout.compact_menu();
+        let drawer = window_metrics::sidebar_is_drawer(width);
+        let old_drawer = was_drawer.replace(drawer);
+        if old_drawer != drawer {
+            let had_focus = layout.sidebar_focus.get_untracked();
+            if old_drawer {
+                layout.compact_drawer.set(false);
+            } else if had_focus && !layout.is_quiet_writing() && layout.sidebar.get_untracked() {
+                layout.compact_drawer.set(true);
+            }
+            if had_focus {
+                restore_sidebar_after_resize(layout.clone());
+            }
+        }
         if (compact_menus.replace(compact) != compact || layout.zen.get())
             && (layout.open_title_menu.get_untracked().is_some()
                 || layout.title_menu_target.get_untracked().is_some())
@@ -4817,10 +5451,15 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             title_menu::dismiss(&layout);
         }
         if settings_tab.get() == SettingsTab::Active {
-            let stacked = width < metric("settingsStackBelow");
+            let stacked = settings_pane.get().is_some() || width < metric("settingsStackBelow");
             stack_settings_categories.set(stacked);
             let categories = if stacked { 0.0 } else { metric("sidebar") };
-            narrow.set(width - categories - metric("rail") < metric("settingsStackBelow"));
+            let effective_width = if settings_pane.get().is_some_and(|edge| !edge.down()) {
+                (width - metric("rail")) / 2.0
+            } else {
+                width - categories - metric("rail")
+            };
+            narrow.set(effective_width < metric("settingsStackBelow"));
         }
     });
     let panels = s.clone();
@@ -4847,7 +5486,9 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .text_color(|| color("ink-1"))
         .text_size(px(font_size("bodyUI")))
         .style_when(move || zen.get(), |style| style.bg(|| color("paper")))
-        .on_file_drop(move |event: &FileDropEvent| drop_shell.open_dropped(&event.uris))
+        .on_file_drop(move |event: &FileDropEvent| {
+            drop_shell.open_dropped(&event.uris);
+        })
         .on_key_down(move |event: &KeyEvent| {
             if event.key.as_ref() == "Tab" {
                 tab_focus.goto_line.advance_focus();
@@ -4857,21 +5498,40 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             move || !zen.get(),
             move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
         ))
+        .child(when(
+            move || !zen.get() && compact_shelf.is_bookshelf() && compact_shelf.compact_menu(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .h(px(31.0))
+                    .flex_shrink_0()
+                    .pl(px(8.0))
+                    .child(
+                        view()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .child(breadcrumbs::render(shelf_strip.clone())),
+                    )
+                    .child(bookshelf_controls(shelf_strip.clone()))
+            },
+        ))
         .child(
             view()
                 .relative()
                 .flex_row()
                 .flex_1()
                 .child(when(
-                    move || !zen.get() && !show_activity.compact_menu(),
+                    move || !zen.get(),
                     move || activity_bar(activity.clone()),
                 ))
                 .child(when(
                     {
                         let s = side.clone();
                         move || {
-                            !s.compact_menu()
-                                && (nav_panel.get() == "folder"
+                            !window_metrics::sidebar_is_drawer(s.content_width())
+                                && (s.is_quiet_writing()
+                                    || matches!(nav_panel.get().as_str(), "folder" | "outline")
                                     || s.toolbox_visible()
                                     || (s.sidebar.get() && !zen.get() && !s.settings_active()))
                         }
@@ -4883,6 +5543,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         !zen.get()
                             && nav_panel.get() != "folder"
                             && settings_tab.get() == SettingsTab::Active
+                            && settings_pane.get().is_none()
                             && settings_side.content_width() >= metric("settingsStackBelow")
                     },
                     move || settings_view::sidebar(preferences_side.settings_view.clone(), false),
@@ -4891,15 +5552,41 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(when(move || !zen.get(), move || tab_bar(tabs.clone())))
+                        .child(when(
+                            move || !zen.get() && !tab_layout.is_bookshelf(),
+                            move || tab_bar(tabs.clone()),
+                        ))
                         .child(
                             view()
                                 .relative()
                                 .flex_1()
                                 .min_h(px(0.0))
+                                .element_ref(&s.tab_drag.body)
+                                .style_when(
+                                    move || settings_pane.get() == Some(tab_drag::Edge::Left),
+                                    |layout| layout.flex_row_reverse(),
+                                )
+                                .style_when(
+                                    move || settings_pane.get() == Some(tab_drag::Edge::Right),
+                                    |layout| layout.flex_row(),
+                                )
+                                .style_when(
+                                    move || settings_pane.get() == Some(tab_drag::Edge::Top),
+                                    |layout| layout.flex_col_reverse(),
+                                )
+                                .gap(move || {
+                                    px(if settings_pane.get().is_some() {
+                                        4.0
+                                    } else {
+                                        0.0
+                                    })
+                                })
                                 .child(
                                     view()
                                         .size_full()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .min_h(px(0.0))
                                         .w(move || {
                                             if settings_tab.get() == SettingsTab::Active {
                                                 editor_width
@@ -4916,8 +5603,15 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                             }
                                         })
                                         .style_when(
-                                            move || settings_tab.get() == SettingsTab::Active,
+                                            move || {
+                                                settings_pane.get().is_none()
+                                                    && settings_tab.get() == SettingsTab::Active
+                                            },
                                             |style| style.invisible(),
+                                        )
+                                        .style_when(
+                                            move || settings_pane.get().is_some(),
+                                            |style| style.w(auto()).h(auto()).flex_1(),
                                         )
                                         .child(dynamic(move || groups(content.clone()))),
                                 )
@@ -4929,11 +5623,13 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                         // The document layout has different sidebars. Keep the last
                                         // settings viewport while hidden so it cannot clamp the scroll.
                                         let retained_size = move || {
-                                            (settings_tab.get() == SettingsTab::Inactive)
+                                            (settings_pane.get().is_none()
+                                                && settings_tab.get() == SettingsTab::Inactive)
                                                 .then(|| settings_size.get())
                                                 .flatten()
                                         };
                                         view()
+                                            .element_ref(&settings_group_focus)
                                             .absolute()
                                             .top(px(metric("splitGap")))
                                             .left(px(metric("splitGap")))
@@ -4961,8 +5657,24 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                             .min_h(px(0.0))
                                             .rounded(px(metric("paperRadius")))
                                             .style_when(
-                                                move || settings_tab.get() != SettingsTab::Active,
+                                                move || {
+                                                    settings_pane.get().is_none()
+                                                        && settings_tab.get() != SettingsTab::Active
+                                                },
                                                 |style| style.invisible(),
+                                            )
+                                            .style_when(
+                                                move || settings_pane.get().is_some(),
+                                                |style| {
+                                                    style
+                                                        .relative()
+                                                        .top_0()
+                                                        .bottom_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                },
                                             )
                                             .border(shell_border)
                                             .border_color(shell_divider)
@@ -4990,12 +5702,16 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     {
                         let shell = compact_side.clone();
                         move || {
-                            shell.compact_menu()
-                                && (nav_panel.get() == "folder"
-                                    || shell.toolbox_visible()
-                                    || (shell.compact_drawer.get()
-                                        && !zen.get()
-                                        && !shell.settings_active()))
+                            window_metrics::sidebar_is_drawer(shell.content_width())
+                                && if shell.is_quiet_writing() {
+                                    shell.quiet_drawer.get()
+                                } else {
+                                    matches!(nav_panel.get().as_str(), "folder" | "outline")
+                                        || shell.toolbox_visible()
+                                        || (shell.compact_drawer.get()
+                                            && !zen.get()
+                                            && !shell.settings_active())
+                                }
                         }
                     },
                     move || file_sidebar(compact_side.clone(), true),
@@ -5005,6 +5721,8 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             move || !zen.get(),
             move || status_bar(status_shell.clone()),
         ))
+        .child(tab_drag::preview(s.clone()))
+        .child(workspace_motion::drop_feedback(s.clone()))
         .child(when(
             move || zen.get(),
             move || zen_count::footer(zen_footer.clone()),
@@ -5087,10 +5805,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                     .with(|frame| frame.is_some_and(|frame| frame.contains(point)))
                             });
                         if !title_command {
-                            outside.close_quick_on_press_outside(workbench_focused);
+                            outside.close_quick_on_press_outside(point, workbench_focused);
                         }
                     })
-                    .child(quick_panel(quick.clone(), &mode))
+                    .child(spotlight::quick_panel(quick.clone(), &mode))
                     .into_element(),
             )
         }))
@@ -5521,7 +6239,8 @@ fn folder(s: Rc<Shell>) -> AnyElement {
         return failed_workspace(s, failure);
     }
     let Some(root) = s.root.get() else {
-        return view()
+        let open = s.clone();
+        let empty = view()
             .rounded(px(9.0))
             .app_class("border-dashed")
             .border(border_width)
@@ -5551,42 +6270,22 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                     .text_color(|| color("control-text"))
                     .app_class(CONTROL_STATES)
                     .child(text("打开文件夹"))
-                    .on_press(move |_: &()| s.run("texzi.folder.open")),
-            )
+                    .on_press(move |_: &()| open.run("texzi.folder.open")),
+            );
+        return view()
+            .child(workspace_menu::control(s.clone()))
+            .child(empty)
             .into_element();
     };
     let expanded = s.expanded.get();
     let mut rows = vec![];
     let mut errors = vec![];
     tree_rows(&root, &expanded, 0, &mut rows, &mut errors);
-    let root_path = display_path(&root);
-    let root_label = root.file_name().map_or_else(
-        || root_path.clone(),
-        |name| name.to_string_lossy().into_owned(),
-    );
     scroll()
         .flex_1()
         .child(
             view()
-                .child(
-                    view()
-                        .h(px(28.0))
-                        .flex_row()
-                        .px(px(8.0))
-                        .gap(px(6.0))
-                        .items_center()
-                        .label(root_path)
-                        .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0))
-                        .child(shell_glyph(FOLDER_ICON, 15.0))
-                        .child(
-                            text(root_label)
-                                .text_size(px(font_size("label")))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .min_w(px(0.0))
-                                .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Tail),
-                        ),
-                )
+                .child(workspace_menu::control(s.clone()))
                 .child((!errors.is_empty()).then(|| text(errors.join("\n"))))
                 .child(each(
                     move || rows.clone(),
@@ -5615,6 +6314,8 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                         });
                         let accessible_name = label.clone();
                         let highlighted = s.clone();
+                        let drop_shell = s.clone();
+                        let drop_path = path.clone();
                         let row_path = path.clone();
                         let selected = computed(move || {
                             highlighted.current().is_some_and(|d| {
@@ -5625,7 +6326,7 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                                 })
                             })
                         });
-                        nsh_base::button()
+                        let button = nsh_base::button()
                             .w_full()
                             .h(px(28.0))
                             .flex_row()
@@ -5701,6 +6402,7 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                             ))
                             .on_press(move |_: &()| {
                                 if directory {
+                                    workspace_motion::library_transition();
                                     s.expanded.update(|es| {
                                         if let Some(at) = es.iter().position(|p| p == &path) {
                                             es.remove(at);
@@ -5711,7 +6413,17 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                                 } else {
                                     s.open(&path);
                                 }
-                            })
+                            });
+                        if directory {
+                            workspace_motion::drop_zone(
+                                drop_shell,
+                                workspace_motion::DropTarget::Directory(drop_path),
+                                view().child(button),
+                            )
+                            .into_element()
+                        } else {
+                            button.into_element()
+                        }
                     },
                 )),
         )
@@ -5793,14 +6505,14 @@ fn palette_commands(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuickScope {
     All,
-    Commands,
     Files,
-    Settings,
+    History,
+    Commands,
 }
 
 impl QuickScope {
     fn page(self, backward: bool) -> Self {
-        let pages = [Self::All, Self::Commands, Self::Files, Self::Settings];
+        let pages = [Self::All, Self::Files, Self::History, Self::Commands];
         let step = if backward { pages.len() - 1 } else { 1 };
         pages[(self as usize + step) % pages.len()]
     }
@@ -5839,427 +6551,6 @@ fn recessed_surface() -> AdaptiveColor {
 fn invalid_search_pattern(message: &str) -> bool {
     // RegexError::Syntax is presented in the existing search-status text.
     message.starts_with("正则表达式在字节 ")
-}
-
-fn spotlight_shortcut_cap(label: impl Into<SharedString>, spotlight: bool) -> View {
-    shortcut_cap(label).when(spotlight, |cap| {
-        cap.border_color(quiet_control_edge).bg(recessed_surface)
-    })
-}
-
-fn spotlight_scopes(
-    active: Signal<QuickScope>,
-    command: nsh_core::element::ComponentRef<nsh_base::Command>,
-) -> impl IntoElement {
-    view()
-        .flex_row()
-        .flex_wrap()
-        .px(px(12.0))
-        .pt(px(4.0))
-        .pb(px(6.0))
-        .border_b(border_width)
-        .border_color(quiet_divider_color)
-        .gap(px(4.0))
-        .children(
-            [
-                (QuickScope::All, "全部"),
-                (QuickScope::Commands, "命令"),
-                (QuickScope::Files, "文件"),
-                (QuickScope::Settings, "设置"),
-            ]
-            .into_iter()
-            .map(|(scope, label)| {
-                center_action(nsh_base::button())
-                    .h(px(27.0))
-                    .px(px(10.0))
-                    .rounded_full()
-                    .border(border_width)
-                    .border_color(quiet_control_edge)
-                    .bg(move || {
-                        if active.get() == scope {
-                            current_color("pill-active")
-                        } else {
-                            rgba(0).into()
-                        }
-                    })
-                    .text_color(move || {
-                        color(if active.get() == scope {
-                            "selected-text"
-                        } else {
-                            "ink-2"
-                        })
-                    })
-                    .app_class(CONTROL_STATES)
-                    .selected(move || active.get() == scope)
-                    .accessibility_label(format!("搜索范围：{label}"))
-                    .child(text(label).text_size(px(font_size("meta"))))
-                    .on_press(move |_: &()| {
-                        active.set(scope);
-                        if let Some(api) = command.api::<nsh_base::CommandApi>() {
-                            api.focus();
-                        }
-                    })
-            }),
-        )
-}
-
-fn spotlight_match(label: &str, query: &str) -> impl IntoElement + use<> {
-    let base = text("")
-        .number_of_lines(2)
-        .text_overflow(EllipsizeMode::Tail);
-    let query = query.trim();
-    if !query.is_empty() {
-        // ASCII folding preserves byte offsets even when the title also contains CJK.
-        let offset = if query.is_ascii() {
-            label.to_ascii_lowercase().find(&query.to_ascii_lowercase())
-        } else {
-            label.find(query)
-        };
-        if let Some(start) = offset {
-            let end = start + query.len();
-            return base
-                .child(text(label[..start].to_owned()))
-                .child(
-                    text(label[start..end].to_owned())
-                        .text_color(|| color("warning-fg"))
-                        .bg(|| color("apricot-soft"))
-                        .underline()
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(text(label[end..].to_owned()));
-        }
-    }
-    base.child(text(label.to_owned()))
-}
-
-fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> {
-    let query = s.palette_query;
-    let scope = s.quick_scope;
-    let panel = s.panel;
-    let command = s.quick_command;
-    let composing = s.quick_composing;
-    let compact = s.compact_menu();
-    let files = quick_lists_files(mode);
-    let spotlight = mode == "spotlight";
-    let registry = (!files || spotlight)
-        .then(crate::native_menu::commands)
-        .unwrap_or_default();
-    let candidates = s.clone();
-    // Background scans may add or reorder rows while the same input is
-    // focused. Give a path the same ID for this popup's lifetime.
-    let candidate_ids = stored(std::collections::HashMap::<PathBuf, usize>::new());
-    let file_candidates = computed(move || {
-        let mut quick_paths = std::collections::HashMap::<usize, PathBuf>::new();
-        if !files {
-            return (Vec::new(), quick_paths);
-        }
-        let docs = candidates.docs.get();
-        let mut known = docs.iter().filter_map(|d| d.path.get()).collect::<Vec<_>>();
-        let mut entries = docs
-            .iter()
-            .map(|d| {
-                nsh_base::CommandItem::new(format!("file:{}", d.id), d.name()).group(if spotlight {
-                    "文件 · 已打开"
-                } else {
-                    "已打开"
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut add = |path: PathBuf, display: String, group: &'static str| {
-            if known
-                .iter()
-                .any(|old| old.as_os_str().eq_ignore_ascii_case(path.as_os_str()))
-            {
-                return;
-            }
-            known.push(path.clone());
-            let id = candidate_ids.with(|ids| {
-                let next = ids.len();
-                *ids.entry(path.clone()).or_insert(next)
-            });
-            let keyword = path.to_string_lossy().into_owned();
-            quick_paths.insert(id, path);
-            entries.push(
-                nsh_base::CommandItem::new(format!("quick:{id}"), display)
-                    .keywords([keyword])
-                    .group(group),
-            );
-        };
-        for path in candidates.recent.get() {
-            add(
-                path.clone(),
-                path.display().to_string(),
-                if spotlight {
-                    "文件 · 最近打开"
-                } else {
-                    "最近打开"
-                },
-            );
-        }
-        if candidates.quick_origin.get() == candidates.root.get() {
-            for file in candidates.quick_files.get() {
-                add(
-                    file.path,
-                    file.display,
-                    if spotlight {
-                        "文件 · 当前文件夹"
-                    } else {
-                        "当前文件夹"
-                    },
-                );
-            }
-        }
-        (entries, quick_paths)
-    });
-    let settings = if spotlight {
-        settings_view::spotlight_entries().collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let command_shell = s.clone();
-    let run = s.clone();
-    let cancel = s.clone();
-    let search = s.clone();
-    let notice = s.quick_notice;
-    let scanning = s.quick_scanning;
-    let scan_details = signal(false);
-    let result_count = signal(None);
-    let stop = s.clone();
-    let description = local_glass_description("muted-readable");
-    let content = view()
-        .rounded(px(15.0))
-        .overflow_hidden()
-        .p(border_width)
-        .child(
-            nsh_base::command()
-                .component_ref(&command)
-                .clear_query_on_escape(!spotlight)
-                .scope_page(move || spotlight.then(|| scope.get() as u32))
-                .on_scope_page(move |backward: &bool| {
-                    if panel.get_untracked() == "spotlight" {
-                        scope.set(scope.get_untracked().page(*backward));
-                    }
-                })
-                .on_result_count_change(move |count: &u32| {
-                    if result_count.get_untracked() != Some(*count) {
-                        result_count.set(Some(*count));
-                    }
-                })
-                .items(move || {
-                    if !files {
-                        let folded = query.with(|query| query.trim().to_lowercase());
-                        return palette_commands(&command_shell, &registry, &folded, false);
-                    }
-                    let active = scope.get();
-                    let mut items = if !spotlight || matches!(active, QuickScope::All | QuickScope::Files) {
-                        file_candidates.with(|(entries, _)| entries.clone())
-                    } else {
-                        Vec::new()
-                    };
-                    if spotlight {
-                        let folded = query.with(|query| query.trim().to_lowercase());
-                        if active == QuickScope::Settings || (active == QuickScope::All && !folded.is_empty()) {
-                            items.extend(settings.iter().cloned());
-                        }
-                        if active == QuickScope::Commands || (active == QuickScope::All && !folded.is_empty()) {
-                            items.extend(palette_commands(&command_shell, &registry, &folded, true));
-                        }
-                    }
-                    items
-                })
-                .accessibility_label(match mode {
-                    "spotlight" => "文件、命令或设置搜索结果",
-                    "files" => "文件搜索结果",
-                    _ => "命令搜索结果",
-                })
-                .query(move || Some(query.get().into()))
-                .placeholder(match mode {
-                    "spotlight" => "搜索文件、命令或设置…",
-                    "files" => "搜索文件…（> 查找命令）",
-                    _ => "搜索命令名称或 ID",
-                })
-                .auto_focus(true)
-                .loading(move || {
-                    files && scanning.get()
-                        && (!spotlight || matches!(scope.get(), QuickScope::All | QuickScope::Files))
-                })
-                .search_class("h-8 flex-1 min-w-0")
-                .search_bar_class(INPUT_FOCUS_WITHIN)
-                .search_bar_style(move |s| {
-                    let s = s.h(px(44.0))
-                        .flex_row()
-                        .items_center()
-                        .px(px(if compact { 2.0 } else { 12.0 }))
-                        .gap(px(8.0))
-                        .rounded(px(12.0));
-                    if spotlight {
-                        s
-                    } else {
-                        s.border_b(border_width).border_color(divider)
-                    }
-                })
-                .when(!compact, |command| {
-                    command
-                        .search_prefix(view().text_color(|| color("iris")).child(shell_glyph(SEARCH_ICON, 16.0)))
-                        .search_suffix(spotlight_shortcut_cap("Esc", spotlight))
-                })
-                .when(spotlight, |panel| panel.after_search(spotlight_scopes(scope, command)))
-                .search_accessibility_label(match mode {
-                    "spotlight" => SPOTLIGHT_LABEL,
-                    "files" => "搜索文件",
-                    _ => "搜索命令",
-                })
-                .list_class("max-h-64")
-                .item_class(if spotlight {
-                    "border-l-2 border-l-transparent focus:border-l-primary focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)"
-                } else {
-                    "focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)"
-                })
-                .item_style(|s| s.mx(px(6.0)).px(px(8.0)).py(px(6.0)).rounded(px(8.0)))
-                .group_style(|s| s.px(px(12.0)).py(px(4.0)).text_size(px(font_size("meta")))
-                    .font_weight(FontWeight::SEMIBOLD).text_color(description))
-                .render_item(move |entry: &nsh_base::CommandEntry| {
-                    let is_setting = entry.id.starts_with("setting:");
-                    let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:");
-                    let glyph = if is_setting {
-                        SETTINGS_ICON
-                    } else if is_file {
-                        FILES_ICON
-                    } else if entry.id.starts_with("texzi.group.") || entry.id.starts_with("texzi.window.") {
-                        SPLIT_ICON
-                    } else {
-                        SOURCE_ICON
-                    };
-                    let caps = entry.shortcut.as_ref().map(|keys| {
-                        keys.split(" / ").take(3)
-                            .map(|key| spotlight_shortcut_cap(key.to_owned(), spotlight))
-                            .collect::<Vec<_>>()
-                    }).unwrap_or_default();
-                    let label = entry.label.clone();
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .min_h(px(if entry.disabled { 22.0 } else { 30.0 }))
-                        .gap(px(8.0))
-                        .child(view().w(px(26.0)).h(px(if entry.disabled { 20.0 } else { 26.0 })).flex_shrink_0()
-                            .items_center().justify_center().rounded(px(6.0))
-                            .bg(|| color("iris-soft")).text_color(|| color("selected-text"))
-                            .child(shell_glyph(glyph, 15.0)))
-                        .child(view().min_w(px(0.0)).flex_1().child(dynamic(move || {
-                            query.with(|query| spotlight_match(&label, query))
-                        })))
-                        .child((!compact && !caps.is_empty()).then(|| {
-                            view().flex_row().gap(px(3.0)).flex_shrink_0().children(caps)
-                        }))
-                })
-                .empty(text("没有匹配结果").p(px(12.0)).text_color(description))
-                .on_query_focus(move |focused: &bool| {
-                    if !focused {
-                        composing.set(false);
-                    }
-                })
-                .on_query_composition(move |active: &bool| {
-                    composing.set(*active);
-                })
-                .on_query_change(move |q: &SharedString| {
-                    if let Some(command) = files.then(|| q.strip_prefix('>')).flatten() {
-                        query.set(command.trim_start().to_owned());
-                        search.panel.set("commands".into());
-                    } else {
-                        query.set(q.to_string());
-                    }
-                })
-                .on_select(move |id: &SharedString| {
-                    if composing.get() {
-                        return;
-                    }
-                    let selected_path = id
-                        .strip_prefix("quick:")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|i| file_candidates.with_untracked(|(_, paths)| paths.get(&i).cloned()));
-                    run.hide_quick();
-                    if let Some(id) = id.strip_prefix("file:").and_then(|s| s.parse::<u64>().ok()) {
-                        run.activate_primary(id);
-                        run.restore_editor_focus();
-                    } else if let Some(path) = selected_path {
-                        run.open(&path);
-                        run.restore_editor_focus();
-                    } else if let Some(setting) = id.strip_prefix("setting:") {
-                        if let Some(setting) = settings::ENABLED.iter().copied().find(|item| *item == setting) {
-                            run.run_checked("texzi.navigation.quickOpen", |shell| {
-                                shell.settings_view.locate(setting);
-                                shell.open_settings(true);
-                            });
-                        }
-                    } else {
-                        run.run(id);
-                        if run.panel.get().is_empty()
-                            && !run.modal.get()
-                            && !run.current().is_some_and(|d| d.controls.open())
-                        {
-                            run.restore_editor_focus();
-                        }
-                    }
-                })
-                .on_cancel(move |_: &()| cancel.close_panel()),
-        )
-        .child(
-            view()
-                .gap(px(4.0))
-                .px(px(12.0))
-                .py(px(6.0))
-                .border_t(border_width)
-                .border_color(move || {
-                    if spotlight { quiet_control_edge() } else { color("chrome-edge") }
-                })
-                .child(view().flex_row().flex_wrap().items_center().justify_between().gap(px(4.0))
-                    .child(spotlight.then(|| {
-                        text(move || result_count.get().map_or_else(String::new, |count| {
-                            format!("{count} 项结果")
-                        }))
-                        .text_color(description)
-                        .text_size(px(font_size("meta")))
-                        .tabular_nums()
-                    }))
-                    .child(text(if spotlight {
-                        "Tab / Shift+Tab 切换范围 · ↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
-                    } else {
-                        "↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
-                    })
-                        .text_color(description).text_size(px(font_size("meta"))))
-                    .child(when(move || files && scanning.get(), move || {
-                        let stop = stop.clone();
-                        center_action(nsh_base::button()).flex_shrink_0()
-                            .child(text("取消目录扫描").text_size(px(font_size("meta"))))
-                            .on_press(move |_: &()| stop.cancel_quick(true))
-                    })))
-                .child(when(move || files && notice.with(|status| !status.summary.is_empty()), move || {
-                    view().flex_row().items_center().gap(px(6.0))
-                        .child(text(move || notice.with(|status| {
-                            if status.counts.is_empty() {
-                                status.summary.clone()
-                            } else {
-                                format!("{} · {}", status.summary, status.counts)
-                            }
-                        }))
-                        .flex_1().min_w(px(0.0)).text_color(description).text_size(px(font_size("meta"))))
-                        .child(when(move || notice.with(|status| !status.detail.is_empty()),
-                            move || scan_detail_button("目录扫描详情", scan_details)))
-                }))
-                .child(when(
-                    move || files && scan_details.get() && notice.with(|status| !status.detail.is_empty()),
-                    move || scroll().max_h(px(90.0)).min_h(px(0.0)).child(
-                        view().gap(px(3.0)).text_color(description).text_size(px(font_size("meta")))
-                            .child(text(move || notice.with(|status| status.budget.clone())))
-                            .child(text(move || notice.with(|status| status.detail.clone())))
-                    ),
-                )),
-        );
-    // Clip the controls after the glass has sampled the surrounding workbench.
-    view()
-        .relative()
-        .child(local_glass_surface(px(15.0)))
-        .child(content)
 }
 
 fn scan_detail_button(label: &'static str, expanded: Signal<bool>) -> impl IntoElement {
@@ -6372,7 +6663,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let mode = s.panel.get();
     if matches!(
         mode.as_str(),
-        "" | "folder" | text_transform_panel::PANEL | language_picker::PANEL
+        "" | "folder" | "outline" | text_transform_panel::PANEL | language_picker::PANEL
     ) || is_quick_panel(&mode)
         || find_panel::is_open(&mode)
     {
@@ -6423,6 +6714,41 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static EDITOR_CLEANUP_CHECKED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[component]
+    fn EditorCleanupFixture() -> impl IntoElement {
+        let document = Owner::detached();
+        let (laid_out, focus) = document.run(|| (signal(true), signal(Some(false))));
+        source_editor_unmounted(laid_out, focus);
+        assert!(!laid_out.get());
+        assert_eq!(focus.get(), None);
+
+        focus.set(Some(true));
+        source_editor_unmounted(laid_out, focus);
+        assert_eq!(focus.get(), Some(true));
+
+        document.dispose();
+        assert!(laid_out.try_get().is_none());
+        source_editor_unmounted(laid_out, focus);
+        clear_editor_focus(focus, true);
+        EDITOR_CLEANUP_CHECKED.set(true);
+        view()
+    }
+
+    #[test]
+    fn editor_cleanup_tolerates_a_disposed_document_owner() {
+        EDITOR_CLEANUP_CHECKED.set(false);
+        let mut core =
+            nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(335.0), px(240.0)));
+        core.mount_root(&nsh_core::element::Root::new::<EditorCleanupFixture>(|| ()));
+        core.run_component_tasks();
+        assert!(EDITOR_CLEANUP_CHECKED.get());
+    }
+
     #[test]
     fn shell_shortcuts_are_individual_valid_keystrokes() {
         for (stroke, _) in SHELL_SHORTCUTS {

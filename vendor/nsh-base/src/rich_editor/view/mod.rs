@@ -22,6 +22,7 @@ mod block_heights;
 mod controller;
 mod folding;
 mod geometry;
+pub use geometry::ReadingAnchor as RichReadingAnchor;
 mod keys;
 mod node_view;
 mod parts;
@@ -305,6 +306,40 @@ pub fn clipboard_item_for_slice(
 }
 
 impl RichEditorApi {
+    /// Captures a reading position from the actual visible lines without
+    /// changing the editor selection or requesting a second text layout.
+    pub fn reading_anchor(&self) -> Option<RichReadingAnchor> {
+        self.rv.geo.borrow().reading_anchor(
+            self.rv.scroll_y.get_untracked(),
+            self.rv.viewport.get_untracked(),
+        )
+    }
+
+    /// Restores a reading anchor after the view has reflowed.
+    pub fn restore_reading_anchor(&self, anchor: RichReadingAnchor) -> bool {
+        let restored = self.rv.geo.borrow().reading_scroll_top(anchor);
+        if let Some(top) = restored {
+            self.rv.set_viewport_scroll(top);
+        }
+        restored.is_some()
+    }
+
+    /// Resolves a model-space reading position after the same document is
+    /// mounted into a different view.
+    pub fn restore_document_reading_position(
+        &self,
+        position: usize,
+        affinity: Option<crate::rich_editor::state::Affinity>,
+        offset: f32,
+    ) -> bool {
+        let anchor = self
+            .rv
+            .geo
+            .borrow()
+            .model_reading_anchor(position, affinity, offset);
+        anchor.is_some_and(|anchor| self.restore_reading_anchor(anchor))
+    }
+
     /// Transient view-local ranges. These never enter the document or undo history.
     pub fn set_external_decorations(&self, ranges: Vec<crate::rich_editor::state::Decoration>) {
         self.set_external_decorations_with_outline(ranges, None, Vec::new());
@@ -354,6 +389,24 @@ impl RichEditorApi {
         let from = pos(px(0.0), top)?;
         let to = pos(size.width, top + size.height)?;
         Some(from.min(to)..from.max(to))
+    }
+
+    /// Visible top and bottom of the current paragraph and the height of
+    /// the viewport, in device-independent pixels.
+    pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
+        self.rv.layout_rev.get();
+        let top = self.rv.scroll_y.get().0;
+        let height = self.rv.viewport.get().height.0;
+        let state = self.rv.session.state();
+        let head = state.selection().resolved_head();
+        if height <= 0.0 || !head.parent().is_textblock() {
+            return None;
+        }
+        let start = self.rv.session.coords_at_pos(head.start(head.depth))?;
+        let end = self.rv.session.coords_at_pos(head.end(head.depth))?;
+        let first = (start.origin.y.0 - top).clamp(0.0, height);
+        let last = (end.origin.y.0 + end.size.height.0 - top).clamp(0.0, height);
+        (first < last).then_some((first, last, height))
     }
 }
 

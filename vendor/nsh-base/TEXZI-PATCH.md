@@ -100,3 +100,7 @@ A list-item grip dropped on the lower, indented side of another item’s own tex
 A table grip retains a selection covering complete rows or columns when pressed inside it. Shift-click extends that selection. A drop and a selecting move-row/column command within a grouped selection carry the picked range and destination so Markdown owners can move the authored cell spellings and delimiters in one transaction. Non-selecting index commands retain their original semantics.
 
 An inline image with a registered NodeView caps its intrinsic attachment width at the measured text column and editor viewport. Resizing a pane changes image geometry without modifying its Markdown width or undo history.
+
+The source and rich editor expose measured paragraph geometry to the Rust workbench for writing assistance. The rich editor also exposes a reading anchor from shaped visible rows. Zoom and tab handoff preserve the same model position, wrapped-row affinity and viewport offset without changing the selection. Model coordinates can be resolved again after a new view mounts.
+
+The table view keeps its stripes and active-cell outline driven by the editor theme and actual cell selection. Deleting rows and columns still uses the existing source-owning transactions.

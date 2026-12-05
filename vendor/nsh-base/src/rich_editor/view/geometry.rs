@@ -162,6 +162,37 @@ pub(crate) enum Hit {
     Node(usize),
 }
 
+/// A visual reading position in a mounted rich editor, independent of the selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReadingAnchor {
+    position: usize,
+    kind: ReadingAnchorKind,
+    offset: Points,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadingAnchorKind {
+    Text { block: u64, affinity: Affinity },
+    Atom { block: u64 },
+}
+
+impl ReadingAnchor {
+    pub fn position(self) -> usize {
+        self.position
+    }
+
+    pub fn viewport_offset(self) -> f32 {
+        self.offset.0
+    }
+
+    pub fn text_affinity(self) -> Option<Affinity> {
+        match self.kind {
+            ReadingAnchorKind::Text { affinity, .. } => Some(affinity),
+            ReadingAnchorKind::Atom { .. } => None,
+        }
+    }
+}
+
 impl Geometry {
     pub(crate) fn table_viewport(&self, id: u64) -> Option<Bounds<Points>> {
         let (offset, width) = self.table_scroll.get(&id)?;
@@ -297,6 +328,155 @@ impl Geometry {
             .and_then(|g| g.caret_rect(TextPosition::new(t, to_text_affinity(affinity))))
             .unwrap_or_else(|| fallback_caret_rect(geo, t, affinity));
         Some(Bounds::new(origin + local.origin, local.size))
+    }
+
+    /// The first visible authored text row, or the first visible atom if the
+    /// viewport contains no rendered text. Reads already-shaped rows only.
+    pub(crate) fn reading_anchor(&self, top: Points, size: Size<Points>) -> Option<ReadingAnchor> {
+        if size.height <= px(0.0) || size.width <= px(0.0) {
+            return None;
+        }
+        let bottom = top + size.height;
+        let mut first_text = None::<ReadingAnchor>;
+        let mut first_empty = None::<ReadingAnchor>;
+        for (&block, text) in &self.texts {
+            let Some((origin, _)) = self.text_box(block) else {
+                continue;
+            };
+            let first = text
+                .lines
+                .partition_point(|line| origin.y + line.y + line.height <= top);
+            for (index, line) in text.lines.iter().enumerate().skip(first) {
+                let y = origin.y + line.y;
+                if y >= bottom {
+                    break;
+                }
+                let left = origin.x + line.x;
+                if !self.reading_line_is_visible(
+                    text.owner.unwrap_or(block),
+                    left,
+                    left + line.width.max(px(1.0)),
+                    size.width,
+                ) {
+                    continue;
+                }
+                let offset = y - top;
+                let authored = first_authored_offset(line);
+                let position = text.start + text.map.to_doc(authored.unwrap_or(line.start));
+                let affinity =
+                    [Affinity::Downstream, Affinity::Upstream]
+                        .into_iter()
+                        .find(|affinity| {
+                            reading_line(&text.lines, Self::text_offset(text, position), *affinity)
+                                == Some(index)
+                        });
+                let Some(affinity) = affinity else { continue };
+                let anchor = ReadingAnchor {
+                    position,
+                    kind: ReadingAnchorKind::Text { block, affinity },
+                    offset,
+                };
+                if authored.is_some() {
+                    choose_first(&mut first_text, anchor);
+                    break;
+                }
+                choose_first(&mut first_empty, anchor);
+            }
+        }
+        if first_text.is_some() {
+            return first_text;
+        }
+        let mut first_atom = None;
+        for (&block, &position) in &self.atoms {
+            let (Some(origin), Some((_, frame))) = (self.origin(block), self.frames.get(&block))
+            else {
+                continue;
+            };
+            if origin.y < bottom && origin.y + frame.size.height > top {
+                choose_first(
+                    &mut first_atom,
+                    ReadingAnchor {
+                        position,
+                        kind: ReadingAnchorKind::Atom { block },
+                        offset: origin.y - top,
+                    },
+                );
+            }
+        }
+        first_atom.or(first_empty)
+    }
+
+    fn reading_line_is_visible(
+        &self,
+        mut block: u64,
+        mut left: Points,
+        mut right: Points,
+        width: Points,
+    ) -> bool {
+        for _ in 0..256 {
+            if let Some((offset, _)) = self.table_scroll.get(&block)
+                && let Some(clip) = self.table_viewport(block)
+            {
+                left = left.max(clip.origin.x);
+                right = right.min(clip.origin.x + clip.size.width);
+                left -= *offset;
+                right -= *offset;
+            }
+            let Some((Some(parent), _)) = self.frames.get(&block) else {
+                return left.max(px(0.0)) < right.min(width);
+            };
+            block = *parent;
+        }
+        false
+    }
+
+    pub(crate) fn reading_scroll_top(&self, anchor: ReadingAnchor) -> Option<f32> {
+        let y = match anchor.kind {
+            ReadingAnchorKind::Text { block, affinity } => {
+                let (origin, text) = self.text_box(block)?;
+                if !(text.start..=text.start + text.map.size).contains(&anchor.position) {
+                    return None;
+                }
+                let index = reading_line(
+                    &text.lines,
+                    Self::text_offset(text, anchor.position),
+                    affinity,
+                )?;
+                origin.y + text.lines.get(index)?.y
+            }
+            ReadingAnchorKind::Atom { block } => {
+                if self.atoms.get(&block) != Some(&anchor.position) {
+                    return None;
+                }
+                self.origin(block)?.y
+            }
+        };
+        Some((y - anchor.offset).0.max(0.0))
+    }
+
+    pub(crate) fn model_reading_anchor(
+        &self,
+        position: usize,
+        affinity: Option<Affinity>,
+        offset: f32,
+    ) -> Option<ReadingAnchor> {
+        if !offset.is_finite() {
+            return None;
+        }
+        let kind = if let Some(affinity) = affinity {
+            ReadingAnchorKind::Text {
+                block: self.text_at(position)?,
+                affinity,
+            }
+        } else {
+            let (&block, _) = self.atoms.iter().find(|(_, at)| **at == position)?;
+            ReadingAnchorKind::Atom { block }
+        };
+        Some(ReadingAnchor {
+            position,
+            kind,
+            offset: px(offset),
+        })
     }
 
     /// The box of the inline leaf at `pos` (content box): from the text
@@ -640,6 +820,31 @@ impl Geometry {
     }
 }
 
+fn choose_first(first: &mut Option<ReadingAnchor>, anchor: ReadingAnchor) {
+    if first.is_none_or(|best| (anchor.offset.0, anchor.position) < (best.offset.0, best.position))
+    {
+        *first = Some(anchor);
+    }
+}
+
+fn first_authored_offset(line: &TextLine) -> Option<u32> {
+    let mut offset = line.start;
+    for ch in line.text.chars() {
+        if ch != '\u{fffc}' && !ch.is_control() && !ch.is_whitespace() {
+            return Some(offset);
+        }
+        offset += ch.len_utf16() as u32;
+    }
+    None
+}
+
+fn reading_line(lines: &[TextLine], offset: u32, affinity: Affinity) -> Option<usize> {
+    let first = lines
+        .partition_point(|line| line.end < offset)
+        .min(lines.len().checked_sub(1)?);
+    line_of(&lines[first..], offset, affinity).map(|index| first + index)
+}
+
 /// Linear fallback caret box when a textblock has lines but no `TextGeometry`.
 fn fallback_caret_rect(geo: &TextGeo, offset: u32, affinity: Affinity) -> Bounds<Points> {
     match line_of(&geo.lines, offset, affinity) {
@@ -838,6 +1043,79 @@ mod tests {
         assert_eq!(m.to_doc(3), 3);
         assert_eq!(m.to_doc(5), 4);
         assert_eq!(m.to_doc(6), 5);
+    }
+
+    #[test]
+    fn reading_anchor_uses_the_visible_rtl_wrap_instead_of_a_neighboring_atom() {
+        let mut geo = Geometry::default();
+        let frame = |x, y, w, h| Bounds::new(Point::new(px(x), px(y)), Size::new(px(w), px(h)));
+        geo.frames
+            .insert(1, (Some(DOC), frame(0.0, 0.0, 35.0, 65.0)));
+        geo.atoms.insert(1, 1);
+        geo.frames
+            .insert(2, (Some(DOC), frame(42.0, 0.0, 130.0, 70.0)));
+        geo.texts.insert(
+            2,
+            TextGeo {
+                start: 5,
+                map: InlineMap {
+                    runs: vec![Run {
+                        doc: 0,
+                        doc_len: 8,
+                        text: 0,
+                        text_len: 8,
+                        side: 0,
+                    }],
+                    size: 8,
+                    len: 8,
+                },
+                lines: ["שלום", "עולם"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, text)| TextLine {
+                        text: text.into(),
+                        start: 4 * index as u32,
+                        end: 4 * (index + 1) as u32,
+                        x: px(66.0),
+                        y: px(20.0 * index as f32),
+                        width: px(64.0),
+                        height: px(20.0),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        let old_top = px(23.0);
+        let screen = Size::new(px(210.0), px(50.0));
+        assert_eq!(geo.hit(Point::new(px(1.0), old_top)), Some(Hit::Node(1)));
+        let anchor = geo.reading_anchor(old_top, screen).unwrap();
+        assert_eq!(anchor.position(), 9);
+        assert_eq!(anchor.viewport_offset(), -3.0);
+        assert_eq!(
+            anchor.kind,
+            ReadingAnchorKind::Text {
+                block: 2,
+                affinity: Affinity::Downstream
+            }
+        );
+        geo.texts.get_mut(&2).unwrap().lines[1].y = px(28.0);
+        geo.texts.get_mut(&2).unwrap().lines[0].height = px(28.0);
+        assert_eq!(geo.reading_scroll_top(anchor), Some(31.0));
+        assert_eq!(geo.reading_anchor(px(31.0), screen), Some(anchor));
+        let text = geo.texts.remove(&2).unwrap();
+        let frame = geo.frames.remove(&2).unwrap();
+        geo.texts.insert(3, text);
+        geo.frames.insert(3, frame);
+        assert!(geo.reading_scroll_top(anchor).is_none());
+        let received = geo
+            .model_reading_anchor(
+                anchor.position(),
+                anchor.text_affinity(),
+                anchor.viewport_offset(),
+            )
+            .unwrap();
+        assert_eq!(geo.reading_scroll_top(received), Some(31.0));
     }
 
     #[test]

@@ -7,6 +7,31 @@ pub(super) enum Placement {
     RepresentedInCombined,
 }
 
+/// The bookshelf keeps the original pair while showing an independent file.
+/// Its two documents and the secondary view stay owned by `Shell`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ShelfPair {
+    pub(super) primary: u64,
+    pub(super) secondary: u64,
+    pub(super) second_active: bool,
+    pub(super) suspended: bool,
+}
+
+impl ShelfPair {
+    pub(super) fn new(primary: u64, secondary: u64, second_active: bool) -> Self {
+        Self {
+            primary,
+            secondary,
+            second_active,
+            suspended: false,
+        }
+    }
+
+    pub(super) fn placement(self, id: u64) -> Placement {
+        placement(id, self.primary, Some(self.secondary))
+    }
+}
+
 pub(super) fn placement(id: u64, primary: u64, secondary: Option<u64>) -> Placement {
     match secondary {
         Some(_) if id == primary => Placement::Combined,
@@ -26,11 +51,32 @@ pub(super) fn render(
     first: Rc<Document>,
     second: Rc<Document>,
 ) -> impl IntoElement {
+    paired(shell, first, second, false)
+}
+
+pub(super) fn render_shelf(
+    shell: Rc<Shell>,
+    first: Rc<Document>,
+    second: Rc<Document>,
+) -> impl IntoElement {
+    paired(shell, first, second, true)
+}
+
+fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bool) -> View {
     let width = shell.clone();
     let settings_tab = shell.settings_tab;
+    let down = shell.split_down;
+    let primary = first.id;
+    let selected_shell = shell.clone();
     view()
         .relative()
-        .h(px(metric("tab")))
+        .h(move || {
+            px(if shelf && down.get() {
+                metric("tab") * 2.0
+            } else {
+                metric("tab")
+            })
+        })
         .w(move || {
             px(if width.compact_menu() {
                 220.0
@@ -41,42 +87,66 @@ pub(super) fn render(
         .flex_shrink_0()
         .flex_row()
         .items_center()
+        .when(shelf, |pair| pair.w_full())
+        .style_when(move || shelf && down.get(), |pair| pair.flex_col())
         .px(px(2.0))
         .gap(px(2.0))
         .rounded(px(metric("tabRadius")))
         .border(border_width)
         .border_color(divider)
         .bg(move || {
-            if settings_tab.get() == SettingsTab::Active {
+            if settings_tab.get() == SettingsTab::Active
+                || shelf
+                    && selected_shell
+                        .shelf_pair
+                        .get()
+                        .is_some_and(|pair| pair.suspended)
+            {
                 rgba(0).into()
             } else {
                 current_color("tab-active-bg")
             }
         })
-        .child(side(shell.clone(), first, false))
+        .child(side(shell.clone(), first, false, shelf, primary))
         .child(
             view()
-                .w(px(1.0))
-                .h(px(14.0))
+                .w(move || px(if shelf && down.get() { 24.0 } else { 1.0 }))
+                .h(move || px(if shelf && down.get() { 1.0 } else { 14.0 }))
                 .flex_shrink_0()
                 .bg(divider)
                 .pointer_events(PointerEvents::None),
         )
-        .child(side(shell, second, true))
+        .child(side(shell, second, true, shelf, primary))
 }
 
-fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+fn side(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    shelf: bool,
+    primary: u64,
+) -> impl IntoElement {
     let activate = shell.clone();
     let close = shell.clone();
-    let closing_doc = doc.clone();
+    let locking = shell.clone();
     let naming_doc = doc.clone();
     let path = doc.path;
     let group = if second { 2 } else { 1 };
     let id = doc.id;
+    let target = if second {
+        tab_actions::Target::Secondary(id)
+    } else {
+        tab_actions::Target::Document(id)
+    };
     let settings_tab = shell.settings_tab;
     let second_active = shell.second_active;
-    let selected =
-        move || settings_tab.get() != SettingsTab::Active && second_active.get() == second;
+    let down = shell.split_down;
+    let pair = shell.shelf_pair;
+    let selected = move || {
+        settings_tab.get() != SettingsTab::Active
+            && second_active.get() == second
+            && !(shelf && pair.get().is_some_and(|pair| pair.suspended))
+    };
     let icon = move || {
         if let Some(kind) = path.with(|path| path.as_deref().and_then(file_kind)) {
             file_type_chip(kind).into_element()
@@ -133,6 +203,13 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         })
         .selected(selected)
         .on_press(move |_: &()| {
+            if activate.handoff_pending.get() {
+                return;
+            }
+            if shelf {
+                activate.activate_shelf_pair(primary, second);
+                return;
+            }
             let from_settings = activate.settings_active();
             activate.focus_group(group);
             if from_settings {
@@ -146,38 +223,50 @@ fn side(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     };
     let half = view()
         .group_named(TAB_CLOSE_GROUP)
+        .w_full()
         .flex_1()
         .min_w(px(0.0))
         .h_full()
         .flex_row()
-        .items_center();
-    let close_button = tab_close_button(
-        shell,
-        if second {
-            "关闭编辑组 2"
-        } else {
-            "关闭编辑组 1 的标签"
-        },
-        selected,
+        .items_center()
+        .style_when(
+            move || shelf && down.get(),
+            |half| half.w_full().h(px(metric("tab") - 2.0)),
+        );
+    let close_button = when(
+        move || locking.tab_actions.locked(target),
+        tab_actions::lock_badge,
+    )
+    .otherwise({
+        let shell = shell.clone();
         move || {
-            if close.modal.get() || closing_doc.gate.busy() {
-                return;
-            }
-            if second {
-                close.leave_second_group();
-            } else {
-                close.close_tab(id);
-            }
-            if !close.modal.get() {
-                close.restore_editor_focus();
-            }
-        },
-    );
-    if second {
+            let close = close.clone();
+            tab_close_button(
+                shell.clone(),
+                if second {
+                    "关闭编辑组 2"
+                } else {
+                    "关闭编辑组 1 的标签"
+                },
+                selected,
+                move || tab_actions::request_close(&close, target),
+            )
+        }
+    });
+    let half = if second {
         half.child(button).child(close_button)
     } else {
         half.child(close_button).child(button)
-    }
+    };
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .style_when(
+            move || shelf && down.get(),
+            |style| style.w_full().h(px(metric("tab") - 2.0)),
+        )
+        .child(tab_actions::decorate(shell, target, half))
 }
 
 #[cfg(test)]
@@ -303,6 +392,18 @@ mod tests {
             file_stem(Path::new("未命名-2")).as_deref(),
             Some("未命名-2")
         );
+    }
+
+    #[test]
+    fn suspended_shelf_preserves_the_two_original_document_identities() {
+        let pair = ShelfPair {
+            suspended: true,
+            ..ShelfPair::new(7, 11, true)
+        };
+        assert_eq!(pair.placement(7), Placement::Combined);
+        assert_eq!(pair.placement(11), Placement::RepresentedInCombined);
+        assert_eq!(pair.placement(19), Placement::Single);
+        assert!(pair.second_active);
     }
 
     #[test]

@@ -283,6 +283,35 @@ pub(crate) fn active_header_cell(state: &EditorState, table: &TableRect) -> Opti
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveTableCell {
+    pub(crate) anchor: TableAnchor,
+    pub(crate) row: usize,
+    pub(crate) column: usize,
+    pub(crate) rows: usize,
+    pub(crate) columns: usize,
+}
+
+pub(crate) fn active_table_cell(state: &EditorState) -> Option<ActiveTableCell> {
+    let table = selected_rect(state)?;
+    let active = active_header_cell(state, &table)?;
+    let offset = *table
+        .map
+        .map
+        .get(active.top * table.map.width + active.left)?;
+    Some(ActiveTableCell {
+        anchor: TableAnchor {
+            revision: state.revision(),
+            table: table.table_start.checked_sub(1)?,
+            cell: table.table_start.checked_add(offset)?,
+        },
+        row: active.top,
+        column: active.left,
+        rows: table.map.height,
+        columns: table.map.width,
+    })
+}
+
 fn row_has_header(row: &Node) -> bool {
     (0..row.child_count()).any(|column| row.child(column).ty().name() == "tableHeader")
 }
@@ -321,6 +350,14 @@ impl TableControls {
         })
     }
     pub(crate) fn begin(&self) -> Result<(), String> {
+        self.begin_with_target(false)
+    }
+
+    pub(crate) fn begin_at_active(&self) -> Result<(), String> {
+        self.begin_with_target(true)
+    }
+
+    fn begin_with_target(&self, use_active_cell: bool) -> Result<(), String> {
         if self.gate.busy() {
             return Err("请先完成或取消中文组合，再编辑表格".into());
         }
@@ -343,7 +380,11 @@ impl TableControls {
             })
             .ok_or("嵌套表格请编辑源码")?;
         let active = active_header_cell(&state, &rect).ok_or("表格选区位置已失效")?;
-        let (row, column) = (rect.rect.top, rect.rect.left);
+        let (row, column) = if use_active_cell {
+            (active.top, active.left)
+        } else {
+            (rect.rect.top, rect.rect.left)
+        };
         let header_cell = (active.top, active.left);
         let cell = cell_position(state.doc(), block, active.top, active.left)
             .and_then(|position| position.checked_sub(2))
