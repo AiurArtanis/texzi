@@ -9,6 +9,12 @@ $exe = (Get-Item -LiteralPath $TestExe).FullName
 $outputRoot = (New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $compilerNames = @('cargo','rustc','clang','clang++','ld.lld','lld','lld-link','cl','link','x86_64-w64-mingw32-clang')
 $expected = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot cases.json) | ConvertFrom-Json).Count * 2
+$fixtureTests = @(& $exe --list | ForEach-Object {
+    if ($_ -cmatch '^(quiet_input_tests::[a-zA-Z0-9_]+): test$') { $Matches[1] }
+})
+if ($LASTEXITCODE -ne 0 -or 2 * $fixtureTests.Count -ne $expected) {
+    throw 'The test executable does not contain the expected set of historical input tests.'
+}
 $receipt = [ordered]@{
     exe = $exe
     sha256 = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
@@ -31,7 +37,7 @@ try {
         $err = Join-Path $outputRoot "round-$i.stderr"
         $out = Join-Path $outputRoot "round-$i.stdout"
         $started = [DateTimeOffset]::Now
-        $child = Start-Process -FilePath $exe -ArgumentList @('quiet_input_tests::','--test-threads=1','--nocapture') -WindowStyle Hidden -PassThru -RedirectStandardError $err -RedirectStandardOutput $out
+        $child = Start-Process -FilePath $exe -ArgumentList (@('--exact','--test-threads=1','--nocapture') + $fixtureTests) -WindowStyle Hidden -PassThru -RedirectStandardError $err -RedirectStandardOutput $out
         do {
             & $observe
             if (([DateTimeOffset]::Now - $started).TotalSeconds -gt 60 -and !$child.HasExited) {
