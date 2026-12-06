@@ -767,7 +767,7 @@ mod tests {
                 [0x261b14, 0x23131c, 0x241813],
             ),
             (
-                [0xf7f5f2, 0xeff3f8, 0xeef2f6],
+                [0xfefdfb, 0xfcfdff, 0xfafcfd],
                 [0x1a1b1f, 0x151921, 0x161a20],
             ),
         ];

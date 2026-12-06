@@ -224,9 +224,9 @@
     "mist-white": {
       "label": "素白微岚",
       "colors": {
-        "shell-wash-start": ["rgba(247, 245, 242, 0.88)", "rgba(26, 27, 31, 0.90)"],
-        "shell-wash-middle": ["rgba(239, 243, 248, 0.88)", "rgba(21, 25, 33, 0.88)"],
-        "shell-wash-end": ["rgba(238, 242, 246, 0.80)", "rgba(22, 26, 32, 0.78)"],
+        "shell-wash-start": ["rgba(254, 253, 251, 0.88)", "rgba(26, 27, 31, 0.90)"],
+        "shell-wash-middle": ["rgba(252, 253, 255, 0.88)", "rgba(21, 25, 33, 0.88)"],
+        "shell-wash-end": ["rgba(250, 252, 253, 0.80)", "rgba(22, 26, 32, 0.78)"],
         "mica-shell": ["rgba(244, 245, 247, 0.88)", "rgba(18, 20, 24, 0.88)"],
         "mica-sidebar": ["rgba(248, 249, 251, 0.80)", "rgba(23, 25, 30, 0.78)"],
         "mica-statusbar": ["rgba(242, 244, 247, 0.88)", "rgba(16, 18, 22, 0.90)"],
