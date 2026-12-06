@@ -167,6 +167,11 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
         let create = modal.creating.get();
         let empty_selection = modal.empty_selection.get();
         let image = modal.kind.get() == ResourceKind::Image;
+        let address_label = if image {
+            "图片地址（本地或远程）"
+        } else {
+            "链接地址"
+        };
         let status = modal.gate.status;
         Some(
             nsh_base::dialog()
@@ -204,6 +209,8 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                             if empty_selection {
                                 body.child(
                                     form_input()
+                                        .label("链接文字")
+                                        .auto_focus(true)
                                         .value(move || link_text.get())
                                         .on_change(move |value: &str| link_text.set(value.into())),
                                 )
@@ -217,19 +224,18 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                         .child(when(modal.reference, || {
                             text("此修改会更新相应引用定义，并用于它的所有引用。")
                         }))
-                        .child(text(if image {
-                            "图片地址（本地或远程）"
-                        } else {
-                            "链接地址"
-                        }))
+                        .child(text(address_label))
                         .child(
                             form_input()
+                                .label(address_label)
+                                .auto_focus(!image && !(create && empty_selection))
                                 .value(move || url.get())
                                 .on_change(move |v: &str| url.set(v.into())),
                         )
                         .child(when(image, move || {
                             box_view().gap(px(4.0)).child(text("替代文本")).child(
                                 form_input()
+                                    .label("替代文本")
                                     .value(move || alt.get())
                                     .on_change(move |v: &str| alt.set(v.into())),
                             )
@@ -237,6 +243,7 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                         .child(text("标题（可留空）"))
                         .child(
                             form_input()
+                                .label("标题（可留空）")
                                 .value(move || title.get())
                                 .on_change(move |v: &str| title.set(v.into())),
                         )

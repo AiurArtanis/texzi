@@ -230,6 +230,30 @@ impl SelectionTarget {
     }
 }
 
+struct ToolbarPress {
+    selection: SelectionTarget,
+    document: Option<u64>,
+    second: bool,
+    focus_epoch: u64,
+}
+
+impl ToolbarPress {
+    fn capture(shell: &Shell, doc: &Document) -> Self {
+        Self {
+            selection: SelectionTarget::capture(doc),
+            document: shell.current().map(|current| current.id),
+            second: shell.second_active.get(),
+            focus_epoch: shell.goto_line.focus_epoch(),
+        }
+    }
+
+    fn same_origin(&self, shell: &Shell) -> bool {
+        self.second == shell.second_active.get()
+            && self.document == shell.current().map(|current| current.id)
+            && self.focus_epoch == shell.goto_line.focus_epoch()
+    }
+}
+
 fn toolbar_action(
     shell: Rc<Shell>,
     doc: Rc<Document>,
@@ -239,15 +263,16 @@ fn toolbar_action(
     availability: Memo<FormatAvailability>,
 ) -> impl IntoElement {
     let unavailable = tool_hint(availability, tool.id);
-    let target = Rc::new(RefCell::new(None::<Rc<SelectionTarget>>));
+    let target = Rc::new(RefCell::new(None::<Rc<ToolbarPress>>));
     let pressed = target.clone();
+    let down_shell = shell.clone();
     let down = doc.clone();
     let released = target.clone();
     icon_button(tool.glyph, tool.label, 29.0, 16.0)
         .disabled(move || unavailable.get().is_some())
         .accessibility_hint(move || unavailable.get())
         .on_press_down(move |_: &()| {
-            pressed.replace(Some(Rc::new(SelectionTarget::capture(&down))));
+            pressed.replace(Some(Rc::new(ToolbarPress::capture(&down_shell, &down))));
         })
         .on_press_up(move |_: &()| {
             let Some(anchor) = released.borrow().clone() else {
@@ -266,16 +291,17 @@ fn toolbar_action(
             });
         })
         .on_press(move |_: &()| {
-            let anchor = target
+            let press = target
                 .take()
-                .unwrap_or_else(|| Rc::new(SelectionTarget::capture(&doc)));
+                .unwrap_or_else(|| Rc::new(ToolbarPress::capture(&shell, &doc)));
             let pane = if second {
                 shell.visible_split()
             } else {
                 shell.primary()
             };
-            if pane.is_none_or(|mounted| !Rc::ptr_eq(&mounted, &doc))
-                || !anchor.still_matches(&doc)
+            if !press.same_origin(&shell)
+                || pane.is_none_or(|mounted| !Rc::ptr_eq(&mounted, &doc))
+                || !press.selection.still_matches(&doc)
                 || format_unavailable(&shell, &doc, tool.id).is_some()
             {
                 return;
@@ -283,7 +309,7 @@ fn toolbar_action(
             if shell.second_active.get() != second {
                 shell.focus_group(if second { 2 } else { 1 });
             }
-            if anchor.still_matches(&doc) {
+            if press.selection.still_matches(&doc) {
                 shell.format_action(&doc, action);
             }
         })
