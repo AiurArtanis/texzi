@@ -1,4 +1,4 @@
-//! Source edits for joining adjacent headings and deleting or demoting empty ones. Each
+//! Source edits for textblock joins and for deleting or demoting empty headings. Each
 //! candidate is anchored to the old step range and reparsed in context.
 use super::{Block, Projection, SourceEdit};
 use nsh_base::rich_editor::{
@@ -30,9 +30,8 @@ pub(super) fn edit(
     Some((vec![edit], parsed))
 }
 
-/// A structural Backspace or Delete joins the second heading's inline content
-/// to the first heading. Keep both bodies as written and retain the surviving
-/// heading's own closing hashes or Setext underline.
+/// Join the two parser-owned bodies without serializing either paragraph. For
+/// headings keep the surviving block's closing hashes or Setext underline.
 fn join(
     projection: &Projection,
     next: &Node,
@@ -53,8 +52,11 @@ fn join(
     }
     let left = projection.blocks.get(index)?;
     let right = projection.blocks.get(index + 1)?;
-    if left.node.ty().name() != "heading"
-        || right.node.ty().name() != "heading"
+    let kind = left.node.ty().name();
+    if !matches!(kind, "paragraph" | "heading")
+        || right.node.ty().name() != kind
+        || left.has_source_action()
+        || right.has_source_action()
         || left_pos.parent_offset != left.node.content().size()
         || !left.node.same_markup(next.child(index))
     {
@@ -69,14 +71,25 @@ fn join(
     {
         return None;
     }
+    if kind == "paragraph" {
+        let separator = left.source.end..right.source.start;
+        if let Some((edit, parsed)) = verify(projection, next, separator, String::new()) {
+            return Some((vec![edit], parsed));
+        }
+    }
     let body = |block: &Block| {
         let raw = source.get(block.source.clone())?;
         let ast = super::parse_import_gfm(raw).ok()?;
-        let [markdown::mdast::Node::Heading(heading)] = ast.children()?.as_slice() else {
+        let [node] = ast.children()?.as_slice() else {
             return None;
         };
-        let first = heading.children.first()?;
-        let last = heading.children.last()?;
+        let children = match node {
+            markdown::mdast::Node::Heading(heading) => &heading.children,
+            markdown::mdast::Node::Paragraph(paragraph) => &paragraph.children,
+            _ => return None,
+        };
+        let first = children.first()?;
+        let last = children.last()?;
         let start = first.position()?.start.offset;
         let end = last.position()?.end.offset;
         Some((
@@ -87,6 +100,18 @@ fn join(
     };
     let (left_body, _, left_mark) = body(left)?;
     let (right_body, right_mark, _) = body(right)?;
+    if kind == "paragraph" {
+        let mark = left_mark?;
+        if right_mark != Some(mark)
+            || left.source.end != left_body.end
+            || right.source.start != right_body.start
+        {
+            return None;
+        }
+        let range = left_body.end.checked_sub(mark.len())?..right_body.start + mark.len();
+        let (edit, parsed) = verify(projection, next, range, String::new())?;
+        return Some((vec![edit], parsed));
+    }
     let closing = source.get(left_body.end..left.source.end)?;
     let suffix = right_body.end..right.source.end;
     let verify = |seam: Range<usize>| {
