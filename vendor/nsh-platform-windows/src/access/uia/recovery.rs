@@ -412,6 +412,7 @@ mod tests {
 
         let mut cancelled = show_overwrite_for_access_test(&surface, path);
         key_down(VK_RETURN.0);
+        surface.ui_thread().dispatch_pending_calls();
         assert_eq!(
             cancelled.try_recv().unwrap(),
             RecoveredDraftChoice::Continue
@@ -427,6 +428,7 @@ mod tests {
         );
         assert!(confirmed.try_recv().is_err());
         key_down(VK_RETURN.0);
+        surface.ui_thread().dispatch_pending_calls();
         assert_eq!(
             confirmed.try_recv().unwrap(),
             RecoveredDraftChoice::Overwrite
