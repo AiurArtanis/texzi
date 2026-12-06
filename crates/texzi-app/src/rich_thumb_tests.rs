@@ -112,6 +112,7 @@ impl Mounted {
                         MountItem::Delete { id } => {
                             self.rows.remove(&id);
                             self.table_nodes.remove(&id);
+                            self.table_headers.retain(|_, node| *node != id);
                         }
                         MountItem::Command {
                             id,
@@ -414,9 +415,16 @@ struct TableWidthProps {
 
 #[component]
 fn TableWidthFixture(props: TableWidthProps) -> impl IntoElement {
-    let columns = (1..=props.columns)
-        .map(|n| format!("QA-COLUMN-{n:02}"))
-        .collect::<Vec<_>>();
+    let columns = if props.columns == 11 {
+        (1..=props.columns)
+            .map(|n| format!("QA-COLUMN-{n:02}"))
+            .collect::<Vec<_>>()
+    } else {
+        ["ID", "Qty", "OK"][..props.columns as usize]
+            .iter()
+            .map(|&label| label.to_owned())
+            .collect()
+    };
     let text = format!(
         "| {} |\n| {} |\n| {} |\n\nUnchanged following paragraph.\n",
         columns.join(" | "),
@@ -442,8 +450,8 @@ fn TableWidthFixture(props: TableWidthProps) -> impl IntoElement {
 
 #[test]
 fn wide_markdown_table_scrolls_without_squeezing_the_first_column() {
-    let width = px(376.0);
-    for columns in [3, 11] {
+    for (columns, width) in [(2, 213.0), (3, 300.0), (11, 376.0)] {
+        let width = px(width);
         let size = Size::new(width, px(400.0));
         let mut core = Core::new(ApproxTextEngine, size);
         let mut environment = Environment::default();
@@ -461,23 +469,29 @@ fn wide_markdown_table_scrolls_without_squeezing_the_first_column() {
         };
         let viewport = mounted.frames[&table].size.width.0;
         let content = mounted.content[&table].width.0;
-        let header = |col| mounted.frames[&mounted.table_headers[&col]].size;
-        let first = header(1);
-        let last = header(columns);
-        eprintln!(
-            "{columns} columns: viewport={viewport}, content={content}, first={first:?}, last={last:?}"
-        );
+        eprintln!("{columns} columns: viewport={viewport}, content={content}");
         assert!((viewport - width.0).abs() < 2.0, "{viewport}");
-        if columns == 3 {
+        if columns != 11 {
             assert!(
                 (content - viewport).abs() < 2.0,
                 "ordinary table: {content}"
             );
-        } else {
-            assert!(first.width.0 >= 72.0 && last.width.0 >= 72.0);
-            assert!(first.height.0 < 30.0 && last.height.0 < 30.0);
-            assert!(content > viewport * 2.0, "wide table: {content}");
+            continue;
         }
+        assert!(content > viewport * 2.0, "wide table: {content}");
+        let assert_header = |mounted: &Mounted, column| {
+            let id = mounted.table_headers[&column];
+            let text = mounted.frames[&id].size;
+            eprintln!("column {column}: {text:?}");
+            assert!(text.width.0 >= 64.0 && text.height.0 < 30.0);
+        };
+        assert_header(&mounted, 1);
+        core.set_scroll_offset(table, Point::new(px(content - viewport), px(0.0)), 0);
+        mounted.flush(&mut core);
+        assert_header(&mounted, columns);
+        core.set_scroll_offset(table, Point::new(px(0.0), px(0.0)), 0);
+        mounted.flush(&mut core);
+        assert_header(&mounted, 1);
     }
 }
 

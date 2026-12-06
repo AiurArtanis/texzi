@@ -148,6 +148,9 @@ fn track_px(value: Points) -> String {
     format!("{}px", (value.0 * 10.0).round() / 10.0)
 }
 
+// Includes horizontal cell padding and the border around a 64 DIP text box.
+const MARKDOWN_MIN_AUTO_TRACK: Points = px(94.0);
+
 /// Saved or dragged widths take precedence. A preferred display width is
 /// divided among automatic tracks, which can overflow the table viewport
 /// when their minimum widths no longer fit.
@@ -155,7 +158,7 @@ pub(crate) fn column_tracks(
     table: &Node,
     preview: Option<(usize, Points)>,
     display_width: Option<Points>,
-    min_automatic_width: Points,
+    markdown: bool,
 ) -> String {
     let (min, _, _) = options(table);
     let widths = column_widths(table)
@@ -170,19 +173,22 @@ pub(crate) fn column_tracks(
         })
         .collect::<Vec<_>>();
     let automatic_columns = widths.iter().filter(|width| width.is_none()).count();
-    let share = display_width
-        .filter(|_| automatic_columns > 0)
-        .map(|display| {
+    let automatic = display_width.filter(|_| automatic_columns > 0).map_or_else(
+        || "fit-content(20rem)".to_owned(),
+        |display| {
             let fixed: f32 = widths.iter().flatten().map(|width| width.0).sum();
-            let share = px((display.0 - fixed) / automatic_columns as f32);
-            share.max(min).max(min_automatic_width)
-        });
+            let share = px((display.0 - fixed) / automatic_columns as f32).max(min);
+            if markdown && share < MARKDOWN_MIN_AUTO_TRACK {
+                let limit = display.0.clamp(MARKDOWN_MIN_AUTO_TRACK.0, px(320.0).0);
+                format!("fit-content({})", track_px(px(limit)))
+            } else {
+                track_px(share)
+            }
+        },
+    );
     widths
         .into_iter()
-        .map(|width| match width.or(share) {
-            Some(width) => track_px(width),
-            None => "fit-content(20rem)".to_owned(),
-        })
+        .map(|width| width.map_or_else(|| automatic.clone(), track_px))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -251,14 +257,12 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .grid_template_columns(move || {
             let item = item.get();
             let preferred = (item.parent == DOC).then(|| display_width.get()).flatten();
-            // Leave a readable text column inside the cell padding and gutter.
-            // The surrounding horizontal viewport handles any extra grid width.
-            let minimum = if markdown_layout.get() {
-                px(120.0)
-            } else {
-                px(0.0)
-            };
-            SharedString::from(column_tracks(&item.node, preview.get(), preferred, minimum))
+            SharedString::from(column_tracks(
+                &item.node,
+                preview.get(),
+                preferred,
+                markdown_layout.get(),
+            ))
         })
         .grid_template_rows(move || {
             let it = item.get();
@@ -295,10 +299,16 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
     let first = item.get_untracked();
     let header = table_role(first.node.ty()) == Some(TableRole::HeaderCell);
     let markdown = rv.props.markdown_table_layout;
-    let min_width = rv
-        .block_pos(first.parent)
-        .and_then(|pos| rv.st.borrow().doc().node_at(pos))
+    let table_pos = rv.block_pos(first.parent);
+    let state = rv.st.borrow();
+    let min_width = table_pos
+        .and_then(|pos| state.doc().node_at(pos))
         .map_or(px(0.0), |table| options(&table).0);
+    let top_level_table = table_pos
+        .and_then(|pos| state.doc().resolve(pos).ok())
+        .is_some_and(|parent| parent.depth == 0);
+    drop(state);
+    let display_width = rv.props.table_display_width;
     let place_rv = rv.clone();
     let at = computed(move || {
         place_rv.doc_rev.get();
@@ -348,7 +358,18 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .relative()
         .min_w(move || {
             let (start, end, _, _) = at.get();
-            min_width * f32::from(end - start)
+            let no_saved_width =
+                item.with(|item| item.node.attrs().get("colwidth").is_none_or(Value::is_null));
+            let min = if markdown.get()
+                && top_level_table
+                && display_width.get().is_some()
+                && no_saved_width
+            {
+                min_width.max(MARKDOWN_MIN_AUTO_TRACK)
+            } else {
+                min_width
+            };
+            min * f32::from(end - start)
         })
         .col_start(move || at.get().0)
         .col_end(move || at.get().1)
@@ -1357,23 +1378,23 @@ mod tests {
             .unwrap();
         let t = table(vec![row, tr(vec![td("c"), td("d")])]);
         assert_eq!(
-            column_tracks(&t, None, None, px(0.0)),
+            column_tracks(&t, None, None, false),
             "120px fit-content(20rem)"
         );
         assert_eq!(
-            column_tracks(&t, Some((1, px(10.0))), None, px(0.0)),
+            column_tracks(&t, Some((1, px(10.0))), None, false),
             "120px 25px"
         );
         assert_eq!(
-            column_tracks(&t, None, Some(px(600.0)), px(120.0)),
+            column_tracks(&t, None, Some(px(600.0)), true),
             "120px 480px"
         );
         assert_eq!(
-            column_tracks(&t, None, Some(px(160.0)), px(120.0)),
-            "120px 120px"
+            column_tracks(&t, None, Some(px(160.0)), true),
+            "120px fit-content(160px)"
         );
         assert_eq!(
-            column_tracks(&t, Some((1, px(180.0))), Some(px(600.0)), px(120.0)),
+            column_tracks(&t, Some((1, px(180.0))), Some(px(600.0)), true),
             "120px 180px"
         );
         assert_eq!(row_tracks(&t, None), "minmax(40px,auto) auto");
