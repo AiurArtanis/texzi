@@ -4,11 +4,12 @@ use nsh_base::rich_editor::{
     view::{EditorSession, rich_editor},
 };
 use nsh_core::{
-    ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, Op,
+    Command, Core, EventKind, EventPayload, MountItem, NodeId, Op,
     element::{Environment, JsEvent, Root, RustCall, RustOp, ToJs},
     platform::Os,
     prelude::*,
 };
+use nsh_platform_windows::DWriteTextEngine;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Instant};
 
 const PIECE: &str = "let long_identifier = 42;    ";
@@ -68,7 +69,7 @@ struct Mounted {
 }
 
 impl Mounted {
-    fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
+    fn settle(&mut self, core: &mut Core<DWriteTextEngine>) {
         for _ in 0..12 {
             core.run_component_tasks();
             core.run_frame(Instant::now());
@@ -119,7 +120,7 @@ impl Mounted {
 }
 
 fn inspect<T: 'static>(
-    core: &mut Core<ApproxTextEngine>,
+    core: &mut Core<DWriteTextEngine>,
     gate: &Rc<ModeGate>,
     read: impl FnOnce(&EditorSession) -> T + 'static,
 ) -> T {
@@ -140,7 +141,8 @@ fn inspect<T: 'static>(
 #[test]
 fn a_long_code_line_scrolls_locally_without_rewrapping_its_authored_rows() {
     let size = Size::new(px(540.0), px(330.0));
-    let mut core = Core::new(ApproxTextEngine, size);
+    // The approximate engine measures hard lines but exposes one caret row.
+    let mut core = Core::new(DWriteTextEngine::default(), size);
     core.set_environment(Environment {
         os: Os::Windows,
         window: size,
@@ -178,12 +180,16 @@ fn a_long_code_line_scrolls_locally_without_rewrapping_its_authored_rows() {
         (
             editor.coords_at_pos(1).unwrap(),
             editor.coords_at_pos(last).unwrap(),
-            editor.coords_at_pos(last + 1).unwrap(),
+            editor.coords_at_pos(last + 2).unwrap(),
             editor.state().doc().text_content(),
         )
     });
-    assert_eq!(first.origin.y, end.origin.y);
-    assert!(second.origin.y > end.origin.y);
+    assert_eq!(
+        original,
+        format!("{}\nnext authored row", PIECE.repeat(REPEATS))
+    );
+    assert_eq!(first.origin.y, end.origin.y, "{first:?} -> {end:?}");
+    assert!(second.origin.y > end.origin.y, "{end:?} -> {second:?}");
     let right_before = inspect(&mut core, right, |editor| editor.coords_at_pos(1).unwrap());
 
     mounted.requests.clear();

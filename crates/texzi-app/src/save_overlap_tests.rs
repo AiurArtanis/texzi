@@ -782,18 +782,21 @@ fn save_as_existing_target_checks_confirmation_and_disk_outcome() {
         ));
 
         let deadline = Instant::now() + Duration::from_secs(12);
-        let (cancel, overwrite) = loop {
+        let confirmation = loop {
             harness.display_frame(&mut core);
-            let node_for = |label| {
-                harness
-                    .labels
-                    .iter()
-                    .find_map(|(&id, name)| (name == label).then_some(id))
-            };
-            if let (Some(cancel), Some(overwrite)) = (node_for("取消覆盖"), node_for("覆盖文件"))
-                && harness.focus == Some(cancel)
+            if let Some(dialog) = harness
+                .commands
+                .drain(..)
+                .find_map(|command| match command {
+                    Command::Dialog(dialog)
+                        if dialog.title.as_deref() == Some("覆盖已有文件？") =>
+                    {
+                        Some(dialog)
+                    }
+                    _ => None,
+                })
             {
-                break (cancel, overwrite);
+                break dialog;
             }
             assert!(
                 Instant::now() < deadline,
@@ -801,13 +804,41 @@ fn save_as_existing_target_checks_confirmation_and_disk_outcome() {
             );
             std::thread::sleep(Duration::from_millis(5));
         };
+        assert!(confirmation.cancelable);
+        assert!(
+            confirmation
+                .message
+                .as_deref()
+                .unwrap()
+                .contains(target.to_str().unwrap())
+        );
+        assert_eq!(confirmation.buttons.len(), 2);
+        assert_eq!(confirmation.buttons[0].text, "取消覆盖");
+        assert_eq!(
+            confirmation.buttons[0].style,
+            nsh_core::element::DialogButtonStyle::Cancel
+        );
+        assert_eq!(confirmation.buttons[1].text, "覆盖文件");
+        assert_eq!(
+            confirmation.buttons[1].style,
+            nsh_core::element::DialogButtonStyle::Destructive
+        );
         assert_eq!(std::fs::read(&target).unwrap(), b"occupied");
         if case == "external" {
             std::fs::rename(&target, &displaced).unwrap();
             std::fs::write(&target, b"external replacement").unwrap();
         }
-        let button = if case == "cancel" { cancel } else { overwrite };
-        assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::Dialog,
+            &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(confirmation.id))),
+                (
+                    "index",
+                    PayloadValue::Number(if case == "cancel" { 0.0 } else { 1.0 })
+                ),
+            ]),
+        ));
 
         if case == "confirm" {
             let completed = harness

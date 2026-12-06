@@ -640,7 +640,6 @@ struct Shell {
     source_ref: Cell<Option<ComponentRef<Editor>>>,
     modal: Rc<Cell<bool>>,
     draft_dialog_host: ElementRef,
-    save_overwrite: save_overwrite::Confirmation,
     draft_close_focus_epoch: Cell<u64>,
     auto_saving: Signal<Option<u64>>,
     saving_explicitly: Signal<bool>,
@@ -1124,7 +1123,6 @@ impl Shell {
             source_ref: Cell::new(None),
             modal: Rc::new(Cell::new(false)),
             draft_dialog_host: element_ref(),
-            save_overwrite: save_overwrite::Confirmation::new(),
             draft_close_focus_epoch: Cell::new(0),
             auto_saving: signal(None),
             saving_explicitly: signal(false),
@@ -2333,8 +2331,13 @@ impl Shell {
                         .map_err(|error| error.to_string())?;
                         if let Some(target) = target {
                             if !self
-                                .save_dialog(|| self.save_overwrite.ask(selected.to_owned()))
-                                .await
+                                .save_dialog(|| {
+                                    save_overwrite::ask(
+                                        &self.draft_dialog_host,
+                                        selected.display().to_string(),
+                                    )
+                                })
+                                .await?
                             {
                                 self.show_cancelled_save(saved);
                                 return Ok(());
@@ -5846,7 +5849,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let workbench_focused = signal(false);
     let quick_trigger = signal(None::<Bounds<Points>>);
     let menu_bounds = signal(None::<Bounds<Points>>);
-    let save_confirmation = s.save_overwrite;
     s.draft_dialog_host
         .on_focus_in(move || workbench_focused.set(true));
     s.draft_dialog_host
@@ -6148,7 +6150,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     )
             },
         ))
-        .child(save_confirmation.view())
         .child(dynamic(move || {
             let mode = quick.panel.get();
             if !is_quick_panel(&mode) {

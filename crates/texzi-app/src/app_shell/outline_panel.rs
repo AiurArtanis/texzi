@@ -968,26 +968,7 @@ mod tests {
                         }),
                 ]),
             )
-            .child(
-                view()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex_row()
-                    .child(
-                        view()
-                            .test_id("outline.fixture.primary")
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(editor(shell.clone(), markdown, false)),
-                    )
-                    .child(
-                        view()
-                            .test_id("outline.fixture.code")
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(editor(shell, code, true)),
-                    ),
-            )
+            .child(super::super::groups(shell))
     }
 
     #[derive(Default)]
@@ -1043,6 +1024,8 @@ mod tests {
                     }
                 }
             }
+            self.labels.retain(|id, _| core.measure(*id).is_some());
+            self.anchors.retain(|id, _| core.measure(*id).is_some());
         }
 
         fn press(&mut self, core: &mut Core<ApproxTextEngine>, label: &str) {
@@ -1092,6 +1075,15 @@ mod tests {
                 .collect::<Vec<_>>();
             edges.sort_by(f32::total_cmp);
             edges
+        }
+
+        fn widths(&self, core: &Core<ApproxTextEngine>, anchor: &str) -> Vec<f32> {
+            self.anchors
+                .iter()
+                .filter_map(|(&id, name)| {
+                    (name == anchor).then(|| core.measure(id).unwrap().frame.size.width.0)
+                })
+                .collect()
         }
     }
 
@@ -1145,12 +1137,25 @@ mod tests {
 
         core.set_viewport(Size::new(px(335.0), px(420.0)));
         mounted.settle(&mut core);
-        assert_eq!(mounted.count(SURFACE), 0);
+        let narrow_groups = mounted.widths(&core, GROUP);
+        assert_eq!(narrow_groups.len(), 2, "{narrow_groups:?}");
+        assert!(
+            narrow_groups
+                .iter()
+                .all(|&width| width > 0.0 && width < 220.0),
+            "{narrow_groups:?}"
+        );
+        assert_eq!(mounted.count(SURFACE), 0, "at widths {narrow_groups:?}");
+        let reading_widths = mounted.widths(&core, "texzi.editor.reading-column");
         mounted.press(&mut core, "文档大纲");
         assert_eq!(mounted.count(SURFACE), 1);
         assert_eq!(
             mounted.left_edges(&core, SURFACE)[0],
             mounted.left_edges(&core, GROUP)[0]
+        );
+        assert_eq!(
+            mounted.widths(&core, "texzi.editor.reading-column"),
+            reading_widths
         );
         mounted.press(&mut core, "收起编辑器辅助区");
         assert_eq!(mounted.count(SURFACE), 0);

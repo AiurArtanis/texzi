@@ -708,11 +708,11 @@ fn spotlight_aligns_command_titles_keycaps_and_its_two_footer_items_in_both_layo
             assert_eq!(row.frame.size.height.0, 38.0);
             assert!(
                 (center_y(&row) - center_y(&title)).abs() <= 1.0,
-                "{layout} {label}"
+                "{layout} {label}: title {title:?}, row {row:?}"
             );
             assert!(
                 (center_y(&row) - center_y(&keycap)).abs() <= 1.0,
-                "{layout} {key}"
+                "{layout} {key}: keycap {keycap:?}, row {row:?}"
             );
             columns.push((title.page.x.0, right(&keycap)));
         }

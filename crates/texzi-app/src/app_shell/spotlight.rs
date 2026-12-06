@@ -470,6 +470,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .flex_row()
                         .items_center()
                         .min_h(px(if entry.disabled { 22.0 } else { 30.0 }))
+                        .when(spotlight, |content| content.h_full())
                         .gap(px(8.0))
                         .child(view().w(px(26.0)).h(px(if entry.disabled { 20.0 } else { 26.0 })).flex_shrink_0()
                             .items_center().justify_center().rounded(px(6.0))

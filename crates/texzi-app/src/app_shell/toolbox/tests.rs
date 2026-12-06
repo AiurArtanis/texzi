@@ -219,7 +219,9 @@ fn mounted_toolbox_and_ring_follow_active_cell_and_keep_the_other_group_unchange
     let append = labels.one("后插一行");
     assert!(core.component_event(append, EventKind::Press, &EventPayload::None));
     settle(&mut core, &mut labels);
-    let expected = LEFT.replacen("| X1 | Y1 |", "|  |  |\n| X1 | Y1 |", 1);
+    // The new source line uses the document's dominant CRLF. The
+    // existing table and neighboring LF lines must remain byte-identical.
+    let expected = LEFT.replacen("| X1 | Y1 |", "|  |  |\r\n| X1 | Y1 |", 1);
     assert_eq!(bytes(&left), expected.as_bytes());
     assert_eq!(bytes(&right), RIGHT.as_bytes());
 

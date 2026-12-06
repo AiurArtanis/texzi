@@ -506,37 +506,63 @@ mod tests {
             (None, Some(long.clone()), display_path(&long)),
             (None, None, "未命名-1".into()),
         ];
-        for (root, path, expected) in cases {
-            OMNIBAR_FIXTURE.with(|fixture| *fixture.borrow_mut() = Some((root, path)));
-            let window = Size::new(px(960.0), px(410.0));
-            let mut core = Core::new(ApproxTextEngine, window);
-            core.set_environment(Environment {
-                os: nsh_core::platform::Os::Windows,
-                window,
-                pixel_ratio: 1.25,
-                ..Default::default()
-            });
-            core.mount_root(&Root::new::<MeasuredOmnibar>(|| ()));
-            let mut mounted = MountedSlot::default();
-            for width in [960.0, 335.0, 960.0] {
-                core.set_viewport(Size::new(px(width), px(410.0)));
-                mounted.settle(&mut core);
-                assert!(mounted.sees(&expected), "{expected:?} at {width} DIP");
-                assert!(!mounted.sees("浏览：工作区"));
-                let row = core
-                    .measure(mounted.anchors[workbench_chrome::OMNIBAR_ID])
-                    .unwrap();
-                let path = core.measure(mounted.anchors[SLOT_ID]).unwrap();
-                let split = core
-                    .measure(mounted.anchors[workbench_chrome::OMNIBAR_SPLIT_ID])
-                    .unwrap();
-                let row_right = row.page.x.0 + row.frame.size.width.0;
-                let path_right = path.page.x.0 + path.frame.size.width.0;
-                let split_right = split.page.x.0 + split.frame.size.width.0;
-                assert!((row.frame.size.height.0 - 32.0).abs() < 0.25);
-                assert!((split.frame.size.width.0 - 48.0).abs() < 0.25);
-                assert!((row_right - split_right - 8.0).abs() < 0.25);
-                assert!((split.page.x.0 - path_right - 6.0).abs() < 0.25);
+        for pixel_ratio in [1.0_f32, 1.25] {
+            for (root, path, expected) in &cases {
+                OMNIBAR_FIXTURE
+                    .with(|fixture| *fixture.borrow_mut() = Some((root.clone(), path.clone())));
+                let window = Size::new(px(960.0), px(410.0));
+                let mut core = Core::new(ApproxTextEngine, window);
+                core.set_environment(Environment {
+                    os: nsh_core::platform::Os::Windows,
+                    window,
+                    pixel_ratio,
+                    ..Default::default()
+                });
+                core.mount_root(&Root::new::<MeasuredOmnibar>(|| ()));
+                let mut mounted = MountedSlot::default();
+                for width in [960.0, 335.0, 960.0] {
+                    core.set_viewport(Size::new(px(width), px(410.0)));
+                    mounted.settle(&mut core);
+                    let case = format!("{expected:?} at {width} DIP, {pixel_ratio} px/DIP");
+                    assert!(mounted.sees(expected), "{case}");
+                    assert!(!mounted.sees("浏览：工作区"), "{case}");
+                    let row = core
+                        .measure(mounted.anchors[workbench_chrome::OMNIBAR_ID])
+                        .unwrap();
+                    let path = core.measure(mounted.anchors[SLOT_ID]).unwrap();
+                    let split = core
+                        .measure(mounted.anchors[workbench_chrome::OMNIBAR_SPLIT_ID])
+                        .unwrap();
+                    let row_right = row.page.x.0 + row.frame.size.width.0;
+                    let path_right = path.page.x.0 + path.frame.size.width.0;
+                    let split_right = split.page.x.0 + split.frame.size.width.0;
+                    let row_pixels = row.frame.size.width.0 * pixel_ratio;
+                    assert!(
+                        (row_pixels - (width * pixel_ratio).round()).abs() < 0.01,
+                        "{case} {row:?}"
+                    );
+                    assert!(
+                        (row.frame.size.height.0 - 32.0).abs() < 0.25,
+                        "{case} {row:?}"
+                    );
+                    assert!(
+                        (split.frame.size.width.0 - 48.0).abs() < 0.25,
+                        "{case} {split:?}"
+                    );
+                    assert!(
+                        (row_right - split_right - 8.0).abs() < 0.25,
+                        "{case} {row:?} {split:?}"
+                    );
+                    // Core rounds each end of the gap to a device pixel. At 120 DPI
+                    // a 6 DIP gap is 7.5 pixels, so either adjacent integer is valid.
+                    let physical_gap = (split.page.x.0 - path_right) * pixel_ratio;
+                    let target = 6.0 * pixel_ratio;
+                    assert!(
+                        (physical_gap - target.floor()).abs() < 0.01
+                            || (physical_gap - target.ceil()).abs() < 0.01,
+                        "{case} gap={physical_gap} px path={path:?} split={split:?}"
+                    );
+                }
             }
         }
         for path in [first, long, outside] {

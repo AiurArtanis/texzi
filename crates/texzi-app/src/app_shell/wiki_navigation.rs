@@ -213,6 +213,7 @@ mod tests {
         platform::Os,
     };
     use std::{
+        cell::RefCell,
         env, fs,
         path::PathBuf,
         time::{Instant, SystemTime, UNIX_EPOCH},
@@ -223,73 +224,157 @@ mod tests {
     const SECOND: &str = "# 第二个目标\r\n";
 
     thread_local! {
-        static FIXTURE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+        static FIXTURE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+        static COMPLETED: RefCell<Option<Result<(), String>>> = const { RefCell::new(None) };
     }
 
     #[component]
     fn WikiWorkbench() -> impl IntoElement {
-        let root = FIXTURE.with(|slot| slot.borrow().clone().unwrap());
+        let root = FIXTURE.with(|slot| slot.take().expect("Wiki fixture directory"));
+        let completed = exercise_navigation(&root);
+        COMPLETED.with(|slot| slot.replace(Some(completed)));
+        view()
+    }
+
+    fn require(condition: bool, failure: &str) -> Result<(), String> {
+        condition.then_some(()).ok_or_else(|| failure.to_owned())
+    }
+
+    fn listed(shell: &Shell) -> Vec<u64> {
+        shell
+            .docs
+            .with(|docs| docs.iter().map(|doc| doc.id).collect())
+    }
+
+    fn exercise_navigation(root: &Path) -> Result<(), String> {
         let origin_path = root.join("来源.md");
-        let target_path = root.join("文档 空间/同 名.md").canonicalize().unwrap();
-        let second_path = root.join("别处/同 名.md").canonicalize().unwrap();
+        let target_path = root
+            .join("文档 空间/同 名.md")
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let second_path = root
+            .join("别处/同 名.md")
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
         let shell = Shell::new();
+        let startup = shell.current().ok_or("startup blank document")?;
+        require(
+            startup.path.get().is_none(),
+            "startup document must be blank",
+        )?;
         let existing = shell.add_with_mode(
-            NativeView::open_file(&target_path).unwrap(),
+            NativeView::open_file(&target_path).map_err(|error| error.to_string())?,
             Some(target_path),
             Some(false),
         );
-        let body = existing.source.snapshot().unwrap();
-        let start = body.rope.to_string().find("盘上").unwrap();
-        existing
-            .source
-            .edit(
-                body.revision,
-                body.view_epoch,
-                vec![(start..start + "盘上".len(), "活跃".into())],
-                ExternalSelections {
-                    primary: 0,
-                    ranges: vec![(start, start)],
-                },
-                ExternalEditKind::Typing,
-            )
-            .unwrap();
-        let origin = shell.add_with_mode(
-            NativeView::open_file(&origin_path).unwrap(),
+        let body = existing.source.snapshot()?;
+        let start = body
+            .rope
+            .to_string()
+            .find("盘上")
+            .ok_or("authored heading")?;
+        existing.source.edit(
+            body.revision,
+            body.view_epoch,
+            vec![(start..start + "盘上".len(), "活跃".into())],
+            ExternalSelections {
+                primary: 0,
+                ranges: vec![(start, start)],
+            },
+            ExternalEditKind::Typing,
+        )?;
+        let edited_revision = existing.source.snapshot()?.revision;
+        require(
+            edited_revision != body.revision,
+            "editing must advance the live revision",
+        )?;
+
+        let left = shell.add_with_mode(
+            NativeView::open_file(&origin_path).map_err(|error| error.to_string())?,
             Some(origin_path),
             Some(false),
         );
-        let origin = shell.mount_split(&origin, false).unwrap();
+        let origin = shell
+            .mount_split(&left, false)
+            .ok_or("mount the origin split")?;
         shell.second_active.set(true);
-        let left = shell.primary().unwrap();
+        let before = listed(&shell);
+        require(
+            before == [startup.id, existing.id, left.id],
+            "initial tabs and split ownership",
+        )?;
         let index = WikiIndex::new(LINKS);
+        let keeps_left = || shell.primary().is_some_and(|doc| Rc::ptr_eq(&doc, &left));
+        let current_is_origin = || shell.current().is_some_and(|doc| Rc::ptr_eq(&doc, &origin));
 
-        // An absent file and an absent title both leave the current pane in place.
         for position in [2, 3, 5] {
             let link = &index.links()[position];
-            assert!(open(&shell, &origin, true, link).is_err());
-            assert!(Rc::ptr_eq(&shell.current().unwrap(), &origin));
+            require(
+                open(&shell, &origin, true, link).is_err(),
+                "invalid Wiki target opened",
+            )?;
+            require(
+                current_is_origin() && keeps_left(),
+                "invalid target changed either pane",
+            )?;
         }
-        open(&shell, &origin, true, &index.links()[4]).unwrap();
-        assert!(Rc::ptr_eq(&shell.current().unwrap(), &origin));
-        open(&shell, &origin, true, &index.links()[0]).unwrap();
-        let first = shell.current().unwrap();
-        assert!(shell.second_active.get());
-        assert!(Rc::ptr_eq(&shell.primary().unwrap(), &left));
-        assert_eq!(first.id, existing.id);
-        let found = first.source.snapshot().unwrap();
-        assert_eq!(found.selections.ranges, [(start, start)]);
-        assert!(found.rope.to_string().starts_with("# 活跃 标题"));
-        assert!(first.source.is_dirty().unwrap());
+        open(&shell, &origin, true, &index.links()[4])?;
+        require(
+            current_is_origin() && keeps_left(),
+            "PDF activation changed either pane",
+        )?;
 
-        let returned = shell.secondary_document_view(&left).unwrap();
+        open(&shell, &origin, true, &index.links()[0])?;
+        let first = shell.current().ok_or("reopened the active edited target")?;
+        require(
+            shell.second_active.get() && keeps_left(),
+            "edited target opened in the wrong group",
+        )?;
+        require(
+            first.id == existing.id && listed(&shell) == before,
+            "existing target was duplicated",
+        )?;
+        let found = first.source.snapshot()?;
+        require(
+            found.revision == edited_revision,
+            "heading jump must keep the live source revision",
+        )?;
+        require(
+            found.selections.ranges == [(start, start)],
+            "active heading must map to its exact source byte",
+        )?;
+        let expected_body = FIRST.replace("盘上", "活跃").replace("\r\n", "\n");
+        require(
+            found.rope.to_string() == expected_body,
+            "target did not keep the complete live body",
+        )?;
+        require(
+            first.source.is_dirty()?,
+            "heading jump lost the live unsaved edit",
+        )?;
+
+        let returned = shell.secondary_document_view(&left)?;
         shell.split.set(Some(returned.clone()));
-        open(&shell, &returned, true, &index.links()[1]).unwrap();
-        let second = shell.current().unwrap();
-        assert_eq!(second.path.get().as_ref(), Some(&second_path));
-        assert!(shell.second_active.get());
-        assert!(Rc::ptr_eq(&shell.primary().unwrap(), &left));
-        assert_eq!(shell.docs.with(Vec::len), 3);
-        view()
+        open(&shell, &returned, true, &index.links()[1])?;
+        let second = shell.current().ok_or("opened the other same-name file")?;
+        require(
+            second.path.get().as_ref() == Some(&second_path),
+            "same name resolved to the wrong file",
+        )?;
+        require(
+            shell.second_active.get() && keeps_left(),
+            "new target opened in the wrong group",
+        )?;
+        require(
+            second.id != existing.id,
+            "different paths must have different documents",
+        )?;
+        let mut after = before;
+        after.push(second.id);
+        require(
+            listed(&shell) == after,
+            "jump must add exactly the other target to the original tabs",
+        )
     }
 
     #[test]
@@ -350,6 +435,11 @@ mod tests {
                 _ => None,
             })
             .collect::<Vec<_>>();
+        COMPLETED.with(|slot| {
+            slot.take()
+                .expect("the Wiki workbench ran every navigation step")
+                .expect("the live Wiki navigation workflow completed");
+        });
         let [(request, FileRequest::OpenPath(path))] = requests.as_slice() else {
             panic!("expected the one associated-document request, got {requests:?}");
         };
