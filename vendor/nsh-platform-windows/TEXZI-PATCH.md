@@ -65,4 +65,4 @@ The window-bound confirmation exposes the target path, its initially focused Can
 
 ## Texzi: confirmed file overwrite
 
-The document Save As picker selects a path. For an existing destination, Texzi's window-bound P3 presents the complete file path and owns keyboard focus while the user reviews it. Cancel receives initial focus and has a distinct UI Automation action. Only the explicit Overwrite reply authorizes replacing the already verified destination. Recovery copy pickers retain their native confirmation.
+The document Save As picker is owned by the declared AppWindow, so dismissing the picker returns to that workbench. For an existing destination, its P3 confirmation presents the complete file path and owns keyboard focus while the user reviews it. Cancel receives initial focus and has a distinct UI Automation action. Only the explicit Overwrite reply authorizes replacing the already verified destination. Generic and recovery copy pickers retain native overwrite confirmation.

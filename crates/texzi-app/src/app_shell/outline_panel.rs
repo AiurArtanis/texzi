@@ -360,6 +360,7 @@ pub(super) fn layout(
             let open = trigger_scope.clone();
             Some(
                 view()
+                    .test_id("texzi.editor.accessory.trigger")
                     .absolute()
                     .top(px(4.0))
                     .z_index(2)
@@ -987,9 +988,13 @@ mod tests {
                             MountItem::ViewProps { id, props } => {
                                 if let Some(label) = props.accessibility.label {
                                     self.labels.insert(id, label.to_string());
+                                } else {
+                                    self.labels.remove(&id);
                                 }
                                 if let Some(anchor) = props.test_id {
                                     self.anchors.insert(id, anchor.to_string());
+                                } else {
+                                    self.anchors.remove(&id);
                                 }
                             }
                             MountItem::AccessibilityLabel { id, label } => {
@@ -1091,6 +1096,7 @@ mod tests {
     fn mounted_accessories_follow_each_group_and_dock_preference() {
         const GROUP: &str = "texzi.editor.accessory.group";
         const SURFACE: &str = "texzi.editor.accessory.surface";
+        const TRIGGER: &str = "texzi.editor.accessory.trigger";
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -1107,6 +1113,7 @@ mod tests {
         mounted.settle(&mut core);
         assert_eq!(mounted.count(GROUP), 2);
         assert_eq!(mounted.count(SURFACE), 0, "old preferences default off");
+        assert_eq!(mounted.count(TRIGGER), 0);
 
         mounted.press(&mut core, "测试开启辅助区");
         let groups = mounted.left_edges(&core, GROUP);
@@ -1146,9 +1153,21 @@ mod tests {
             "{narrow_groups:?}"
         );
         assert_eq!(mounted.count(SURFACE), 0, "at widths {narrow_groups:?}");
+        assert_eq!(mounted.widths(&core, TRIGGER), [26.0, 26.0]);
+        assert!(
+            !mounted
+                .labels
+                .values()
+                .any(|name| name == "收起编辑器辅助区")
+        );
         let reading_widths = mounted.widths(&core, "texzi.editor.reading-column");
         mounted.press(&mut core, "文档大纲");
         assert_eq!(mounted.count(SURFACE), 1);
+        assert_eq!(
+            mounted.count(TRIGGER),
+            1,
+            "leave the code group's trigger alone"
+        );
         assert_eq!(
             mounted.left_edges(&core, SURFACE)[0],
             mounted.left_edges(&core, GROUP)[0]
@@ -1159,6 +1178,7 @@ mod tests {
         );
         mounted.press(&mut core, "收起编辑器辅助区");
         assert_eq!(mounted.count(SURFACE), 0);
+        assert_eq!(mounted.widths(&core, TRIGGER), [26.0, 26.0]);
 
         core.set_viewport(wide);
         mounted.settle(&mut core);

@@ -2308,7 +2308,9 @@ impl Shell {
             loop {
                 if choose_path {
                     let dialog = save_path_dialog(original.as_deref(), save_as);
-                    destination = self.save_dialog(|| pick_save_path(dialog)).await?;
+                    destination = self
+                        .save_dialog(|| save_overwrite::pick(&self.draft_dialog_host, dialog))
+                        .await?;
                     let Some(selected) = destination.as_deref() else {
                         self.show_cancelled_save(saved);
                         return Ok(());

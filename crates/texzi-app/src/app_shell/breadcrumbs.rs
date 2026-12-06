@@ -399,7 +399,14 @@ mod tests {
         let (root, path) = OMNIBAR_FIXTURE.with(|fixture| fixture.borrow_mut().take().unwrap());
         let shell = Shell::new();
         shell.root.set(root);
-        let doc = shell.add_with_mode(NativeView::fixture("fixture"), path, Some(false));
+        let doc = match path {
+            Some(path) => {
+                shell.add_with_mode(NativeView::fixture("fixture"), Some(path), Some(false))
+            }
+            None => shell
+                .primary()
+                .expect("the normal startup scratch document"),
+        };
         view().size_full().child(document_path_row(shell, doc))
     }
 

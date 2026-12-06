@@ -226,10 +226,29 @@ fn document_navigation_leaves_settings_without_mutating_retained_editors() {
         || (),
     ));
     let mut inputs = BTreeSet::new();
+    let mut bodies = std::collections::BTreeMap::new();
     for _ in 0..4 {
-        commit_editor_fixture(&mut core, &mut inputs);
+        if let Some(batch) = commit_editor_fixture(&mut core, &mut inputs) {
+            for item in batch.items {
+                if let MountItem::ViewProps { id, props } = item {
+                    if let Some(value) = props.accessibility.value.and_then(|value| value.text) {
+                        bodies.insert(id, value);
+                    } else {
+                        bodies.remove(&id);
+                    }
+                }
+            }
+        }
     }
-    assert_eq!(inputs.len(), 1, "the active source editor must mount");
+    let mounted_bodies: Vec<_> = inputs.iter().filter_map(|id| bodies.get(id)).collect();
+    assert_eq!(
+        mounted_bodies
+            .iter()
+            .filter(|body| body.as_ref() == "let n = 4;")
+            .count(),
+        1,
+        "the active Rust source editor must expose its text, got {mounted_bodies:?}"
+    );
 }
 
 thread_local! {

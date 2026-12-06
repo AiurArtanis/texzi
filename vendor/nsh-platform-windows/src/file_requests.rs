@@ -62,19 +62,36 @@ pub fn pick_recovered_draft_save_path(
     host: &ElementRef,
     request: SaveDialog,
 ) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    pick_window_save_path(host, request, true)
+}
+
+/// Selects a destination in a picker owned by the workbench's real window.
+/// The workbench confirms an existing target after checking its file identity.
+pub fn pick_workbench_save_path(
+    host: &ElementRef,
+    request: SaveDialog,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    pick_window_save_path(host, request, false)
+}
+
+fn pick_window_save_path(
+    host: &ElementRef,
+    request: SaveDialog,
+    confirm_in_picker: bool,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
     let (reply, result) = oneshot::channel();
     let start = host.node().map(|host| {
         run_on_main_thread(move || {
             let owner = crate::surface::task_surface()
-                .and_then(|surface| RecoverySaveOwner::resolve(&surface, host));
+                .and_then(|surface| WindowSaveOwner::resolve(&surface, host));
             let Some(owner) = owner.filter(|_| !reply.is_closed()) else {
                 return Ok(false);
             };
             std::thread::Builder::new()
-                .name("nsh-recovery-save".into())
+                .name("nsh-window-save".into())
                 .spawn(move || {
                     let chosen = with_com(|| {
-                        pick_save_path_using(&request, true, || {
+                        pick_save_path_using(&request, confirm_in_picker, || {
                             if reply.is_closed() {
                                 return None;
                             }
@@ -103,7 +120,7 @@ pub fn pick_recovered_draft_save_path(
 }
 
 #[derive(Clone, Copy)]
-struct RecoverySaveOwner {
+struct WindowSaveOwner {
     surface: u64,
     host: NodeId,
     window: NodeId,
@@ -111,7 +128,7 @@ struct RecoverySaveOwner {
     ui: UiThread,
 }
 
-impl RecoverySaveOwner {
+impl WindowSaveOwner {
     fn resolve(surface: &Surface, host: NodeId) -> Option<Self> {
         let (window, _) = recovery_window(surface, host)?;
         let hwnd = app_window::hwnd_of(surface, window)?;
@@ -360,11 +377,7 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
 
 /// The path chosen in the dialog; none when it was cancelled.
 fn pick_save_path(owner: HWND, request: &SaveDialog) -> windows::core::Result<Option<PathBuf>> {
-    // The Texzi workbench confirms a pinned target after selecting its path.
-    // Other requests keep the Shell's own confirmation.
-    pick_save_path_using(request, save_types::initial_type(request).is_none(), || {
-        Some(owner)
-    })
+    pick_save_path_using(request, true, || Some(owner))
 }
 
 fn pick_save_path_using(

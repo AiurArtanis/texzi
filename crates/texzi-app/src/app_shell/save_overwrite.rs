@@ -1,5 +1,20 @@
 use super::*;
 
+pub(super) fn pick(
+    host: &ElementRef,
+    dialog: SaveDialog,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    #[cfg(not(test))]
+    {
+        nsh_platform_windows::pick_workbench_save_path(host, dialog)
+    }
+    #[cfg(test)]
+    {
+        let _ = host;
+        pick_save_path(dialog)
+    }
+}
+
 pub(super) fn ask(
     host: &ElementRef,
     path: String,
