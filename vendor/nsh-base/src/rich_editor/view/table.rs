@@ -148,12 +148,14 @@ fn track_px(value: Points) -> String {
     format!("{}px", (value.0 * 10.0).round() / 10.0)
 }
 
-/// Saved or dragged widths take precedence. Other columns fit their content
-/// up to a readable line length.
+/// Saved or dragged widths take precedence. A preferred display width is
+/// divided among automatic tracks, which can overflow the table viewport
+/// when their minimum widths no longer fit.
 pub(crate) fn column_tracks(
     table: &Node,
     preview: Option<(usize, Points)>,
     display_width: Option<Points>,
+    min_automatic_width: Points,
 ) -> String {
     let (min, _, _) = options(table);
     let widths = column_widths(table)
@@ -172,7 +174,8 @@ pub(crate) fn column_tracks(
         .filter(|_| automatic_columns > 0)
         .map(|display| {
             let fixed: f32 = widths.iter().flatten().map(|width| width.0).sum();
-            px(((display.0 - fixed) / automatic_columns as f32).max(min.0))
+            let share = px((display.0 - fixed) / automatic_columns as f32);
+            share.max(min).max(min_automatic_width)
         });
     widths
         .into_iter()
@@ -229,6 +232,7 @@ pub(crate) fn placement(doc: &Node, cell_pos: usize) -> Option<(i16, i16, i16, i
 /// side in a terminal).
 pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View {
     let display_width = rv.props.table_display_width;
+    let markdown_layout = rv.props.markdown_table_layout;
     let (cols_rv, rows_rv) = (rv.clone(), rv.clone());
     let preview = computed(move || {
         let it = item.get();
@@ -247,7 +251,14 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .grid_template_columns(move || {
             let item = item.get();
             let preferred = (item.parent == DOC).then(|| display_width.get()).flatten();
-            SharedString::from(column_tracks(&item.node, preview.get(), preferred))
+            // Leave a readable text column inside the cell padding and gutter.
+            // The surrounding horizontal viewport handles any extra grid width.
+            let minimum = if markdown_layout.get() {
+                px(120.0)
+            } else {
+                px(0.0)
+            };
+            SharedString::from(column_tracks(&item.node, preview.get(), preferred, minimum))
         })
         .grid_template_rows(move || {
             let it = item.get();
@@ -1345,11 +1356,24 @@ mod tests {
             )
             .unwrap();
         let t = table(vec![row, tr(vec![td("c"), td("d")])]);
-        assert_eq!(column_tracks(&t, None, None), "120px fit-content(20rem)");
-        assert_eq!(column_tracks(&t, Some((1, px(10.0))), None), "120px 25px");
-        assert_eq!(column_tracks(&t, None, Some(px(600.0))), "120px 480px");
         assert_eq!(
-            column_tracks(&t, Some((1, px(180.0))), Some(px(600.0))),
+            column_tracks(&t, None, None, px(0.0)),
+            "120px fit-content(20rem)"
+        );
+        assert_eq!(
+            column_tracks(&t, Some((1, px(10.0))), None, px(0.0)),
+            "120px 25px"
+        );
+        assert_eq!(
+            column_tracks(&t, None, Some(px(600.0)), px(120.0)),
+            "120px 480px"
+        );
+        assert_eq!(
+            column_tracks(&t, None, Some(px(160.0)), px(120.0)),
+            "120px 120px"
+        );
+        assert_eq!(
+            column_tracks(&t, Some((1, px(180.0))), Some(px(600.0)), px(120.0)),
             "120px 180px"
         );
         assert_eq!(row_tracks(&t, None), "minmax(40px,auto) auto");

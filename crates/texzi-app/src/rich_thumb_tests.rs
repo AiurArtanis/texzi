@@ -42,6 +42,7 @@ struct Mounted {
     parents: HashMap<NodeId, NodeId>,
     rows: HashMap<NodeId, usize>,
     table_nodes: HashSet<NodeId>,
+    table_headers: HashMap<u32, NodeId>,
     frames: HashMap<NodeId, Bounds<Points>>,
     content: HashMap<NodeId, Size<Points>>,
     requests: Vec<(NodeId, u32, u64, f32)>,
@@ -98,6 +99,9 @@ impl Mounted {
                             self.table_nodes.insert(id);
                         }
                         MountItem::Text { id, text, .. } => {
+                            if let Some(n) = text.text.strip_prefix("QA-COLUMN-") {
+                                self.table_headers.insert(n.parse().unwrap(), id);
+                            }
                             if let Some(n) = text.text.strip_prefix("row-") {
                                 self.rows.insert(
                                     id,
@@ -399,6 +403,81 @@ fn feedback_table_remounts_and_reveals_the_selected_cell_at_299_and_301_blocks()
             VISIBLE_GAP_TOP.get().is_some(),
             "selected table cell visible at {blocks} blocks"
         );
+    }
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct TableWidthProps {
+    columns: u32,
+    width: Points,
+}
+
+#[component]
+fn TableWidthFixture(props: TableWidthProps) -> impl IntoElement {
+    let columns = (1..=props.columns)
+        .map(|n| format!("QA-COLUMN-{n:02}"))
+        .collect::<Vec<_>>();
+    let text = format!(
+        "| {} |\n| {} |\n| {} |\n\nUnchanged following paragraph.\n",
+        columns.join(" | "),
+        vec!["---"; columns.len()].join(" | "),
+        vec!["data"; columns.len()].join(" | "),
+    );
+    let source = NativeView::fixture(&text);
+    let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    nsh_base::rich_editor::view::rich_editor()
+        .editor(gate.session())
+        .markdown_table_layout(true)
+        .table_display_width(move || Some(props.width))
+        .classes(crate::app::rich_classes_with_inset(
+            crate::origami::font_size("richBody"),
+            "p-0",
+            false,
+        ))
+        .w(props.width)
+        .h_full()
+}
+
+#[test]
+fn wide_markdown_table_scrolls_without_squeezing_the_first_column() {
+    let width = px(376.0);
+    for columns in [3, 11] {
+        let size = Size::new(width, px(400.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        let mut environment = Environment::default();
+        environment.os = Os::Windows;
+        environment.window = size;
+        core.set_environment(environment);
+        core.mount_root(&Root::new::<TableWidthFixture>(move || TableWidthProps {
+            columns,
+            width,
+        }));
+        let mut mounted = Mounted::default();
+        mounted.flush(&mut core);
+        let [table] = mounted.table_nodes.iter().copied().collect::<Vec<_>>()[..] else {
+            panic!("one table viewport should be mounted");
+        };
+        let viewport = mounted.frames[&table].size.width.0;
+        let content = mounted.content[&table].width.0;
+        let header = |col| mounted.frames[&mounted.table_headers[&col]].size;
+        let first = header(1);
+        let last = header(columns);
+        eprintln!(
+            "{columns} columns: viewport={viewport}, content={content}, first={first:?}, last={last:?}"
+        );
+        assert!((viewport - width.0).abs() < 2.0, "{viewport}");
+        if columns == 3 {
+            assert!(
+                (content - viewport).abs() < 2.0,
+                "ordinary table: {content}"
+            );
+        } else {
+            assert!(first.width.0 >= 72.0 && last.width.0 >= 72.0);
+            assert!(first.height.0 < 30.0 && last.height.0 < 30.0);
+            assert!(content > viewport * 2.0, "wide table: {content}");
+        }
     }
 }
 
