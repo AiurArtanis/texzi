@@ -41,10 +41,11 @@ use windows::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
                 FOF_SILENT, FOFX_RECYCLEONDELETE, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileOperation,
-                FileSaveDialog, IFileDialog, IFileOpenDialog, IFileOperation, IFileSaveDialog,
-                ILCreateFromPathW, ILFree, IShellItem, SHCreateItemFromParsingName,
-                SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
+                FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
+                FileOperation, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileOperation,
+                IFileSaveDialog, ILCreateFromPathW, ILFree, IShellItem,
+                SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH,
+                ShellExecuteW,
             },
             WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_SHOWNORMAL},
         },
@@ -61,19 +62,36 @@ pub fn pick_recovered_draft_save_path(
     host: &ElementRef,
     request: SaveDialog,
 ) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    pick_window_save_path(host, request, true)
+}
+
+/// Selects a destination in a picker owned by the workbench's real window.
+/// The workbench confirms an existing target after checking its file identity.
+pub fn pick_workbench_save_path(
+    host: &ElementRef,
+    request: SaveDialog,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    pick_window_save_path(host, request, false)
+}
+
+fn pick_window_save_path(
+    host: &ElementRef,
+    request: SaveDialog,
+    confirm_in_picker: bool,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
     let (reply, result) = oneshot::channel();
     let start = host.node().map(|host| {
         run_on_main_thread(move || {
             let owner = crate::surface::task_surface()
-                .and_then(|surface| RecoverySaveOwner::resolve(&surface, host));
+                .and_then(|surface| WindowSaveOwner::resolve(&surface, host));
             let Some(owner) = owner.filter(|_| !reply.is_closed()) else {
                 return Ok(false);
             };
             std::thread::Builder::new()
-                .name("nsh-recovery-save".into())
+                .name("nsh-window-save".into())
                 .spawn(move || {
                     let chosen = with_com(|| {
-                        pick_save_path_using(&request, || {
+                        pick_save_path_using(&request, confirm_in_picker, || {
                             if reply.is_closed() {
                                 return None;
                             }
@@ -102,7 +120,7 @@ pub fn pick_recovered_draft_save_path(
 }
 
 #[derive(Clone, Copy)]
-struct RecoverySaveOwner {
+struct WindowSaveOwner {
     surface: u64,
     host: NodeId,
     window: NodeId,
@@ -110,7 +128,7 @@ struct RecoverySaveOwner {
     ui: UiThread,
 }
 
-impl RecoverySaveOwner {
+impl WindowSaveOwner {
     fn resolve(surface: &Surface, host: NodeId) -> Option<Self> {
         let (window, _) = recovery_window(surface, host)?;
         let hwnd = app_window::hwnd_of(surface, window)?;
@@ -359,11 +377,12 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
 
 /// The path chosen in the dialog; none when it was cancelled.
 fn pick_save_path(owner: HWND, request: &SaveDialog) -> windows::core::Result<Option<PathBuf>> {
-    pick_save_path_using(request, || Some(owner))
+    pick_save_path_using(request, true, || Some(owner))
 }
 
 fn pick_save_path_using(
     request: &SaveDialog,
+    confirm_in_picker: bool,
     owner: impl FnOnce() -> Option<HWND>,
 ) -> windows::core::Result<Option<PathBuf>> {
     // SAFETY: COM calls on a dialog this thread owns until it returns; the
@@ -371,7 +390,11 @@ fn pick_save_path_using(
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
+        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+        if !confirm_in_picker {
+            options &= !FOS_OVERWRITEPROMPT;
+        }
+        dialog.SetOptions(options)?;
         let document_type = save_types::initial_type(request);
         if let Some(name) = request
             .file_name
@@ -483,7 +506,7 @@ mod tests {
         let result = std::thread::spawn(|| {
             with_com(|| {
                 let called = std::cell::Cell::new(false);
-                let result = pick_save_path_using(&SaveDialog::new(), || {
+                let result = pick_save_path_using(&SaveDialog::new(), true, || {
                     called.set(true);
                     None
                 });

@@ -11,6 +11,7 @@ use serde_json::json;
 use std::{cell::OnceCell, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
+mod block_deletion;
 mod block_handles;
 mod block_styles;
 mod code_actions;
@@ -20,7 +21,6 @@ mod fenced_input;
 mod folded_edits;
 pub(crate) mod footnotes;
 mod frontmatter;
-mod heading_deletion;
 mod heading_import;
 mod heading_spaces;
 mod input_markers;
@@ -535,7 +535,7 @@ impl Projection {
         }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if let [step] = steps.as_slice()
-            && let Some((edits, verified)) = heading_deletion::edit(self, next, step.as_ref())
+            && let Some((edits, verified)) = block_deletion::edit(self, next, step.as_ref())
         {
             *projection = Some(verified);
             return Ok(edits);

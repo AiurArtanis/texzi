@@ -148,12 +148,17 @@ fn track_px(value: Points) -> String {
     format!("{}px", (value.0 * 10.0).round() / 10.0)
 }
 
-/// Saved or dragged widths take precedence. Other columns fit their content
-/// up to a readable line length.
+// Includes horizontal cell padding and the border around a 64 DIP text box.
+const MARKDOWN_MIN_AUTO_TRACK: Points = px(94.0);
+
+/// Saved or dragged widths take precedence. A preferred display width is
+/// divided among automatic tracks, which can overflow the table viewport
+/// when their minimum widths no longer fit.
 pub(crate) fn column_tracks(
     table: &Node,
     preview: Option<(usize, Points)>,
     display_width: Option<Points>,
+    markdown: bool,
 ) -> String {
     let (min, _, _) = options(table);
     let widths = column_widths(table)
@@ -168,18 +173,22 @@ pub(crate) fn column_tracks(
         })
         .collect::<Vec<_>>();
     let automatic_columns = widths.iter().filter(|width| width.is_none()).count();
-    let share = display_width
-        .filter(|_| automatic_columns > 0)
-        .map(|display| {
+    let automatic = display_width.filter(|_| automatic_columns > 0).map_or_else(
+        || "fit-content(20rem)".to_owned(),
+        |display| {
             let fixed: f32 = widths.iter().flatten().map(|width| width.0).sum();
-            px(((display.0 - fixed) / automatic_columns as f32).max(min.0))
-        });
+            let share = px((display.0 - fixed) / automatic_columns as f32).max(min);
+            if markdown && share < MARKDOWN_MIN_AUTO_TRACK {
+                let limit = display.0.clamp(MARKDOWN_MIN_AUTO_TRACK.0, px(320.0).0);
+                format!("fit-content({})", track_px(px(limit)))
+            } else {
+                track_px(share)
+            }
+        },
+    );
     widths
         .into_iter()
-        .map(|width| match width.or(share) {
-            Some(width) => track_px(width),
-            None => "fit-content(20rem)".to_owned(),
-        })
+        .map(|width| width.map_or_else(|| automatic.clone(), track_px))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -229,6 +238,7 @@ pub(crate) fn placement(doc: &Node, cell_pos: usize) -> Option<(i16, i16, i16, i
 /// side in a terminal).
 pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View {
     let display_width = rv.props.table_display_width;
+    let markdown_layout = rv.props.markdown_table_layout;
     let (cols_rv, rows_rv) = (rv.clone(), rv.clone());
     let preview = computed(move || {
         let it = item.get();
@@ -247,7 +257,12 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .grid_template_columns(move || {
             let item = item.get();
             let preferred = (item.parent == DOC).then(|| display_width.get()).flatten();
-            SharedString::from(column_tracks(&item.node, preview.get(), preferred))
+            SharedString::from(column_tracks(
+                &item.node,
+                preview.get(),
+                preferred,
+                markdown_layout.get(),
+            ))
         })
         .grid_template_rows(move || {
             let it = item.get();
@@ -271,6 +286,11 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .border_color(move || theme().border)
 }
 
+fn markdown_body_stripe(grid_row: i16, has_header: bool) -> bool {
+    let first_body = 1 + i16::from(has_header);
+    grid_row > first_body && (grid_row - first_body) % 2 == 1
+}
+
 /// A cell's block: placed at its slots, its right and bottom borders the
 /// theme's, header cells on the theme's `muted`, and over its content
 /// while a cell selection holds it, the `selectedCell` part (the theme's
@@ -278,10 +298,17 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
 pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View {
     let first = item.get_untracked();
     let header = table_role(first.node.ty()) == Some(TableRole::HeaderCell);
-    let min_width = rv
-        .block_pos(first.parent)
-        .and_then(|pos| rv.st.borrow().doc().node_at(pos))
+    let markdown = rv.props.markdown_table_layout;
+    let table_pos = rv.block_pos(first.parent);
+    let state = rv.st.borrow();
+    let min_width = table_pos
+        .and_then(|pos| state.doc().node_at(pos))
         .map_or(px(0.0), |table| options(&table).0);
+    let top_level_table = table_pos
+        .and_then(|pos| state.doc().resolve(pos).ok())
+        .is_some_and(|parent| parent.depth == 0);
+    drop(state);
+    let display_width = rv.props.table_display_width;
     let place_rv = rv.clone();
     let at = computed(move || {
         place_rv.doc_rev.get();
@@ -291,6 +318,18 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         };
         let state = place_rv.st.borrow();
         placement(state.doc(), pos).unwrap_or((1, 2, 1, 2))
+    });
+    let header_rv = rv.clone();
+    let has_header = computed(move || {
+        header_rv.doc_rev.get();
+        let table = header_rv
+            .block_pos(first.parent)
+            .and_then(|pos| header_rv.st.borrow().doc().node_at(pos));
+        table
+            .as_ref()
+            .and_then(Node::first_child)
+            .and_then(Node::first_child)
+            .is_some_and(|cell| table_role(cell.ty()) == Some(TableRole::HeaderCell))
     });
     let selected_rv = rv.clone();
     let selected = move || {
@@ -319,7 +358,18 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .relative()
         .min_w(move || {
             let (start, end, _, _) = at.get();
-            min_width * f32::from(end - start)
+            let no_saved_width =
+                item.with(|item| item.node.attrs().get("colwidth").is_none_or(Value::is_null));
+            let min = if markdown.get()
+                && top_level_table
+                && display_width.get().is_some()
+                && no_saved_width
+            {
+                min_width.max(MARKDOWN_MIN_AUTO_TRACK)
+            } else {
+                min_width
+            };
+            min * f32::from(end - start)
         })
         .col_start(move || at.get().0)
         .col_end(move || at.get().1)
@@ -330,9 +380,38 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .border_r(px(1.0))
         .border_b(px(1.0))
         .border_color(move || theme().border)
-        .when(header, |v| v.bg(move || theme().muted))
         .style_when(
-            move || !header && at.get().2 % 2 == 0 && tokens().color("paper-subtle").is_some(),
+            move || markdown.get(),
+            |style| {
+                style.text_center().bg(move || {
+                    let name = if header {
+                        "surface-recessed"
+                    } else if markdown_body_stripe(at.get().2, has_header.get()) {
+                        "paper-subtle"
+                    } else {
+                        "paper"
+                    };
+                    tokens().color(name).unwrap_or_else(|| {
+                        if header {
+                            theme().muted
+                        } else {
+                            theme().background
+                        }
+                    })
+                })
+            },
+        )
+        .style_when(
+            move || header && !markdown.get(),
+            |style| style.bg(move || theme().muted),
+        )
+        .style_when(
+            move || {
+                !markdown.get()
+                    && !header
+                    && at.get().2 % 2 == 0
+                    && tokens().color("paper-subtle").is_some()
+            },
             |style| style.bg(move || tokens().color("paper-subtle").unwrap_or(theme().background)),
         )
         .child(when(selected, move || {
@@ -454,7 +533,7 @@ fn table_controls(
         let it = item.get();
         let grips = grips.get();
         let (_, resizable, _) = options(&it.node);
-        let handles = resizable && is_desktop();
+        let handles = resizable && !rv.props.markdown_table_layout.get() && is_desktop();
         // Nothing to draw: its layout is not followed either.
         if !handles && grips.is_none() {
             return Vec::new();
@@ -827,7 +906,11 @@ impl Rv {
                     });
                 }
             }
-            if !t.resizable || !is_desktop() || !contains(&t.bounds, at) {
+            if self.props.markdown_table_layout.get_untracked()
+                || !t.resizable
+                || !is_desktop()
+                || !contains(&t.bounds, at)
+            {
                 continue;
             }
             let near = |edge: Points, v: Points| (edge - v).0.abs() <= HANDLE;
@@ -1294,17 +1377,42 @@ mod tests {
             )
             .unwrap();
         let t = table(vec![row, tr(vec![td("c"), td("d")])]);
-        assert_eq!(column_tracks(&t, None, None), "120px fit-content(20rem)");
-        assert_eq!(column_tracks(&t, Some((1, px(10.0))), None), "120px 25px");
-        assert_eq!(column_tracks(&t, None, Some(px(600.0))), "120px 480px");
         assert_eq!(
-            column_tracks(&t, Some((1, px(180.0))), Some(px(600.0))),
+            column_tracks(&t, None, None, false),
+            "120px fit-content(20rem)"
+        );
+        assert_eq!(
+            column_tracks(&t, Some((1, px(10.0))), None, false),
+            "120px 25px"
+        );
+        assert_eq!(
+            column_tracks(&t, None, Some(px(600.0)), true),
+            "120px 480px"
+        );
+        assert_eq!(
+            column_tracks(&t, None, Some(px(160.0)), true),
+            "120px fit-content(160px)"
+        );
+        assert_eq!(
+            column_tracks(&t, Some((1, px(180.0))), Some(px(600.0)), true),
             "120px 180px"
         );
         assert_eq!(row_tracks(&t, None), "minmax(40px,auto) auto");
         assert_eq!(
             row_tracks(&t, Some((1, px(30.0)))),
             "minmax(40px,auto) minmax(30px,auto)"
+        );
+    }
+
+    #[test]
+    fn the_first_markdown_body_row_is_plain_with_or_without_a_header() {
+        assert_eq!(
+            [2, 3, 4].map(|row| markdown_body_stripe(row, true)),
+            [false, true, false]
+        );
+        assert_eq!(
+            [1, 2, 3].map(|row| markdown_body_stripe(row, false)),
+            [false, true, false]
         );
     }
 

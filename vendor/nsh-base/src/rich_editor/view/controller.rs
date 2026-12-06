@@ -43,7 +43,7 @@ use crate::{
             Affinity, ClickEvent, Decoration, EditorState, EditorStateConfig, GapCursor, KeyEvent,
             NodeSelection, Plugin, Selection, TextSelection, Transaction, TransactionOrigin,
         },
-        tables::{CellSelection, cell_around, is_table, table_role},
+        tables::{CellSelection, cell_around, find_cell, is_table, table_role},
         transform::drop_point,
     },
     sink_text::{sink_edit, utf16_to_byte},
@@ -443,6 +443,7 @@ impl Rv {
             node_sel_pos: signal(None),
         };
         rv.sync_tree(&state);
+        rv.restore_collapsed_blocks(&state);
         rv.sync_decorations(&state);
         rv.sync_active_blocks();
         rv.connect();
@@ -3385,14 +3386,30 @@ impl Rv {
                 visible = both;
             }
         }
-        if visible.origin.x >= viewport.origin.x
-            && visible.origin.x + visible.size.width <= viewport.origin.x + viewport.size.width
-        {
+        let fits = |bounds: Bounds<Points>| {
+            bounds.origin.x >= viewport.origin.x && bounds.right() <= viewport.right()
+        };
+        let markdown = self.props.markdown_table_layout.get_untracked();
+        let target = if !markdown && fits(visible) {
             return;
-        }
-        let target = node_box(&tree, &geo, state, cell.pos)
-            .filter(|cell| cell.size.width <= viewport.size.width)
-            .unwrap_or(visible);
+        } else {
+            node_box(&tree, &geo, state, cell.pos)
+                .map(|mut bounds| {
+                    if markdown
+                        && find_cell(&cell).is_some_and(|rect| rect.left == 0)
+                        && let Some(origin) = geo.origin(table_id)
+                        && origin.x < bounds.origin.x
+                    {
+                        // Include the table's leading border in the first
+                        // column's reveal, even if its caret already fits.
+                        bounds.size.width += bounds.origin.x - origin.x;
+                        bounds.origin.x = origin.x;
+                    }
+                    bounds
+                })
+                .filter(|cell| cell.size.width <= viewport.size.width)
+                .unwrap_or(visible)
+        };
         let left = target.origin.x - viewport.origin.x;
         let right = left + target.size.width - viewport.size.width;
         let delta = if left < px(0.) {
@@ -3476,6 +3493,7 @@ impl Rv {
         };
         self.scroll_pending.set(false);
         self.scroll_selected_cell(&state, caret);
+        super::code_scroll::reveal_selection(self, &state, caret);
         if let Some(offset) = self.selection_viewport_top.take() {
             let room = (height - caret.size.height).0.max(0.0);
             self.set_viewport_scroll(caret.origin.y.0 - offset.clamp(0.0, room));

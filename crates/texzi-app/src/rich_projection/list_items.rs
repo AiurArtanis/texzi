@@ -394,41 +394,41 @@ fn continuation(item: &ItemSource, source: &str) -> Option<String> {
 }
 
 fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> Option<Edit> {
-    if !step.structure
-        || step.from != step.to
-        || step.slice.open_start != 2
-        || step.slice.open_end != 2
-    {
+    let split_item = step.structure && step.slice.open_start == 2 && step.slice.open_end == 2;
+    let hard_break = !step.structure
+        && step.slice.open_start == 0
+        && step.slice.open_end == 0
+        && step.slice.content.child_count() == 1
+        && step.slice.content.child(0).ty().name() == "hardBreak";
+    if step.from != step.to || !(split_item || hard_break) {
         return None;
     }
-    let mut base = 0;
-    for block in &projection.blocks {
-        // Splitting the first paragraph leaves the remaining structure in
-        // place or lets the whole-tree check reject a changed interpretation.
-        if let Some(items) = item_sources(block, &projection.source, LaterParagraphs::Allow) {
-            for item in items {
-                if item.paragraph.start + base <= step.from
-                    && step.from <= item.paragraph.end + base
-                {
-                    let at = projection.source_position(step.from)?;
-                    // A continued paragraph can span several source lines. Its
-                    // end excludes nested lists and other children of the item.
-                    if !(item.body.start..=item.paragraph_source_end).contains(&at) {
-                        return None;
-                    }
-                    let edit = (
-                        at..at,
-                        format!("\n{}", continuation(&item, &projection.source)?),
-                    );
-                    if verified(projection, next, vec![edit.clone()]).is_some() {
-                        return Some(edit);
-                    }
-                }
-            }
-        }
-        base += block.node.node_size();
+    let caret = projection.doc.resolve(step.from).ok()?;
+    if caret.depth == 0 {
+        return None;
     }
-    None
+    let block = projection.blocks.get(caret.index(0))?;
+    let position = step.from - caret.before(1);
+    let item = item_sources(block, &projection.source, LaterParagraphs::Allow)?
+        .into_iter()
+        .find(|item| (item.paragraph.start..=item.paragraph.end).contains(&position))?;
+    // A continued paragraph can span several source lines. Its end excludes
+    // nested lists and other children of the same item.
+    let at = projection.source_position(step.from)?;
+    if !(item.body.start..=item.paragraph_source_end).contains(&at) {
+        return None;
+    }
+    let insertion = if hard_break {
+        // A hard break stays in this item. Replace the ASCII list marker with
+        // its width in spaces; preserve its padding and omit any task checkbox.
+        let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
+        let padding = projection.source.get(item.marker.end..padding_end)?;
+        let spaces = " ".repeat(item.marker.end - item.prefix.start);
+        format!("\\\n{spaces}{padding}")
+    } else {
+        format!("\n{}", continuation(&item, &projection.source)?)
+    };
+    verified(projection, next, vec![(at..at, insertion)])?.pop()
 }
 
 // Compatibility with the older flat-list entry point; same full-tree check.
@@ -619,5 +619,19 @@ pub(super) fn transaction_edits(
         Err("该列表结构操作暂不能保真映射，原文未变".into())
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mounted_list_hard_break_preserves_source_and_reopens_with_one_undo() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/hard_break_cases.json")).unwrap();
+        for case in &cases {
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(case, eol);
+            }
+        }
     }
 }

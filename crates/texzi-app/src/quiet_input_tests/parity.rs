@@ -3,6 +3,7 @@ use super::*;
 use serde_json::{Value, json};
 use std::path::Path;
 
+mod paragraph_join;
 mod table_html_atoms;
 
 fn endings(value: &str) -> Vec<&str> {
@@ -106,7 +107,10 @@ pub(super) fn replay(
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
                 logical == saved["raw"].as_str().unwrap()
-                    && endings(&bytes_str) == endings(original)
+                    // A structural edit can delete line endings. Accept its exact
+                    // declared disk image, otherwise require the original EOL sequence.
+                    && (case["finalDisk"].as_str() == Some(bytes_str.as_str())
+                        || endings(&bytes_str) == endings(original))
                     && bytes_str.starts_with('\u{feff}') == original.starts_with('\u{feff}')
             } else {
                 bytes_str == encode(saved["raw"].as_str().unwrap())

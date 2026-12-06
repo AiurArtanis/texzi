@@ -1831,7 +1831,17 @@ fn handle(
             }
             return crate::text_input::ime(surface, hwnd, msg, wparam, lparam);
         }
-        WM_SETFOCUS => crate::text_input::window_focus(surface, true),
+        WM_SETFOCUS => {
+            crate::text_input::window_focus(surface, true);
+            // The shell picker can return without activating the workbench.
+            // Publish the live overwrite choice when the OS gives it focus.
+            if let Some(window) = data.window
+                && crate::system::recovery_accessibility(surface, window)
+                    .is_some_and(|dialog| dialog.is_file_overwrite())
+            {
+                crate::access::recovery_focus_changed(surface, window);
+            }
+        }
         WM_KILLFOCUS => crate::text_input::window_focus(surface, false),
         WM_GETOBJECT => return crate::access::get_object(surface, ROOT_ID, hwnd, wparam, lparam),
         // `WM_TIMECHANGE`: the time zone changed (`localeSettings()`).

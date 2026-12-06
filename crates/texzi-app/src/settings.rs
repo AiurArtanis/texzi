@@ -26,6 +26,8 @@ pub const DEFAULT_ENCODING: &str = "files.defaultEncoding";
 pub const DEFAULT_EOL: &str = "files.defaultEol";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
 pub const MARKDOWN_AUTO_CJK_SPACING: &str = "markdown.autoCjkSpacing";
+pub const MARKDOWN_COMMAND_TRIGGER: &str = "markdown.commandTrigger";
+pub const MARKDOWN_CONTENT_WIDTH: &str = "markdown.contentWidth";
 pub const WORKBENCH_LAYOUT: &str = "workbench.layout";
 pub const SPLIT_DIRECTION: &str = "workbench.splitDirection";
 pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
@@ -49,6 +51,8 @@ pub const ENABLED: &[&str] = &[
     DEFAULT_EOL,
     MARKDOWN_VIEW,
     MARKDOWN_AUTO_CJK_SPACING,
+    MARKDOWN_COMMAND_TRIGGER,
+    MARKDOWN_CONTENT_WIDTH,
     WORKBENCH_LAYOUT,
     SPLIT_DIRECTION,
     TAB_CLOSE,
@@ -196,15 +200,24 @@ fn effective(data: &Value, id: &str, root: Option<&Path>) -> (Value, &'static st
         && let Some(root) = root
     {
         let selected = &data["folders"][folder_key(root)][id];
-        if !selected.is_null() && validate(id, selected) {
-            return (selected.clone(), "当前文件夹");
+        if let Some(value) = stored_value(id, selected) {
+            return (value, "当前文件夹");
         }
     }
     let selected = &data["user"][id];
-    if !selected.is_null() && validate(id, selected) {
-        return (selected.clone(), "用户");
+    if let Some(value) = stored_value(id, selected) {
+        return (value, "用户");
     }
     (definition(id)["default"].clone(), "默认")
+}
+
+fn stored_value(id: &str, value: &Value) -> Option<Value> {
+    if id == MINIMAP
+        && let Some(enabled) = value.as_bool()
+    {
+        return Some(json!(if enabled { "right" } else { "off" }));
+    }
+    (!value.is_null() && validate(id, value)).then(|| value.clone())
 }
 
 fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>) -> io::Result<()> {
@@ -265,6 +278,37 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_accessory_keeps_explicit_sides_and_upgrades_legacy_minimap_settings() {
+        let root = Path::new(r"D:\笔记");
+        assert_eq!(
+            effective(&empty(), MINIMAP, Some(root)),
+            (json!("off"), "默认")
+        );
+        for (stored, expected) in [
+            (json!(false), "off"),
+            (json!(true), "right"),
+            (json!("off"), "off"),
+            (json!("left"), "left"),
+            (json!("right"), "right"),
+        ] {
+            let mut data = empty();
+            change(&mut data, MINIMAP, None, Some(stored.clone())).unwrap();
+            assert_eq!(
+                effective(&data, MINIMAP, Some(root)),
+                (json!(expected), "用户")
+            );
+            assert_eq!(data["user"][MINIMAP], stored);
+            change(&mut data, MINIMAP, Some(root), Some(json!("left"))).unwrap();
+            assert_eq!(
+                effective(&data, MINIMAP, Some(root)),
+                (json!("left"), "当前文件夹")
+            );
+            assert!(validate(MINIMAP, &json!("right")));
+            assert!(!validate(MINIMAP, &json!(true)));
+        }
+    }
 
     #[test]
     fn workbench_palette_roundtrips_independently_of_legacy_appearance_mode() {
@@ -384,6 +428,48 @@ mod tests {
         assert_eq!(
             Settings::with_path(Some(path.clone())).effective(id, None),
             (json!(false), "默认")
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn rich_editor_trigger_and_reading_width_reload_from_their_supported_scopes() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let folder = Path::new(r"C:\texzi-reading-settings-fixture");
+        let directory =
+            std::env::temp_dir().join(format!("texzi-reading-settings-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let prefs = Settings::with_path(Some(path.clone()));
+        assert_eq!(
+            prefs.effective(MARKDOWN_COMMAND_TRIGGER, None).0,
+            json!("slash")
+        );
+        assert_eq!(prefs.effective(MARKDOWN_CONTENT_WIDTH, None).0, json!(720));
+        assert!(!prefs.apply(
+            MARKDOWN_COMMAND_TRIGGER,
+            Some(folder),
+            Some(json!("middle-dot"))
+        ));
+        assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("backtick"))));
+        assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("middle-dot"))));
+        assert!(!prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("other"))));
+        assert!(prefs.apply(MARKDOWN_CONTENT_WIDTH, Some(folder), Some(json!(640))));
+        let reopened = Settings::with_path(Some(path.clone()));
+        assert_eq!(
+            reopened.effective(MARKDOWN_COMMAND_TRIGGER, None),
+            (json!("middle-dot"), "用户")
+        );
+        assert_eq!(
+            reopened.effective(MARKDOWN_CONTENT_WIDTH, Some(folder)),
+            (json!(640), "当前文件夹")
+        );
+        assert_eq!(
+            reopened.effective(MARKDOWN_CONTENT_WIDTH, None).0,
+            json!(720)
         );
         fs::remove_file(path).unwrap();
         fs::remove_file(directory.join("settings.lock")).unwrap();

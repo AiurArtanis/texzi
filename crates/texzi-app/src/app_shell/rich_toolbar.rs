@@ -1,5 +1,8 @@
 use super::*;
-use std::collections::BTreeMap;
+use nsh_base::rich_editor::{state::Selection, view::EditorSession};
+use std::{cell::RefCell, collections::BTreeMap};
+
+pub(super) const HEIGHT: f32 = 39.0;
 
 type FormatAvailability = BTreeMap<&'static str, Result<(), String>>;
 
@@ -56,12 +59,15 @@ pub(super) fn toolbar(
             view()
                 .role(AccessibilityRole::Group)
                 .label("编辑工具栏")
+                .test_id("texzi.rich.sticky-toolbar")
+                .bg(|| color("paper"))
+                .app_class("rounded-b-[8px] shadow-sm")
                 .min_w(px(0.0))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .h(px(39.0))
+                .h(px(HEIGHT))
                 .px(px(8.0))
                 .on_layout(move |bounds: &Bounds<Points>| {
                     let show = bounds.size.width.0 >= 236.0;
@@ -151,19 +157,18 @@ fn link_tool(
     second: bool,
     availability: Memo<FormatAvailability>,
 ) -> impl IntoElement {
-    let unavailable = tool_hint(availability, LINK_COMMAND);
-    icon_button(LINK_GLYPH, "插入或编辑链接", 29.0, 16.0)
-        .disabled(move || unavailable.get().is_some())
-        .accessibility_hint(move || unavailable.get())
-        .on_press(move |_: &()| {
-            if format_unavailable(&shell, &doc, LINK_COMMAND).is_some() {
-                return;
-            }
-            if shell.second_active.get() != second {
-                shell.focus_group(if second { 2 } else { 1 });
-            }
-            shell.format_action(&doc, FormatAction::Link);
-        })
+    toolbar_action(
+        shell,
+        doc,
+        second,
+        Tool {
+            id: LINK_COMMAND,
+            label: "插入或编辑链接",
+            glyph: LINK_GLYPH,
+        },
+        FormatAction::Link,
+        availability,
+    )
 }
 
 fn tool_hint(
@@ -189,18 +194,124 @@ fn format_tool(
     tool: Tool,
     availability: Memo<FormatAvailability>,
 ) -> impl IntoElement {
+    toolbar_action(
+        shell,
+        doc,
+        second,
+        tool,
+        FormatAction::Command(tool.id),
+        availability,
+    )
+}
+
+pub(super) struct SelectionTarget {
+    session: EditorSession,
+    revision: u64,
+    selection: Selection,
+}
+
+impl SelectionTarget {
+    pub(super) fn capture(doc: &Document) -> Self {
+        let session = doc.gate.session();
+        let state = session.state();
+        Self {
+            session,
+            revision: state.revision(),
+            selection: state.selection().clone(),
+        }
+    }
+
+    pub(super) fn still_matches(&self, doc: &Document) -> bool {
+        let session = doc.gate.session();
+        let state = session.state();
+        self.session == session
+            && self.revision == state.revision()
+            && &self.selection == state.selection()
+    }
+}
+
+struct ToolbarPress {
+    selection: SelectionTarget,
+    document: Option<u64>,
+    second: bool,
+    focus_epoch: u64,
+}
+
+impl ToolbarPress {
+    fn capture(shell: &Shell, doc: &Document) -> Self {
+        Self {
+            selection: SelectionTarget::capture(doc),
+            document: shell.current().map(|current| current.id),
+            second: shell.second_active.get(),
+            focus_epoch: shell.goto_line.focus_epoch(),
+        }
+    }
+
+    fn same_origin(&self, shell: &Shell) -> bool {
+        self.second == shell.second_active.get()
+            && self.document == shell.current().map(|current| current.id)
+            && self.focus_epoch == shell.goto_line.focus_epoch()
+    }
+}
+
+fn toolbar_action(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    tool: Tool,
+    action: FormatAction,
+    availability: Memo<FormatAvailability>,
+) -> impl IntoElement {
     let unavailable = tool_hint(availability, tool.id);
+    let target = Rc::new(RefCell::new(None::<Rc<ToolbarPress>>));
+    let pressed = target.clone();
+    let down_shell = shell.clone();
+    let down = doc.clone();
+    let released = target.clone();
     icon_button(tool.glyph, tool.label, 29.0, 16.0)
         .disabled(move || unavailable.get().is_some())
         .accessibility_hint(move || unavailable.get())
+        .on_press_down(move |_: &()| {
+            pressed.replace(Some(Rc::new(ToolbarPress::capture(&down_shell, &down))));
+        })
+        .on_press_up(move |_: &()| {
+            let Some(anchor) = released.borrow().clone() else {
+                return;
+            };
+            let released = released.clone();
+            spawn(async move {
+                let _ = next_frame().await;
+                if released
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|next| Rc::ptr_eq(next, &anchor))
+                {
+                    released.take();
+                }
+            });
+        })
         .on_press(move |_: &()| {
-            if format_unavailable(&shell, &doc, tool.id).is_some() {
+            let press = target
+                .take()
+                .unwrap_or_else(|| Rc::new(ToolbarPress::capture(&shell, &doc)));
+            let pane = if second {
+                shell.visible_split()
+            } else {
+                shell.primary()
+            };
+            if !press.same_origin(&shell)
+                || pane.is_none_or(|mounted| !Rc::ptr_eq(&mounted, &doc))
+                || !press.selection.still_matches(&doc)
+                || format_unavailable(&shell, &doc, tool.id).is_some()
+            {
                 return;
             }
             if shell.second_active.get() != second {
                 shell.focus_group(if second { 2 } else { 1 });
             }
-            shell.format_action(&doc, FormatAction::Command(tool.id));
+            if press.selection.still_matches(&doc) {
+                shell.format_action(&doc, action);
+            }
         })
 }
 
@@ -215,7 +326,12 @@ pub(super) fn format_availability<'a>(
     doc: &Document,
     ids: &[&'a str],
 ) -> BTreeMap<&'a str, Result<(), String>> {
-    if shell.modal.get() || doc.controls.open() || doc.pending_mode.get().is_some() {
+    if shell.modal.get()
+        || shell.handoff_pending.get()
+        || shell.panel_composing()
+        || doc.controls.open()
+        || doc.pending_mode.get().is_some()
+    {
         return ids
             .iter()
             .map(|&id| (id, Err("请先完成当前编辑操作。".into())))

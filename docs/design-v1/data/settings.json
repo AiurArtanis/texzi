@@ -176,14 +176,16 @@
     {
       "id": "editor.minimap",
       "category": "编辑器",
-      "name": "文档缩略图",
-      "description": "在纯文本和源码右侧显示文档缩略图和当前视口。",
-      "type": "boolean",
+      "name": "组内大纲与缩略图",
+      "description": "在编辑组左侧或右侧显示辅助区。Markdown 富文本显示标题大纲，代码显示文档缩略图和当前视口。",
+      "type": "enum",
       "options": [
-        { "value": false, "label": "关闭" },
-        { "value": true, "label": "开启" }
+        { "value": "off", "label": "关闭" },
+        { "value": "right", "label": "右侧" },
+        { "value": "left", "label": "左侧" }
       ],
-      "default": false,
+      "default": "off",
+      "apply": "立即生效",
       "scope": ["user", "workspaceLocal"]
     },
     {
@@ -619,6 +621,21 @@
       "scope": ["user"]
     },
     {
+      "id": "markdown.commandTrigger",
+      "category": "Markdown",
+      "name": "正文指令触发字符",
+      "description": "在可输入的位置使用所选字符打开富文本命令面板。",
+      "type": "enum",
+      "options": [
+        { "value": "slash", "label": "斜杠 （/）" },
+        { "value": "backtick", "label": "反引号 （`）" },
+        { "value": "middle-dot", "label": "中点 （·）" }
+      ],
+      "default": "slash",
+      "apply": "立即生效",
+      "scope": ["user"]
+    },
+    {
       "id": "markdown.fontFamily",
       "category": "Markdown",
       "name": "Markdown正文字体",
@@ -680,11 +697,11 @@
     {
       "id": "markdown.contentWidth",
       "category": "Markdown",
-      "name": "Markdown正文宽度",
-      "description": "单栏排版的最大正文宽度；区域较窄时自动缩小，不强制扩大窗口。Zen可复用此宽度。",
+      "name": "Markdown 正文宽度",
+      "description": "富文本正文的最大宽度（DIP）。编辑组较窄时自动缩小。",
       "type": "integer",
       "options": [],
-      "default": 760,
+      "default": 720,
       "apply": "立即生效",
       "dependencies": [],
       "scope": [

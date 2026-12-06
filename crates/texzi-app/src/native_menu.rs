@@ -20,7 +20,6 @@ pub(super) const SHELL_SHORTCUTS: &[(&str, &str)] = &[
     ("mod+f4", "texzi.tab.close"),
     ("mod+w", "texzi.tab.close"),
     ("mod+shift+t", "texzi.tab.reopenClosed"),
-    ("mod+h", "texzi.find.replaceOpen"),
     ("mod+d", "texzi.multicursor.addNext"),
     ("mod+shift+l", "texzi.multicursor.selectAllOccurrences"),
     ("shift+alt+down", "texzi.edit.copyLineDown"),
@@ -53,10 +52,7 @@ pub(super) const TOOLBOX_GROUPS: &[(&str, &[&str])] = &[
             "texzi.edit.selectAll",
         ],
     ),
-    (
-        "文内查找替换",
-        &["texzi.find.open", "texzi.find.replaceOpen"],
-    ),
+    ("文内查找替换", &["texzi.find.open"]),
 ];
 pub(super) const ZEN_STROKE: &str = "f11";
 pub(super) const ZEN_COMMAND: &str = "texzi.view.toggleZen";
@@ -154,7 +150,11 @@ pub fn commands() -> Vec<Command> {
         .as_array()
         .expect("commands")
         .iter()
-        .filter(|c| !REMOVED_COMMANDS.contains(&c["id"].as_str().unwrap()))
+        .filter(|c| {
+            let id = c["id"].as_str().unwrap();
+            !REMOVED_COMMANDS.contains(&id)
+                && !matches!(id, "texzi.find.replaceOne" | "texzi.find.replaceAll")
+        })
         .map(|c| Command {
             id: c["id"].as_str().unwrap().into(),
             name: c["name"].as_str().unwrap().into(),
@@ -521,10 +521,17 @@ mod tests {
                 "texzi.edit.paste",
                 "texzi.edit.selectAll",
                 "texzi.find.open",
-                "texzi.find.replaceOpen",
             ]
         );
-        assert!(SHELL_SHORTCUTS.contains(&("mod+h", "texzi.find.replaceOpen")));
+        assert_eq!(keys("texzi.find.open"), ["Ctrl+F"]);
+        assert!(!SHELL_SHORTCUTS.iter().any(|(key, _)| *key == "mod+h"));
+        for id in [
+            "texzi.find.replaceOpen",
+            "texzi.find.replaceOne",
+            "texzi.find.replaceAll",
+        ] {
+            assert!(!commands.iter().any(|command| command.id == id));
+        }
         for id in ["texzi.file.saveAll", "texzi.help.guide"] {
             assert!(commands.iter().any(|command| command.id == id));
             assert!(

@@ -1,4 +1,6 @@
 //! The rendered workbench's real Command keymap and controlled query.
+mod rich_origin;
+
 use super::{QuickScope, SPOTLIGHT_LABEL, Shell, render_shell};
 use crate::editor_owner::NativeView;
 use nsh_core::{
@@ -16,6 +18,8 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+
+mod shared_document;
 
 const QUERY: &str = "scope-key-fixture";
 const FIRST: &str = "scope-key-fixture-a.txt";
@@ -102,7 +106,7 @@ struct Harness {
     parents: HashMap<NodeId, NodeId>,
     hidden: HashSet<NodeId>,
     active_descendants: HashMap<NodeId, NodeId>,
-    save_caps: HashSet<NodeId>,
+    texts: BTreeMap<NodeId, String>,
     list_scroll: Option<Point<Points>>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -142,7 +146,7 @@ impl Harness {
             parents: HashMap::new(),
             hidden: HashSet::new(),
             active_descendants: HashMap::new(),
-            save_caps: HashSet::new(),
+            texts: BTreeMap::new(),
             list_scroll: None,
             _runtime: runtime,
         };
@@ -259,18 +263,14 @@ impl Harness {
                             self.report_scroll(id, Point::new(offset.x + dx, offset.y + dy));
                         }
                         MountItem::Text { id, text, .. } => {
-                            if text.visible_text() == "Ctrl+S" {
-                                self.save_caps.insert(id);
-                            } else {
-                                self.save_caps.remove(&id);
-                            }
+                            let text = text.visible_text();
                             if let Some(count) = text
-                                .visible_text()
                                 .strip_suffix(" 项结果")
                                 .and_then(|count| count.parse().ok())
                             {
                                 self.results = Some((id, count));
                             }
+                            self.texts.insert(id, text.to_string());
                         }
                         MountItem::Insert { parent, child, .. } => {
                             self.parents.insert(child, parent);
@@ -296,7 +296,7 @@ impl Harness {
                             self.parents.remove(&id);
                             self.hidden.remove(&id);
                             self.active_descendants.remove(&id);
-                            self.save_caps.remove(&id);
+                            self.texts.remove(&id);
                         }
                         _ => {}
                     }
@@ -408,6 +408,51 @@ impl Harness {
             self.list_layout,
             self.list_scroll,
         );
+    }
+
+    fn result_text(&self, row: NodeId, text: &str) -> Measurement {
+        let matches: Vec<_> = self
+            .texts
+            .iter()
+            .filter_map(|(&id, value)| {
+                if value == text && self.is_exposed_within(id, row) {
+                    self.core.measure(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let [frame] = matches.as_slice() else {
+            panic!("expected one mounted {text:?} in result {row}, got {matches:?}");
+        };
+        *frame
+    }
+
+    fn assert_two_item_footer(&self, count: u32) {
+        let help = "Tab / Shift+Tab 切换范围";
+        let count_label = format!("{count} 项结果");
+        let (result_count, observed_count) = self.results.expect("result count in the footer");
+        assert_eq!(observed_count, count);
+        let footer = self.parents[&result_count];
+        let contents = self.parents[&footer];
+        let mut labels: Vec<_> = self
+            .texts
+            .iter()
+            .filter_map(|(&id, label)| self.is_exposed_within(id, footer).then_some(label.as_str()))
+            .collect();
+        labels.sort_unstable();
+        assert_eq!(labels, [count_label.as_str(), help]);
+        assert!(!self.texts.iter().any(|(&id, label)| {
+            self.is_exposed_within(id, contents)
+                && (label.starts_with("扫描结束")
+                    || label.starts_with("未打开文件夹")
+                    || label == "取消目录扫描"
+                    || label == "目录扫描详情")
+        }));
+        let count = self.result_text(footer, &count_label);
+        let hint = self.result_text(footer, help);
+        assert!(count.page.x.0 + count.frame.size.width.0 <= hint.page.x.0);
+        assert!((center_y(&count) - center_y(&hint)).abs() <= 1.0);
     }
 
     fn report_scroll(&mut self, id: NodeId, offset: Point<Points>) {
@@ -629,6 +674,71 @@ fn spotlight_keeps_all_scope_buttons_in_a_240_dip_client() {
     }
 }
 
+fn center_y(node: &Measurement) -> f32 {
+    node.page.y.0 + node.frame.size.height.0 * 0.5
+}
+
+fn right(node: &Measurement) -> f32 {
+    node.page.x.0 + node.frame.size.width.0
+}
+
+#[test]
+fn spotlight_aligns_command_titles_keycaps_and_its_two_footer_items_in_both_layouts() {
+    for layout in ["modern", "bookshelf"] {
+        let mut harness = Harness::new_at(Size::new(px(960.0), px(640.0)));
+        assert!(harness.press("escape").consumed());
+        harness.with_shell(move |shell| {
+            assert!(shell.settings.apply(
+                crate::settings::WORKBENCH_LAYOUT,
+                None,
+                Some(layout.into())
+            ));
+            shell.quick_notice.set("扫描结束 · 3 个候选".into());
+        });
+        harness.reopen();
+        harness.with_shell(|shell| shell.quick_notice.set("扫描结束 · 3 个候选".into()));
+        harness.query(">texzi.file.save");
+        harness.assert_two_item_footer(3);
+
+        let mut columns = Vec::new();
+        for (label, key) in [("保存", "Ctrl+S"), ("另存为", "Ctrl+Shift+S")] {
+            let (id, row) = harness.option_row(label, false);
+            let title = harness.result_text(id, label);
+            let keycap = harness.result_text(id, key);
+            assert_eq!(row.frame.size.height.0, 38.0);
+            assert!(
+                (center_y(&row) - center_y(&title)).abs() <= 1.0,
+                "{layout} {label}: title {title:?}, row {row:?}"
+            );
+            assert!(
+                (center_y(&row) - center_y(&keycap)).abs() <= 1.0,
+                "{layout} {key}: keycap {keycap:?}, row {row:?}"
+            );
+            columns.push((title.page.x.0, right(&keycap)));
+        }
+        assert!(
+            (columns[0].0 - columns[1].0).abs() <= 1.0,
+            "{layout} title column"
+        );
+        assert!(
+            (columns[0].1 - columns[1].1).abs() <= 1.0,
+            "{layout} keycap column"
+        );
+        harness.query("texzi.find.replaceOpen");
+        harness.assert_two_item_footer(0);
+        assert!(
+            harness
+                .texts
+                .iter()
+                .any(|(&id, value)| value == "没有匹配结果" && harness.core.measure(id).is_some())
+        );
+        harness.query("texzi.find.open");
+        harness.assert_two_item_footer(1);
+        let (id, _) = harness.option_row("查找", false);
+        assert!(harness.result_text(id, "Ctrl+F").frame.size.width.0 > 0.0);
+    }
+}
+
 fn assert_short_filtered_save(queries: &[&str], scroll_before_query: bool) {
     let mut harness = Harness::new_at(Size::new(px(335.0), px(240.0)));
     let list = harness.list.expect("Spotlight list");
@@ -662,7 +772,7 @@ fn assert_short_filtered_save(queries: &[&str], scroll_before_query: bool) {
     assert_eq!(harness.input, field);
     assert_eq!(harness.state().scope, QuickScope::Commands);
     assert_eq!(harness.state().query, "texzi.file.save");
-    assert_eq!(harness.results.map(|(_, count)| count), Some(3));
+    harness.assert_two_item_footer(3);
     let list = harness.list.expect("Spotlight list for the command scope");
     assert_ne!(list, previous_list, "the old result viewport is discarded");
     assert!(harness.core.measure(previous_list).is_none());
@@ -678,18 +788,13 @@ fn assert_short_filtered_save(queries: &[&str], scroll_before_query: bool) {
         "filtered Save row {row:?}, result viewport {viewport:?}, scroll {:?}",
         harness.list_scroll
     );
+    let keycap = harness.result_text(save_id, "Ctrl+S");
     assert!(
-        harness.save_caps.iter().any(|id| {
-            harness.is_exposed_within(*id, save_id)
-                && harness.core.measure(*id).is_some_and(|cap| {
-                    cap.page.x.0 >= row.page.x.0
-                        && cap.page.x.0 + cap.frame.size.width.0
-                            <= row.page.x.0 + row.frame.size.width.0
-                        && cap.page.y.0 >= row.page.y.0
-                        && bottom(&cap) <= bottom(&row)
-                })
-        }),
-        "the physical Ctrl+S label sits inside the visible result"
+        keycap.page.x.0 >= row.page.x.0
+            && right(&keycap) <= right(&row)
+            && keycap.page.y.0 >= row.page.y.0
+            && bottom(&keycap) <= bottom(&row),
+        "the Ctrl+S label sits inside the visible result"
     );
 
     harness.focus_query();

@@ -13,6 +13,12 @@ struct Segment {
     browse: PathBuf,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum PathDisplay {
+    Workspace(PathBuf, Vec<Segment>),
+    Literal(String),
+}
+
 fn segments(root: &Path, document: &Path) -> Option<Vec<Segment>> {
     let relative = document.strip_prefix(root).ok()?;
     let mut parts = relative.components().peekable();
@@ -184,6 +190,7 @@ fn crumb_button(label: String, accessibility_label: String) -> View {
         .h(px(26.0))
         .max_w(px(140.0))
         .min_w(px(0.0))
+        .flex_shrink(1.0)
         .px(px(5.0))
         .items_center()
         .justify_center()
@@ -192,7 +199,12 @@ fn crumb_button(label: String, accessibility_label: String) -> View {
         .role(AccessibilityRole::Button)
         .label(accessibility_label)
         .window_drag(false)
-        .child(menu_label(label))
+        .child(
+            view()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
+                .child(menu_label(label)),
+        )
 }
 
 fn crumb(shell: Rc<Shell>, root: PathBuf, segment: Segment) -> AnyElement {
@@ -239,15 +251,51 @@ pub(super) fn render_document(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoE
 
 fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElement {
     let source = shell.clone();
+    let modern = document.is_some();
     let resolved = computed(move || {
-        let root = source.root.get()?;
         let doc = document.clone().or_else(|| source.current())?;
-        let path = doc.path.get()?;
-        resolved_segments(&root, &path)
+        let Some(path) = doc.path.get() else {
+            return modern.then(|| PathDisplay::Literal(doc.name()));
+        };
+        if let Some((root, mut trail)) = source.root.with(|root| {
+            root.as_deref()
+                .and_then(|root| resolved_segments(root, &path))
+        }) {
+            if modern {
+                // The Modern row is scoped to the open workspace already.
+                // Bookshelf continues to show its active workspace root.
+                trail.remove(0);
+            }
+            return Some(PathDisplay::Workspace(root, trail));
+        }
+        modern.then(|| PathDisplay::Literal(display_path(&path)))
     });
     let narrow = signal(true);
     let content = dynamic(move || {
-        let (root, mut trail) = resolved.get()?;
+        let (root, mut trail) = match resolved.get()? {
+            PathDisplay::Workspace(root, trail) => (root, trail),
+            PathDisplay::Literal(path) => {
+                return Some(
+                    view()
+                        .h(px(29.0))
+                        .min_w(px(0.0))
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            text(path.clone())
+                                .role(AccessibilityRole::Text)
+                                .accessible(true)
+                                .label(path.clone())
+                                .min_w(px(0.0))
+                                .flex_shrink(1.0)
+                                .text_size(px(font_size("meta")))
+                                .number_of_lines(1)
+                                .text_overflow(EllipsizeMode::Middle)
+                                .tooltip(nsh_base::tooltip().child(text(path).max_w(px(440.0)))),
+                        ),
+                );
+            }
+        };
         let full_path = trail
             .iter()
             .map(|s| s.label.as_str())
@@ -280,6 +328,7 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElem
                     view()
                         .flex_row()
                         .min_w(px(0.0))
+                        .flex_shrink(1.0)
                         .items_center()
                         .child((index > 0).then(|| {
                             view()
@@ -319,6 +368,7 @@ mod tests {
 
     thread_local! {
         static SLOT_FIXTURE: RefCell<Option<(PathBuf, PathBuf, bool)>> = const { RefCell::new(None) };
+        static OMNIBAR_FIXTURE: RefCell<Option<(Option<PathBuf>, Option<PathBuf>)>> = const { RefCell::new(None) };
     }
 
     #[component]
@@ -344,11 +394,28 @@ mod tests {
             .child(bookshelf.then(|| reserved(64.0)))
     }
 
+    #[component]
+    fn MeasuredOmnibar() -> impl IntoElement {
+        let (root, path) = OMNIBAR_FIXTURE.with(|fixture| fixture.borrow_mut().take().unwrap());
+        let shell = Shell::new();
+        shell.root.set(root);
+        let doc = match path {
+            Some(path) => {
+                shell.add_with_mode(NativeView::fixture("fixture"), Some(path), Some(false))
+            }
+            None => shell
+                .primary()
+                .expect("the normal startup scratch document"),
+        };
+        view().size_full().child(document_path_row(shell, doc))
+    }
+
     #[derive(Default)]
     struct MountedSlot {
         node: Option<NodeId>,
         width: Option<f32>,
         labels: BTreeMap<NodeId, String>,
+        anchors: BTreeMap<String, NodeId>,
     }
 
     impl MountedSlot {
@@ -361,6 +428,9 @@ mod tests {
                             MountItem::ViewProps { id, props } => {
                                 if props.test_id.as_deref() == Some(SLOT_ID) {
                                     self.node = Some(id);
+                                }
+                                if let Some(anchor) = props.test_id {
+                                    self.anchors.insert(anchor.to_string(), id);
                                 }
                                 if let Some(label) = props.accessibility.label {
                                     self.labels.insert(id, label.to_string());
@@ -415,6 +485,103 @@ mod tests {
     }
 
     #[test]
+    fn modern_omnibar_keeps_split_at_its_own_trailing_edge_for_every_path() {
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch =
+            std::env::temp_dir().join(format!("texzi-路径右槽-{}-{epoch}", std::process::id()));
+        let root = scratch.join("工作区");
+        let first = root.join("短.md");
+        let deep = root.join("这是较长路径的第一层目录").join("第二层目录");
+        let long = deep.join("文档名称较长时右端仍留有固定拆分控件.md");
+        let outside = scratch.join("同级目录的外部文件.md");
+        fs::create_dir_all(&deep).unwrap();
+        for path in [&first, &long, &outside] {
+            fs::write(path, "fixture").unwrap();
+        }
+        let cases = [
+            (Some(root.clone()), Some(first.clone()), "短.md".into()),
+            (
+                Some(root.clone()),
+                Some(long.clone()),
+                "这是较长路径的第一层目录 › 第二层目录 › 文档名称较长时右端仍留有固定拆分控件.md"
+                    .into(),
+            ),
+            (Some(root), Some(outside.clone()), display_path(&outside)),
+            (None, Some(long.clone()), display_path(&long)),
+            (None, None, "未命名-1".into()),
+        ];
+        for pixel_ratio in [1.0_f32, 1.25] {
+            for (root, path, expected) in &cases {
+                OMNIBAR_FIXTURE
+                    .with(|fixture| *fixture.borrow_mut() = Some((root.clone(), path.clone())));
+                let window = Size::new(px(960.0), px(410.0));
+                let mut core = Core::new(ApproxTextEngine, window);
+                core.set_environment(Environment {
+                    os: nsh_core::platform::Os::Windows,
+                    window,
+                    pixel_ratio,
+                    ..Default::default()
+                });
+                core.mount_root(&Root::new::<MeasuredOmnibar>(|| ()));
+                let mut mounted = MountedSlot::default();
+                for width in [960.0, 335.0, 960.0] {
+                    core.set_viewport(Size::new(px(width), px(410.0)));
+                    mounted.settle(&mut core);
+                    let case = format!("{expected:?} at {width} DIP, {pixel_ratio} px/DIP");
+                    assert!(mounted.sees(expected), "{case}");
+                    assert!(!mounted.sees("浏览：工作区"), "{case}");
+                    let row = core
+                        .measure(mounted.anchors[workbench_chrome::OMNIBAR_ID])
+                        .unwrap();
+                    let path = core.measure(mounted.anchors[SLOT_ID]).unwrap();
+                    let split = core
+                        .measure(mounted.anchors[workbench_chrome::OMNIBAR_SPLIT_ID])
+                        .unwrap();
+                    let row_right = row.page.x.0 + row.frame.size.width.0;
+                    let path_right = path.page.x.0 + path.frame.size.width.0;
+                    let split_right = split.page.x.0 + split.frame.size.width.0;
+                    let row_pixels = row.frame.size.width.0 * pixel_ratio;
+                    assert!(
+                        (row_pixels - (width * pixel_ratio).round()).abs() < 0.01,
+                        "{case} {row:?}"
+                    );
+                    assert!(
+                        (row.frame.size.height.0 - 32.0).abs() < 0.25,
+                        "{case} {row:?}"
+                    );
+                    assert!(
+                        (split.frame.size.width.0 - 48.0).abs() < 0.25,
+                        "{case} {split:?}"
+                    );
+                    assert!(
+                        (row_right - split_right - 8.0).abs() < 0.25,
+                        "{case} {row:?} {split:?}"
+                    );
+                    // Core rounds each end of the gap to a device pixel. At 120 DPI
+                    // a 6 DIP gap is 7.5 pixels, so either adjacent integer is valid.
+                    let physical_gap = (split.page.x.0 - path_right) * pixel_ratio;
+                    let target = 6.0 * pixel_ratio;
+                    assert!(
+                        (physical_gap - target.floor()).abs() < 0.01
+                            || (physical_gap - target.ceil()).abs() < 0.01,
+                        "{case} gap={physical_gap} px path={path:?} split={split:?}"
+                    );
+                }
+            }
+        }
+        for path in [first, long, outside] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(&deep).unwrap();
+        fs::remove_dir(deep.parent().unwrap()).unwrap();
+        fs::remove_dir(scratch.join("工作区")).unwrap();
+        fs::remove_dir(scratch).unwrap();
+    }
+
+    #[test]
     fn mounted_breadcrumbs_follow_their_paper_and_bookshelf_slots() {
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -448,7 +615,12 @@ mod tests {
                     .expect("breadcrumb slot reported its assigned width");
                 assert!((measured - (width - reserved)).abs() < 0.5);
                 assert_eq!(mounted.sees("显示中间目录"), collapse);
-                assert_eq!(mounted.sees("浏览：中间目录"), !collapse);
+                let middle = if bookshelf {
+                    "浏览：中间目录"
+                } else {
+                    "浏览：下一层"
+                };
+                assert_eq!(mounted.sees(middle), !collapse);
                 assert!(mounted.sees("浏览：当前文档.md"));
             }
         }

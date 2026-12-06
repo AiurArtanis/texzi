@@ -125,14 +125,19 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                     Some(RecoveredDraftChoice::Continue) if dialog.is_workspace_recycle() => {
                         Some("texzi.workspace.recycle.cancel")
                     }
+                    Some(RecoveredDraftChoice::Continue) if dialog.is_file_overwrite() => {
+                        Some("texzi.file.overwrite.cancel")
+                    }
                     Some(RecoveredDraftChoice::Continue) => Some("texzi.recovery.continue"),
                     Some(RecoveredDraftChoice::Discard) => Some("texzi.recovery.discard"),
                     Some(RecoveredDraftChoice::SaveAs) => Some("texzi.recovery.save-as"),
                     Some(RecoveredDraftChoice::KeepDrafts) => Some("texzi.recovery.keep-drafts"),
                     Some(RecoveredDraftChoice::Recycle) => Some("texzi.workspace.recycle.confirm"),
+                    Some(RecoveredDraftChoice::Overwrite) => Some("texzi.file.overwrite.confirm"),
                     None => None,
                 },
                 None if dialog.is_workspace_recycle() => Some("texzi.workspace.recycle"),
+                None if dialog.is_file_overwrite() => Some("texzi.file.overwrite"),
                 None => Some("texzi.recovery.confirm"),
             }),
             UIA_FullDescriptionPropertyId if button.is_none() => Var::opt_str(dialog.description()),
@@ -237,7 +242,8 @@ mod tests {
     use super::*;
     use crate::access::uia::{Element, Var};
     use crate::system::{
-        RecoveredDraftDetails, show_recovery_for_access_test, show_recycle_for_access_test,
+        RecoveredDraftDetails, show_overwrite_for_access_test, show_recovery_for_access_test,
+        show_recycle_for_access_test,
     };
     use nsh_core::{EventKind, MountItem, ROOT_ID, ViewKind};
     use nsh_engine::Environment;
@@ -337,6 +343,96 @@ mod tests {
         surface.ui_thread().dispatch_pending_calls();
         assert_eq!(reply.try_recv().unwrap(), RecoveredDraftChoice::Continue);
         assert!(recovery_accessibility(&surface, ROOT_ID).is_none());
+    }
+
+    #[test]
+    fn file_overwrite_focuses_cancel_and_requires_the_named_overwrite_action() {
+        let surface = Surface::new(Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        let root: IRawElementProviderFragment = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+        let path = r"C:\Synthetic files\已存在的副本.md";
+        for (approve, expected) in [
+            (false, RecoveredDraftChoice::Continue),
+            (true, RecoveredDraftChoice::Overwrite),
+        ] {
+            let mut reply = show_overwrite_for_access_test(&surface, path);
+            let pane = child(&root, NavigateDirection_FirstChild);
+            assert_eq!(name(&pane), "覆盖已有文件？");
+            assert_eq!(
+                property(&pane.cast().unwrap(), UIA_FullDescriptionPropertyId),
+                format!("{path}\n保存将替换此文件的内容。"),
+            );
+            assert_eq!(
+                recovery_accessibility(&surface, ROOT_ID).unwrap().focus(),
+                Some(0),
+            );
+            let cancel = child(&pane, NavigateDirection_FirstChild);
+            let overwrite = child(&cancel, NavigateDirection_NextSibling);
+            assert_eq!([name(&cancel), name(&overwrite)], ["取消覆盖", "覆盖文件"]);
+            let clicked = if approve { overwrite } else { cancel };
+            // SAFETY: this invokes the test surface's own UIA provider.
+            unsafe { clicked.cast::<IInvokeProvider>().unwrap().Invoke() }.unwrap();
+            surface.ui_thread().dispatch_pending_calls();
+            assert_eq!(reply.try_recv().unwrap(), expected);
+            assert!(recovery_accessibility(&surface, ROOT_ID).is_none());
+        }
+    }
+
+    #[test]
+    fn overwrite_keyboard_enters_cancel_until_the_user_selects_overwrite() {
+        use crate::{input::KeyEvent, system::key};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
+
+        let surface = Surface::new(Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        let path = r"C:\Synthetic files\a.md";
+        let key_down = |vk| {
+            assert!(key(
+                &surface,
+                &KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                },
+            ));
+        };
+
+        let mut cancelled = show_overwrite_for_access_test(&surface, path);
+        key_down(VK_RETURN.0);
+        surface.ui_thread().dispatch_pending_calls();
+        assert_eq!(
+            cancelled.try_recv().unwrap(),
+            RecoveredDraftChoice::Continue
+        );
+        assert!(recovery_accessibility(&surface, ROOT_ID).is_none());
+
+        let mut confirmed = show_overwrite_for_access_test(&surface, path);
+        key_down(VK_TAB.0);
+        let dialog = recovery_accessibility(&surface, ROOT_ID).unwrap();
+        assert_eq!(
+            dialog.focus().and_then(|index| dialog.choice(index)),
+            Some(RecoveredDraftChoice::Overwrite)
+        );
+        assert!(confirmed.try_recv().is_err());
+        key_down(VK_RETURN.0);
+        surface.ui_thread().dispatch_pending_calls();
+        assert_eq!(
+            confirmed.try_recv().unwrap(),
+            RecoveredDraftChoice::Overwrite
+        );
     }
 
     #[test]

@@ -11,10 +11,13 @@ use nsh_base::{
     },
 };
 use nsh_core::{
-    ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, Op, PayloadValue,
-    ROOT_ID, Size, ViewKind,
+    ApproxTextEngine, Command, Core, EventKind, EventPayload, MountBatch, MountItem, NodeId, Op,
+    PayloadValue, ROOT_ID, Size, ViewKind,
     desktop::DesktopCommand,
-    element::{Environment, Root, RustCall, RustOp, ToJs, input, view},
+    element::{
+        Component, Environment, NoEvent, Root, RustCall, RustOp, Scope, ToJs, catch_error, input,
+        view,
+    },
     file_dialog::{FileRequest, OpenDialog, OpenDialogKind},
     geometry::px,
     keymap::{KeyMatch, Keymap, Keystroke},
@@ -23,6 +26,8 @@ use nsh_core::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
+    marker::PhantomData,
     rc::Rc,
     sync::{
         Arc,
@@ -47,6 +52,48 @@ struct Probe {
 #[component]
 fn SavePickerFixture() -> impl IntoElement {
     super::view_shell(&crate::workspace::StartupMode::RestoreAll)
+}
+
+const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
+
+struct GuardedEditorFixture<C>(PhantomData<C>);
+
+impl<C: Component<Props = ()>> Component for GuardedEditorFixture<C> {
+    type Props = ();
+    type Event = NoEvent;
+
+    fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+        view().size_full().child(catch_error(
+            || C::element(()),
+            |error, _| text(format!("{RETAINED_EDITOR_ERROR}{error}")),
+        ))
+    }
+}
+
+fn commit_editor_fixture(
+    core: &mut Core<ApproxTextEngine>,
+    inputs: &mut BTreeSet<NodeId>,
+) -> Option<MountBatch> {
+    core.run_component_tasks();
+    let batch = core.commit()?;
+    for item in &batch.items {
+        match item {
+            MountItem::Text { text, .. } => {
+                let visible = text.visible_text();
+                assert!(!visible.starts_with(RETAINED_EDITOR_ERROR), "{visible}");
+            }
+            // This is the mounted source editor's keyboard sink, not its
+            // surrounding paper, labels, or status bar.
+            MountItem::Input { id, config } if config.multiline && config.caret_hidden => {
+                inputs.insert(*id);
+            }
+            MountItem::Delete { id } => {
+                inputs.remove(id);
+            }
+            _ => {}
+        }
+    }
+    Some(batch)
 }
 
 #[component]
@@ -160,6 +207,10 @@ fn SettingsRoutingFixture() -> impl IntoElement {
 
 #[test]
 fn document_navigation_leaves_settings_without_mutating_retained_editors() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
     let mut core = Core::new(
         ApproxTextEngine,
         Size {
@@ -170,11 +221,34 @@ fn document_navigation_leaves_settings_without_mutating_retained_editors() {
     let mut environment = Environment::default();
     environment.os = Os::Windows;
     core.set_environment(environment);
-    core.mount_root(&Root::new::<SettingsRoutingFixture>(|| ()));
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<GuardedEditorFixture<SettingsRoutingFixture>>(
+        || (),
+    ));
+    let mut inputs = BTreeSet::new();
+    let mut bodies = std::collections::BTreeMap::new();
     for _ in 0..4 {
-        core.run_component_tasks();
-        core.commit();
+        if let Some(batch) = commit_editor_fixture(&mut core, &mut inputs) {
+            for item in batch.items {
+                if let MountItem::ViewProps { id, props } = item {
+                    if let Some(value) = props.accessibility.value.and_then(|value| value.text) {
+                        bodies.insert(id, value);
+                    } else {
+                        bodies.remove(&id);
+                    }
+                }
+            }
+        }
     }
+    let mounted_bodies: Vec<_> = inputs.iter().filter_map(|id| bodies.get(id)).collect();
+    assert_eq!(
+        mounted_bodies
+            .iter()
+            .filter(|body| body.as_ref() == "let n = 4;")
+            .count(),
+        1,
+        "the active Rust source editor must expose its text, got {mounted_bodies:?}"
+    );
 }
 
 thread_local! {
@@ -382,6 +456,10 @@ fn large_import_status_follows_the_active_document_in_wide_and_compact_groups() 
         desktop::{WindowMode, WindowPlacement, WindowState},
         geometry::{Bounds, point},
     };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
     for width in [880.0, 333.0] {
         let size = Size {
             width: px(width),
@@ -400,9 +478,17 @@ fn large_import_status_follows_the_active_document_in_wide_and_compact_groups() 
         environment.window_state = Some(window);
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(environment);
-        core.mount_root(&Root::new::<LargeImportStatusFixture>(|| ()));
-        core.run_component_tasks();
-        core.commit();
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<GuardedEditorFixture<LargeImportStatusFixture>>(|| ()));
+        let mut inputs = BTreeSet::new();
+        for _ in 0..4 {
+            commit_editor_fixture(&mut core, &mut inputs);
+        }
+        assert_eq!(
+            inputs.len(),
+            2,
+            "both source editors must mount at {width} DIP"
+        );
     }
 }
 
@@ -687,7 +773,9 @@ fn spotlight_search_keeps_result_domains_distinct_and_opens_the_actual_setting()
     let result = loop {
         let results = drain(&mut core);
         if let Some(result) = labelled(&results, unopened) {
-            assert!(results.values().any(|label| label.starts_with("扫描结束")));
+            assert!(labelled(&results, "1 项结果").is_some(), "{results:?}");
+            assert!(labelled(&results, "Tab / Shift+Tab 切换范围").is_some());
+            assert!(!results.values().any(|label| label.starts_with("扫描结束")));
             break result;
         }
         assert!(Instant::now() < deadline, "{results:?}");
@@ -799,6 +887,10 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
         desktop::{WindowMode, WindowPlacement, WindowState},
         geometry::{Bounds, point},
     };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
     for width in [1316.0, 333.0] {
         let size = Size::new(px(width), px(600.0));
         let bounds = Bounds {
@@ -814,16 +906,20 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
         environment.window_state = Some(window);
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(environment);
-        core.mount_root(&Root::new::<ZenReadingColumnFixture>(|| ()));
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<GuardedEditorFixture<ZenReadingColumnFixture>>(
+            || (),
+        ));
         let trigger = Cell::new(None);
         let escape = Cell::new(None);
         let column = Cell::new(None);
-        let pump = |core: &mut Core<ApproxTextEngine>, modes: &mut Vec<NodeId>| {
+        let pump = |core: &mut Core<ApproxTextEngine>,
+                    modes: &mut Vec<NodeId>,
+                    inputs: &mut BTreeSet<NodeId>| {
             let mut count = None;
             let mut hint = None;
             for _ in 0..4 {
-                core.run_component_tasks();
-                if let Some(batch) = core.commit() {
+                if let Some(batch) = commit_editor_fixture(core, inputs) {
                     for item in batch.items {
                         match item {
                             MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
@@ -848,8 +944,11 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
             (count, hint)
         };
         let mut modes = Vec::new();
-        let (count, _) = pump(&mut core, &mut modes);
+        let mut inputs = BTreeSet::new();
+        let (count, _) = pump(&mut core, &mut modes, &mut inputs);
         assert!(count.is_none());
+        assert_eq!(inputs.len(), 1, "the source editor must mount");
+        let input = *inputs.first().unwrap();
         let (trigger, escape, column) = (
             trigger.get().unwrap(),
             escape.get().unwrap(),
@@ -859,7 +958,12 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
         let normal = core.measure(modes[0]).unwrap();
         let before = core.measure(column).unwrap().frame.size.width.0;
         assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
-        let (count, _) = pump(&mut core, &mut modes);
+        let (count, _) = pump(&mut core, &mut modes, &mut inputs);
+        assert_eq!(
+            inputs,
+            BTreeSet::from([input]),
+            "Zen must retain the editor"
+        );
         assert_eq!(modes.len(), 1);
         let footer_mode = core.measure(modes[0]).unwrap();
         let count = core.measure(count.unwrap()).unwrap();
@@ -873,7 +977,7 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
         );
 
         assert!(core.component_event(escape, EventKind::Press, &EventPayload::None));
-        let (_, hint) = pump(&mut core, &mut modes);
+        let (_, hint) = pump(&mut core, &mut modes, &mut inputs);
         let hint = core.measure(hint.unwrap()).unwrap();
         let hint_center = hint.page.x.0 + hint.frame.size.width.0 / 2.0;
         assert!((hint_center - width / 2.0).abs() < 3.0);
@@ -887,7 +991,12 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
             assert!(reading.frame.size.width.0 > width - 24.0);
         }
         assert!(core.component_event(escape, EventKind::Press, &EventPayload::None));
-        pump(&mut core, &mut modes);
+        pump(&mut core, &mut modes, &mut inputs);
+        assert_eq!(
+            inputs,
+            BTreeSet::from([input]),
+            "exit must retain the editor"
+        );
         assert_eq!(modes.len(), 1);
         assert_eq!(core.measure(modes[0]).unwrap().page, normal.page);
         assert_eq!(core.measure(column).unwrap().frame.size.width.0, before);
@@ -2125,7 +2234,7 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
     let folder_open = lookup(&keys, "ctrl+shift+o");
     assert!(folder_open.consumed());
     assert_ne!(open_file, folder_open);
-    for removed in ["ctrl+p", "ctrl+shift+p", "f1"] {
+    for removed in ["ctrl+p", "ctrl+shift+p", "ctrl+h", "f1"] {
         assert!(!lookup(&keys, removed).consumed(), "{removed}");
     }
     key(&mut core, &keys, "ctrl+k");
@@ -2189,7 +2298,15 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
     };
     key(&mut core, &keys, "ctrl+w");
     let (keys, _) = drain(&mut core);
-    key(&mut core, &keys, "ctrl+h");
+    assert!(!lookup(&keys, "ctrl+h").consumed());
+    key(&mut core, &keys, "ctrl+f");
+    let (_, labels) = drain(&mut core);
+    let expand = labels
+        .iter()
+        .find_map(|(&id, name)| (name == "显示或收起替换").then_some(id))
+        .expect("the single find entry exposes the replacement toggle");
+    assert!(!labels.values().any(|label| label == "替换为"));
+    assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
     let (mut keys, labels) = drain(&mut core);
     for label in ["查找文字", "替换为"] {
         let field = labels

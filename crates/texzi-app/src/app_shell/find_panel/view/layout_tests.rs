@@ -32,7 +32,7 @@ fn SplitFindFixture() -> impl IntoElement {
     );
     doc.gate.source_mounted();
     assert_eq!(status_scope(&shell), None);
-    open(&shell, false);
+    shell.run("texzi.find.open");
     assert_eq!(
         status_scope(&shell).as_deref(),
         Some("查找范围：源码 · 普通文字 · 不区分大小写")

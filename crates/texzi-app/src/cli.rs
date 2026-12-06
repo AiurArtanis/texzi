@@ -34,7 +34,7 @@ search 和 files 省略路径时使用当前目录。可用 -- 结束选项后�
 支持的编码: utf-8、utf-16le、utf-16be、gbk、gb18030、windows-1252。行列从 1 起算，列按字素。
 inspect 与 eol 的完整模型上限为 256 MiB 和 200 万行。--stdout 只输出一个文件的转换后字节。
 open 启动同目录 texzi-app.exe，--wait 等待该窗口退出。右键菜单由当前用户显式安装或移除。
-文内替换和全部替换在 GUI 的 Ctrl+H 面板中操作。Markdown 排版、分屏和 Zen 使用 GUI。
+在 GUI 中按 Ctrl+F 打开查找，可在面板内展开文内替换。Markdown 排版、分屏和 Zen 使用 GUI。
 退出码: 0 成功，1 完整零命中或行尾不符，2 用法或正则语法错误，3 文件或编码错误，4 内部或子进程错误，5 预算截断。
 ";
 

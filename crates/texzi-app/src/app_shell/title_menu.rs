@@ -302,11 +302,17 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
                 toolbox.toggle_toolbox()
             })
         }))
-        .child(compact.then(|| {
-            item("文档大纲", None, false, true, move || {
-                outline.run(crate::native_menu::OUTLINE_COMMAND)
-            })
-        }))
+        .child(
+            (compact && shell.blocked(crate::native_menu::OUTLINE_COMMAND).is_none()).then(|| {
+                item(
+                    "切换组内大纲或缩略图",
+                    None,
+                    false,
+                    true,
+                    move || outline.run(crate::native_menu::OUTLINE_COMMAND),
+                )
+            }),
+        )
         .child(compact.then(|| {
             item("设置", None, false, true, move || {
                 settings.show_settings()

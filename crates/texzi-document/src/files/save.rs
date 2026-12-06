@@ -31,6 +31,50 @@ pub struct OriginalSaveAlias {
     previous: FileSource,
 }
 
+/// The ordinary destination shown in an explicit Save As overwrite confirmation.
+pub struct ExistingSaveTarget {
+    canonical: PathBuf,
+    previous: FileSource,
+}
+
+impl ExistingSaveTarget {
+    pub fn pin(path: &Path) -> io::Result<Option<Self>> {
+        let metadata = match path.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::other("只能覆盖普通文件。"));
+        }
+        let target = Self {
+            canonical: path.canonicalize()?,
+            previous: FileSource::open_for_writeback(path)?,
+        };
+        target.verify(path)?;
+        Ok(Some(target))
+    }
+
+    fn verify(&self, path: &Path) -> io::Result<()> {
+        if !path.symlink_metadata()?.file_type().is_file() || path.canonicalize()? != self.canonical
+        {
+            return Err(io::Error::other("保存目标已经改变，请重新选择并确认覆盖。"));
+        }
+        self.previous.verify_path(path)
+    }
+
+    pub fn write(&self, selected: &Path, bytes: &[u8]) -> io::Result<()> {
+        let commit = Commit::ReplacePinned {
+            previous: &self.previous,
+            canonical_target: Some(&self.canonical),
+        };
+        write_validated(&self.canonical, bytes, commit, |target| {
+            self.verify(selected)?;
+            self.verify(target)
+        })
+    }
+}
+
 impl OriginalSaveAlias {
     pub fn pin(original: &Path, selected: &Path) -> io::Result<Self> {
         let canonical = original.canonicalize()?;

@@ -21,6 +21,7 @@ pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_qu
 mod quiet_move;
 mod wiki;
 pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiIndex, WikiLink};
+mod reading_marks;
 mod slash;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
@@ -45,7 +46,7 @@ use nsh_core::prelude::*;
 #[cfg(all(test, windows))]
 pub(crate) use slash::tests::test_slash_action;
 pub(crate) use slash::verified_edits as slash_edits;
-pub(crate) use slash::{SlashItem, SlashKind, SlashMenu, SlashOutcome, SlashTarget};
+pub(crate) use slash::{SlashItem, SlashKind, SlashMenu, SlashOutcome, SlashTarget, SlashTrigger};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -67,6 +68,7 @@ pub struct RichOwner {
     pending_equation: Cell<Option<(u64, usize)>>,
     equation_prefix: Cell<Option<(u64, usize)>>,
     auto_cjk_spacing: Cell<bool>,
+    slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
     cell_history: RefCell<HashMap<texzi_document::StateToken, (usize, usize)>>,
@@ -227,6 +229,7 @@ impl RichOwner {
             pending_equation: Cell::new(None),
             equation_prefix: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
+            slash_trigger: Cell::new(SlashTrigger::default()),
             native,
             projection: RefCell::new(p),
             cell_history: Default::default(),
@@ -335,8 +338,8 @@ impl RichOwner {
             self.projection.borrow_mut().generated_spaces =
                 self.native.generated_heading_spaces(current.revision);
         }
-        self.revision.set(current.revision);
         self.epoch.set(current.view_epoch);
+        self.revision.set(current.revision);
         self.status.set(String::new());
         true
     }
@@ -440,6 +443,24 @@ impl RichOwner {
         self.epoch.set(selected.view_epoch);
         Ok(())
     }
+    fn publish_edit(
+        &self,
+        session: &EditorSession,
+        snapshot: &ExternalSnapshot,
+        projection: Projection,
+        next: EditorState,
+        applied: &[Transaction],
+    ) {
+        self.epoch.set(snapshot.view_epoch);
+        *self.projection.borrow_mut() = projection;
+        // Reactive commands read both the projection and the session's current document.
+        batch(|| {
+            self.revision.set(snapshot.revision);
+            session.commit(next, applied);
+            self.native.notify();
+        });
+    }
+
     fn dispatch(&self, session: &EditorSession, mut tr: Transaction) -> Result<(), String> {
         let mut current = self.native.snapshot()?;
         if current.revision != self.revision.get_untracked()
@@ -633,12 +654,14 @@ impl RichOwner {
                 Ok(update) => update,
                 Err(error) => {
                     if let Some((typed_state, typed_applied, typed_projection)) = typed_fallback {
-                        self.epoch.set(current.view_epoch);
                         drop(p);
-                        *self.projection.borrow_mut() = typed_projection;
-                        self.revision.set(current.revision);
-                        session.commit(typed_state, &typed_applied);
-                        self.native.notify();
+                        self.publish_edit(
+                            session,
+                            &current,
+                            typed_projection,
+                            typed_state,
+                            &typed_applied,
+                        );
                         return Err(format!("已保留文字输入；自动格式未执行：{error}"));
                     }
                     return Err(error);
@@ -655,27 +678,30 @@ impl RichOwner {
             self.record_literal_notes(&projected.literal_footnotes);
             self.native
                 .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
-            self.epoch.set(update.snapshot.view_epoch);
             drop(p);
-            *self.projection.borrow_mut() = projected;
-            self.revision.set(update.snapshot.revision);
-            self.native.notify();
+            self.publish_edit(session, &update.snapshot, projected, next, &applied);
         } else if !selection_matches(&p, &next, &current.selections) {
             let selection = next.selection();
             let ranges = source_selection(&p, selection, |pos| {
                 selection_source_point(&p, pos, selection.empty())
             })
             .ok_or("选区暂不能保真映射，已保留原选区")?;
-            let selected = self
-                .native
-                .select(current.revision, current.view_epoch, ranges)?;
-            self.epoch.set(selected.view_epoch);
+            drop(p);
+            batch(|| -> Result<(), String> {
+                let selected = self
+                    .native
+                    .select(current.revision, current.view_epoch, ranges)?;
+                self.epoch.set(selected.view_epoch);
+                session.commit(next, &applied);
+                Ok(())
+            })?;
         } else {
             // A rich boundary can change without moving the mapped source
             // selection. Publish the visible selection after the session commit.
             refresh_mapped_cursor = old.selection() != next.selection();
+            drop(p);
+            session.commit(next, &applied);
         }
-        session.commit(next, &applied);
         if let Some(start) = prefix {
             self.equation_prefix
                 .set(Some((self.revision.get_untracked(), start)));
@@ -753,7 +779,7 @@ impl RichOwner {
                     let new = EditorState::create(config).map_err(|e| e.to_string())?;
                     Ok((p, new))
                 }) {
-                    Ok((p, new)) => {
+                    Ok((p, new)) => batch(|| {
                         self.epoch.set(u.snapshot.view_epoch);
                         *self.projection.borrow_mut() = p;
                         self.revision.set(u.snapshot.revision);
@@ -777,7 +803,7 @@ impl RichOwner {
                                 "撤销/重做已完成；无法恢复视图位置，请在纯文本视图继续编辑：{error}"
                             )),
                         }
-                    }
+                    }),
                     Err(e) => {
                         self.status.set(e.clone());
                         log::error!("rich refresh after history: {e}");
@@ -1068,9 +1094,18 @@ struct ImplicitTableRoundtrip {
     rich_cell: usize,
 }
 
+/// A panel can restore a selection only in the view and revision that supplied it.
+/// Source bytes alone do not distinguish a text caret, a block or a cell rectangle.
+pub(crate) struct FocusSelection {
+    revision: u64,
+    source: ExternalSelections,
+    rich: Option<(u64, Selection)>,
+}
+
 pub struct ModeGate {
     wiki_images: RefCell<Arc<crate::rich_projection::wiki_images::Scope>>,
     auto_cjk_spacing: Cell<bool>,
+    slash_trigger: Cell<SlashTrigger>,
     pdf_document_path: Cell<Option<Signal<Option<std::path::PathBuf>>>>,
     source: Rc<NativeView>,
     rich: Rc<NativeView>,
@@ -1137,6 +1172,7 @@ impl ModeGate {
             wiki_images: RefCell::default(),
             pdf_document_path: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
+            slash_trigger: Cell::new(SlashTrigger::default()),
             source,
             rich,
             active: RefCell::new(None),
@@ -1227,6 +1263,82 @@ impl ModeGate {
             &self.rich
         } else {
             &self.source
+        }
+    }
+    pub(crate) fn capture_focus_selection(&self) -> Option<FocusSelection> {
+        if self.busy() {
+            return None;
+        }
+        let current = self.selection_view().snapshot().ok()?;
+        let rich = if self.rich_mode.get() {
+            let active = self.active.borrow();
+            let owner = active.as_ref()?;
+            let state = owner.session.state();
+            if current.revision != owner.revision.get_untracked()
+                || current.view_epoch != owner.epoch.get()
+                || !selection_matches(&owner.projection.borrow(), &state, &current.selections)
+            {
+                return None;
+            }
+            Some((owner.id, state.selection().clone()))
+        } else {
+            None
+        };
+        Some(FocusSelection {
+            revision: current.revision,
+            source: current.selections,
+            rich,
+        })
+    }
+    pub(crate) fn restore_focus_selection(&self, saved: FocusSelection) {
+        if self.busy() || self.rich_mode.get() != saved.rich.is_some() {
+            return;
+        }
+        let view = self.selection_view();
+        let Ok(current) = view.snapshot() else { return };
+        if current.revision != saved.revision {
+            return;
+        }
+        let Some((id, selection)) = saved.rich else {
+            let _ = view.select(current.revision, current.view_epoch, saved.source);
+            return;
+        };
+        let Some(owner) = self.active.borrow().clone() else {
+            return;
+        };
+        let state = owner.session.state();
+        if owner.id != id
+            || current.revision != owner.revision.get_untracked()
+            || current.view_epoch != owner.epoch.get()
+            || !state.doc().ptr_eq(selection.resolved_head().doc())
+            || !selection_matches(&owner.projection.borrow(), &state, &current.selections)
+        {
+            return;
+        }
+        if state.selection() == &selection && current.selections == saved.source {
+            return;
+        }
+        // A passive focus return cannot publish text or run an input conversion.
+        let mut tr = state.tr();
+        tr.set_selection(selection.clone());
+        let Ok((next, applied)) = state.apply_transaction(tr) else {
+            return;
+        };
+        if applied.iter().any(|tr| tr.doc_changed())
+            || next.selection() != &selection
+            || !selection_matches(&owner.projection.borrow(), &next, &saved.source)
+        {
+            return;
+        }
+        let same_source = current.selections == saved.source;
+        let Ok(selected) = view.select(current.revision, current.view_epoch, saved.source) else {
+            return;
+        };
+        owner.epoch.set(selected.view_epoch);
+        owner.session.commit(next, &applied);
+        owner.update_slash(&owner.session, &applied);
+        if same_source {
+            view.notify_cursor_selection();
         }
     }
     pub(crate) fn recovery_selection(&self) -> Option<ExternalSelections> {
@@ -1445,6 +1557,7 @@ impl ModeGate {
         let next = prepare()?;
         next.pdf_document_path.set(self.pdf_document_path.get());
         next.auto_cjk_spacing.set(self.auto_cjk_spacing.get());
+        next.slash_trigger.set(self.slash_trigger.get());
         let origin = self.source.snapshot()?;
         let state = next.session.state();
         let destination = {

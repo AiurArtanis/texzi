@@ -246,7 +246,7 @@ impl Rv {
         }
     }
 
-    fn request_block_menu(&self, id: u64, page: Option<Point<Points>>) {
+    pub(super) fn request_block_menu(&self, id: u64, page: Option<Point<Points>>) {
         if !self.editable() || self.session.composing() {
             return;
         }

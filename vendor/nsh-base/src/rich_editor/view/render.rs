@@ -311,6 +311,7 @@ fn content(rv: Rv) -> impl IntoElement {
     // to shrink an overestimated height and discover offscreen blocks
     // without progressively enlarging the editor.
     .child(document_flow(rv.clone()))
+    .child(super::gutter::layer(rv.clone()))
     .child(table::controls(rv.clone()))
     .child(table::drop_line(rv.clone()))
     .child(gap_cursor(rv.clone()))
@@ -338,7 +339,9 @@ fn document_flow(rv: Rv) -> AnyElement {
         rows: Vec<AnyElement>,
     ) -> AnyElement {
         let extent = rv.clone();
+        let props = rv.props;
         root.flex_shrink_0()
+            .pl(move || super::gutter::width(props))
             .on_layout(move |bounds: &Bounds<Points>| {
                 extent.set_inset(DOC, bounds.origin);
                 if extent.document_size.get_untracked() != bounds.size {
@@ -897,6 +900,8 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         && is_desktop()
         && !terminal
         && super::block_handles::kind(&first.node).is_some()
+        && !(rv.props.markdown_table_layout.get_untracked()
+            && table_role(first.node.ty()) == Some(TableRole::Table))
         && rv.offers_block_handle(id)
     {
         let hovered = rv.block_hover;
@@ -932,6 +937,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
         wrapper
     };
     let wrapper = if rv.props.outline_folding.get_untracked()
+        && !rv.props.leading_block_gutter.get_untracked()
         && matches!(first.node.ty().name(), "heading" | "listItem" | "taskItem")
     {
         let info = rv.clone();
@@ -1678,8 +1684,12 @@ fn inline_of(
 
 /// A textblock's text, its lines and frame reported to the geometry
 /// (`owner`: the box its frame is in).
-fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoElement {
-    let id = item.get_untracked().id;
+fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
+    let block = item.get_untracked();
+    let id = block.id;
+    let code_scroller = rv.props.code_block_horizontal_scroll.get_untracked()
+        && !crate::terminal::is_terminal()
+        && block.node.ty().name() == "codeBlock";
     let inline_rv = rv.clone();
     let content = computed(move || {
         inline_rv.deco_rev.get();
@@ -1717,7 +1727,7 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
         let it = item.get();
         placeholder_text(&ph_rv, &it)
     });
-    let (frame_rv, lines_rv, spans_rv, sel_rv) = (rv.clone(), rv.clone(), rv.clone(), rv);
+    let (lines_rv, spans_rv, sel_rv) = (rv.clone(), rv.clone(), rv.clone());
     // The text's box: its selection boxes, then the text over them.
     let text = text("")
         // The engine's layout: its lines without the placeholders of
@@ -1744,9 +1754,8 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
             }
             list
         }));
-    view()
+    let body = view()
         .relative()
-        .on_layout(move |b: &Bounds<Points>| frame_rv.set_text_frame(id, owner, *b))
         .child(selection_rects(sel_rv.clone(), id))
         .child(text)
         .child(dynamic(move || {
@@ -1782,7 +1791,13 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
                 );
             }
             strokes
-        }))
+        }));
+    if code_scroller {
+        super::code_scroll::render(rv, id, owner, body).into_element()
+    } else {
+        body.on_layout(move |bounds: &Bounds<Points>| rv.set_text_frame(id, owner, *bounds))
+            .into_element()
+    }
 }
 
 /// The placeholder of an empty textblock that shows one (Tiptap's
@@ -2353,6 +2368,11 @@ fn caret(rv: Rv) -> impl IntoElement {
             return None;
         }
         let b = rv.caret_glyph_rect()?;
+        if super::code_scroll::selection_viewport(&rv)
+            .is_some_and(|clip| b.origin.x < clip.left() || b.origin.x > clip.right())
+        {
+            return None;
+        }
         if let Some(table) =
             crate::rich_editor::tables::find_table(rv.st.borrow().selection().resolved_head())
             && let Some(visible) = rv.session.table_viewport(table.pos)
@@ -2406,8 +2426,14 @@ fn sink(rv: Rv) -> impl IntoElement {
                 false => (caret.size.height - px(SINK_HEIGHT)).max(px(0.0)),
             };
             let y = caret.origin.y + bottom - rv.scroll_y.get();
+            let x = super::code_scroll::selection_viewport(&rv).map_or(caret.origin.x, |clip| {
+                caret
+                    .origin
+                    .x
+                    .clamp(clip.left(), (clip.right() - px(1.0)).max(clip.left()))
+            });
             Point::new(
-                caret.origin.x.min(size.width - px(1.0)).max(px(0.0)),
+                x.min(size.width - px(1.0)).max(px(0.0)),
                 y.min(size.height - px(1.0)).max(px(0.0)),
             )
         })
@@ -2579,7 +2605,7 @@ impl Rv {
     }
 
     /// Textblock `id`'s text frame, in box `owner`.
-    fn set_text_frame(&self, id: u64, owner: u64, frame: Bounds<Points>) {
+    pub(super) fn set_text_frame(&self, id: u64, owner: u64, frame: Bounds<Points>) {
         let mut geo = self.geo.borrow_mut();
         let Some(text) = geo.texts.get_mut(&id) else {
             return;

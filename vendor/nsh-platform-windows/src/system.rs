@@ -922,6 +922,7 @@ pub enum RecoveredDraftChoice {
     SaveAs,
     KeepDrafts,
     Recycle,
+    Overwrite,
 }
 
 /// Optional information shown above and below the recovery explanation.
@@ -970,6 +971,9 @@ impl RecoveredDraftRequest {
                 }
                 ("discard", DialogButtonStyle::Destructive) => Some(RecoveredDraftChoice::Discard),
                 ("recycle", DialogButtonStyle::Destructive) => Some(RecoveredDraftChoice::Recycle),
+                ("overwrite", DialogButtonStyle::Destructive) => {
+                    Some(RecoveredDraftChoice::Overwrite)
+                }
                 ("save-as", DialogButtonStyle::Default) => Some(RecoveredDraftChoice::SaveAs),
                 ("keep-drafts", DialogButtonStyle::Default) => {
                     Some(RecoveredDraftChoice::KeepDrafts)
@@ -982,8 +986,10 @@ impl RecoveredDraftRequest {
             .iter()
             .position(|a| *a == RecoveredDraftChoice::Continue)?;
         let recycle = actions.contains(&RecoveredDraftChoice::Recycle);
-        if (!recycle && !actions.contains(&RecoveredDraftChoice::Discard))
-            || (recycle && (actions.len() != 2 || resume_save_as))
+        let overwrite = actions.contains(&RecoveredDraftChoice::Overwrite);
+        let confirmation = recycle || overwrite;
+        if (!confirmation && !actions.contains(&RecoveredDraftChoice::Discard))
+            || (confirmation && (actions.len() != 2 || resume_save_as))
         {
             return None;
         }
@@ -1001,7 +1007,9 @@ impl RecoveredDraftRequest {
         let mut actions_and_buttons: Vec<_> = actions.into_iter().zip(buttons).collect();
         actions_and_buttons.sort_by_key(|(action, _)| match action {
             RecoveredDraftChoice::Continue => 0,
-            RecoveredDraftChoice::Discard | RecoveredDraftChoice::Recycle => 1,
+            RecoveredDraftChoice::Discard
+            | RecoveredDraftChoice::Recycle
+            | RecoveredDraftChoice::Overwrite => 1,
             RecoveredDraftChoice::SaveAs | RecoveredDraftChoice::KeepDrafts => 2,
         });
         let (actions, buttons) = actions_and_buttons.into_iter().unzip();
@@ -1013,7 +1021,7 @@ impl RecoveredDraftRequest {
                 title: options.title.map(|text| text.to_string()),
                 message: options.description.map(|text| text.to_string()),
                 buttons,
-                cancelable: recycle && options.close_on_backdrop_press.unwrap_or_default(),
+                cancelable: confirmation && options.close_on_backdrop_press.unwrap_or_default(),
                 sheet: false,
                 input: None,
             },
@@ -1037,6 +1045,15 @@ impl RecoveredDraftRequest {
         }
         request.details.document = Some(name);
         request.workspace_path = Some(directory);
+        Some(request)
+    }
+
+    fn file_overwrite(options: AlertDialogOptions, path: String) -> Option<Self> {
+        let mut request = Self::new(options, false)?;
+        if !request.actions.contains(&RecoveredDraftChoice::Overwrite) {
+            return None;
+        }
+        request.details.document = Some(path);
         Some(request)
     }
 }
@@ -1066,7 +1083,14 @@ pub fn show_recovered_draft_dialog_with_details(
     details: RecoveredDraftDetails,
 ) -> impl Future<Output = Result<Option<RecoveredDraftChoice>, String>> + use<> {
     let request = RecoveredDraftRequest::new(options, resume_save_as)
-        .filter(|request| !request.actions.contains(&RecoveredDraftChoice::Recycle))
+        .filter(|request| {
+            !request.actions.iter().any(|action| {
+                matches!(
+                    action,
+                    RecoveredDraftChoice::Recycle | RecoveredDraftChoice::Overwrite
+                )
+            })
+        })
         .map(|mut request| {
             request.details = RecoveredDraftDetails {
                 badge: details.badge.filter(|text| !text.trim().is_empty()),
@@ -1090,6 +1114,17 @@ pub fn show_workspace_recycle_confirmation(
     let request = RecoveredDraftRequest::workspace_recycle(options, name, directory);
     let answer = show_recovered_request(host, request);
     async move { Ok(answer.await? == Some(RecoveredDraftChoice::Recycle)) }
+}
+
+/// Shows a window-bound confirmation with the current file path and Cancel focused.
+pub fn show_file_overwrite_confirmation(
+    host: &ElementRef,
+    options: AlertDialogOptions,
+    path: String,
+) -> impl Future<Output = Result<bool, String>> + use<> {
+    let request = RecoveredDraftRequest::file_overwrite(options, path);
+    let answer = show_recovered_request(host, request);
+    async move { Ok(answer.await? == Some(RecoveredDraftChoice::Overwrite)) }
 }
 
 fn show_recovered_request(
@@ -3780,6 +3815,29 @@ pub(crate) fn show_recycle_for_access_test(
     reply
 }
 
+#[cfg(test)]
+pub(crate) fn show_overwrite_for_access_test(
+    surface: &Rc<Surface>,
+    path: &str,
+) -> oneshot::Receiver<RecoveredDraftChoice> {
+    let options = nsh_base::alert_dialog()
+        .title("覆盖已有文件？")
+        .description("保存将替换此文件的内容。")
+        .cancel("continue", "取消覆盖")
+        .destructive("overwrite", "覆盖文件")
+        .close_on_backdrop_press(true);
+    let request = RecoveredDraftRequest::file_overwrite(options, path.to_owned()).unwrap();
+    let (sender, reply) = oneshot::channel();
+    show_dialog_item(
+        surface,
+        ROOT_ID,
+        &request.dialog,
+        Some((&request, sender, false)),
+    )
+    .expect("file overwrite dialog");
+    reply
+}
+
 /// An ephemeral view of the active card, backed by its actual drawing,
 /// focus and button handlers. UIA retains IDs and resolves this afresh.
 pub(crate) struct RecoveryAccessibility(Rc<DialogItem>);
@@ -3795,6 +3853,13 @@ impl RecoveryAccessibility {
 
     pub(crate) fn is_workspace_recycle(&self) -> bool {
         self.0.is_workspace_recycle()
+    }
+
+    pub(crate) fn is_file_overwrite(&self) -> bool {
+        matches!(
+            &self.0.reply,
+            DialogReply::Recovered { actions, .. } if actions.contains(&RecoveredDraftChoice::Overwrite)
+        )
     }
 
     pub(crate) fn choice(&self, index: usize) -> Option<RecoveredDraftChoice> {
