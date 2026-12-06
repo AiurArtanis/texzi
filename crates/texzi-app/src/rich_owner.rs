@@ -338,8 +338,8 @@ impl RichOwner {
             self.projection.borrow_mut().generated_spaces =
                 self.native.generated_heading_spaces(current.revision);
         }
-        self.revision.set(current.revision);
         self.epoch.set(current.view_epoch);
+        self.revision.set(current.revision);
         self.status.set(String::new());
         true
     }
@@ -779,7 +779,7 @@ impl RichOwner {
                     let new = EditorState::create(config).map_err(|e| e.to_string())?;
                     Ok((p, new))
                 }) {
-                    Ok((p, new)) => {
+                    Ok((p, new)) => batch(|| {
                         self.epoch.set(u.snapshot.view_epoch);
                         *self.projection.borrow_mut() = p;
                         self.revision.set(u.snapshot.revision);
@@ -803,7 +803,7 @@ impl RichOwner {
                                 "撤销/重做已完成；无法恢复视图位置，请在纯文本视图继续编辑：{error}"
                             )),
                         }
-                    }
+                    }),
                     Err(e) => {
                         self.status.set(e.clone());
                         log::error!("rich refresh after history: {e}");
