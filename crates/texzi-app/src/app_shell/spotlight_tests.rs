@@ -1,4 +1,6 @@
 //! The rendered workbench's real Command keymap and controlled query.
+mod rich_origin;
+
 use super::{QuickScope, SPOTLIGHT_LABEL, Shell, render_shell};
 use crate::editor_owner::NativeView;
 use nsh_core::{

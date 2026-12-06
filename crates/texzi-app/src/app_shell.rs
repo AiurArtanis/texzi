@@ -49,10 +49,15 @@ use crate::editor_owner::SaveError;
 use crate::native_menu::{MenuGroup, SHELL_SHORTCUTS};
 use crate::settings;
 use crate::workspace::{StartupLaunchRequest, StartupMode, resolve_workspace_root};
-use crate::{editor_owner::NativeView, rich_owner::ModeGate};
+use crate::{
+    editor_owner::NativeView,
+    rich_owner::{FocusSelection, ModeGate},
+};
 use large_file::{LARGE_BYTES, LargeFile};
+#[cfg(test)]
+use nsh_base::editor::ExternalSelections;
 use nsh_base::{
-    editor::{Editor, EditorApi, EditorCommand, ExternalDocument, ExternalSelections},
+    editor::{Editor, EditorApi, EditorCommand, ExternalDocument},
     rich_editor::view::RichEditorApi,
 };
 use nsh_core::{
@@ -110,7 +115,7 @@ struct QuickFocusOrigin {
     document: Weak<Document>,
     second: bool,
     rich: bool,
-    selection: Option<(u64, ExternalSelections)>,
+    selection: Option<FocusSelection>,
 }
 
 struct TrackedFileLocation {
@@ -3253,14 +3258,9 @@ impl Shell {
                     .is_some_and(|before| Rc::ptr_eq(&before, doc))
             }) {
                 if doc.displayed_rich() == origin.rich
-                    && let Some((revision, selection)) = origin.selection
-                    && let Ok(snapshot) = doc.gate.selection_view().snapshot()
-                    && snapshot.revision == revision
+                    && let Some(selection) = origin.selection
                 {
-                    let _ =
-                        doc.gate
-                            .selection_view()
-                            .select(revision, snapshot.view_epoch, selection);
+                    doc.gate.restore_focus_selection(selection);
                 }
                 self.focus_group(if origin.second { 2 } else { 1 });
                 return;
@@ -3322,19 +3322,13 @@ impl Shell {
             }
             return;
         }
-        self.quick_focus_origin.replace(self.current().map(|doc| {
-            QuickFocusOrigin {
+        self.quick_focus_origin
+            .replace(self.current().map(|doc| QuickFocusOrigin {
                 document: Rc::downgrade(&doc),
                 second: self.second_active.get(),
                 rich: doc.displayed_rich(),
-                selection: doc
-                    .gate
-                    .selection_view()
-                    .snapshot()
-                    .ok()
-                    .map(|snapshot| (snapshot.revision, snapshot.selections)),
-            }
-        }));
+                selection: doc.gate.capture_focus_selection(),
+            }));
         self.quick_generation
             .set(self.quick_generation.get().wrapping_add(1));
         self.palette_query.set(String::new());

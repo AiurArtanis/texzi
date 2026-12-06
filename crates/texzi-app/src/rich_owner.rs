@@ -1071,6 +1071,14 @@ struct ImplicitTableRoundtrip {
     rich_cell: usize,
 }
 
+/// A panel can restore a selection only in the view and revision that supplied it.
+/// Source bytes alone do not distinguish a text caret, a block or a cell rectangle.
+pub(crate) struct FocusSelection {
+    revision: u64,
+    source: ExternalSelections,
+    rich: Option<(u64, Selection)>,
+}
+
 pub struct ModeGate {
     wiki_images: RefCell<Arc<crate::rich_projection::wiki_images::Scope>>,
     auto_cjk_spacing: Cell<bool>,
@@ -1232,6 +1240,82 @@ impl ModeGate {
             &self.rich
         } else {
             &self.source
+        }
+    }
+    pub(crate) fn capture_focus_selection(&self) -> Option<FocusSelection> {
+        if self.busy() {
+            return None;
+        }
+        let current = self.selection_view().snapshot().ok()?;
+        let rich = if self.rich_mode.get() {
+            let active = self.active.borrow();
+            let owner = active.as_ref()?;
+            let state = owner.session.state();
+            if current.revision != owner.revision.get_untracked()
+                || current.view_epoch != owner.epoch.get()
+                || !selection_matches(&owner.projection.borrow(), &state, &current.selections)
+            {
+                return None;
+            }
+            Some((owner.id, state.selection().clone()))
+        } else {
+            None
+        };
+        Some(FocusSelection {
+            revision: current.revision,
+            source: current.selections,
+            rich,
+        })
+    }
+    pub(crate) fn restore_focus_selection(&self, saved: FocusSelection) {
+        if self.busy() || self.rich_mode.get() != saved.rich.is_some() {
+            return;
+        }
+        let view = self.selection_view();
+        let Ok(current) = view.snapshot() else { return };
+        if current.revision != saved.revision {
+            return;
+        }
+        let Some((id, selection)) = saved.rich else {
+            let _ = view.select(current.revision, current.view_epoch, saved.source);
+            return;
+        };
+        let Some(owner) = self.active.borrow().clone() else {
+            return;
+        };
+        let state = owner.session.state();
+        if owner.id != id
+            || current.revision != owner.revision.get_untracked()
+            || current.view_epoch != owner.epoch.get()
+            || !state.doc().ptr_eq(selection.resolved_head().doc())
+            || !selection_matches(&owner.projection.borrow(), &state, &current.selections)
+        {
+            return;
+        }
+        if state.selection() == &selection && current.selections == saved.source {
+            return;
+        }
+        // A passive focus return cannot publish text or run an input conversion.
+        let mut tr = state.tr();
+        tr.set_selection(selection.clone());
+        let Ok((next, applied)) = state.apply_transaction(tr) else {
+            return;
+        };
+        if applied.iter().any(|tr| tr.doc_changed())
+            || next.selection() != &selection
+            || !selection_matches(&owner.projection.borrow(), &next, &saved.source)
+        {
+            return;
+        }
+        let same_source = current.selections == saved.source;
+        let Ok(selected) = view.select(current.revision, current.view_epoch, saved.source) else {
+            return;
+        };
+        owner.epoch.set(selected.view_epoch);
+        owner.session.commit(next, &applied);
+        owner.update_slash(&owner.session, &applied);
+        if same_source {
+            view.notify_cursor_selection();
         }
     }
     pub(crate) fn recovery_selection(&self) -> Option<ExternalSelections> {
