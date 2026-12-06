@@ -4149,7 +4149,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             marks.iter().map(|&(position, line)| RichEditorLineNumber {
                                                 position,
                                                 line,
-                                            }).collect()
+                                            }).collect::<Vec<_>>()
                                         })
                                     })
                                     .outline_folding(true)

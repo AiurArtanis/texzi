@@ -820,6 +820,8 @@ fn save_as_existing_target_checks_confirmation_and_disk_outcome() {
                 std::fs::read(&target).unwrap(),
                 b"\xef\xbb\xbf!before\r\nnext\n"
             );
+            let runtime = nsh_core::element::Runtime::default();
+            let _entered = runtime.enter();
             let reopened = NativeView::open_file(&target).unwrap();
             assert_eq!(
                 reopened.snapshot().unwrap().rope.to_string(),

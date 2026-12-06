@@ -1,5 +1,9 @@
 use super::*;
-use nsh_core::{ApproxTextEngine, Core, JsEvent, MountItem, element::Root, platform::Os};
+use nsh_core::{
+    ApproxTextEngine, Core, MountItem,
+    element::{JsEvent, Root},
+    platform::Os,
+};
 
 thread_local! {
     static FIXTURE: Cell<(bool, u32)> = const { Cell::new((true, 720)) };

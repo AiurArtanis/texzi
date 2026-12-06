@@ -113,12 +113,19 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 .min_w(px(0.0))
                 .gap(px(6.0))
                 .child(
-                    action("显示或收起替换")
+                    center_action(view())
+                        .role(AccessibilityRole::Button)
+                        .label("显示或收起替换")
+                        .focusable(true)
                         .accessibility_state(move || AccessibilityState {
                             expanded: Some(mode.get() == "replace"),
                             ..AccessibilityState::default()
                         })
+                        .w(px(22.0))
                         .h(px(22.0))
+                        .flex_shrink_0()
+                        .rounded(px(7.0))
+                        .app_class(CONTROL_STATES)
                         .child(text(glyph))
                         .on_press(move |_: &()| {
                             if expand.panel.get() == "replace" {

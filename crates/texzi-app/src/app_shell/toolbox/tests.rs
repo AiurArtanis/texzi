@@ -305,8 +305,8 @@ fn mounted_toolbar_applies_two_formats_to_the_same_right_group_selection_and_ope
         (RIGHT.replacen("Only", "**Only**", 1), 1),
         (RIGHT.to_owned(), 0),
     ] {
-        let right = right.clone();
-        run(&mut core, move || right.gate.shell_history(true).unwrap());
+        let editing = right.clone();
+        run(&mut core, move || editing.gate.shell_history(true).unwrap());
         let state = right.gate.session().state();
         assert_eq!(state.doc().child(0).child(0).marks().len(), active_marks);
         assert_eq!(bytes(&right), expected.as_bytes());
@@ -318,11 +318,11 @@ fn mounted_toolbar_applies_two_formats_to_the_same_right_group_selection_and_ope
         let link = right_button(&core, &labels, "插入或编辑链接");
         assert!(core.component_event(link, EventKind::Press, &EventPayload::None));
         let current = shell.clone();
-        let right = right.clone();
+        let editing = right.clone();
         run(&mut core, move || {
             assert!(current.second_active.get());
-            assert!(right.controls.resources.open.get());
-            right.controls.resources.cancel();
+            assert!(editing.controls.resources.open.get());
+            editing.controls.resources.cancel();
         });
         assert_eq!(bytes(&right), RIGHT.as_bytes());
     }
