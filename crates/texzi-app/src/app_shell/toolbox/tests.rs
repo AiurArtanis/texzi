@@ -644,6 +644,12 @@ fn restored_selection_keeps_mounted_format_buttons_enabled_for_two_semantic_pres
         settle(&mut core, &mut labels);
         assert_eq!(history(&doc), depth);
         assert_eq!(bytes(&doc), expected(spelling));
+        let restored = format_context(&mut core, &shell, &doc);
+        assert_eq!(restored.same_tree, Some(true), "{restored:?}");
+        for (label, command) in [("粗体", BOLD_COMMAND), ("斜体", ITALIC_COMMAND)] {
+            assert_eq!(restored.direct[command], Ok(()), "{restored:?}");
+            assert!(!labels.button_state(labels.one(label)).disabled, "{label}");
+        }
         save_toolbar_file(
             &mut core,
             &mut labels,
@@ -764,7 +770,13 @@ fn delayed_toolbar_press_rejects_external_revision_and_group_switch() {
         );
         assert_eq!(history(&left), (0, 0));
         assert_eq!(history(&right), (usize::from(external_revision), 0));
-        assert_eq!(bytes(&left), RESTORED_NEIGHBOR.as_bytes());
+        assert_eq!(
+            bytes(&left),
+            RESTORED_NEIGHBOR
+                .strip_prefix('\u{feff}')
+                .unwrap()
+                .as_bytes()
+        );
         assert_eq!(bytes(&right), expected_right.as_bytes());
         assert_eq!(
             fs::read(&neighbor_file).unwrap(),
@@ -795,7 +807,10 @@ fn delayed_toolbar_press_rejects_external_revision_and_group_switch() {
             )
         };
         assert_eq!((history(&left), history(&right)), new_depth);
-        assert_eq!(bytes(&left), left_after.as_bytes());
+        assert_eq!(
+            bytes(&left),
+            left_after.strip_prefix('\u{feff}').unwrap().as_bytes()
+        );
         assert_eq!(bytes(&right), right_after.as_bytes());
         assert_eq!(
             (
