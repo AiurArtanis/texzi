@@ -443,6 +443,24 @@ impl RichOwner {
         self.epoch.set(selected.view_epoch);
         Ok(())
     }
+    fn publish_edit(
+        &self,
+        session: &EditorSession,
+        snapshot: &ExternalSnapshot,
+        projection: Projection,
+        next: EditorState,
+        applied: &[Transaction],
+    ) {
+        self.epoch.set(snapshot.view_epoch);
+        *self.projection.borrow_mut() = projection;
+        // Reactive commands read both the projection and the session's current document.
+        batch(|| {
+            self.revision.set(snapshot.revision);
+            session.commit(next, applied);
+            self.native.notify();
+        });
+    }
+
     fn dispatch(&self, session: &EditorSession, mut tr: Transaction) -> Result<(), String> {
         let mut current = self.native.snapshot()?;
         if current.revision != self.revision.get_untracked()
@@ -636,12 +654,14 @@ impl RichOwner {
                 Ok(update) => update,
                 Err(error) => {
                     if let Some((typed_state, typed_applied, typed_projection)) = typed_fallback {
-                        self.epoch.set(current.view_epoch);
                         drop(p);
-                        *self.projection.borrow_mut() = typed_projection;
-                        self.revision.set(current.revision);
-                        session.commit(typed_state, &typed_applied);
-                        self.native.notify();
+                        self.publish_edit(
+                            session,
+                            &current,
+                            typed_projection,
+                            typed_state,
+                            &typed_applied,
+                        );
                         return Err(format!("已保留文字输入；自动格式未执行：{error}"));
                     }
                     return Err(error);
@@ -658,27 +678,30 @@ impl RichOwner {
             self.record_literal_notes(&projected.literal_footnotes);
             self.native
                 .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
-            self.epoch.set(update.snapshot.view_epoch);
             drop(p);
-            *self.projection.borrow_mut() = projected;
-            self.revision.set(update.snapshot.revision);
-            self.native.notify();
+            self.publish_edit(session, &update.snapshot, projected, next, &applied);
         } else if !selection_matches(&p, &next, &current.selections) {
             let selection = next.selection();
             let ranges = source_selection(&p, selection, |pos| {
                 selection_source_point(&p, pos, selection.empty())
             })
             .ok_or("选区暂不能保真映射，已保留原选区")?;
-            let selected = self
-                .native
-                .select(current.revision, current.view_epoch, ranges)?;
-            self.epoch.set(selected.view_epoch);
+            drop(p);
+            batch(|| -> Result<(), String> {
+                let selected = self
+                    .native
+                    .select(current.revision, current.view_epoch, ranges)?;
+                self.epoch.set(selected.view_epoch);
+                session.commit(next, &applied);
+                Ok(())
+            })?;
         } else {
             // A rich boundary can change without moving the mapped source
             // selection. Publish the visible selection after the session commit.
             refresh_mapped_cursor = old.selection() != next.selection();
+            drop(p);
+            session.commit(next, &applied);
         }
-        session.commit(next, &applied);
         if let Some(start) = prefix {
             self.equation_prefix
                 .set(Some((self.revision.get_untracked(), start)));
