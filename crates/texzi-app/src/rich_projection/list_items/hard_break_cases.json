@@ -1,0 +1,101 @@
+[
+  {
+    "id": "V053-list-break-md05-plus",
+    "source": "+ QA be|ta\n+ item\n\nQA-tail\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/bulletList/listItem/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "untouchedSuffix": "\n\nQA-tail\n",
+    "final": "+ QA be\\\n  ta\n+ item\n\nQA-tail\n"
+  },
+  {
+    "id": "V053-list-break-ordered-close",
+    "source": "07) A __kept__ &amp; be|ta\n08) item\n\nQA-tail\n",
+    "bom": true,
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/orderedList/listItem/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "untouchedSuffix": "\n\nQA-tail\n",
+    "final": "07) A __kept__ &amp; be\\\n    ta\n08) item\n\nQA-tail\n"
+  },
+  {
+    "id": "V053-list-break-nested",
+    "source": "- outer\n  * QA be|ta\n  * later\n- last\n\nQA-tail\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/bulletList/listItem/bulletList/listItem/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "untouchedSuffix": "\n\nQA-tail\n",
+    "final": "- outer\n  * QA be\\\n    ta\n  * later\n- last\n\nQA-tail\n"
+  },
+  {
+    "id": "V053-list-break-task",
+    "source": "- [X] A &amp; be|ta\n- [ ] other\n\nQA-tail\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/taskList/taskItem/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "untouchedSuffix": "\n\nQA-tail\n",
+    "final": "- [X] A &amp; be\\\n  ta\n- [ ] other\n\nQA-tail\n"
+  },
+  {
+    "id": "V053-list-break-continuation",
+    "source": "+ QA owned\n  second be|ta\n+ item\n\nQA-tail\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/bulletList/listItem/paragraph",
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "untouchedSuffix": "\n\nQA-tail\n",
+    "final": "+ QA owned\n  second be\\\n  ta\n+ item\n\nQA-tail\n"
+  },
+  {
+    "id": "V053-list-break-heading-guard",
+    "source": "+ QA be|# ordinary\n+ item\n\nQA-tail\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "statusContains": "不能保真",
+        "preserveEditorState": true
+      }
+    ],
+    "final": "+ QA be# ordinary\n+ item\n\nQA-tail\n"
+  },
+  {
+    "id": "Q95-source-list-break",
+    "source": "- Fi|rst 一\n- Second 二\n",
+    "sourceSHA256": "54D803D0566F06A7100B7C85E2C3CD990DFB6505DE0623EDBDC0D24DCAF1B107",
+    "sourceFile": "fixed-seeds/list.md",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "ownUndo": true,
+        "path": "doc/bulletList/listItem/paragraph"
+      }
+    ],
+    "requiresEdit": true,
+    "untouchedSuffix": "\n- Second 二\n",
+    "final": "- Fi\\\n  rst 一\n- Second 二\n"
+  }
+]
