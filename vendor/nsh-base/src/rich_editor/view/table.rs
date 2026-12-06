@@ -271,6 +271,11 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .border_color(move || theme().border)
 }
 
+fn markdown_body_stripe(grid_row: i16, has_header: bool) -> bool {
+    let first_body = 1 + i16::from(has_header);
+    grid_row > first_body && (grid_row - first_body) % 2 == 1
+}
+
 /// A cell's block: placed at its slots, its right and bottom borders the
 /// theme's, header cells on the theme's `muted`, and over its content
 /// while a cell selection holds it, the `selectedCell` part (the theme's
@@ -278,6 +283,7 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
 pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View {
     let first = item.get_untracked();
     let header = table_role(first.node.ty()) == Some(TableRole::HeaderCell);
+    let markdown = rv.props.markdown_table_layout;
     let min_width = rv
         .block_pos(first.parent)
         .and_then(|pos| rv.st.borrow().doc().node_at(pos))
@@ -291,6 +297,18 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         };
         let state = place_rv.st.borrow();
         placement(state.doc(), pos).unwrap_or((1, 2, 1, 2))
+    });
+    let header_rv = rv.clone();
+    let has_header = computed(move || {
+        header_rv.doc_rev.get();
+        let table = header_rv
+            .block_pos(first.parent)
+            .and_then(|pos| header_rv.st.borrow().doc().node_at(pos));
+        table
+            .as_ref()
+            .and_then(Node::first_child)
+            .and_then(Node::first_child)
+            .is_some_and(|cell| table_role(cell.ty()) == Some(TableRole::HeaderCell))
     });
     let selected_rv = rv.clone();
     let selected = move || {
@@ -330,9 +348,38 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
         .border_r(px(1.0))
         .border_b(px(1.0))
         .border_color(move || theme().border)
-        .when(header, |v| v.bg(move || theme().muted))
         .style_when(
-            move || !header && at.get().2 % 2 == 0 && tokens().color("paper-subtle").is_some(),
+            move || markdown.get(),
+            |style| {
+                style.text_center().bg(move || {
+                    let name = if header {
+                        "surface-recessed"
+                    } else if markdown_body_stripe(at.get().2, has_header.get()) {
+                        "paper-subtle"
+                    } else {
+                        "paper"
+                    };
+                    tokens().color(name).unwrap_or_else(|| {
+                        if header {
+                            theme().muted
+                        } else {
+                            theme().background
+                        }
+                    })
+                })
+            },
+        )
+        .style_when(
+            move || header && !markdown.get(),
+            |style| style.bg(move || theme().muted),
+        )
+        .style_when(
+            move || {
+                !markdown.get()
+                    && !header
+                    && at.get().2 % 2 == 0
+                    && tokens().color("paper-subtle").is_some()
+            },
             |style| style.bg(move || tokens().color("paper-subtle").unwrap_or(theme().background)),
         )
         .child(when(selected, move || {
@@ -454,7 +501,7 @@ fn table_controls(
         let it = item.get();
         let grips = grips.get();
         let (_, resizable, _) = options(&it.node);
-        let handles = resizable && is_desktop();
+        let handles = resizable && !rv.props.markdown_table_layout.get() && is_desktop();
         // Nothing to draw: its layout is not followed either.
         if !handles && grips.is_none() {
             return Vec::new();
@@ -827,7 +874,11 @@ impl Rv {
                     });
                 }
             }
-            if !t.resizable || !is_desktop() || !contains(&t.bounds, at) {
+            if self.props.markdown_table_layout.get_untracked()
+                || !t.resizable
+                || !is_desktop()
+                || !contains(&t.bounds, at)
+            {
                 continue;
             }
             let near = |edge: Points, v: Points| (edge - v).0.abs() <= HANDLE;
@@ -1305,6 +1356,18 @@ mod tests {
         assert_eq!(
             row_tracks(&t, Some((1, px(30.0)))),
             "minmax(40px,auto) minmax(30px,auto)"
+        );
+    }
+
+    #[test]
+    fn the_first_markdown_body_row_is_plain_with_or_without_a_header() {
+        assert_eq!(
+            [2, 3, 4].map(|row| markdown_body_stripe(row, true)),
+            [false, true, false]
+        );
+        assert_eq!(
+            [1, 2, 3].map(|row| markdown_body_stripe(row, false)),
+            [false, true, false]
         );
     }
 

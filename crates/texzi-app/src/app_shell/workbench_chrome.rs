@@ -4,6 +4,10 @@ use nsh_core::{ContextMenuEvent, overlay::Align};
 const SPLIT_DOWN_ICON: &str = "M3 5h18v14H3zM3 12h18";
 const SPLIT_RIGHT: &str = "texzi.group.splitRight";
 const SPLIT_DOWN: &str = "texzi.group.splitDown";
+pub(super) const OMNIBAR_HEIGHT: f32 = 32.0;
+pub(super) const OMNIBAR_ID: &str = "texzi.workbench.omnibar";
+pub(super) const OMNIBAR_SPLIT_ID: &str = "texzi.workbench.omnibar.split";
+pub(super) const SPLIT_CONTROL_WIDTH: f32 = 48.0;
 
 fn direction(down: bool) -> (&'static str, &'static str, &'static str) {
     if down {
@@ -13,7 +17,7 @@ fn direction(down: bool) -> (&'static str, &'static str, &'static str) {
     }
 }
 
-pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
+pub(super) fn split_control(shell: Rc<Shell>) -> View {
     let open = signal(false);
     let window = shell.window.clone();
     let was_focused = Cell::new(false);
@@ -124,10 +128,11 @@ pub(super) fn split_control(shell: Rc<Shell>) -> impl IntoElement {
             }))
         }));
     view()
+        .w(px(SPLIT_CONTROL_WIDTH))
+        .h(px(30.0))
         .flex_row()
         .flex_shrink_0()
         .items_center()
-        .mr(px(4.0))
         .child(primary)
         .child(menu)
 }

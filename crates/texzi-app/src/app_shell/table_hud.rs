@@ -1,7 +1,8 @@
 //! Active-cell feedback in the editor viewport. Common operations live in the
 //! left toolbox; the optional full table dialog is opened explicitly.
+use super::toolbox::current_cell;
 use super::*;
-use crate::table_controls::{self, active_table_cell};
+use crate::table_controls;
 use nsh_base::rich_editor::view::{RichEditorApi, TableAnchorGeometry};
 
 pub(super) struct TableHud {
@@ -38,6 +39,11 @@ impl TableHud {
     pub(super) fn layer(self: &Rc<Self>, focus: Rc<dyn Fn()>) -> View {
         let ring = self.clone();
         let dialog = self.clone();
+        let mounted = signal(false);
+        spawn(async move {
+            let _ = next_frame().await;
+            let _ = mounted.try_set(true);
+        });
         view()
             .absolute()
             .inset(px(0.0))
@@ -46,9 +52,9 @@ impl TableHud {
                 if !ring.current() {
                     return None;
                 }
-                // This signal covers caret changes as well as marked ranges.
-                let _ = ring.doc.gate.selection_view().has_selection();
-                let active = active_table_cell(&ring.doc.gate.session().state())?;
+                // The viewport slot may precede RichEditor's registration.
+                mounted.get();
+                let active = current_cell(&ring.doc)?;
                 let api = ring.doc.rich_reference.api::<RichEditorApi>()?;
                 let TableAnchorGeometry::Visible { cell, .. } =
                     api.table_anchor_geometry(active.anchor)

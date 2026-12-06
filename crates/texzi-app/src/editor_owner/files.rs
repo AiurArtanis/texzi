@@ -56,6 +56,7 @@ enum SaveTarget {
     Create,
     Replace,
     OriginalAlias(Arc<save::OriginalSaveAlias>),
+    ConfirmedOverwrite(Arc<save::ExistingSaveTarget>),
 }
 
 impl NativeView {
@@ -425,6 +426,16 @@ impl NativeView {
             .await
     }
 
+    pub(crate) async fn save_confirmed_overwrite(
+        &self,
+        path: PathBuf,
+        target: Arc<save::ExistingSaveTarget>,
+        use_utf8: bool,
+    ) -> Result<SaveCompletion, SaveError> {
+        self.save_file_to(path, SaveTarget::ConfirmedOverwrite(target), use_utf8)
+            .await
+    }
+
     async fn save_file_to(
         &self,
         path: PathBuf,
@@ -507,7 +518,7 @@ impl NativeView {
             let unchanged = original
                 .filter(|disk| disk.token == Some(snapshot.token) && format == files.format)
                 .map(|disk| disk.bytes.clone());
-            let expected = if replace {
+            let expected = if matches!(target, SaveTarget::Replace | SaveTarget::OriginalAlias(_)) {
                 Some(
                     original
                         .ok_or_else(|| SaveError::Other("缺少已打开文件的保存基准。".into()))?
@@ -550,6 +561,7 @@ impl NativeView {
                         .expect("original alias has a disk baseline"),
                     alias,
                 ),
+                SaveTarget::ConfirmedOverwrite(target) => target.write(&path, &bytes),
                 _ => save::write(&path, &bytes, original.as_deref()),
             };
             write.map_err(|error| {

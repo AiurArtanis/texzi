@@ -1,6 +1,5 @@
 use super::{
-    CONTROL_STATES, Document, STATUS_INSET, Shell, color, font_size, local_glass_surface,
-    secondary_foreground,
+    CONTROL_STATES, Document, Shell, color, font_size, local_glass_surface, secondary_foreground,
 };
 use crate::{
     rich_commands::FormRequest,
@@ -123,11 +122,15 @@ impl SlashPicker {
         )
     }
 
-    pub(super) fn layer(self: &Rc<Self>) -> impl IntoElement + use<> {
+    pub(super) fn layer(self: &Rc<Self>, paper: Signal<Size<Points>>) -> impl IntoElement + use<> {
         let picker = self.clone();
         dynamic(move || {
             let menu = Rc::new(picker.menu()?);
-            let width = (picker.shell.content_width() - 2.0 * STATUS_INSET).clamp(0.0, MAX_WIDTH);
+            let paper = paper.get();
+            let width = (paper.width.0 - 16.0).clamp(0.0, MAX_WIDTH);
+            let max_rows = ((paper.height.0 / 2.0 - 12.0) / ROW_HEIGHT)
+                .floor()
+                .clamp(1.0, MAX_ROWS);
             let rows = menu
                 .items
                 .iter()
@@ -172,7 +175,7 @@ impl SlashPicker {
                 .collect::<Vec<_>>();
             let list = scroll()
                 .min_h(px(0.0))
-                .max_h(px(ROW_HEIGHT * MAX_ROWS))
+                .max_h(px(ROW_HEIGHT * max_rows))
                 .role(AccessibilityRole::Listbox)
                 .label("Markdown 插入命令")
                 .children(rows);

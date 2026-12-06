@@ -1943,7 +1943,7 @@
     },
     {
       "id": "texzi.navigation.toggleOutline",
-      "name": "文档大纲",
+      "name": "切换组内大纲或缩略图",
       "category": "导航",
       "defaultKeys": [],
       "keywords": ["标题", "符号", "outline"]
@@ -2614,7 +2614,11 @@
         "Ctrl+F"
       ],
       "context": "editorFocus && !imeComposing",
-      "behavior": "源码搜索原始文本；WYSIWYG保持排版态搜索可见正文含代码块，栏内标正文，不搜索Markdown标记。",
+      "keywords": [
+        "文内查找",
+        "查找替换"
+      ],
+      "behavior": "源码搜索原始文本；富文本搜索可见正文（含代码块）。在查找面板内展开替换；富文本展开时切回纯文本并重新计算匹配。",
       "markdownBehavior": "保持WYSIWYG；显式显示搜索范围“正文”。",
       "vsCodeId": "actions.find",
       "vsCodeKeys": [
@@ -2633,47 +2637,6 @@
           "when": "editorFocus && !imeComposing"
         }
       ]
-    },
-    {
-      "id": "texzi.find.replaceOpen",
-      "name": "替换",
-      "category": "查找",
-      "defaultKeys": [
-        "Ctrl+H"
-      ],
-      "context": "editorFocus && !imeComposing",
-      "behavior": "展开替换行；WYSIWYG切源码并提示范围变为源码，重算匹配数。",
-      "markdownBehavior": "WYSIWYG执行时先原位切换源码，映射主选区/视口后执行；模式切换不进入撤销栈。",
-      "vsCodeId": "editor.action.startFindReplaceAction",
-      "vsCodeKeys": [
-        "Ctrl+H"
-      ],
-      "verification": "verified_source",
-      "sourceIds": [
-        "FIND"
-      ],
-      "conflictHandling": "遵守全局路由与IME规则；无同上下文默认冲突。",
-      "priority": "P0",
-      "defaultStatus": "texzi_proposed",
-      "bindings": [
-        {
-          "key": "Ctrl+H",
-          "when": "editorFocus && !imeComposing"
-        }
-      ],
-      "executionContext": "editorFocus && !imeComposing",
-      "invocationContext": "editorFocus && !imeComposing",
-      "viewTransition": {
-        "from": "markdownWysiwyg",
-        "to": "markdownSource",
-        "before": "contextEvaluationAndExecution",
-        "preserve": [
-          "documentRevision",
-          "undoStack",
-          "sourceSelectionAnchor",
-          "viewportAnchor"
-        ]
-      }
     },
     {
       "id": "texzi.find.next",

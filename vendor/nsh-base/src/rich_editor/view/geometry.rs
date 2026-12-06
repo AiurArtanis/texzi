@@ -126,6 +126,7 @@ pub(crate) struct Geometry {
     /// Horizontal scroll offset and visible width of each independently scrolling grid.
     pub(crate) table_scroll: HashMap<u64, (Points, Points)>,
     pub(crate) table_scroll_handles: HashMap<u64, ElementRef>,
+    pub(super) code_scroll: HashMap<u64, super::code_scroll::Viewport>,
     /// The textblocks, by block id.
     pub(crate) texts: HashMap<u64, TextGeo>,
     /// Textblock ids ordered by `TextGeo::start`.
@@ -414,6 +415,10 @@ impl Geometry {
         width: Points,
     ) -> bool {
         for _ in 0..256 {
+            if let Some(clip) = self.code_viewport(block) {
+                left = left.max(clip.left());
+                right = right.min(clip.right());
+            }
             if let Some((offset, _)) = self.table_scroll.get(&block)
                 && let Some(clip) = self.table_viewport(block)
             {
@@ -759,7 +764,10 @@ impl Geometry {
             } else {
                 0.0
             };
-            let (left, right) = (origin.x, origin.x + geo.frame.size.width);
+            let (left, right) = self.code_viewport(*id).map_or_else(
+                || (origin.x, origin.x + geo.frame.size.width),
+                |clip| (clip.left(), clip.right()),
+            );
             let dx = if p.x < left {
                 (left - p.x).0
             } else if p.x > right {
@@ -773,7 +781,10 @@ impl Geometry {
         }
         let (_, _, id) = best?;
         let (origin, geo) = self.text_box(id)?;
-        let local = Point::new(p.x - origin.x, p.y - origin.y);
+        let x = self
+            .code_viewport(id)
+            .map_or(p.x, |clip| p.x.clamp(clip.left(), clip.right()));
+        let local = Point::new(x - origin.x, p.y - origin.y);
         if geo.lines.is_empty() {
             return Some(Hit::Text(geo.start, Affinity::Downstream));
         }

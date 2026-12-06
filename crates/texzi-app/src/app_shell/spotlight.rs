@@ -38,14 +38,15 @@ fn spotlight_commands() -> Vec<crate::native_menu::Command> {
         .collect()
 }
 
-fn results_height(height: f32, short: bool, active_path: bool, notice: bool, details: bool) -> f32 {
+const RESULT_ROW_HEIGHT: f32 = 38.0;
+const SPOTLIGHT_FOOTER_HEIGHT: f32 = 28.0;
+const SCOPE_HELP: &str = "Tab / Shift+Tab 切换范围";
+
+fn results_height(height: f32, short: bool) -> f32 {
     let search = if short { 38.0 } else { 44.0 };
     let scopes = 37.0;
-    let footer = if short { 40.0 } else { 48.0 };
-    let extra = if active_path { 20.0 } else { 0.0 }
-        + if notice { 24.0 } else { 0.0 }
-        + if details && !short { 90.0 } else { 0.0 };
-    (height - metric("spotTop") - search - scopes - footer - extra - 12.0).clamp(0.0, 256.0)
+    (height - metric("spotTop") - search - scopes - SPOTLIGHT_FOOTER_HEIGHT - 12.0)
+        .clamp(0.0, 256.0)
 }
 
 fn spotlight_shortcut_cap(label: impl Into<SharedString>, spotlight: bool) -> View {
@@ -298,19 +299,12 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
     let scan_details = signal(false);
     let result_count = signal(None);
     let query_focused = signal(false);
-    let active_history: Signal<Option<String>> = signal(None);
     let window_shell = s.clone();
     let height = computed(move || window_shell.content_height());
     let short = computed(move || spotlight && height.get() < 330.0);
     let list_limit = move || {
         if spotlight {
-            results_height(
-                height.get(),
-                short.get(),
-                active_history.with(Option::is_some),
-                notice.with(|notice| !notice.summary.is_empty()),
-                scan_details.get() && notice.with(|notice| !notice.detail.is_empty()),
-            )
+            results_height(height.get(), short.get())
         } else {
             256.0
         }
@@ -321,9 +315,6 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         .rounded(px(15.0))
         .overflow_hidden()
         .p(border_width)
-        .child(spotlight.then(|| view().h(px(2.0)).flex_shrink_0().bg(move || {
-            if query_focused.get() { color("ring") } else { AdaptiveColor::TRANSPARENT }
-        })))
         .child(
             nsh_base::command()
                 .component_ref(&command)
@@ -334,11 +325,6 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     if panel.get_untracked() == "spotlight" {
                         scope.set(scope.get_untracked().page(*backward));
                     }
-                })
-                .on_highlight_change(move |id: &Option<SharedString>| {
-                    active_history.set(id.as_ref().filter(|id| id.starts_with("history:")).and_then(|id| {
-                        file_candidates.with_untracked(|(_, _, paths)| paths.get(id).map(|path| display_path(path)))
-                    }));
                 })
                 .on_result_count_change(move |count: &u32| {
                     if result_count.get_untracked() != Some(*count) {
@@ -406,7 +392,20 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .gap(px(8.0))
                         .rounded(px(12.0));
                     if spotlight {
-                        s
+                        s.border(|| {
+                            if tokens().number("workbench-high-contrast") == Some(1.0) {
+                                border_width()
+                            } else {
+                                px(0.0)
+                            }
+                        })
+                        .border_color(move || {
+                            if query_focused.get() {
+                                color("ring")
+                            } else {
+                                AdaptiveColor::TRANSPARENT
+                            }
+                        })
                     } else {
                         s.border_b(border_width).border_color(divider)
                     }
@@ -422,14 +421,10 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     _ => "搜索命令",
                 })
                 .list_style(move |style| style.max_h(px(list_limit())).min_h(px(0.0)))
-                .item_class(if spotlight {
-                    "border-l-2 border-l-transparent focus:border-l-primary focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)"
-                } else {
-                    "focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)"
-                })
+                .item_class("focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)")
                 .item_style(move |s| {
                     let row = s.mx(px(6.0)).px(px(8.0)).rounded(px(8.0));
-                    if spotlight { row.h(px(38.0)) } else { row.py(px(6.0)) }
+                    if spotlight { row.h(px(RESULT_ROW_HEIGHT)) } else { row.py(px(6.0)) }
                 })
                 .group_style(|s| s.px(px(12.0)).py(px(4.0)).text_size(px(font_size("meta")))
                     .font_weight(FontWeight::SEMIBOLD).text_color(description))
@@ -548,38 +543,22 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 .on_cancel(move |_: &()| cancel.close_panel()),
         )
         .child(spotlight.then(|| spotlight_scopes(scope, composing, command)))
-        .child(dynamic(move || active_history.get().map(|path| {
-            text(path.clone()).accessible(true).label(path).role(AccessibilityRole::Text)
-                .w_full().px(px(12.0)).text_size(px(font_size("meta"))).text_color(description)
-                .number_of_lines(1).text_overflow(EllipsizeMode::Head)
-        })))
-        .child(
+        .child(spotlight.then(|| {
+            view().flex_row().items_center().justify_between().gap(px(4.0))
+                .h(px(SPOTLIGHT_FOOTER_HEIGHT)).px(px(12.0))
+                .child(text(move || format!("{} 项结果", result_count.get().unwrap_or_default()))
+                    .text_color(description).text_size(px(font_size("meta"))).tabular_nums())
+                .child(text(SCOPE_HELP).text_color(description).text_size(px(font_size("meta"))))
+        }))
+        .child((!spotlight).then(|| {
             view()
                 .gap(px(4.0))
                 .px(px(12.0))
                 .py(px(6.0))
                 .border_t(border_width)
-                .border_color(move || {
-                    if spotlight { quiet_control_edge() } else { color("chrome-edge") }
-                })
+                .border_color(|| color("chrome-edge"))
                 .child(view().flex_row().flex_wrap().items_center().justify_between().gap(px(4.0))
-                    .child(spotlight.then(|| {
-                        text(move || result_count.get().map_or_else(String::new, |count| {
-                            format!("{count} 项结果")
-                        }))
-                        .text_color(description)
-                        .text_size(px(font_size("meta")))
-                        .tabular_nums()
-                    }))
-                    .child(text(move || {
-                        if short.get() {
-                            "Tab 切换 · ↑↓ 选择 · Enter 执行 · Esc 关闭"
-                        } else if spotlight {
-                            "Tab / Shift+Tab 切换范围 · ↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
-                        } else {
-                            "↑↓ 选择 · Enter 打开或执行 · Esc 关闭"
-                        }
-                    })
+                    .child(text("↑↓ 选择 · Enter 打开或执行 · Esc 关闭")
                         .text_color(description).text_size(px(font_size("meta"))))
                     .child(when(move || files && scanning.get(), move || {
                         let stop = stop.clone();
@@ -608,8 +587,8 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             .child(text(move || notice.with(|status| status.budget.clone())))
                             .child(text(move || notice.with(|status| status.detail.clone())))
                     ),
-                )),
-        );
+                ))
+        }));
     // Clip the controls after the glass has sampled the surrounding workbench.
     view()
         .relative()

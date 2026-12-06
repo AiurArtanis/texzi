@@ -2,6 +2,29 @@
 use super::*;
 use crate::native_menu::{TOOLBOX_GROUPS, displayed_key, role};
 use crate::table_controls::{ActiveTableCell, TableAction, active_table_cell};
+use nsh_base::rich_editor::{tables::find_table, view::RichEditorApi};
+
+#[cfg(test)]
+mod code_scroll_tests;
+#[cfg(test)]
+mod tests;
+
+const TOOLBOX_CONTROL_STATES: &str = "hover:bg-accent hover:text-accent-foreground active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
+
+fn command_icon(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "texzi.edit.undo" => "m9 14-5-5 5-5M4 9h10a5 5 0 0 1 0 10h-2",
+        "texzi.edit.redo" => "m15 14 5-5-5-5m5 5H10a5 5 0 0 0 0 10h2",
+        "texzi.edit.cut" => {
+            "M6 6l12 12M6 18 18 6M6 8a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm0 12a2 2 0 1 0 0-4 2 2 0 0 0 0 4z"
+        }
+        "texzi.edit.copy" => "M9 9h11v11H9zM15 6V4H4v11h2",
+        "texzi.edit.paste" => "M8 5H5v15h14V5h-3M8 4h8v4H8z",
+        "texzi.edit.selectAll" => "M8 4H4v4m12-4h4v4m-4 12h4v-4m-12 4H4v-4M8 8h8v8H8z",
+        "texzi.find.open" => "M15 15l5 5M17 11a6 6 0 1 1-12 0 6 6 0 0 1 12 0z",
+        _ => return None,
+    })
+}
 
 impl Shell {
     pub(super) fn toggle_toolbox(self: &Rc<Self>) {
@@ -228,73 +251,38 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                 )
                 .children(TOOLBOX_GROUPS.iter().map(|(label, ids)| {
                     let two_columns = *label == "剪贴板与选区";
-                    view()
-                        .p(px(6.0))
-                        .gap(px(2.0))
-                        .rounded(px(8.0))
-                        .bg(|| color("surface-recessed"))
-                        .child(
-                            text(*label)
-                                .px(px(6.0))
-                                .text_color(secondary_foreground)
-                                .text_size(px(font_size("meta"))),
-                        )
-                        .child(
-                            view()
-                                .when(two_columns, |group| {
-                                    group
-                                        .grid()
-                                        .gap(px(2.0))
-                                        .grid_template_columns("repeat(2, minmax(0, 1fr))")
-                                })
-                                .children(ids.iter().map(|&id| {
-                                    let index = row_index;
-                                    row_index += 1;
-                                    let node = rows[index].1;
-                                    node.on_focus_in(move || focused.set(Some(index)));
-                                    node.on_focus_out(move || {
-                                        if focused.get_untracked() == Some(index) {
-                                            focused.set(None);
-                                        }
-                                    });
-                                    let command = registry
-                                        .iter()
-                                        .find(|c| c.id == id)
-                                        .expect("toolbox registry");
-                                    let enabled = shell.clone();
-                                    let hint = shell.clone();
-                                    let run = shell.clone();
-                                    nsh_base::button()
-                                        .element_ref(&node)
-                                        .w_full()
-                                        .h(px(28.0))
-                                        .px(px(6.0))
-                                        .rounded(px(6.0))
-                                        .flex_row()
-                                        .gap(px(4.0))
-                                        .items_center()
-                                        .justify_between()
-                                        .app_class(CONTROL_STATES)
-                                        .accessibility_label(command.name.clone())
-                                        .accessibility_hint(move || {
-                                            hint.toolbox_blocked(id).map(SharedString::from)
-                                        })
-                                        .disabled(move || enabled.toolbox_blocked(id).is_some())
-                                        .child(
-                                            text(command.name.clone())
-                                                .text_size(px(font_size("label"))),
-                                        )
-                                        .child(displayed_key(command).filter(|_| !two_columns).map(
-                                            |key| {
-                                                text(key.to_owned())
-                                                    .flex_shrink_0()
-                                                    .text_color(secondary_foreground)
-                                                    .text_size(px(font_size("meta")))
-                                            },
-                                        ))
-                                        .on_press(move |_: &()| run.run_toolbox(id))
-                                })),
-                        )
+                    toolbox_group(*label).child(view().when(two_columns, toolbox_grid).children(
+                        ids.iter().map(|&id| {
+                            let index = row_index;
+                            row_index += 1;
+                            let node = rows[index].1;
+                            node.on_focus_in(move || focused.set(Some(index)));
+                            node.on_focus_out(move || {
+                                if focused.get_untracked() == Some(index) {
+                                    focused.set(None);
+                                }
+                            });
+                            let command = registry
+                                .iter()
+                                .find(|c| c.id == id)
+                                .expect("toolbox registry");
+                            let enabled = shell.clone();
+                            let hint = shell.clone();
+                            let run = shell.clone();
+                            toolbox_button(
+                                command.name.clone(),
+                                command_icon(id),
+                                displayed_key(command),
+                                two_columns,
+                            )
+                            .element_ref(&node)
+                            .accessibility_hint(move || {
+                                hint.toolbox_blocked(id).map(SharedString::from)
+                            })
+                            .disabled(move || enabled.toolbox_blocked(id).is_some())
+                            .on_press(move |_: &()| run.run_toolbox(id))
+                        }),
+                    ))
                 }))
                 .child(dynamic(move || {
                     let doc = insert.current();
@@ -310,7 +298,7 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                     let enabled = insert.clone();
                     let pressed = insert.clone();
                     toolbox_group("文档插入").element_ref(&focus).child(
-                        toolbox_button("插入 3×3 表格")
+                        toolbox_button("插入 3×3 表格", Some(ADD_ICON), None, false)
                             .disabled(move || {
                                 writable.as_ref().is_none_or(|doc| {
                                     !table_editable(&enabled, doc) || current_cell(doc).is_some()
@@ -331,20 +319,32 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                 }))
                 .child(dynamic(move || {
                     let doc = table.current()?;
+                    let second = table.second_active.get();
                     let active = current_cell(&doc)?;
-                    Some(applicable_table_controls(table.clone(), doc, active))
+                    Some(applicable_table_controls(
+                        table.clone(),
+                        doc,
+                        second,
+                        active,
+                    ))
                 })),
         )
         .into_element()
 }
 
-fn current_cell(doc: &Document) -> Option<ActiveTableCell> {
+pub(super) fn current_cell(doc: &Document) -> Option<ActiveTableCell> {
     if !doc.displayed_rich() {
         return None;
     }
-    // The source-view bridge tracks rich caret changes without reparsing.
-    let _ = doc.gate.selection_view().has_selection();
-    active_table_cell(&doc.gate.session().state())
+    doc.gate.selection_view().track_selection();
+    let state = doc
+        .rich_reference
+        .api::<RichEditorApi>()
+        .map_or_else(|| doc.gate.session().state(), |api| api.selection_state());
+    // Table commands may resolve a nearby cell for explicit table selections.
+    // The toolbox follows the live selection head inside the table itself.
+    find_table(state.selection().resolved_head())?;
+    active_table_cell(&state)
 }
 
 fn table_editable(shell: &Shell, doc: &Document) -> bool {
@@ -354,6 +354,7 @@ fn table_editable(shell: &Shell, doc: &Document) -> bool {
         && !doc.gate.busy()
         && !doc.controls.open()
         && !shell.modal.get()
+        && !shell.handoff_pending.get()
         && !shell.panel_composing()
 }
 
@@ -369,29 +370,73 @@ fn report_table(shell: &Rc<Shell>, doc: &Document, result: Result<(), String>) {
 }
 
 fn toolbox_group(label: impl Into<SharedString>) -> View {
+    let label = label.into();
     view()
-        .p(px(6.0))
-        .gap(px(2.0))
-        .rounded(px(8.0))
-        .bg(|| color("surface-recessed"))
-        .child(
-            text(label.into())
-                .px(px(6.0))
-                .text_color(secondary_foreground)
-                .text_size(px(font_size("meta"))),
-        )
+        .role(AccessibilityRole::Group)
+        .label(label.clone())
+        .gap(px(4.0))
+        .child(toolbox_label(label))
 }
 
-fn toolbox_button(label: &'static str) -> nsh_base::ButtonElement {
+fn toolbox_label(label: impl Into<SharedString>) -> impl IntoElement {
+    text(label.into())
+        .accessible(false)
+        .px(px(6.0))
+        .text_color(secondary_foreground)
+        .text_size(px(font_size("meta")))
+}
+
+fn toolbox_grid(view: View) -> View {
+    view.grid()
+        .gap(px(6.0))
+        .grid_template_columns("repeat(2, minmax(0, 1fr))")
+}
+
+fn toolbox_button(
+    label: impl Into<SharedString>,
+    icon: Option<&'static str>,
+    key: Option<&str>,
+    two_columns: bool,
+) -> nsh_base::ButtonElement {
+    let label = label.into();
     nsh_base::button()
         .w_full()
-        .min_h(px(28.0))
-        .px(px(6.0))
-        .rounded(px(6.0))
+        .h(px(32.0))
+        .px(px(4.0))
+        .rounded(px(5.0))
+        .flex_row()
+        .gap(px(3.0))
         .items_center()
-        .app_class(CONTROL_STATES)
-        .accessibility_label(label)
-        .child(text(label).text_size(px(font_size("label"))))
+        .app_class(TOOLBOX_CONTROL_STATES)
+        .accessibility_label(label.clone())
+        .child(
+            view()
+                .min_w(px(0.0))
+                .flex_1()
+                .flex_row()
+                .gap(px(4.0))
+                .items_center()
+                .justify_center()
+                .child(icon.map(|icon| shell_glyph(icon, 13.0)))
+                .child(
+                    text(label)
+                        .number_of_lines(1)
+                        .text_overflow(EllipsizeMode::Tail)
+                        .text_size(px(font_size("label"))),
+                ),
+        )
+        .child(key.map(|key| {
+            view()
+                .w(px(if two_columns { 34.0 } else { 70.0 }))
+                .flex_shrink_0()
+                .items_end()
+                .child(
+                    text(key.to_owned())
+                        .number_of_lines(1)
+                        .text_color(secondary_foreground)
+                        .text_size(px(10.0)),
+                )
+        }))
 }
 
 const TABLE_ROWS: &[(&str, TableAction)] = &[
@@ -419,7 +464,12 @@ fn last_dimension(action: TableAction, cell: ActiveTableCell) -> Option<&'static
     }
 }
 
-fn applicable_table_controls(shell: Rc<Shell>, doc: Rc<Document>, active: ActiveTableCell) -> View {
+fn applicable_table_controls(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    active: ActiveTableCell,
+) -> View {
     let source = doc
         .source
         .search_snapshot()
@@ -435,65 +485,62 @@ fn applicable_table_controls(shell: Rc<Shell>, doc: Rc<Document>, active: Active
     let action_doc = doc.clone();
     let ready = move || {
         table_editable(&action_shell, &action_doc)
+            && action_shell.second_active.get() == second
             && action_shell
                 .current()
                 .is_some_and(|shown| Rc::ptr_eq(&shown, &action_doc))
             && current_cell(&action_doc) == Some(active)
     };
-    let group = |name, actions: &[(&'static str, TableAction)]| {
-        view()
-            .child(
-                text(name)
-                    .px(px(6.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(font_size("meta"))),
-            )
-            .children(actions.iter().map(|&(name, action)| {
-                let hint = last_dimension(action, active)
-                    .map(str::to_owned)
-                    .or_else(|| source.as_ref().err().cloned())
+    let action_button = |(name, action): (&'static str, TableAction)| {
+        let hint = last_dimension(action, active)
+            .map(str::to_owned)
+            .or_else(|| source.as_ref().err().cloned())
+            .or_else(|| {
+                let needs_all_rows = matches!(
+                    action,
+                    TableAction::ColumnBefore
+                        | TableAction::ColumnAfter
+                        | TableAction::DeleteColumn
+                ) || active.row == 0
+                    && matches!(action, TableAction::RowBefore | TableAction::DeleteRow);
+                (needs_all_rows && source == Ok(false))
+                    .then(|| "表格有省略单元格，无法保真完成此操作。".to_owned())
+            });
+        let blocked = hint.is_some();
+        let enabled = ready.clone();
+        let pressed = ready.clone();
+        let shell = shell.clone();
+        let writable = doc.clone();
+        let doc = doc.clone();
+        toolbox_button(name, None, None, false)
+            .disabled(move || blocked || !enabled())
+            .accessibility_hint(move || {
+                hint.as_ref()
+                    .cloned()
                     .or_else(|| {
-                        let needs_all_rows = matches!(
-                            action,
-                            TableAction::ColumnBefore
-                                | TableAction::ColumnAfter
-                                | TableAction::DeleteColumn
-                        ) || active.row == 0
-                            && matches!(action, TableAction::RowBefore | TableAction::DeleteRow);
-                        (needs_all_rows && source == Ok(false))
-                            .then(|| "表格有省略单元格，无法保真完成此操作。".to_owned())
-                    });
-                let blocked = hint.is_some();
-                let enabled = ready.clone();
-                let pressed = ready.clone();
-                let shell = shell.clone();
-                let writable = doc.clone();
-                let doc = doc.clone();
-                toolbox_button(name)
-                    .disabled(move || blocked || !enabled())
-                    .accessibility_hint(move || {
-                        hint.as_ref()
-                            .cloned()
-                            .or_else(|| {
-                                (writable.displayed_rich()
-                                    && (!writable.editable_body_ready()
-                                        || !writable.gate.session().is_editable()))
-                                .then(|| "当前正文为只读。".to_owned())
-                            })
-                            .map(SharedString::from)
+                        (writable.displayed_rich()
+                            && (!writable.editable_body_ready()
+                                || !writable.gate.session().is_editable()))
+                        .then(|| "当前正文为只读。".to_owned())
                     })
-                    .on_press(move |_: &()| {
-                        if blocked || !pressed() {
-                            return;
-                        }
-                        let controls = &doc.controls.table;
-                        let result = controls
-                            .begin_at_active()
-                            .and_then(|()| controls.apply(action));
-                        controls.cancel();
-                        report_table(&shell, &doc, result);
-                    })
-            }))
+                    .map(SharedString::from)
+            })
+            .on_press(move |_: &()| {
+                if blocked || !pressed() {
+                    return;
+                }
+                let controls = &doc.controls.table;
+                let result = controls
+                    .begin_at_active()
+                    .and_then(|()| controls.apply(action));
+                controls.cancel();
+                report_table(&shell, &doc, result);
+            })
+    };
+    let group = |name, actions: &[(&'static str, TableAction)]| {
+        toolbox_group(name)
+            .child(toolbox_grid(view()).children(actions[..2].iter().copied().map(&action_button)))
+            .child(action_button(actions[2]))
     };
     let ready_for_more = ready.clone();
     let controls = doc.controls.table.clone();
@@ -507,7 +554,7 @@ fn applicable_table_controls(shell: Rc<Shell>, doc: Rc<Document>, active: Active
     .child(group("行", TABLE_ROWS))
     .child(group("列", TABLE_COLUMNS))
     .child((!active.nested).then(|| {
-        toolbox_button("更多表格操作")
+        toolbox_button("更多表格操作", None, None, false)
             .disabled(move || !ready_for_more())
             .on_press(move |_: &()| {
                 if !ready() {

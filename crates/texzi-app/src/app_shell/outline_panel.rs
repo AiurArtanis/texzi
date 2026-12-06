@@ -1,19 +1,10 @@
 use super::*;
 use crate::editor_owner::SearchScope;
 use markdown::{ParseOptions, mdast};
-use proc_macro2::{TokenStream, TokenTree};
 use std::{collections::BTreeSet, ops::Range, time::Duration};
-use syn::visit::Visit;
 
 const MAX_BYTES: usize = 256 * 1024;
 const MAX_ITEMS: usize = 512;
-const RUST_MAX_BYTES: usize = 64 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Language {
-    Markdown,
-    Rust,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
@@ -29,7 +20,6 @@ struct Entry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outline {
     Loading,
-    Unsupported,
     Limited,
     Unavailable,
     Ready(u64, Vec<Entry>, bool),
@@ -81,162 +71,408 @@ fn heading_text(heading: &mdast::Heading, source: &str) -> (String, Option<usize
     (caption, first)
 }
 
-fn rust_outline(source: &str) -> Result<(Vec<Entry>, bool), Outline> {
-    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
-    let text = if text
-        .strip_prefix("#!")
-        .is_some_and(|rest| !rest.trim_start().starts_with('['))
-    {
-        text.get(text.find('\n').unwrap_or(text.len())..)
-            .ok_or(Outline::Unavailable)?
-    } else {
-        text
-    };
-    let base = source.len() - text.len();
-    let tokens: TokenStream = text.parse().map_err(|_| Outline::Unavailable)?;
-    let mut frames = vec![tokens.clone().into_iter()];
-    let mut count = 0;
-    let mut prefix = 0;
-    while let Some(frame) = frames.last_mut() {
-        if let Some(token) = frame.next() {
-            count += 1;
-            if matches!(&token, TokenTree::Punct(p) if matches!(p.as_char(), '*' | '&' | '!' | '-' | '+'))
-            {
-                prefix += 1;
-            } else {
-                prefix = 0;
-            }
-            if count > 16_384 || prefix >= 64 || frames.len() >= 64 {
-                return Err(Outline::Limited);
-            }
-            if let TokenTree::Group(group) = token {
-                frames.push(group.stream().into_iter());
-            }
-        } else {
-            frames.pop();
-        }
-    }
-    let file: syn::File = syn::parse2(tokens).map_err(|_| Outline::Unavailable)?;
-    #[derive(Default)]
-    struct Functions {
-        entries: Vec<Entry>,
-        truncated: bool,
-        base: usize,
-    }
-    impl Functions {
-        fn record(&mut self, signature: &syn::Signature, body: &syn::Block) {
-            if self.entries.len() >= MAX_ITEMS {
-                self.truncated = true;
-                return;
-            }
-            let start = signature.fn_token.span.byte_range().start + self.base;
-            let end = body.brace_token.span.close().byte_range().end + self.base;
-            self.entries.push(Entry {
-                title: signature.ident.to_string(),
-                content: signature.ident.span().byte_range().start + self.base,
-                span: start..end,
-                level: 0,
-                parent: None,
-                depth: 0,
-                branch: false,
-            });
-        }
-    }
-    impl<'ast> Visit<'ast> for Functions {
-        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-            self.record(&item.sig, &item.block);
-            syn::visit::visit_item_fn(self, item);
-        }
-        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
-            self.record(&item.sig, &item.block);
-            syn::visit::visit_impl_item_fn(self, item);
-        }
-    }
-    let mut result = Functions {
-        base,
-        ..Functions::default()
-    };
-    result.visit_file(&file);
-    Ok((result.entries, result.truncated))
-}
-
-impl Language {
-    fn max_bytes(self) -> usize {
-        match self {
-            Self::Markdown => MAX_BYTES,
-            Self::Rust => RUST_MAX_BYTES,
-        }
-    }
-}
-
-fn extract(language: Language, source: &str) -> Result<(Vec<Entry>, bool), Outline> {
-    if source.len() > language.max_bytes() {
+fn extract(source: &str) -> Result<(Vec<Entry>, bool), Outline> {
+    if source.len() > MAX_BYTES {
         return Err(Outline::Limited);
     }
     let mut entries: Vec<Entry> = Vec::new();
     let mut truncated = false;
-    match language {
-        Language::Markdown => {
-            let mut options = ParseOptions::gfm();
-            options.constructs.frontmatter = true;
-            options.constructs.math_flow = true;
-            let ast = markdown::to_mdast(source, &options).map_err(|_| Outline::Unavailable)?;
-            let mut ancestors = Vec::<(u8, usize)>::new();
-            walk(&ast, |node| {
-                let mdast::Node::Heading(heading) = node else {
-                    return true;
-                };
-                let Some(pos) = &heading.position else {
-                    return true;
-                };
-                if entries.len() >= MAX_ITEMS {
-                    truncated = true;
-                    return false;
-                }
-                let (title, first) = heading_text(heading, source);
-                while ancestors
-                    .last()
-                    .is_some_and(|(level, _)| *level >= heading.depth)
-                {
-                    ancestors.pop();
-                }
-                let parent = ancestors.last().map(|(_, index)| *index);
-                if let Some(index) = parent {
-                    entries[index].branch = true;
-                }
-                let span = pos.start.offset..pos.end.offset;
-                let content = first.unwrap_or(span.start);
-                ancestors.push((heading.depth, entries.len()));
-                entries.push(Entry {
-                    title,
-                    span,
-                    content,
-                    level: heading.depth,
-                    parent,
-                    depth: ancestors.len() - 1,
-                    branch: false,
-                });
-                true
-            });
+    let mut options = ParseOptions::gfm();
+    options.constructs.frontmatter = true;
+    options.constructs.math_flow = true;
+    let ast = markdown::to_mdast(source, &options).map_err(|_| Outline::Unavailable)?;
+    let mut ancestors = Vec::<(u8, usize)>::new();
+    walk(&ast, |node| {
+        let mdast::Node::Heading(heading) = node else {
+            return true;
+        };
+        let Some(pos) = &heading.position else {
+            return true;
+        };
+        if entries.len() >= MAX_ITEMS {
+            truncated = true;
+            return false;
         }
-        Language::Rust => return rust_outline(source),
-    }
+        let (title, first) = heading_text(heading, source);
+        while ancestors
+            .last()
+            .is_some_and(|(level, _)| *level >= heading.depth)
+        {
+            ancestors.pop();
+        }
+        let parent = ancestors.last().map(|(_, index)| *index);
+        if let Some(index) = parent {
+            entries[index].branch = true;
+        }
+        let span = pos.start.offset..pos.end.offset;
+        let content = first.unwrap_or(span.start);
+        ancestors.push((heading.depth, entries.len()));
+        entries.push(Entry {
+            title,
+            span,
+            content,
+            level: heading.depth,
+            parent,
+            depth: ancestors.len() - 1,
+            branch: false,
+        });
+        true
+    });
     Ok((entries, truncated))
 }
 
-pub(super) fn panel(shell: Rc<Shell>) -> impl IntoElement {
-    let focus = InitialFocus::capture(&shell);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Outline,
+    Minimap,
+}
+
+impl Kind {
+    fn width(self) -> f32 {
+        match self {
+            Self::Outline => 168.0,
+            Self::Minimap => 64.0,
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Outline => "文档大纲",
+            Self::Minimap => "代码缩略图",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PaneState {
+    width: Signal<f32>,
+    collapsed: Signal<bool>,
+    drawer: Signal<bool>,
+    pub(super) viewport: Signal<(u32, u32)>,
+}
+
+impl PaneState {
+    pub(super) fn new() -> Self {
+        Self {
+            width: signal(0.0),
+            collapsed: signal(false),
+            drawer: signal(false),
+            viewport: signal((0, 0)),
+        }
+    }
+
+    fn narrow(self, kind: Kind) -> bool {
+        self.width.get() < 240.0 + kind.width()
+    }
+
+    fn open(self, kind: Kind) -> bool {
+        if self.narrow(kind) {
+            self.drawer.get()
+        } else {
+            !self.collapsed.get()
+        }
+    }
+}
+
+fn kind(doc: &Document) -> Option<Kind> {
+    if !doc.editable_body_ready() {
+        return None;
+    }
+    let language = doc.source_language()?;
+    match (language == source_highlight::MARKDOWN, doc.displayed_rich()) {
+        (true, true) => Some(Kind::Outline),
+        (false, false) => Some(Kind::Minimap),
+        _ => None,
+    }
+}
+
+fn configured(shell: &Shell, doc: &Document) -> Option<(Side, Kind)> {
+    if shell.zen.get() {
+        return None;
+    }
+    let side = match shell.preference(settings::MINIMAP).as_str() {
+        Some("left") => Side::Left,
+        Some("right") => Side::Right,
+        _ => return None,
+    };
+    Some((side, kind(doc)?))
+}
+
+pub(super) fn minimap_visible(shell: &Shell, doc: &Document) -> bool {
+    configured(shell, doc)
+        .is_some_and(|(_, kind)| kind == Kind::Minimap && doc.auxiliary.open(kind))
+}
+
+pub(super) fn command_available(shell: &Shell) -> bool {
+    !shell.zen.get() && shell.current().is_some_and(|doc| kind(&doc).is_some())
+}
+
+pub(super) fn dismiss_drawer(shell: &Shell) -> bool {
+    let Some(doc) = shell.current() else {
+        return false;
+    };
+    if !doc.auxiliary.drawer.get_untracked() {
+        return false;
+    }
+    doc.auxiliary.drawer.set(false);
+    shell.focus_active_page();
+    true
+}
+
+pub(super) fn drawer_open(doc: &Document) -> bool {
+    doc.auxiliary.drawer.get()
+}
+
+pub(super) fn toggle(shell: &Rc<Shell>) {
+    if shell.escape_blocked() || !command_available(shell) {
+        return;
+    }
+    let Some(doc) = shell.current() else { return };
+    let Some(kind) = kind(&doc) else { return };
+    let pane = doc.auxiliary;
+    if configured(shell, &doc).is_none() {
+        let root = shell.root.get();
+        let (_, source) = shell.settings.effective(settings::MINIMAP, root.as_deref());
+        let scope = root.as_deref().filter(|_| source == "当前文件夹");
+        if !shell
+            .settings
+            .apply(settings::MINIMAP, scope, Some("right".into()))
+        {
+            return;
+        }
+        pane.collapsed.set(false);
+        pane.drawer.set(pane.narrow(kind));
+    } else if pane.narrow(kind) {
+        pane.drawer.update(|open| *open = !*open);
+        if !pane.drawer.get_untracked() {
+            shell.focus_active_page();
+        }
+    } else {
+        pane.collapsed.update(|collapsed| *collapsed = !*collapsed);
+    }
+}
+
+#[derive(Clone)]
+struct Scope {
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+}
+
+impl Scope {
+    fn live(&self) -> bool {
+        let shell = &self.shell;
+        let document = if self.second {
+            shell.visible_split()
+        } else {
+            shell.primary()
+        };
+        !shell.settings_active()
+            && !shell.modal.get()
+            && self.doc.pending_mode.get_untracked().is_none()
+            && document.is_some_and(|doc| Rc::ptr_eq(&doc, &self.doc))
+    }
+
+    fn activate(&self) -> bool {
+        if !self.live() || self.shell.escape_blocked() || self.doc.gate.busy() {
+            return false;
+        }
+        self.shell.leave_editor_document(Some(self.doc.id));
+        self.shell.second_active.set(self.second);
+        true
+    }
+
+    fn focus_editor(&self) {
+        if self.live() && self.shell.second_active.get_untracked() == self.second {
+            self.shell.focus_group(if self.second { 2 } else { 1 });
+        }
+    }
+
+    fn visible(&self, kind: Kind) -> bool {
+        configured(&self.shell, &self.doc)
+            .is_some_and(|(_, active)| active == kind && self.doc.auxiliary.open(kind))
+    }
+
+    fn scroll_code(&self, line: u32) {
+        if self.visible(Kind::Minimap)
+            && self.activate()
+            && let Some(api) = self.doc.reference.api::<EditorApi>()
+        {
+            api.scroll_to_line(line);
+        }
+    }
+}
+
+pub(super) fn layout(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    content: impl IntoElement,
+) -> impl IntoElement {
+    let pane = doc.auxiliary;
+    let scope = Scope { shell, doc, second };
+    let config_scope = scope.clone();
+    let config = computed(move || configured(&config_scope.shell, &config_scope.doc));
+    let side = computed(move || config.get().map(|(side, _)| side));
+    let narrow = computed(move || config.get().is_some_and(|(_, kind)| pane.narrow(kind)));
+    let is_open = computed(move || config.get().is_some_and(|(_, kind)| pane.open(kind)));
+    let active_shell = scope.shell.clone();
+    effect(move || {
+        let usable = config.get().is_some() && narrow.get();
+        if !usable
+            || active_shell.second_active.get() != second
+            || active_shell.modal.get()
+            || active_shell.settings_active()
+        {
+            pane.drawer.set(false);
+        }
+    });
+    let trigger_scope = scope.clone();
     view()
+        .relative()
+        .test_id("texzi.editor.accessory.group")
+        .flex_row()
+        .style_when(
+            move || side.get() == Some(Side::Left),
+            |row| row.flex_row_reverse(),
+        )
         .flex_1()
+        .min_w(px(0.0))
         .min_h(px(0.0))
-        .role(AccessibilityRole::Group)
-        .label("文档大纲")
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let width = bounds.size.width.0;
+            if width.is_finite() && pane.width.get_untracked() != width {
+                pane.width.set(width);
+            }
+        })
+        .child(content)
         .child(dynamic(move || {
-            shell.current().map_or_else(
-                || description("打开文档查看大纲。").into_element(),
-                |doc| document_outline(shell.clone(), doc, focus.clone()).into_element(),
+            let (_, kind) = config.get()?;
+            if is_open.get() {
+                return Some(surface(scope.clone(), pane, kind, side, narrow).into_element());
+            }
+            let open = trigger_scope.clone();
+            Some(
+                view()
+                    .absolute()
+                    .top(px(4.0))
+                    .z_index(2)
+                    .style_when(move || side.get() == Some(Side::Left), |v| v.left(px(4.0)))
+                    .style_when(
+                        move || side.get() == Some(Side::Right),
+                        |v| v.right(px(4.0)),
+                    )
+                    .child(
+                        icon_button(OUTLINE_ICON, kind.title(), 26.0, 14.0).on_press(
+                            move |_: &()| {
+                                if open.activate() {
+                                    if pane.narrow(kind) {
+                                        pane.drawer.set(true);
+                                    } else {
+                                        pane.collapsed.set(false);
+                                    }
+                                }
+                            },
+                        ),
+                    )
+                    .into_element(),
             )
         }))
+}
+
+fn surface(
+    scope: Scope,
+    pane: PaneState,
+    kind: Kind,
+    side: Memo<Option<Side>>,
+    narrow: Memo<bool>,
+) -> impl IntoElement {
+    let close = scope.clone();
+    let dismiss = element_ref();
+    let pending_focus = Cell::new(narrow.get_untracked());
+    let drawer_focus = scope.clone();
+    let focus_epoch = scope.shell.goto_line.focus_epoch();
+    let scroll = scope.clone();
+    view()
+        .test_id("texzi.editor.accessory.surface")
+        .role(AccessibilityRole::Group)
+        .label(kind.title())
+        .w(px(kind.width()))
+        .max_w(relative(1.0))
+        .h_full()
+        .flex_shrink_0()
+        .overflow_hidden()
+        .bg(|| color("paper-subtle"))
+        .border_color(shell_divider)
+        .style_when(
+            move || side.get() == Some(Side::Left),
+            |v| v.border_r(shell_border),
+        )
+        .style_when(
+            move || side.get() == Some(Side::Right),
+            |v| v.border_l(shell_border),
+        )
+        .style_when(
+            move || narrow.get(),
+            |v| v.absolute().top_0().bottom_0().z_index(3),
+        )
+        .style_when(
+            move || narrow.get() && side.get() == Some(Side::Left),
+            |v| v.left_0(),
+        )
+        .style_when(
+            move || narrow.get() && side.get() == Some(Side::Right),
+            |v| v.right_0(),
+        )
+        .on_layout(move |_: &Bounds<Points>| {
+            if dismiss.node().is_some()
+                && pending_focus.replace(false)
+                && drawer_focus.live()
+                && drawer_focus.shell.second_active.get_untracked() == drawer_focus.second
+                && drawer_focus.shell.goto_line.focus_epoch() == focus_epoch
+            {
+                dismiss.focus();
+            }
+        })
+        .child(
+            view()
+                .h(px(28.0))
+                .flex_shrink_0()
+                .px(px(4.0))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child((kind == Kind::Outline).then(|| description(kind.title())))
+                .child(
+                    icon_button(CLOSE_ICON, "收起编辑器辅助区", 24.0, 12.0)
+                        .element_ref(&dismiss)
+                        .on_press(move |_: &()| {
+                            if close.activate() {
+                                if pane.narrow(kind) {
+                                    pane.drawer.set(false);
+                                } else {
+                                    pane.collapsed.set(true);
+                                }
+                                close.focus_editor();
+                            }
+                        }),
+                ),
+        )
+        .child(match kind {
+            Kind::Outline => document_outline(scope).into_element(),
+            Kind::Minimap => {
+                minimap::render(scope.doc.source.clone(), pane.viewport, move |line| {
+                    scroll.scroll_code(line);
+                })
+                .into_element()
+            }
+        })
 }
 
 fn description(label: &'static str) -> impl IntoElement {
@@ -245,101 +481,6 @@ fn description(label: &'static str) -> impl IntoElement {
         .text_color(secondary_foreground)
         .px(px(10.0))
         .py(px(5.0))
-}
-
-struct InitialFocus {
-    epoch: u64,
-    pending: Cell<bool>,
-    receiver: Cell<Option<Option<nsh_platform_windows::TextMenuTarget>>>,
-}
-
-impl InitialFocus {
-    fn capture(shell: &Rc<Shell>) -> Rc<Self> {
-        let focus = Rc::new(Self {
-            epoch: shell.goto_line.focus_epoch(),
-            pending: Cell::new(window_metrics::sidebar_is_drawer(shell.content_width())),
-            receiver: Cell::new(None),
-        });
-        if focus.pending.get() {
-            let saved = focus.clone();
-            let host = shell.draft_dialog_host;
-            spawn(async move {
-                let _ = next_frame().await;
-                let target = if let Some(host) = host.node() {
-                    run_on_main_thread(move || nsh_platform_windows::focused_text_menu_target(host))
-                        .await
-                        .ok()
-                        .flatten()
-                } else {
-                    None
-                };
-                saved.receiver.set(Some(target));
-            });
-        }
-        focus
-    }
-
-    fn focus_first(
-        self: &Rc<Self>,
-        shell: &Rc<Shell>,
-        document: &Rc<Document>,
-        controls: Rc<Vec<ElementRef>>,
-        active: Memo<Option<usize>>,
-    ) {
-        if !self.pending.get() {
-            return;
-        }
-        let initial = self.clone();
-        let weak = Rc::downgrade(shell);
-        let document = Rc::downgrade(document);
-        let second = shell.second_active.get();
-        shell.owner.run(|| {
-            spawn(async move {
-                for _ in 0..3 {
-                    let _ = next_frame().await;
-                    let Some((shell, doc)) = weak.upgrade().zip(document.upgrade()) else {
-                        return;
-                    };
-                    let still_waiting = || {
-                        initial.pending.get()
-                            && shell.goto_line.focus_epoch() == initial.epoch
-                            && shell.panel.with(|panel| panel == "outline")
-                            && shell.second_active.get() == second
-                            && shell
-                                .current()
-                                .is_some_and(|current| Rc::ptr_eq(&current, &doc))
-                            && !shell.modal.get()
-                    };
-                    if !still_waiting() {
-                        return;
-                    }
-                    let Some(expected) = initial.receiver.get() else {
-                        continue;
-                    };
-                    let Some(control) = controls.get(active.get().unwrap_or(0)) else {
-                        return;
-                    };
-                    if control.node().is_none() {
-                        continue;
-                    }
-                    let same_receiver = if let Some(host) = shell.draft_dialog_host.node() {
-                        run_on_main_thread(move || {
-                            nsh_platform_windows::focused_text_menu_target(host) == expected
-                        })
-                        .await
-                        .unwrap_or(false)
-                    } else {
-                        true
-                    };
-                    if same_receiver && still_waiting() {
-                        initial.pending.set(false);
-                        control.focus();
-                    }
-                    return;
-                }
-            });
-        });
-    }
 }
 
 struct ClosedBranch {
@@ -361,11 +502,8 @@ impl ClosedBranch {
     }
 }
 
-fn document_outline(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
-    focus: Rc<InitialFocus>,
-) -> impl IntoElement {
+fn document_outline(scope: Scope) -> impl IntoElement {
+    let doc = scope.doc.clone();
     let target = doc.clone();
     let revision = computed(move || {
         let _ = target.source.has_selection();
@@ -378,21 +516,11 @@ fn document_outline(
     let target = doc.clone();
     let outline = signal(Outline::Loading);
     let request_id = Rc::new(Cell::new(0_u64));
+    let retired = request_id.clone();
+    cleanup(move || retired.set(retired.get().wrapping_add(1)));
     effect(move || {
         let id = request_id.get().wrapping_add(1);
         request_id.set(id);
-        let language = match target.source_language().map(|l| l.highlight_language) {
-            Some("markdown") => Language::Markdown,
-            Some("rust") => Language::Rust,
-            _ => {
-                outline.set(Outline::Unsupported);
-                return;
-            }
-        };
-        if target.large.is_some() {
-            outline.set(Outline::Limited);
-            return;
-        }
         let Some(revision) = revision.get() else {
             outline.set(Outline::Unavailable);
             return;
@@ -401,7 +529,7 @@ fn document_outline(
             outline.set(Outline::Unavailable);
             return;
         };
-        if snapshot.body.source().len_bytes() > language.max_bytes() {
+        if snapshot.body.source().len_bytes() > MAX_BYTES {
             outline.set(Outline::Limited);
             return;
         }
@@ -415,7 +543,7 @@ fn document_outline(
             if current.get() != id {
                 return;
             }
-            let result = blocking(move || extract(language, &text.to_string())).await;
+            let result = blocking(move || extract(&text.to_string())).await;
             if current.get() == id {
                 outline.set(match result {
                     Ok(Ok((entries, truncated))) => Outline::Ready(revision, entries, truncated),
@@ -450,22 +578,17 @@ fn document_outline(
         .min_h(px(0.0))
         .child(dynamic(move || match outline.get() {
             Outline::Loading => description("正在生成大纲…").into_element(),
-            Outline::Unsupported => {
-                description("大纲当前支持 Markdown 标题和 Rust 函数。").into_element()
-            }
             Outline::Limited => description("此文档超出大纲分析范围。").into_element(),
             Outline::Unavailable => description("暂时无法生成大纲。").into_element(),
             Outline::Ready(_, entries, _) if entries.is_empty() => {
                 description("没有可显示的大纲条目。").into_element()
             }
             Outline::Ready(revision, entries, truncated) => outline_rows(
-                shell.clone(),
-                doc.clone(),
+                scope.clone(),
                 revision,
                 entries,
                 active_byte,
                 branches.clone(),
-                focus.clone(),
                 truncated,
             )
             .into_element(),
@@ -473,13 +596,11 @@ fn document_outline(
 }
 
 fn outline_rows(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
+    scope: Scope,
     revision: u64,
     entries: Vec<Entry>,
     active_byte: Memo<Option<usize>>,
     branches: Rc<RefCell<Vec<ClosedBranch>>>,
-    initial: Rc<InitialFocus>,
     truncated: bool,
 ) -> impl IntoElement {
     let collapsed = signal(
@@ -503,7 +624,7 @@ fn outline_rows(
     );
     let focused = signal(None::<usize>);
     let edit_tree = entries.clone();
-    let native = doc.source.clone();
+    let native = scope.doc.source.clone();
     let fold: Rc<dyn Fn(usize, bool)> = Rc::new(move |index, close| {
         if !native
             .search_snapshot()
@@ -537,7 +658,6 @@ fn outline_rows(
                 .collect(),
         );
     });
-    initial.focus_first(&shell, &doc, controls.clone(), active);
     let tree = entries.clone();
     let keys = controls.clone();
     let by_key = fold.clone();
@@ -591,16 +711,14 @@ fn outline_rows(
         .enumerate()
         .map(|(index, entry)| {
             let tree = entries.clone();
-            let shell = shell.clone();
-            let doc = doc.clone();
+            let scope = scope.clone();
             let control = controls[index];
             let fold = fold.clone();
             when(
                 move || collapsed.with(|set| visible(&tree, index, set)),
                 move || {
                     outline_row(
-                        shell.clone(),
-                        doc.clone(),
+                        scope.clone(),
                         revision,
                         index,
                         entry.clone(),
@@ -622,13 +740,9 @@ fn outline_rows(
 }
 
 fn active_entry(entries: &[Entry], byte: usize) -> Option<usize> {
-    if entries.first().is_some_and(|entry| entry.level == 0) {
-        entries.iter().rposition(|entry| entry.span.contains(&byte))
-    } else {
-        entries
-            .partition_point(|entry| entry.span.start <= byte)
-            .checked_sub(1)
-    }
+    entries
+        .partition_point(|entry| entry.span.start <= byte)
+        .checked_sub(1)
 }
 
 fn visible(entries: &[Entry], index: usize, collapsed: &BTreeSet<usize>) -> bool {
@@ -648,8 +762,7 @@ fn nearest_visible(entries: &[Entry], mut visible: usize, collapsed: &BTreeSet<u
 }
 
 fn outline_row(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
+    scope: Scope,
     revision: u64,
     index: usize,
     entry: Entry,
@@ -659,11 +772,7 @@ fn outline_row(
     control: ElementRef,
     fold: Rc<dyn Fn(usize, bool)>,
 ) -> impl IntoElement {
-    let level = if entry.level == 0 {
-        "fn".to_owned()
-    } else {
-        format!("H{}", entry.level)
-    };
+    let level = format!("H{}", entry.level);
     let title = if entry.title.is_empty() {
         "空标题".into()
     } else {
@@ -747,68 +856,43 @@ fn outline_row(
                     }
                 })
                 .on_press(move |_: &()| {
-                    jump(&shell, &doc, revision, &entry);
+                    jump(&scope, revision, &entry);
                 }),
         )
 }
 
-fn jump(shell: &Rc<Shell>, doc: &Rc<Document>, revision: u64, entry: &Entry) {
-    if !shell
-        .current()
-        .is_some_and(|current| Rc::ptr_eq(&current, doc))
-        || doc.gate.busy()
-    {
+fn jump(scope: &Scope, revision: u64, entry: &Entry) {
+    let doc = &scope.doc;
+    if !scope.visible(Kind::Outline) || !scope.activate() {
         return;
     }
-    let byte = entry.content;
-    let rich = doc.displayed_rich();
-    let result = if rich {
-        doc.gate
-            .with_visible_projection(revision, |projection| {
-                projection.nearest_rich_position(byte)
-            })
-            .flatten()
-            .ok_or_else(|| "大纲条目当前没有可编辑位置。".to_owned())
-            .and_then(|pos| doc.gate.find_rich_select(revision, pos..pos))
-    } else {
-        let byte = if entry.level == 0 {
-            entry.content
-        } else {
-            entry.span.start
-        };
-        doc.source.find_select(revision, &[byte..byte])
-    };
+    let result = doc
+        .gate
+        .with_visible_projection(revision, |projection| {
+            projection.nearest_rich_position(entry.content)
+        })
+        .flatten()
+        .ok_or_else(|| "大纲条目当前没有可编辑位置。".to_owned())
+        .and_then(|pos| doc.gate.find_rich_select(revision, pos..pos));
     if result.is_err() {
-        shell.notice.set("大纲条目已变化或当前无法定位。".into());
+        scope
+            .shell
+            .notice
+            .set("大纲条目已变化或当前无法定位。".into());
         return;
     }
-    let owner = shell.owner.clone();
-    let second = shell.second_active.get();
-    if window_metrics::sidebar_is_drawer(shell.content_width()) {
-        shell.close_panel();
-    } else {
-        shell.focus_active_page();
-    }
-    let doc = doc.clone();
-    let shell = Rc::downgrade(shell);
+    doc.auxiliary.drawer.set(false);
+    scope.focus_editor();
+    let owner = scope.shell.owner.clone();
+    let scope = scope.clone();
     owner.run(|| {
         spawn(async move {
             let _ = next_frame().await;
-            if !shell.upgrade().is_some_and(|shell| {
-                shell.second_active.get() == second
-                    && !shell.modal.get()
-                    && shell
-                        .current()
-                        .is_some_and(|current| Rc::ptr_eq(&current, &doc))
-            }) || doc.displayed_rich() != rich
+            if scope.live()
+                && scope.shell.second_active.get_untracked() == scope.second
+                && scope.doc.displayed_rich()
+                && let Some(api) = scope.doc.rich_reference.api::<RichEditorApi>()
             {
-                return;
-            }
-            if rich {
-                if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
-                    api.reveal_primary_caret(None);
-                }
-            } else if let Some(api) = doc.reference.api::<EditorApi>() {
                 api.reveal_primary_caret(None);
             }
         });
@@ -818,11 +902,270 @@ fn jump(shell: &Rc<Shell>, doc: &Rc<Document>, revision: u64, entry: &Entry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, PressEvent,
+        element::{Environment, JsEvent, Root},
+    };
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static VIEWPORTS: Cell<Option<(u32, usize)>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn AccessoryFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        let markdown = shell.add_with_mode(
+            NativeView::fixture("# 真实标题\n\n正文\n\n## 第二段\n\n内容\n"),
+            Some("大纲.md".into()),
+            Some(true),
+        );
+        let code = (0..220)
+            .map(|n| format!("    let line_{n} = {n};\n"))
+            .collect::<String>();
+        let code = shell.unlisted_document(
+            NativeView::fixture(&code),
+            Some("缩略图.rs".into()),
+            Some(false),
+        );
+        let code = shell.mount_split(&code, false).unwrap();
+        let left = shell.clone();
+        let right = shell.clone();
+        let source = markdown.gate.clone();
+        let map_view = code.reference;
+        let outline_view = markdown.gate.clone();
+        view()
+            .size_full()
+            .child(
+                view().h(px(25.0)).flex_row().children([
+                    nsh_base::button()
+                        .accessibility_label("测试开启辅助区")
+                        .on_press(move |_: &()| toggle(&left)),
+                    nsh_base::button()
+                        .accessibility_label("测试将辅助区移左")
+                        .on_press(move |_: &()| {
+                            assert!(right.settings.apply(
+                                settings::MINIMAP,
+                                None,
+                                Some("left".into())
+                            ));
+                        }),
+                    nsh_base::button()
+                        .accessibility_label("测试切换 Markdown 纯文本")
+                        .on_press(move |_: &()| source.to_source()),
+                    nsh_base::button()
+                        .accessibility_label("测试读取两组位置")
+                        .on_press(move |_: &()| {
+                            let code = map_view
+                                .api::<EditorApi>()
+                                .unwrap()
+                                .visible_range()
+                                .start
+                                .line;
+                            let outline =
+                                outline_view.selection_view().snapshot().unwrap().selections;
+                            VIEWPORTS.set(Some((code, outline.ranges[outline.primary].1)));
+                        }),
+                ]),
+            )
+            .child(
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex_row()
+                    .child(
+                        view()
+                            .test_id("outline.fixture.primary")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(editor(shell.clone(), markdown, false)),
+                    )
+                    .child(
+                        view()
+                            .test_id("outline.fixture.code")
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(editor(shell, code, true)),
+                    ),
+            )
+    }
+
+    #[derive(Default)]
+    struct Mounted {
+        labels: BTreeMap<NodeId, String>,
+        anchors: BTreeMap<NodeId, String>,
+    }
+
+    impl Mounted {
+        fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
+            for _ in 0..12 {
+                core.run_component_tasks();
+                if let Some(batch) = core.commit() {
+                    for item in batch.items {
+                        match item {
+                            MountItem::ViewProps { id, props } => {
+                                if let Some(label) = props.accessibility.label {
+                                    self.labels.insert(id, label.to_string());
+                                }
+                                if let Some(anchor) = props.test_id {
+                                    self.anchors.insert(id, anchor.to_string());
+                                }
+                            }
+                            MountItem::AccessibilityLabel { id, label } => {
+                                if let Some(label) = label {
+                                    self.labels.insert(id, label.to_string());
+                                } else {
+                                    self.labels.remove(&id);
+                                }
+                            }
+                            MountItem::Delete { id } => {
+                                self.labels.remove(&id);
+                                self.anchors.remove(&id);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                for event in events {
+                    match event {
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => core.component_layout(host, id, &listener, frame),
+                        JsEvent::Event(id, EventKind::Layout, payload) => {
+                            core.component_event(id, EventKind::Layout, &payload);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        fn press(&mut self, core: &mut Core<ApproxTextEngine>, label: &str) {
+            let node = self
+                .labels
+                .iter()
+                .find_map(|(&id, name)| (name == label).then_some(id))
+                .unwrap();
+            let target = core.measure(node).unwrap();
+            let position = Point::new(
+                target.frame.size.width * 0.5,
+                target.frame.size.height * 0.5,
+            );
+            assert!(core.component_event(
+                node,
+                EventKind::Press,
+                &EventPayload::Press(PressEvent {
+                    position,
+                    page_position: target.page + position,
+                    modifiers: Default::default(),
+                    clicks: 1,
+                })
+            ));
+            self.settle(core);
+        }
+
+        fn wait_for_label(&mut self, core: &mut Core<ApproxTextEngine>, label: &str) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !self.labels.values().any(|name| name == label) {
+                assert!(std::time::Instant::now() < deadline, "missing {label:?}");
+                self.settle(core);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn count(&self, anchor: &str) -> usize {
+            self.anchors.values().filter(|name| *name == anchor).count()
+        }
+
+        fn left_edges(&self, core: &Core<ApproxTextEngine>, anchor: &str) -> Vec<f32> {
+            let mut edges = self
+                .anchors
+                .iter()
+                .filter_map(|(&id, name)| {
+                    (name == anchor).then(|| core.measure(id).unwrap().page.x.0)
+                })
+                .collect::<Vec<_>>();
+            edges.sort_by(f32::total_cmp);
+            edges
+        }
+    }
+
+    #[test]
+    fn mounted_accessories_follow_each_group_and_dock_preference() {
+        const GROUP: &str = "texzi.editor.accessory.group";
+        const SURFACE: &str = "texzi.editor.accessory.surface";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let wide = Size::new(px(1100.0), px(420.0));
+        let mut core = Core::new(ApproxTextEngine, wide);
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window: wide,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<AccessoryFixture>(|| ()));
+        let mut mounted = Mounted::default();
+        mounted.settle(&mut core);
+        assert_eq!(mounted.count(GROUP), 2);
+        assert_eq!(mounted.count(SURFACE), 0, "old preferences default off");
+
+        mounted.press(&mut core, "测试开启辅助区");
+        let groups = mounted.left_edges(&core, GROUP);
+        let panels = mounted.left_edges(&core, SURFACE);
+        assert_eq!(panels.len(), 2);
+        assert!(
+            groups
+                .iter()
+                .zip(panels)
+                .all(|(&group, panel)| panel > group)
+        );
+        mounted.press(&mut core, "测试将辅助区移左");
+        assert_eq!(mounted.left_edges(&core, SURFACE), groups);
+        assert!(mounted.labels.values().any(|name| name == "缩略图滚动位置"));
+        mounted.press(&mut core, "测试读取两组位置");
+        let (old_top, outline_head) = VIEWPORTS.take().unwrap();
+        mounted.press(&mut core, "缩略图滚动位置");
+        mounted.press(&mut core, "测试读取两组位置");
+        let (new_top, new_outline_head) = VIEWPORTS.take().unwrap();
+        assert!(new_top > old_top + 60, "代码实际滚动 {old_top}→{new_top}");
+        assert_eq!(outline_head, new_outline_head);
+        mounted.wait_for_label(&mut core, "H2 第二段");
+        mounted.press(&mut core, "H2 第二段");
+        mounted.press(&mut core, "测试读取两组位置");
+        let (after_jump, heading_byte) = VIEWPORTS.take().unwrap();
+        assert_eq!(new_top, after_jump);
+        assert_eq!(heading_byte, "# 真实标题\n\n正文\n\n## ".len());
+
+        core.set_viewport(Size::new(px(335.0), px(420.0)));
+        mounted.settle(&mut core);
+        assert_eq!(mounted.count(SURFACE), 0);
+        mounted.press(&mut core, "文档大纲");
+        assert_eq!(mounted.count(SURFACE), 1);
+        assert_eq!(
+            mounted.left_edges(&core, SURFACE)[0],
+            mounted.left_edges(&core, GROUP)[0]
+        );
+        mounted.press(&mut core, "收起编辑器辅助区");
+        assert_eq!(mounted.count(SURFACE), 0);
+
+        core.set_viewport(wide);
+        mounted.settle(&mut core);
+        mounted.press(&mut core, "测试切换 Markdown 纯文本");
+        assert_eq!(mounted.count(SURFACE), 1);
+        assert_eq!(mounted.left_edges(&core, SURFACE), [groups[1]]);
+    }
 
     #[test]
     fn markdown_outline_uses_ast_headings_and_source_offsets() {
         let input = "---\ntitle: note\n---\n\n# 同名\n\n### *内层*\n\n```md\n# 不是标题\n```\n\n同名\n====\n\n###### 第六级\n";
-        let (entries, truncated) = extract(Language::Markdown, input).unwrap();
+        let (entries, truncated) = extract(input).unwrap();
         assert!(!truncated);
         assert_eq!(
             entries
@@ -841,34 +1184,13 @@ mod tests {
     }
 
     #[test]
-    fn rust_outline_ignores_literal_and_comment_lookalikes() {
-        let input = "/* outer /* fn nested() {} */ fn fake() {} */\nfn 字() {}\nconst TXT: &str = r#\"fn phantom() {}\"#;\nimpl Ty { fn method(&self) {} }";
-        let (entries, _) = extract(Language::Rust, input).unwrap();
-        assert_eq!(
-            entries
-                .iter()
-                .map(|e| (&e.title[..], e.content))
-                .collect::<Vec<_>>(),
-            [
-                ("字", input.find("字").unwrap()),
-                ("method", input.find("method").unwrap())
-            ]
-        );
-        assert_eq!(&input[entries[1].span.clone()], "fn method(&self) {}");
-        assert!(matches!(
-            extract(Language::Rust, "fn missing("),
-            Err(Outline::Unavailable)
-        ));
-    }
-
-    #[test]
     fn collapsed_outline_branch_tracks_real_source_receipts_before_it() {
         use nsh_base::editor::{ExternalEditKind, ExternalSelections};
 
         let runtime = nsh_core::element::Runtime::default();
         let _enter = runtime.enter();
         let old = "# A\n\n# B\n\n### 子标题\n";
-        let (entries, _) = extract(Language::Markdown, old).unwrap();
+        let (entries, _) = extract(old).unwrap();
         let branch = &entries[1];
         let source = NativeView::fixture(old);
         let mark = ClosedBranch {
@@ -893,7 +1215,7 @@ mod tests {
             )
             .unwrap()
             .snapshot;
-        let (entries, _) = extract(Language::Markdown, &after.rope.to_string()).unwrap();
+        let (entries, _) = extract(&after.rope.to_string()).unwrap();
         let index = mark.entry(&entries, after.revision).unwrap();
         assert_eq!(entries[index].title, "B");
         assert_eq!(index, 2);
@@ -904,9 +1226,9 @@ mod tests {
     }
 
     #[test]
-    fn setext_captions_keep_distinct_suffixes_and_rust_tracks_the_innermost_scope() {
+    fn setext_captions_keep_distinct_suffixes() {
         let markdown = "同名\r\n第一段尾\n====\r\n\r\n同名\n第二段尾\r\n====";
-        let (headings, _) = extract(Language::Markdown, markdown).unwrap();
+        let (headings, _) = extract(markdown).unwrap();
         assert_eq!(
             headings
                 .iter()
@@ -918,17 +1240,5 @@ mod tests {
             &markdown[headings[1].span.clone()],
             "同名\n第二段尾\r\n===="
         );
-
-        let rust = "fn 外层() {\r\n    fn 里面() { let here = 0; }\n    let after = 1;\r\n}\n";
-        let (functions, _) = extract(Language::Rust, rust).unwrap();
-        assert_eq!(
-            active_entry(&functions, rust.find("here").unwrap()),
-            Some(1)
-        );
-        assert_eq!(
-            active_entry(&functions, rust.find("after").unwrap()),
-            Some(0)
-        );
-        assert_eq!(active_entry(&functions, rust.len()), None);
     }
 }

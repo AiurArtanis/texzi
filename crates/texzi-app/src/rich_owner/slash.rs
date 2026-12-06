@@ -13,6 +13,32 @@ pub(crate) mod tests;
 const START: &str = "texzi.slash.start";
 const CLOSE: &str = "texzi.slash.close";
 const STALE: &str = "输入位置已变化，请重新打开正文命令";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SlashTrigger {
+    #[default]
+    Slash,
+    Backtick,
+    MiddleDot,
+}
+
+impl SlashTrigger {
+    pub(crate) fn from_setting(value: &str) -> Self {
+        match value {
+            "backtick" => Self::Backtick,
+            "middle-dot" => Self::MiddleDot,
+            _ => Self::Slash,
+        }
+    }
+
+    fn character(self) -> char {
+        match self {
+            Self::Slash => '/',
+            Self::Backtick => '`',
+            Self::MiddleDot => '·',
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SlashKind {
     Text,
@@ -40,6 +66,7 @@ pub(crate) struct SlashMenu {
     pub selected: usize,
     pub request: Option<u64>,
     pub choose_table_size: bool,
+    trigger: SlashTrigger,
     target: SlashTarget,
     token: u64,
 }
@@ -70,11 +97,14 @@ impl PluginSpec for Input {
         text: &str,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
-        if !matches!(text, "/" | "、") || from != to || from != state.selection().head() {
+        if from != to || from != state.selection().head() {
             return false;
         }
         let Some(o) = owner(self.0) else { return false };
-        if o.native.is_composing() || o.session.composing() {
+        if !text.chars().eq([o.slash_trigger.get().character()])
+            || o.native.is_composing()
+            || o.session.composing()
+        {
             return false;
         }
         let at = state.selection().resolved_head();
@@ -235,8 +265,11 @@ impl RichOwner {
                 return None;
             }
             let value = state.doc().text_between(anchor, end, None, Some("▫"));
-            let query = value.strip_prefix(['/', '、'])?;
-            if query.contains(['/', '\\', '\n', '\r', '▫']) || query.ends_with("  ") {
+            let trigger = self.slash_trigger.get();
+            let query = value.strip_prefix(trigger.character())?;
+            if query.contains([trigger.character(), '/', '\\', '\n', '\r', '▫'])
+                || query.ends_with("  ")
+            {
                 return None;
             }
             let empty = at.parent().ty().name() == "paragraph"
@@ -253,6 +286,7 @@ impl RichOwner {
                 selected,
                 request: None,
                 choose_table_size: false,
+                trigger,
                 target: SlashTarget::capture(self),
                 token: self.next_slash_token(),
             })
@@ -261,6 +295,15 @@ impl RichOwner {
     }
 }
 impl ModeGate {
+    pub(crate) fn set_slash_trigger(&self, trigger: SlashTrigger) {
+        if self.slash_trigger.replace(trigger) != trigger
+            && let Some(owner) = self.active.borrow().as_ref()
+        {
+            owner.slash_trigger.set(trigger);
+            owner.reset_slash();
+        }
+    }
+
     pub(crate) fn slash_menu(&self) -> Option<SlashMenu> {
         if !self.rich_mode.get() || self.busy() {
             return None;

@@ -41,10 +41,11 @@ use windows::{
             Shell::{
                 Common::COMDLG_FILTERSPEC, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
                 FOF_SILENT, FOFX_RECYCLEONDELETE, FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST,
-                FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileOperation,
-                FileSaveDialog, IFileDialog, IFileOpenDialog, IFileOperation, IFileSaveDialog,
-                ILCreateFromPathW, ILFree, IShellItem, SHCreateItemFromParsingName,
-                SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH, ShellExecuteW,
+                FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog,
+                FileOperation, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileOperation,
+                IFileSaveDialog, ILCreateFromPathW, ILFree, IShellItem,
+                SHCreateItemFromParsingName, SHOpenFolderAndSelectItems, SIGDN_FILESYSPATH,
+                ShellExecuteW,
             },
             WindowsAndMessaging::{IsIconic, IsWindowVisible, SW_SHOWNORMAL},
         },
@@ -73,7 +74,7 @@ pub fn pick_recovered_draft_save_path(
                 .name("nsh-recovery-save".into())
                 .spawn(move || {
                     let chosen = with_com(|| {
-                        pick_save_path_using(&request, || {
+                        pick_save_path_using(&request, true, || {
                             if reply.is_closed() {
                                 return None;
                             }
@@ -359,11 +360,16 @@ fn pick_paths(owner: HWND, request: &OpenDialog) -> windows::core::Result<Vec<Pa
 
 /// The path chosen in the dialog; none when it was cancelled.
 fn pick_save_path(owner: HWND, request: &SaveDialog) -> windows::core::Result<Option<PathBuf>> {
-    pick_save_path_using(request, || Some(owner))
+    // The Texzi workbench confirms a pinned target after selecting its path.
+    // Other requests keep the Shell's own confirmation.
+    pick_save_path_using(request, save_types::initial_type(request).is_none(), || {
+        Some(owner)
+    })
 }
 
 fn pick_save_path_using(
     request: &SaveDialog,
+    confirm_in_picker: bool,
     owner: impl FnOnce() -> Option<HWND>,
 ) -> windows::core::Result<Option<PathBuf>> {
     // SAFETY: COM calls on a dialog this thread owns until it returns; the
@@ -371,7 +377,11 @@ fn pick_save_path_using(
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
+        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM;
+        if !confirm_in_picker {
+            options &= !FOS_OVERWRITEPROMPT;
+        }
+        dialog.SetOptions(options)?;
         let document_type = save_types::initial_type(request);
         if let Some(name) = request
             .file_name
@@ -483,7 +493,7 @@ mod tests {
         let result = std::thread::spawn(|| {
             with_com(|| {
                 let called = std::cell::Cell::new(false);
-                let result = pick_save_path_using(&SaveDialog::new(), || {
+                let result = pick_save_path_using(&SaveDialog::new(), true, || {
                     called.set(true);
                     None
                 });

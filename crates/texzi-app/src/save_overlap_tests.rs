@@ -744,6 +744,151 @@ fn save_as_original_ordinary_path_uses_checked_replacement() {
 }
 
 #[test]
+fn save_as_existing_target_checks_confirmation_and_disk_outcome() {
+    let root = std::env::temp_dir().join(format!(
+        "texzi-save-as-confirm-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    for case in ["confirm", "cancel", "read-only", "external"] {
+        let directory = root.join(case);
+        std::fs::create_dir(&directory).unwrap();
+        let original = directory.join("原件 note.txt");
+        let target = directory.join("副本 note.txt");
+        let displaced = directory.join("old target.txt");
+        std::fs::write(&original, b"\xef\xbb\xbfbefore\r\nnext\n").unwrap();
+        std::fs::write(&target, b"occupied").unwrap();
+        if case == "read-only" {
+            let mut permissions = target.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(&target, permissions).unwrap();
+        }
+        let probe = Rc::new(Probe {
+            auto_save: Some((original.clone(), "off")),
+            ..Probe::default()
+        });
+        let (_runtime, mut core, mut harness) = open_shell(&probe);
+        harness.change_input(&mut core, "!");
+        harness.key(&mut core, "ctrl+shift+s");
+        let picker = harness.picker(&mut core, "另存为新文件");
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            &EventPayload::file_answer(picker, vec![target.clone()]),
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let (cancel, overwrite) = loop {
+            harness.display_frame(&mut core);
+            let node_for = |label| {
+                harness
+                    .labels
+                    .iter()
+                    .find_map(|(&id, name)| (name == label).then_some(id))
+            };
+            if let (Some(cancel), Some(overwrite)) = (node_for("取消覆盖"), node_for("覆盖文件"))
+                && harness.focus == Some(cancel)
+            {
+                break (cancel, overwrite);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{case}: no accessible overwrite confirmation with safe initial focus"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(std::fs::read(&target).unwrap(), b"occupied");
+        if case == "external" {
+            std::fs::rename(&target, &displaced).unwrap();
+            std::fs::write(&target, b"external replacement").unwrap();
+        }
+        let button = if case == "cancel" { cancel } else { overwrite };
+        assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+
+        if case == "confirm" {
+            let completed = harness
+                .wait_for_save(&mut core, &probe, &target)
+                .pop()
+                .unwrap();
+            assert_eq!(completed.path.as_deref(), Some(target.as_path()));
+            assert!(!completed.dirty);
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"\xef\xbb\xbf!before\r\nnext\n"
+            );
+            let reopened = NativeView::open_file(&target).unwrap();
+            assert_eq!(
+                reopened.snapshot().unwrap().rope.to_string(),
+                "!before\nnext\n"
+            );
+        } else {
+            if case != "cancel" {
+                let deadline = Instant::now() + Duration::from_secs(12);
+                let dialog = loop {
+                    harness.display_frame(&mut core);
+                    if let Some(dialog) =
+                        harness
+                            .commands
+                            .drain(..)
+                            .find_map(|command| match command {
+                                Command::Dialog(dialog)
+                                    if dialog.title.as_deref() == Some("保存失败") =>
+                                {
+                                    Some(dialog)
+                                }
+                                _ => None,
+                            })
+                    {
+                        break dialog;
+                    }
+                    assert!(Instant::now() < deadline, "{case}: no save failure");
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                let index = dialog
+                    .buttons
+                    .iter()
+                    .position(|button| button.text == "取消")
+                    .unwrap();
+                assert!(core.component_event(
+                    ROOT_ID,
+                    EventKind::Dialog,
+                    &EventPayload::Map(vec![
+                        ("id", PayloadValue::Number(dialog.id as f64)),
+                        ("index", PayloadValue::Number(index as f64)),
+                    ]),
+                ));
+            }
+            let pending = harness
+                .wait_for_notice(&mut core, &probe, "已取消保存")
+                .pop()
+                .unwrap();
+            assert_eq!(pending.path.as_deref(), Some(original.as_path()));
+            assert!(pending.dirty && pending.receipt.is_none());
+            if case == "external" {
+                assert_eq!(std::fs::read(&displaced).unwrap(), b"occupied");
+                assert_eq!(std::fs::read(&target).unwrap(), b"external replacement");
+            } else {
+                assert_eq!(std::fs::read(&target).unwrap(), b"occupied");
+            }
+        }
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            b"\xef\xbb\xbfbefore\r\nnext\n"
+        );
+        if case == "read-only" {
+            let mut permissions = target.metadata().unwrap().permissions();
+            permissions.set_readonly(false);
+            std::fs::set_permissions(&target, permissions).unwrap();
+        }
+        drop(core);
+    }
+}
+
+#[test]
 fn source_input_during_real_menu_save_keeps_newer_revision_dirty() {
     let root = std::env::temp_dir().join(format!(
         "texzi-app-save-overlap-{}-{}",

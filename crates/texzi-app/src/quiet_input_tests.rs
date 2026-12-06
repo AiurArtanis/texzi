@@ -189,9 +189,15 @@ pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
         .cloned();
     let copy_node = case.get("copyNode").cloned();
     let spacing = case["autoCjkSpacing"].as_bool();
+    let trigger = case["slashTrigger"]
+        .as_str()
+        .map(crate::rich_owner::SlashTrigger::from_setting);
     let (session, before, rev) = owner!(move |source: &NativeView, gate: &ModeGate| {
         if let Some(enabled) = spacing {
             gate.set_auto_cjk_spacing(enabled);
+        }
+        if let Some(trigger) = trigger {
+            gate.set_slash_trigger(trigger);
         }
         let session = gate.session();
         let state = session.state();

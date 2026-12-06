@@ -19,8 +19,11 @@
 
 mod block_handles;
 mod block_heights;
+mod code_scroll;
 mod controller;
 mod folding;
+mod gutter;
+pub use gutter::source_gutter_width;
 mod geometry;
 pub use geometry::ReadingAnchor as RichReadingAnchor;
 mod keys;
@@ -125,6 +128,25 @@ pub struct RichEditorProps {
     /// Preferred display width for top-level tables with unsized columns.
     /// Explicit saved widths and drag previews still take precedence.
     pub table_display_width: Prop<Option<Points>>,
+    /// Center Markdown cells, paint their header and body rows separately,
+    /// and keep table resize gestures unavailable. Reorder grips still work.
+    #[prop(default)]
+    pub markdown_table_layout: Prop<bool>,
+    /// Keep authored code lines inside their own horizontal viewports.
+    #[prop(default)]
+    pub code_block_horizontal_scroll: Prop<bool>,
+    /// Reserve a leading column for the supported block folding controls.
+    #[prop(default)]
+    pub leading_block_gutter: Prop<bool>,
+    /// Folded model positions captured from this view before a remount.
+    #[prop(default)]
+    pub initial_collapsed_blocks: Prop<Vec<u32>>,
+    /// Rich block positions annotated with their logical source lines.
+    #[prop(default)]
+    pub source_line_numbers: Prop<Vec<RichEditorLineNumber>>,
+    /// Total source lines, used to keep the number column width stable.
+    #[prop(default)]
+    pub source_line_count: Prop<u32>,
     /// Inline styles of the parts, over their classes.
     #[prop(default)]
     pub styles: Prop<RichEditorStyles>,
@@ -160,6 +182,13 @@ pub struct RichEditorProps {
     /// The host's overlay fixed to this editor's visible viewport. The
     /// layer passes pointer events through outside the host's controls.
     pub viewport_layer: Prop<Option<Slot>>,
+}
+
+/// A block's starting model position and 1-based authored line.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsObject)]
+pub struct RichEditorLineNumber {
+    pub position: u32,
+    pub line: u32,
 }
 
 /// A change of a `RichEditor`'s document. The document itself is read on
@@ -371,6 +400,38 @@ impl RichEditorApi {
         if self.rv.sync_decorations(&self.rv.st.borrow()) {
             self.rv.deco_rev.update(|revision| *revision += 1);
         }
+    }
+
+    /// Folded block positions in this mounted view, for a same-revision remount.
+    pub fn collapsed_block_positions(&self) -> Vec<u32> {
+        self.rv.collapsed_block_positions()
+    }
+
+    /// Opens the existing block action menu from a toolbar for the selected
+    /// node or the nearest editable block around the selection head.
+    pub fn request_current_block_menu(&self) {
+        let rv = &self.rv;
+        let state = rv.session.state();
+        let selection = state.selection();
+        let head = selection.resolved_head();
+        let positions = selection
+            .as_node()
+            .map(|_| selection.from())
+            .into_iter()
+            .chain((1..=head.depth).rev().map(|depth| head.before(depth)));
+        let block = positions
+            .filter_map(|pos| rv.tree.borrow().id_at(pos))
+            .find(|&id| rv.offers_block_handle(id));
+        if let Some(id) = block {
+            rv.request_block_menu(id, None);
+        }
+    }
+
+    /// The state of the mounted view, subscribing to its document and selection.
+    pub fn selection_state(&self) -> EditorState {
+        self.rv.doc_rev.get();
+        self.rv.sel_rev.get();
+        self.rv.session.state()
     }
 
     /// Rendered-document positions at the corners of this mounted viewport.

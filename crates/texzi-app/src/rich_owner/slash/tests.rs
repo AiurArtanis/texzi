@@ -1,11 +1,18 @@
 use super::*;
 use serde_json::{Value, json};
 pub(crate) fn test_slash_action(g: &ModeGate, args: &Value) {
+    if let Some(trigger) = args["trigger"].as_str() {
+        g.set_slash_trigger(SlashTrigger::from_setting(trigger));
+    }
     if args["closed"] == true {
         assert!(g.slash_menu().is_none());
         return;
     }
     let menu = g.slash_menu().expect("mounted editor published slash menu");
+    if args["opened"] == true {
+        assert!(!menu.items.is_empty());
+        return;
+    }
     if let Some(count) = args["count"].as_u64() {
         assert_eq!(menu.items.len(), count as usize);
         return;
@@ -56,9 +63,13 @@ fn check(case: Value) {
 }
 #[test]
 fn trigger_membership_focus_and_keyboard_request() {
-    for (id, start, prefix) in [("opened", "|\n\nEND", "/"), ("cjk", "|\n\nEND", "、")] {
+    for (id, trigger, prefix) in [
+        ("slash-opened", "slash", "/"),
+        ("backtick-opened", "backtick", "`"),
+        ("middle-dot-opened", "middle-dot", "·"),
+    ] {
         check(
-            json!({"id":id,"source":start,"steps":[{"text":prefix},{"text":"h1"},{"key":"enter"},{"slash":{"kind":"h1","query":"h1","request":false}},{"text":"章","path":"doc/heading"}],"final":"# 章\n\nEND"}),
+            json!({"id":id,"source":"|\n\nEND","slashTrigger":trigger,"steps":[{"text":prefix},{"text":"h1"},{"key":"enter"},{"slash":{"kind":"h1","query":"h1","request":false}},{"text":"章","path":"doc/heading"}],"final":"# 章\n\nEND"}),
         );
     }
     check(
@@ -70,6 +81,47 @@ fn trigger_membership_focus_and_keyboard_request() {
     check(
         json!({"id":"code","source":"~~~\nx|\n~~~","steps":[{"text":"/"},{"slash":{"closed":true}}],"final":"~~~\nx/\n~~~"}),
     );
+}
+
+#[test]
+fn switching_trigger_does_not_consume_existing_text() {
+    check(json!({
+        "id": "switch-trigger",
+        "source": "A |tail",
+        "steps": [
+            {"text": "/"},
+            {"slash": {"opened": true}},
+            {"slash": {"trigger": "middle-dot", "closed": true}},
+            {"text": " /"},
+            {"slash": {"closed": true}},
+            {"text": " 张·三 、"},
+            {"slash": {"closed": true}},
+            {"text": " ·"},
+            {"slash": {"opened": true}},
+            {"key": "escape"},
+            {"slash": {"closed": true}}
+        ],
+        "final": "A / / 张·三 、 ·tail"
+    }));
+}
+
+#[test]
+fn middle_dot_ime_commit_opens_after_preedit() {
+    check(json!({
+        "id": "middle-dot-ime",
+        "source": "A |tail",
+        "slashTrigger": "middle-dot",
+        "steps": [
+            {"composing": true, "value": "·", "unpublished": true},
+            {"sink": "·", "unpublished": true},
+            {"slash": {"closed": true}},
+            {"composing": false, "value": ""},
+            {"slash": {"opened": true}},
+            {"key": "escape"},
+            {"slash": {"closed": true}}
+        ],
+        "final": "A ·tail"
+    }));
 }
 #[test]
 fn preserve_unselected_author_source_when_inserting_a_block() {

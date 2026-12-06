@@ -101,11 +101,9 @@ static GLASS_SHADOWS: LazyLock<[Vec<BoxShadow>; 2]> = LazyLock::new(|| {
 
 const GLASS_DESCRIPTION: AdaptiveColor = AdaptiveColor::rgb(0x292d3b, 0xdde4ef);
 
-const MICA_WASH: [(&str, u32, u32); 3] = [
-    ("mica-wash-warm", 0xfcf0ef, 0x211925),
-    ("mica-wash-iris", 0xefefff, 0x171936),
-    ("mica-wash-celadon", 0xeaf8f6, 0x14232a),
-];
+const SHELL_WASH_START: &str = "shell-wash-start";
+const SHELL_WASH_MIDDLE: &str = "shell-wash-middle";
+const SHELL_WASH_END: &str = "shell-wash-end";
 
 fn glass_design_style(theme: &str, token: &str, property: &str) -> nsh_core::Style {
     let css = DESIGN["themes"][theme][token]
@@ -180,19 +178,10 @@ fn build_palette(id: PaletteId) -> Tokens {
             parse(&DESIGN["fallback"]["dark"]["shell"]),
         );
         palette.set_color("shell-solid", shell);
-        for (name, light, dark) in MICA_WASH {
-            palette.set_color(
-                name,
-                AdaptiveColor::new(rgb(light).alpha(0.78), rgb(dark).alpha(0.80)),
-            );
-        }
     } else {
         let shell = required(&palette, "mica-shell").map(|color| color.alpha(1.0));
         palette.set_color("shell-solid", shell);
         for (name, source) in [
-            ("mica-wash-warm", "mica-statusbar"),
-            ("mica-wash-iris", "mica-shell"),
-            ("mica-wash-celadon", "mica-sidebar"),
             ("glass-solid", "paper-subtle"),
             ("glass-label", "ink-1"),
             ("glass-description", "muted-readable"),
@@ -335,10 +324,10 @@ pub(super) fn mica_shell<S: Styled>(style: S) -> S {
             |style| {
                 style
                     .bg_linear(deg(132.0))
-                    .gradient_from(|| color("mica-wash-warm"))
-                    .gradient_via(|| color("mica-wash-iris"))
+                    .gradient_from(|| color(SHELL_WASH_START))
+                    .gradient_via(|| color(SHELL_WASH_MIDDLE))
                     .gradient_via_position(nsh_core::geometry::percentage(0.55))
-                    .gradient_to(|| color("mica-wash-celadon"))
+                    .gradient_to(|| color(SHELL_WASH_END))
             },
         )
 }
@@ -757,6 +746,59 @@ impl SystemColors {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_wash_uses_the_five_designed_palette_stops_with_or_without_mica() {
+        let expected = [
+            (
+                [0xfcf0ef, 0xefefff, 0xeaf8f6],
+                [0x211925, 0x171936, 0x14232a],
+            ),
+            (
+                [0xe8f0fc, 0xe7eefa, 0xe2f4f4],
+                [0x131b32, 0x101a34, 0x0e2329],
+            ),
+            (
+                [0xfaf1df, 0xf2f2e6, 0xe6f2ec],
+                [0x221d15, 0x181e18, 0x13211c],
+            ),
+            (
+                [0xfcefe3, 0xf9ecf0, 0xfbf0e6],
+                [0x261b14, 0x23131c, 0x241813],
+            ),
+            (
+                [0xf7f5f2, 0xeff3f8, 0xeef2f6],
+                [0x1a1b1f, 0x151921, 0x161a20],
+            ),
+        ];
+        for (id, (light, dark)) in PaletteId::ALL.into_iter().zip(expected) {
+            let system = SystemVisuals {
+                transparency: Some(true),
+                mica_applied: true,
+                high_contrast: None,
+            };
+            let live = system.palette(id);
+            let fallback = SystemVisuals {
+                mica_applied: false,
+                ..system
+            }
+            .palette(id);
+            let stops = [SHELL_WASH_START, SHELL_WASH_MIDDLE, SHELL_WASH_END];
+            for ((stop, light), dark) in stops.into_iter().zip(light).zip(dark) {
+                let blended = required(&live, stop);
+                assert_eq!(required(&fallback, stop), blended);
+                assert_eq!(
+                    blended.map(|tone| tone.alpha(1.0)),
+                    AdaptiveColor::rgb(light, dark)
+                );
+            }
+            assert_eq!(live.color("paper"), fallback.color("paper"));
+            assert_eq!(
+                live.color("shell-active-edge"),
+                fallback.color("shell-active-edge")
+            );
+        }
+    }
 
     #[test]
     fn workbench_palettes_have_the_designed_light_and_dark_ribbons() {

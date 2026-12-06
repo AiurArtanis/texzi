@@ -582,6 +582,54 @@ impl Rv {
         self.dispatch(tr);
         true
     }
+    pub(super) fn collapsed_block_positions(&self) -> Vec<u32> {
+        let tree = self.tree.borrow();
+        let mut positions: Vec<_> = tree
+            .folds
+            .closed
+            .keys()
+            .filter_map(|&id| u32::try_from(tree.pos(id)?).ok())
+            .collect();
+        positions.sort_unstable();
+        positions
+    }
+
+    pub(super) fn restore_collapsed_blocks(&self, state: &EditorState) {
+        if !self.props.outline_folding.get_untracked() {
+            return;
+        }
+        let positions = self.props.initial_collapsed_blocks.get_untracked();
+        if positions.is_empty() {
+            return;
+        }
+        let mut tree = self.tree.borrow_mut();
+        let selection = state.selection();
+        let anchor = selection.anchor();
+        let head = if selection.as_node().is_some() {
+            selection.from()
+        } else {
+            selection.head()
+        };
+        for position in positions {
+            let pos = position as usize;
+            let Some(id) = tree.id_at(pos) else { continue };
+            let Some(span) = target(&tree, state, id) else {
+                continue;
+            };
+            if span.range.contains(&anchor) || span.range.contains(&head) {
+                continue;
+            }
+            if let Some(node) = state.doc().node_at(pos) {
+                tree.folds.closed.insert(id, node);
+            }
+        }
+        let needs_refresh = !tree.folds.closed.is_empty();
+        drop(tree);
+        if needs_refresh {
+            self.sync_tree(state);
+        }
+    }
+
     pub(super) fn fold_button(&self, id: u64) -> Option<bool> {
         if !self.props.outline_folding.get_untracked() {
             return None;

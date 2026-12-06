@@ -2125,7 +2125,7 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
     let folder_open = lookup(&keys, "ctrl+shift+o");
     assert!(folder_open.consumed());
     assert_ne!(open_file, folder_open);
-    for removed in ["ctrl+p", "ctrl+shift+p", "f1"] {
+    for removed in ["ctrl+p", "ctrl+shift+p", "ctrl+h", "f1"] {
         assert!(!lookup(&keys, removed).consumed(), "{removed}");
     }
     key(&mut core, &keys, "ctrl+k");
@@ -2189,7 +2189,15 @@ fn spotlight_uses_single_strokes_and_preserves_query_focus_and_composition() {
     };
     key(&mut core, &keys, "ctrl+w");
     let (keys, _) = drain(&mut core);
-    key(&mut core, &keys, "ctrl+h");
+    assert!(!lookup(&keys, "ctrl+h").consumed());
+    key(&mut core, &keys, "ctrl+f");
+    let (_, labels) = drain(&mut core);
+    let expand = labels
+        .iter()
+        .find_map(|(&id, name)| (name == "显示或收起替换").then_some(id))
+        .expect("the single find entry exposes the replacement toggle");
+    assert!(!labels.values().any(|label| label == "替换为"));
+    assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
     let (mut keys, labels) = drain(&mut core);
     for label in ["查找文字", "替换为"] {
         let field = labels

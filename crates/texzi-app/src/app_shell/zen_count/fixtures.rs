@@ -84,6 +84,7 @@ impl Screen {
                                         | "格式命令"
                                         | "切换到纯文本"
                                         | "查找文字"
+                                        | "显示或收起替换"
                                         | "替换为"
                                         | "关闭文内查找"
                                 )
@@ -397,10 +398,18 @@ fn zen_keeps_mounted_find_and_replace_inputs_focused() {
         .build()
         .unwrap();
     let _runtime = runtime.enter();
-    for (hotkey, label) in [("ctrl+f", "查找文字"), ("ctrl+h", "替换为")] {
+    for label in ["查找文字", "替换为"] {
         let (mut core, mut screen, _) =
             mount_counting_workbench(&runtime, Size::new(px(960.0), px(640.0)));
-        screen.key(&mut core, hotkey);
+        screen.key(&mut core, "ctrl+f");
+        if label == "替换为" {
+            assert!(core.component_event(
+                screen.controls["显示或收起替换"],
+                EventKind::Press,
+                &EventPayload::None,
+            ));
+            screen.display_frame(&mut core);
+        }
         let field = screen.controls[label];
         screen.focus_input(&mut core, field);
         let content = "当前搜索";

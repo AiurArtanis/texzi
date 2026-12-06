@@ -21,6 +21,7 @@ pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_qu
 mod quiet_move;
 mod wiki;
 pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiIndex, WikiLink};
+mod reading_marks;
 mod slash;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
@@ -45,7 +46,7 @@ use nsh_core::prelude::*;
 #[cfg(all(test, windows))]
 pub(crate) use slash::tests::test_slash_action;
 pub(crate) use slash::verified_edits as slash_edits;
-pub(crate) use slash::{SlashItem, SlashKind, SlashMenu, SlashOutcome, SlashTarget};
+pub(crate) use slash::{SlashItem, SlashKind, SlashMenu, SlashOutcome, SlashTarget, SlashTrigger};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -67,6 +68,7 @@ pub struct RichOwner {
     pending_equation: Cell<Option<(u64, usize)>>,
     equation_prefix: Cell<Option<(u64, usize)>>,
     auto_cjk_spacing: Cell<bool>,
+    slash_trigger: Cell<SlashTrigger>,
     native: Rc<NativeView>,
     projection: RefCell<Projection>,
     cell_history: RefCell<HashMap<texzi_document::StateToken, (usize, usize)>>,
@@ -227,6 +229,7 @@ impl RichOwner {
             pending_equation: Cell::new(None),
             equation_prefix: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
+            slash_trigger: Cell::new(SlashTrigger::default()),
             native,
             projection: RefCell::new(p),
             cell_history: Default::default(),
@@ -1071,6 +1074,7 @@ struct ImplicitTableRoundtrip {
 pub struct ModeGate {
     wiki_images: RefCell<Arc<crate::rich_projection::wiki_images::Scope>>,
     auto_cjk_spacing: Cell<bool>,
+    slash_trigger: Cell<SlashTrigger>,
     pdf_document_path: Cell<Option<Signal<Option<std::path::PathBuf>>>>,
     source: Rc<NativeView>,
     rich: Rc<NativeView>,
@@ -1137,6 +1141,7 @@ impl ModeGate {
             wiki_images: RefCell::default(),
             pdf_document_path: Cell::new(None),
             auto_cjk_spacing: Cell::new(false),
+            slash_trigger: Cell::new(SlashTrigger::default()),
             source,
             rich,
             active: RefCell::new(None),
@@ -1445,6 +1450,7 @@ impl ModeGate {
         let next = prepare()?;
         next.pdf_document_path.set(self.pdf_document_path.get());
         next.auto_cjk_spacing.set(self.auto_cjk_spacing.get());
+        next.slash_trigger.set(self.slash_trigger.get());
         let origin = self.source.snapshot()?;
         let state = next.session.state();
         let destination = {

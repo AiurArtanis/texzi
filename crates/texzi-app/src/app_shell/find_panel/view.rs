@@ -114,6 +114,10 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 .gap(px(6.0))
                 .child(
                     action("显示或收起替换")
+                        .accessibility_state(move || AccessibilityState {
+                            expanded: Some(mode.get() == "replace"),
+                            ..AccessibilityState::default()
+                        })
                         .h(px(22.0))
                         .child(text(glyph))
                         .on_press(move |_: &()| {

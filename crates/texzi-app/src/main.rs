@@ -129,6 +129,21 @@ mod app {
         zen: bool,
         body_size: f32,
     ) -> nsh_base::rich_editor::view::RichEditorClasses {
+        let inset = if zen {
+            "p-0"
+        } else if wide {
+            "px-[44px] pt-[24px] pb-8"
+        } else {
+            "p-4"
+        };
+        rich_classes_with_inset(body_size, inset, zen)
+    }
+
+    pub(crate) fn rich_classes_with_inset(
+        body_size: f32,
+        inset: &str,
+        zen: bool,
+    ) -> nsh_base::rich_editor::view::RichEditorClasses {
         use std::collections::BTreeMap;
         let mut classes = nsh_base::rich_editor::view::RichEditorClasses::default();
         let default_body_size = crate::origami::font_size("richBody");
@@ -141,13 +156,6 @@ mod app {
             )
         };
         let size_only = |size, style| format!("text-[{:.2}px] {style}", size * scale);
-        let inset = if zen {
-            "p-0"
-        } else if wide {
-            "px-[44px] pt-[24px] pb-8"
-        } else {
-            "p-4"
-        };
         classes.content = Some(typography(default_body_size, 26.0, inset).into());
         classes.image_paragraph = Some(size_only(
             12.0,

@@ -10,6 +10,8 @@ mod language_picker;
 mod large_file;
 mod line_endings;
 mod outline_panel;
+#[cfg(all(test, windows))]
+mod reading_column_tests;
 mod rich_block_menu;
 mod rich_equation;
 #[cfg(test)]
@@ -17,6 +19,7 @@ mod rich_form_tests;
 mod rich_slash;
 mod rich_slash_insert;
 mod rich_toolbar;
+mod save_overwrite;
 mod save_status;
 #[cfg(test)]
 mod settings_feedback_tests;
@@ -275,11 +278,13 @@ struct Document {
     wrap: Signal<Option<bool>>,
     tab_size: Signal<Option<u32>>,
     retained_scroll: Signal<Option<(bool, f32, f32)>>,
+    folded_blocks: RefCell<Option<(u64, Vec<u32>)>>,
     auto_save: Rc<auto_save::State>,
     pending_mode: Signal<Option<bool>>,
     import_complete: Cell<bool>,
     body: ElementRef,
     page_zoom: workspace_motion::PageZoom,
+    auxiliary: outline_panel::PaneState,
 }
 impl Document {
     fn editable_body_ready(&self) -> bool {
@@ -408,6 +413,7 @@ struct RichControlSet {
 enum FormatAction {
     Command(&'static str),
     Paragraph,
+    BlockActions,
     Link,
     Image,
     Table,
@@ -442,6 +448,7 @@ const FORMAT_ACTIONS: &[(&str, FormatAction)] = &[
         FormatAction::Command("texzi.markdown.inlineCode"),
     ),
     ("段落样式", FormatAction::Paragraph),
+    ("当前块操作", FormatAction::BlockActions),
     ("插入或编辑链接", FormatAction::Link),
     ("图片属性", FormatAction::Image),
     ("表格操作", FormatAction::Table),
@@ -628,6 +635,7 @@ struct Shell {
     source_ref: Cell<Option<ComponentRef<Editor>>>,
     modal: Rc<Cell<bool>>,
     draft_dialog_host: ElementRef,
+    save_overwrite: save_overwrite::Confirmation,
     draft_close_focus_epoch: Cell<u64>,
     auto_saving: Signal<Option<u64>>,
     saving_explicitly: Signal<bool>,
@@ -1111,6 +1119,7 @@ impl Shell {
             source_ref: Cell::new(None),
             modal: Rc::new(Cell::new(false)),
             draft_dialog_host: element_ref(),
+            save_overwrite: save_overwrite::Confirmation::new(),
             draft_close_focus_epoch: Cell::new(0),
             auto_saving: signal(None),
             saving_explicitly: signal(false),
@@ -1331,7 +1340,11 @@ impl Shell {
             let escape = s.clone();
             computed(move || {
                 escape.zen_source_escape()
-                    || (escape.navigation_drawer_open() && escape.panel.get().is_empty())
+                    || ((escape.navigation_drawer_open()
+                        || escape
+                            .current()
+                            .is_some_and(|doc| outline_panel::drawer_open(&doc)))
+                        && escape.panel.get().is_empty())
             })
         };
         let escape = s.clone();
@@ -1451,7 +1464,7 @@ impl Shell {
             self.drawer().set(true);
             return;
         }
-        if matches!(self.panel.get().as_str(), "folder" | "outline") {
+        if self.panel.get() == "folder" {
             self.close_panel();
             self.drawer().set(true);
         } else if self.settings_active() {
@@ -1467,21 +1480,6 @@ impl Shell {
             && !self.zen.get()
             && !self.settings_active()
             && !self.is_quiet_writing()
-    }
-
-    fn toggle_outline(self: &Rc<Self>) {
-        if self.escape_blocked() || self.zen.get() {
-            return;
-        }
-        if self.panel.with(|panel| panel == "outline") {
-            self.close_panel();
-            return;
-        }
-        self.close_panel();
-        self.compact_drawer.set(false);
-        self.toolbox_open.set(false);
-        self.show_documents();
-        self.panel.set("outline".into());
     }
 
     fn show_title_menu(self: &Rc<Self>, group: Option<MenuGroup>) {
@@ -1610,11 +1608,13 @@ impl Shell {
             wrap,
             tab_size: self.owner.run(|| signal(None)),
             retained_scroll: self.owner.run(|| signal(None)),
+            folded_blocks: RefCell::new(None),
             auto_save: self.owner.run(|| Rc::new(auto_save::State::new())),
             pending_mode: self.owner.run(|| signal(None)),
             import_complete: Cell::new(false),
             body: self.owner.run(element_ref),
             page_zoom: self.owner.run(workspace_motion::PageZoom::new),
+            auxiliary: self.owner.run(outline_panel::PaneState::new),
         })
     }
     fn show_new(&self, doc: Rc<Document>) {
@@ -1756,8 +1756,8 @@ impl Shell {
         if id == text_transform_panel::COMMAND {
             return text_transform_panel::command_block_reason(self);
         }
-        if id == crate::native_menu::OUTLINE_COMMAND && self.zen.get() {
-            return Some("请先退出专注模式。".into());
+        if id == crate::native_menu::OUTLINE_COMMAND && !outline_panel::command_available(self) {
+            return Some("请先打开 Markdown 富文本或代码文档。".into());
         }
         if id == "texzi.view.openPagedPreview" && !large_file::current_page_available(self) {
             return Some(NO_PAGED_PREVIEW.into());
@@ -1889,8 +1889,9 @@ impl Shell {
         }
         self.quick_scanning.set(false);
         if explain {
-            self.quick_notice
-                .set("已取消目录扫描；已打开和最近文件仍可选择".into());
+            let message = "已取消目录扫描；已打开和最近文件仍可选择";
+            self.quick_notice.set(message.into());
+            self.notice.set(message.into());
         }
     }
     fn start_quick(self: &Rc<Self>, root: Option<PathBuf>) {
@@ -1926,12 +1927,21 @@ impl Shell {
             shell.quick_scanning.set(false);
             match result {
                 Ok(report) => {
+                    if let Some(error) = report.errors.first() {
+                        shell.notice.set(format!("部分目录候选无法读取：{error}"));
+                    } else if report.limited {
+                        shell
+                            .notice
+                            .set("已达到目录扫描上限，部分结果未列出。".into());
+                    }
                     shell.quick_notice.set(SearchStatus::quick(&report, limits));
                     shell.quick_files.set(report.files);
                 }
-                Err(error) => shell
-                    .quick_notice
-                    .set(format!("目录候选扫描失败：{error}").into()),
+                Err(error) => {
+                    let message = format!("目录候选扫描失败：{error}");
+                    shell.quick_notice.set(message.clone().into());
+                    shell.notice.set(message);
+                }
             }
         });
     }
@@ -2291,6 +2301,7 @@ impl Shell {
             let mut use_utf8 = false;
             let mut destination = original.clone();
             let mut alias = None;
+            let mut overwrite = None;
             loop {
                 if choose_path {
                     let dialog = save_path_dialog(original.as_deref(), save_as);
@@ -2306,6 +2317,26 @@ impl Shell {
                         Some(old) => original_save_alias(old, selected).await,
                         None => None,
                     };
+                    overwrite = None;
+                    if alias.is_none() && original.as_deref() != Some(selected) {
+                        let candidate = selected.to_owned();
+                        let target = blocking(move || {
+                            texzi_document::files::save::ExistingSaveTarget::pin(&candidate)
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())?;
+                        if let Some(target) = target {
+                            if !self
+                                .save_dialog(|| self.save_overwrite.ask(selected.to_owned()))
+                                .await
+                            {
+                                self.show_cancelled_save(saved);
+                                return Ok(());
+                            }
+                            overwrite = Some(Arc::new(target));
+                        }
+                    }
                     choose_path = false;
                 }
                 let path = destination.as_ref().unwrap();
@@ -2318,13 +2349,18 @@ impl Shell {
                 let replace = original.as_deref() == Some(path.as_path());
                 let pending_notice = format!("正在保存 {}", doc.name());
                 self.notice.set(pending_notice.clone());
-                let result = match &alias {
-                    Some(proof) => {
+                let result = match (&alias, &overwrite) {
+                    (Some(proof), _) => {
                         doc.source
                             .save_original_alias(path.clone(), proof.clone(), use_utf8)
                             .await
                     }
-                    None => doc.source.save_file(path.clone(), replace, use_utf8).await,
+                    (_, Some(target)) => {
+                        doc.source
+                            .save_confirmed_overwrite(path.clone(), target.clone(), use_utf8)
+                            .await
+                    }
+                    (None, None) => doc.source.save_file(path.clone(), replace, use_utf8).await,
                 };
                 match result {
                     Ok(completion) => {
@@ -2945,11 +2981,13 @@ impl Shell {
             wrap,
             tab_size: doc.tab_size,
             retained_scroll: signal(None),
+            folded_blocks: RefCell::new(None),
             auto_save: doc.auto_save.clone(),
             pending_mode: signal(None),
             import_complete: Cell::new(doc.import_complete.get()),
             body: element_ref(),
             page_zoom: workspace_motion::PageZoom::new(),
+            auxiliary: outline_panel::PaneState::new(),
         }))
     }
     fn focus_group(&self, index: u8) {
@@ -3033,11 +3071,14 @@ impl Shell {
     }
 
     fn handle_rich_escape(self: &Rc<Self>, document: u64, second: bool) {
-        if (self.zen.get() || self.navigation_drawer_open())
-            && self.second_active.get() == second
-            && self
-                .current()
-                .is_some_and(|doc| doc.id == document && doc.gate.rich_mode.get())
+        if self.second_active.get() == second
+            && self.current().is_some_and(|doc| {
+                doc.id == document
+                    && doc.gate.rich_mode.get()
+                    && (self.zen.get()
+                        || self.navigation_drawer_open()
+                        || outline_panel::drawer_open(&doc))
+            })
         {
             self.handle_escape();
         }
@@ -3064,11 +3105,12 @@ impl Shell {
             self.zen_exit.escape(None, true);
             text_transform_panel::escape(self);
         } else if !self.panel.get().is_empty()
-            && !(self.is_quiet_writing()
-                && matches!(self.panel.get().as_str(), "outline" | "folder"))
+            && !(self.is_quiet_writing() && self.panel.get() == "folder")
         {
             self.zen_exit.escape(None, true);
             self.close_panel();
+        } else if outline_panel::dismiss_drawer(self) {
+            self.zen_exit.escape(None, true);
         } else if self.toolbox_visible() {
             self.dismiss_toolbox();
         } else if self.navigation_drawer_open() {
@@ -3096,7 +3138,7 @@ impl Shell {
         let owned_editor_panel = find_panel::is_open(&panel)
             || matches!(
                 panel.as_str(),
-                goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL | "outline"
+                goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL
             );
         if panel == line_endings::PANEL {
             self.line_endings_target.set(None);
@@ -3355,7 +3397,7 @@ impl Shell {
             crate::native_menu::TYPEWRITER_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Typewriter),
             crate::native_menu::WRITING_SPOTLIGHT_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Spotlight),
             crate::native_menu::QUIET_WRITING_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Quiet),
-            crate::native_menu::OUTLINE_COMMAND => self.toggle_outline(),
+            crate::native_menu::OUTLINE_COMMAND => outline_panel::toggle(self),
             "texzi.view.exitZen"=>self.set_zen(false),
             "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
             "texzi.commandPalette.open"=>self.open_spotlight(QuickScope::Commands),
@@ -3372,13 +3414,13 @@ impl Shell {
             },
             "texzi.group.focusIndex"=>self.panel.set("groups".into()),
             "texzi.markdown.toggleSource"=>if let Some(doc)=self.current(){let target = !doc.displayed_rich(); self.choose_editor_mode(doc, target);},
-            "texzi.find.open"|"texzi.find.replaceOpen"=>find_panel::open(self,id.ends_with("replaceOpen")),
+            "texzi.find.open"=>find_panel::open(self,false),
             "texzi.find.next"=>self.find(false),"texzi.find.previous"=>self.find(true),"texzi.find.close"=>self.close_panel(),
             "texzi.find.replaceOne"|"texzi.find.replaceAll"=>find_panel::replace(self,id.ends_with("All")),
             "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get())=>find_panel::select_all(self),
             "texzi.find.selectAllMatches"=>find_panel::select_all(self),
             "texzi.appearance.light"=>self.set_theme("light"),"texzi.appearance.dark"=>self.set_theme("dark"),
-            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑、查找和替换。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开统一搜索。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出专注模式，也可连按两次 Esc 退出。\n文内查找：Ctrl+F 打开、F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
+            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开统一搜索。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出专注模式，也可连按两次 Esc 退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
             "texzi.help.about"=>self.explain("关于 texzi","texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。"),
             _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
         }
@@ -3460,6 +3502,14 @@ impl Shell {
                     if target_rich {
                         doc.gate.to_rich_in_background(&still_open).await;
                     } else {
+                        *doc.folded_blocks.borrow_mut() = doc
+                            .source
+                            .snapshot()
+                            .ok()
+                            .zip(doc.rich_reference.api::<RichEditorApi>())
+                            .map(|(source, view)| {
+                                (source.revision, view.collapsed_block_positions())
+                            });
                         doc.gate.to_source();
                     }
                     if doc.gate.rich_mode.get() == target_rich {
@@ -3519,6 +3569,7 @@ impl Shell {
         button_focused: Rc<Cell<bool>>,
     ) {
         let shell = self.clone();
+        let target = Rc::new(rich_toolbar::SelectionTarget::capture(&doc));
         self.owner.run(|| {
             spawn(async move {
                 let Some(bounds) = anchor.measure().await else {
@@ -3531,6 +3582,7 @@ impl Shell {
                             .current()
                             .is_some_and(|current| Rc::ptr_eq(&current, &doc))
                         && doc.displayed_rich()
+                        && target.still_matches(&doc)
                         && doc.pending_mode.get().is_none()
                         && !shell.escape_blocked()
                 };
@@ -3547,6 +3599,7 @@ impl Shell {
                     .map(|&(label, action)| {
                         let shell = shell.clone();
                         let doc = doc.clone();
+                        let target = target.clone();
                         let reason = action
                             .command_id()
                             .and_then(|id| availability.get(id))
@@ -3561,6 +3614,7 @@ impl Shell {
                                 if shell.second_active.get() == second
                                     && !shell.escape_blocked()
                                     && !shell.handoff_pending.get()
+                                    && target.still_matches(&doc)
                                     && action.command_id().is_none_or(|id| {
                                         rich_toolbar::format_unavailable(&shell, &doc, id).is_none()
                                     })
@@ -3645,6 +3699,12 @@ impl Shell {
         let result = match action {
             FormatAction::Command(id) => return self.run(id),
             FormatAction::Paragraph => doc.controls.blocks.begin(),
+            FormatAction::BlockActions => {
+                if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
+                    api.request_current_block_menu();
+                }
+                return;
+            }
             FormatAction::Link => doc.controls.resources.begin(ResourceKind::Link),
             FormatAction::Image => doc.controls.resources.begin(ResourceKind::Image),
             FormatAction::Table => return self.open_table_toolbox(doc),
@@ -3724,7 +3784,6 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.group.focusIndex"
                 | "texzi.markdown.toggleSource"
                 | "texzi.find.open"
-                | "texzi.find.replaceOpen"
                 | "texzi.find.next"
                 | "texzi.find.previous"
                 | "texzi.find.close"
@@ -3757,7 +3816,6 @@ fn document_action(id: &str) -> bool {
                 | "texzi.file.saveAs"
                 | line_endings::COMMAND
                 | "texzi.find.open"
-                | "texzi.find.replaceOpen"
                 | "texzi.find.next"
                 | "texzi.find.previous"
                 | "texzi.find.replaceOne"
@@ -3825,6 +3883,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             .as_bool()
             .unwrap_or_default();
         spacing_gate.set_auto_cjk_spacing(enabled);
+        let (trigger, _) = spacing.effective(settings::MARKDOWN_COMMAND_TRIGGER, None);
+        spacing_gate.set_slash_trigger(crate::rich_owner::SlashTrigger::from_setting(
+            trigger.as_str().unwrap_or_default(),
+        ));
     });
     let history_shell = Rc::downgrade(&s);
     let history_doc = Rc::downgrade(&doc);
@@ -3854,8 +3916,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let height_doc = doc.clone();
     let font_shell = s.clone();
     let map_shell = s.clone();
-    let map_source = doc.source.clone();
     let map_document = doc.clone();
+    let viewport = doc.auxiliary.viewport;
     let lines_shell = s.clone();
     let folder_match = s.folder_match;
     let current_panel = s.panel;
@@ -3882,26 +3944,62 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let breadcrumb_shell = s.clone();
     let toolbar_doc = doc.clone();
     let toolbar_shell = s.clone();
+    let toolbar_visible_doc = doc.clone();
     let path = doc.path;
     let root = s.root;
     let zen_doc = doc.clone();
     let status_doc = doc.clone();
     let zen = s.zen;
+    let toolbar_visible =
+        computed(move || !zen.get() && can_show_mode_button(&toolbar_visible_doc));
     let markdown_doc = doc.clone();
     let markdown = computed(move || markdown_doc.is_markdown());
     let column_shell = s.clone();
-    let reading_width = computed(move || {
-        column_shell
-            .zen
-            .get()
-            .then(|| column_shell.zen_reading_width(rich_mode.get()))
+    let numbered_lines = {
+        let shell = s.clone();
+        let gate = doc.gate.clone();
+        computed(move || {
+            if rich_mode.get() && shell.preference(settings::LINE_NUMBERS) == true {
+                gate.source_line_marks()
+            } else {
+                (0, Vec::new())
+            }
+        })
+    };
+    let gutter_width = move || {
+        numbered_lines.with(|(lines, _)| nsh_base::rich_editor::view::source_gutter_width(*lines))
+    };
+    let available = signal(Size {
+        width: px(0.0),
+        height: px(0.0),
     });
-    let paper_width = signal(px(0.0));
-    let wide_paper = computed(move || paper_width.get().0 >= 740.0 && !zen.get());
+    let horizontal_inset = computed(move || {
+        if available.get().width.0 >= 600.0 {
+            24.0
+        } else {
+            8.0
+        }
+    });
+    let reading_width = computed(move || {
+        if column_shell.zen.get() {
+            return Some(column_shell.zen_reading_width(rich_mode.get()));
+        }
+        rich_mode.get().then(|| {
+            let body = column_shell
+                .preference(settings::MARKDOWN_CONTENT_WIDTH)
+                .as_u64()
+                .unwrap_or(720) as f32;
+            px(body + horizontal_inset.get() * 2.0 + gutter_width())
+        })
+    });
+    let paper_size = signal(Size {
+        width: px(0.0),
+        height: px(0.0),
+    });
+    let wide_paper = computed(move || paper_size.get().width.0 >= 600.0 && !zen.get());
     let table_display_width = computed(move || {
-        wide_paper
-            .get()
-            .then(|| px((paper_width.get().0 - 88.0).min(732.0)))
+        let width = paper_size.get().width.0 - horizontal_inset.get() * 2.0 - gutter_width();
+        (width > 0.0 && !zen.get()).then(|| px(width))
     });
 
     let content = view()
@@ -3918,9 +4016,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         .max_w(relative(1.0))
         .self_center()
         .on_layout(move |bounds: &Bounds<Points>| {
-            let width = bounds.size.width;
-            if paper_width.get_untracked() != width {
-                paper_width.set(width);
+            if paper_size.get_untracked() != bounds.size {
+                paper_size.set(bounds.size);
             }
         })
         .child(when(
@@ -4015,6 +4112,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let rich_escape = table.clone();
                 let typography = controls_shell.clone();
                 let zoomed = focus_doc.clone();
+                let fold_doc = focus_doc.clone();
                 // Use the native view that owns the editor and its viewport tools.
                 let focus_scope = body;
                 focus_scope.on_focus_in(move || focus_shell.body_focused(&focus_doc, second, true));
@@ -4050,8 +4148,30 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .component_ref(&rich_reference)
                                     .editor(rich.session())
                                     .editable(move || !handoff.get())
+                                    .source_line_count(move || numbered_lines.with(|(count, _)| *count))
+                                    .source_line_numbers(move || {
+                                        use nsh_base::rich_editor::view::RichEditorLineNumber;
+                                        numbered_lines.with(|(_, marks)| {
+                                            marks.iter().map(|&(position, line)| RichEditorLineNumber {
+                                                position,
+                                                line,
+                                            }).collect()
+                                        })
+                                    })
                                     .outline_folding(true)
-                                    .block_drag_handles(true)
+                                    .markdown_table_layout(true)
+                                    .code_block_horizontal_scroll(true)
+                                    .leading_block_gutter(true)
+                                    .initial_collapsed_blocks(move || {
+                                        let Ok(source) = fold_doc.source.snapshot() else {
+                                            return Vec::new();
+                                        };
+                                        fold_doc.folded_blocks.borrow()
+                                            .as_ref()
+                                            .filter(|(revision, _)| *revision == source.revision)
+                                            .map(|(_, positions)| positions.clone())
+                                            .unwrap_or_default()
+                                    })
                                     .on_block_menu_request(block_menu)
                                     .application_shortcuts({
                                         let mut strokes =
@@ -4060,11 +4180,17 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                         strokes
                                     })
                                     .classes(move || {
-                                        crate::app::rich_classes_for_editor(
-                                            wide_paper.get(),
-                                            zen.get(),
-                                            typography.rich_body_font_size() * zoomed.page_zoom.scale(),
-                                        )
+                                        let size = typography.rich_body_font_size() * zoomed.page_zoom.scale();
+                                        if zen.get() {
+                                            crate::app::rich_classes_with_inset(size, "p-0", true)
+                                        } else {
+                                            let inset = horizontal_inset.get();
+                                            crate::app::rich_classes_with_inset(
+                                                size,
+                                                &format!("px-[{inset}px] pt-4 pb-8"),
+                                                false,
+                                            )
+                                        }
                                     })
                                     .table_display_width(move || table_display_width.get())
                                     .auto_focus(move || {
@@ -4081,7 +4207,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             .child(table.layer(focus))
                                             .child(equation),
                                     )
-                                    .bubble_menu(view().items_start().child(slash.layer()))
+                                    .bubble_menu(view().items_start().child(slash.layer(paper_size)))
                                     .bubble_menu_placement(nsh_core::overlay::Placement::Bottom)
                                     .on_paste_files(move |files: &nsh_base::rich_editor::view::RichEditorPastedFiles| {
                                         paste_gate.paste_quiet_images(image_document_path, files);
@@ -4120,13 +4246,9 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let wrap_limit_doc = wrap_doc.clone();
                 let wrap_limited = computed(move || wrap_limit_doc.source_wrap_limited());
                 let map_shell = map_shell.clone();
-                let map_source = map_source.clone();
                 let map_document = map_document.clone();
-                let map_enabled = computed(move || {
-                    map_document.editable_body_ready()
-                        && map_shell.preference(settings::MINIMAP) == true
-                });
-                let viewport = signal((0, 0));
+                let map_enabled =
+                    computed(move || outline_panel::minimap_visible(&map_shell, &map_document));
                 let syntax_doc = source_focus_doc.clone();
                 let syntax = computed(move || syntax_doc.source_syntax());
                 let find_feedback = finder.clone();
@@ -4223,10 +4345,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .min_w(px(0.0))
                     .on_layout(move |_: &Bounds<Points>| laid_out.set(true))
                     .child(editor)
-                    .child(when(
-                        move || map_enabled.get(),
-                        move || minimap::render(map_source.clone(), viewport),
-                    ))
             }),
         )
         .child(
@@ -4244,6 +4362,17 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 ),
         );
 
+    let content = view()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            if available.get_untracked() != bounds.size {
+                available.set(bounds.size);
+            }
+        })
+        .child(content);
+
     view()
         .relative()
         .flex_1()
@@ -4256,53 +4385,76 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let shell = breadcrumb_shell.clone();
                 move || !zen.get() && !shell.is_bookshelf()
             },
-            move || document_path_row(breadcrumb_shell.clone(), breadcrumb_doc.clone(), second),
-        ))
-        .child(when(
-            move || !zen.get(),
-            move || {
-                rich_toolbar::toolbar(
-                    toolbar_shell.clone(),
-                    toolbar_doc.clone(),
-                    second,
-                    wide_paper,
-                )
-            },
+            move || document_path_row(breadcrumb_shell.clone(), breadcrumb_doc.clone()),
         ))
         .child(
             view()
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(content)
-                .child(writing_modes::editor_layer(s.clone(), doc.clone(), second))
-                .child(find_panel::overlay(s.clone(), doc))
-                .child(text_transform_panel::overlay(s, second)),
+                .child(
+                    view()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        // Inset the viewport once. The overlay itself never
+                        // participates in the document's content layout.
+                        .pt(move || {
+                            px(if toolbar_visible.get() {
+                                rich_toolbar::HEIGHT
+                            } else {
+                                0.0
+                            })
+                        })
+                        .child(outline_panel::layout(
+                            s.clone(),
+                            doc.clone(),
+                            second,
+                            content,
+                        ))
+                        .child(writing_modes::editor_layer(s.clone(), doc.clone(), second))
+                        .child(find_panel::overlay(s.clone(), doc))
+                        .child(text_transform_panel::overlay(s, second)),
+                )
+                .child(when(
+                    move || toolbar_visible.get(),
+                    move || {
+                        view()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .z_index(4)
+                            .child(rich_toolbar::toolbar(
+                                toolbar_shell.clone(),
+                                toolbar_doc.clone(),
+                                second,
+                                wide_paper,
+                            ))
+                    },
+                )),
         )
 }
 
-fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
-    let pane = shell.clone();
-    let split = shell.clone();
+fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
     view()
+        .test_id(workbench_chrome::OMNIBAR_ID)
+        .h(px(workbench_chrome::OMNIBAR_HEIGHT))
+        .w_full()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
-        .px(px(10.0))
+        .pl(px(10.0))
+        .pr(px(8.0))
+        .gap(px(6.0))
         .flex_shrink_0()
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
-                .child(breadcrumbs::render_document(shell, doc)),
+                .child(breadcrumbs::render_document(shell.clone(), doc)),
         )
-        .child(when(
-            move || {
-                !pane.compact_menu()
-                    && !pane.settings_active()
-                    && pane.second_active.get() == second
-            },
-            move || workbench_chrome::split_control(split.clone()),
-        ))
+        .child(workbench_chrome::split_control(shell).test_id(workbench_chrome::OMNIBAR_SPLIT_ID))
 }
 
 fn breadcrumb_text(path: &Path, workspace: Option<&Path>) -> String {
@@ -4607,7 +4759,7 @@ fn groups(s: Rc<Shell>) -> AnyElement {
                                 let shell = path_shell.clone();
                                 move || !zen.get() && !shell.is_bookshelf()
                             },
-                            move || document_path_row(path_shell.clone(), path_doc.clone(), false),
+                            move || document_path_row(path_shell.clone(), path_doc.clone()),
                         ))
                         .child(large_file::viewer(
                             primary.clone(),
@@ -4787,7 +4939,7 @@ fn bookshelf_controls(shell: Rc<Shell>) -> impl IntoElement {
         .flex_shrink_0()
         .window_drag(false)
         .child(open_files_popup(shell.clone()))
-        .child(workbench_chrome::split_control(shell.clone()))
+        .child(workbench_chrome::split_control(shell.clone()).mr(px(4.0)))
         .child(when(
             move || !width.compact_menu(),
             move || workbench_layout_button(shell.clone()),
@@ -4882,11 +5034,8 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
     let search = s.clone();
     let toolbox = s.clone();
     let toolbox_selection = s.clone();
-    let outline = s.clone();
-    let outline_selected = s.panel;
     let settings = s.clone();
     let activity_window = s.clone();
-    let outline_window = s.clone();
     let settings_selected = s.settings_tab;
     view()
         .element_ref(&s.goto_line.chrome_focus())
@@ -4905,7 +5054,7 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
                 move || {
                     !s.settings_active()
                         && s.drawer().get()
-                        && !matches!(s.panel.get().as_str(), "folder" | "outline")
+                        && s.panel.get() != "folder"
                         && !s.toolbox_visible()
                 }
             },
@@ -4935,23 +5084,6 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
             None,
             move || toolbox_selection.toolbox_visible(),
             move || toolbox.toggle_toolbox(),
-        ))
-        .child(when(
-            move || {
-                let required = metric("title") + metric("status") + 5.0 * metric("rail") + 7.0;
-                outline_window.content_height() >= required
-            },
-            move || {
-                let outline = outline.clone();
-                activity_icon(
-                    OUTLINE_ICON,
-                    "文档大纲",
-                    34.0,
-                    None,
-                    move || outline_selected.with(|panel| panel == "outline"),
-                    move || outline.toggle_outline(),
-                )
-            },
         ))
         .child(view().flex_1().min_h(px(0.0)))
         .child(when(
@@ -5087,12 +5219,8 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     // An editor overlay can change `panel` without changing the sidebar.
     // Keep a visible toolbox mounted so its initial focus never replaces it.
     let folder_shell = s.clone();
-    let outline_shell = s.clone();
     let folder_search =
         computed(move || !folder_shell.is_quiet_writing() && panel.get() == "folder");
-    let outline = computed(move || {
-        !outline_shell.is_quiet_writing() && panel.with(|panel| panel == "outline")
-    });
     let width = s.sidebar_width;
     let start = s.sidebar_drag_start;
     let layout = s.clone();
@@ -5154,9 +5282,7 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     .justify_between()
                     .child(
                         text(move || {
-                            if outline.get() {
-                                "文档大纲"
-                            } else if header.toolbox_visible() {
+                            if header.toolbox_visible() {
                                 "文字工具箱"
                             } else {
                                 "资源管理器"
@@ -5169,18 +5295,14 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     .child(dynamic(move || {
                         let close = close.clone();
                         let toolbox = close.toolbox_visible();
-                        (compact || toolbox || outline.get()).then(|| {
-                            let label = if outline.get() {
-                                "关闭文档大纲"
-                            } else if toolbox {
+                        (compact || toolbox).then(|| {
+                            let label = if toolbox {
                                 "关闭文字工具箱"
                             } else {
                                 "关闭资源管理器"
                             };
                             icon_button(CLOSE_ICON, label, 24.0, 12.0).on_press(move |_: &()| {
-                                if outline.get() {
-                                    close.close_panel();
-                                } else if toolbox {
+                                if toolbox {
                                     close.dismiss_toolbox();
                                 } else {
                                     close.close_navigation_drawer();
@@ -5194,8 +5316,6 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
         .child(dynamic(move || {
             if folder_search.get() {
                 folder_search_panel(s.clone()).into_element()
-            } else if outline.get() {
-                outline_panel::panel(s.clone()).into_element()
             } else if s.toolbox_visible() {
                 toolbox::panel(s.clone())
             } else {
@@ -5557,8 +5677,8 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
             move || workbench_layout_button(layout.clone()),
         ))
         .child(when(
-            move || split_in_tabs.compact_menu() || split_in_tabs.settings_active(),
-            move || workbench_chrome::split_control(split_tab.clone()),
+            move || split_in_tabs.settings_active(),
+            move || workbench_chrome::split_control(split_tab.clone()).mr(px(4.0)),
         ))
 }
 
@@ -5732,6 +5852,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let workbench_focused = signal(false);
     let quick_trigger = signal(None::<Bounds<Points>>);
     let menu_bounds = signal(None::<Bounds<Points>>);
+    let save_confirmation = s.save_overwrite;
     s.draft_dialog_host
         .on_focus_in(move || workbench_focused.set(true));
     s.draft_dialog_host
@@ -5789,7 +5910,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         move || {
                             !window_metrics::sidebar_is_drawer(s.content_width())
                                 && (s.is_quiet_writing()
-                                    || matches!(nav_panel.get().as_str(), "folder" | "outline")
+                                    || nav_panel.get() == "folder"
                                     || s.toolbox_visible()
                                     || (s.sidebar.get() && !zen.get() && !s.settings_active()))
                         }
@@ -5960,7 +6081,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                 && if shell.is_quiet_writing() {
                                     shell.quiet_drawer.get()
                                 } else {
-                                    matches!(nav_panel.get().as_str(), "folder" | "outline")
+                                    nav_panel.get() == "folder"
                                         || shell.toolbox_visible()
                                         || (shell.compact_drawer.get()
                                             && !zen.get()
@@ -6033,6 +6154,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     )
             },
         ))
+        .child(save_confirmation.view())
         .child(dynamic(move || {
             let mode = quick.panel.get();
             if !is_quick_panel(&mode) {
@@ -6913,7 +7035,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let mode = s.panel.get();
     if matches!(
         mode.as_str(),
-        "" | "folder" | "outline" | text_transform_panel::PANEL | language_picker::PANEL
+        "" | "folder" | text_transform_panel::PANEL | language_picker::PANEL
     ) || is_quick_panel(&mode)
         || find_panel::is_open(&mode)
     {
