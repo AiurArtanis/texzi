@@ -1,13 +1,15 @@
 //! M85-G shares one on-disk Markdown document between the real source and rich panes.
-use super::Harness;
+use super::{Harness, Shell};
 use crate::{editor_owner::NativeView, rich_projection::Projection};
 use nsh_base::{
     editor::{EditorApi, EditorPosition, EditorSelection, ExternalDocument},
     rich_editor::view::RichEditorApi,
 };
 use std::{
+    cell::Cell,
     fs,
     path::PathBuf,
+    rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +21,20 @@ const ORIGINAL: &str = concat!(
     "| 前 | 后 |\r\n| :-- | --: |\n| <em>x</em> | untouched |\r\n\n末尾哨兵无换行",
 );
 const NEIGHBOR: &str = "# Wiki 本地目标\n\n邻档保持原样。\n";
+
+// NSH catches panics inside UI callbacks. Confirm that every callback returned to the test.
+fn checked(h: &mut Harness, step: &str, action: impl FnOnce(&Rc<Shell>) + 'static) {
+    let completed = Rc::new(Cell::new(false));
+    let signal = completed.clone();
+    h.with_shell(move |shell| {
+        action(shell);
+        signal.set(true);
+    });
+    assert!(
+        completed.get(),
+        "{step}: workbench callback failed to return"
+    );
+}
 
 #[test]
 fn shared_source_and_rich_edits_save_reopen_and_restore_one_history() {
@@ -42,7 +58,7 @@ fn shared_source_and_rich_edits_save_reopen_and_restore_one_history() {
 
     let mut h = Harness::new();
     let open = file.clone();
-    h.with_shell(move |shell| {
+    checked(&mut h, "mount", move |shell| {
         shell.close_panel();
         let left = shell.add_with_mode(
             NativeView::open_file(&open).unwrap(),
@@ -62,6 +78,7 @@ fn shared_source_and_rich_edits_save_reopen_and_restore_one_history() {
     let left_bytes = ORIGINAL.replacen("普通正文", "普通源正文", 1);
     let both = left_bytes.replacen("untouched", "un富touched", 1);
     let rt = h._runtime.handle().clone();
+    let mut stages = Vec::new();
     for (step, expected, history, group) in [
         ("open", ORIGINAL, (0, 0), 1),
         ("source", &left_bytes, (1, 0), 1),
@@ -71,7 +88,7 @@ fn shared_source_and_rich_edits_save_reopen_and_restore_one_history() {
         ("redo-source", &left_bytes, (1, 1), 1),
         ("redo-rich", &both, (2, 0), 2),
     ] {
-        h.with_shell(move |shell| {
+        checked(&mut h, step, move |shell| {
             shell.focus_group(group);
             let active = shell.current().unwrap();
             match step {
@@ -107,31 +124,77 @@ fn shared_source_and_rich_edits_save_reopen_and_restore_one_history() {
                 _ => unreachable!(),
             }
         });
-        let (expected, file, rt) = (expected.to_owned(), file.clone(), rt.clone());
-        let retain = receipts.is_some();
-        h.with_shell(move |shell| {
-            let left=shell.primary().unwrap();
-            let right=shell.visible_split().unwrap();
-            let normalized=expected.trim_start_matches('\u{feff}').replace("\r\n","\n");
-            assert_eq!(left.reference.api::<EditorApi>().unwrap().value(),normalized,"{step} source pane");
-            let model=right.rich_reference.api::<RichEditorApi>().unwrap().doc_json();
-            let schema=right.gate.session().state().schema().clone();
-            assert_eq!(model,Projection::parse(&schema,normalized.clone()).unwrap().doc.to_json(),"{step} rich pane");
-            assert_eq!(right.gate.status.get(),"","{step} warning");
-            let depth=left.source.inspect(|s,v|s.history_depth(s.view(v).unwrap().doc).unwrap());
-            assert_eq!(depth,history,"{step} history");
-            let writer=shell.current().unwrap();
-            assert_eq!(shell.second_active.get(),group==2);
-            if step!="open" {rt.block_on(writer.source.save_file(file.clone(),true,false)).unwrap();}
-            let bytes=fs::read(&file).unwrap();
-            if retain {fs::write(file.with_file_name(format!("{step}.md")),&bytes).unwrap();}
-            assert_eq!(bytes,expected.as_bytes(),"{step} saved bytes");
-            assert_eq!(fs::read(file.with_file_name("本地文件.md")).unwrap(),NEIGHBOR.as_bytes());
-            let reopened=NativeView::open_file(&file).unwrap().snapshot().unwrap().rope.to_string();
-            assert_eq!(reopened,normalized,"{step} reopened source");
-            assert_eq!(Projection::parse(&schema,reopened).unwrap().doc.to_json(),model,"{step} reopened rich pane");
-            eprintln!("M85_SHARED {}",serde_json::json!({"step":step,"group":group,"history":depth,"bytes":bytes.len(),"reopened":true}));
+        let path = file.clone();
+        let runtime = rt.clone();
+        let normalized = expected
+            .trim_start_matches('\u{feff}')
+            .replace("\r\n", "\n");
+        checked(&mut h, step, move |shell| {
+            let left = shell.primary().unwrap();
+            let right = shell.visible_split().unwrap();
+            let source = left.reference.api::<EditorApi>().unwrap().value();
+            assert_eq!(source, normalized, "{step} source pane");
+
+            let model = right
+                .rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .doc_json();
+            let state = right.gate.session().state();
+            let parsed = Projection::parse(state.schema(), normalized.clone()).unwrap();
+            assert_eq!(model, parsed.doc.to_json(), "{step} rich pane");
+            assert_eq!(right.gate.status.get(), "", "{step} rich warning");
+            let depth = left
+                .source
+                .inspect(|store, view| store.history_depth(store.view(view).unwrap().doc).unwrap());
+            assert_eq!(depth, history, "{step} history");
+            assert_eq!(shell.second_active.get(), group == 2);
+            if step != "open" {
+                let writer = shell.current().unwrap();
+                runtime
+                    .block_on(writer.source.save_file(path.clone(), true, false))
+                    .unwrap();
+            }
+            let reopened = NativeView::open_file(&path)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .rope
+                .to_string();
+            assert_eq!(reopened, normalized, "{step} reopened source");
+            let reprojected = Projection::parse(state.schema(), reopened).unwrap();
+            assert_eq!(
+                reprojected.doc.to_json(),
+                model,
+                "{step} reopened rich pane"
+            );
         });
+        let bytes = fs::read(&file).unwrap();
+        assert_eq!(bytes, expected.as_bytes(), "{step} actual saved file");
+        assert_eq!(
+            fs::read(&neighbor).unwrap(),
+            NEIGHBOR.as_bytes(),
+            "{step} adjacent file"
+        );
+        let evidence = root.join(format!("{step}.md"));
+        fs::copy(&file, &evidence).unwrap();
+        stages.push((evidence, expected));
+        let receipt = serde_json::json!({
+            "step": step, "group": group, "history": history, "bytes": bytes.len(), "reopened": true
+        });
+        eprintln!("M85_SHARED {receipt}");
+    }
+    assert_eq!(stages.len(), 7);
+    for (path, expected) in stages {
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            expected.as_bytes(),
+            "{}",
+            path.display()
+        );
+        if receipts.is_none() {
+            fs::remove_file(path).unwrap();
+        }
     }
     if receipts.is_none() {
         fs::remove_file(file).unwrap();
