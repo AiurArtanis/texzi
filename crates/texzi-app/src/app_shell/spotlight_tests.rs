@@ -17,6 +17,8 @@ use std::{
     sync::Arc,
 };
 
+mod shared_document;
+
 const QUERY: &str = "scope-key-fixture";
 const FIRST: &str = "scope-key-fixture-a.txt";
 const SECOND: &str = "scope-key-fixture-b.txt";
