@@ -385,6 +385,55 @@ mod tests {
     }
 
     #[test]
+    fn overwrite_keyboard_enters_cancel_until_the_user_selects_overwrite() {
+        use crate::{input::KeyEvent, system::key};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_TAB};
+
+        let surface = Surface::new(Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        let path = r"C:\Synthetic files\a.md";
+        let key_down = |vk| {
+            assert!(key(
+                &surface,
+                &KeyEvent {
+                    vk,
+                    down: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                    scan: 0,
+                    extended: false,
+                    sys: false,
+                    translated: false,
+                },
+            ));
+        };
+
+        let mut cancelled = show_overwrite_for_access_test(&surface, path);
+        key_down(VK_RETURN.0);
+        assert_eq!(
+            cancelled.try_recv().unwrap(),
+            RecoveredDraftChoice::Continue
+        );
+        assert!(recovery_accessibility(&surface, ROOT_ID).is_none());
+
+        let mut confirmed = show_overwrite_for_access_test(&surface, path);
+        key_down(VK_TAB.0);
+        let dialog = recovery_accessibility(&surface, ROOT_ID).unwrap();
+        assert_eq!(
+            dialog.focus().and_then(|index| dialog.choice(index)),
+            Some(RecoveredDraftChoice::Overwrite)
+        );
+        assert!(confirmed.try_recv().is_err());
+        key_down(VK_RETURN.0);
+        assert_eq!(
+            confirmed.try_recv().unwrap(),
+            RecoveredDraftChoice::Overwrite
+        );
+    }
+
+    #[test]
     fn recovery_providers_replace_only_the_current_tree_and_expire_on_answer() {
         let environment = Environment {
             reduce_motion: true,
