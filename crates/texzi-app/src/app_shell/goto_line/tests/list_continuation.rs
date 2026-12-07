@@ -4,6 +4,7 @@ use nsh_core::element::{RustCall, RustOp, ToJs};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
 };
 
@@ -23,13 +24,16 @@ const MAIN: &str = concat!(
     "Tail END.\n"
 );
 
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
 struct FixtureFile(PathBuf);
 
 impl FixtureFile {
     fn new(original: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "texzi-85-b-{}-{}",
+            "texzi-85-b-{}-{}-{}",
             std::process::id(),
+            NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
