@@ -2,14 +2,21 @@ use super::*;
 use crate::{app_shell::render_shell, editor_owner::NativeView};
 use nsh_base::editor::{ExternalDocument, ExternalSelections};
 use nsh_core::{
-    ApproxTextEngine, Command, Core, MountItem, NodeId, PayloadValue, ROOT_ID,
+    ApproxTextEngine, Command, Core, MountItem, NodeId, PayloadValue, ROOT_ID, ViewKind,
     desktop::{WindowMode, WindowPlacement, WindowState},
-    element::Root,
+    element::{JsEvent, Root},
     geometry::point,
     keymap::Keymap,
     platform::Os,
 };
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Instant,
+};
+
+mod list_continuation;
 
 const INPUT: &str = "目标行号或行:列";
 const ACCEPT: &str = "转到指定行列";
@@ -128,6 +135,8 @@ struct Mounted {
     focus: Vec<NodeId>,
     autofocus: Vec<NodeId>,
     source: Option<Sources>,
+    inputs: BTreeSet<NodeId>,
+    native_view_events: bool,
 }
 
 impl Mounted {
@@ -136,6 +145,14 @@ impl Mounted {
     }
 
     fn with_width(width: f32) -> Self {
+        let root = Root::new::<Fixture>(|| ()).tokens(crate::origami::initial_tokens());
+        let mut this = Self::mount(width, &root, None);
+        this.source = SOURCES.with(|sources| sources.borrow_mut().take());
+        assert!(this.source.is_some(), "workbench fixture did not mount");
+        this
+    }
+
+    fn mount(width: f32, root: &Root, runtime: Option<tokio::runtime::Handle>) -> Self {
         let size = Size::new(px(width), px(630.0));
         let mut core = Core::new(ApproxTextEngine, size);
         let mut environment = Environment::default();
@@ -147,7 +164,11 @@ impl Mounted {
         window.visible = true;
         environment.window_state = Some(window);
         core.set_environment(environment);
-        core.mount_root(&Root::new::<Fixture>(|| ()).tokens(crate::origami::initial_tokens()));
+        let native_view_events = runtime.is_some();
+        if let Some(runtime) = runtime {
+            core.set_task_runtime(runtime);
+        }
+        core.mount_root(root);
         let mut this = Self {
             core,
             labels: BTreeMap::new(),
@@ -155,10 +176,10 @@ impl Mounted {
             focus: Vec::new(),
             autofocus: Vec::new(),
             source: None,
+            inputs: BTreeSet::new(),
+            native_view_events,
         };
         this.pump();
-        this.source = SOURCES.with(|sources| sources.borrow_mut().take());
-        assert!(this.source.is_some(), "workbench fixture did not mount");
         this
     }
 
@@ -175,6 +196,12 @@ impl Mounted {
             if let Some(batch) = self.core.commit() {
                 for item in batch.items {
                     match item {
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        } => {
+                            self.inputs.insert(id);
+                        }
                         MountItem::ViewProps { id, props } => {
                             if let Some(label) = props.accessibility.label {
                                 self.labels.insert(id, label.to_string());
@@ -192,6 +219,7 @@ impl Mounted {
                         }
                         MountItem::Delete { id } => {
                             self.labels.remove(&id);
+                            self.inputs.remove(&id);
                         }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::Command {
@@ -200,6 +228,39 @@ impl Mounted {
                         } => self.focus.push(id),
                         MountItem::Input { id, config } if config.auto_focus => {
                             self.autofocus.push(id);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if self.native_view_events {
+                // The workbench hands presentation queries and other main-
+                // thread callbacks to its host. Service them without Win32
+                // windows so the real mode transition can leave its await.
+                for task in self.core.take_main_thread_tasks() {
+                    task.run();
+                }
+                let mut events = Vec::new();
+                self.core.take_events(&mut events);
+                for event in events {
+                    match event {
+                        JsEvent::Event(
+                            id,
+                            kind @ (EventKind::Layout
+                            | EventKind::TextLayout
+                            | EventKind::FocusIn
+                            | EventKind::FocusOut),
+                            payload,
+                        ) => {
+                            self.core.component_event(id, kind, &payload);
+                        }
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => {
+                            self.core.component_layout(host, id, &listener, frame);
                         }
                         _ => {}
                     }
@@ -247,14 +308,18 @@ impl Mounted {
     }
 
     fn key(&mut self, key: &str) {
+        self.key_in(key, false);
+    }
+
+    fn key_in(&mut self, key: &str, text_focused: bool) {
         let stroke = Keystroke::parse_with(key, false).unwrap();
         let id = self
             .keys
             .as_ref()
             .unwrap()
-            .find(stroke, false, false)
+            .find(stroke, text_focused, false)
             .fired()
-            .unwrap();
+            .unwrap_or_else(|| panic!("no binding for {key} with text_focused={text_focused}"));
         self.event(
             ROOT_ID,
             EventKind::KeyCommand,

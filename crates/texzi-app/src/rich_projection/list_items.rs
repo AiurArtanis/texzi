@@ -38,32 +38,111 @@ pub(super) fn recognize_empty_tasks(node: &mut mdast::Node, source: &str) {
         let spaces = line.strip_prefix(text.value.as_str())?;
         (!spaces.is_empty() && spaces.bytes().all(|b| matches!(b, b' ' | b'\t'))).then_some(checked)
     }
-    if let mdast::Node::List(list) = node
-        && !list.ordered
-        && list.children.iter().all(|child| {
-            matches!(child,
-            mdast::Node::ListItem(item) if item.checked.is_some() || value(item, source).is_some())
-        })
-    {
-        for child in &mut list.children {
-            let mdast::Node::ListItem(item) = child else {
-                continue;
+    fn visit(node: &mut mdast::Node, source: &str, list_ancestry: bool) {
+        if let mdast::Node::List(list) = node
+            && !list.ordered
+        {
+            let has_task_syntax = |child: &mdast::Node| {
+                matches!(child,
+                    mdast::Node::ListItem(item) if item.checked.is_some() || value(item, source).is_some())
             };
-            let Some(checked) = value(item, source) else {
-                continue;
-            };
-            let mdast::Node::Paragraph(p) = &mut item.children[0] else {
-                continue;
-            };
-            item.checked = Some(checked);
-            p.children.clear();
+            let all_tasks = list.children.iter().all(has_task_syntax);
+            for run in list
+                .children
+                .chunk_by_mut(|a, b| has_task_syntax(a) && has_task_syntax(b))
+            {
+                // In an editable list, a new empty item can extend a run
+                // with an actual GFM task. Other containers keep their
+                // existing empty-task recognition and protection.
+                if !(all_tasks || list_ancestry && run.iter().any(is_task)) {
+                    continue;
+                }
+                for child in run {
+                    let mdast::Node::ListItem(item) = child else {
+                        continue;
+                    };
+                    let Some(checked) = value(item, source) else {
+                        continue;
+                    };
+                    let mdast::Node::Paragraph(p) = &mut item.children[0] else {
+                        continue;
+                    };
+                    item.checked = Some(checked);
+                    p.children.clear();
+                }
+            }
+        }
+        let list_ancestry = list_ancestry
+            && matches!(
+                node,
+                mdast::Node::Root(_) | mdast::Node::List(_) | mdast::Node::ListItem(_)
+            );
+        if let Some(children) = node.children_mut() {
+            for child in children {
+                visit(child, source, list_ancestry);
+            }
         }
     }
-    if let Some(children) = node.children_mut() {
-        for child in children {
-            recognize_empty_tasks(child, source);
+    visit(node, source, true);
+}
+
+fn is_task(node: &mdast::Node) -> bool {
+    matches!(node, mdast::Node::ListItem(item) if item.checked.is_some())
+}
+
+/// The rich importer already splits a GFM list when the checkbox kind
+/// changes. Give each of those rich nodes its own original-source AST span.
+pub(super) fn align_list_families(node: &mut mdast::Node, source: &str) {
+    fn mixed(list: &mdast::List) -> bool {
+        !list.ordered
+            && list.children.iter().all(|item| item.position().is_some())
+            && list
+                .children
+                .windows(2)
+                .any(|pair| is_task(&pair[0]) != is_task(&pair[1]))
+    }
+
+    fn split(node: &mut mdast::Node) {
+        let Some(children) = node.children_mut() else {
+            return;
+        };
+        for child in children.iter_mut() {
+            split(child);
+        }
+        if !children
+            .iter()
+            .any(|child| matches!(child, mdast::Node::List(list) if mixed(list)))
+        {
+            return;
+        }
+        for child in std::mem::take(children) {
+            let list = match child {
+                mdast::Node::List(list) if mixed(&list) => list,
+                original => {
+                    children.push(original);
+                    continue;
+                }
+            };
+            let mut items = list.children.into_iter().peekable();
+            while let Some(first) = items.next() {
+                let task = is_task(&first);
+                let mut run = vec![first];
+                while let Some(item) = items.next_if(|item| is_task(item) == task) {
+                    run.push(item);
+                }
+                let mut position = run[0].position().unwrap().clone();
+                position.end = run.last().unwrap().position().unwrap().end.clone();
+                children.push(mdast::Node::List(mdast::List {
+                    children: run,
+                    position: Some(position),
+                    ..list
+                }));
+            }
         }
     }
+
+    recognize_empty_tasks(node, source);
+    split(node);
 }
 
 pub(super) fn has_empty_tasks(node: &mdast::Node) -> bool {
@@ -330,7 +409,7 @@ fn item_sources(
         return None;
     }
     let mut tree = super::parse_import_gfm(source).ok()?;
-    recognize_empty_tasks(&mut tree, source);
+    align_list_families(&mut tree, source);
     let ast = tree.children()?.iter().find(|n| {
         n.position()
             .is_some_and(|p| p.start.offset == block.source.start)
@@ -624,6 +703,54 @@ pub(super) fn transaction_edits(
 
 #[cfg(test)]
 mod tests {
+    use super::Projection;
+    use crate::rich_projection::manager;
+
+    #[test]
+    fn mixed_list_families_keep_opening_indent_and_literal_checkboxes() {
+        let manager = manager();
+        let source = concat!(
+            "- [x] first\n- plain\n - [ ] task\n\n      child prose\n",
+            "- \\[ ] literal\n- [x] last\n- [ ] \n"
+        );
+        let projection = Projection::parse(manager.schema(), source.into()).unwrap();
+        let names = projection
+            .blocks
+            .iter()
+            .map(|block| block.node.ty().name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "taskList",
+                "bulletList",
+                "taskList",
+                "bulletList",
+                "taskList"
+            ]
+        );
+        assert!(projection.blocks.iter().all(|block| !block.opaque));
+        let loose = &projection.blocks[2];
+        assert_eq!(
+            &source[loose.source.clone()],
+            " - [ ] task\n\n      child prose"
+        );
+        let item = loose.node.child(0);
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(1).ty().name(), "paragraph");
+        assert_eq!(item.child(1).text_content(), "child prose");
+        assert_eq!(projection.blocks[3].node.text_content(), "[ ] literal");
+        let last = &projection.blocks[4].node;
+        assert_eq!(last.child_count(), 2);
+        assert_eq!(last.child(1).attrs()["checked"], false);
+        assert_eq!(last.child(1).child(0).child_count(), 0);
+        for probe in ["plain", "child prose", "literal", "last"] {
+            let byte = source.find(probe).unwrap() + 1;
+            let rich = projection.rich_position(byte).expect(probe);
+            assert_eq!(projection.source_position(rich), Some(byte), "{probe}");
+        }
+    }
+
     #[test]
     fn mounted_list_hard_break_preserves_source_and_reopens_with_one_undo() {
         let cases: Vec<serde_json::Value> =

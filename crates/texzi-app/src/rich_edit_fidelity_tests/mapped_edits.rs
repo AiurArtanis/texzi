@@ -165,10 +165,17 @@ case!(
 
 #[test]
 fn n01_opaque_mixed_list_keeps_its_local_editor_and_bytes() {
-    let raw = "+ [x] 完\n+ 次项";
+    let unsupported = "+ <custom>次项</custom>";
+    let raw = "+ [x] 完\n+ <custom>次项</custom>";
     let mut pad = Workpad::new(raw);
     let initial = pad.sample("opaque import");
-    assert_eq!(initial.blocks, [("codeBlock".to_owned(), raw.to_owned())]);
+    assert_eq!(
+        initial.blocks,
+        [
+            ("taskList".to_owned(), "完".to_owned()),
+            ("codeBlock".to_owned(), unsupported.to_owned()),
+        ]
+    );
     pad.select_source(raw.find('次').unwrap(), raw.find('次').unwrap());
     let selected = pad.sample("opaque selection");
     assert!(selected.guard.is_empty() && !selected.dirty);
@@ -178,7 +185,30 @@ fn n01_opaque_mixed_list_keeps_its_local_editor_and_bytes() {
     assert_eq!(refused.raw, raw);
     assert_eq!(refused.revision, selected.revision);
     assert_eq!(refused.history, (0, 0));
+    pad.owner(move |source, _, gate| {
+        let actions = gate.raw_blocks();
+        let [action] = actions.as_slice() else {
+            panic!("expected the unsupported list span's source editor");
+        };
+        assert_eq!(&raw[action.source.clone()], unsupported);
+        gate.edit_raw_block(action).unwrap();
+        assert!(!gate.rich_mode.get());
+        assert_eq!(
+            source.snapshot().unwrap().selections.ranges,
+            [(action.source.start, action.source.end)]
+        );
+    });
     assert_eq!(pad.save_and_reopen(), raw.as_bytes());
+}
+
+#[test]
+fn n01_supported_mixed_list_edits_preserve_both_authored_markers() {
+    for (selected, expected) in [
+        ("+ [x] ‹›完\n+ 次项", "+ [x] 新完\n+ 次项"),
+        ("+ [x] 完\n+ 次‹›项", "+ [x] 完\n+ 次新项"),
+    ] {
+        mapped_edit("editable mixed list", selected, "type", "新", expected);
+    }
 }
 case!(k01, "前 ‹word› 后", "backspace", "", "前  后");
 case!(u01, "A👩‍💻‹›B e\u{301}", "backspace", "", "AB e\u{301}");

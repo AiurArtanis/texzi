@@ -875,7 +875,7 @@ impl Projection {
             .parse_mdast(&source, &options)
             .map_err(message)?;
         let import_started = trace.then(std::time::Instant::now);
-        list_items::recognize_empty_tasks(&mut tree, &source);
+        list_items::align_list_families(&mut tree, &source);
         if source.contains("[^") {
             footnotes::expose_definitions(&mut tree, &source);
             footnotes::recognize_unresolved(&mut tree, &source);
