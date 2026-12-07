@@ -22,8 +22,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Instant, SystemTime},
 };
+
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static FILE: RefCell<PathBuf> = RefCell::default();
@@ -106,8 +109,9 @@ pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
         raw.replace('\n', eol)
     };
     let dir = std::env::temp_dir().join(format!(
-        "quiet-input-{}-{}",
+        "quiet-input-{}-{}-{}",
         std::process::id(),
+        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
