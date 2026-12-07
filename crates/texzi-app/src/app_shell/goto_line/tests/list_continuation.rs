@@ -150,6 +150,13 @@ fn history(doc: &Document) -> (usize, usize) {
         .inspect(|store, id| store.history_depth(store.view(id).unwrap().doc).unwrap())
 }
 
+fn body_bytes(mounted: &mut Mounted, doc: &Rc<Document>) -> Vec<u8> {
+    let doc = doc.clone();
+    observe(mounted, move || {
+        doc.source.current_body().unwrap().to_utf8()
+    })
+}
+
 fn assert_caret(mounted: &mut Mounted, doc: &Rc<Document>, byte: usize, list: &[&str]) {
     let doc = doc.clone();
     let list = list.iter().map(|item| item.to_string()).collect::<Vec<_>>();
@@ -273,10 +280,7 @@ fn goto_line_rich_list_breaks_preserve_exact_lf_and_crlf_files() {
 
                 let (mut reopened, _, doc) = mount(&file.0, &runtime);
                 assert_eq!(history(&doc), (0, 0));
-                assert_eq!(
-                    doc.source.current_body().unwrap().to_utf8(),
-                    changed.as_bytes()
-                );
+                assert_eq!(body_bytes(&mut reopened, &doc), changed.as_bytes());
                 focus_input(&mut reopened);
                 switch_rich(&mut reopened, &doc);
                 let doc = doc.clone();
@@ -310,9 +314,6 @@ fn goto_line_nearby_mixed_lists_keep_unsupported_html_protected() {
     let status = observe(&mut mounted, move || target.gate.status.get());
     assert!(status.contains("第 4 行的原样块"), "{status}");
     assert_eq!(history(&doc), (0, 0));
-    assert_eq!(
-        doc.source.current_body().unwrap().to_utf8(),
-        original.as_bytes()
-    );
+    assert_eq!(body_bytes(&mut mounted, &doc), original.as_bytes());
     assert_eq!(fs::read(&file.0).unwrap(), original.as_bytes());
 }

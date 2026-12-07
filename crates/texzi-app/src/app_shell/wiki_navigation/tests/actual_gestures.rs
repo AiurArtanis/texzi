@@ -1,6 +1,7 @@
 use super::*;
 use nsh_core::{
-    MouseButton, MouseEvent, NodeId, Op, PayloadValue, PressEvent,
+    MouseButton, MouseEvent, NodeId, Op, PayloadValue, PointerType, PressEvent, TouchEvent,
+    TouchPhase, TouchPoint,
     element::{JsEvent, RustCall, RustOp, ToJs},
     geometry::{Point, Points},
     keymap::{Keymap, Keystroke, Modifiers},
@@ -170,17 +171,6 @@ impl Events {
             .find(key, true, false)
             .fired()
             .unwrap();
-        if std::env::var_os("TEXZI_TRACE_WIKI_85E").is_some() {
-            let bindings: Vec<_> = self
-                .keys
-                .as_ref()
-                .unwrap()
-                .bindings()
-                .iter()
-                .filter(|b| b.keystroke == key)
-                .collect();
-            eprintln!("WIKI_85E key winner={command} bindings={bindings:?}");
-        }
         assert!(core.component_event(
             ROOT_ID,
             EventKind::KeyCommand,
@@ -208,19 +198,16 @@ fn in_workbench<T: 'static>(
     result.take().expect("workbench callback returned")
 }
 
-fn alias_click(
-    core: &mut Core<DWriteTextEngine>,
-    content: NodeId,
+fn glyph_press(
     session: &nsh_base::rich_editor::view::EditorSession,
     pos: usize,
     ctrl: bool,
-    down: bool,
-) {
+) -> PressEvent {
     let caret = session
         .coords_at_pos(pos)
         .expect("coordinate in the rendered line");
     let next = session.coords_at_pos(pos + 1).expect("end of this glyph");
-    let local = Point::<Points>::new(
+    let position = Point::<Points>::new(
         (caret.origin.x + next.origin.x) / 2.0,
         caret.origin.y + caret.size.height / 2.0,
     );
@@ -228,36 +215,66 @@ fn alias_click(
         .page_coords_at_pos(pos)
         .expect("placed rich text")
         .origin;
-    let page = Point::new(
-        local.x + (page_start.x - caret.origin.x),
-        local.y + (page_start.y - caret.origin.y),
+    let page_position = Point::new(
+        position.x + (page_start.x - caret.origin.x),
+        position.y + (page_start.y - caret.origin.y),
     );
-    let modifiers = Modifiers {
-        ctrl,
-        ..Default::default()
-    };
-    let (kind, payload) = if down {
-        (
-            EventKind::PressDown,
-            EventPayload::Press(PressEvent {
-                position: local,
-                page_position: page,
-                modifiers,
-                clicks: 1,
-            }),
-        )
+    PressEvent {
+        position,
+        page_position,
+        modifiers: Modifiers {
+            ctrl,
+            ..Default::default()
+        },
+        clicks: 1,
+    }
+}
+
+fn alias_click(core: &mut Core<DWriteTextEngine>, content: NodeId, press: &PressEvent, down: bool) {
+    let phase = if down {
+        TouchPhase::Start
     } else {
-        (
+        TouchPhase::End
+    };
+    let touch = EventPayload::Touch(Box::new(TouchEvent {
+        phase,
+        timestamp: if down { 0.0 } else { 1.0 },
+        points: vec![TouchPoint {
+            id: 1,
+            target: content,
+            path: if down { vec![content] } else { Vec::new() },
+            page: press.page_position,
+            location: press.position,
+            changed: true,
+            pointer_type: PointerType::Mouse,
+            pressure: TouchPoint::default_pressure(phase, true),
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+        }],
+        activated: None,
+        modifiers: press.modifiers,
+    }));
+    // Windows emits the mouse release before ending its touch responder,
+    // which releases the editor's drag, then completes the general press.
+    if !down {
+        assert!(core.component_event(
+            content,
             EventKind::MouseUp,
-            EventPayload::Mouse(MouseEvent::released(
-                local,
-                page,
-                modifiers,
+            &EventPayload::Mouse(MouseEvent::released(
+                press.position,
+                press.page_position,
+                press.modifiers,
                 MouseButton::Left,
             )),
-        )
+        ));
+    }
+    core.component_event(ROOT_ID, EventKind::Touch, &touch);
+    let kind = if down {
+        EventKind::PressDown
+    } else {
+        EventKind::PressUp
     };
-    assert!(core.component_event(content, kind, &payload));
+    assert!(core.component_event(content, kind, &EventPayload::Press(press.clone())));
 }
 
 #[test]
@@ -317,10 +334,8 @@ fn reported_wiki_alias_opens_from_keyboard_and_completed_pointer_gesture_in_its_
             left,
         } = MOUNTED.with(|slot| slot.take().expect("rendered workbench"));
         let source = origin.clone();
-        let (session, alias, outside, tabs_before) = in_workbench(
-            &mut core,
-            &shell,
-            move |shell| {
+        let (session, alias, outside, tabs_before) =
+            in_workbench(&mut core, &shell, move |shell| {
                 let snapshot = source.source.snapshot().unwrap();
                 let text = snapshot.rope.to_string();
                 let alias = text.find("Wiki 别名").unwrap() + 1;
@@ -339,27 +354,23 @@ fn reported_wiki_alias_opens_from_keyboard_and_completed_pointer_gesture_in_its_
                 let session = source.gate.session();
                 let state = session.state();
                 assert_eq!(state.selection().head(), alias);
-                source.gate.with_visible_projection(snapshot.revision, |projection| {
-                    let (range, link) = projection.wiki_at(state.doc(), alias)
-                        .expect("the live rich projection recognizes the reported Wiki alias");
-                    assert_eq!(link.label(), "Wiki 别名");
-                    assert!(range.contains(&alias));
-                    if std::env::var_os("TEXZI_TRACE_WIKI_85E").is_some() {
-                        let ordinary = crate::rich_links::resolved_target(state.doc(), alias, &|doc, pos, target| {
-                            projection.link_from_source(doc, pos, target)
-                        });
-                        let plugins: Vec<_> = state.plugins().iter().map(|p| p.key()).collect();
-                        eprintln!("WIKI_85E projection group={second} alias={alias} range={range:?} ordinary={ordinary:?} plugins={plugins:?}");
-                    }
-                }).expect("current rich projection");
+                source
+                    .gate
+                    .with_visible_projection(snapshot.revision, |projection| {
+                        let (range, link) = projection
+                            .wiki_at(state.doc(), alias)
+                            .expect("the live rich projection recognizes the reported Wiki alias");
+                        assert_eq!(link.label(), "Wiki 别名");
+                        assert!(range.contains(&alias));
+                    })
+                    .expect("current rich projection");
                 source
                     .rich_reference
                     .api::<RichEditorApi>()
                     .expect("rich editor mounted")
                     .focus();
                 (session, alias, outside, listed(shell))
-            },
-        );
+            });
         events.settle(&mut core);
         let focused = events
             .focus
@@ -424,15 +435,17 @@ fn reported_wiki_alias_opens_from_keyboard_and_completed_pointer_gesture_in_its_
                 );
             };
             for (position, ctrl) in [(outside, true), (alias, false)] {
-                alias_click(&mut core, content, &session, position, ctrl, true);
-                alias_click(&mut core, content, &session, position, ctrl, false);
+                let press = glyph_press(&session, position, ctrl);
+                alias_click(&mut core, content, &press, true);
+                alias_click(&mut core, content, &press, false);
                 events.settle(&mut core);
                 still_origin(&mut core);
             }
-            alias_click(&mut core, content, &session, alias, true, true);
+            let press = glyph_press(&session, alias, true);
+            alias_click(&mut core, content, &press, true);
             events.settle(&mut core);
             still_origin(&mut core);
-            alias_click(&mut core, content, &session, alias, true, false);
+            alias_click(&mut core, content, &press, false);
         } else {
             events.press(&mut core, "ctrl+enter");
         }

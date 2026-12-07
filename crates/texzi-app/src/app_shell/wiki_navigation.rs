@@ -9,26 +9,14 @@ use std::{path::Path, rc::Rc, sync::atomic::AtomicBool};
 use texzi_document::files::paged::FileSource;
 
 pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
-    #[cfg(test)]
-    let trace = std::env::var_os("TEXZI_TRACE_WIKI_85E").is_some();
-    #[cfg(test)]
-    if trace {
-        eprintln!("WIKI_85E bind id={} group={second}", document.id);
-    }
     let (shell, document) = (Rc::downgrade(shell), Rc::downgrade(document));
     effect(move || {
         let Some(document) = document.upgrade() else {
             return;
         };
-        let activation = document.gate.take_wiki_activation();
-        #[cfg(test)]
-        if trace {
-            eprintln!(
-                "WIKI_85E subscriber id={} group={second} result={activation:?}",
-                document.id
-            );
-        }
-        let Some(activation) = activation else { return };
+        let Some(activation) = document.gate.take_wiki_activation() else {
+            return;
+        };
         let Some(window) = shell.upgrade() else {
             return;
         };
@@ -38,16 +26,6 @@ pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
         window.owner.run(|| {
             spawn(async move {
                 let Some(shell) = shell.upgrade() else { return };
-                #[cfg(test)]
-                if trace {
-                    eprintln!(
-                        "WIKI_85E dispatch id={} group={second} active={} valid={} panel={:?}",
-                        document.id,
-                        active(&shell, &document, second),
-                        document.gate.accepts_wiki_activation(&activation),
-                        shell.panel.get_untracked()
-                    );
-                }
                 if active(&shell, &document, second)
                     && document.gate.accepts_wiki_activation(&activation)
                     && let Err(error) = open(&shell, &document, second, &activation.link)
