@@ -703,6 +703,54 @@ pub(super) fn transaction_edits(
 
 #[cfg(test)]
 mod tests {
+    use super::Projection;
+    use crate::rich_projection::manager;
+
+    #[test]
+    fn mixed_list_families_keep_opening_indent_and_literal_checkboxes() {
+        let manager = manager();
+        let source = concat!(
+            "- [x] first\n- plain\n - [ ] task\n\n      child prose\n",
+            "- \\[ ] literal\n- [x] last\n- [ ] \n"
+        );
+        let projection = Projection::parse(manager.schema(), source.into()).unwrap();
+        let names = projection
+            .blocks
+            .iter()
+            .map(|block| block.node.ty().name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "taskList",
+                "bulletList",
+                "taskList",
+                "bulletList",
+                "taskList"
+            ]
+        );
+        assert!(projection.blocks.iter().all(|block| !block.opaque));
+        let loose = &projection.blocks[2];
+        assert_eq!(
+            &source[loose.source.clone()],
+            " - [ ] task\n\n      child prose"
+        );
+        let item = loose.node.child(0);
+        assert_eq!(item.child_count(), 2);
+        assert_eq!(item.child(1).ty().name(), "paragraph");
+        assert_eq!(item.child(1).text_content(), "child prose");
+        assert_eq!(projection.blocks[3].node.text_content(), "[ ] literal");
+        let last = &projection.blocks[4].node;
+        assert_eq!(last.child_count(), 2);
+        assert_eq!(last.child(1).attrs()["checked"], false);
+        assert_eq!(last.child(1).child(0).child_count(), 0);
+        for probe in ["plain", "child prose", "literal", "last"] {
+            let byte = source.find(probe).unwrap() + 1;
+            let rich = projection.rich_position(byte).expect(probe);
+            assert_eq!(projection.source_position(rich), Some(byte), "{probe}");
+        }
+    }
+
     #[test]
     fn mounted_list_hard_break_preserves_source_and_reopens_with_one_undo() {
         let cases: Vec<serde_json::Value> =

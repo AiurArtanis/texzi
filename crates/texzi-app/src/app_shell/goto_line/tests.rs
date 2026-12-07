@@ -234,6 +234,12 @@ impl Mounted {
                 }
             }
             if self.native_view_events {
+                // The workbench hands presentation queries and other main-
+                // thread callbacks to its host. Service them without Win32
+                // windows so the real mode transition can leave its await.
+                for task in self.core.take_main_thread_tasks() {
+                    task.run();
+                }
                 let mut events = Vec::new();
                 self.core.take_events(&mut events);
                 for event in events {

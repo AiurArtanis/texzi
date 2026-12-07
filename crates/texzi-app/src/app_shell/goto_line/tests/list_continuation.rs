@@ -111,7 +111,20 @@ fn focus_input(mounted: &mut Mounted) {
 }
 
 fn switch_rich(mounted: &mut Mounted, doc: &Rc<Document>) {
+    let source = doc.clone();
+    observe(mounted, move || {
+        assert_eq!(source.editing_focus.get(), Some(false));
+        assert!(!source.displayed_rich());
+    });
     mounted.key_in("ctrl+e", true);
+    let target = doc.clone();
+    observe(mounted, move || {
+        assert!(
+            target.pending_mode.get() == Some(true) || target.displayed_rich(),
+            "the native key binding did not request rich mode: {}",
+            target.gate.status.get()
+        );
+    });
     wait_for(mounted, "Ctrl+E commits the rich mode switch", |mounted| {
         let doc = doc.clone();
         observe(mounted, move || {

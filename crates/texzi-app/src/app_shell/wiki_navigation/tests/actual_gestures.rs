@@ -90,6 +90,7 @@ struct Events {
     rich_contents: BTreeSet<NodeId>,
     focus: Option<NodeId>,
     target_input: Option<NodeId>,
+    decoy_input: Option<NodeId>,
 }
 
 impl Events {
@@ -111,15 +112,17 @@ impl Events {
                             id,
                             command: Command::Focus,
                         } => self.focus = Some(id),
-                        MountItem::ViewProps { id, props }
-                            if props
+                        MountItem::ViewProps { id, props } => {
+                            match props
                                 .accessibility
                                 .value
                                 .as_ref()
                                 .and_then(|value| value.text.as_deref())
-                                == Some(DESTINATION) =>
-                        {
-                            self.target_input = Some(id);
+                            {
+                                Some(DESTINATION) => self.target_input = Some(id),
+                                Some(DECOY) => self.decoy_input = Some(id),
+                                _ => {}
+                            }
                         }
                         MountItem::Delete { id } => {
                             self.rich_contents.remove(&id);
@@ -128,6 +131,9 @@ impl Events {
                             }
                             if self.target_input == Some(id) {
                                 self.target_input = None;
+                            }
+                            if self.decoy_input == Some(id) {
+                                self.decoy_input = None;
                             }
                         }
                         _ => {}
@@ -164,6 +170,17 @@ impl Events {
             .find(key, true, false)
             .fired()
             .unwrap();
+        if std::env::var_os("TEXZI_TRACE_WIKI_85E").is_some() {
+            let bindings: Vec<_> = self
+                .keys
+                .as_ref()
+                .unwrap()
+                .bindings()
+                .iter()
+                .filter(|b| b.keystroke == key)
+                .collect();
+            eprintln!("WIKI_85E key winner={command} bindings={bindings:?}");
+        }
         assert!(core.component_event(
             ROOT_ID,
             EventKind::KeyCommand,
@@ -188,7 +205,7 @@ fn in_workbench<T: 'static>(
         })),
     }))
     .unwrap();
-    result.take().unwrap()
+    result.take().expect("workbench callback returned")
 }
 
 fn alias_click(
@@ -300,8 +317,10 @@ fn reported_wiki_alias_opens_from_keyboard_and_completed_pointer_gesture_in_its_
             left,
         } = MOUNTED.with(|slot| slot.take().expect("rendered workbench"));
         let source = origin.clone();
-        let (session, alias, outside, tabs_before) =
-            in_workbench(&mut core, &shell, move |shell| {
+        let (session, alias, outside, tabs_before) = in_workbench(
+            &mut core,
+            &shell,
+            move |shell| {
                 let snapshot = source.source.snapshot().unwrap();
                 let text = snapshot.rope.to_string();
                 let alias = text.find("Wiki 别名").unwrap() + 1;
@@ -318,14 +337,29 @@ fn reported_wiki_alias_opens_from_keyboard_and_completed_pointer_gesture_in_its_
                     })
                     .unwrap();
                 let session = source.gate.session();
-                assert_eq!(session.state().selection().head(), alias);
+                let state = session.state();
+                assert_eq!(state.selection().head(), alias);
+                source.gate.with_visible_projection(snapshot.revision, |projection| {
+                    let (range, link) = projection.wiki_at(state.doc(), alias)
+                        .expect("the live rich projection recognizes the reported Wiki alias");
+                    assert_eq!(link.label(), "Wiki 别名");
+                    assert!(range.contains(&alias));
+                    if std::env::var_os("TEXZI_TRACE_WIKI_85E").is_some() {
+                        let ordinary = crate::rich_links::resolved_target(state.doc(), alias, &|doc, pos, target| {
+                            projection.link_from_source(doc, pos, target)
+                        });
+                        let plugins: Vec<_> = state.plugins().iter().map(|p| p.key()).collect();
+                        eprintln!("WIKI_85E projection group={second} alias={alias} range={range:?} ordinary={ordinary:?} plugins={plugins:?}");
+                    }
+                }).expect("current rich projection");
                 source
                     .rich_reference
                     .api::<RichEditorApi>()
                     .expect("rich editor mounted")
                     .focus();
                 (session, alias, outside, listed(shell))
-            });
+            },
+        );
         events.settle(&mut core);
         let focused = events
             .focus
@@ -344,6 +378,45 @@ fn reported_wiki_alias_opens_from_keyboard_and_completed_pointer_gesture_in_its_
             });
         };
         if second {
+            // Deliver the mounted rich key before switching groups, with no task
+            // polling between dispatch and the change of active editor.
+            events.press(&mut core, "ctrl+enter");
+            events.focus = None;
+            let expected_left = left.clone();
+            let expected_tabs = tabs_before.clone();
+            in_workbench(&mut core, &shell, move |shell| {
+                shell.focus_group(1);
+                assert!(active(shell, &expected_left, false));
+                assert_eq!(listed(shell), expected_tabs);
+            });
+            events.settle(&mut core);
+            let expected_left = left.clone();
+            let expected_tabs = tabs_before.clone();
+            in_workbench(&mut core, &shell, move |shell| {
+                assert!(active(shell, &expected_left, false));
+                assert_eq!(
+                    listed(shell),
+                    expected_tabs,
+                    "inactive Wiki activation changed tabs"
+                );
+            });
+            assert_eq!(
+                events.focus,
+                Some(
+                    events
+                        .decoy_input
+                        .expect("the left source editor remains mounted")
+                ),
+                "inactive Wiki activation must leave focus in the selected group",
+            );
+            assert!(events.target_input.is_none());
+
+            in_workbench(&mut core, &shell, |shell| shell.focus_group(2));
+            events.settle(&mut core);
+            still_origin(&mut core);
+            assert_eq!(events.focus, Some(focused));
+            assert!(core.component_event(focused, EventKind::Focus, &EventPayload::None));
+            events.settle(&mut core);
             let [content] = events.rich_contents.iter().copied().collect::<Vec<_>>()[..] else {
                 panic!(
                     "expected one rich editor content, got {:?}",
