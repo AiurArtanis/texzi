@@ -17,15 +17,22 @@ pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
         let Some(activation) = document.gate.take_wiki_activation() else {
             return;
         };
+        let Some(window) = shell.upgrade() else {
+            return;
+        };
         let shell = shell.clone();
-        spawn(async move {
-            let Some(shell) = shell.upgrade() else { return };
-            if active(&shell, &document, second)
-                && document.gate.accepts_wiki_activation(&activation)
-                && let Err(error) = open(&shell, &document, second, &activation.link)
-            {
-                shell.notice.set(error);
-            }
+        // Consuming the request reruns this effect. The window owns the
+        // dispatch so the effect's cleanup cannot cancel its own request.
+        window.owner.run(|| {
+            spawn(async move {
+                let Some(shell) = shell.upgrade() else { return };
+                if active(&shell, &document, second)
+                    && document.gate.accepts_wiki_activation(&activation)
+                    && let Err(error) = open(&shell, &document, second, &activation.link)
+                {
+                    shell.notice.set(error);
+                }
+            });
         });
     });
 }
@@ -218,6 +225,9 @@ mod tests {
         path::PathBuf,
         time::{Instant, SystemTime, UNIX_EPOCH},
     };
+
+    #[cfg(windows)]
+    mod actual_gestures;
 
     const LINKS: &str = "[[./文档 空间/同 名#活跃 标题|前往]] [[./别处/同 名|另外]] [[./文档 空间/缺少|不存在]] [[./文档 空间/同 名#未写的标题]] [[./文档 空间/样例.pdf|讲义]] [[./文档 空间/不可启动.txt|其他]]";
     const FIRST: &str = "# 盘上 标题\r\n\r\n保留\r\n";

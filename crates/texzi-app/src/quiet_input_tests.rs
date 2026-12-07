@@ -2,6 +2,7 @@ use crate::{editor_owner::NativeView, rich_owner::ModeGate, rich_projection::Pro
 pub(crate) mod clipboard;
 mod parity;
 mod reference_syntax;
+mod replace_paste;
 mod syntax_matrix;
 use nsh_base::{
     editor::ExternalDocument,
