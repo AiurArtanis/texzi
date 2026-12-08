@@ -351,8 +351,8 @@ impl Workbench {
         }
     }
 
-    fn finish_update_checkpoint(&mut self) {
-        let completed = Rc::<RefCell<Option<io::Result<()>>>>::default();
+    fn finish_update_checkpoint(&mut self) -> bool {
+        let completed = Rc::<RefCell<Option<io::Result<bool>>>>::default();
         let output = completed.clone();
         self.in_shell(move |shell| {
             let target = shell.clone();
@@ -366,8 +366,7 @@ impl Workbench {
         loop {
             let _ = self.pump();
             if let Some(result) = completed.take() {
-                result.unwrap();
-                break;
+                return result.unwrap();
             }
             assert!(Instant::now() < deadline, "update snapshot did not finish");
             std::thread::sleep(Duration::from_millis(5));
@@ -389,7 +388,7 @@ fn update_checkpoint_keeps_clean_tabs_and_exact_drafts_with_ordinary_recovery_di
             assert_eq!(update_window(shell).unwrap(), RECORD_ID);
             tab(shell, B).id
         });
-        workbench.finish_update_checkpoint();
+        assert!(workbench.finish_update_checkpoint());
         let record = workbench.disk.read().unwrap();
         assert_eq!(record.active, expected_active);
         assert!(has_tab(&record, A) && has_tab(&record, B) && has_tab(&record, NEIGHBOR));
@@ -408,8 +407,26 @@ fn update_checkpoint_keeps_clean_tabs_and_exact_drafts_with_ordinary_recovery_di
 
 #[test]
 fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
-    use super::super::updates::attempt_recovery_target;
-    use crate::settings::UpdateAttempt;
+    use super::super::updates::{attempt_recovery_target, complete_interrupted_recovery};
+    use crate::{
+        settings::{Settings, UpdateAttempt},
+        update_deploy::{WorkerStatus, worker_status},
+    };
+    use std::{
+        io::Read,
+        os::windows::{io::AsRawHandle, process::CommandExt},
+        process::Stdio,
+    };
+    use windows::Win32::{
+        Foundation::{FILETIME, HANDLE},
+        System::Threading::{CREATE_NO_WINDOW, GetProcessTimes},
+    };
+
+    const WAIT_PIPE: &str = "TEXZI_UPDATE_RECOVERY_FIXTURE_WAIT_PIPE";
+    if std::env::var_os(WAIT_PIPE).is_some() {
+        let _ = io::stdin().read(&mut [0]);
+        return;
+    }
 
     let mut workbench = Workbench::new();
     let (window, expected, active) = workbench.in_shell(|shell| {
@@ -441,7 +458,8 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         draft_at(&workbench.disk.read().unwrap(), A),
         Some(format!("{A_CHANGE}{A_ORIGINAL}"))
     );
-    workbench.finish_update_checkpoint();
+    let checkpoint_written = workbench.finish_update_checkpoint();
+    assert!(checkpoint_written);
     let checkpoint = workbench.disk.read().unwrap();
     assert_eq!(checkpoint.active, active);
     assert!(
@@ -455,16 +473,128 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         .unwrap()
         .as_nanos();
     let family = "Texzi.UpdateLab_checkpoint";
-    let attempt = UpdateAttempt {
+    let mut worker = Command::new(std::env::current_exe().unwrap())
+        .arg("interrupted_update_reopens_the_durable_workspace_without_a_receipt")
+        .env(WAIT_PIPE, "1")
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    unsafe {
+        GetProcessTimes(
+            HANDLE(worker.as_raw_handle()),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .unwrap();
+    let worker_created = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
+    let mut attempt = UpdateAttempt {
         staging_directory: format!("texzi-update-{}-{serial}-0", std::process::id()),
         version: [0, 6, 1, 0],
         started: 0,
         family: family.into(),
         window,
-        worker_pid: std::process::id(),
-        worker_created: u64::MAX,
+        worker_pid: worker.id(),
+        worker_created,
         helper: format!("texzi-update-{}-0.exe", std::process::id()),
+        checkpoint_written,
     };
+    let stage = std::env::temp_dir().join(&attempt.staging_directory);
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("texzi-update.msix"), b"staged artifact fixture").unwrap();
+    fs::write(stage.join(&attempt.helper), b"helper artifact fixture").unwrap();
+    assert_eq!(
+        worker_status(attempt.worker_pid, worker_created),
+        WorkerStatus::Running
+    );
+    assert_eq!(attempt_recovery_target(&attempt, family), None);
+    worker.kill().unwrap();
+    assert!(!worker.wait().unwrap().success());
+    assert_eq!(
+        worker_status(attempt.worker_pid, worker_created),
+        WorkerStatus::Exited
+    );
+    drop(worker);
+    assert_eq!(
+        worker_status(attempt.worker_pid, worker_created),
+        WorkerStatus::Exited
+    );
+    assert_eq!(
+        attempt_recovery_target(&attempt, "Texzi.Other_family"),
+        None
+    );
+    attempt.checkpoint_written = false;
+    assert_eq!(attempt_recovery_target(&attempt, family), None);
+    attempt.checkpoint_written = true;
+    attempt.worker_created = 0;
+    assert_eq!(worker_status(attempt.worker_pid, 0), WorkerStatus::Unknown);
+    assert_eq!(attempt_recovery_target(&attempt, family), None);
+    attempt.worker_created = worker_created;
+    let receipt_path = stage.join(crate::update_deploy::RECEIPT);
+    let receipt = |installed, error| {
+        serde_json::json!({
+            "version": attempt.version, "family": family,
+            "installed": installed, "uncertain": false, "error": error, "helper": attempt.helper,
+        })
+    };
+    fs::write(&receipt_path, receipt(true, None::<&str>).to_string()).unwrap();
+    assert_eq!(
+        attempt_recovery_target(&attempt, family),
+        None,
+        "an installed receipt cannot be consumed from the unversioned test image"
+    );
+    fs::write(
+        &receipt_path,
+        receipt(false, Some("deployment rejected")).to_string(),
+    )
+    .unwrap();
+    assert_eq!(attempt_recovery_target(&attempt, family), Some(RECORD_ID));
+    fs::remove_file(receipt_path).unwrap();
+
+    let fixture_settings = workbench.folder.0.join("update-settings.json");
+    let written_settings = fixture_settings.clone();
+    workbench.in_shell(move |_| {
+        let settings = Settings::update_fixture(written_settings);
+        settings
+            .write_update_preferences(|state| state.awaiting_result = Some(attempt))
+            .unwrap();
+    });
+    let read_settings = fixture_settings.clone();
+    let target = workbench.in_shell(move |_| {
+        let settings = Settings::update_fixture(read_settings);
+        let attempt = settings.update_preferences().awaiting_result.unwrap();
+        assert!(!complete_interrupted_recovery(&settings, family, None));
+        assert!(!complete_interrupted_recovery(
+            &settings,
+            "Texzi.Other_family",
+            Some(RECORD_ID)
+        ));
+        attempt_recovery_target(&attempt, family).map(str::to_owned)
+    });
+    assert_eq!(target.as_deref(), Some(RECORD_ID));
+    let (held, claimed) = select_application_startup(
+        &workbench.folder.0,
+        &StartupMode::RestoreAll,
+        false,
+        target.as_deref(),
+    )
+    .unwrap();
+    assert!(!claimed && held.record.is_none());
+    let spare_lock = held.disk.path.with_extension("lock");
+    drop(held);
+    fs::remove_file(spare_lock).unwrap();
+    assert!(stage.is_dir());
     let Workbench {
         core,
         _runtime,
@@ -477,15 +607,33 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
     drop(shell);
     drop(disk);
     drop(_runtime);
-    let target = attempt_recovery_target(&attempt, family);
-    assert_eq!(
-        target,
-        Some(RECORD_ID),
-        "a stopped helper left no install receipt, but the update workspace is durable"
-    );
-    let startup =
-        select_application_startup(&folder.0, &StartupMode::RestoreAll, false, target).unwrap();
+    for id in ["731", "732"] {
+        let path = folder.0.join(format!("{id}.json"));
+        if id == "732" {
+            fs::write(&path, b"invalid recovery record").unwrap();
+        }
+        let (missing, claimed) =
+            select_application_startup(&folder.0, &StartupMode::RestoreAll, false, Some(id))
+                .unwrap();
+        assert!(!claimed && missing.record.is_none());
+        let fallback_lock = missing.disk.path.with_extension("lock");
+        drop(missing);
+        fs::remove_file(fallback_lock).unwrap();
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        if path.is_file() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let (startup, claimed) = select_application_startup(
+        &folder.0,
+        &StartupMode::RestoreAll,
+        false,
+        target.as_deref(),
+    )
+    .unwrap();
+    assert!(claimed);
     let mut reopened = Workbench::with_drafts(false);
+    let settings_path = fixture_settings.clone();
     let (loaded, active) = reopened.in_shell(move |shell| {
         shell
             .session
@@ -500,6 +648,24 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
             .file_name()
             .unwrap()
             .to_owned();
+        let settings = Settings::update_fixture(settings_path.clone());
+        assert!(!complete_interrupted_recovery(
+            &settings,
+            family,
+            Some("731")
+        ));
+        assert!(complete_interrupted_recovery(
+            &settings,
+            family,
+            target.as_deref()
+        ));
+        let reread = Settings::update_fixture(settings_path);
+        assert!(reread.update_preferences().awaiting_result.is_none());
+        assert!(!complete_interrupted_recovery(
+            &reread,
+            family,
+            target.as_deref()
+        ));
         (tabs(shell), active)
     });
     assert_eq!(loaded, expected);
@@ -510,6 +676,22 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         (NEIGHBOR, NEIGHBOR_ORIGINAL),
     ] {
         assert_eq!(fs::read(folder.0.join(name)).unwrap(), original.as_bytes());
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while stage.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "only the claimed dead helper stage should be retired"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    eprintln!(
+        "Windows worker was observed alive, terminated, and absent; exact checkpoint 730 restored two drafts and its stage was retired once"
+    );
+    fs::remove_file(fixture_settings).unwrap();
+    let settings_lock = folder.0.join("update-settings.json.lock");
+    if settings_lock.is_file() {
+        fs::remove_file(settings_lock).unwrap();
     }
 }
 

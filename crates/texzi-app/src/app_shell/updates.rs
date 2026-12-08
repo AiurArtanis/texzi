@@ -4,7 +4,8 @@
 use super::{Shell, notifications, update_msix, update_release};
 use crate::{
     origami::{CONTROL_STATES, color, font_size, ribbon},
-    settings::{UpdateAttempt, UpdateReminder},
+    settings::{Settings, UpdateAttempt, UpdateReminder},
+    update_deploy::{WorkerStatus, worker_status},
 };
 use nsh_core::{
     element::{blocking, set_interval},
@@ -240,37 +241,32 @@ impl Controller {
                 "重新打开 Texzi 可查看结果并恢复更新前的工作区。",
                 None,
             );
-        } else if crate::update_deploy::worker_is_running(
-            attempt.worker_pid,
-            attempt.worker_created,
-        ) {
+        } else if attempt_worker_status(&attempt) != WorkerStatus::Exited {
             let shell = Rc::downgrade(shell);
             set_timeout(Duration::from_secs(2), move || {
                 if let Some(shell) = shell.upgrade() {
                     shell.updates.watch_install_result(&shell);
                 }
             });
-        } else if now().saturating_sub(attempt.started) >= INSTALL_RECEIPT_TIMEOUT.as_secs() {
-            let mut retired = false;
-            let stored =
-                shell.settings.write_update_preferences(|state| {
-                    if state.awaiting_result.as_ref().is_some_and(|current| {
-                        current.staging_directory == attempt.staging_directory
-                    }) {
-                        state.awaiting_result = None;
-                        retired = true;
-                    }
-                });
-            if retired && stored.is_ok() {
-                crate::update_deploy::retire_stage(&attempt.staging_directory, &attempt.helper);
-                shell.notifications.post(
-                    "updates.result-missing",
-                    notifications::Severity::Warning,
-                    "无法确认更新结果",
-                    "更新助手未留下完成回执。请检查当前版本，更新前的恢复记录仍保留。",
-                    None,
-                );
-            }
+        } else if interrupted_checkpoint(&attempt) {
+            shell.notifications.post(
+                "updates.recovery-ready",
+                notifications::Severity::Warning,
+                "无法确认更新结果",
+                "更新助手未留下完成回执。请关闭此窗口并重新打开 Texzi，以恢复更新前的工作区。",
+                None,
+            );
+        } else if expired_attempt_can_retire(&attempt, now())
+            && take_attempt(&shell.settings, &attempt.staging_directory).is_some()
+        {
+            crate::update_deploy::retire_stage(&attempt.staging_directory, &attempt.helper);
+            shell.notifications.post(
+                "updates.result-missing",
+                notifications::Severity::Warning,
+                "无法确认更新结果",
+                "更新助手未留下完成回执。请检查当前版本，更新前的恢复记录仍保留。",
+                None,
+            );
         }
     }
 
@@ -278,18 +274,7 @@ impl Controller {
         let Some((attempt, result)) = self.install_result(shell) else {
             return false;
         };
-        let mut presented = false;
-        let stored = shell.settings.write_update_preferences(|state| {
-            if state
-                .awaiting_result
-                .as_ref()
-                .is_some_and(|current| current.staging_directory == attempt.staging_directory)
-            {
-                state.awaiting_result = None;
-                presented = true;
-            }
-        });
-        if stored.is_err() || !presented {
+        if take_attempt(&shell.settings, &attempt.staging_directory).is_none() {
             return false;
         }
         result.retire(&attempt.staging_directory);
@@ -323,6 +308,26 @@ impl Controller {
                 );
             }
         }
+        true
+    }
+
+    pub(super) fn present_interrupted_recovery(&self, shell: &Shell, claimed_window: &str) -> bool {
+        if self.distribution != Distribution::Installed {
+            return false;
+        }
+        let Ok(family) = crate::update_deploy::installed_family() else {
+            return false;
+        };
+        if !complete_interrupted_recovery(&shell.settings, &family, Some(claimed_window)) {
+            return false;
+        }
+        shell.notifications.post(
+            "updates.result-missing",
+            notifications::Severity::Warning,
+            "无法确认更新结果",
+            "更新助手未留下完成回执。已恢复更新前的工作区，请在设置中核对当前版本。",
+            None,
+        );
         true
     }
 
@@ -438,25 +443,21 @@ impl Controller {
                     return Err("预检期间编辑或文件操作发生变化，更新已停在原处。".into());
                 }
                 let family = crate::update_deploy::installed_family()?;
+                // Persist the recovery pointer only after its checkpoint is durable.
+                let checkpoint_written =
+                    super::session_recovery::finish_for_update(&owner)
+                        .await
+                        .map_err(|error| format!("未能保留更新前的工作区和草稿：{error}"))?;
                 let mut previous = None;
                 owner
                     .settings
                     .write_update_preferences(|state| {
                         let started = now();
-                        if state.awaiting_result.as_ref().is_none_or(|attempt| {
-                            started.saturating_sub(attempt.started)
-                                >= INSTALL_RECEIPT_TIMEOUT.as_secs()
-                                && !crate::update_deploy::worker_is_running(
-                                    attempt.worker_pid,
-                                    attempt.worker_created,
-                                )
-                                && crate::update_deploy::read_result(
-                                    &attempt.staging_directory,
-                                    attempt.version,
-                                    &attempt.family,
-                                )
-                                .is_none()
-                        }) {
+                        if state
+                            .awaiting_result
+                            .as_ref()
+                            .is_none_or(|attempt| expired_attempt_can_retire(attempt, started))
+                        {
                             previous = state.awaiting_result.take();
                             state.awaiting_result = Some(UpdateAttempt {
                                 staging_directory: update.stage_name().into(),
@@ -467,6 +468,7 @@ impl Controller {
                                 worker_pid: helper.worker_pid,
                                 worker_created: helper.worker_created,
                                 helper: helper.executable_name().into(),
+                                checkpoint_written,
                             });
                             reserved = true;
                         }
@@ -481,9 +483,6 @@ impl Controller {
                         &previous.helper,
                     );
                 }
-                super::session_recovery::finish_for_update(&owner)
-                    .await
-                    .map_err(|error| format!("未能保留更新前的工作区和草稿：{error}"))?;
                 crate::update_deploy::ensure_single_editor()?;
                 helper.commit()
             }
@@ -559,8 +558,7 @@ fn install_result_for(
     if !attempt.family.eq_ignore_ascii_case(family) {
         return None;
     }
-    let result =
-        crate::update_deploy::read_result(&attempt.staging_directory, attempt.version, family)?;
+    let result = read_attempt_result(attempt)?;
     if result.installed && update_msix::Identity::current()?.version < attempt.version {
         return None;
     }
@@ -571,7 +569,69 @@ pub(super) fn attempt_recovery_target<'a>(
     attempt: &'a UpdateAttempt,
     family: &str,
 ) -> Option<&'a str> {
-    install_result_for(attempt, family).map(|_| attempt.window.as_str())
+    if !attempt.family.eq_ignore_ascii_case(family) {
+        return None;
+    }
+    (install_result_for(attempt, family).is_some() || interrupted_checkpoint(attempt))
+        .then_some(attempt.window.as_str())
+}
+
+fn read_attempt_result(attempt: &UpdateAttempt) -> Option<crate::update_deploy::UpdateResult> {
+    crate::update_deploy::read_result(&attempt.staging_directory, attempt.version, &attempt.family)
+}
+
+fn attempt_worker_status(attempt: &UpdateAttempt) -> WorkerStatus {
+    worker_status(attempt.worker_pid, attempt.worker_created)
+}
+
+fn interrupted_checkpoint(attempt: &UpdateAttempt) -> bool {
+    attempt.checkpoint_written
+        && attempt_worker_status(attempt) == WorkerStatus::Exited
+        && read_attempt_result(attempt).is_none()
+}
+
+fn expired_attempt_can_retire(attempt: &UpdateAttempt, timestamp: u64) -> bool {
+    !attempt.checkpoint_written
+        && timestamp.saturating_sub(attempt.started) >= INSTALL_RECEIPT_TIMEOUT.as_secs()
+        && attempt_worker_status(attempt) == WorkerStatus::Exited
+        && read_attempt_result(attempt).is_none()
+}
+
+fn take_attempt(settings: &Settings, stage: &str) -> Option<UpdateAttempt> {
+    let mut taken = None;
+    settings
+        .write_update_preferences(|state| {
+            if state
+                .awaiting_result
+                .as_ref()
+                .is_some_and(|current| current.staging_directory == stage)
+            {
+                taken = state.awaiting_result.take();
+            }
+        })
+        .ok()?;
+    taken
+}
+
+pub(super) fn complete_interrupted_recovery(
+    settings: &Settings,
+    family: &str,
+    claimed_window: Option<&str>,
+) -> bool {
+    let Some(attempt) = settings.update_preferences().awaiting_result else {
+        return false;
+    };
+    if claimed_window != Some(attempt.window.as_str())
+        || !attempt.family.eq_ignore_ascii_case(family)
+        || !interrupted_checkpoint(&attempt)
+    {
+        return false;
+    }
+    let Some(taken) = take_attempt(settings, &attempt.staging_directory) else {
+        return false;
+    };
+    crate::update_deploy::retire_stage(&taken.staging_directory, &taken.helper);
+    true
 }
 
 fn unmatched_drafts(shell: &Shell) -> usize {

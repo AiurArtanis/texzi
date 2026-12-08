@@ -86,8 +86,8 @@ fn receipts_bind_the_staging_window_owner_and_exact_package_family() {
     assert!(read_result(&stage, [0, 6, 0, 0], family).is_none());
     assert!(read_result("../texzi-update-1-2-3", version, family).is_none());
     let running_since = process_created(unsafe { GetCurrentProcess() }).unwrap();
-    assert!(worker_is_running(pid, running_since));
-    assert!(!worker_is_running(pid, running_since + 1));
+    assert_eq!(worker_status(pid, running_since), WorkerStatus::Running);
+    assert_eq!(worker_status(pid, running_since + 1), WorkerStatus::Exited);
     fs::remove_file(path.join(RECEIPT)).unwrap();
     fs::remove_dir(path).unwrap();
 }

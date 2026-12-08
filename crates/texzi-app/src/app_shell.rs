@@ -4857,6 +4857,8 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
     let recovery = session_recovery::start(&shell, startup, update_window.as_deref());
     #[cfg(not(test))]
     let recovered = recovery.is_ok();
+    #[cfg(not(test))]
+    let claimed_update_window = recovery.as_ref().is_ok_and(|claimed| *claimed);
     if let Err(error) = recovery {
         shell.notice.set(format!("无法启用会话恢复 · {error}"));
     }
@@ -4876,7 +4878,14 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
                 .unwrap_or(blitz::DEFAULT_SHORTCUT)
                 .to_owned()
         });
-        if !(normal_start && recovered && shell.updates.present_install_result(&shell)) {
+        if !(normal_start
+            && recovered
+            && (shell.updates.present_install_result(&shell)
+                || claimed_update_window
+                    && update_window.as_deref().is_some_and(|window| {
+                        shell.updates.present_interrupted_recovery(&shell, window)
+                    })))
+        {
             if normal_start {
                 shell.updates.watch_install_result(&shell);
             }

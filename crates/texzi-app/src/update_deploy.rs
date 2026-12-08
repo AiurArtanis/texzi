@@ -21,8 +21,8 @@ use windows::{
     Win32::{
         Foundation::{
             APPMODEL_ERROR_NO_PACKAGE, CloseHandle, E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER,
-            ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-            WIN32_ERROR,
+            ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, HANDLE,
+            WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
         },
         Storage::{
             FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ},
@@ -356,19 +356,35 @@ pub(crate) fn prepare(
     })
 }
 
-pub(crate) fn worker_is_running(pid: u32, created: u64) -> bool {
-    let Ok(handle) = (unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            false,
-            pid,
-        )
-    }) else {
-        return false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerStatus {
+    Running,
+    Exited,
+    Unknown,
+}
+
+pub(crate) fn worker_status(pid: u32, created: u64) -> WorkerStatus {
+    if pid == 0 || created == 0 {
+        return WorkerStatus::Unknown;
+    }
+    let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let handle = match unsafe { OpenProcess(rights, false, pid) } {
+        Ok(handle) => Process(handle),
+        Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => {
+            return WorkerStatus::Exited;
+        }
+        Err(_) => return WorkerStatus::Unknown,
     };
-    let handle = Process(handle);
-    process_created(handle.0).ok() == Some(created)
-        && unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT
+    match process_created(handle.0) {
+        // A reused PID no longer refers to the recorded worker.
+        Ok(actual) if actual != created => WorkerStatus::Exited,
+        Ok(_) => match unsafe { WaitForSingleObject(handle.0, 0) } {
+            WAIT_OBJECT_0 => WorkerStatus::Exited,
+            WAIT_TIMEOUT => WorkerStatus::Running,
+            _ => WorkerStatus::Unknown,
+        },
+        Err(_) => WorkerStatus::Unknown,
+    }
 }
 
 pub(crate) fn installed_family() -> Result<String, String> {

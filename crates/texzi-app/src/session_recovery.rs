@@ -730,20 +730,23 @@ pub(super) fn start(
     shell: &Rc<Shell>,
     startup: &StartupMode,
     update_window: Option<&str>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if cfg!(test) {
-        return Ok(());
+        return Ok(false);
     }
     let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return Ok(());
+        return Ok(false);
     };
     let directory = PathBuf::from(base).join("texzi").join("recovery");
     fs::create_dir_all(&directory)?;
-    let RecoveryStartup {
-        disk,
-        record,
-        other_windows,
-    } = select_application_startup(&directory, startup, enabled(shell), update_window)?;
+    let (
+        RecoveryStartup {
+            disk,
+            record,
+            other_windows,
+        },
+        claimed_update_window,
+    ) = select_application_startup(&directory, startup, enabled(shell), update_window)?;
     *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
     if let Some(record) = record {
         restore(shell, record);
@@ -757,7 +760,7 @@ pub(super) fn start(
         }
     }
     periodic(shell);
-    Ok(())
+    Ok(claimed_update_window)
 }
 
 struct RecoveryStartup {
@@ -771,15 +774,20 @@ fn select_application_startup(
     startup: &StartupMode,
     recovery_enabled: bool,
     update_window: Option<&str>,
-) -> io::Result<RecoveryStartup> {
-    let update_start = update_window
-        .filter(|id| valid_id(id))
-        .map(|id| StartupMode::RestoreWindow(id.to_owned()));
-    select_startup(
+) -> io::Result<(RecoveryStartup, bool)> {
+    let update_start = match startup {
+        StartupMode::RestoreAll => update_window
+            .filter(|id| valid_id(id))
+            .map(|id| StartupMode::RestoreWindow(id.to_owned())),
+        _ => None,
+    };
+    let selected = select_startup(
         directory,
         update_start.as_ref().unwrap_or(startup),
         update_start.is_some() || recovery_enabled,
-    )
+    )?;
+    let claimed_update_window = update_start.is_some() && selected.record.is_some();
+    Ok((selected, claimed_update_window))
 }
 
 fn select_startup(
@@ -1129,7 +1137,9 @@ pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
         .clone()
         .filter(|_| enabled(shell))
         .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
-    finish_with_snapshot(shell, &session, true).await
+    finish_with_snapshot(shell, &session, true)
+        .await
+        .map(|_| ())
 }
 
 pub(super) fn update_window(shell: &Shell) -> io::Result<String> {
@@ -1143,7 +1153,7 @@ pub(super) fn update_window(shell: &Shell) -> io::Result<String> {
         .ok_or_else(|| io::Error::other("本窗口无法保留更新前的工作区"))
 }
 
-pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<()> {
+pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<bool> {
     let session = shell
         .session
         .borrow()
@@ -1156,7 +1166,7 @@ async fn finish_with_snapshot(
     shell: &Shell,
     session: &Session,
     closing_dirty: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let (signature, bodies) = collect(shell, true);
     if shell.docs.with(|docs| {
         docs.iter().any(|doc| {
@@ -1172,6 +1182,7 @@ async fn finish_with_snapshot(
         return Err(io::Error::other("有未保存的文档尚未进入恢复快照"));
     }
     let record = signature.0.clone();
+    let recoverable = record_is_recoverable(&record);
     let disk = session.disk.clone();
     let sequence = session.sequence.get() + 1;
     let require_drafts = closing_dirty
@@ -1199,7 +1210,7 @@ async fn finish_with_snapshot(
     }
     session.archive_checkpoint(&signature.0, ArchiveState::Written);
     *session.last.borrow_mut() = Some(signature);
-    Ok(())
+    Ok(recoverable)
 }
 
 pub(super) fn saved(shell: &Rc<Shell>, doc: &Document) {

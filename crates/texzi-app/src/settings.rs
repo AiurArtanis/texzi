@@ -736,6 +736,8 @@ pub(crate) struct UpdateAttempt {
     pub worker_pid: u32,
     pub worker_created: u64,
     pub helper: String,
+    #[serde(default)]
+    pub checkpoint_written: bool,
 }
 
 #[derive(Clone, PartialEq)]
@@ -785,6 +787,11 @@ impl Settings {
         };
         settings.refresh();
         settings
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_fixture(path: PathBuf) -> Self {
+        Self::with_path(Some(path))
     }
 
     pub fn refresh(&self) {
