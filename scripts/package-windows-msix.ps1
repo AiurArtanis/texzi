@@ -186,12 +186,12 @@ function Get-PackageEntrySha256([IO.Compression.ZipArchiveEntry] $Entry) {
 
 function Confirm-MsixPayload {
     param(
-        [string] $PackagePath,
+        [IO.Stream] $PackageStream,
         [xml] $ExpectedManifest,
         [Collections.IDictionary] $ExpectedLogoHashes,
         [switch] $Unsigned
     )
-    $archive = [IO.Compression.ZipFile]::OpenRead($PackagePath)
+    $archive = [IO.Compression.ZipArchive]::new($PackageStream, [IO.Compression.ZipArchiveMode]::Read, $true)
     try {
         [xml] $manifest = Read-CandidateEntry $archive 'AppxManifest.xml'
         if ($manifest.Package.Identity.ProcessorArchitecture -cne 'x64' -or
@@ -222,6 +222,19 @@ function Confirm-MsixPayload {
         }
         $logoHashes
     } finally { $archive.Dispose() }
+}
+
+function Read-UnsignedMsix([IO.Stream] $PackageStream, [xml] $ExpectedManifest, [string] $ApprovedHash) {
+    $PackageStream.Position = 0
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($PackageStream))
+    if ($ApprovedHash -and $hash -ne $ApprovedHash) {
+        throw 'The prepared MSIX SHA-256 does not match the approved preparation.'
+    }
+    $PackageStream.Position = 0
+    [pscustomobject]@{
+        Sha256 = $hash
+        LogoSha256 = Confirm-MsixPayload $PackageStream $ExpectedManifest -Unsigned
+    }
 }
 
 function Confirm-MsixSigner([string] $PackagePath) {
@@ -324,6 +337,7 @@ if (!$releaseMode) {
     try {
         New-LocalOutputDirectory $OutputDirectory $outputHandles
         $payload = Join-Path $OutputDirectory 'payload'
+        New-LocalOutputDirectory $payload $outputHandles
         [IO.Compression.ZipFile]::ExtractToDirectory($candidate.ZipPath, $payload)
         $icon = Join-Path $OutputDirectory 'app.ico'
         $repo = Split-Path $PSScriptRoot -Parent
@@ -335,19 +349,22 @@ if (!$releaseMode) {
         python "$PSScriptRoot/verify-windows-identity.py" @verifyPe | Out-Host
         Write-PackageLogos $payload $icon
         $manifest.Save((Join-Path $payload 'AppxManifest.xml'))
-        $unsigned = [IO.Directory]::CreateDirectory((Join-Path $OutputDirectory 'unsigned')).FullName
+        $unsigned = Join-Path $OutputDirectory 'unsigned'
+        New-LocalOutputDirectory $unsigned $outputHandles
         $staged = Join-Path $unsigned $packageNameForRelease
         $makeappx = Join-Path $WindowsSdkBinDirectory 'makeappx.exe'
         $packLog = Join-Path $OutputDirectory 'makeappx.log'
         & $makeappx pack /d $payload /p $staged /h SHA256 2>&1 | Out-File -LiteralPath $packLog
-        $logoHashes = Confirm-MsixPayload $staged $manifest -Unsigned
+        $stagedFile = [IO.File]::OpenRead($staged)
+        try { $preparation = Read-UnsignedMsix $stagedFile $manifest }
+        finally { $stagedFile.Dispose() }
         [pscustomobject]@{
             Mode = 'Unsigned'
             Path = $staged
-            Sha256 = (Get-FileHash -LiteralPath $staged).Hash
+            Sha256 = $preparation.Sha256
             SourceZipSha256 = $candidate.ZipSha256
             PayloadFiles = $candidatePayload.Count
-            LogoSha256 = $logoHashes
+            LogoSha256 = $preparation.LogoSha256
             Log = $packLog
         }
     } finally {
@@ -358,18 +375,12 @@ if (!$releaseMode) {
 
 $PreparedPackage = (Resolve-Path -LiteralPath $PreparedPackage).Path
 $preparedFile = [IO.File]::OpenRead($PreparedPackage)
+$signedFile = $null
 try {
-    if ((Get-FileHash -LiteralPath $PreparedPackage).Hash -ne $ApprovedPreparedPackageSha256) {
-        throw 'The prepared MSIX SHA-256 does not match the approved preparation.'
-    }
-    $logoHashes = Confirm-MsixPayload $PreparedPackage $manifest -Unsigned
-} finally { $preparedFile.Dispose() }
-
-$SignedPackage = (Resolve-Path -LiteralPath $SignedPackage).Path
-# Block source replacement while checking, hashing and copying the signed artifact.
-$signedFile = [IO.File]::OpenRead($SignedPackage)
-try {
-    $null = Confirm-MsixPayload $SignedPackage $manifest -ExpectedLogoHashes $logoHashes
+    $preparation = Read-UnsignedMsix $preparedFile $manifest $ApprovedPreparedPackageSha256
+    $SignedPackage = (Resolve-Path -LiteralPath $SignedPackage).Path
+    $signedFile = [IO.File]::OpenRead($SignedPackage)
+    $null = Confirm-MsixPayload $signedFile $manifest -ExpectedLogoHashes $preparation.LogoSha256
     Confirm-MsixSigner $SignedPackage
     $signedHash = (Get-FileHash -LiteralPath $SignedPackage -Algorithm SHA256).Hash
     $zipName = Split-Path $candidate.ZipPath -Leaf
@@ -401,10 +412,11 @@ try {
         RunId = $RunId
         RunAttempt = $RunAttempt
         PayloadFiles = $candidatePayload.Count
-        PreparedPackageSha256 = $ApprovedPreparedPackageSha256.ToUpperInvariant()
-        LogoSha256 = $logoHashes
+        PreparedPackageSha256 = $preparation.Sha256
+        LogoSha256 = $preparation.LogoSha256
     }
 } finally {
-    $signedFile.Dispose()
+    if ($signedFile) { $signedFile.Dispose() }
+    $preparedFile.Dispose()
     foreach ($handle in $outputHandles) { $handle.Dispose() }
 }
