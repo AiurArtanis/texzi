@@ -10,6 +10,7 @@ vendor/nsh-platform-windows/** -text
 crates/texzi-app/tests/fixtures/markdown/** -text
 # The frame strip reader uses LF to delimit native SVG tracks.
 crates/texzi-app/assets/origami-icons/motion/*.frames text eol=lf
+crates/texzi-app/assets/origami-icons/LICENSE text eol=lf
 
 # The build verifies the exact bytes of the current v1 scope.
 /docs/V1-SCOPE.md text eol=lf

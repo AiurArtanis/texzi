@@ -25,6 +25,7 @@ struct Fixture {
     folder: PathBuf,
     disk: Arc<Disk>,
     capture: Rc<RefCell<Option<Rc<Shell>>>>,
+    unsaved: bool,
 }
 
 thread_local! {
@@ -37,6 +38,7 @@ fn CloseTabWorkbench() -> impl IntoElement {
         folder,
         disk,
         capture,
+        unsaved,
     } = FIXTURE.with(|fixture| fixture.take().unwrap());
     let shell = Shell::new();
     assert!(enabled(&shell));
@@ -46,7 +48,7 @@ fn CloseTabWorkbench() -> impl IntoElement {
         let path = folder.join(name).canonicalize().unwrap();
         let source = NativeView::open_file(&path).unwrap();
         let doc = shell.add_with_mode(source, Some(path), Some(false));
-        if !edit.is_empty() {
+        if unsaved && !edit.is_empty() {
             let snapshot = doc.source.snapshot().unwrap();
             doc.source
                 .edit(
@@ -65,7 +67,7 @@ fn CloseTabWorkbench() -> impl IntoElement {
     shell.remove_tab(startup.id, super::super::CloseHistory::Forget);
     shell.activate_primary(tab(&shell, B).id);
     let (signature, bodies) = collect(&shell, true);
-    write_snapshot(&disk, 1, signature.0, bodies, true).unwrap();
+    write_snapshot(&disk, 1, signature.0, bodies, unsaved).unwrap();
     let session = Rc::new(Session::new(disk));
     session.sequence.set(1);
     shell.session.replace(Some(session));
@@ -154,6 +156,10 @@ struct Workbench {
 
 impl Workbench {
     fn new() -> Self {
+        Self::with_drafts(true)
+    }
+
+    fn with_drafts(unsaved: bool) -> Self {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -188,6 +194,7 @@ impl Workbench {
                 folder: folder.0.clone(),
                 disk: disk.clone(),
                 capture: capture.clone(),
+                unsaved,
             }));
         });
         core.mount_root(&Root::new::<CloseTabWorkbench>(|| ()));
@@ -342,6 +349,59 @@ impl Workbench {
                 original.as_bytes()
             );
         }
+    }
+}
+
+#[test]
+fn update_checkpoint_keeps_clean_tabs_and_exact_drafts_with_ordinary_recovery_disabled() {
+    for unsaved in [false, true] {
+        let mut workbench = Workbench::with_drafts(unsaved);
+        let expected_active = workbench.in_shell(|shell| {
+            assert!(
+                shell
+                    .settings
+                    .apply(settings::RESTORE, None, Some(false.into()))
+            );
+            assert!(!enabled(shell));
+            assert_eq!(update_window(shell).unwrap(), RECORD_ID);
+            tab(shell, B).id
+        });
+        let completed = Rc::<RefCell<Option<io::Result<()>>>>::default();
+        let output = completed.clone();
+        workbench.in_shell(move |shell| {
+            let target = shell.clone();
+            shell.owner.run(|| {
+                spawn(async move {
+                    output.replace(Some(finish_for_update(&target).await));
+                })
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let _ = workbench.pump();
+            if let Some(result) = completed.take() {
+                result.unwrap();
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the update snapshot did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let record = workbench.disk.read().unwrap();
+        assert_eq!(record.active, expected_active);
+        assert!(has_tab(&record, A) && has_tab(&record, B) && has_tab(&record, NEIGHBOR));
+        assert_eq!(
+            draft_at(&record, A),
+            unsaved.then(|| format!("{A_CHANGE}{A_ORIGINAL}"))
+        );
+        assert_eq!(
+            draft_at(&record, B),
+            unsaved.then(|| format!("{B_CHANGE}{B_ORIGINAL}"))
+        );
+        assert!(draft_at(&record, NEIGHBOR).is_none());
+        workbench.assert_original_files();
     }
 }
 

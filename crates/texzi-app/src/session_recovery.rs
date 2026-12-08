@@ -1120,7 +1120,7 @@ pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
         .clone()
         .filter(|_| enabled(shell))
         .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
-    finish_with_snapshot(shell, &session).await
+    finish_with_snapshot(shell, &session, true).await
 }
 
 pub(super) fn update_window(shell: &Shell) -> io::Result<String> {
@@ -1140,10 +1140,14 @@ pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<()> {
         .borrow()
         .clone()
         .ok_or_else(|| io::Error::other("本窗口无法保留更新前的工作区"))?;
-    finish_with_snapshot(shell, &session).await
+    finish_with_snapshot(shell, &session, false).await
 }
 
-async fn finish_with_snapshot(shell: &Shell, session: &Session) -> io::Result<()> {
+async fn finish_with_snapshot(
+    shell: &Shell,
+    session: &Session,
+    closing_dirty: bool,
+) -> io::Result<()> {
     let (signature, bodies) = collect(shell, true);
     if shell.docs.with(|docs| {
         docs.iter().any(|doc| {
@@ -1161,22 +1165,27 @@ async fn finish_with_snapshot(shell: &Shell, session: &Session) -> io::Result<()
     let record = signature.0.clone();
     let disk = session.disk.clone();
     let sequence = session.sequence.get() + 1;
+    let require_drafts = closing_dirty
+        || shell
+            .docs
+            .with(|docs| docs.iter().any(|doc| doc.needs_close_confirmation()));
     session.sequence.set(sequence);
     session.closing_with_drafts.set(true);
-    let result = blocking(move || write_snapshot(&disk, sequence, record, bodies, true)).await;
+    let result =
+        blocking(move || write_snapshot(&disk, sequence, record, bodies, require_drafts)).await;
     session.closing_with_drafts.set(false);
     session.writing.set(false);
     let result = result.map_err(io::Error::other)?;
     result?;
     let (current, _) = collect(shell, true);
-    if current.1 != signature.1
+    let changed_drafts = current.1 != signature.1
         || !current
             .0
             .tabs
             .iter()
             .filter(|tab| tab.draft.is_some())
-            .eq(signature.0.tabs.iter().filter(|tab| tab.draft.is_some()))
-    {
+            .eq(signature.0.tabs.iter().filter(|tab| tab.draft.is_some()));
+    if changed_drafts || !closing_dirty && current != signature {
         return Err(io::Error::other("快照写入期间窗口内容发生变化，请重试"));
     }
     session.archive_checkpoint(&signature.0, ArchiveState::Written);
