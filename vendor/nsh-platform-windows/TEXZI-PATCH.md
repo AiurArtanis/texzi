@@ -4,6 +4,8 @@ The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23
 
 ## Text drawing
 
+- In mixed-family text, DirectWrite resolves each span’s ordered font fallback using its UTF-16 range. Plain text, inline code and other marks still share a paragraph layout for wrapping, hit testing and baseline snapping.
+
 - Opted-in editor row foregrounds draw Han clusters of the actual regular
   Microsoft YaHei face with grid fitting disabled at a rounded 16 device
   pixels per em. The painter uses the current axis-aligned uniform transform
