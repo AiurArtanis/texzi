@@ -151,7 +151,7 @@
       "id": "editor.lineNumbers",
       "category": "编辑器",
       "name": "显示行号",
-      "description": "在源码和代码区域显示逻辑行号；软换行续行不重复编号。",
+      "description": "源码按物理行编号，富文按块编号。悬停富文行号可查看对应源码行，软换行不重复编号。",
       "type": "boolean",
       "options": [
         {
