@@ -8,13 +8,14 @@ use nsh_core::{
 };
 use std::{
     cell::{Cell, RefCell},
+    ops::Range,
     rc::Rc,
     time::Duration,
 };
 
 const EDGE: f32 = 12.0;
 const CARET_CLEARANCE: f32 = 96.0;
-const BACKLOG_LIMIT: usize = 64;
+const TRANSIENT_BACKLOG_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Severity {
@@ -84,6 +85,12 @@ struct Notice {
     action: Option<Action>,
 }
 
+impl Notice {
+    fn can_trim_from_backlog(&self) -> bool {
+        self.severity != Severity::Error && self.action.is_none()
+    }
+}
+
 struct Entry {
     id: u64,
     notice: Rc<Notice>,
@@ -109,7 +116,7 @@ struct Queue {
     entries: Vec<Entry>,
     next_id: u64,
     limit: usize,
-    discarded: usize,
+    browse_from: Option<u64>,
 }
 
 impl Queue {
@@ -125,12 +132,18 @@ impl Queue {
             existing.count = existing.count.saturating_add(1);
             return;
         }
-        if self.entries.len() == BACKLOG_LIMIT {
-            let replaceable = self.entries.iter().position(|entry| {
-                entry.notice.severity != Severity::Error && entry.notice.action.is_none()
-            });
-            self.discarded = self.discarded.saturating_add(1);
-            let Some(replaceable) = replaceable else {
+        if notice.can_trim_from_backlog()
+            && self
+                .entries
+                .iter()
+                .filter(|entry| entry.notice.can_trim_from_backlog())
+                .count()
+                >= TRANSIENT_BACKLOG_LIMIT
+        {
+            let visible = self.visible_range();
+            let Some((replaceable, _)) = self.entries.iter().enumerate().find(|(index, entry)| {
+                !visible.contains(index) && entry.notice.can_trim_from_backlog()
+            }) else {
                 return;
             };
             self.entries.remove(replaceable);
@@ -153,10 +166,32 @@ impl Queue {
             .retain(|entry| entry.deadline.is_none_or(|deadline| deadline > at));
     }
 
+    fn visible_range(&self) -> Range<usize> {
+        let len = self.entries.len();
+        let newest = len.saturating_sub(self.limit);
+        let start = self
+            .browse_from
+            .and_then(|id| self.entries.iter().position(|entry| entry.id >= id))
+            .map_or(newest, |start| start.min(newest));
+        start..(start + self.limit).min(len)
+    }
+
+    fn browse(&mut self) {
+        if self.limit != 0 && self.entries.len() > self.limit {
+            let start = self.visible_range().start;
+            // Step toward older cards, then return to the live end.
+            self.browse_from =
+                (start > 0).then(|| self.entries[start.saturating_sub(self.limit)].id);
+        }
+    }
+
     fn restore_deadlines(&mut self, at: Instant) {
-        let hidden = self.entries.len().saturating_sub(self.limit);
+        if self.entries.len() <= self.limit {
+            self.browse_from = None;
+        }
+        let range = self.visible_range();
         for (index, entry) in self.entries.iter_mut().enumerate() {
-            let visible = index >= hidden;
+            let visible = range.contains(&index);
             if !visible {
                 entry.hovered = false;
                 entry.focused = false;
@@ -177,7 +212,7 @@ impl Queue {
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.discarded = 0;
+        self.browse_from = None;
     }
 
     fn remove(&mut self, id: u64) -> Option<Rc<Notice>> {
@@ -187,13 +222,12 @@ impl Queue {
     }
 
     fn state(&self) -> Presentation {
-        let hidden = self.entries.len().saturating_sub(self.limit);
-        let visible = &self.entries[hidden..];
+        let visible = &self.entries[self.visible_range()];
         Presentation {
             visible: visible.iter().map(|entry| entry.id).collect(),
-            overflow: hidden.saturating_add(self.discarded),
+            overflow: self.entries.len() - visible.len(),
             collapsed: self.limit == 0,
-            all: self.entries.len().saturating_add(self.discarded),
+            all: self.entries.len(),
             detail: visible
                 .iter()
                 .map(|entry| (entry.id, entry.count, entry.expanded))
@@ -559,6 +593,7 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
         .child(when(
             move || overflow.get() > 0,
             move || {
+                let browse = center.clone();
                 view()
                     .test_id("texzi.notifications.overflow")
                     .relative()
@@ -570,9 +605,23 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
                     .child(local_glass_surface(px(12.0)))
                     .child(crate::origami_icons::glyph("bell-notice", 14.0))
                     .child(
-                        text(move || format!("还有 {} 条通知", overflow.get()))
+                        small_action()
+                            .test_id("texzi.notifications.browse")
                             .flex_1()
-                            .number_of_lines(1),
+                            .min_w(px(0.0))
+                            .justify_start()
+                            .accessibility_label(move || {
+                                Some(SharedString::from(format!(
+                                    "还有 {} 条通知",
+                                    overflow.get()
+                                )))
+                            })
+                            .accessibility_hint("翻阅折叠通知")
+                            .child(
+                                text(move || format!("还有 {} 条通知", overflow.get()))
+                                    .number_of_lines(1),
+                            )
+                            .on_press(move |_: &()| browse.change(Queue::browse)),
                     )
                     .child(clear_button(center.clone(), "全部清除"))
             },
@@ -690,19 +739,8 @@ mod tests {
         assert_eq!(queue.state().visible, [2, 3]);
         assert_eq!(queue.state().overflow, 1);
         assert_eq!(queue.next_deadline(), None);
-        for number in 0..BACKLOG_LIMIT {
-            queue.insert(notice(
-                Severity::Error,
-                &format!("error {number}"),
-                "",
-                None,
-            ));
-        }
-        assert_eq!(queue.entries.len(), BACKLOG_LIMIT);
-        assert_eq!(queue.state().all, BACKLOG_LIMIT + 3);
         assert_eq!(queue.entries[0].count, 2);
         assert!(queue.entries[2].notice.action.is_some());
-        assert_eq!(queue.state().overflow, BACKLOG_LIMIT + 1);
         assert!(queue.remove(3).is_some());
         assert!(queue.remove(3).is_none());
         queue.clear();
@@ -725,7 +763,7 @@ mod tests {
             limit: 2,
             ..Default::default()
         };
-        for number in 0..BACKLOG_LIMIT {
+        for number in 0..TRANSIENT_BACKLOG_LIMIT {
             queue.insert(notice(
                 Severity::Error,
                 &format!("error {number}"),
@@ -741,17 +779,43 @@ mod tests {
             Some(Action::new("retry", || {})),
         ));
         queue.restore_deadlines(now());
-        assert_eq!(queue.entries.len(), BACKLOG_LIMIT + 2);
-        assert_eq!(queue.state().visible, [65, 66]);
-        assert_eq!(queue.state().overflow, BACKLOG_LIMIT);
+        assert_eq!(queue.entries.len(), TRANSIENT_BACKLOG_LIMIT + 2);
+        let previous = TRANSIENT_BACKLOG_LIMIT as u64;
+        assert_eq!(queue.state().visible, [previous + 1, previous + 2]);
+        assert_eq!(queue.state().overflow, TRANSIENT_BACKLOG_LIMIT);
         assert_eq!(queue.next_deadline(), None);
-        for id in 1..=BACKLOG_LIMIT as u64 + 2 {
+        for id in 1..=previous + 2 {
             assert!(
                 queue.remove(id).is_some(),
                 "entry {id} must be individually dismissible"
             );
         }
         assert_eq!((queue.state().all, queue.state().overflow), (0, 0));
+    }
+
+    #[test]
+    fn transient_backlog_pressure_trims_only_waiting_weak_notices() {
+        let mut queue = Queue {
+            limit: 2,
+            ..Default::default()
+        };
+        for number in 0..TRANSIENT_BACKLOG_LIMIT {
+            queue.insert(notice(Severity::Info, &format!("weak {number}"), "", None));
+        }
+        queue.insert(notice(Severity::Error, "keep", "", None));
+        let protected_id = queue.entries.last().unwrap().id;
+        while queue.visible_range().start != 0 {
+            queue.browse();
+        }
+        assert_eq!(queue.state().visible, [1, 2]);
+        queue.insert(notice(Severity::Success, "new weak", "", None));
+        assert_eq!(queue.entries.len(), TRANSIENT_BACKLOG_LIMIT + 1);
+        assert_eq!(queue.state().overflow, TRANSIENT_BACKLOG_LIMIT - 1);
+        assert_eq!(queue.state().visible, [1, 2]);
+        assert!(queue.entries.iter().any(|entry| entry.id == protected_id));
+        assert!(queue.entries.iter().all(|entry| entry.id != 3));
+        queue.browse();
+        assert_eq!(queue.state().visible, [protected_id, protected_id + 1]);
     }
 
     thread_local! {
@@ -843,7 +907,10 @@ mod tests {
                 match event {
                     JsEvent::Event(
                         id,
-                        kind @ (EventKind::Layout | EventKind::TextLayout),
+                        kind @ (EventKind::Layout
+                        | EventKind::TextLayout
+                        | EventKind::FocusIn
+                        | EventKind::FocusOut),
                         data,
                     ) => {
                         core.component_event(id, kind, &data);
@@ -939,12 +1006,13 @@ mod tests {
 
             clock.advance_to(now() + Duration::from_secs(1));
             settle(&mut core, &mut mounted);
-            assert!(core.component_event(info, EventKind::FocusIn, &EventPayload::None));
+            let close_info = mounted.label("关闭通知：Waiting information").unwrap();
+            core.set_states(close_info, nsh_core::tailwind::state::FOCUSED);
             settle(&mut core, &mut mounted);
             clock.advance_to(now() + Duration::from_secs(8));
             settle(&mut core, &mut mounted);
             assert_eq!(mounted.label("信息：Waiting information"), Some(info));
-            assert!(core.component_event(info, EventKind::FocusOut, &EventPayload::None));
+            core.set_states(close_info, 0);
             settle(&mut core, &mut mounted);
             clock.advance_to(now() + Duration::from_millis(3499));
             settle(&mut core, &mut mounted);
