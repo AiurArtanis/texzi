@@ -21,10 +21,11 @@ use windows::{
     Win32::{
         Foundation::{
             APPMODEL_ERROR_NO_PACKAGE, CloseHandle, E_INVALIDARG, ERROR_INSUFFICIENT_BUFFER,
-            ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+            ERROR_NO_MORE_FILES, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            WIN32_ERROR,
         },
         Storage::{
-            FileSystem::FILE_SHARE_READ,
+            FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_SHARE_READ},
             Packaging::Appx::{
                 APPX_PACKAGE_ARCHITECTURE_X64, AppxFactory, GetApplicationUserModelId,
                 GetCurrentPackageFullName, GetPackageFamilyName, GetPackageFullName, IAppxFactory,
@@ -34,6 +35,10 @@ use windows::{
             Com::{
                 CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree,
                 IStream, STGM_READ, STGM_SHARE_DENY_WRITE,
+            },
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+                TH32CS_SNAPPROCESS,
             },
             Threading::{
                 CREATE_NO_WINDOW, GetCurrentProcess, GetExitCodeProcess, GetProcessTimes,
@@ -84,19 +89,26 @@ struct Ready {
 #[derive(Serialize)]
 struct Receipt<'a> {
     version: [u16; 4],
+    family: &'a str,
     installed: bool,
+    uncertain: bool,
     error: Option<&'a str>,
+    helper: &'a str,
 }
 
 #[derive(Deserialize)]
 pub(crate) struct UpdateResult {
     version: [u16; 4],
+    family: String,
     pub(crate) installed: bool,
+    pub(crate) uncertain: bool,
     pub(crate) error: Option<String>,
     pub(crate) relaunch_error: Option<String>,
+    helper: String,
 }
 
-pub(crate) fn read_result(stage: &str, expected: [u16; 4]) -> Option<UpdateResult> {
+fn stage_directory(stage: &str) -> Option<(PathBuf, &str)> {
+    use std::os::windows::fs::MetadataExt;
     let parts = stage.strip_prefix("texzi-update-")?.split('-');
     if parts.clone().count() != 3
         || !parts
@@ -105,16 +117,32 @@ pub(crate) fn read_result(stage: &str, expected: [u16; 4]) -> Option<UpdateResul
     {
         return None;
     }
-    let stage = std::env::temp_dir().join(stage);
-    if !fs::symlink_metadata(&stage).ok().is_some_and(|metadata| {
-        use std::os::windows::fs::MetadataExt;
-        metadata.is_dir() && metadata.file_attributes() & 0x400 == 0
-    }) {
-        return None;
-    }
+    let dir = std::env::temp_dir().join(stage);
+    let metadata = fs::symlink_metadata(&dir).ok()?;
+    (metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+        .then_some((dir, parts.into_iter().next()?))
+}
+
+fn valid_helper(name: &str, pid: &str) -> bool {
+    name.strip_prefix("texzi-update-")
+        .and_then(|name| name.strip_prefix(pid))
+        .and_then(|name| name.strip_prefix('-'))
+        .and_then(|name| name.strip_suffix(".exe"))
+        .is_some_and(|serial| {
+            !serial.is_empty() && serial.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
+pub(crate) fn read_result(stage: &str, expected: [u16; 4], family: &str) -> Option<UpdateResult> {
+    let (stage, pid) = stage_directory(stage)?;
     let mut result: UpdateResult =
         serde_json::from_slice(&read_result_file(&stage, RECEIPT)?).ok()?;
-    if result.version != expected || result.installed == result.error.is_some() {
+    if result.version != expected
+        || !result.family.eq_ignore_ascii_case(family)
+        || result.installed == result.error.is_some()
+        || result.installed && result.uncertain
+        || !valid_helper(&result.helper, pid)
+    {
         return None;
     }
     result.relaunch_error =
@@ -122,11 +150,56 @@ pub(crate) fn read_result(stage: &str, expected: [u16; 4]) -> Option<UpdateResul
     Some(result)
 }
 
+impl UpdateResult {
+    pub(crate) fn retire(&self, stage: &str) {
+        retire_stage(stage, &self.helper);
+    }
+}
+
+pub(crate) fn retire_stage(stage: &str, helper: &str) {
+    let Some((stage, pid)) = stage_directory(stage) else {
+        return;
+    };
+    if !valid_helper(helper, pid) {
+        return;
+    }
+    let executable = stage.join(helper);
+    let _ = std::thread::Builder::new()
+        .name("texzi-update-result-retire".into())
+        .spawn(move || {
+            // The worker writes its receipt before relaunch and may still be exiting.
+            for _ in 0..40 {
+                if remove_stage_file(&executable) {
+                    for name in [RECEIPT, RELAUNCH_ERROR, "texzi-update.msix"] {
+                        remove_stage_file(&stage.join(name));
+                    }
+                    let _ = fs::remove_dir(&stage);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+}
+
+fn remove_stage_file(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_file()
+                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 =>
+        {
+            fs::remove_file(path).is_ok()
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        _ => false,
+    }
+}
+
 fn read_result_file(stage: &Path, name: &str) -> Option<Vec<u8>> {
     use std::os::windows::fs::MetadataExt;
     let path = stage.join(name);
     let metadata = fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return None;
     }
     let mut body = Vec::new();
@@ -143,9 +216,19 @@ fn read_result_file(stage: &Path, name: &str) -> Option<Vec<u8>> {
 pub(crate) struct PreparedUpdate {
     input: ChildStdin,
     worker: Worker,
+    pub(crate) worker_pid: u32,
+    pub(crate) worker_created: u64,
 }
 
 impl PreparedUpdate {
+    pub(crate) fn executable_name(&self) -> &str {
+        self.worker
+            .executable
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the update helper name is generated from ASCII digits")
+    }
+
     pub(crate) fn commit(mut self) -> Result<(), String> {
         self.input
             .write_all(&[CONFIRM])
@@ -209,6 +292,7 @@ pub(crate) fn prepare(
         sha256,
         version,
     };
+    ensure_only_editor(&request.owner)?;
 
     let source = std::env::current_exe()
         .map_err(|error| format!("无法定位已安装的更新助手：{error}"))?
@@ -258,7 +342,88 @@ pub(crate) fn prepare(
     if let Some(error) = ready.error {
         return Err(error);
     }
-    Ok(PreparedUpdate { input, worker })
+    let worker_pid = child.id();
+    let handle = Process(
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, worker_pid) }
+            .map_err(|error| format!("无法确认更新助手进程：{error}"))?,
+    );
+    let worker_created = process_created(handle.0)?;
+    Ok(PreparedUpdate {
+        input,
+        worker,
+        worker_pid,
+        worker_created,
+    })
+}
+
+pub(crate) fn worker_is_running(pid: u32, created: u64) -> bool {
+    let Ok(handle) = (unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }) else {
+        return false;
+    };
+    let handle = Process(handle);
+    process_created(handle.0).ok() == Some(created)
+        && unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_TIMEOUT
+}
+
+pub(crate) fn installed_family() -> Result<String, String> {
+    let process = unsafe { GetCurrentProcess() };
+    appmodel_string(|len, out| unsafe { GetPackageFamilyName(process, len, out) })
+}
+
+pub(crate) fn ensure_single_editor() -> Result<(), String> {
+    let owner = read_owner(unsafe { GetCurrentProcess() }, std::process::id())?;
+    ensure_only_editor(&owner)
+}
+
+fn ensure_only_editor(owner: &Owner) -> Result<(), String> {
+    let snapshot = Process(
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
+            .map_err(|error| format!("无法确认其它 Texzi 窗口是否正在运行：{error}"))?,
+    );
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe { Process32FirstW(snapshot.0, &mut entry) }
+        .map_err(|error| format!("无法查看 Texzi 进程：{error}"))?;
+    loop {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        if entry.th32ProcessID != owner.pid
+            && String::from_utf16_lossy(&entry.szExeFile[..end])
+                .eq_ignore_ascii_case("texzi-app.exe")
+            && let Ok(handle) = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    false,
+                    entry.th32ProcessID,
+                )
+            }
+        {
+            let peer = Process(handle);
+            if appmodel_string(|len, out| unsafe { GetPackageFamilyName(peer.0, len, out) })
+                .is_ok_and(|family| family.eq_ignore_ascii_case(&owner.family))
+            {
+                return Err("请先保存并关闭其它已安装的 Texzi 窗口，再安装更新。".into());
+            }
+        }
+        if let Err(error) = unsafe { Process32NextW(snapshot.0, &mut entry) } {
+            return if error.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                Ok(())
+            } else {
+                Err(format!("无法查看 Texzi 进程：{error}"))
+            };
+        }
+    }
 }
 
 pub(crate) fn run_helper() -> Result<(), String> {
@@ -284,7 +449,7 @@ pub(crate) fn run_helper() -> Result<(), String> {
         return Ok(());
     }
     drop(input);
-    apply_after_exit(&request, &parent, &verified, &manager)
+    apply_after_exit(&request, &parent, verified, &manager)
 }
 
 struct Process(HANDLE);
@@ -374,34 +539,30 @@ fn prepare_helper(request: &Request) -> Result<(Process, Verified, PackageManage
     Ok((parent, verified, manager))
 }
 
+fn appmodel_string(
+    read: impl Fn(&mut u32, Option<PWSTR>) -> WIN32_ERROR,
+) -> Result<String, String> {
+    let mut units = 0;
+    if read(&mut units, None) != ERROR_INSUFFICIENT_BUFFER || !(2..=4096).contains(&units) {
+        return Err("当前进程没有可确认的 Windows 安装标识。".to_owned());
+    }
+    let mut text = vec![0u16; units as usize];
+    if read(&mut units, Some(PWSTR(text.as_mut_ptr()))) != ERROR_SUCCESS {
+        return Err("无法读取当前 Windows 安装标识。".to_owned());
+    }
+    let chars = text
+        .get(..units as usize)
+        .and_then(|text| text.strip_suffix(&[0]))
+        .filter(|text| !text.is_empty() && !text.contains(&0))
+        .ok_or("Windows 安装标识的长度无效。")?;
+    String::from_utf16(chars).map_err(|_| "Windows 安装标识包含无效字符。".into())
+}
+
 fn read_owner(handle: HANDLE, pid: u32) -> Result<Owner, String> {
-    let appmodel_string = |read: &dyn Fn(&mut u32, Option<PWSTR>) -> WIN32_ERROR| {
-        let mut units = 0;
-        if read(&mut units, None) != ERROR_INSUFFICIENT_BUFFER || !(2..=4096).contains(&units) {
-            return Err("当前进程没有可确认的 Windows 安装标识。".to_owned());
-        }
-        let mut text = vec![0u16; units as usize];
-        if read(&mut units, Some(PWSTR(text.as_mut_ptr()))) != ERROR_SUCCESS {
-            return Err("无法读取当前 Windows 安装标识。".to_owned());
-        }
-        let chars = text
-            .get(..units as usize)
-            .and_then(|text| text.strip_suffix(&[0]))
-            .filter(|text| !text.is_empty() && !text.contains(&0))
-            .ok_or("Windows 安装标识的长度无效。")?;
-        String::from_utf16(chars).map_err(|_| "Windows 安装标识包含无效字符。".into())
-    };
-    let family = appmodel_string(&|len, out| unsafe { GetPackageFamilyName(handle, len, out) })?;
-    let full_name = appmodel_string(&|len, out| unsafe { GetPackageFullName(handle, len, out) })?;
-    let aumid =
-        appmodel_string(&|len, out| unsafe { GetApplicationUserModelId(handle, len, out) })?;
-    let mut created = FILETIME::default();
-    let mut exited = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-    unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
-        .map_err(|error| format!("无法确认 Texzi 进程的创建时间：{error}"))?;
-    let creation = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    let family = appmodel_string(|len, out| unsafe { GetPackageFamilyName(handle, len, out) })?;
+    let full_name = appmodel_string(|len, out| unsafe { GetPackageFullName(handle, len, out) })?;
+    let aumid = appmodel_string(|len, out| unsafe { GetApplicationUserModelId(handle, len, out) })?;
+    let creation = process_created(handle)?;
     if !aumid
         .split_once('!')
         .is_some_and(|(prefix, id)| prefix.eq_ignore_ascii_case(&family) && !id.is_empty())
@@ -415,6 +576,16 @@ fn read_owner(handle: HANDLE, pid: u32) -> Result<Owner, String> {
         full_name,
         aumid,
     })
+}
+
+fn process_created(handle: HANDLE) -> Result<u64, String> {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) }
+        .map_err(|error| format!("无法确认 Texzi 进程的创建时间：{error}"))?;
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 fn manifest_identity(
@@ -485,7 +656,16 @@ fn registered(manager: &PackageManager, full_name: &str) -> windows::core::Resul
     ])
 }
 
-fn update(manager: &PackageManager, verified: &Verified, request: &Request) -> Result<(), String> {
+enum Outcome {
+    Installed,
+    Unconfirmed(String),
+}
+
+fn update(
+    manager: &PackageManager,
+    verified: &Verified,
+    request: &Request,
+) -> Result<Outcome, String> {
     let installed = registered(manager, &request.owner.full_name)
         .map_err(|error| format!("退出后无法确认原有安装：{error}"))?;
     if request.version <= installed {
@@ -509,30 +689,52 @@ fn update(manager: &PackageManager, verified: &Verified, request: &Request) -> R
         return Err(format!("Windows 安装更新失败：{error} {detail}"));
     }
     if registered(manager, &verified.full_name).ok() != Some(request.version) {
-        return Err("Windows 未确认当前用户已注册确切的新版本。".into());
+        return Ok(Outcome::Unconfirmed(
+            "Windows 已处理更新，但未确认当前用户已注册目标版本。请重开 Texzi 核对版本。".into(),
+        ));
     }
-    Ok(())
+    Ok(Outcome::Installed)
 }
 
 fn apply_after_exit(
     request: &Request,
     parent: &Process,
-    verified: &Verified,
+    verified: Verified,
     manager: &PackageManager,
 ) -> Result<(), String> {
-    let stage = verified.path.parent().ok_or("找不到更新暂存目录。")?;
-    if let Err(error) = wait_for_exit(parent) {
-        write_receipt(stage, request.version, Err(&error))?;
-        return Err(error);
-    }
-    let installed = update(manager, verified, request);
+    let payload = verified.path.clone();
+    let stage = payload.parent().ok_or("找不到更新暂存目录。")?;
+    let helper = std::env::current_exe().map_err(|error| error.to_string())?;
+    let helper = helper
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("无法确认更新助手文件名。")?;
+    let exited = wait_for_exit(parent);
+    let installed = exited
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|()| update(manager, &verified, request));
+    drop(verified);
+    remove_stage_file(&payload);
     // Publish before activation so the next app instance can present the result.
+    let (verified, uncertain, error) = match &installed {
+        Ok(Outcome::Installed) => (true, false, None),
+        Ok(Outcome::Unconfirmed(error)) => (false, true, Some(error.as_str())),
+        Err(error) => (false, false, Some(error.as_str())),
+    };
     let receipt = write_receipt(
         stage,
-        request.version,
-        installed.as_ref().map_err(String::as_str).copied(),
+        &Receipt {
+            version: request.version,
+            family: &request.owner.family,
+            installed: verified,
+            uncertain,
+            error,
+            helper,
+        },
     );
-    let may_activate = installed.is_ok() || registered(manager, &request.owner.full_name).is_ok();
+    let may_activate = exited.is_ok()
+        && (installed.is_ok() || registered(manager, &request.owner.full_name).is_ok());
     if may_activate {
         if let Err(error) = activate(&request.owner.aumid) {
             let error = format!("无法启动已安装的 Texzi：{error}");
@@ -541,7 +743,10 @@ fn apply_after_exit(
         }
     }
     receipt?;
-    installed
+    match installed? {
+        Outcome::Installed => Ok(()),
+        Outcome::Unconfirmed(error) => Err(error),
+    }
 }
 
 fn wait_for_exit(parent: &Process) -> Result<(), String> {
@@ -574,13 +779,8 @@ fn activate(aumid: &str) -> windows::core::Result<()> {
     Ok(())
 }
 
-fn write_receipt(stage: &Path, version: [u16; 4], result: Result<(), &str>) -> Result<(), String> {
-    let receipt = Receipt {
-        version,
-        installed: result.is_ok(),
-        error: result.err(),
-    };
-    let text = serde_json::to_vec(&receipt).map_err(|error| error.to_string())?;
+fn write_receipt(stage: &Path, receipt: &Receipt<'_>) -> Result<(), String> {
+    let text = serde_json::to_vec(receipt).map_err(|error| error.to_string())?;
     durable_file(stage, RECEIPT, &text)
 }
 

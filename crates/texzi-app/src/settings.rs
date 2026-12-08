@@ -731,6 +731,11 @@ pub(crate) struct UpdateAttempt {
     pub staging_directory: String,
     pub version: [u16; 4],
     pub started: u64,
+    pub family: String,
+    pub window: String,
+    pub worker_pid: u32,
+    pub worker_created: u64,
+    pub helper: String,
 }
 
 #[derive(Clone, PartialEq)]

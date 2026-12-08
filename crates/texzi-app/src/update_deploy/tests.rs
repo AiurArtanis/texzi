@@ -50,3 +50,44 @@ fn exact_download_fingerprint_and_msix_version_encoding_are_required() {
     assert!(verify_bytes(&source[..], length, [0; 32]).is_err());
     assert_eq!(packed_version([1, 23, 456, 7890]), 0x0001_0017_01C8_1ED2);
 }
+
+#[test]
+fn receipts_bind_the_staging_window_owner_and_exact_package_family() {
+    let pid = std::process::id();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let stage = format!("texzi-update-{pid}-{stamp}-0");
+    let path = std::env::temp_dir().join(&stage);
+    fs::create_dir(&path).unwrap();
+    let helper = format!("texzi-update-{pid}-0.exe");
+    assert!(valid_helper(&helper, &pid.to_string()));
+    assert!(!valid_helper("..\\texzi-update-0-0.exe", &pid.to_string()));
+    let version = [0, 6, 1, 0];
+    let family = "Texzi.UpdateLab_explicit-fixture";
+    write_receipt(
+        &path,
+        &Receipt {
+            version,
+            family,
+            installed: false,
+            uncertain: true,
+            error: Some("registration readback is unavailable"),
+            helper: &helper,
+        },
+    )
+    .unwrap();
+    assert!(
+        read_result(&stage, version, family)
+            .is_some_and(|result| result.uncertain && !result.installed)
+    );
+    assert!(read_result(&stage, version, "different_family").is_none());
+    assert!(read_result(&stage, [0, 6, 0, 0], family).is_none());
+    assert!(read_result("../texzi-update-1-2-3", version, family).is_none());
+    let running_since = process_created(unsafe { GetCurrentProcess() }).unwrap();
+    assert!(worker_is_running(pid, running_since));
+    assert!(!worker_is_running(pid, running_since + 1));
+    fs::remove_file(path.join(RECEIPT)).unwrap();
+    fs::remove_dir(path).unwrap();
+}

@@ -726,7 +726,11 @@ pub(super) fn spawn_blank_window() -> io::Result<()> {
         .map(|_| ())
 }
 
-pub(super) fn start(shell: &Rc<Shell>, startup: &StartupMode) -> io::Result<()> {
+pub(super) fn start(
+    shell: &Rc<Shell>,
+    startup: &StartupMode,
+    update_window: Option<&str>,
+) -> io::Result<()> {
     if cfg!(test) {
         return Ok(());
     }
@@ -735,11 +739,18 @@ pub(super) fn start(shell: &Rc<Shell>, startup: &StartupMode) -> io::Result<()> 
     };
     let directory = PathBuf::from(base).join("texzi").join("recovery");
     fs::create_dir_all(&directory)?;
+    let update_start = update_window
+        .filter(|id| valid_id(id))
+        .map(|id| StartupMode::RestoreWindow(id.to_owned()));
     let RecoveryStartup {
         disk,
         record,
         other_windows,
-    } = select_startup(&directory, startup, enabled(shell))?;
+    } = select_startup(
+        &directory,
+        update_start.as_ref().unwrap_or(startup),
+        update_start.is_some() || enabled(shell),
+    )?;
     *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
     if let Some(record) = record {
         restore(shell, record);
@@ -1109,6 +1120,30 @@ pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
         .clone()
         .filter(|_| enabled(shell))
         .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
+    finish_with_snapshot(shell, &session).await
+}
+
+pub(super) fn update_window(shell: &Shell) -> io::Result<String> {
+    shell
+        .session
+        .borrow()
+        .as_ref()
+        .and_then(|session| session.disk.path.file_stem()?.to_str())
+        .filter(|id| valid_id(id))
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("本窗口无法保留更新前的工作区"))
+}
+
+pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<()> {
+    let session = shell
+        .session
+        .borrow()
+        .clone()
+        .ok_or_else(|| io::Error::other("本窗口无法保留更新前的工作区"))?;
+    finish_with_snapshot(shell, &session).await
+}
+
+async fn finish_with_snapshot(shell: &Shell, session: &Session) -> io::Result<()> {
     let (signature, bodies) = collect(shell, true);
     if shell.docs.with(|docs| {
         docs.iter().any(|doc| {

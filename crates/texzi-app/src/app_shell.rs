@@ -4819,7 +4819,13 @@ fn groups(s: Rc<Shell>) -> AnyElement {
 
 pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
     let shell = Shell::new();
-    if let Err(error) = session_recovery::start(&shell, startup) {
+    let normal_start = matches!(startup, StartupMode::RestoreAll);
+    let update_window = normal_start
+        .then(|| shell.updates.recovery_target(&shell))
+        .flatten();
+    let recovery = session_recovery::start(&shell, startup, update_window.as_deref());
+    let recovered = recovery.is_ok();
+    if let Err(error) = recovery {
         shell.notice.set(format!("无法启用会话恢复 · {error}"));
     }
     match startup {
@@ -4838,13 +4844,17 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
                 .unwrap_or(blitz::DEFAULT_SHORTCUT)
                 .to_owned()
         });
-        if !shell.updates.present_install_result(&shell)
-            && shell
+        if !(normal_start && recovered && shell.updates.present_install_result(&shell)) {
+            if normal_start {
+                shell.updates.watch_install_result(&shell);
+            }
+            if shell
                 .preference(settings::UPDATE_CHECK_ON_STARTUP)
                 .as_bool()
                 == Some(true)
-        {
-            shell.updates.check(&shell, true);
+            {
+                shell.updates.check(&shell, true);
+            }
         }
     }
     provide_context(crate::origami::VisualPreferences::watch(

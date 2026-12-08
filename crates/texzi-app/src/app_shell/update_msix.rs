@@ -18,7 +18,7 @@ const MANIFEST_LIMIT: u64 = 128 * 1024;
 pub(super) struct Identity {
     name: String,
     publisher: String,
-    version: [u16; 4],
+    pub(super) version: [u16; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -268,6 +268,22 @@ pub(super) fn download(
     cancelled: &AtomicBool,
     received: &AtomicU64,
 ) -> Result<Staged, String> {
+    stage_from(offer, cancelled, received, |source| {
+        client(Duration::from_secs(90))
+            .get(source)
+            .header("User-Agent", concat!("Texzi/", env!("CARGO_PKG_VERSION")))
+            .call()
+            .map(|response| response.into_body().into_reader())
+            .map_err(|_| "无法下载更新，请检查网络。".to_owned())
+    })
+}
+
+fn stage_from<R: Read>(
+    offer: Offer,
+    cancelled: &AtomicBool,
+    received: &AtomicU64,
+    open: impl FnOnce(&str) -> Result<R, String>,
+) -> Result<Staged, String> {
     let current = Identity::current().ok_or_else(|| "无法确认当前安装包身份。".to_owned())?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let time = SystemTime::now()
@@ -293,12 +309,7 @@ pub(super) fn download(
         }
     };
     assert_live()?;
-    let mut request = client(Duration::from_secs(90))
-        .get(&staged.offer.source)
-        .header("User-Agent", concat!("Texzi/", env!("CARGO_PKG_VERSION")))
-        .call()
-        .map_err(|_| "无法下载更新，请检查网络。".to_owned())?;
-    let mut stream = request.body_mut().as_reader().take(staged.offer.bytes + 1);
+    let mut stream = open(&staged.offer.source)?.take(staged.offer.bytes + 1);
     let mut file =
         File::create_new(staged.path()).map_err(|error| format!("无法暂存更新：{error}"))?;
     let mut block = [0; 64 * 1024];

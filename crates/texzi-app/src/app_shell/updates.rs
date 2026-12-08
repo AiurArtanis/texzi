@@ -57,7 +57,7 @@ pub(super) struct Controller {
     state: Signal<State>,
     request: Cell<u64>,
     cancel_download: RefCell<Option<Arc<AtomicBool>>>,
-    on_exit: RefCell<Option<Arc<update_msix::Staged>>>,
+    on_exit: Signal<Option<Arc<update_msix::Staged>>>,
 }
 
 impl Controller {
@@ -67,7 +67,7 @@ impl Controller {
             state: signal(State::Idle),
             request: Cell::new(0),
             cancel_download: RefCell::new(None),
-            on_exit: RefCell::new(None),
+            on_exit: signal(None),
         })
     }
 
@@ -198,13 +198,90 @@ impl Controller {
         }
     }
 
-    pub(super) fn present_install_result(&self, shell: &Shell) -> bool {
+    fn install_result(
+        &self,
+        shell: &Shell,
+    ) -> Option<(UpdateAttempt, crate::update_deploy::UpdateResult)> {
+        if self.distribution != Distribution::Installed {
+            return None;
+        }
+        let attempt = shell.settings.update_preferences().awaiting_result?;
+        let family = crate::update_deploy::installed_family().ok()?;
+        if !attempt.family.eq_ignore_ascii_case(&family) {
+            return None;
+        }
+        let result = crate::update_deploy::read_result(
+            &attempt.staging_directory,
+            attempt.version,
+            &family,
+        )?;
+        if result.installed && update_msix::Identity::current()?.version < attempt.version {
+            return None;
+        }
+        Some((attempt, result))
+    }
+
+    pub(super) fn recovery_target(&self, shell: &Shell) -> Option<String> {
+        self.install_result(shell)
+            .map(|(attempt, _)| attempt.window)
+    }
+
+    pub(super) fn watch_install_result(&self, shell: &Rc<Shell>) {
+        if self.distribution != Distribution::Installed {
+            return;
+        }
         let Some(attempt) = shell.settings.update_preferences().awaiting_result else {
-            return false;
+            return;
         };
-        let Some(result) =
-            crate::update_deploy::read_result(&attempt.staging_directory, attempt.version)
-        else {
+        if !crate::update_deploy::installed_family()
+            .is_ok_and(|family| family.eq_ignore_ascii_case(&attempt.family))
+        {
+            return;
+        }
+        if self.install_result(shell).is_some() {
+            shell.notifications.post(
+                "updates.recovery-ready",
+                notifications::Severity::Info,
+                "更新结果已就绪",
+                "重新打开 Texzi 可查看结果并恢复更新前的工作区。",
+                None,
+            );
+        } else if crate::update_deploy::worker_is_running(
+            attempt.worker_pid,
+            attempt.worker_created,
+        ) {
+            let shell = Rc::downgrade(shell);
+            set_timeout(Duration::from_secs(2), move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.updates.watch_install_result(&shell);
+                }
+            });
+        } else if now().saturating_sub(attempt.started) >= INSTALL_RECEIPT_TIMEOUT.as_secs() {
+            let mut retired = false;
+            let stored =
+                shell.settings.write_update_preferences(|state| {
+                    if state.awaiting_result.as_ref().is_some_and(|current| {
+                        current.staging_directory == attempt.staging_directory
+                    }) {
+                        state.awaiting_result = None;
+                        retired = true;
+                    }
+                });
+            if retired && stored.is_ok() {
+                crate::update_deploy::retire_stage(&attempt.staging_directory, &attempt.helper);
+                shell.notifications.post(
+                    "updates.result-missing",
+                    notifications::Severity::Warning,
+                    "无法确认更新结果",
+                    "更新助手未留下完成回执。请检查当前版本，更新前的恢复记录仍保留。",
+                    None,
+                );
+            }
+        }
+    }
+
+    pub(super) fn present_install_result(&self, shell: &Shell) -> bool {
+        let Some((attempt, result)) = self.install_result(shell) else {
             return false;
         };
         let mut presented = false;
@@ -221,6 +298,8 @@ impl Controller {
         if stored.is_err() || !presented {
             return false;
         }
+        result.retire(&attempt.staging_directory);
+        let uncertain = result.uncertain;
         match (result.installed, result.error, result.relaunch_error) {
             (true, _, None) => shell.notifications.post(
                 "updates.installed",
@@ -234,7 +313,9 @@ impl Controller {
                     .or(relaunch)
                     .unwrap_or_else(|| "Windows 未确认更新完成。".into());
                 self.state.set(State::Failed(message.clone()));
-                let title = if installed {
+                let title = if uncertain {
+                    "待确认更新结果"
+                } else if installed {
                     "已安装更新，未能自动启动"
                 } else {
                     "更新未安装"
@@ -301,7 +382,7 @@ impl Controller {
     }
 
     pub(super) fn handle_close(self: &Rc<Self>, shell: &Rc<Shell>) -> bool {
-        let queued = self.on_exit.borrow_mut().take();
+        let queued = self.on_exit.get_untracked();
         if let Some(update) = queued {
             self.apply(shell, update);
             true
@@ -328,13 +409,13 @@ impl Controller {
                 .set("请先处理闪写草稿并关闭闪写窗口，再安装更新。".into());
             return;
         }
-        let dirty = unmatched_drafts(shell);
-        if dirty > 0 && !super::session_recovery::can_keep_drafts(shell) {
-            shell
-                .notice
-                .set("本窗口不能保留恢复草稿。请先保存文档，再安装更新。".into());
-            return;
-        }
+        let window = match super::session_recovery::update_window(shell) {
+            Ok(window) => window,
+            Err(error) => {
+                shell.notice.set(error.to_string());
+                return;
+            }
+        };
         let controller = self.clone();
         let owner = shell.clone();
         let retained = update.clone();
@@ -362,6 +443,8 @@ impl Controller {
                 {
                     return Err("预检期间编辑或文件操作发生变化，更新已停在原处。".into());
                 }
+                let family = crate::update_deploy::installed_family()?;
+                let mut previous = None;
                 owner
                     .settings
                     .write_update_preferences(|state| {
@@ -369,11 +452,27 @@ impl Controller {
                         if state.awaiting_result.as_ref().is_none_or(|attempt| {
                             started.saturating_sub(attempt.started)
                                 >= INSTALL_RECEIPT_TIMEOUT.as_secs()
+                                && !crate::update_deploy::worker_is_running(
+                                    attempt.worker_pid,
+                                    attempt.worker_created,
+                                )
+                                && crate::update_deploy::read_result(
+                                    &attempt.staging_directory,
+                                    attempt.version,
+                                    &attempt.family,
+                                )
+                                .is_none()
                         }) {
+                            previous = state.awaiting_result.take();
                             state.awaiting_result = Some(UpdateAttempt {
                                 staging_directory: update.stage_name().into(),
                                 version: update.package_version,
                                 started,
+                                family,
+                                window,
+                                worker_pid: helper.worker_pid,
+                                worker_created: helper.worker_created,
+                                helper: helper.executable_name().into(),
                             });
                             reserved = true;
                         }
@@ -382,20 +481,25 @@ impl Controller {
                 if !reserved {
                     return Err("已有一个更新仍在等待 Windows 完成。".into());
                 }
-                if unmatched_drafts(&owner) > 0 {
-                    super::session_recovery::finish_retaining_drafts(&owner)
-                        .await
-                        .map_err(|error| format!("未能保留更新前草稿：{error}"))?;
-                } else {
-                    super::session_recovery::finish(&owner, false)
-                        .map_err(|error| format!("未能保留更新前的会话：{error}"))?;
+                if let Some(previous) = previous {
+                    crate::update_deploy::retire_stage(
+                        &previous.staging_directory,
+                        &previous.helper,
+                    );
                 }
+                super::session_recovery::finish_for_update(&owner)
+                    .await
+                    .map_err(|error| format!("未能保留更新前的工作区和草稿：{error}"))?;
+                crate::update_deploy::ensure_single_editor()?;
                 helper.commit()
             }
             .await;
             owner.modal.set(false);
             match result {
-                Ok(()) => owner.window.close(),
+                Ok(()) => {
+                    controller.on_exit.set(None);
+                    owner.window.close();
+                }
                 Err(error) => {
                     if reserved {
                         let _ = owner.settings.write_update_preferences(|state| {
@@ -445,7 +549,7 @@ impl Controller {
             move |result| match result.ok().and_then(|result| result.action).as_deref() {
                 Some("restart") => controller.apply(&target, update.clone()),
                 Some("on-exit") => {
-                    controller.on_exit.replace(Some(update.clone()));
+                    controller.on_exit.set(Some(update.clone()));
                     target.notice.set("退出此窗口时安装更新。".into());
                 }
                 _ => target.restore_editor_focus(),
@@ -661,6 +765,7 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                 }
                 State::Ready(update) => {
                     let ready = controller.clone();
+                    let queued = controller.clone();
                     let restart = shell.clone();
                     view()
                         .gap(px(8.0))
@@ -670,6 +775,9 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                         )
                         .child(action("重启更新…", move || {
                             ready.confirm(&restart, update.clone())
+                        }))
+                        .child(controller.on_exit.with(Option::is_some).then(|| {
+                            action("取消退出时更新", move || queued.on_exit.set(None))
                         }))
                         .into_element()
                 }
