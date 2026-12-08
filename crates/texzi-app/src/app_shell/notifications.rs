@@ -607,7 +607,10 @@ mod tests {
         platform::Os,
         time::Clock,
     };
-    use std::{collections::HashSet, time::SystemTime};
+    use std::{
+        collections::{HashMap, HashSet},
+        time::SystemTime,
+    };
 
     fn notice(severity: Severity, title: &str, body: &str, action: Option<Action>) -> Notice {
         Notice {
@@ -716,6 +719,41 @@ mod tests {
         assert!(!caret_covered(960.0, 589.0, 303.0, 400.0));
     }
 
+    #[test]
+    fn a_full_persistent_backlog_keeps_new_errors_and_actionable_warnings() {
+        let mut queue = Queue {
+            limit: 2,
+            ..Default::default()
+        };
+        for number in 0..BACKLOG_LIMIT {
+            queue.insert(notice(
+                Severity::Error,
+                &format!("error {number}"),
+                "",
+                None,
+            ));
+        }
+        queue.insert(notice(Severity::Error, "new error", "keep", None));
+        queue.insert(notice(
+            Severity::Warning,
+            "new warning",
+            "keep",
+            Some(Action::new("retry", || {})),
+        ));
+        queue.restore_deadlines(now());
+        assert_eq!(queue.entries.len(), BACKLOG_LIMIT + 2);
+        assert_eq!(queue.state().visible, [65, 66]);
+        assert_eq!(queue.state().overflow, BACKLOG_LIMIT);
+        assert_eq!(queue.next_deadline(), None);
+        for id in 1..=BACKLOG_LIMIT as u64 + 2 {
+            assert!(
+                queue.remove(id).is_some(),
+                "entry {id} must be individually dismissible"
+            );
+        }
+        assert_eq!((queue.state().all, queue.state().overflow), (0, 0));
+    }
+
     thread_local! {
         static MOUNTED: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
     }
@@ -751,7 +789,17 @@ mod tests {
     struct Mounted {
         stack: Option<NodeId>,
         overflow: Option<NodeId>,
+        browse: Option<NodeId>,
         cards: HashSet<NodeId>,
+        labels: HashMap<NodeId, String>,
+    }
+
+    impl Mounted {
+        fn label(&self, label: &str) -> Option<NodeId> {
+            self.labels
+                .iter()
+                .find_map(|(id, text)| (text == label).then_some(*id))
+        }
     }
 
     fn settle(core: &mut Core<ApproxTextEngine>, nodes: &mut Mounted) {
@@ -761,18 +809,28 @@ mod tests {
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     match item {
-                        MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
-                            Some("texzi.notifications.stack") => nodes.stack = Some(id),
-                            Some("texzi.notifications.overflow") => nodes.overflow = Some(id),
-                            Some("texzi.notifications.card") => {
-                                nodes.cards.insert(id);
+                        MountItem::ViewProps { id, props } => {
+                            if let Some(label) = props.accessibility.label {
+                                nodes.labels.insert(id, label.to_string());
                             }
-                            _ => {}
-                        },
+                            match props.test_id.as_deref() {
+                                Some("texzi.notifications.stack") => nodes.stack = Some(id),
+                                Some("texzi.notifications.overflow") => nodes.overflow = Some(id),
+                                Some("texzi.notifications.browse") => nodes.browse = Some(id),
+                                Some("texzi.notifications.card") => {
+                                    nodes.cards.insert(id);
+                                }
+                                _ => {}
+                            }
+                        }
                         MountItem::Delete { id } => {
                             nodes.cards.remove(&id);
+                            nodes.labels.remove(&id);
                             if nodes.overflow == Some(id) {
                                 nodes.overflow = None;
+                            }
+                            if nodes.browse == Some(id) {
+                                nodes.browse = None;
                             }
                         }
                         _ => {}
@@ -801,6 +859,108 @@ mod tests {
                     _ => {}
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mounted_notification_browse_reveals_the_persistent_action_and_starts_waiting_time() {
+        for (width, limit) in [(960.0, 3), (335.0, 2)] {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let viewport = Size::new(px(width), px(400.0));
+            let mut core = Core::new(ApproxTextEngine, viewport);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            core.set_task_runtime(runtime.handle().clone());
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window: viewport,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<NotificationWorkbench>(|| ()));
+            let mut mounted = Mounted::default();
+            settle(&mut core, &mut mounted);
+            let shell = MOUNTED.with(|slot| slot.take().unwrap());
+            let calls = Rc::new(Cell::new(0));
+            inspect(&mut core, {
+                let shell = shell.clone();
+                let calls = calls.clone();
+                move || {
+                    shell.notifications.post(
+                        "older",
+                        Severity::Warning,
+                        "Earlier warning",
+                        "",
+                        Some(Action::new("Resolve earlier warning", move || {
+                            calls.set(calls.get() + 1)
+                        })),
+                    );
+                    shell.notifications.post(
+                        "wait",
+                        Severity::Info,
+                        "Waiting information",
+                        "",
+                        None,
+                    );
+                    for number in 0..3 {
+                        shell.notifications.post(
+                            "newer",
+                            Severity::Error,
+                            format!("New error {number}"),
+                            "",
+                            None,
+                        );
+                    }
+                }
+            });
+            settle(&mut core, &mut mounted);
+            assert_eq!(mounted.cards.len(), limit);
+            assert!(mounted.label("信息：Waiting information").is_none());
+            clock.advance_to(now() + Duration::from_secs(10));
+            settle(&mut core, &mut mounted);
+            let browse = mounted
+                .browse
+                .expect("overflow provides a way to browse waiting notifications");
+            assert!(mounted.label("全部清除").is_some());
+            assert!(core.component_event(browse, EventKind::Press, &EventPayload::None));
+            settle(&mut core, &mut mounted);
+            if mounted.label("警告：Earlier warning").is_none() {
+                assert!(core.component_event(browse, EventKind::Press, &EventPayload::None));
+                settle(&mut core, &mut mounted);
+            }
+            assert_eq!(mounted.cards.len(), limit);
+            let info = mounted
+                .label("信息：Waiting information")
+                .expect("waiting information was retained");
+            assert!(mounted.label("警告：Earlier warning").is_some());
+            assert_eq!(calls.get(), 0);
+
+            clock.advance_to(now() + Duration::from_secs(1));
+            settle(&mut core, &mut mounted);
+            assert!(core.component_event(info, EventKind::FocusIn, &EventPayload::None));
+            settle(&mut core, &mut mounted);
+            clock.advance_to(now() + Duration::from_secs(8));
+            settle(&mut core, &mut mounted);
+            assert_eq!(mounted.label("信息：Waiting information"), Some(info));
+            assert!(core.component_event(info, EventKind::FocusOut, &EventPayload::None));
+            settle(&mut core, &mut mounted);
+            clock.advance_to(now() + Duration::from_millis(3499));
+            settle(&mut core, &mut mounted);
+            assert_eq!(mounted.label("信息：Waiting information"), Some(info));
+            clock.advance_to(now() + Duration::from_millis(1));
+            settle(&mut core, &mut mounted);
+            assert!(mounted.label("信息：Waiting information").is_none());
+
+            let action = mounted
+                .label("Resolve earlier warning")
+                .expect("persistent warning remains actionable");
+            assert!(core.component_event(action, EventKind::Press, &EventPayload::None));
+            settle(&mut core, &mut mounted);
+            assert!(!core.component_event(action, EventKind::Press, &EventPayload::None));
+            assert_eq!(calls.get(), 1);
+            assert!(mounted.cards.len() <= limit);
         }
     }
 
