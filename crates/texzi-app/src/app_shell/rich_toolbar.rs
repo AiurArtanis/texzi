@@ -297,7 +297,21 @@ fn toolbar_action(
     let down_shell = shell.clone();
     let down = doc.clone();
     let released = target.clone();
-    icon_button(tool.glyph, tool.label, 29.0, 16.0)
+    let state = doc.clone();
+    let active = move || {
+        let mark = match tool.glyph {
+            "bold" => "bold",
+            "italic" => "italic",
+            "strikethrough" => "strike",
+            _ => return false,
+        };
+        state.gate.selection_view().track_selection();
+        let _ = state.source.body_snapshot();
+        state.gate.session().is_active(Some(mark), None)
+    };
+    icon_button_base(29.0)
+        .accessibility_label(tool.label)
+        .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active))
         .disabled(move || unavailable.get().is_some())
         .accessibility_hint(move || unavailable.get())
         .on_press_down(move |_: &()| {

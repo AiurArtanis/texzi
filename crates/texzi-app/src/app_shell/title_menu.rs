@@ -336,6 +336,7 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
                 let run = shell.clone();
                 let selected = move || status.writing_mode_active(mode);
                 let mark = selected.clone();
+                let icon_state = selected.clone();
                 let unavailable = shell.blocked(id);
                 let name = mode.label();
                 nsh_base::menu_item()
@@ -347,7 +348,11 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
                     .app_class(CONTROL_STATES)
                     .child(
                         row()
-                            .child(crate::origami_icons::glyph(mode.icon(), 16.0))
+                            .child(crate::origami_icons::state_glyph(
+                                mode.icon(),
+                                16.0,
+                                icon_state,
+                            ))
                             .child(row_label(name))
                             .child(
                                 view()

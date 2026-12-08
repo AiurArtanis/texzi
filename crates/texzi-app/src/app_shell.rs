@@ -4863,6 +4863,7 @@ fn title_bar(
     let workspace = shell.clone();
     let search = shell.clone();
     let sidebar = shell.clone();
+    let sidebar_icon = shell.clone();
     let sidebar_command = shell.clone();
     let shelf_path = shell.clone();
     let shelf_switch = shell.clone();
@@ -4926,7 +4927,13 @@ fn title_bar(
             )
             .child(
                 view().flex_shrink_0().window_drag(false).child(
-                    icon_button("sidebar-toggle", "切换侧边栏", TITLE_WORKSPACE_BUTTON, 18.0)
+                    icon_button_base(TITLE_WORKSPACE_BUTTON)
+                        .accessibility_label("切换侧边栏")
+                        .child(crate::origami_icons::state_glyph(
+                            "sidebar-toggle",
+                            18.0,
+                            move || !sidebar_icon.drawer().get(),
+                        ))
                         .style_when(
                             move || sidebar.drawer().get(),
                             |style| style.text_color(|| color("iris")),
@@ -5284,6 +5291,12 @@ fn icon_button(
     target: f32,
     glyph: f32,
 ) -> nsh_base::ButtonElement {
+    icon_button_base(target)
+        .accessibility_label(label)
+        .child(shell_glyph(path, glyph))
+}
+
+fn icon_button_base(target: f32) -> nsh_base::ButtonElement {
     nsh_base::button()
         .w(px(target))
         .h(px(target))
@@ -5292,8 +5305,6 @@ fn icon_button(
         .justify_center()
         .app_class(CONTROL_STATES)
         .rounded(px(6.0))
-        .accessibility_label(label)
-        .child(shell_glyph(path, glyph))
 }
 
 fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
@@ -5442,17 +5453,22 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
 const TAB_CLOSE_GROUP: &str = "workbench-tab";
 
 fn workbench_layout_button(shell: Rc<Shell>) -> impl IntoElement {
-    dynamic(move || {
-        let switch = shell.clone();
-        let (icon, label) = if shell.is_bookshelf() {
-            ("layout-modern", "切换到现代布局")
-        } else {
-            ("layout-bookshelf", "切换到书架布局")
-        };
-        icon_button(icon, label, 28.0, 16.0)
-            .flex_shrink_0()
-            .on_press(move |_: &()| switch.toggle_workbench_layout())
-    })
+    let name = shell.clone();
+    let icon = shell.clone();
+    icon_button_base(28.0)
+        .accessibility_label(move || {
+            Some(SharedString::from(if name.is_bookshelf() {
+                "切换到现代布局"
+            } else {
+                "切换到书架布局"
+            }))
+        })
+        .child(crate::origami_icons::state_glyph(
+            "layout-switch",
+            16.0,
+            move || icon.is_bookshelf(),
+        ))
+        .on_press(move |_: &()| shell.toggle_workbench_layout())
 }
 
 fn bookshelf_tabs(shell: Rc<Shell>) -> impl IntoElement {
@@ -6765,7 +6781,14 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into_owned();
-                        let open = directory && expanded.contains(&path);
+                        let folder_shell = s.clone();
+                        let folder_path = path.clone();
+                        let opened = move || {
+                            folder_shell
+                                .expanded
+                                .with(|paths| paths.contains(&folder_path))
+                        };
+                        let disclosure = opened.clone();
                         let kind = (!directory).then(|| file_kind(&path)).flatten();
                         let s = s.clone();
                         let dirty_shell = s.clone();
@@ -6816,16 +6839,11 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                                 }
                             })
                             .child(directory.then(|| {
-                                shell_glyph(
-                                    if open {
-                                        CHEVRON_DOWN_ICON
-                                    } else {
-                                        "chevron-right"
-                                    },
-                                    12.0,
-                                )
+                                crate::origami_icons::state_glyph("chevron-right", 12.0, disclosure)
                             }))
-                            .child(directory.then(|| shell_glyph(FOLDER_ICON, 15.0)))
+                            .child(directory.then(|| {
+                                crate::origami_icons::state_glyph(FOLDER_ICON, 15.0, opened)
+                            }))
                             .child(kind.map(file_type_chip))
                             .child(
                                 text(label)

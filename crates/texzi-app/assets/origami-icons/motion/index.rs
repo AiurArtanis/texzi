@@ -1,0 +1,26 @@
+// Native frames sampled from Origami Icon 61b05c0, ordered by public icon ID.
+#[rustfmt::skip]
+pub(super) const MOTION: &[(&str, &str, &str)] = &[
+    ("blitz-bolt", include_str!("blitz-bolt-outline.frames"), include_str!("blitz-bolt-duotone.frames")),
+    ("bold", include_str!("bold-outline.frames"), include_str!("bold-duotone.frames")),
+    ("chevron-down", include_str!("chevron-down-outline.frames"), include_str!("chevron-down-duotone.frames")),
+    ("chevron-right", include_str!("chevron-right-outline.frames"), include_str!("chevron-right-duotone.frames")),
+    ("info-help", include_str!("info-help-outline.frames"), include_str!("info-help-duotone.frames")),
+    ("italic", include_str!("italic-outline.frames"), include_str!("italic-duotone.frames")),
+    ("layout-switch", include_str!("layout-switch-outline.frames"), include_str!("layout-switch-duotone.frames")),
+    ("lock-readonly", include_str!("lock-readonly-outline.frames"), include_str!("lock-readonly-duotone.frames")),
+    ("match-case", include_str!("match-case-outline.frames"), include_str!("match-case-duotone.frames")),
+    ("regex", include_str!("regex-outline.frames"), include_str!("regex-duotone.frames")),
+    ("sidebar-toggle", include_str!("sidebar-toggle-outline.frames"), include_str!("sidebar-toggle-duotone.frames")),
+    ("split-vertical", include_str!("split-vertical-outline.frames"), include_str!("split-vertical-duotone.frames")),
+    ("split-view", include_str!("split-view-outline.frames"), include_str!("split-view-duotone.frames")),
+    ("spotlight-writing", include_str!("spotlight-writing-outline.frames"), include_str!("spotlight-writing-duotone.frames")),
+    ("strikethrough", include_str!("strikethrough-outline.frames"), include_str!("strikethrough-duotone.frames")),
+    ("task-checkbox", include_str!("task-checkbox-outline.frames"), include_str!("task-checkbox-duotone.frames")),
+    ("theme-mode-toggle", include_str!("theme-mode-toggle-outline.frames"), include_str!("theme-mode-toggle-duotone.frames")),
+    ("typewriter-mode", include_str!("typewriter-mode-outline.frames"), include_str!("typewriter-mode-duotone.frames")),
+    ("whole-word", include_str!("whole-word-outline.frames"), include_str!("whole-word-duotone.frames")),
+    ("window-maximize", include_str!("window-maximize-outline.frames"), include_str!("window-maximize-duotone.frames")),
+    ("workspace-folder", include_str!("workspace-folder-outline.frames"), include_str!("workspace-folder-duotone.frames")),
+    ("zen-focus", include_str!("zen-focus-outline.frames"), include_str!("zen-focus-duotone.frames")),
+];

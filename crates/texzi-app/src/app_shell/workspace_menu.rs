@@ -245,7 +245,11 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
                 .label("工作区菜单")
-                .child(shell_glyph(FOLDER_ICON, 18.0))
+                .child(crate::origami_icons::state_glyph(
+                    FOLDER_ICON,
+                    18.0,
+                    move || opened.get(),
+                ))
                 .child(when(
                     move || !s.compact_menu(),
                     move || {
@@ -268,7 +272,11 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                         .text_overflow(EllipsizeMode::Tail)
                     },
                 ))
-                .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0)),
+                .child(crate::origami_icons::state_glyph(
+                    CHEVRON_DOWN_ICON,
+                    12.0,
+                    move || opened.get(),
+                )),
         )
         .child(dynamic(move || {
             let current = root.get();

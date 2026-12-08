@@ -1,5 +1,5 @@
 use super::*;
-use nsh_core::{ContextMenuEvent, PressEvent};
+use nsh_core::{ContextMenuEvent, PressEvent, keymap::Modifiers};
 
 fn open(harness: &mut Harness, region: &str) -> NodeId {
     let trigger = harness.frame_regions[region];

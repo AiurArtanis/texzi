@@ -52,6 +52,7 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
             let run = shell.clone();
             let selected = move || state.writing_mode_active(mode);
             let marked = selected.clone();
+            let icon_state = selected.clone();
             let name = mode.label();
             let detail = match mode {
                 Mode::Typewriter => "保持当前行居中",
@@ -69,7 +70,11 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
                 .gap(px(8.0))
                 .px(px(8.0))
                 .rounded(px(7.0))
-                .child(crate::origami_icons::glyph(mode.icon(), 16.0))
+                .child(crate::origami_icons::state_glyph(
+                    mode.icon(),
+                    16.0,
+                    icon_state,
+                ))
                 .child(text(name).flex_shrink_0())
                 .child(
                     text(detail)

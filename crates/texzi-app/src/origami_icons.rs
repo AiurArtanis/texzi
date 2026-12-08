@@ -2,12 +2,16 @@
 
 use crate::origami::current_color;
 use nsh_core::{
-    element::{ImageSrc, Svg, dark, reduce_motion, svg, tokens},
+    element::{ImageSrc, Svg, dark, next_frame, reduce_motion, spawn, svg, tokens},
     prelude::*,
 };
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 #[path = "../assets/origami-icons/catalog.rs"]
 mod catalog;
+
+#[path = "../assets/origami-icons/motion/index.rs"]
+mod motion;
 
 fn assets(id: &str) -> (&'static str, &'static str) {
     let index = catalog::ASSETS
@@ -23,48 +27,225 @@ fn presentation(source: impl IntoReactive<ImageSrc>, size: f32) -> Svg {
         .h(px(size))
         .flex_shrink_0()
         .accessible(false)
-        .app_class(move || {
-            (!reduce_motion()).then(|| {
-                SharedString::from("transition-transform duration-150 ease-out hover:scale-105")
-            })
-        })
 }
 
 pub(crate) fn glyph(id: &str, size: f32) -> Svg {
-    presentation(ImageSrc::svg_markup(assets(id).0), size)
+    icon(id, size, false, || false)
 }
 
 pub(crate) fn duotone_glyph(id: &str, size: f32) -> Svg {
-    let (outline, duotone) = assets(id);
-    presentation(
-        move || {
-            if tokens().number("workbench-high-contrast") == Some(1.0) {
-                return ImageSrc::svg_markup(outline);
-            }
-            let svg = duotone
-                .replace("#010203", &current_color("iris").to_hex())
-                .replace("#010204", &current_color("iris-soft").to_hex())
-                .replace("#010205", &current_color("paper").to_hex());
-            ImageSrc::svg_markup(&svg)
-        },
-        size,
-    )
+    icon(id, size, true, || false)
 }
 
 pub(crate) fn theme_switch_glyph(size: f32) -> Svg {
+    state_glyph("theme-mode-toggle", size, dark)
+}
+
+pub(crate) fn state_glyph(id: &str, size: f32, active: impl Fn() -> bool + Clone + 'static) -> Svg {
+    icon(id, size, false, active)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Motion {
+    HoverOff,
+    HoverOn,
+    Activate,
+    Deactivate,
+}
+
+impl Motion {
+    fn hover(active: bool) -> Self {
+        if active {
+            Self::HoverOn
+        } else {
+            Self::HoverOff
+        }
+    }
+
+    fn toggle(active: bool) -> Self {
+        if active {
+            Self::Activate
+        } else {
+            Self::Deactivate
+        }
+    }
+
+    fn is_hover(self) -> bool {
+        matches!(self, Self::HoverOff | Self::HoverOn)
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::HoverOff => 0,
+            Self::HoverOn => 1,
+            Self::Activate => 2,
+            Self::Deactivate => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Strip {
+    duration: Duration,
+    frames: &'static str,
+}
+
+impl Strip {
+    fn read(asset: &'static str, motion: Motion) -> Option<Self> {
+        let (duration, frames) = asset.split("\n\n").nth(motion.index())?.split_once('\n')?;
+        Some(Self {
+            duration: Duration::from_millis(duration.parse().expect("Origami track duration")),
+            frames,
+        })
+    }
+
+    fn settled(self) -> &'static str {
+        self.frames.lines().last().expect("Origami track frame")
+    }
+
+    fn frame(self, elapsed: Duration) -> &'static str {
+        if elapsed >= self.duration {
+            return self.settled();
+        }
+        let last = self.frames.lines().count() - 1;
+        let position = (elapsed.as_millis() * last as u128 / self.duration.as_millis()) as usize;
+        self.frames
+            .lines()
+            .nth(position)
+            .expect("Origami track frame")
+    }
+}
+
+fn paint(svg: &str) -> ImageSrc {
+    if !svg.contains("#0102") {
+        return ImageSrc::svg_markup(svg);
+    }
+    let mut markup = svg.to_owned();
+    for (placeholder, color) in [
+        ("#010203", "iris"),
+        ("#010204", "iris-soft"),
+        ("#010205", "paper"),
+        ("#010206", "error-fg"),
+    ] {
+        if markup.contains(placeholder) {
+            markup = markup.replace(placeholder, &current_color(color).to_hex());
+        }
+    }
+    if markup.contains("#010207") {
+        markup = markup.replace("#010207", &current_color("error-fg").opacity(0.18).to_hex());
+    }
+    ImageSrc::svg_markup(&markup)
+}
+
+fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 'static) -> Svg {
+    let (outline, colored) = assets(id);
+    let use_duotone = move || duotone && tokens().number("workbench-high-contrast") != Some(1.0);
+    let Ok(motion_index) = motion::MOTION.binary_search_by_key(&id, |(name, _, _)| *name) else {
+        return presentation(
+            move || paint(if use_duotone() { colored } else { outline }),
+            size,
+        );
+    };
+    let (_, outline_motion, color_motion) = motion::MOTION[motion_index];
+    let track = move |action| {
+        Strip::read(
+            if use_duotone() {
+                color_motion
+            } else {
+                outline_motion
+            },
+            action,
+        )
+    };
+    let showing = signal(None::<(Motion, Duration)>);
+    let sequence = Rc::new(Cell::new(0_u64));
+    let play = {
+        let sequence = sequence.clone();
+        move |action: Motion| {
+            let nonce = sequence.get().wrapping_add(1);
+            sequence.set(nonce);
+            if reduce_motion() {
+                showing.set(None);
+                return;
+            }
+            let Some(strip) = track(action) else {
+                showing.set(None);
+                return;
+            };
+            showing.set(Some((action, Duration::ZERO)));
+            let sequence = sequence.clone();
+            spawn(async move {
+                let start = next_frame().await;
+                let mut last = strip.frame(Duration::ZERO);
+                loop {
+                    let elapsed = next_frame().await.saturating_duration_since(start);
+                    if sequence.get() != nonce {
+                        return;
+                    }
+                    if elapsed >= strip.duration {
+                        let _ = showing.try_set(None);
+                        return;
+                    }
+                    let frame = strip.frame(elapsed);
+                    if frame != last {
+                        last = frame;
+                        if !showing.try_set(Some((action, elapsed))) {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    };
+    let previous = Cell::new(None);
+    let follow = active.clone();
+    let state_play = play.clone();
+    let invalidate = sequence.clone();
+    effect(move || {
+        let selected = follow();
+        let changed = previous
+            .replace(Some(selected))
+            .is_some_and(|before| before != selected);
+        if reduce_motion() {
+            invalidate.set(invalidate.get().wrapping_add(1));
+            showing.set(None);
+        } else if changed {
+            state_play(Motion::toggle(selected));
+        }
+    });
+    let hover = active.clone();
     presentation(
         move || {
-            ImageSrc::svg_markup(
-                assets(if dark() {
-                    "moon-dark"
-                } else {
-                    "theme-mode-toggle"
-                })
-                .0,
-            )
+            let selected = active();
+            let frame = showing
+                .get()
+                .and_then(|(action, elapsed)| track(action).map(|strip| strip.frame(elapsed)));
+            let rest = || {
+                track(Motion::toggle(selected))
+                    .map(Strip::settled)
+                    .unwrap_or_else(|| if use_duotone() { colored } else { outline })
+            };
+            paint(frame.unwrap_or_else(rest))
         },
         size,
     )
+    .on_mouse_enter(move |_: &MouseEvent| {
+        if showing
+            .get_untracked()
+            .is_none_or(|(motion, _)| motion.is_hover())
+        {
+            play(Motion::hover(hover()));
+        }
+    })
+    .on_mouse_leave(move |_: &MouseEvent| {
+        if showing
+            .get_untracked()
+            .is_some_and(|(motion, _)| motion.is_hover())
+        {
+            sequence.set(sequence.get().wrapping_add(1));
+            showing.set(None);
+        }
+    })
 }
 
 #[cfg(test)]
@@ -98,6 +279,77 @@ mod tests {
     }
 
     #[test]
+    fn origami_motion_tracks_change_native_ink_and_settle_to_each_state() {
+        assert_eq!(motion::MOTION.len(), 22);
+        let mut toggles = 0;
+        for (name, outline, duotone) in motion::MOTION {
+            for asset in [outline, duotone] {
+                if Strip::read(asset, Motion::Activate).is_some() {
+                    toggles += 1;
+                }
+                for motion in [
+                    Motion::HoverOff,
+                    Motion::HoverOn,
+                    Motion::Activate,
+                    Motion::Deactivate,
+                ] {
+                    let Some(strip) = Strip::read(asset, motion) else {
+                        assert!(matches!(*name, "blitz-bolt" | "info-help"));
+                        continue;
+                    };
+                    let mut visible = std::collections::HashSet::new();
+                    for frame in strip.frames.lines() {
+                        nsh_core::svg::drawing(frame)
+                            .unwrap_or_else(|error| panic!("{name}/{motion:?}: {error}"));
+                        visible.insert(
+                            nsh_core::svg::rasterize(frame.as_bytes(), 32)
+                                .unwrap()
+                                .pixels,
+                        );
+                    }
+                    assert!(visible.len() >= 3, "{name}/{motion:?}: {}", visible.len());
+                }
+            }
+        }
+        assert_eq!(toggles, 40);
+    }
+
+    #[test]
+    fn blitz_draws_both_bolt_branches_before_pen_and_info_moves_dot_above_short_stem() {
+        let track = |id| {
+            let (_, outline, _) = *motion::MOTION.iter().find(|item| item.0 == id).unwrap();
+            Strip::read(outline, Motion::HoverOff).unwrap()
+        };
+        let ink = |svg: &str, left: usize, top: usize, right: usize, bottom: usize| {
+            let image = nsh_core::svg::rasterize(svg.as_bytes(), 96).unwrap();
+            (top * 4..bottom * 4)
+                .flat_map(|y| (left * 4..right * 4).map(move |x| (y * 96 + x) * 4 + 3))
+                .map(|i| u32::from(image.pixels[i]))
+                .sum::<u32>()
+        };
+
+        let blitz = track("blitz-bolt");
+        let early = blitz.frame(Duration::from_millis(100));
+        assert!(ink(early, 9, 5, 12, 8) > 0, "left bolt branch");
+        assert!(ink(early, 12, 5, 14, 8) > 0, "right bolt branch");
+        assert_eq!(ink(early, 8, 17, 12, 22), 0, "bolt draws from its top");
+        assert!(
+            ink(blitz.settled(), 8, 17, 12, 22) > 0,
+            "branches join at bottom"
+        );
+        assert_eq!(ink(early, 16, 18, 20, 21), 0, "lower pen waits");
+        assert!(
+            ink(blitz.settled(), 16, 18, 20, 21) > 0,
+            "lower pen finishes"
+        );
+
+        let info = track("info-help");
+        let lifted = info.frame(Duration::from_millis(180));
+        assert!(ink(lifted, 10, 5, 14, 7) > ink(info.settled(), 10, 5, 14, 7));
+        assert!(ink(lifted, 10, 11, 14, 13) < ink(info.settled(), 10, 11, 14, 13));
+    }
+
+    #[test]
     fn theme_switch_uses_distinct_renderable_day_and_night_shapes() {
         let render = |id| nsh_core::svg::rasterize(assets(id).0.as_bytes(), 24).unwrap();
         assert_ne!(
@@ -109,6 +361,7 @@ mod tests {
         let mut core = Core::new(ApproxTextEngine, size);
         let mut environment = Environment {
             window: size,
+            reduce_motion: true,
             ..Default::default()
         };
         core.set_environment(environment);

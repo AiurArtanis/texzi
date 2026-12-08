@@ -15,7 +15,7 @@ use nsh_core::{
     EllipsizeMode,
     desktop::{DisplayId, Shortcut, TitleBarOptions, TitleBarStyle, WindowKind, WindowPosition},
     element::{
-        ClipboardWrite, KeyOptions, SignalEquals, blocking,
+        ClipboardWrite, KeyOptions, SignalEquals, blocking, create_root,
         desktop::{WindowRef, current_window, open_window, register_global_shortcut, window},
         on_key_with, run_on_main_thread, timer,
     },

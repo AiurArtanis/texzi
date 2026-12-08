@@ -166,6 +166,7 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                 {
                     let shell = shell.clone();
                     let available = shell.clone();
+                    let icon_shell = shell.clone();
                     let modifier = if matches!(action, Blitz) {
                         shell
                             .preference(settings::BLITZ_SHORTCUT)
@@ -202,7 +203,16 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                         .indicator(view().w(px(11.0)).flex_shrink_0().child(
                             (checked == Some(true)).then(|| text("✓").text_color(|| color("iris"))),
                         ))
-                        .child(shell_glyph(icon, 16.0))
+                        .child(crate::origami_icons::state_glyph(
+                            icon,
+                            16.0,
+                            move || match action {
+                                Command("texzi.sidebar.toggle") => !icon_shell.drawer().get(),
+                                Command("texzi.view.toggleZen") => icon_shell.zen.get(),
+                                Command("texzi.group.splitRight") => icon_shell.second_active.get(),
+                                _ => false,
+                            },
+                        ))
                         .child(text(title).flex_1().number_of_lines(1))
                         .child(
                             matches!(action, Command("texzi.folder.close"))
