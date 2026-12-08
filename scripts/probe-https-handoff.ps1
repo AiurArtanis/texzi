@@ -130,6 +130,7 @@ $proof = [ordered]@{
     handler = $null
     invocation = $null
     browser = $null
+    liveAfterBrowser = $null
     teardown = $null
     error = $null
 }
@@ -278,6 +279,22 @@ try {
         }
     } 40
     $proof.browser = $browserResult
+    $proof.phase = 'confirm-workbench-still-operates-after-browser-launch'
+    $reopenButton = Wait-Probe 'the original workbench ready for a second Spotlight open' {
+        if ((Find-NamedProbe $workbench $positionName) -and !(Find-NamedProbe $workbench $searchName $editType)) {
+            Find-NamedProbe $workbench $searchName $buttonType
+        }
+    }
+    Invoke-Probe $reopenButton 'Reopen Spotlight after the browser received the URL'
+    $reopenedInput = Wait-Probe 'the same Texzi window reopening Spotlight' {
+        Find-NamedProbe $workbench $searchName $editType
+    }
+    $proof.liveAfterBrowser = [ordered]@{
+        hwnd = $probeWindow.ToInt64()
+        pid = $probeApp.Id
+        searchName = $reopenedInput.Current.Name
+        verifiedUtc = [DateTimeOffset]::UtcNow.ToString('o')
+    }
     $proof.phase = 'close-owned-texzi'
     $probeComplete = $true
 } catch {
