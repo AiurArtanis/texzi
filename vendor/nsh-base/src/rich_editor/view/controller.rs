@@ -3579,7 +3579,7 @@ fn walk(
     let mut items = Vec::with_capacity(children.len());
     let in_list_item = matches!(node.ty().name(), "listItem" | "taskItem");
     let mut previous_was_h1 = false;
-    let mut seen_paragraph = false;
+    let mut previous_was_paragraph = false;
     for (index, (child, pos)) in children.iter().enumerate() {
         let (child, pos) = (child, *pos);
         let kind = child.ty().name();
@@ -3596,14 +3596,14 @@ fn walk(
                     .is_some_and(|n| n.ty().name() == "image"),
             nested_list: in_list_item && matches!(kind, "bulletList" | "orderedList" | "taskList"),
             list_paragraph: in_list_item && paragraph,
-            subsequent_list_paragraph: in_list_item && paragraph && seen_paragraph,
+            subsequent_list_paragraph: in_list_item && paragraph && previous_was_paragraph,
             last_list_item: last && matches!(kind, "listItem" | "taskItem"),
             heading_two_after_one: heading_level == Some(2) && previous_was_h1,
             first_document_block: id == DOC && index == 0,
             last_document_paragraph: id == DOC && last && paragraph,
         };
         previous_was_h1 = heading_level == Some(1);
-        seen_paragraph |= paragraph;
+        previous_was_paragraph = paragraph;
         // The same node first (at the same index in O(1), else indexed by
         // pointer), then the node at its index with its type.
         let same_ptr = if old
