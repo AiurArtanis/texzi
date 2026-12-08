@@ -208,20 +208,43 @@ fn spotlight_keeps_plain_disabled_reports_broken_wiki_and_relays_the_original_ht
 }
 
 #[test]
-fn spotlight_rejects_a_link_command_after_the_caret_or_group_changes() {
+fn spotlight_rejects_a_link_command_after_the_caret_revision_or_group_changes() {
     let workspace = Workspace::new();
     let mut harness = workspace.mount(true, false);
+    checked(&mut harness, |shell| shell.focus_group(2));
+    let origin_body = harness
+        .focus_request
+        .expect("right rich editor focus request");
     select_link_command(&mut harness, "Wiki 别名", COMMAND);
     checked(&mut harness, |shell| {
         let doc = shell.current().unwrap();
         place_caret(&doc, "普通正文");
         place_caret(&doc, "Wiki 别名");
     });
+    harness.focus_request = None;
     assert!(harness.press("enter").consumed());
+    assert_eq!(harness.focus_request, Some(origin_body));
     assert_eq!(
         harness.state().current_path.as_deref(),
         Some(workspace.origin.as_path())
     );
+    open_count(&mut harness, &workspace.target, 0);
+
+    select_link_command(&mut harness, "Wiki 别名", COMMAND);
+    checked(&mut harness, |shell| {
+        let doc = shell.current().unwrap();
+        let before = doc.source.snapshot().unwrap().revision;
+        place_caret(&doc, "普通正文");
+        doc.rich_reference
+            .api::<RichEditorApi>()
+            .unwrap()
+            .insert_text("Q".into());
+        assert!(doc.source.snapshot().unwrap().revision > before);
+        place_caret(&doc, "Wiki 别名");
+    });
+    harness.focus_request = None;
+    assert!(harness.press("enter").consumed());
+    assert_eq!(harness.focus_request, Some(origin_body));
     open_count(&mut harness, &workspace.target, 0);
 
     select_link_command(&mut harness, "Wiki 别名", COMMAND);
@@ -237,7 +260,9 @@ fn spotlight_rejects_a_link_command_after_the_caret_or_group_changes() {
     });
     harness.focus_query();
     let _ = harness.option_row(COMMAND, false);
+    harness.focus_request = None;
     assert!(harness.press("enter").consumed());
+    assert_ne!(harness.focus_request, Some(origin_body));
     checked(&mut harness, |shell| {
         assert!(!shell.second_active.get());
         assert!(shell.notice.get().contains("编辑视图已变化"));
