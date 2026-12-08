@@ -147,7 +147,10 @@ fn rich_markdown_table_paints_recessed_header_with_existing_body_stripes() {
         transaction.set_selection(TextSelection::create(state.doc(), at, None));
         session.dispatch(transaction).unwrap();
         edit.controls.table.begin().unwrap();
-        edit.controls.table.apply(TableAction::CancelHeader).unwrap();
+        edit.controls
+            .table
+            .apply(TableAction::CancelHeader)
+            .unwrap();
     });
     settle_layout(&mut core, |item| cells.track(item));
     let paper = Color(0xfcfcfeff);

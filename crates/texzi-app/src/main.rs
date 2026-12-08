@@ -211,7 +211,7 @@ mod app {
             ),
             (
                 "tableHeader".into(),
-                size_only(14.0, "font-semibold bg-muted border-border px-[14px] py-1"),
+                size_only(14.0, "font-semibold border-border px-[14px] py-1"),
             ),
         ]);
         for (level, size, leading, top, bottom) in [
