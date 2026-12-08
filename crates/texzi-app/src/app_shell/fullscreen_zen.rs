@@ -1,13 +1,16 @@
 use super::*;
 use nsh_core::desktop::WindowPlacement;
+use nsh_core::time::{Instant, now};
+use std::time::Duration;
 
 #[cfg(test)]
 mod timing_tests;
 
 const FRAME_SWITCH: f32 = 0.70;
-const ENTER_CHROME_MS: f32 = 188.0;
-const ENTER_PROSE_MS: f32 = 140.0;
-const EXIT_MS: f32 = 326.0;
+const ENTER_HANDOFF: Duration = Duration::from_millis(188);
+const ENTER_DURATION: Duration = Duration::from_millis(328);
+const EXIT_HANDOFF: Duration = Duration::from_millis(140);
+const EXIT_DURATION: Duration = Duration::from_millis(326);
 
 type NativeSwitch = (
     Option<nsh_platform_windows::TextMenuTarget>,
@@ -47,7 +50,8 @@ impl Chrome {
 pub(super) struct WindowSession {
     pub(super) changing: Signal<bool>,
     previous: Signal<Option<WindowPlacement>>,
-    queued_toggle: Cell<bool>,
+    transition_target: Cell<Option<bool>>,
+    queued_target: Cell<Option<bool>>,
     motion: Signal<Option<f32>>,
     native: Cell<Option<nsh_platform_windows::ZenFullScreen>>,
     #[cfg(test)]
@@ -96,7 +100,8 @@ impl WindowSession {
         Self {
             changing: signal(false),
             previous: signal(None),
-            queued_toggle: Cell::new(false),
+            transition_target: Cell::new(None),
+            queued_target: Cell::new(None),
             motion: signal(None),
             native: Cell::new(None),
             #[cfg(test)]
@@ -205,19 +210,27 @@ async fn move_motion(
     epoch: u64,
     from: f32,
     to: f32,
-    millis: f32,
+    deadline: Instant,
 ) -> bool {
-    let initial = nsh_core::time::now();
+    let initial = now();
+    let duration = deadline.saturating_duration_since(initial);
     loop {
-        let frame = next_frame().await;
+        let frame = if duration.is_zero() {
+            initial
+        } else {
+            next_frame().await
+        };
         let Some(shell) = shell.upgrade() else {
             return false;
         };
         if !shell.writing_transition_is_current(epoch) {
             return false;
         }
-        let elapsed = frame.saturating_duration_since(initial).as_secs_f32() * 1000.0;
-        let progress = (elapsed / millis).clamp(0.0, 1.0);
+        let progress = if frame >= deadline {
+            1.0
+        } else {
+            frame.saturating_duration_since(initial).as_secs_f32() / duration.as_secs_f32()
+        };
         shell
             .zen_window
             .motion
@@ -261,7 +274,13 @@ impl Shell {
     }
 
     pub(super) fn set_zen(self: &Rc<Self>, enter: bool) {
-        if self.zen.get_untracked() == enter || self.zen_window.changing.get_untracked() {
+        if let Some(target) = self.zen_window.transition_target.get() {
+            self.zen_window
+                .queued_target
+                .set((target != enter).then_some(enter));
+            return;
+        }
+        if self.zen.get_untracked() == enter {
             return;
         }
         let Some(epoch) = self.begin_writing_transition() else {
@@ -275,7 +294,7 @@ impl Shell {
             if let Some(probe) = self.zen_window.native_probe.borrow().clone() {
                 self.animate_zen(enter, epoch, created, move || probe(enter));
             } else {
-                self.apply_zen_view(enter, epoch, false);
+                self.apply_zen_view(enter, epoch, None);
             }
         }
 
@@ -311,24 +330,31 @@ impl Shell {
         created: bool,
         switch_window: impl FnOnce() -> NativeSwitch + Send + 'static,
     ) {
+        let timing = (!nsh_core::element::reduce_motion()).then(|| {
+            let start = now();
+            let (handoff, duration) = if enter {
+                (ENTER_HANDOFF, ENTER_DURATION)
+            } else {
+                (EXIT_HANDOFF, EXIT_DURATION)
+            };
+            (start + handoff, start + duration)
+        });
+        self.zen_window.transition_target.set(Some(enter));
         if enter {
             self.zen_window
                 .previous
                 .set(self.window.state().map(|state| state.placement));
         }
         self.zen_window.changing.set(true);
-        let animated = !nsh_core::element::reduce_motion();
-        if animated {
-            self.zen_window
-                .motion
-                .set(Some(if enter { 0.0 } else { 1.0 }));
+        let from = if enter { 0.0 } else { 1.0 };
+        if timing.is_some() {
+            self.zen_window.motion.set(Some(from));
         }
         let weak = Rc::downgrade(self);
         self.owner.run(|| {
             spawn(async move {
-                if animated
-                    && enter
-                    && !move_motion(&weak, epoch, 0.0, FRAME_SWITCH, ENTER_CHROME_MS).await
+                if let Some((handoff, _)) = timing
+                    && !move_motion(&weak, epoch, from, FRAME_SWITCH, handoff).await
                 {
                     return;
                 }
@@ -337,14 +363,7 @@ impl Shell {
                         || shell.panel_composing()
                         || shell.current().is_some_and(|doc| doc.gate.busy()))
                 {
-                    shell.zen_window.queued_toggle.set(false);
-                    shell.zen_window.motion.set(None);
-                    shell.abort_writing_origin(created);
-                    shell.finish_writing_transition(epoch);
-                    shell.zen_window.changing.set(false);
-                    if enter {
-                        shell.zen_window.previous.set(None);
-                    }
+                    shell.abort_zen_transition(enter, epoch, created);
                     return;
                 }
                 let (focus, result) = run_on_main_thread(switch_window)
@@ -357,46 +376,42 @@ impl Shell {
                     Ok(native) => {
                         shell.zen_window.native.set(native);
                         shell.capture_writing_focus(epoch, focus);
-                        shell.apply_zen_view(enter, epoch, animated);
+                        shell.apply_zen_view(enter, epoch, timing.map(|(_, deadline)| deadline));
+                        shell.zen_window.changing.set(false);
                     }
                     Err(reason) => {
-                        shell.zen_window.queued_toggle.set(false);
-                        shell.zen_window.motion.set(None);
-                        shell.abort_writing_origin(created);
-                        shell.finish_writing_transition(epoch);
-                        if enter {
-                            shell.zen_window.previous.set(None);
-                        }
+                        shell.abort_zen_transition(enter, epoch, created);
                         let action = if enter { "进入" } else { "退出" };
                         shell.notice.set(format!("未能{action}禅模式（{reason}）"));
                     }
                 }
-                shell.zen_window.changing.set(false);
             });
         });
     }
 
+    fn abort_zen_transition(&self, enter: bool, epoch: u64, created: bool) {
+        self.zen_window.queued_target.set(None);
+        self.zen_window.transition_target.set(None);
+        self.zen_window.motion.set(None);
+        self.abort_writing_origin(created);
+        self.finish_writing_transition(epoch);
+        if enter {
+            self.zen_window.previous.set(None);
+        }
+        self.zen_window.changing.set(false);
+    }
+
     pub(super) fn toggle_zen(self: &Rc<Self>) {
-        if self.zen_window.changing.get_untracked()
-            || self.writing_modes.changing_layout.get_untracked()
-        {
-            self.zen_window
-                .queued_toggle
-                .set(!self.zen_window.queued_toggle.get());
-        } else {
-            self.set_zen(!self.zen.get_untracked());
-        }
+        let requested = self
+            .zen_window
+            .queued_target
+            .get()
+            .or(self.zen_window.transition_target.get())
+            .unwrap_or_else(|| self.zen.get_untracked());
+        self.set_zen(!requested);
     }
 
-    pub(super) fn resume_queued_zen(self: &Rc<Self>) {
-        if !self.writing_modes.changing_layout.get_untracked()
-            && self.zen_window.queued_toggle.replace(false)
-        {
-            self.run(crate::native_menu::ZEN_COMMAND);
-        }
-    }
-
-    fn apply_zen_view(self: &Rc<Self>, enter: bool, epoch: u64, animated: bool) {
+    fn apply_zen_view(self: &Rc<Self>, enter: bool, epoch: u64, deadline: Option<Instant>) {
         // The in-document panel is mounted under the editor and survives a
         // Zen layout change. Leave focus with its current owner.
         let keep_find = find_panel::owns_open_panel(self);
@@ -427,13 +442,10 @@ impl Shell {
         self.owner.run(|| {
             spawn(async move {
                 let _ = next_frame().await;
-                if animated {
-                    let (from, to, duration) = if enter {
-                        (FRAME_SWITCH, 1.0, ENTER_PROSE_MS)
-                    } else {
-                        (1.0, 0.0, EXIT_MS)
-                    };
-                    if !move_motion(&shell, epoch, from, to, duration).await {
+                if let Some(deadline) = deadline {
+                    // The native handoff and the new layout share one time budget.
+                    let to = if enter { 1.0 } else { 0.0 };
+                    if !move_motion(&shell, epoch, FRAME_SWITCH, to, deadline).await {
                         return;
                     }
                     let _ = next_frame().await;
@@ -460,7 +472,15 @@ impl Shell {
                     // pre-session focus receiver and per-view scroll.
                     shell.complete_writing_transition(epoch, focus_epoch).await;
                 }
-                shell.resume_queued_zen();
+                shell.zen_window.transition_target.set(None);
+                if shell
+                    .zen_window
+                    .queued_target
+                    .take()
+                    .is_some_and(|target| target != shell.zen.get_untracked())
+                {
+                    shell.run(crate::native_menu::ZEN_COMMAND);
+                }
             });
         });
     }

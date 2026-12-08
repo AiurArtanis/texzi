@@ -1757,9 +1757,7 @@ impl Shell {
         if id == "texzi.view.openPagedPreview" && !large_file::current_page_available(self) {
             return Some(NO_PAGED_PREVIEW.into());
         }
-        if matches!(id, "texzi.view.toggleFullScreen" | "texzi.view.exitZen")
-            && self.zen_window.changing.get()
-        {
+        if id == "texzi.view.toggleFullScreen" && self.zen_window.changing.get() {
             return Some("正在切换禅模式。".into());
         }
         if id == "texzi.view.toggleFullScreen" && self.zen.get() {

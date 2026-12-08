@@ -112,19 +112,28 @@ impl Workbench {
     fn sample(&mut self) -> Sample {
         let time = now() - self.start;
         let shell = self.shell.clone();
-        inspect(&mut self.core, move || Sample {
-            time,
-            zen: shell.zen.get(),
-            motion: shell.zen_window.motion.get(),
-            busy: shell.writing_modes.changing_layout.get(),
-            fractions: [
-                visible_fraction(&shell, Chrome::Title)(),
-                visible_fraction(&shell, Chrome::Activity)(),
-                visible_fraction(&shell, Chrome::Sidebar)(),
-                visible_fraction(&shell, Chrome::Status)(),
-                shell.zen_inactive_pane_concealment(),
-                1.0 - visible_fraction(&shell, Chrome::Exit)(),
-            ],
+        inspect(&mut self.core, move || {
+            let zen = shell.zen.get();
+            let motion = shell.zen_window.motion.get();
+            let capsule = match (zen, motion) {
+                (false, _) => 0.0,
+                (true, None) => 1.0,
+                (true, Some(_)) => 1.0 - visible_fraction(&shell, Chrome::Exit)(),
+            };
+            Sample {
+                time,
+                zen,
+                motion,
+                busy: shell.writing_modes.changing_layout.get(),
+                fractions: [
+                    visible_fraction(&shell, Chrome::Title)(),
+                    visible_fraction(&shell, Chrome::Activity)(),
+                    visible_fraction(&shell, Chrome::Sidebar)(),
+                    visible_fraction(&shell, Chrome::Status)(),
+                    shell.zen_inactive_pane_concealment(),
+                    capsule,
+                ],
+            }
         })
     }
 
@@ -190,6 +199,13 @@ fn zen_clock_exit_reverses_the_capsule_before_restoring_the_window() {
         .find(|frame| !frame.zen && matches!(frame.motion, None | Some(0.0)))
         .unwrap();
     assert!(
+        frames
+            .iter()
+            .any(|frame| { !frame.zen && frame.fractions[2] > 0.0 && frame.fractions[0] == 0.0 }),
+        "the sidebar must start returning before the title"
+    );
+    eprintln!("exit visual_target={:?}", end.time - start);
+    assert!(
         (Duration::from_millis(260)..=Duration::from_millis(360)).contains(&(end.time - start))
     );
 }
@@ -215,6 +231,10 @@ fn zen_clock_reduced_motion_switches_with_no_animation_frame() {
         *workbench.native.lock().unwrap(),
         [(true, Duration::ZERO), (false, start)]
     );
+    eprintln!(
+        "reduced-motion enter=0ns exit_delta={:?}",
+        exited.time - start
+    );
 }
 
 #[test]
@@ -239,4 +259,29 @@ fn zen_clock_exit_requested_during_entry_is_not_lost() {
     eprintln!("early exit calls={calls:?}, settled={settled:?}");
     assert_eq!(calls, [true, false]);
     assert!(!settled.zen && !settled.busy && settled.motion.is_none());
+}
+
+#[test]
+fn zen_clock_toggle_during_both_handoffs_keeps_the_latest_target() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let mut workbench = Workbench::new(clock, false);
+    workbench.command(TOGGLE);
+    workbench.frames(5);
+    workbench.command(TOGGLE); // Queue a return while the workbench is still normal.
+    workbench.frames(20);
+    let leaving = workbench.sample();
+    assert!(leaving.zen && leaving.busy && leaving.fractions[5] < 1.0);
+    workbench.command(TOGGLE); // Re-enter after the in-flight exit.
+    let settled = workbench.frames(50).pop().unwrap();
+    let calls = workbench
+        .native
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|entry| entry.0)
+        .collect::<Vec<_>>();
+    eprintln!("mid-transition toggles={calls:?}, settled={settled:?}");
+    assert_eq!(calls, [true, false, true]);
+    assert!(settled.zen && !settled.busy && settled.motion.is_none());
 }
