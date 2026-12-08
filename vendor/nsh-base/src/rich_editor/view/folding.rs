@@ -689,7 +689,6 @@ impl Rv {
                 self.set_selection(TextSelection::create(state.doc(), s.caret, None), false);
             }
         }
-        self.focus();
     }
 
     pub(super) fn expand_positions(&self, state: &EditorState, positions: &[usize]) {

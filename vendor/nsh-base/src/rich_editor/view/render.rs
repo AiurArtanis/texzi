@@ -961,6 +961,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                         .h(px(20.))
                         .items_center()
                         .justify_center()
+                        .cursor(Cursor::Pointer)
                         .role(AccessibilityRole::Button)
                         .label(move || {
                             super::folding::control_label(
@@ -973,13 +974,16 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                             ..Default::default()
                         })
                         .on_press(move |_: &()| click.toggle_fold(id))
-                        .child(text(move || {
-                            SharedString::from(if folded.get() == Some(true) {
-                                "▸"
-                            } else {
-                                "▾"
+                        .child(
+                            text(move || {
+                                SharedString::from(if folded.get() == Some(true) {
+                                    "▸"
+                                } else {
+                                    "▾"
+                                })
                             })
-                        }))
+                            .pointer_events(PointerEvents::None),
+                        )
                 },
             ))
     } else {

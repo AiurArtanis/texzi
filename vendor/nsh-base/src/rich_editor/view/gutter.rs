@@ -172,6 +172,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                                 .h(px(ROW_HEIGHT))
                                 .items_center()
                                 .justify_center()
+                                .cursor(Cursor::Pointer)
                                 .accessibility_label(move || {
                                     marker.with(|marker| {
                                         marker
@@ -193,6 +194,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                                         }
                                     })
                                     .accessible(false)
+                                    .pointer_events(PointerEvents::None)
                                     .text_size(px(12.0)),
                                 )
                         },
