@@ -92,7 +92,7 @@ fn rect(b: Bounds<Points>) -> View {
 
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
-    let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let (scroll_rv, layout_rv, tools_rv) = (rv.clone(), rv.clone(), rv.clone());
     let props = rv.props;
     let thumb =
         (os() == nsh_core::platform::Os::Windows).then(|| super::thumb::receiver(rv.clone()));
@@ -116,7 +116,12 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
             .child(
                 scroll()
                     .element_ref(&rv.scroll)
+                    .test_id("rich-editor-document-scroll")
                     .flex_auto()
+                    .scrollbar_inset(move || EdgeInsets {
+                        top: props.viewport_top_inset.get(),
+                        ..EdgeInsets::default()
+                    })
                     // The editor's own taps keep its keyboard (Android's scroll
                     // views dismiss it on a tap otherwise).
                     .keyboard_taps(KeyboardTaps::Always)
@@ -159,9 +164,11 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
             .child(when(
                 move || props.viewport_layer.get().is_some(),
                 move || {
+                    let tools = tools_rv.clone();
                     view()
                         .absolute()
                         .inset(px(0.0))
+                        .top(move || tools.visible_viewport().0)
                         .pointer_events(PointerEvents::BoxNone)
                         .child(props.viewport_layer.place(|slot| slot))
                 },
@@ -961,6 +968,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                         .h(px(20.))
                         .items_center()
                         .justify_center()
+                        .cursor(Cursor::Pointer)
                         .role(AccessibilityRole::Button)
                         .label(move || {
                             super::folding::control_label(
@@ -973,13 +981,16 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                             ..Default::default()
                         })
                         .on_press(move |_: &()| click.toggle_fold(id))
-                        .child(text(move || {
-                            SharedString::from(if folded.get() == Some(true) {
-                                "▸"
-                            } else {
-                                "▾"
+                        .child(
+                            text(move || {
+                                SharedString::from(if folded.get() == Some(true) {
+                                    "▸"
+                                } else {
+                                    "▾"
+                                })
                             })
-                        }))
+                            .pointer_events(PointerEvents::None),
+                        )
                 },
             ))
     } else {
@@ -2415,7 +2426,7 @@ fn sink(rv: Rv) -> impl IntoElement {
                 .caret_rect()
                 .or_else(|| rv.node_selection_box())
                 .unwrap_or_default();
-            let size = rv.viewport.get();
+            let (inset, size) = rv.visible_viewport();
             // At the bottom of the caret's line: input methods open their
             // candidates under the field's line, which would cover the
             // lower part of a taller line (a heading's).
@@ -2434,7 +2445,7 @@ fn sink(rv: Rv) -> impl IntoElement {
             });
             Point::new(
                 x.min(size.width - px(1.0)).max(px(0.0)),
-                y.min(size.height - px(1.0)).max(px(0.0)),
+                y.min(inset + size.height - px(1.0)).max(inset),
             )
         })
     };

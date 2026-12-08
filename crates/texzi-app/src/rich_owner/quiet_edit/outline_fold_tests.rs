@@ -9,9 +9,10 @@ use nsh_base::{
     },
 };
 use nsh_core::{
-    Core, EventKind, EventPayload, MountItem, PayloadValue, ROOT_ID, Size, ViewKind,
+    Command, Core, EventKind, EventPayload, MountItem, PayloadValue, PressEvent, ROOT_ID, Size,
+    ViewKind,
     element::{Environment, JsEvent, Root},
-    geometry::px,
+    geometry::{point, px},
     keymap::{Keymap, Keystroke},
     platform::Os,
     prelude::*,
@@ -34,6 +35,7 @@ mod wiki_transfer;
 type Sources = (Rc<NativeView>, [Rc<ModeGate>; 2]);
 type Action = Box<dyn FnOnce(&Sources)>;
 thread_local! {
+    static LEADING_FOLD_GUTTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static GRIPS:std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
     static MENUS:RefCell<Vec<RichEditorBlockMenu>>=const {RefCell::new(Vec::new())};
     static PATH:RefCell<PathBuf>=RefCell::default();
@@ -77,6 +79,10 @@ fn FoldWorkbench() -> impl IntoElement {
         view().label(label).flex_1().min_w(px(0.)).child(
             rich_editor()
                 .outline_folding(true)
+                .leading_block_gutter(
+                    label == "fold-left" && LEADING_FOLD_GUTTER.with(std::cell::Cell::get),
+                )
+                .source_line_count(14)
                 .block_drag_handles(GRIPS.with(std::cell::Cell::get))
                 .on_block_menu_request(|request: &RichEditorBlockMenu| {
                     MENUS.with_borrow_mut(|entries| entries.push(*request))
@@ -104,6 +110,8 @@ struct Mounted {
     rt: Rc<tokio::runtime::Runtime>,
     core: Core<DWriteTextEngine>,
     labels: BTreeMap<u32, String>,
+    cursors: BTreeMap<u32, Cursor>,
+    focus_requests: Vec<u32>,
     live_text: BTreeSet<u32>,
     peak_text: usize,
     parents: BTreeMap<u32, u32>,
@@ -165,6 +173,8 @@ impl Mounted {
             rt,
             core,
             labels: Default::default(),
+            cursors: Default::default(),
+            focus_requests: Vec::new(),
             live_text: Default::default(),
             peak_text: 0,
             parents: Default::default(),
@@ -225,6 +235,7 @@ impl Mounted {
                         MountItem::Delete { id } => {
                             self.parents.remove(&id);
                             self.labels.remove(&id);
+                            self.cursors.remove(&id);
                             self.live_text.remove(&id);
                             self.content.remove(&id);
                         }
@@ -243,6 +254,15 @@ impl Mounted {
                             command: nsh_core::Command::SetClipboardItem(item),
                             ..
                         } => self.last_clip = Some((item.text, item.html.unwrap_or_default())),
+                        MountItem::ViewStyle { id, style } => {
+                            self.cursors.insert(id, style.cursor);
+                        }
+                        MountItem::Command {
+                            id,
+                            command: Command::Focus,
+                        } => {
+                            self.focus_requests.push(id);
+                        }
                         MountItem::Keymap(map) => self.keys = Some(map),
                         _ => (),
                     }
@@ -405,6 +425,122 @@ fn with_doc(disk: &str, go: impl FnOnce(&mut Mounted)) {
 }
 
 const SOURCE: &str = "\u{feff}# One\r\n\r\nprivate &amp; words\r\n\r\n## Child\r\n\r\ninner\r\n\r\n# Two\r\n\r\nlast\r\n";
+
+const POINTER_FOLD_SOURCE: &str = "# Heading\n\nsection body\n\n# Next\n\n- parent\n  - nested body\n- [ ] task\n  - task detail\n";
+
+fn with_leading_fold_pointer(go: impl FnOnce(&mut Mounted)) {
+    LEADING_FOLD_GUTTER.with(|gutter| gutter.set(true));
+    with_doc(POINTER_FOLD_SOURCE, go);
+    LEADING_FOLD_GUTTER.with(|gutter| gutter.set(false));
+}
+
+fn pointer_fold_control(w: &Mounted, label: &str, left: bool) -> u32 {
+    let buttons: Vec<_> = w
+        .named(label)
+        .into_iter()
+        .filter(|&id| w.left(id) == left)
+        .collect();
+    let [button] = buttons.as_slice() else {
+        panic!("expected one {label} button for left={left}, got {buttons:?}");
+    };
+    *button
+}
+
+#[test]
+fn outline_fold_pointer_is_scoped_to_each_fold_control() {
+    with_leading_fold_pointer(|w| {
+        let mut mounted = Vec::new();
+        for left in [true, false] {
+            let contents: Vec<_> = w
+                .content
+                .iter()
+                .copied()
+                .filter(|&id| w.left(id) == left)
+                .collect();
+            let [body] = contents.as_slice() else {
+                panic!("expected visible rich text in each pane")
+            };
+            assert_eq!(w.cursors.get(body), Some(&Cursor::Text));
+            for label in ["折叠正文 · Heading", "折叠正文 · parent", "折叠正文 · task"]
+            {
+                let button = pointer_fold_control(w, label, left);
+                let rect = w.core.measure(button).expect("fold button laid out");
+                assert_eq!(rect.frame.size, Size::new(px(20.0), px(20.0)));
+                mounted.push((
+                    left,
+                    label,
+                    w.cursors.get(&button).copied().unwrap_or(Cursor::Auto),
+                ));
+            }
+        }
+        assert!(
+            mounted
+                .iter()
+                .all(|&(_, _, cursor)| cursor == Cursor::Pointer),
+            "expected hand over each full 20 DIP fold control, got {mounted:?}",
+        );
+    });
+}
+
+#[test]
+fn outline_fold_pointer_uses_edges_without_moving_another_panes_editor_focus() {
+    with_leading_fold_pointer(|w| {
+        let sessions = w.sessions();
+        let hidden = w.position("section body") + 1;
+        let caret = w.position("Next") + 2;
+        w.place(caret, caret);
+        assert!(sessions[0].is_focused());
+        assert!(!sessions[1].is_focused());
+        w.focus_requests.clear();
+
+        for (label, edge, visible) in [
+            ("折叠正文 · Heading", 0.5, false),
+            ("展开正文 · Heading", 19.5, true),
+        ] {
+            let button = pointer_fold_control(w, label, false);
+            let measured = w.core.measure(button).unwrap();
+            let event = PressEvent {
+                position: point(px(edge), px(10.0)),
+                page_position: point(measured.page.x + px(edge), measured.page.y + px(10.0)),
+                clicks: 1,
+                ..Default::default()
+            };
+            for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
+                if w.core.listens(button, kind) {
+                    assert!(
+                        w.core
+                            .component_event(button, kind, &EventPayload::Press(event))
+                    );
+                }
+            }
+            w.settle();
+            assert_eq!(w.geometry(hidden), [true, visible]);
+            assert_eq!(sessions[0].state().selection().head(), caret);
+        }
+        assert!(
+            w.focus_requests.is_empty(),
+            "clicking a fold in the other pane asked to move focus: {:?}",
+            w.focus_requests,
+        );
+
+        // Win32 sends a positionless Press for either keyboard or UIA activation.
+        for (label, visible) in [("折叠正文 · Heading", false), ("展开正文 · Heading", true)]
+        {
+            let button = pointer_fold_control(w, label, false);
+            w.event(button, EventKind::Press, EventPayload::None);
+            assert_eq!(w.geometry(hidden), [true, visible]);
+            assert_eq!(sessions[0].state().selection().head(), caret);
+        }
+        assert!(sessions[0].is_focused());
+        assert!(!sessions[1].is_focused());
+        assert!(
+            w.focus_requests.is_empty(),
+            "positionless fold activation asked to focus the other editor: {:?}",
+            w.focus_requests,
+        );
+        assert_eq!(w.save(), POINTER_FOLD_SOURCE.as_bytes());
+    });
+}
 
 #[test]
 fn outline_fold_heading_navigation_reveal_is_per_view_and_never_dirty() {

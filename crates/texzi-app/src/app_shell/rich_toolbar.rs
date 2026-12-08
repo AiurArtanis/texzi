@@ -1,4 +1,5 @@
 use super::*;
+use crate::origami::sticky_toolbar_paint;
 use nsh_base::rich_editor::{state::Selection, view::EditorSession};
 use std::{cell::RefCell, collections::BTreeMap};
 
@@ -56,12 +57,26 @@ pub(super) fn toolbar(
             let tools_doc = doc.clone();
             let format_shell = shell.clone();
             let format_doc = doc.clone();
+            let paint = computed(sticky_toolbar_paint);
             view()
                 .role(AccessibilityRole::Group)
                 .label("编辑工具栏")
                 .test_id("texzi.rich.sticky-toolbar")
-                .bg(|| color("paper"))
-                .app_class("rounded-b-[8px] shadow-sm")
+                .bg(move || {
+                    if rich.get() {
+                        paint.get().paper
+                    } else {
+                        color("paper")
+                    }
+                })
+                .app_class(move || {
+                    Some(SharedString::from(if rich.get() && !paint.get().shadow {
+                        "rounded-b-[8px]"
+                    } else {
+                        "rounded-b-[8px] shadow-sm"
+                    }))
+                })
+                .relative()
                 .min_w(px(0.0))
                 .flex_shrink_0()
                 .flex_row()
@@ -79,6 +94,21 @@ pub(super) fn toolbar(
                         show_link.set(link);
                     }
                 })
+                .child(when(
+                    move || rich.get(),
+                    move || {
+                        // The seam belongs to the surface; its width must not
+                        // move the controls inside the fixed-height toolbar.
+                        view()
+                            .absolute()
+                            .inset(px(0.0))
+                            .pointer_events(PointerEvents::None)
+                            .accessible(false)
+                            .app_class("rounded-b-[8px]")
+                            .border_b(move || paint.get().edge_width)
+                            .border_color(move || paint.get().edge)
+                    },
+                ))
                 .child(when(
                     move || rich.get() && show_tools.get(),
                     move || {

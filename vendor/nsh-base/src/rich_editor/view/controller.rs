@@ -1888,7 +1888,7 @@ impl Rv {
         let x = self.goal_x.get().unwrap_or(caret.origin.x);
         self.goal_x.set(Some(x));
         let distance = match m.unit {
-            Unit::Page => self.viewport.get_untracked().height.max(caret.size.height),
+            Unit::Page => untracked(|| self.visible_viewport().1.height).max(caret.size.height),
             _ => caret.size.height * 0.5 + px(1.0),
         };
         // A gap between blocks (margins, a divider) can be taller than a
@@ -3116,8 +3116,12 @@ impl Rv {
         };
         let scroll_y = self.scroll_y.get_untracked();
         let y = page.y + drag.shift.y + (scroll_y - drag.scroll) - scroll_y;
-        let viewport = self.viewport.get_untracked();
-        let dy = autoscroll::edge_speed(y, viewport.height, autoscroll::AUTOSCROLL_INNER_ZONE);
+        let (inset, viewport) = untracked(|| self.visible_viewport());
+        let dy = autoscroll::edge_speed(
+            y - inset,
+            viewport.height,
+            autoscroll::AUTOSCROLL_INNER_ZONE,
+        );
         let mut auto = self.autoscroll.borrow_mut();
         auto.page = page;
         if dy.0 == 0.0 {
@@ -3422,6 +3426,18 @@ impl Rv {
         handle.scroll_to(Point::new((*offset + delta).max(px(0.)), px(0.)), false);
     }
 
+    pub(crate) fn visible_viewport(&self) -> (Points, Size<Points>) {
+        let mut size = self.viewport.get();
+        let inset = self
+            .props
+            .viewport_top_inset
+            .get()
+            .max(px(0.0))
+            .min(size.height);
+        size.height -= inset;
+        (inset, size)
+    }
+
     fn viewport_caret_rect(&self) -> Option<Bounds<Points>> {
         let gap = {
             let state = self.st.borrow();
@@ -3437,13 +3453,13 @@ impl Rv {
 
     pub(crate) fn viewport_caret_top(&self) -> Option<f32> {
         let caret = self.viewport_caret_rect()?;
-        let height = self.viewport.get_untracked().height.0;
-        let offset = (caret.origin.y - self.scroll_y.get_untracked()).0;
-        (offset >= 0.0 && offset + caret.size.height.0 <= height).then_some(offset)
+        let (inset, size) = untracked(|| self.visible_viewport());
+        let offset = caret.origin.y - self.scroll_y.get_untracked() - inset;
+        (offset >= px(0.0) && offset + caret.size.height <= size.height).then_some(offset.0)
     }
 
     pub(crate) fn reveal_primary_caret(&self, viewport_top: Option<f32>) {
-        let midpoint = self.viewport.get_untracked().height.0 / 2.0;
+        let midpoint = untracked(|| self.visible_viewport().1.height).0 / 2.0;
         self.selection_viewport_top
             .set(Some(viewport_top.unwrap_or(midpoint)));
         self.scroll_pending.set(true);
@@ -3467,7 +3483,8 @@ impl Rv {
     /// whole, as ProseMirror scrolls its DOM node, else the caret.
     fn scroll_into_view(&self) {
         let state = self.session.state();
-        let height = self.viewport.get_untracked().height;
+        let (inset, size) = untracked(|| self.visible_viewport());
+        let height = size.height;
         if height <= px(0.0) {
             return;
         }
@@ -3496,14 +3513,14 @@ impl Rv {
         super::code_scroll::reveal_selection(self, &state, caret);
         if let Some(offset) = self.selection_viewport_top.take() {
             let room = (height - caret.size.height).0.max(0.0);
-            self.set_viewport_scroll(caret.origin.y.0 - offset.clamp(0.0, room));
+            self.set_viewport_scroll((caret.origin.y - inset).0 - offset.clamp(0.0, room));
             return;
         }
-        let top = self.scroll_y.get_untracked();
+        let top = self.scroll_y.get_untracked() + inset;
         let y = if caret.origin.y < top {
-            caret.origin.y
+            caret.origin.y - inset
         } else if caret.origin.y + caret.size.height > top + height {
-            caret.origin.y + caret.size.height - height
+            caret.origin.y + caret.size.height - height - inset
         } else {
             return;
         };

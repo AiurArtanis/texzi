@@ -5,9 +5,9 @@ use std::{collections::BTreeMap, ops::Range, time::Duration};
 use nsh_core::time::Instant;
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 
-use super::syntect_lines::parse;
+use super::syntect_lines::parse_with_headings;
 use super::{EditorHighlighter, EditorText, EditorTextEdit, EditorTokens, SLICE};
-use crate::syntax::{Parse, find_syntax, syntaxes};
+use crate::syntax::{Parse, find_syntax, markdown_headings::HeadingLine, syntaxes};
 
 const CHECKPOINT_STRIDE: usize = 2_048;
 const MAX_LINE_BYTES: usize = 16 * 1024;
@@ -51,6 +51,7 @@ impl Cursor {
         text: &EditorText,
         set: &SyntaxSet,
         budget: &mut usize,
+        markdown_context: Option<bool>,
         tokens: Option<&mut EditorTokens>,
     ) -> Option<bool> {
         let newline = match self.reader.read(text, budget)? {
@@ -62,7 +63,11 @@ impl Cursor {
         if !newline {
             line.push('\n');
         }
-        let found = parse(&mut self.state, line, content, set, tokens.is_some());
+        let capture = tokens.is_some();
+        let heading = markdown_context
+            .filter(|_| capture)
+            .and_then(|exact| HeadingLine::scan(&line[..content], self.line == 0, exact));
+        let found = parse_with_headings(&mut self.state, line, content, set, capture, heading);
         let exact = self.state.scopes.as_slice().len() <= MAX_SCOPE_DEPTH;
         if exact && let Some(tokens) = tokens {
             tokens.push(self.line, found);
@@ -216,6 +221,7 @@ impl EditorHighlighter for WindowedSyntect {
             return true;
         };
         let set = syntaxes();
+        let markdown_context = (syntax.name == "Markdown").then_some(true);
         let mut remaining = MAX_READ_BYTES;
         let mut lines = 0;
         while let Some(range) = self.window.get(self.next_range).cloned() {
@@ -247,7 +253,13 @@ impl EditorHighlighter for WindowedSyntect {
             }
             let line = cursor.line;
             let capture = range.contains(&line);
-            match cursor.advance(text, set, &mut remaining, capture.then_some(&mut *tokens)) {
+            match cursor.advance(
+                text,
+                set,
+                &mut remaining,
+                markdown_context,
+                capture.then_some(&mut *tokens),
+            ) {
                 Some(true) => {}
                 Some(false) => {
                     self.unknown = Some(line);
@@ -282,10 +294,13 @@ impl EditorHighlighter for WindowedSyntect {
             return false;
         };
         let set = syntaxes();
+        let markdown_context = (syntax.name == "Markdown").then_some(first_line == 0);
         let mut cursor = Cursor::from_start(first_line, offset, syntax);
         let mut remaining = MAX_READ_BYTES;
         while cursor.line <= last_line && cursor.line - first_line < MAX_LINES_PER_PASS {
-            if cursor.advance(text, set, &mut remaining, Some(tokens)) != Some(true) {
+            if cursor.advance(text, set, &mut remaining, markdown_context, Some(tokens))
+                != Some(true)
+            {
                 break;
             }
             if remaining == 0 || started.elapsed() >= SLICE {

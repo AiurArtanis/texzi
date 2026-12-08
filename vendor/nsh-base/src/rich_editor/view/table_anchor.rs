@@ -44,8 +44,8 @@ impl RichEditorApi {
         }
         rv.layout_rev.get();
         rv.block_layout.get();
-        let viewport = rv.viewport.get();
-        let offset = rv.scroll_y.get();
+        let (inset, viewport) = rv.visible_viewport();
+        let offset = rv.scroll_y.get() + inset;
         if rv.st.borrow().revision() != anchor.revision
             || viewport.width <= px(0.0)
             || viewport.height <= px(0.0)
@@ -111,7 +111,7 @@ impl RichEditorApi {
     pub fn scroll_table_viewport(&self, delta: f32, page: bool) {
         let rv = &self.rv;
         let step = if page {
-            delta * (rv.viewport.get_untracked().height.0 - 24.0).max(24.0)
+            delta * (untracked(|| rv.visible_viewport().1.height).0 - 24.0).max(24.0)
         } else {
             delta
         };
@@ -122,8 +122,8 @@ impl RichEditorApi {
     /// position, without returning to the old, now offscreen, selection.
     pub fn enter_visible_table_body(&self) {
         let rv = &self.rv;
-        let viewport = rv.viewport.get_untracked();
-        let top = rv.scroll_y.get_untracked();
+        let (inset, viewport) = untracked(|| rv.visible_viewport());
+        let top = rv.scroll_y.get_untracked() + inset;
         let hit = {
             let geo = rv.geo.borrow();
             let near = point(viewport.width * 0.5, top + viewport.height * 0.45);

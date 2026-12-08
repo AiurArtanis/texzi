@@ -62,8 +62,8 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
         }
         geometry.doc_rev.get();
         geometry.layout_rev.get();
-        let scroll = geometry.scroll_y.get();
-        let viewport = geometry.viewport.get();
+        let (inset, viewport) = geometry.visible_viewport();
+        let visible_top = geometry.scroll_y.get() + inset;
         let label_width = px(number_width(geometry.props.source_line_count.get()));
         let state = geometry.session.state();
         let (left, measured) = {
@@ -104,12 +104,16 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                     let row = geometry
                         .session
                         .coords_at_pos(first_text_start(&node, position)?)?;
-                    if row.bottom() <= scroll || row.origin.y >= scroll + viewport.height {
+                    let top = row.origin.y + (row.size.height - px(ROW_HEIGHT)) * 0.5;
+                    if row.bottom() <= visible_top
+                        || row.origin.y >= visible_top + viewport.height
+                        || (inset > px(0.0) && top + px(ROW_HEIGHT) <= visible_top)
+                    {
                         return None;
                     }
                     Some(Marker {
                         id,
-                        top: row.origin.y + (row.size.height - px(ROW_HEIGHT)) * 0.5,
+                        top,
                         left,
                         label_width,
                         number,
@@ -172,6 +176,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                                 .h(px(ROW_HEIGHT))
                                 .items_center()
                                 .justify_center()
+                                .cursor(Cursor::Pointer)
                                 .accessibility_label(move || {
                                     marker.with(|marker| {
                                         marker
@@ -193,6 +198,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                                         }
                                     })
                                     .accessible(false)
+                                    .pointer_events(PointerEvents::None)
                                     .text_size(px(12.0)),
                                 )
                         },
