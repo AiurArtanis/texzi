@@ -566,6 +566,7 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
     let written_settings = fixture_settings.clone();
     workbench.in_shell(move |_| {
         let settings = Settings::update_fixture(written_settings);
+        assert!(settings.apply(settings::RESTORE, None, Some(false.into())));
         settings
             .write_update_preferences(|state| state.awaiting_result = Some(attempt))
             .unwrap();
@@ -634,6 +635,7 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
     assert!(claimed);
     let mut reopened = Workbench::with_drafts(false);
     let settings_path = fixture_settings.clone();
+    let staged_files = stage.clone();
     let (loaded, active) = reopened.in_shell(move |shell| {
         shell
             .session
@@ -654,6 +656,22 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
             family,
             Some("731")
         ));
+        let settings_lock = settings_path.with_file_name("settings.lock");
+        fs::remove_file(&settings_lock).unwrap();
+        fs::create_dir(&settings_lock).unwrap();
+        assert!(!complete_interrupted_recovery(
+            &settings,
+            family,
+            target.as_deref()
+        ));
+        assert!(
+            Settings::update_fixture(settings_path.clone())
+                .update_preferences()
+                .awaiting_result
+                .is_some()
+        );
+        assert!(staged_files.is_dir());
+        fs::remove_dir(settings_lock).unwrap();
         assert!(complete_interrupted_recovery(
             &settings,
             family,
@@ -661,6 +679,10 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         ));
         let reread = Settings::update_fixture(settings_path);
         assert!(reread.update_preferences().awaiting_result.is_none());
+        assert_eq!(
+            reread.effective(settings::RESTORE, None).0.as_bool(),
+            Some(false)
+        );
         assert!(!complete_interrupted_recovery(
             &reread,
             family,
@@ -689,10 +711,7 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         "Windows worker was observed alive, terminated, and absent; exact checkpoint 730 restored two drafts and its stage was retired once"
     );
     fs::remove_file(fixture_settings).unwrap();
-    let settings_lock = folder.0.join("update-settings.json.lock");
-    if settings_lock.is_file() {
-        fs::remove_file(settings_lock).unwrap();
-    }
+    fs::remove_file(folder.0.join("settings.lock")).unwrap();
 }
 
 #[test]
