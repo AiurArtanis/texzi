@@ -518,24 +518,79 @@ pub(super) fn split_edit(projection: &Projection, next: &Node, step: &ReplaceSte
 fn indentation(item: &ItemSource, source: &str, amount: usize, add: bool) -> Option<Vec<Edit>> {
     let mut edits = Vec::new();
     let mut at = item.span.start;
+    let padding = " ".repeat(amount);
     loop {
-        if add {
-            edits.push((at..at, " ".repeat(amount)));
-        } else {
-            if source.get(at..at + amount)? != " ".repeat(amount) {
-                return None;
+        let line = source.get(at..item.span.end)?.split('\n').next()?;
+        if !line.trim_matches([' ', '\t']).is_empty() {
+            if add {
+                edits.push((at..at, padding.clone()));
+            } else {
+                if !line.starts_with(&padding) {
+                    return None;
+                }
+                edits.push((at..at + amount, String::new()));
             }
-            edits.push((at..at + amount, String::new()));
         }
-        let Some(n) = source.get(at..item.span.end)?.find('\n') else {
-            break;
-        };
-        at += n + 1;
+        at += line.len() + 1;
         if at >= item.span.end {
             break;
         }
     }
     Some(edits)
+}
+
+/// The continuation column includes the actual marker padding; the task
+/// checkbox, when present, is inline content. Markdown tab stops are four.
+fn content_column(source: &str, item: &ItemSource) -> usize {
+    let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
+    let marker_column = item.marker.end - item.prefix.start;
+    let column = source[item.marker.end..padding_end].bytes().fold(
+        marker_column,
+        |column, byte| match byte {
+            b'\t' => column + (4 - column % 4),
+            _ => column + 1,
+        },
+    );
+    if column - marker_column > 4 {
+        marker_column + 1
+    } else {
+        column
+    }
+}
+
+/// Try preserving the original marker before changing it to join an existing
+/// destination list, or to start a new nested ordered list at one.
+fn indent_candidates(
+    source: &str,
+    item: &ItemSource,
+    edits: Vec<Edit>,
+    destination: Option<&ItemSource>,
+    candidates: &mut Vec<Vec<Edit>>,
+) {
+    let original = &source[item.marker.clone()];
+    let target = destination.map_or(original, |d| &source[d.marker.clone()]);
+    let delimiter = &target[target.len() - 1..];
+    let marker = if matches!(delimiter, "." | ")") {
+        let number = if destination.is_some() {
+            original.strip_suffix(['.', ')']).unwrap_or("1")
+        } else {
+            "1"
+        };
+        format!("{number}{delimiter}")
+    } else {
+        delimiter.to_owned()
+    };
+    if marker == original {
+        candidates.push(edits);
+        return;
+    }
+    let mut adapted = edits.clone();
+    // Keep indentation and marker in one edit if they share an offset.
+    let (prefix, replacement) = &mut adapted[0];
+    replacement.push_str(&source[prefix.end..item.marker.start]);
+    replacement.push_str(&marker);
+    prefix.end = item.marker.end;
+    candidates.extend([edits, adapted]);
 }
 
 pub(super) fn transaction_edits(
@@ -611,7 +666,7 @@ pub(super) fn transaction_edits(
         if list_name(&block.node) && from < end && to > base {
             in_list = true;
         }
-        let Some(items) = item_sources(block, &projection.source, LaterParagraphs::Reject) else {
+        let Some(items) = item_sources(block, &projection.source, LaterParagraphs::Allow) else {
             base = end;
             continue;
         };
@@ -629,34 +684,29 @@ pub(super) fn transaction_edits(
             }
             let mut candidates = Vec::new();
             if let Some(previous) = item.previous {
-                let previous = &items[previous];
-                if let Some(amount) = (previous.marker.end - previous.prefix.start + 1)
-                    .checked_sub(item.indent)
-                    .filter(|n| *n > 0 && *n <= 10)
-                {
+                let parent = &items[previous];
+                // Only the last nested list can be joined by sink_list_item.
+                // Its last item's end precedes the list and parent closers.
+                let existing = items.iter().rev().find(|child| {
+                    child.parent == Some(previous)
+                        && child.rich.end + 2 == parent.rich.end
+                        && child.checked.is_some() == item.checked.is_some()
+                        && projection.source.as_bytes()[child.marker.start].is_ascii_digit()
+                            == projection.source.as_bytes()[item.marker.start].is_ascii_digit()
+                });
+                let column = existing.map_or_else(
+                    || content_column(&projection.source, parent),
+                    |child| child.indent,
+                );
+                if let Some(amount) = column.checked_sub(item.indent).filter(|n| *n > 0) {
                     if let Some(edits) = indentation(item, &projection.source, amount, true) {
-                        // A newly nested ordered list starts at one. Preserve
-                        // the original marker first, including its punctuation;
-                        // only change its digits when replay requires it.
-                        let raw = &projection.source[item.marker.clone()];
-                        if let Some(digits) = raw.strip_suffix(['.', ')'])
-                            && !digits.is_empty()
-                            && digits != "1"
-                            && digits.bytes().all(|b| b.is_ascii_digit())
-                        {
-                            let mut numbered = edits.clone();
-                            // The Store disallows an insertion and a
-                            // replacement at the same offset. Keep both in
-                            // the opening line's one provenance-aware edit.
-                            let (prefix, replacement) = &mut numbered[0];
-                            replacement.push_str(&projection.source[prefix.end..item.marker.start]);
-                            replacement.push('1');
-                            prefix.end = item.marker.end - 1;
-                            candidates.push(edits);
-                            candidates.push(numbered);
-                        } else {
-                            candidates.push(edits);
-                        }
+                        indent_candidates(
+                            &projection.source,
+                            item,
+                            edits,
+                            existing,
+                            &mut candidates,
+                        );
                     }
                 }
             }
@@ -664,7 +714,13 @@ pub(super) fn transaction_edits(
                 let parent = &items[parent];
                 if let Some(amount) = item.indent.checked_sub(parent.indent).filter(|n| *n > 0) {
                     if let Some(edits) = indentation(item, &projection.source, amount, false) {
-                        candidates.push(edits);
+                        indent_candidates(
+                            &projection.source,
+                            item,
+                            edits,
+                            Some(parent),
+                            &mut candidates,
+                        );
                     }
                 }
                 if item.paragraph.is_empty() && item.body.is_empty() {
@@ -755,6 +811,17 @@ mod tests {
     fn mounted_list_hard_break_preserves_source_and_reopens_with_one_undo() {
         let cases: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("list_items/hard_break_cases.json")).unwrap();
+        for case in &cases {
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(case, eol);
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_second_item_indent_and_outdent_preserve_author_source() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/indent_cases.json")).unwrap();
         for case in &cases {
             for eol in ["\n", "\r\n"] {
                 crate::quiet_input_tests::run_case(case, eol);
