@@ -515,6 +515,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     if composing.get() {
                         return;
                     }
+                    if spotlight && id.strip_prefix("action:").unwrap_or(id) == crate::rich_links::OPEN_COMMAND {
+                        return run.open_spotlight_current_link();
+                    }
                     let selected_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(id).cloned());
                     run.hide_quick();
                     if let Some(id) = id.strip_prefix("file:").and_then(|s| s.parse::<u64>().ok()) {

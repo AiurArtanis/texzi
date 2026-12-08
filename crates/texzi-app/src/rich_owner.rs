@@ -1096,8 +1096,10 @@ struct ImplicitTableRoundtrip {
 
 /// A panel can restore a selection only in the view and revision that supplied it.
 /// Source bytes alone do not distinguish a text caret, a block or a cell rectangle.
+#[derive(PartialEq)]
 pub(crate) struct FocusSelection {
     revision: u64,
+    view_epoch: u64,
     source: ExternalSelections,
     rich: Option<(u64, Selection)>,
 }
@@ -1286,6 +1288,7 @@ impl ModeGate {
         };
         Some(FocusSelection {
             revision: current.revision,
+            view_epoch: current.view_epoch,
             source: current.selections,
             rich,
         })
@@ -1784,6 +1787,9 @@ impl ModeGate {
     }
 
     pub(crate) fn current_link_block_reason(&self) -> Option<String> {
+        if self.current_wiki_link().is_some() {
+            return None;
+        }
         self.selected_link()
             .and_then(|(owner, target)| owner.link_address(&target).map(drop))
             .err()
@@ -1799,6 +1805,12 @@ impl ModeGate {
     }
 
     pub(crate) fn open_current_link(&self) -> Result<(), String> {
+        if let Some((owner, link)) = self.current_wiki_link() {
+            return owner
+                .request_wiki(link)
+                .then_some(())
+                .ok_or_else(|| "链接所在的编辑视图已变化，请重试".into());
+        }
         let (owner, target) = self.selected_link()?;
         owner.open_link(&target)
     }
