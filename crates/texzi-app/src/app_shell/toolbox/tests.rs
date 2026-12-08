@@ -213,7 +213,7 @@ fn ToolboxAcceleratorFixture() -> impl IntoElement {
 }
 
 #[test]
-fn mounted_toolbox_registers_each_accelerator_once_across_all_three_tiers() {
+fn mounted_toolbox_keeps_pending_accelerators_across_all_three_tiers() {
     let size = Size::new(px(640.0), px(480.0));
     let mut core = Core::new(ApproxTextEngine, size);
     core.set_environment(Environment {
@@ -224,7 +224,8 @@ fn mounted_toolbox_registers_each_accelerator_once_across_all_three_tiers() {
     core.mount_root(&Root::new::<ToolboxAcceleratorFixture>(|| ()));
     let mut labels = Labels::default();
     settle(&mut core, &mut labels);
-    assert_eq!(core.take_main_thread_tasks().len(), 2);
+    let pending = core.take_main_thread_tasks();
+    assert_eq!(pending.len(), 2);
     let keyed = labels.one("剪切");
     let unkeyed = labels.one("删除当前行");
     assert!(labels.renders("Ctrl+X"));
@@ -247,6 +248,14 @@ fn mounted_toolbox_registers_each_accelerator_once_across_all_three_tiers() {
         assert_eq!(labels.button_state(keyed).hint.as_deref(), Some("Ctrl+X"));
         assert_eq!(labels.button_state(unkeyed).hint, None);
     }
+
+    // An unrun engine task reports Dropped. Keep both requests alive for
+    // the width changes above, then exercise the retry on the next layout.
+    drop(pending);
+    core.run_component_tasks();
+    run(&mut core, move || width.set(196.0));
+    settle(&mut core, &mut labels);
+    assert_eq!(core.take_main_thread_tasks().len(), 2);
 }
 
 #[test]
