@@ -1,8 +1,8 @@
 {
   "name": "Texzi Mobile",
   "id": "dev.texzi.mobile",
-  "version": "0.1.0",
-  "build": 1,
+  "version": "0.2.0",
+  "build": 2,
   "entry": "App.tsx",
-  "capabilities": { "host": ["open", "create", "save", "saveAs", "dirty"] }
+  "capabilities": { "host": ["open", "create", "save", "saveAs", "dirty", "pendingWrite", "exportOriginal", "exportDraft"] }
 }
