@@ -1,5 +1,112 @@
 use super::*;
 use nsh_core::{ContextMenuEvent, PressEvent, keymap::Modifiers};
+use std::time::Instant;
+
+fn advance_frame(h: &mut Harness) {
+    h.settle();
+    h.core.run_frame(Instant::now());
+    h.settle();
+}
+
+fn close_frame_menu(h: &mut Harness, menu: NodeId, outside: bool) {
+    let handled = if outside {
+        h.core.component_event(
+            menu,
+            EventKind::PressOutside,
+            &EventPayload::Map(vec![(
+                "pagePosition",
+                PayloadValue::Point(Point::new(px(10.0), px(620.0))),
+            )]),
+        )
+    } else {
+        h.core
+            .component_event(menu, EventKind::Cancel, &EventPayload::None)
+    };
+    assert!(handled);
+    h.settle();
+    assert!(!h.is_exposed_within(menu, ROOT_ID));
+}
+
+fn scene(paired: bool) -> (Harness, NodeId) {
+    PAIR.with(|p| p.set(paired));
+    let mut h = Harness::new();
+    h.with_shell(|s| s.close_panel());
+    advance_frame(&mut h);
+    h.focus_request = None;
+    h.with_shell(|s| s.focus_group(1));
+    let body = h.focus_request.expect("left editor accepts focus");
+    (h, body)
+}
+
+#[test]
+fn escape_restores_the_editor_after_the_frame_menu() {
+    let (mut h, body) = scene(false);
+    let menu = open(&mut h, "texzi.frame.title");
+    h.focus_request = None;
+    close_frame_menu(&mut h, menu, false);
+    advance_frame(&mut h);
+    assert_eq!(h.focus_request, Some(body));
+}
+
+fn find_after_dismissal(outside: bool) {
+    let (mut h, body) = scene(false);
+    let menu = open(&mut h, "texzi.frame.title");
+    h.focus_request = None;
+    close_frame_menu(&mut h, menu, outside);
+    let immediately_after_close = h.focus_request.take();
+    h.run("texzi.find.open");
+    assert_eq!(h.state().panel, "find");
+    let query = h.find_input.expect("mounted find query with autofocus");
+    assert_ne!(query, body);
+    let before_frame = h.focus_request.take();
+    advance_frame(&mut h);
+    eprintln!(
+        "frame-menu outside={outside} body={body:?} query={query:?} after_close={immediately_after_close:?} after_find={before_frame:?} next={:?}",
+        h.focus_request
+    );
+    assert!(
+        h.focus_request.is_none_or(|target| target == query),
+        "the dismissed menu must not request focus away from the new Find input"
+    );
+    if outside {
+        assert_ne!(
+            immediately_after_close,
+            Some(body),
+            "outside target owns the press"
+        );
+    }
+}
+
+#[test]
+fn pressing_outside_then_opening_find_yields_to_the_query() {
+    find_after_dismissal(true);
+}
+
+#[test]
+fn escape_followed_by_opening_find_yields_to_the_query() {
+    find_after_dismissal(false);
+}
+
+#[test]
+fn pressing_outside_then_focusing_the_other_group_does_not_reissue_focus() {
+    let (mut h, left) = scene(true);
+    let menu = open(&mut h, "texzi.frame.status");
+    close_frame_menu(&mut h, menu, true);
+    h.focus_request = None;
+    h.with_shell(|s| s.focus_group(2));
+    let right = h.focus_request.take().expect("right editor accepts focus");
+    assert_ne!(left, right);
+    assert!(h.state().current_path.unwrap().ends_with("east/同名.md"));
+    advance_frame(&mut h);
+    eprintln!(
+        "frame-menu switch left={left:?} right={right:?} next={:?}",
+        h.focus_request
+    );
+    assert!(
+        h.focus_request.is_none(),
+        "the menu must not issue another command to the new group"
+    );
+}
 
 fn open(harness: &mut Harness, region: &str) -> NodeId {
     let trigger = harness.frame_regions[region];

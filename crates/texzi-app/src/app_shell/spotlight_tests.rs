@@ -100,6 +100,7 @@ struct Harness {
     focus_request: Option<NodeId>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
+    find_input: Option<NodeId>,
     scope_buttons: HashMap<String, NodeId>,
     results: Option<(NodeId, u32)>,
     list: Option<NodeId>,
@@ -143,6 +144,7 @@ impl Harness {
             focus_request: None,
             trigger: None,
             input: None,
+            find_input: None,
             scope_buttons: HashMap::new(),
             results: None,
             list: None,
@@ -270,6 +272,11 @@ impl Harness {
                                 .insert(props.accessibility.label.unwrap().to_string(), id);
                         }
                         MountItem::Input { id, config }
+                            if config.placeholder == "查找文字" && config.auto_focus =>
+                        {
+                            self.find_input = Some(id);
+                        }
+                        MountItem::Input { id, config }
                             if config.placeholder == "搜索文件、命令或设置…" =>
                         {
                             self.input = Some(id);
@@ -315,6 +322,9 @@ impl Harness {
                             }
                             if self.input == Some(id) {
                                 self.input = None;
+                            }
+                            if self.find_input == Some(id) {
+                                self.find_input = None;
                             }
                             if self.results.is_some_and(|(label, _)| id == label) {
                                 self.results = None;
