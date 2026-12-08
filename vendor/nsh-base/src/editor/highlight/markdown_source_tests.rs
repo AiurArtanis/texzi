@@ -1,0 +1,200 @@
+use super::{Highlighter, Rope, Syntax, Token};
+use crate::editor::{buffer::Buffer, languages};
+use nsh_core::{element::Tokens, prelude::AdaptiveColor};
+use std::time::Duration;
+
+fn source_highlighter() -> Highlighter {
+    let (_, syntax) = languages::resolve_editor(Some("markdown"), Some("markdown"));
+    assert!(matches!(syntax, Syntax::Windowed(_)));
+    Highlighter::with(&syntax).unwrap()
+}
+
+fn highlight(highlighter: &mut Highlighter, source: &str) {
+    let rope = Rope::from_str(source);
+    let count = source.split('\n').count();
+    let last = highlighter.set_window(0..count, count);
+    while !highlighter.highlight(&rope, last, Duration::MAX).1 {}
+}
+
+fn token_at(highlighter: &Highlighter, row: usize, byte: usize) -> Option<Token> {
+    highlighter
+        .tokens(row)
+        .unwrap()
+        .iter()
+        .find(|(range, _)| range.contains(&byte))
+        .map(|(_, token)| *token)
+}
+
+fn expect_atx(highlighter: &Highlighter, row: usize, line: &str) {
+    let start = line.find('#').unwrap();
+    let content = start + line[start..].find([' ', '\t']).unwrap() + 1;
+    for byte in (start..content - 1).chain(content..line.len()) {
+        assert_eq!(
+            token_at(highlighter, row, byte),
+            Some(Token::Keyword),
+            "row {}, byte {byte}, {line:?}",
+            row + 1,
+        );
+    }
+}
+
+#[test]
+fn markdown_source_atx_highlights_h1_through_h6_in_their_block_context() {
+    let mut source = String::from("# 文首标题\n");
+    let mut headings = vec![0];
+    for level in 1..=6 {
+        source.push_str("一段不用插入空行的普通文字\n");
+        headings.push(source.bytes().filter(|b| *b == b'\n').count());
+        source.push_str(&format!(
+            "{} 同级标题 {level}\n- 标题后的列表\n\n",
+            "#".repeat(level)
+        ));
+    }
+    source.push_str("- 列表正文\n");
+    headings.push(source.bytes().filter(|b| *b == b'\n').count());
+    source.push_str("#### QA_H4_AFTER_LIST\n\n");
+    headings.push(source.bytes().filter(|b| *b == b'\n').count());
+    source.push_str("   #### 三个前导空格的四级标题\n");
+    headings.push(source.bytes().filter(|b| *b == b'\n').count());
+    source.push_str("#### 空行以外的同级标题");
+
+    let mut highlighter = source_highlighter();
+    highlight(&mut highlighter, &source);
+    let lines: Vec<_> = source.split('\n').collect();
+    for row in headings {
+        expect_atx(&highlighter, row, lines[row]);
+    }
+    for (row, line) in lines.iter().enumerate() {
+        if line.starts_with("一段") || line.starts_with("- 标题后的列表") {
+            assert!(
+                (0..line.len())
+                    .all(|byte| token_at(&highlighter, row, byte) != Some(Token::Keyword))
+            );
+        }
+    }
+}
+
+#[test]
+fn markdown_source_headers_comments_and_fences_keep_ownership() {
+    let source = concat!(
+        "---\ntitle: 文档\n# YAML 注释\n#### YAML 类标题\n---\n",
+        "#### 可见标题\n\n",
+        "<!--\n#### HTML 注释\n-->\n\n",
+        "```\n#### 无语言围栏\n```\n\n",
+        "####NoSpace **bold** *italic*\n",
+    );
+    let mut highlighter = source_highlighter();
+    highlight(&mut highlighter, source);
+    let mut bundled = Highlighter::new("md").unwrap();
+    let (_, current) = bundled.highlight(&Rope::from_str(source), usize::MAX, Duration::MAX);
+    assert!(current);
+    for row in 0..5 {
+        // This grammar represents file-start YAML as Markdown. Preserve how
+        // it already colors these lines rather than parsing YAML separately.
+        assert_eq!(
+            highlighter.tokens(row),
+            bundled.tokens(row),
+            "YAML row {row}"
+        );
+    }
+    for (row, line) in source.split('\n').enumerate() {
+        if matches!(row, 8 | 12) {
+            assert!(
+                (0..line.len())
+                    .all(|byte| token_at(&highlighter, row, byte) != Some(Token::Keyword))
+            );
+        }
+    }
+    expect_atx(&highlighter, 5, "#### 可见标题");
+    let line = "####NoSpace **bold** *italic*";
+    assert_eq!(token_at(&highlighter, 15, 0), None);
+    assert_eq!(
+        token_at(&highlighter, 15, line.find("bold").unwrap()),
+        Some(Token::Bold)
+    );
+    assert_eq!(
+        token_at(&highlighter, 15, line.find("italic").unwrap()),
+        Some(Token::Italic)
+    );
+}
+
+#[test]
+fn markdown_source_bom_crlf_and_empty_atx_keep_byte_boundaries() {
+    let authored = "\u{feff}# 第一行\r\n##\r\n###\t有制表符\r\n";
+    let buffer = Buffer::new(authored);
+    let source = "\u{feff}# 第一行\n##\n###\t有制表符\n";
+    assert_eq!(buffer.text(), source);
+    let mut highlighter = source_highlighter();
+    highlight(&mut highlighter, &buffer.text());
+    assert_eq!(token_at(&highlighter, 0, 0), None);
+    expect_atx(&highlighter, 0, "\u{feff}# 第一行");
+    assert_eq!(highlighter.tokens(1), Some(&[(0..2, Token::Keyword)][..]));
+    expect_atx(&highlighter, 2, "###\t有制表符");
+    assert_eq!(buffer.text(), source);
+    assert_eq!(authored.as_bytes(), b"\xef\xbb\xbf# \xe7\xac\xac\xe4\xb8\x80\xe8\xa1\x8c\r\n##\r\n###\t\xe6\x9c\x89\xe5\x88\xb6\xe8\xa1\xa8\xe7\xac\xa6\r\n");
+}
+
+#[test]
+fn markdown_source_non_headings_keep_plain_text_and_setext_underline_keeps_its_token() {
+    let source = concat!(
+        "Setext 标题\n===\n\n",
+        "####无空格\n",
+        "####\u{a0}非断行空格\n",
+        "####### 七个标记\n",
+        "正文里的 #### 标记\n\n",
+        "```markdown\n#### 围栏字面内容\n```\n\n",
+        "~~~\n#### 波浪围栏字面内容\n~~~\n\n",
+        "    #### 缩进代码\n\n",
+        "#### 栅栏后的标题\n",
+    );
+    let mut highlighter = source_highlighter();
+    highlight(&mut highlighter, source);
+    assert_eq!(token_at(&highlighter, 1, 0), Some(Token::Keyword));
+    for (row, line) in source.split('\n').enumerate() {
+        if (3..7).contains(&row) || matches!(row, 9 | 13 | 16) {
+            assert!(
+                (0..line.len())
+                    .all(|byte| token_at(&highlighter, row, byte) != Some(Token::Keyword)),
+                "row {} must not carry the Markdown heading color: {line}",
+                row + 1
+            );
+        }
+    }
+    let row = source
+        .split('\n')
+        .position(|line| line == "#### 栅栏后的标题")
+        .unwrap();
+    expect_atx(&highlighter, row, "#### 栅栏后的标题");
+}
+
+#[test]
+fn markdown_source_incremental_markers_and_theme_use_existing_semantic_color() {
+    let mut highlighter = source_highlighter();
+    let separated = "一段正文\n\n#### 中英文 heading";
+    highlight(&mut highlighter, separated);
+    expect_atx(&highlighter, 2, "#### 中英文 heading");
+
+    let contiguous = "一段正文\n#### 中英文 heading";
+    highlighter.edited_lines(1, 2, 1);
+    highlight(&mut highlighter, contiguous);
+    expect_atx(&highlighter, 1, "#### 中英文 heading");
+
+    highlighter.edited_lines(1, 1, 1);
+    highlight(&mut highlighter, "一段正文\n####中英文 heading");
+    assert_eq!(token_at(&highlighter, 1, 0), None);
+    assert_eq!(token_at(&highlighter, 1, 5), None);
+
+    highlighter.edited_lines(1, 1, 1);
+    highlight(&mut highlighter, contiguous);
+    let token = token_at(&highlighter, 1, 5).unwrap();
+    assert_eq!(token, Token::Keyword);
+    let mut theme = Tokens::default();
+    for color in [
+        AdaptiveColor::rgb(0x4b397c, 0xc4a7ff),
+        AdaptiveColor::rgb(0x26534c, 0x83d6c2),
+    ] {
+        theme.set_color("editor-syntax-keyword", color);
+        assert_eq!(token.editor_color(&theme), Some(color));
+    }
+    assert_eq!(token_at(&highlighter, 1, 5), Some(token));
+}

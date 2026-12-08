@@ -17,6 +17,9 @@ pub(crate) use self::syntect_syntaxes::load_async;
 #[cfg(feature = "highlight")]
 pub(crate) use self::syntect_syntaxes::{Parse, find_syntax, loaded, plain, scope_token, syntaxes};
 
+#[cfg(all(feature = "highlight", feature = "editor"))]
+pub(crate) mod markdown_headings;
+
 /// What a span of code is, colored alike (as Allsum's `--hl-*` tokens
 /// color highlight.js's classes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,12 +275,22 @@ mod syntect_syntaxes {
     /// The token of `text` (what syntect matched) under `scopes`: that of
     /// its innermost scope that has one, settled by the text.
     pub(crate) fn scope_token(scopes: &ScopeStack, text: &str) -> Option<Token> {
+        scope_token_where(scopes, text, |_| true)
+    }
+
+    pub(super) fn scope_token_where(
+        scopes: &ScopeStack,
+        text: &str,
+        keep: impl Fn(Scope) -> bool,
+    ) -> Option<Token> {
         let token = TOKENS.with_borrow_mut(|names| {
             scopes
                 .as_slice()
                 .iter()
                 .rev()
-                .find_map(|scope| *names.entry(*scope).or_insert_with(|| token(*scope)))
+                .copied()
+                .filter(|scope| keep(*scope))
+                .find_map(|scope| *names.entry(scope).or_insert_with(|| token(scope)))
         });
         token.and_then(|token| token.settle(text.trim()))
     }
