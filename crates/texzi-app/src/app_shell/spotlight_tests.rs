@@ -9,6 +9,7 @@ use crate::editor_owner::NativeView;
 use nsh_core::{
     AccessibilityRole, ApproxTextEngine, Command, Core, EventKind, EventPayload, Measurement,
     MountItem, NodeId, Op, PayloadValue, ROOT_ID, Size,
+    desktop::{DesktopCommand, MenuItem},
     element::{Environment, JsEvent, Root, RustCall, RustOp, ToJs},
     keymap::{KeyMatch, Keymap, Keystroke},
     platform::Os,
@@ -115,6 +116,8 @@ struct Harness {
     list_scroll: Option<Point<Points>>,
     frame_regions: HashMap<String, NodeId>,
     menu_nodes: HashMap<NodeId, nsh_core::Accessibility>,
+    format_buttons: HashSet<NodeId>,
+    popup_items: Vec<MenuItem>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -159,6 +162,8 @@ impl Harness {
             list_scroll: None,
             frame_regions: HashMap::new(),
             menu_nodes: HashMap::new(),
+            format_buttons: HashSet::new(),
+            popup_items: Vec::new(),
             _runtime: runtime,
         };
         harness.settle();
@@ -255,6 +260,20 @@ impl Harness {
                         } => {
                             self.focus_request = Some(id);
                         }
+                        MountItem::Command {
+                            command: Command::Desktop(command),
+                            ..
+                        } => {
+                            if let DesktopCommand::PopupMenu { items, .. } = *command {
+                                self.popup_items = items;
+                            }
+                        }
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.role == AccessibilityRole::Button
+                                && props.accessibility.label.as_deref() == Some("格式命令") =>
+                        {
+                            self.format_buttons.insert(id);
+                        }
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Button
                                 && props.accessibility.label.as_deref()
@@ -316,6 +335,7 @@ impl Harness {
                             self.parents.remove(&id);
                         }
                         MountItem::Delete { id } => {
+                            self.format_buttons.remove(&id);
                             if self.list == Some(id) {
                                 self.list = None;
                                 self.list_layout = None;

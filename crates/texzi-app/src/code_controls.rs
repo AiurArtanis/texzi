@@ -116,6 +116,10 @@ impl CodeControls {
         let tr = projection.code_exit_transaction(&state)?;
         self.publish(tr)
     }
+    pub(crate) fn can_indent_here(&self) -> bool {
+        self.ready().is_ok()
+    }
+
     pub fn indent(&self, outdent: bool) -> Result<(), String> {
         self.ready()?;
         let state = self.gate.session().state();

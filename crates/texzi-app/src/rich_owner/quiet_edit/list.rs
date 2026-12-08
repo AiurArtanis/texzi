@@ -2,10 +2,55 @@
 //! decides whether the key splits, exits, nests, or outdents the item. NSH
 //! supplies a structural step for the matching item in the source projection.
 use nsh_base::rich_editor::{
-    commands::{lift_list_item, sink_list_item, split_list_item},
-    model::{Node, ResolvedPos},
+    commands::{BoxCommand, Dispatch, lift_list_item, sink_list_item, split_list_item},
+    model::{Node, NodeType, ResolvedPos},
     state::{EditorState, KeyEvent, Transaction},
 };
+
+fn shift_item(ty: NodeType, outdent: bool) -> BoxCommand {
+    if outdent {
+        lift_list_item(ty)
+    } else {
+        sink_list_item(ty)
+    }
+}
+
+fn list_at(at: &ResolvedPos) -> Option<(usize, NodeType)> {
+    for depth in (1..=at.depth).rev() {
+        let node = at.node(depth);
+        match node.ty().name() {
+            "table" | "codeBlock" => return None,
+            "listItem" | "taskItem" if kind(at.node(depth - 1), node).is_some() => {
+                return Some((at.start(depth - 1), node.ty().clone()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Uses the same list step builder as Tab, without sending a key to table,
+/// code or adjacent-paragraph handlers that also bind Tab.
+pub(crate) fn list_indentation(
+    state: &EditorState,
+    outdent: bool,
+    dispatch: Dispatch<'_>,
+) -> Result<(), String> {
+    let selection = state.selection();
+    let list = list_at(selection.resolved_head());
+    let Some((_, ty)) = list.filter(|head| {
+        selection.as_text().is_some() && list_at(selection.resolved_anchor()).as_ref() == Some(head)
+    }) else {
+        return Err("请先把光标或选区放在同一列表内".into());
+    };
+    if shift_item(ty, outdent)(state, dispatch) {
+        Ok(())
+    } else if outdent {
+        Err("当前列表项不能减少缩进".into())
+    } else {
+        Err("当前列表项没有可缩进的前一项".into())
+    }
+}
 use quiet_core::{
     editor::core::{Core, Pos, Selection},
     model::{Block, BlockKind, Document, RichText},
@@ -93,19 +138,15 @@ pub(super) fn command(
     let id = core.sel.head.block;
     let ty = at.node(at.depth - 1).ty().clone();
     let run = if key.key == "Tab" {
-        if key.shift {
-            if !core.can_outdent(id) {
-                return false;
-            }
-            core.outdent();
-            lift_list_item(ty)
+        let can_shift = if key.shift {
+            core.can_outdent(id)
         } else {
-            if !core.can_indent(id) {
-                return false;
-            }
-            core.indent();
-            sink_list_item(ty)
+            core.can_indent(id)
+        };
+        if !can_shift {
+            return false;
         }
+        shift_item(ty, key.shift)
     } else {
         let empty = at.parent().content().size() == 0;
         core.enter();

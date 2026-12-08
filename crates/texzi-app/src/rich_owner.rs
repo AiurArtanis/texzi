@@ -17,6 +17,7 @@ mod paragraph_drop;
 mod pasted_images;
 mod quiet_clipboard;
 mod quiet_edit;
+pub(crate) use quiet_edit::list_indentation;
 pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_quiet_tasks};
 mod quiet_move;
 mod wiki;

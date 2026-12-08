@@ -510,8 +510,16 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     if composing.get() {
                         return;
                     }
-                    if spotlight && id.strip_prefix("action:").unwrap_or(id) == crate::rich_links::OPEN_COMMAND {
-                        return run.open_spotlight_current_link();
+                    let command = id.strip_prefix("action:").unwrap_or(id);
+                    if spotlight && command == crate::rich_links::OPEN_COMMAND {
+                        return run.run_spotlight_origin_command(command, "链接所在的编辑视图已变化，请重新打开命令面板。");
+                    }
+                    if spotlight
+                        && crate::rich_commands::list_indent_direction(command).is_some()
+                        && (run.quick_focus_origin.borrow().as_ref().is_some_and(|origin| origin.rich)
+                            || run.current().is_some_and(|doc| doc.displayed_rich()))
+                    {
+                        return run.run_spotlight_origin_command(command, "列表所在的编辑视图已变化，请重新打开命令面板。");
                     }
                     let selected_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(id).cloned());
                     run.hide_quick();
@@ -530,7 +538,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             });
                         }
                     } else {
-                        run.run(id.strip_prefix("action:").unwrap_or(id));
+                        run.run(command);
                         if run.panel.get().is_empty()
                             && !run.modal.get()
                             && !run.current().is_some_and(|d| d.controls.open())

@@ -1816,7 +1816,7 @@ impl Shell {
                     .into(),
             );
         }
-        if crate::rich_commands::handles(id) {
+        if self.routes_rich_command(id) {
             let doc = match self.current() {
                 Some(doc) => doc,
                 None => return Some("没有活动文档".into()),
@@ -3328,7 +3328,13 @@ impl Shell {
         self.quick_notice.set("正在准备文件候选".into());
         self.panel.set("spotlight".into());
     }
-    fn open_spotlight_current_link(self: &Rc<Self>) {
+    fn routes_rich_command(&self, id: &str) -> bool {
+        crate::rich_commands::handles(id)
+            && (crate::rich_commands::list_indent_direction(id).is_none()
+                || self.current().is_none_or(|doc| doc.displayed_rich()))
+    }
+
+    fn run_spotlight_origin_command(self: &Rc<Self>, id: &str, stale_notice: &str) {
         let origin = self.quick_focus_origin.take();
         self.hide_quick();
         let origin_doc = origin.as_ref().and_then(|origin| {
@@ -3336,7 +3342,7 @@ impl Shell {
             self.current()
                 .filter(|doc| self.second_active.get() == origin.second && Rc::ptr_eq(&saved, doc))
         });
-        let still_at_link =
+        let still_at_origin =
             origin_doc
                 .as_ref()
                 .zip(origin.as_ref())
@@ -3345,9 +3351,8 @@ impl Shell {
                         && origin.selection.is_some()
                         && doc.gate.capture_focus_selection() == origin.selection
                 });
-        if !still_at_link {
-            self.notice
-                .set("链接所在的编辑视图已变化，请重新打开命令面板。".into());
+        if !still_at_origin {
+            self.notice.set(stale_notice.into());
             if let Some(doc) = origin_doc
                 && !self.settings_active()
                 && !self.modal.get()
@@ -3359,7 +3364,7 @@ impl Shell {
             }
             return;
         }
-        self.run(crate::rich_links::OPEN_COMMAND);
+        self.run(id);
         if self.panel.get().is_empty()
             && !self.modal.get()
             && !self.current().is_some_and(|d| d.controls.open())
@@ -3372,7 +3377,7 @@ impl Shell {
             find_panel::change(self, option);
             return;
         }
-        if crate::rich_commands::handles(id) {
+        if self.routes_rich_command(id) {
             self.markdown_command(id);
             return;
         }
@@ -3610,14 +3615,27 @@ impl Shell {
                 if !can_open() {
                     return;
                 }
-                let ids: Vec<_> = FORMAT_ACTIONS
-                    .iter()
+                let code_block = doc.controls.code.can_indent_here();
+                let actions = FORMAT_ACTIONS.iter().copied().map(|(label, action)| {
+                    let action = match action {
+                        FormatAction::Indent(outdent) if !code_block => {
+                            FormatAction::Command(if outdent {
+                                crate::rich_commands::OUTDENT_LIST
+                            } else {
+                                crate::rich_commands::INDENT_LIST
+                            })
+                        }
+                        _ => action,
+                    };
+                    (label, action)
+                });
+                let ids: Vec<_> = actions
+                    .clone()
                     .filter_map(|(_, action)| action.command_id())
                     .collect();
                 let availability = rich_toolbar::format_availability(&shell, &doc, &ids);
-                let items = FORMAT_ACTIONS
-                    .iter()
-                    .map(|&(label, action)| {
+                let items = actions
+                    .map(|(label, action)| {
                         let shell = shell.clone();
                         let doc = doc.clone();
                         let target = target.clone();
@@ -6957,7 +6975,7 @@ fn palette_commands(
     let rich_ids: Vec<_> = matched
         .iter()
         .map(|(command, _)| command.id.as_str())
-        .filter(|id| *id != COPY_MARKDOWN && crate::rich_commands::handles(id))
+        .filter(|id| *id != COPY_MARKDOWN && shell.routes_rich_command(id))
         .collect();
     let markdown = (!rich_ids.is_empty())
         .then(|| shell.current())
