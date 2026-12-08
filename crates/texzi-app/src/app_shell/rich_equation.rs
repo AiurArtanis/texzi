@@ -348,7 +348,7 @@ fn form(
                 return None;
             }
             let mut anchor = formula_bounds(&frame_doc.gate.session(), pos)?;
-            anchor.origin.y = anchor.origin.y - px(api.scroll_top());
+            anchor.origin.y -= api.viewport_scroll_origin();
             let needed = metrics.get().height().max(measured_height.get());
             Some(card_frame(pane, anchor, needed))
         });

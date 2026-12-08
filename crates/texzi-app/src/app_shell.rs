@@ -3990,6 +3990,13 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let zen = s.zen;
     let toolbar_visible =
         computed(move || !zen.get() && can_show_mode_button(&toolbar_visible_doc));
+    let toolbar_inset = computed(move || {
+        px(if toolbar_visible.get() {
+            rich_toolbar::HEIGHT
+        } else {
+            0.0
+        })
+    });
     let markdown_doc = doc.clone();
     let markdown = computed(move || markdown_doc.is_markdown());
     let column_shell = s.clone();
@@ -4185,6 +4192,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                 nsh_base::rich_editor::view::rich_editor()
                                     .component_ref(&rich_reference)
                                     .editor(rich.session())
+                                    // Expand just the rich scroller behind the
+                                    // overlay. Its content keeps the initial gap.
+                                    .mt(move || px(-toolbar_inset.get().0))
+                                    .viewport_top_inset(move || toolbar_inset.get())
                                     .editable(move || !handoff.get())
                                     .source_line_count(move || numbered_lines.with(|(count, _)| *count))
                                     .source_line_numbers(move || {
@@ -4223,9 +4234,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             crate::app::rich_classes_with_inset(size, "p-0", true)
                                         } else {
                                             let inset = horizontal_inset.get();
+                                            let top = 16.0 + toolbar_inset.get().0;
                                             crate::app::rich_classes_with_inset(
                                                 size,
-                                                &format!("px-[{inset}px] pt-4 pb-8"),
+                                                &format!("px-[{inset}px] pt-[{top}px] pb-8"),
                                                 false,
                                             )
                                         }
@@ -4435,15 +4447,9 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         .relative()
                         .flex_1()
                         .min_h(px(0.0))
-                        // Inset the viewport once. The overlay itself never
-                        // participates in the document's content layout.
-                        .pt(move || {
-                            px(if toolbar_visible.get() {
-                                rich_toolbar::HEIGHT
-                            } else {
-                                0.0
-                            })
-                        })
+                        // Keep the ancillary controls and source viewport
+                        // below the overlay; the rich scroller extends behind it.
+                        .pt(move || toolbar_inset.get())
                         .child(outline_panel::layout(
                             s.clone(),
                             doc.clone(),

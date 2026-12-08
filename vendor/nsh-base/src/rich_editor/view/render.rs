@@ -92,7 +92,7 @@ fn rect(b: Bounds<Points>) -> View {
 
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
-    let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let (scroll_rv, layout_rv, tools_rv) = (rv.clone(), rv.clone(), rv.clone());
     let props = rv.props;
     let thumb =
         (os() == nsh_core::platform::Os::Windows).then(|| super::thumb::receiver(rv.clone()));
@@ -116,6 +116,7 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
             .child(
                 scroll()
                     .element_ref(&rv.scroll)
+                    .test_id("rich-editor-document-scroll")
                     .flex_auto()
                     // The editor's own taps keep its keyboard (Android's scroll
                     // views dismiss it on a tap otherwise).
@@ -159,9 +160,11 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
             .child(when(
                 move || props.viewport_layer.get().is_some(),
                 move || {
+                    let tools = tools_rv.clone();
                     view()
                         .absolute()
                         .inset(px(0.0))
+                        .top(move || tools.visible_viewport().0)
                         .pointer_events(PointerEvents::BoxNone)
                         .child(props.viewport_layer.place(|slot| slot))
                 },

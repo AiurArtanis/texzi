@@ -1,4 +1,5 @@
 use super::*;
+use crate::origami::{accessibility_solid_surface, sticky_toolbar_paper};
 use nsh_base::rich_editor::{state::Selection, view::EditorSession};
 use std::{cell::RefCell, collections::BTreeMap};
 
@@ -60,8 +61,21 @@ pub(super) fn toolbar(
                 .role(AccessibilityRole::Group)
                 .label("编辑工具栏")
                 .test_id("texzi.rich.sticky-toolbar")
-                .bg(|| color("paper"))
-                .app_class("rounded-b-[8px] shadow-sm")
+                .bg(move || {
+                    if rich.get() {
+                        sticky_toolbar_paper()
+                    } else {
+                        color("paper")
+                    }
+                })
+                .app_class(move || {
+                    if rich.get() && accessibility_solid_surface() {
+                        "rounded-b-[8px]"
+                    } else {
+                        "rounded-b-[8px] shadow-sm"
+                    }
+                })
+                .relative()
                 .min_w(px(0.0))
                 .flex_shrink_0()
                 .flex_row()
@@ -79,6 +93,33 @@ pub(super) fn toolbar(
                         show_link.set(link);
                     }
                 })
+                .child(when(
+                    move || rich.get(),
+                    || {
+                        // The seam belongs to the surface; its width must not
+                        // move the controls inside the fixed-height toolbar.
+                        view()
+                            .absolute()
+                            .inset(px(0.0))
+                            .pointer_events(PointerEvents::None)
+                            .accessible(false)
+                            .app_class("rounded-b-[8px]")
+                            .border_b(|| {
+                                px(if accessibility_solid_surface() {
+                                    1.5
+                                } else {
+                                    1.0
+                                })
+                            })
+                            .border_color(|| {
+                                color(if accessibility_solid_surface() {
+                                    "chrome-edge"
+                                } else {
+                                    "seam"
+                                })
+                            })
+                    },
+                ))
                 .child(when(
                     move || rich.get() && show_tools.get(),
                     move || {

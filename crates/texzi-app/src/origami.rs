@@ -275,6 +275,25 @@ pub(super) fn shell_border() -> Points {
     px(tokens().number("shell-border").unwrap_or(1.0))
 }
 
+pub(super) fn accessibility_solid_surface() -> bool {
+    // The wash is disabled by system contrast or reduced transparency,
+    // independently of whether the window supports Mica.
+    tokens().number("shell-wash") == Some(0.0)
+}
+
+pub(super) fn sticky_toolbar_paper() -> AdaptiveColor {
+    let paper = color("paper");
+    let (light, dark) = if accessibility_solid_surface() {
+        (1.0, 1.0)
+    } else {
+        (0.80, 0.84)
+    };
+    AdaptiveColor {
+        light: paper.light.alpha(light),
+        dark: paper.dark.alpha(dark),
+    }
+}
+
 pub(super) fn shell_divider() -> Hsla {
     current_color("shell-edge")
 }

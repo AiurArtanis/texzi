@@ -182,6 +182,11 @@ pub struct RichEditorProps {
     /// The host's overlay fixed to this editor's visible viewport. The
     /// layer passes pointer events through outside the host's controls.
     pub viewport_layer: Prop<Option<Slot>>,
+    /// The top of the scroll view covered by the host's fixed overlay.
+    /// The document still paints there; caret and viewport tools use the
+    /// unobstructed area below it.
+    #[prop(default = px(0.0))]
+    pub viewport_top_inset: Prop<Points>,
 }
 
 /// A block's starting model position and 1-based authored line.
@@ -338,17 +343,19 @@ impl RichEditorApi {
     /// Captures a reading position from the actual visible lines without
     /// changing the editor selection or requesting a second text layout.
     pub fn reading_anchor(&self) -> Option<RichReadingAnchor> {
-        self.rv.geo.borrow().reading_anchor(
-            self.rv.scroll_y.get_untracked(),
-            self.rv.viewport.get_untracked(),
-        )
+        let (inset, size) = untracked(|| self.rv.visible_viewport());
+        self.rv
+            .geo
+            .borrow()
+            .reading_anchor(self.rv.scroll_y.get_untracked() + inset, size)
     }
 
     /// Restores a reading anchor after the view has reflowed.
     pub fn restore_reading_anchor(&self, anchor: RichReadingAnchor) -> bool {
         let restored = self.rv.geo.borrow().reading_scroll_top(anchor);
         if let Some(top) = restored {
-            self.rv.set_viewport_scroll(top);
+            let (inset, _) = untracked(|| self.rv.visible_viewport());
+            self.rv.set_viewport_scroll(top - inset.0);
         }
         restored.is_some()
     }
@@ -438,8 +445,8 @@ impl RichEditorApi {
     /// Subscribes the caller to scroll, geometry and viewport-size changes.
     pub fn visible_document_range(&self) -> Option<std::ops::Range<usize>> {
         self.rv.layout_rev.get();
-        let top = self.rv.scroll_y.get();
-        let size = self.rv.viewport.get();
+        let (inset, size) = self.rv.visible_viewport();
+        let top = self.rv.scroll_y.get() + inset;
         if size.height.0 <= 0.0 || size.width.0 <= 0.0 {
             return None;
         }
@@ -456,8 +463,9 @@ impl RichEditorApi {
     /// the viewport, in device-independent pixels.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.rv.layout_rev.get();
-        let top = self.rv.scroll_y.get().0;
-        let height = self.rv.viewport.get().height.0;
+        let (inset, size) = self.rv.visible_viewport();
+        let top = (self.rv.scroll_y.get() + inset).0;
+        let height = size.height.0;
         let state = self.rv.session.state();
         let head = state.selection().resolved_head();
         if height <= 0.0 || !head.parent().is_textblock() {
@@ -468,6 +476,11 @@ impl RichEditorApi {
         let first = (start.origin.y.0 - top).clamp(0.0, height);
         let last = (end.origin.y.0 + end.size.height.0 - top).clamp(0.0, height);
         (first < last).then_some((first, last, height))
+    }
+
+    /// Document coordinate at the top of the unobstructed viewport layer.
+    pub fn viewport_scroll_origin(&self) -> Points {
+        self.rv.scroll_y.get() + self.rv.visible_viewport().0
     }
 }
 

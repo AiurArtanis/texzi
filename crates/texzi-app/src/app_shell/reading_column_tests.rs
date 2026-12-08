@@ -1,6 +1,6 @@
 use super::*;
 use nsh_core::{
-    ApproxTextEngine, Core, MountItem, Op,
+    ApproxTextEngine, Core, MountItem, NodeId, Op,
     element::{JsEvent, Root, RustCall, RustOp, ToJs},
     platform::Os,
 };
@@ -11,6 +11,8 @@ thread_local! {
     static MOUNTED: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };
 }
 
+const TOOLBAR_SCROLL_MARKER: &str = "QA105 reading line.";
+
 #[component]
 fn ReadingColumnFixture() -> impl IntoElement {
     let shell = Shell::new();
@@ -18,6 +20,22 @@ fn ReadingColumnFixture() -> impl IntoElement {
         NativeView::fixture("# 正文\n\nA long reading line.\n"),
         Some("reading-column.md".into()),
         Some(START_RICH.get()),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+#[component]
+fn StickyToolbarFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let mut source = format!("{TOOLBAR_SCROLL_MARKER}\n\n");
+    for row in 1..=40 {
+        source.push_str(&format!("Body paragraph {row}.\n\n"));
+    }
+    let doc = shell.add_with_mode(
+        NativeView::fixture(&source),
+        Some("sticky-toolbar.md".into()),
+        Some(true),
     );
     MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
     render_shell(shell)
@@ -40,6 +58,34 @@ fn inspect<T: 'static>(
     value.take().expect("the mounted editor callback completed")
 }
 
+fn settle_layout(core: &mut Core<ApproxTextEngine>, mut observe: impl FnMut(MountItem)) {
+    for _ in 0..12 {
+        core.run_component_tasks();
+        core.run_frame(Instant::now());
+        if let Some(batch) = core.commit() {
+            batch.items.into_iter().for_each(&mut observe);
+        }
+        let mut events = Vec::new();
+        core.take_events(&mut events);
+        for event in events {
+            match event {
+                JsEvent::Event(id, kind @ (EventKind::Layout | EventKind::TextLayout), payload) => {
+                    core.component_event(id, kind, &payload);
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    core.component_layout(host, id, &listener, frame);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 fn mounted_widths<const N: usize>(client_width: f32, rich: bool, limits: [u32; N]) -> [f32; N] {
     START_RICH.set(rich);
     MOUNTED.with(|fixture| fixture.take());
@@ -59,45 +105,15 @@ fn mounted_widths<const N: usize>(client_width: f32, rich: bool, limits: [u32; N
 
     let mut column = None;
     let mut settle = |core: &mut Core<ApproxTextEngine>| {
-        for _ in 0..12 {
-            core.run_component_tasks();
-            core.run_frame(Instant::now());
-            if let Some(batch) = core.commit() {
-                for item in batch.items {
-                    match item {
-                        MountItem::ViewProps { id, props }
-                            if props.test_id.as_deref() == Some("texzi.editor.reading-column") =>
-                        {
-                            column = Some(id);
-                        }
-                        MountItem::Delete { id } if column == Some(id) => column = None,
-                        _ => {}
-                    }
-                }
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("texzi.editor.reading-column") =>
+            {
+                column = Some(id);
             }
-            let mut events = Vec::new();
-            core.take_events(&mut events);
-            for event in events {
-                match event {
-                    JsEvent::Event(
-                        id,
-                        kind @ (EventKind::Layout | EventKind::TextLayout),
-                        payload,
-                    ) => {
-                        core.component_event(id, kind, &payload);
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        core.component_layout(host, id, &listener, frame);
-                    }
-                    _ => {}
-                }
-            }
-        }
+            MountItem::Delete { id } if column == Some(id) => column = None,
+            _ => {}
+        });
         column
     };
     settle(&mut core);
@@ -139,6 +155,109 @@ fn mounted_widths<const N: usize>(client_width: f32, rich: bool, limits: [u32; N
         );
         core.measure(column).unwrap().frame.size.width.0
     })
+}
+
+#[test]
+fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_caret() {
+    for width in [960.0, 335.0] {
+        MOUNTED.with(|fixture| fixture.take());
+        let size = Size::new(px(width), px(420.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<StickyToolbarFixture>(|| ()));
+
+        let mut toolbar: Option<NodeId> = None;
+        let mut scroll: Option<NodeId> = None;
+        let mut text: Option<NodeId> = None;
+        settle_layout(&mut core, |item| match item {
+            MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                Some("texzi.rich.sticky-toolbar") => toolbar = Some(id),
+                Some("rich-editor-document-scroll") => scroll = Some(id),
+                _ => {}
+            },
+            MountItem::Text { id, text: line, .. } if line.text == TOOLBAR_SCROLL_MARKER => {
+                text = Some(id)
+            }
+            _ => {}
+        });
+        let toolbar = toolbar.expect("mounted workbench toolbar");
+        let scroll = scroll.expect("mounted document scroller");
+        let text = text.expect("measured first line");
+        let (_, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+        let inspect_doc = doc.clone();
+        let (initial, selection, revision) = inspect(&mut core, move || {
+            let api = inspect_doc.rich_reference.api::<RichEditorApi>().unwrap();
+            (
+                api.viewport_caret_top(),
+                api.selection(),
+                inspect_doc.source.snapshot().unwrap().revision,
+            )
+        });
+
+        let fixed = core.measure(toolbar).unwrap();
+        let viewport = core.measure(scroll).unwrap();
+        let first = core.measure(text).unwrap();
+        assert_eq!(fixed.frame.size.height, px(39.0));
+        assert_eq!(viewport.page.y, fixed.page.y, "{width} DIP");
+        let initial_gap = first.page.y - fixed.page.y - fixed.frame.size.height;
+        assert!(
+            (initial_gap.0 - 16.0).abs() <= 1.0,
+            "scrolling document padding: {initial_gap:?}"
+        );
+        assert!(initial.is_some());
+
+        let scroll_to = first.page.y - fixed.page.y - px(10.0);
+        let inspect_doc = doc.clone();
+        inspect(&mut core, move || {
+            inspect_doc
+                .rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .set_scroll_top(scroll_to.0);
+        });
+        core.set_scroll_offset(scroll, Point::new(px(0.0), scroll_to), u32::MAX);
+        settle_layout(&mut core, |_| {});
+
+        let after = core.measure(toolbar).unwrap();
+        let crossing = core.measure(text).unwrap();
+        assert_eq!(after.page, fixed.page);
+        assert_eq!(after.frame.size, fixed.frame.size);
+        assert!((crossing.page.y.0 - fixed.page.y.0 - 10.0).abs() <= 1.0);
+        let inspect_doc = doc.clone();
+        let (anchor, covered, kept, source_revision) = inspect(&mut core, move || {
+            let api = inspect_doc.rich_reference.api::<RichEditorApi>().unwrap();
+            (
+                api.reading_anchor().unwrap(),
+                api.viewport_caret_top(),
+                api.selection(),
+                inspect_doc.source.snapshot().unwrap().revision,
+            )
+        });
+        assert!(covered.is_none());
+        assert_eq!(kept, selection);
+        assert_eq!(source_revision, revision);
+
+        let (restored, caret, requested) = inspect(&mut core, move || {
+            let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+            api.set_scroll_top(scroll_to.0 + 80.0);
+            assert!(api.restore_reading_anchor(anchor));
+            let restored = api.scroll_top();
+            api.reveal_primary_caret(Some(4.0));
+            (restored, api.viewport_caret_top(), api.scroll_top())
+        });
+        assert!((restored - scroll_to.0).abs() <= 1.0);
+        assert!(caret.is_some_and(|top| (top - 4.0).abs() <= 1.0));
+        assert!(requested < restored);
+    }
 }
 
 #[test]
