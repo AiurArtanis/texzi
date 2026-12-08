@@ -407,7 +407,10 @@ fn update_checkpoint_keeps_clean_tabs_and_exact_drafts_with_ordinary_recovery_di
 
 #[test]
 fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
-    use super::super::updates::{attempt_recovery_target, complete_interrupted_recovery};
+    use super::super::updates::{
+        RecoveryTarget, attempt_recovery_target, complete_interrupted_recovery,
+        expired_attempt_can_retire,
+    };
     use crate::{
         settings::{Settings, UpdateAttempt},
         update_deploy::{WorkerStatus, worker_status},
@@ -508,7 +511,7 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         worker_pid: worker.id(),
         worker_created,
         helper: format!("texzi-update-{}-0.exe", std::process::id()),
-        checkpoint_written,
+        checkpoint_written: Some(checkpoint_written),
     };
     let stage = std::env::temp_dir().join(&attempt.staging_directory);
     fs::create_dir(&stage).unwrap();
@@ -534,13 +537,60 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         attempt_recovery_target(&attempt, "Texzi.Other_family"),
         None
     );
-    attempt.checkpoint_written = false;
+    attempt.checkpoint_written = Some(false);
     assert_eq!(attempt_recovery_target(&attempt, family), None);
-    attempt.checkpoint_written = true;
+    attempt.checkpoint_written = Some(true);
     attempt.worker_created = 0;
     assert_eq!(worker_status(attempt.worker_pid, 0), WorkerStatus::Unknown);
     assert_eq!(attempt_recovery_target(&attempt, family), None);
     attempt.worker_created = worker_created;
+    let folder_path = &workbench.folder.0;
+    let absent = |id: &str| checkpoint_absent(folder_path, id);
+    let expired = 3600;
+    let mut legacy = serde_json::to_value(&attempt).unwrap();
+    legacy.as_object_mut().unwrap().remove("checkpoint_written");
+    let mut legacy: UpdateAttempt = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.checkpoint_written, None);
+    assert!(
+        serde_json::to_value(&legacy)
+            .unwrap()
+            .get("checkpoint_written")
+            .is_none()
+    );
+    assert_eq!(attempt_recovery_target(&legacy, family), Some(RECORD_ID));
+    assert!(!expired_attempt_can_retire(
+        &legacy, family, expired, absent
+    ));
+    assert!(!expired_attempt_can_retire(
+        &attempt, family, expired, absent
+    ));
+    let missing_lease = Disk::claim(folder_path, "734").unwrap().unwrap();
+    legacy.window = "734".into();
+    assert!(!expired_attempt_can_retire(
+        &legacy, family, expired, absent
+    ));
+    drop(missing_lease);
+    assert!(!expired_attempt_can_retire(
+        &legacy,
+        family,
+        expired - 1,
+        absent
+    ));
+    assert!(!expired_attempt_can_retire(
+        &legacy,
+        "Texzi.Other_family",
+        expired,
+        absent
+    ));
+    assert!(expired_attempt_can_retire(&legacy, family, expired, absent));
+    fs::write(folder_path.join("734.json"), b"corrupt recovery fixture").unwrap();
+    assert!(!expired_attempt_can_retire(
+        &legacy, family, expired, absent
+    ));
+    fs::remove_file(folder_path.join("734.json")).unwrap();
+    legacy.checkpoint_written = Some(true);
+    assert!(expired_attempt_can_retire(&legacy, family, expired, absent));
+    fs::remove_file(folder_path.join("734.lock")).unwrap();
     let receipt_path = stage.join(crate::update_deploy::RECEIPT);
     let receipt = |installed, error| {
         serde_json::json!({
@@ -579,7 +629,7 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         assert!(!complete_interrupted_recovery(
             &settings,
             "Texzi.Other_family",
-            Some(RECORD_ID)
+            Some(&RecoveryTarget::for_attempt(&attempt))
         ));
         attempt_recovery_target(&attempt, family).map(str::to_owned)
     });
@@ -651,10 +701,15 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
             .unwrap()
             .to_owned();
         let settings = Settings::update_fixture(settings_path.clone());
+        let attempt = settings.update_preferences().awaiting_result.unwrap();
+        let selected = RecoveryTarget::for_attempt(&attempt);
+        let mut wrong_attempt = attempt.clone();
+        wrong_attempt.staging_directory.push('9');
+        let wrong_stage = RecoveryTarget::for_attempt(&wrong_attempt);
         assert!(!complete_interrupted_recovery(
             &settings,
             family,
-            Some("731")
+            Some(&wrong_stage)
         ));
         let settings_lock = settings_path.with_file_name("settings.lock");
         fs::remove_file(&settings_lock).unwrap();
@@ -662,7 +717,7 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         assert!(!complete_interrupted_recovery(
             &settings,
             family,
-            target.as_deref()
+            Some(&selected)
         ));
         assert!(
             Settings::update_fixture(settings_path.clone())
@@ -675,7 +730,7 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         assert!(complete_interrupted_recovery(
             &settings,
             family,
-            target.as_deref()
+            Some(&selected)
         ));
         let reread = Settings::update_fixture(settings_path);
         assert!(reread.update_preferences().awaiting_result.is_none());
@@ -686,7 +741,7 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         assert!(!complete_interrupted_recovery(
             &reread,
             family,
-            target.as_deref()
+            Some(&selected)
         ));
         (tabs(shell), active)
     });
@@ -736,7 +791,7 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
         worker_pid: 0,
         worker_created: 0,
         helper: format!("texzi-update-{pid}-0.exe"),
-        checkpoint_written: true,
+        checkpoint_written: Some(true),
     };
     let exact = attempt(0);
     let stage = std::env::temp_dir().join(&exact.staging_directory);
@@ -773,7 +828,8 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
             crate::update_deploy::read_result(&exact.staging_directory, exact.version, family)
                 .is_some()
         );
-        let taken_late = take_install_result(&settings, &exact, None);
+        let absent = |id: &str| checkpoint_absent(&folder, id);
+        let taken_late = take_install_result(&settings, &exact, None, absent);
         settings
             .write_update_preferences(|state| state.awaiting_result = Some(attempt(0)))
             .unwrap();
@@ -786,7 +842,7 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
         let fallback_lock = locked.0.disk.path.with_extension("lock");
         drop(locked);
         fs::remove_file(fallback_lock).unwrap();
-        let taken_locked = take_install_result(&settings, &exact, None);
+        let taken_locked = take_install_result(&settings, &exact, None, absent);
         (taken_late, taken_locked)
     });
     assert!(
@@ -815,6 +871,7 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
             .unwrap();
     assert!(claimed);
     let path = fixture_settings.clone();
+    let folder_path = folder.0.clone();
     let restored = reopened.in_shell(move |shell| {
         shell
             .session
@@ -825,17 +882,50 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
         );
         let settings = Settings::update_fixture(path);
         let wrong = RecoveryTarget::for_attempt(&attempt(1));
-        assert!(!take_install_result(&settings, &exact, Some(&wrong)));
+        let absent = |id: &str| checkpoint_absent(&folder_path, id);
+        assert!(!take_install_result(
+            &settings,
+            &exact,
+            Some(&wrong),
+            absent
+        ));
         let selected = RecoveryTarget::for_attempt(&exact);
-        assert!(take_install_result(&settings, &exact, Some(&selected)));
-        assert!(!take_install_result(&settings, &exact, Some(&selected)));
+        assert!(take_install_result(
+            &settings,
+            &exact,
+            Some(&selected),
+            absent
+        ));
+        assert!(!take_install_result(
+            &settings,
+            &exact,
+            Some(&selected),
+            absent
+        ));
 
         let mut no_checkpoint = attempt(2);
-        no_checkpoint.checkpoint_written = false;
+        no_checkpoint.checkpoint_written = Some(false);
+        let persisted = no_checkpoint.clone();
         settings
-            .write_update_preferences(|state| state.awaiting_result = Some(attempt(2)))
+            .write_update_preferences(|state| state.awaiting_result = Some(persisted))
             .unwrap();
-        assert!(take_install_result(&settings, &no_checkpoint, None));
+        assert!(take_install_result(&settings, &no_checkpoint, None, absent));
+
+        let mut legacy = attempt(3);
+        legacy.checkpoint_written = None;
+        let persisted = legacy.clone();
+        settings
+            .write_update_preferences(|state| state.awaiting_result = Some(persisted))
+            .unwrap();
+        assert!(!take_install_result(&settings, &legacy, None, absent));
+        assert!(settings.update_preferences().awaiting_result.is_some());
+        legacy.window = "735".into();
+        let persisted = legacy.clone();
+        settings
+            .write_update_preferences(|state| state.awaiting_result = Some(persisted))
+            .unwrap();
+        assert!(take_install_result(&settings, &legacy, None, absent));
+        fs::remove_file(folder_path.join("735.lock")).unwrap();
         tabs(shell)
     });
     assert!(restored.iter().any(|(name, bytes, dirty)| name == A

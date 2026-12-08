@@ -4854,7 +4854,7 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
     let update_target = normal_start
         .then(|| shell.updates.recovery_target(&shell))
         .flatten();
-    let update_window = update_target.as_ref().map(|target| target.window.as_str());
+    let update_window = update_target.as_ref().map(updates::RecoveryTarget::window);
     let recovery = session_recovery::start(&shell, startup, update_window);
     #[cfg(not(test))]
     let recovered = recovery.is_ok();
@@ -4885,9 +4885,7 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
             && recovered
             && (shell.updates.present_install_result(&shell, claimed_update)
                 || claimed_update.is_some_and(|target| {
-                    shell
-                        .updates
-                        .present_interrupted_recovery(&shell, &target.window)
+                    shell.updates.present_interrupted_recovery(&shell, target)
                 })))
         {
             if normal_start {

@@ -726,7 +726,7 @@ pub(crate) struct UpdateReminder {
     pub after: u64,
 }
 
-#[derive(serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(crate) struct UpdateAttempt {
     pub staging_directory: String,
     pub version: [u16; 4],
@@ -736,8 +736,8 @@ pub(crate) struct UpdateAttempt {
     pub worker_pid: u32,
     pub worker_created: u64,
     pub helper: String,
-    #[serde(default)]
-    pub checkpoint_written: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_written: Option<bool>,
 }
 
 #[derive(Clone, PartialEq)]

@@ -734,10 +734,9 @@ pub(super) fn start(
     if cfg!(test) {
         return Ok(false);
     }
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
+    let Some(directory) = recovery_directory() else {
         return Ok(false);
     };
-    let directory = PathBuf::from(base).join("texzi").join("recovery");
     fs::create_dir_all(&directory)?;
     let (
         RecoveryStartup {
@@ -769,25 +768,70 @@ struct RecoveryStartup {
     other_windows: Vec<String>,
 }
 
+fn recovery_directory() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("texzi").join("recovery"))
+}
+
+pub(super) fn update_checkpoint_absent(id: &str) -> bool {
+    recovery_directory().is_some_and(|directory| checkpoint_absent(&directory, id))
+}
+
+fn checkpoint_absent(directory: &Path, id: &str) -> bool {
+    let not_found = |path: &Path| {
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    if !valid_id(id) || !not_found(&directory.join(format!("{id}.json"))) {
+        return false;
+    }
+    // An active window can publish its first checkpoint after an initial NotFound.
+    Disk::claim(directory, id)
+        .ok()
+        .flatten()
+        .is_some_and(|disk| not_found(&disk.path))
+}
+
 fn select_application_startup(
     directory: &Path,
     startup: &StartupMode,
     recovery_enabled: bool,
     update_window: Option<&str>,
 ) -> io::Result<(RecoveryStartup, bool)> {
-    let update_start = match startup {
-        StartupMode::RestoreAll => update_window
-            .filter(|id| valid_id(id))
-            .map(|id| StartupMode::RestoreWindow(id.to_owned())),
-        _ => None,
+    if matches!(startup, StartupMode::RestoreAll)
+        && let Some(id) = update_window.filter(|id| valid_id(id))
+    {
+        match claim_recovery_window(directory, id) {
+            Ok(Some((disk, record))) => {
+                return Ok((
+                    RecoveryStartup {
+                        disk,
+                        record: Some(record),
+                        other_windows: Vec::new(),
+                    },
+                    true,
+                ));
+            }
+            Err(error) => log::warn!("无法领取更新前的恢复窗口 {id}：{error}"),
+            Ok(None) => {}
+        }
+    }
+    select_startup(directory, startup, recovery_enabled).map(|selected| (selected, false))
+}
+
+fn claim_recovery_window(
+    directory: &Path,
+    id: &str,
+) -> io::Result<Option<(Arc<Disk>, WindowRecord)>> {
+    let Some(disk) = Disk::claim(directory, id)? else {
+        return Ok(None);
     };
-    let selected = select_startup(
-        directory,
-        update_start.as_ref().unwrap_or(startup),
-        update_start.is_some() || recovery_enabled,
-    )?;
-    let claimed_update_window = update_start.is_some() && selected.record.is_some();
-    Ok((selected, claimed_update_window))
+    match disk.read() {
+        Ok(record) if record_is_recoverable(&record) => return Ok(Some((disk, record))),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            log::warn!("无法读取恢复记录 {id}：{error}");
+        }
+        _ => {}
+    }
+    Ok(None)
 }
 
 fn select_startup(
@@ -838,22 +882,13 @@ fn select_startup(
     let mut chosen = None;
     let mut other_windows = Vec::new();
     for id in queues {
-        let Some(disk) = Disk::claim(directory, &id)? else {
+        let Some((disk, record)) = claim_recovery_window(directory, &id)? else {
             continue;
         };
-        match disk.read() {
-            Ok(record) if record_is_recoverable(&record) => {
-                if chosen.is_none() {
-                    chosen = Some((disk, record));
-                } else {
-                    other_windows.push(id);
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                log::warn!("无法读取恢复记录 {id}：{error}");
-            }
-            Err(_) => {}
+        if chosen.is_none() {
+            chosen = Some((disk, record));
+        } else {
+            other_windows.push(id);
         }
     }
     let (disk, record) = match chosen {
