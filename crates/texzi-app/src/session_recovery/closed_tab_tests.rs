@@ -350,6 +350,29 @@ impl Workbench {
             );
         }
     }
+
+    fn finish_update_checkpoint(&mut self) {
+        let completed = Rc::<RefCell<Option<io::Result<()>>>>::default();
+        let output = completed.clone();
+        self.in_shell(move |shell| {
+            let target = shell.clone();
+            shell.owner.run(|| {
+                spawn(async move {
+                    output.replace(Some(finish_for_update(&target).await));
+                })
+            });
+        });
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let _ = self.pump();
+            if let Some(result) = completed.take() {
+                result.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline, "update snapshot did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 #[test]
@@ -366,29 +389,7 @@ fn update_checkpoint_keeps_clean_tabs_and_exact_drafts_with_ordinary_recovery_di
             assert_eq!(update_window(shell).unwrap(), RECORD_ID);
             tab(shell, B).id
         });
-        let completed = Rc::<RefCell<Option<io::Result<()>>>>::default();
-        let output = completed.clone();
-        workbench.in_shell(move |shell| {
-            let target = shell.clone();
-            shell.owner.run(|| {
-                spawn(async move {
-                    output.replace(Some(finish_for_update(&target).await));
-                })
-            });
-        });
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            let _ = workbench.pump();
-            if let Some(result) = completed.take() {
-                result.unwrap();
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the update snapshot did not finish"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        workbench.finish_update_checkpoint();
         let record = workbench.disk.read().unwrap();
         assert_eq!(record.active, expected_active);
         assert!(has_tab(&record, A) && has_tab(&record, B) && has_tab(&record, NEIGHBOR));
@@ -402,6 +403,113 @@ fn update_checkpoint_keeps_clean_tabs_and_exact_drafts_with_ordinary_recovery_di
         );
         assert!(draft_at(&record, NEIGHBOR).is_none());
         workbench.assert_original_files();
+    }
+}
+
+#[test]
+fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
+    use super::super::updates::attempt_recovery_target;
+    use crate::settings::UpdateAttempt;
+
+    let mut workbench = Workbench::new();
+    let (window, expected, active) = workbench.in_shell(|shell| {
+        assert!(
+            shell
+                .settings
+                .apply(settings::RESTORE, None, Some(false.into()))
+        );
+        assert!(!enabled(shell));
+        let first = tab(shell, A);
+        let snapshot = first.source.snapshot().unwrap();
+        let extra = "交接前最后一笔：";
+        first
+            .source
+            .edit(
+                snapshot.revision,
+                snapshot.view_epoch,
+                vec![(0..0, extra.into())],
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(extra.len(), extra.len())],
+                },
+                ExternalEditKind::Other,
+            )
+            .unwrap();
+        (update_window(shell).unwrap(), tabs(shell), tab(shell, B).id)
+    });
+    assert_eq!(
+        draft_at(&workbench.disk.read().unwrap(), A),
+        Some(format!("{A_CHANGE}{A_ORIGINAL}"))
+    );
+    workbench.finish_update_checkpoint();
+    let checkpoint = workbench.disk.read().unwrap();
+    assert_eq!(checkpoint.active, active);
+    assert!(
+        draft_at(&checkpoint, A)
+            .unwrap()
+            .starts_with("交接前最后一笔：")
+    );
+    workbench.assert_original_files();
+    let serial = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let family = "Texzi.UpdateLab_checkpoint";
+    let attempt = UpdateAttempt {
+        staging_directory: format!("texzi-update-{}-{serial}-0", std::process::id()),
+        version: [0, 6, 1, 0],
+        started: 0,
+        family: family.into(),
+        window,
+        worker_pid: std::process::id(),
+        worker_created: u64::MAX,
+        helper: format!("texzi-update-{}-0.exe", std::process::id()),
+    };
+    let Workbench {
+        core,
+        _runtime,
+        shell,
+        disk,
+        folder,
+        ..
+    } = workbench;
+    drop(core);
+    drop(shell);
+    drop(disk);
+    drop(_runtime);
+    let target = attempt_recovery_target(&attempt, family);
+    assert_eq!(
+        target,
+        Some(RECORD_ID),
+        "a stopped helper left no install receipt, but the update workspace is durable"
+    );
+    let startup =
+        select_application_startup(&folder.0, &StartupMode::RestoreAll, false, target).unwrap();
+    let mut reopened = Workbench::with_drafts(false);
+    let (loaded, active) = reopened.in_shell(move |shell| {
+        shell
+            .session
+            .replace(Some(Rc::new(Session::new(startup.disk))));
+        restore(shell, startup.record.expect("claim the exact saved window"));
+        let active = shell
+            .current()
+            .unwrap()
+            .path
+            .get()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_owned();
+        (tabs(shell), active)
+    });
+    assert_eq!(loaded, expected);
+    assert_eq!(active, B);
+    for (name, original) in [
+        (A, A_ORIGINAL),
+        (B, B_ORIGINAL),
+        (NEIGHBOR, NEIGHBOR_ORIGINAL),
+    ] {
+        assert_eq!(fs::read(folder.0.join(name)).unwrap(), original.as_bytes());
     }
 }
 

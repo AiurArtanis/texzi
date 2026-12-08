@@ -207,23 +207,17 @@ impl Controller {
         }
         let attempt = shell.settings.update_preferences().awaiting_result?;
         let family = crate::update_deploy::installed_family().ok()?;
-        if !attempt.family.eq_ignore_ascii_case(&family) {
-            return None;
-        }
-        let result = crate::update_deploy::read_result(
-            &attempt.staging_directory,
-            attempt.version,
-            &family,
-        )?;
-        if result.installed && update_msix::Identity::current()?.version < attempt.version {
-            return None;
-        }
+        let result = install_result_for(&attempt, &family)?;
         Some((attempt, result))
     }
 
     pub(super) fn recovery_target(&self, shell: &Shell) -> Option<String> {
-        self.install_result(shell)
-            .map(|(attempt, _)| attempt.window)
+        if self.distribution != Distribution::Installed {
+            return None;
+        }
+        let attempt = shell.settings.update_preferences().awaiting_result?;
+        let family = crate::update_deploy::installed_family().ok()?;
+        attempt_recovery_target(&attempt, &family).map(str::to_owned)
     }
 
     pub(super) fn watch_install_result(&self, shell: &Rc<Shell>) {
@@ -556,6 +550,28 @@ impl Controller {
             },
         );
     }
+}
+
+fn install_result_for(
+    attempt: &UpdateAttempt,
+    family: &str,
+) -> Option<crate::update_deploy::UpdateResult> {
+    if !attempt.family.eq_ignore_ascii_case(family) {
+        return None;
+    }
+    let result =
+        crate::update_deploy::read_result(&attempt.staging_directory, attempt.version, family)?;
+    if result.installed && update_msix::Identity::current()?.version < attempt.version {
+        return None;
+    }
+    Some(result)
+}
+
+pub(super) fn attempt_recovery_target<'a>(
+    attempt: &'a UpdateAttempt,
+    family: &str,
+) -> Option<&'a str> {
+    install_result_for(attempt, family).map(|_| attempt.window.as_str())
 }
 
 fn unmatched_drafts(shell: &Shell) -> usize {

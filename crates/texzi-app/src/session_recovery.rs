@@ -739,18 +739,11 @@ pub(super) fn start(
     };
     let directory = PathBuf::from(base).join("texzi").join("recovery");
     fs::create_dir_all(&directory)?;
-    let update_start = update_window
-        .filter(|id| valid_id(id))
-        .map(|id| StartupMode::RestoreWindow(id.to_owned()));
     let RecoveryStartup {
         disk,
         record,
         other_windows,
-    } = select_startup(
-        &directory,
-        update_start.as_ref().unwrap_or(startup),
-        update_start.is_some() || enabled(shell),
-    )?;
+    } = select_application_startup(&directory, startup, enabled(shell), update_window)?;
     *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
     if let Some(record) = record {
         restore(shell, record);
@@ -771,6 +764,22 @@ struct RecoveryStartup {
     disk: Arc<Disk>,
     record: Option<WindowRecord>,
     other_windows: Vec<String>,
+}
+
+fn select_application_startup(
+    directory: &Path,
+    startup: &StartupMode,
+    recovery_enabled: bool,
+    update_window: Option<&str>,
+) -> io::Result<RecoveryStartup> {
+    let update_start = update_window
+        .filter(|id| valid_id(id))
+        .map(|id| StartupMode::RestoreWindow(id.to_owned()));
+    select_startup(
+        directory,
+        update_start.as_ref().unwrap_or(startup),
+        update_start.is_some() || recovery_enabled,
+    )
 }
 
 fn select_startup(
