@@ -2422,7 +2422,7 @@ fn sink(rv: Rv) -> impl IntoElement {
                 .caret_rect()
                 .or_else(|| rv.node_selection_box())
                 .unwrap_or_default();
-            let size = rv.viewport.get();
+            let (inset, size) = rv.visible_viewport();
             // At the bottom of the caret's line: input methods open their
             // candidates under the field's line, which would cover the
             // lower part of a taller line (a heading's).
@@ -2441,7 +2441,7 @@ fn sink(rv: Rv) -> impl IntoElement {
             });
             Point::new(
                 x.min(size.width - px(1.0)).max(px(0.0)),
-                y.min(size.height - px(1.0)).max(px(0.0)),
+                y.min(inset + size.height - px(1.0)).max(inset),
             )
         })
     };
