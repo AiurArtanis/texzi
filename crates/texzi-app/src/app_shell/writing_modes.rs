@@ -5,21 +5,98 @@ use super::*;
 pub(super) enum Mode {
     Typewriter,
     Spotlight,
-    Focus,
-    Quiet,
+    Zen,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Layout {
-    Normal,
-    Quiet,
+impl Mode {
+    pub(super) const ALL: [Self; 3] = [Self::Typewriter, Self::Spotlight, Self::Zen];
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Typewriter => "打字机模式",
+            Self::Spotlight => "聚光灯模式",
+            Self::Zen => "禅模式",
+        }
+    }
+
+    pub(super) fn command(self) -> &'static str {
+        match self {
+            Self::Typewriter => crate::native_menu::TYPEWRITER_COMMAND,
+            Self::Spotlight => crate::native_menu::WRITING_SPOTLIGHT_COMMAND,
+            Self::Zen => crate::native_menu::ZEN_COMMAND,
+        }
+    }
+
+    pub(super) fn icon(self) -> &'static str {
+        match self {
+            Self::Typewriter => "typewriter-mode",
+            Self::Spotlight => "spotlight-writing",
+            Self::Zen => "zen-focus",
+        }
+    }
+}
+
+pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
+    view()
+        .test_id("texzi.settings.writing-modes")
+        .w_full()
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .child(
+            text("写作模式")
+                .text_size(px(font_size("label")))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .children(Mode::ALL.map(|mode| {
+            let state = shell.clone();
+            let run = shell.clone();
+            let selected = move || state.writing_mode_active(mode);
+            let marked = selected.clone();
+            let name = mode.label();
+            let detail = match mode {
+                Mode::Typewriter => "保持当前行居中",
+                Mode::Spotlight => "突出当前段落",
+                Mode::Zen => "全屏写作 · F11",
+            };
+            nsh_base::button()
+                .accessibility_label(name)
+                .accessibility_hint(detail)
+                .selected(selected)
+                .app_class(CONTROL_STATES)
+                .flex_row()
+                .items_center()
+                .min_h(px(30.0))
+                .gap(px(8.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .child(crate::origami_icons::glyph(mode.icon(), 16.0))
+                .child(text(name).flex_shrink_0())
+                .child(
+                    text(detail)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_overflow(EllipsizeMode::Tail)
+                        .text_color(|| color("muted-readable")),
+                )
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .flex_shrink_0()
+                        .child(when(marked, || text("✓").text_color(|| color("iris")))),
+                )
+                .on_press(move |_: &()| {
+                    if mode == Mode::Zen && run.settings_active() {
+                        run.show_documents();
+                    }
+                    run.run(mode.command());
+                })
+        }))
 }
 
 pub(super) struct State {
     typewriter: Signal<bool>,
     spotlight: Signal<bool>,
-    pub(super) layout: Signal<Layout>,
-    pub(super) entering_quiet: Cell<bool>,
     pub(super) changing_layout: Signal<bool>,
     transition_epoch: Cell<u64>,
     restored_layout: Signal<Option<(u64, u64, bool)>>,
@@ -41,8 +118,6 @@ impl State {
         Self {
             typewriter: signal(false),
             spotlight: signal(false),
-            layout: signal(Layout::Normal),
-            entering_quiet: Cell::new(false),
             changing_layout: signal(false),
             transition_epoch: Cell::new(0),
             restored_layout: signal(None),
@@ -57,8 +132,7 @@ impl Shell {
         match mode {
             Mode::Typewriter => self.writing_modes.typewriter.get(),
             Mode::Spotlight => self.writing_modes.spotlight.get(),
-            Mode::Focus => self.zen.get(),
-            Mode::Quiet => self.writing_modes.layout.get() == Layout::Quiet,
+            Mode::Zen => self.zen.get(),
         }
     }
 
@@ -74,19 +148,19 @@ impl Shell {
         let modes = &self.writing_modes;
         match mode {
             Mode::Typewriter => modes.typewriter.update(|enabled| *enabled = !*enabled),
-            Mode::Spotlight => modes.spotlight.update(|enabled| *enabled = !*enabled),
-            Mode::Focus => self.toggle_zen(),
-            Mode::Quiet if self.zen_window.changing.get() || modes.changing_layout.get() => {}
-            Mode::Quiet if self.zen.get() => {
-                modes.entering_quiet.set(true);
-                self.set_zen(false);
+            Mode::Spotlight => {
+                if !nsh_core::element::reduce_motion() {
+                    let fade =
+                        nsh_core::LayoutTransition::new(nsh_core::LayoutCurve::EaseOut, 180.0);
+                    nsh_core::element::animate_layout(nsh_core::LayoutAnimation {
+                        create: Some(fade),
+                        delete: Some(fade),
+                        ..Default::default()
+                    });
+                }
+                modes.spotlight.update(|enabled| *enabled = !*enabled);
             }
-            Mode::Quiet if modes.layout.get() == Layout::Normal => {
-                self.enter_quiet_writing();
-            }
-            Mode::Quiet => {
-                self.dismiss_quiet_writing();
-            }
+            Mode::Zen => self.toggle_zen(),
         }
     }
 
@@ -112,7 +186,7 @@ impl Shell {
         }
     }
 
-    /// The one normal-layout origin shared by both temporary layouts.
+    /// Keep the original normal-layout focus and per-pane scroll throughout Zen.
     pub(super) fn capture_writing_origin(&self) -> bool {
         let mut origin = self.writing_modes.origin.borrow_mut();
         if origin.is_some() {
@@ -175,10 +249,7 @@ impl Shell {
     }
 
     async fn restore_writing_origin(self: &Rc<Self>, epoch: u64, focus_epoch: u64) {
-        if !self.writing_transition_is_current(epoch)
-            || self.zen.get()
-            || self.writing_modes.layout.get() != Layout::Normal
-        {
+        if !self.writing_transition_is_current(epoch) || self.zen.get() {
             return;
         }
         let Some(origin) = self.writing_modes.origin.take() else {
@@ -227,77 +298,11 @@ impl Shell {
         }
     }
 
-    async fn settle_writing_transition(self: &Rc<Self>, epoch: u64, focus_epoch: u64) {
-        let _ = next_frame().await;
-        self.complete_writing_transition(epoch, focus_epoch).await;
-        self.resume_queued_zen();
-    }
-
     pub(super) async fn complete_writing_transition(self: &Rc<Self>, epoch: u64, focus_epoch: u64) {
         if self.writing_transition_is_current(epoch) {
             self.restore_writing_origin(epoch, focus_epoch).await;
             self.finish_writing_transition(epoch);
         }
-    }
-
-    fn enter_quiet_writing(self: &Rc<Self>) {
-        let Some(epoch) = self.begin_writing_transition() else {
-            return;
-        };
-        self.capture_writing_origin();
-        #[cfg(test)]
-        {
-            self.writing_modes.layout.set(Layout::Quiet);
-            self.finish_writing_transition(epoch);
-        }
-        #[cfg(not(test))]
-        {
-            let target = self.draft_dialog_host.node();
-            let weak = Rc::downgrade(self);
-            self.owner.run(|| {
-                spawn(async move {
-                    let focus = if let Some(host) = target {
-                        run_on_main_thread(move || {
-                            nsh_platform_windows::focused_text_menu_target(host)
-                        })
-                        .await
-                        .ok()
-                        .flatten()
-                    } else {
-                        None
-                    };
-                    let Some(shell) = weak.upgrade() else { return };
-                    if !shell.writing_transition_is_current(epoch) {
-                        return;
-                    }
-                    shell.capture_writing_focus(epoch, focus);
-                    shell.writing_modes.layout.set(Layout::Quiet);
-                    shell
-                        .settle_writing_transition(epoch, shell.goto_line.focus_epoch())
-                        .await;
-                });
-            });
-        }
-    }
-
-    pub(super) fn dismiss_quiet_writing(self: &Rc<Self>) -> bool {
-        let modes = &self.writing_modes;
-        if modes.layout.get() != Layout::Quiet || self.zen_window.changing.get() {
-            return false;
-        }
-        let Some(epoch) = self.begin_writing_transition() else {
-            return false;
-        };
-        modes.layout.set(Layout::Normal);
-        let focus_epoch = self.goto_line.focus_epoch();
-        let shell = Rc::downgrade(self);
-        self.owner.run(|| {
-            spawn(async move {
-                let Some(shell) = shell.upgrade() else { return };
-                shell.settle_writing_transition(epoch, focus_epoch).await;
-            });
-        });
-        true
     }
 }
 
@@ -305,7 +310,6 @@ fn active_pane(shell: &Shell, doc: &Rc<Document>, second: bool) -> bool {
     !shell.modal.get()
         && shell.second_active.get() == second
         && !shell.panel_composing()
-        && !doc.gate.busy()
         && doc.large.is_none()
         && shell
             .current()
@@ -321,6 +325,7 @@ pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
             || typing_shell.writing_modes.changing_layout.get()
             || typing_shell.zen_window.changing.get()
             || !active_pane(&typing_shell, &target, second)
+            || target.gate.busy()
             || target.editing_focus.get() != Some(target.displayed_rich())
         {
             return None;
@@ -381,6 +386,26 @@ pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
         });
     });
     let follow = doc.body;
+    let last_band = Cell::new(None);
+    let spotlight_band = computed(move || {
+        if !shell.writing_modes.spotlight.get() || !active_pane(&shell, &doc, second) {
+            last_band.set(None);
+            return None;
+        }
+        let composing = doc.gate.busy();
+        let band = if doc.displayed_rich() {
+            doc.rich_reference
+                .api::<RichEditorApi>()
+                .and_then(|api| api.paragraph_viewport())
+        } else {
+            doc.reference
+                .api::<EditorApi>()
+                .and_then(|api| api.paragraph_viewport())
+        };
+        // The native input can briefly replace its selection before the
+        // composed layout is available. Keep the visible band through it.
+        keep_composing_band(&last_band, composing, band)
+    });
     view()
         .absolute()
         .inset(px(0.0))
@@ -394,71 +419,254 @@ pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
                 viewport.set(size);
             }
         })
-        .child(dynamic(move || {
-            if !shell.writing_modes.spotlight.get()
-                || !active_pane(&shell, &doc, second)
-                || doc.gate.selection_view().has_selection()
-                || doc
-                    .gate
-                    .recovery_selection()
-                    .is_none_or(|selection| selection.ranges.len() != 1)
-            {
-                return None;
-            }
-            let (top, bottom, height) = if doc.displayed_rich() {
-                doc.rich_reference
-                    .api::<RichEditorApi>()?
-                    .paragraph_viewport()
-            } else {
-                doc.reference.api::<EditorApi>()?.paragraph_viewport()
-            }?;
-            let high_contrast = tokens().number("workbench-high-contrast") == Some(1.0);
-            Some(
+        .child(when(
+            move || spotlight_band.with(Option::is_some),
+            move || {
+                let data = move || spotlight_band.get().unwrap_or_default();
+                let top = move || data().0;
+                let bottom = move || data().1;
+                let after = move || data().2 - bottom();
+                let material = || tokens().number("shell-wash") != Some(0.0);
                 view()
                     .absolute()
                     .inset(px(0.0))
                     .pointer_events(PointerEvents::None)
                     .child(when(
-                        move || !high_contrast && top > 0.0,
-                        move || veil(0.0, top),
+                        move || material() && top() > 0.0,
+                        move || veil(|| 0.0, top, false),
                     ))
                     .child(when(
-                        move || !high_contrast && bottom < height,
-                        move || veil(bottom, height - bottom),
+                        move || material() && after() > 0.0,
+                        move || veil(bottom, after, true),
                     ))
-                    .child(
-                        view()
-                            .test_id("texzi.writing.spotlight-active-paragraph")
-                            .absolute()
-                            .top(px(top))
-                            .left(px(0.0))
-                            .w(px(2.0))
-                            .h(px(bottom - top))
-                            .bg(|| color("ring"))
-                            .pointer_events(PointerEvents::None),
-                    ),
-            )
-        }))
+                    .child(spotlight_accent(top, bottom, material))
+            },
+        ))
 }
 
-fn veil(top: f32, height: f32) -> View {
+type ParagraphBand = (f32, f32, f32);
+
+fn keep_composing_band(
+    previous: &Cell<Option<ParagraphBand>>,
+    composing: bool,
+    band: Option<ParagraphBand>,
+) -> Option<ParagraphBand> {
+    if composing && band.is_none() {
+        return previous.get();
+    }
+    previous.set(band);
+    band
+}
+
+fn spotlight_accent(
+    top: impl Fn() -> f32 + Copy + 'static,
+    bottom: impl Fn() -> f32 + Copy + 'static,
+    material: impl Fn() -> bool + Copy + 'static,
+) -> View {
+    let height = move || bottom() - top();
+    let inset = move || (height() / 4.0).min(6.0);
     view()
+        .test_id("texzi.writing.spotlight-active-paragraph")
         .absolute()
-        .top(px(top))
+        .top(move || px(top()))
         .left(px(0.0))
         .right(px(0.0))
-        .h(px(height))
-        .bg(|| color("paper").opacity(0.16))
+        .h(move || px(height()))
+        .pointer_events(PointerEvents::None)
+        .style_when(material, |style| {
+            style
+                .bg_linear(deg(90.0))
+                .gradient_from(|| color("iris").opacity(0.065))
+                .gradient_via(|| color("iris").opacity(0.015))
+                .gradient_via_position(nsh_core::geometry::percentage(0.65))
+                .gradient_to(|| AdaptiveColor::TRANSPARENT)
+        })
+        .child(
+            view()
+                .absolute()
+                .top(move || px(inset()))
+                .bottom(move || px(inset()))
+                .left(px(0.0))
+                .w(px(2.5))
+                .rounded_full()
+                .bg(|| color("iris"))
+                .style_when(material, |style| {
+                    style
+                        .bg_linear(deg(180.0))
+                        .gradient_from(|| color("iris").opacity(0.35))
+                        .gradient_via(|| color("iris"))
+                        .gradient_via_position(nsh_core::geometry::percentage(0.22))
+                        .gradient_to(|| color("iris").opacity(0.35))
+                }),
+        )
+}
+
+fn veil(
+    top: impl Fn() -> f32 + 'static,
+    height: impl Fn() -> f32 + 'static,
+    below_paragraph: bool,
+) -> View {
+    let tint = || {
+        let paper = color("paper");
+        AdaptiveColor::new(paper.light.alpha(0.44), paper.dark.alpha(0.46))
+    };
+    view()
+        .absolute()
+        .top(move || px(top()))
+        .left(px(0.0))
+        .right(px(0.0))
+        .h(move || px(height()))
+        .backdrop_blur(px(1.05))
+        .backdrop_saturate(1.06)
+        .bg_linear(deg(if below_paragraph { 0.0 } else { 180.0 }))
+        .gradient_from(tint)
+        .gradient_via(tint)
+        .gradient_via_position(nsh_core::geometry::percentage(0.8))
+        .gradient_to(|| color("paper").opacity(0.02))
         .pointer_events(PointerEvents::None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_shell::reading_column_tests::{inspect, settle_layout};
     use nsh_core::{
-        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, Size, element::Root,
-        tailwind::state::FOCUSED,
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
+        Size, element::Root, tailwind::state::FOCUSED,
     };
+
+    const PARAGRAPHS: &str = "First paragraph.\r\n\r\nSecond paragraph.\n\nThird paragraph.\n";
+
+    thread_local! {
+        static SPOTLIGHT: RefCell<Option<(Rc<Shell>, Rc<Document>, Rc<Document>)>> =
+            const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn SpotlightWorkbench() -> impl IntoElement {
+        let shell = Shell::new();
+        let left = shell.add_with_mode(
+            NativeView::fixture(PARAGRAPHS),
+            Some("spotlight-writing.md".into()),
+            Some(true),
+        );
+        let right = shell.mount_split(&left, false).unwrap();
+        right.gate.to_rich();
+        shell.focus_group(2);
+        shell.toggle_writing_mode(Mode::Spotlight);
+        SPOTLIGHT.with(|slot| slot.replace(Some((shell.clone(), left, right))));
+        render_shell(shell)
+    }
+
+    #[test]
+    fn spotlight_keeps_its_anchor_through_rich_selection_ime_and_group_change() {
+        let size = Size::new(px(960.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<SpotlightWorkbench>(|| ()));
+        let mut bands = std::collections::HashSet::new();
+        let mut inputs = std::collections::HashSet::new();
+        let mut settle_band = |core: &mut Core<ApproxTextEngine>| {
+            settle_layout(core, |item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.test_id.as_deref()
+                        == Some("texzi.writing.spotlight-active-paragraph") =>
+                {
+                    bands.insert(id);
+                }
+                MountItem::Input { id, config } if config.multiline => {
+                    inputs.insert(id);
+                }
+                MountItem::Delete { id } => {
+                    bands.remove(&id);
+                    inputs.remove(&id);
+                }
+                _ => {}
+            });
+            let bounds = bands
+                .iter()
+                .filter_map(|&id| core.measure(id))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                bounds.len(),
+                1,
+                "only the active group's Spotlight is laid out"
+            );
+            (bounds[0], inputs.iter().copied().collect::<Vec<NodeId>>())
+        };
+        let (initial, _) = settle_band(&mut core);
+        let (shell, left, right) = SPOTLIGHT.with(|slot| slot.take().unwrap());
+        assert!(initial.page.x.0 >= 480.0, "{initial:?}");
+        let view = right.clone();
+        inspect(&mut core, move || {
+            let api = view.rich_reference.api::<RichEditorApi>().unwrap();
+            let right_of_break = api.selection_state().doc().child(0).node_size() as u32 + 3;
+            api.set_selection(2, right_of_break);
+        });
+        let (selected, inputs) = settle_band(&mut core);
+        assert!(
+            (selected.page.y - initial.page.y).0.abs() <= 1.0,
+            "{selected:?}"
+        );
+        assert!(inspect(&mut core, {
+            let right = right.clone();
+            move || right.gate.selection_view().has_selection()
+        }));
+        let input = inputs
+            .into_iter()
+            .find(|&id| {
+                core.measure(id)
+                    .is_some_and(|bounds| bounds.page.x.0 >= 480.0)
+            })
+            .expect("the active rich native input");
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        for composing in [true, false] {
+            assert!(core.component_event(
+                input,
+                EventKind::CompositionChange,
+                &EventPayload::Map(vec![
+                    ("composing", PayloadValue::Bool(composing)),
+                    (
+                        "text",
+                        PayloadValue::Str(if composing {
+                            "ni".into()
+                        } else {
+                            String::new()
+                        })
+                    ),
+                ]),
+            ));
+            let (composed, _) = settle_band(&mut core);
+            assert!(
+                (composed.page.y - initial.page.y).0.abs() <= 1.0,
+                "{composed:?}"
+            );
+            assert_eq!(
+                inspect(&mut core, {
+                    let view = right.clone();
+                    move || view.gate.busy()
+                }),
+                composing,
+            );
+        }
+        inspect(&mut core, move || shell.focus_group(1));
+        let (other, _) = settle_band(&mut core);
+        assert!(other.page.x.0 < 480.0, "{other:?}");
+        assert!(inspect(&mut core, move || {
+            [left, right]
+                .iter()
+                .all(|doc| doc.source.current_body().unwrap().to_utf8() == PARAGRAPHS.as_bytes())
+        }));
+    }
 
     #[component]
     fn WritingModesFixture() -> impl IntoElement {
@@ -491,8 +699,8 @@ mod tests {
                         assert!(!shell.writing_mode_active(Mode::Spotlight));
                         shell.toggle_writing_mode(Mode::Typewriter);
                         shell.toggle_writing_mode(Mode::Spotlight);
-                        shell.toggle_writing_mode(Mode::Quiet);
-                        assert!(shell.writing_mode_active(Mode::Quiet));
+                        shell.toggle_writing_mode(Mode::Zen);
+                        assert!(shell.writing_mode_active(Mode::Zen));
                         assert_eq!(
                             shell
                                 .writing_modes
@@ -503,20 +711,14 @@ mod tests {
                                 .and_then(|anchor| anchor.node()),
                             anchor.node(),
                         );
-                        shell.toggle_writing_mode(Mode::Focus);
-                        assert!(shell.writing_mode_active(Mode::Focus));
-                        assert!(!shell.writing_mode_active(Mode::Quiet));
-                        shell.toggle_writing_mode(Mode::Quiet);
-                        assert!(!shell.writing_mode_active(Mode::Focus));
-                        assert!(shell.writing_mode_active(Mode::Quiet));
-                        assert!(shell.dismiss_quiet_writing());
+                        shell.toggle_writing_mode(Mode::Zen);
+                        assert!(!shell.writing_mode_active(Mode::Zen));
                         let original_epoch = shell.writing_modes.transition_epoch.get();
-                        shell.toggle_writing_mode(Mode::Quiet);
-                        assert_eq!(shell.writing_modes.transition_epoch.get(), original_epoch);
+                        assert_eq!(original_epoch, 2);
                         assert!(shell.writing_modes.origin.borrow().is_some());
                         assert!(shell.writing_mode_active(Mode::Typewriter));
                         assert!(shell.writing_mode_active(Mode::Spotlight));
-                        assert!(!shell.writing_mode_active(Mode::Quiet));
+                        assert!(!shell.writing_mode_active(Mode::Zen));
                         assert!(Rc::ptr_eq(&shell.primary().unwrap(), &left));
                         assert!(Rc::ptr_eq(&shell.current().unwrap(), &right));
                         assert_eq!(

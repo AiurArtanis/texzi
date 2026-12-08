@@ -1,0 +1,280 @@
+//! A release offer is accepted only from the Texzi release and checksum assets.
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+pub(super) const RELEASE_PAGE: &str = "https://github.com/AiurArtanis/texzi/releases/latest";
+const RELEASE_API: &str = "https://api.github.com/repos/AiurArtanis/texzi/releases/latest";
+const DOWNLOAD_ROOT: &str = "https://github.com/AiurArtanis/texzi/releases/download";
+const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Distribution {
+    Portable,
+    Installed,
+}
+
+impl Distribution {
+    pub(super) fn running() -> Self {
+        use windows_sys::Win32::{
+            Foundation::ERROR_INSUFFICIENT_BUFFER,
+            Storage::Packaging::Appx::GetCurrentPackageFullName,
+        };
+        let mut length = 0;
+        // A package identity is issued by Windows, not inferred from a
+        // directory name or an editable sidecar.
+        let status = unsafe { GetCurrentPackageFullName(&mut length, std::ptr::null_mut()) };
+        if status == ERROR_INSUFFICIENT_BUFFER && length > 1 {
+            Self::Installed
+        } else {
+            Self::Portable
+        }
+    }
+
+    fn matches(self, name: &str) -> bool {
+        let extension = match self {
+            Self::Portable => ".zip",
+            Self::Installed => ".msix",
+        };
+        let Some(identity) = name
+            .strip_prefix("texzi-")
+            .and_then(|name| name.strip_suffix(&format!("-win-x64{extension}")))
+        else {
+            return false;
+        };
+        !identity.is_empty()
+            && identity.len() <= 40
+            && identity.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Offer {
+    pub(super) version: semver::Version,
+    pub(super) notes: String,
+    pub(super) source: String,
+    pub(super) bytes: u64,
+    pub(super) sha256: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CheckError {
+    Network,
+    InvalidRelease,
+    WrongPackage,
+    InvalidChecksum,
+}
+
+impl CheckError {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Network => "无法连接发布服务。请检查网络后重试。",
+            Self::InvalidRelease => "发布版本或来源无效。",
+            Self::WrongPackage => "此版本没有符合当前安装形态的 Windows x64 更新包。",
+            Self::InvalidChecksum => "发布包的 SHA-256 校验清单不匹配。",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Release {
+    tag_name: String,
+    draft: bool,
+    prerelease: bool,
+    body: Option<String>,
+    assets: Vec<Asset>,
+}
+
+#[derive(Deserialize)]
+struct Asset {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
+    size: u64,
+}
+
+impl Asset {
+    fn expected_url(&self, tag: &str) -> Result<String, CheckError> {
+        let url = format!("{DOWNLOAD_ROOT}/{tag}/{}", self.name);
+        if self.browser_download_url == url {
+            Ok(url)
+        } else {
+            Err(CheckError::InvalidRelease)
+        }
+    }
+
+    fn sha256(&self) -> Result<[u8; 32], CheckError> {
+        self.digest
+            .as_deref()
+            .and_then(|digest| digest.strip_prefix("sha256:"))
+            .and_then(parse_hash)
+            .ok_or(CheckError::InvalidChecksum)
+    }
+}
+
+fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut hash = [0; 32];
+    for (index, byte) in hash.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(hash)
+}
+
+fn unique_asset(release: &Release, matches: impl Fn(&Asset) -> bool) -> Result<&Asset, CheckError> {
+    let mut found = release.assets.iter().filter(|asset| matches(asset));
+    match (found.next(), found.next()) {
+        (Some(asset), None) => Ok(asset),
+        _ => Err(CheckError::WrongPackage),
+    }
+}
+
+fn listed_checksum(bytes: &[u8], package: &str) -> Option<[u8; 32]> {
+    let text = std::str::from_utf8(bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}');
+    let mut matching = text.lines().filter_map(|line| {
+        let (hash, name) = line.split_once(char::is_whitespace)?;
+        (name.trim_start().trim_start_matches('*') == package).then_some(hash)
+    });
+    let hash = parse_hash(matching.next()?)?;
+    matching.next().is_none().then_some(hash)
+}
+
+fn read_offer(
+    current: &semver::Version,
+    distribution: Distribution,
+    read: impl Fn(&str, u64) -> Result<Vec<u8>, CheckError>,
+) -> Result<Option<Offer>, CheckError> {
+    let release: Release = serde_json::from_slice(&read(RELEASE_API, 1024 * 1024)?)
+        .map_err(|_| CheckError::InvalidRelease)?;
+    let version = release
+        .tag_name
+        .strip_prefix('v')
+        .and_then(|value| semver::Version::parse(value).ok())
+        .filter(|version| version.pre.is_empty() && version.build.is_empty())
+        .ok_or(CheckError::InvalidRelease)?;
+    if release.draft || release.prerelease {
+        return Err(CheckError::InvalidRelease);
+    }
+    if version <= *current {
+        return Ok(None);
+    }
+    if !cfg!(target_arch = "x86_64") {
+        return Err(CheckError::WrongPackage);
+    }
+    let package = unique_asset(&release, |asset| distribution.matches(&asset.name))?;
+    if package.size == 0 || package.size > MAX_PACKAGE {
+        return Err(CheckError::WrongPackage);
+    }
+    let source = package.expected_url(&release.tag_name)?;
+    let sha256 = package.sha256()?;
+    let checksums = unique_asset(&release, |asset| asset.name == "SHA256SUMS.txt")
+        .map_err(|_| CheckError::InvalidChecksum)?;
+    let manifest = read(&checksums.expected_url(&release.tag_name)?, 64 * 1024)?;
+    if <[u8; 32]>::from(Sha256::digest(&manifest)) != checksums.sha256()?
+        || listed_checksum(&manifest, &package.name) != Some(sha256)
+    {
+        return Err(CheckError::InvalidChecksum);
+    }
+    Ok(Some(Offer {
+        version,
+        notes: release
+            .body
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(1600)
+            .collect(),
+        source,
+        bytes: package.size,
+        sha256,
+    }))
+}
+
+pub(super) fn check(distribution: Distribution) -> Result<Option<Offer>, CheckError> {
+    let current =
+        semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo supplies a valid version");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(4)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into();
+    read_offer(&current, distribution, |url, limit| {
+        agent
+            .get(url)
+            .header("User-Agent", concat!("Texzi/", env!("CARGO_PKG_VERSION")))
+            .call()
+            .and_then(|mut response| response.body_mut().with_config().limit(limit).read_to_vec())
+            .map_err(|_| CheckError::Network)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn update_offers_only_the_newer_fixed_release_with_both_checksums() {
+        let current = semver::Version::new(0, 5, 5);
+        let asset = "texzi-f00dbad-win-x64.zip";
+        let desired_hash = "ab".repeat(32);
+        let manifest = format!("{desired_hash}  {asset}\r\n");
+        let digest = format!("{:x}", Sha256::digest(manifest.as_bytes()));
+        let asset_url = format!("{DOWNLOAD_ROOT}/v0.5.6/{asset}");
+        let manifest_url = format!("{DOWNLOAD_ROOT}/v0.5.6/SHA256SUMS.txt");
+        let release = json!({
+            "tag_name": "v0.5.6", "draft": false, "prerelease": false, "body": "Change",
+            "assets": [
+                {"name": asset, "browser_download_url": asset_url,
+                    "size": 3200, "digest": format!("sha256:{desired_hash}")},
+                {"name": "SHA256SUMS.txt", "browser_download_url": manifest_url,
+                    "size": manifest.len(), "digest": format!("sha256:{digest}")},
+            ]
+        });
+        let offer = read_offer(&current, Distribution::Portable, |url, _| {
+            if url == RELEASE_API {
+                Ok(release.to_string().into_bytes())
+            } else {
+                assert_eq!(url, manifest_url);
+                Ok(manifest.as_bytes().to_vec())
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(offer.source, asset_url);
+        assert_eq!(offer.sha256, [0xab; 32]);
+        assert_eq!(offer.version, semver::Version::new(0, 5, 6));
+
+        let wrong_install_shape = read_offer(&current, Distribution::Installed, |url, _| {
+            assert_eq!(url, RELEASE_API);
+            Ok(release.to_string().into_bytes())
+        });
+        assert_eq!(wrong_install_shape, Err(CheckError::WrongPackage));
+        let offline = read_offer(&current, Distribution::Portable, |_, _| {
+            Err(CheckError::Network)
+        });
+        assert_eq!(offline, Err(CheckError::Network));
+        let unexpected_checksum = read_offer(&current, Distribution::Portable, |url, _| {
+            if url == RELEASE_API {
+                Ok(release.to_string().into_bytes())
+            } else {
+                Ok(vec![0; 64])
+            }
+        });
+        assert_eq!(unexpected_checksum, Err(CheckError::InvalidChecksum));
+        let mut bad_source = release;
+        bad_source["assets"][0]["browser_download_url"] =
+            json!("https://example.invalid/release.zip");
+        let malicious = read_offer(&current, Distribution::Portable, |url, _| {
+            assert_eq!(url, RELEASE_API);
+            Ok(bad_source.to_string().into_bytes())
+        });
+        assert_eq!(malicious, Err(CheckError::InvalidRelease));
+    }
+}

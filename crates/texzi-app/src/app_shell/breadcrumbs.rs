@@ -5,7 +5,7 @@ const MENU_ENTRY_LIMIT: usize = 128;
 const MENU_SCAN_LIMIT: usize = 512;
 const COLLAPSE_BELOW: f32 = 760.0;
 const SLOT_ID: &str = "texzi.breadcrumbs.slot";
-const CHEVRON_RIGHT: &str = "M10 6l6 6-6 6";
+const CHEVRON_RIGHT: &str = "chevron-right";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Segment {

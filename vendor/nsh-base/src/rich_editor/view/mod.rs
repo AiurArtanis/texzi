@@ -463,16 +463,18 @@ impl RichEditorApi {
     /// the viewport, in device-independent pixels.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.rv.layout_rev.get();
+        self.rv.sel_rev.get();
         let (inset, size) = self.rv.visible_viewport();
         let top = (self.rv.scroll_y.get() + inset).0;
         let height = size.height.0;
         let state = self.rv.session.state();
-        let head = state.selection().resolved_head();
-        if height <= 0.0 || !head.parent().is_textblock() {
+        // An extended selection keeps its original paragraph in focus.
+        let anchor = state.selection().resolved_anchor();
+        if height <= 0.0 || !anchor.parent().is_textblock() {
             return None;
         }
-        let start = self.rv.session.coords_at_pos(head.start(head.depth))?;
-        let end = self.rv.session.coords_at_pos(head.end(head.depth))?;
+        let start = self.rv.session.coords_at_pos(anchor.start(anchor.depth))?;
+        let end = self.rv.session.coords_at_pos(anchor.end(anchor.depth))?;
         let first = (start.origin.y.0 - top).clamp(0.0, height);
         let last = (end.origin.y.0 + end.size.height.0 - top).clamp(0.0, height);
         (first < last).then_some((first, last, height))

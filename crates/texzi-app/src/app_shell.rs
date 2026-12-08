@@ -1,8 +1,10 @@
 //! Application shell. Native menus and the palette share command identities.
+mod blitz;
 mod breadcrumbs;
 mod draft_close;
 mod file_location;
 pub(crate) mod find_panel;
+mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
@@ -38,6 +40,8 @@ mod table_hud;
 mod text_transform_panel;
 mod title_menu;
 mod toolbox;
+mod update_release;
+mod updates;
 mod wiki_navigation;
 pub(crate) mod window_metrics;
 mod workbench_chrome;
@@ -64,9 +68,9 @@ use nsh_core::{
     AccessibilityRole, EllipsizeMode, PointerEvents,
     desktop::{WindowAttributes, WindowMode},
     element::{
-        Composition, ImageSrc,
+        Composition,
         desktop::{MenuItem, WindowRef, current_window, popup_menu_at},
-        image, input, scroll, svg,
+        image, input, scroll,
     },
     file_dialog::{OpenDialog, SaveDialog},
     geometry::point,
@@ -634,6 +638,8 @@ struct Shell {
     title_menu_target: Signal<Option<nsh_platform_windows::TextMenuTarget>>,
     title_menu_generation: Cell<u64>,
     find_panel: find_panel::State,
+    blitz: Rc<blitz::Blitz>,
+    updates: Rc<updates::Controller>,
     zen: Signal<bool>,
     zen_window: fullscreen_zen::WindowSession,
     zen_exit: Rc<crate::zen_state::ZenState>,
@@ -651,7 +657,6 @@ struct Shell {
     handoff_pending: Signal<bool>,
     library_drop: workspace_motion::LibraryDrop,
     settings_pane: Signal<Option<tab_drag::Edge>>,
-    quiet_drawer: Signal<bool>,
     sidebar_focus: Signal<bool>,
     sidebar_host: ElementRef,
     library_launcher: ElementRef,
@@ -973,11 +978,7 @@ impl Shell {
     }
 
     fn is_bookshelf(&self) -> bool {
-        self.is_quiet_writing() || self.preference(settings::WORKBENCH_LAYOUT) == "bookshelf"
-    }
-
-    fn is_quiet_writing(&self) -> bool {
-        self.writing_modes.layout.get() == writing_modes::Layout::Quiet
+        self.preference(settings::WORKBENCH_LAYOUT) == "bookshelf"
     }
 
     fn toggle_workbench_layout(&self) {
@@ -1117,6 +1118,8 @@ impl Shell {
             title_menu_target: signal(None),
             title_menu_generation: Cell::new(0),
             find_panel: find_panel::State::new(),
+            blitz: blitz::Blitz::new(),
+            updates: updates::Controller::new(),
             zen: signal(false),
             zen_window: fullscreen_zen::WindowSession::new(),
             zen_exit: crate::zen_state::ZenState::new(),
@@ -1134,7 +1137,6 @@ impl Shell {
             handoff_pending: signal(false),
             library_drop: workspace_motion::LibraryDrop::new(),
             settings_pane: signal(None),
-            quiet_drawer: signal(false),
             sidebar_focus: signal(false),
             sidebar_host: element_ref(),
             library_launcher: element_ref(),
@@ -1430,11 +1432,7 @@ impl Shell {
 
     fn drawer(&self) -> Signal<bool> {
         if window_metrics::sidebar_is_drawer(self.content_width()) {
-            if self.is_quiet_writing() {
-                self.quiet_drawer
-            } else {
-                self.compact_drawer
-            }
+            self.compact_drawer
         } else {
             self.sidebar
         }
@@ -1452,16 +1450,6 @@ impl Shell {
     }
 
     fn toggle_files(self: &Rc<Self>) {
-        if self.is_quiet_writing() {
-            if window_metrics::sidebar_is_drawer(self.content_width()) {
-                workspace_motion::library_transition();
-                self.quiet_drawer.update(|open| *open = !*open);
-                if !self.quiet_drawer.get() {
-                    self.restore_editor_focus();
-                }
-            }
-            return;
-        }
         if self.toolbox_open.get_untracked() {
             self.toolbox_open.set(false);
             self.drawer().set(true);
@@ -1479,10 +1467,7 @@ impl Shell {
     }
 
     fn toolbox_visible(&self) -> bool {
-        self.toolbox_open.get()
-            && !self.zen.get()
-            && !self.settings_active()
-            && !self.is_quiet_writing()
+        self.toolbox_open.get() && !self.zen.get() && !self.settings_active()
     }
 
     fn show_title_menu(self: &Rc<Self>, group: Option<MenuGroup>) {
@@ -1768,10 +1753,10 @@ impl Shell {
         if matches!(id, "texzi.view.toggleFullScreen" | "texzi.view.exitZen")
             && self.zen_window.changing.get()
         {
-            return Some("正在切换全屏 Zen。".into());
+            return Some("正在切换禅模式。".into());
         }
         if id == "texzi.view.toggleFullScreen" && self.zen.get() {
-            return Some("请先退出全屏 Zen。".into());
+            return Some("请先退出禅模式。".into());
         }
         if self.settings_blocks_command(id) {
             return Some("请先切回文档".into());
@@ -3114,9 +3099,7 @@ impl Shell {
         } else if self.panel.get() == text_transform_panel::PANEL {
             self.zen_exit.escape(None, true);
             text_transform_panel::escape(self);
-        } else if !self.panel.get().is_empty()
-            && !(self.is_quiet_writing() && self.panel.get() == "folder")
-        {
+        } else if !self.panel.get().is_empty() {
             self.zen_exit.escape(None, true);
             self.close_panel();
         } else if outline_panel::dismiss_drawer(self) {
@@ -3126,7 +3109,7 @@ impl Shell {
         } else if self.navigation_drawer_open() {
             self.close_navigation_drawer();
             self.restore_editor_focus();
-        } else if !self.dismiss_quiet_writing() {
+        } else {
             let stamp = self.zen.get().then(|| self.zen_stamp()).flatten();
             match self.zen_exit.escape(stamp, false) {
                 crate::zen_state::EscapeAction::Exit => self.set_zen(false),
@@ -3434,7 +3417,6 @@ impl Shell {
             "texzi.view.toggleZen"=>self.toggle_zen(),
             crate::native_menu::TYPEWRITER_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Typewriter),
             crate::native_menu::WRITING_SPOTLIGHT_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Spotlight),
-            crate::native_menu::QUIET_WRITING_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Quiet),
             crate::native_menu::OUTLINE_COMMAND => outline_panel::toggle(self),
             "texzi.view.exitZen"=>self.set_zen(false),
             "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
@@ -3458,7 +3440,7 @@ impl Shell {
             "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get())=>find_panel::select_all(self),
             "texzi.find.selectAllMatches"=>find_panel::select_all(self),
             "texzi.appearance.light"=>self.set_theme("light"),"texzi.appearance.dark"=>self.set_theme("dark"),
-            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开统一搜索。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出专注模式，也可连按两次 Esc 退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
+            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开统一搜索。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出禅模式，也可连按两次 Esc 退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
             "texzi.help.about"=>self.explain("关于 texzi","texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。"),
             _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
         }
@@ -3804,7 +3786,6 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.view.pageZoomReset"
                 | crate::native_menu::TYPEWRITER_COMMAND
                 | crate::native_menu::WRITING_SPOTLIGHT_COMMAND
-                | crate::native_menu::QUIET_WRITING_COMMAND
                 | crate::native_menu::OUTLINE_COMMAND
                 | "texzi.view.exitZen"
                 | "texzi.view.toggleFullScreen"
@@ -4231,7 +4212,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     .classes(move || {
                                         let size = typography.rich_body_font_size() * zoomed.page_zoom.scale();
                                         if zen.get() {
-                                            crate::app::rich_classes_with_inset(size, "p-0", true)
+                                            crate::app::rich_classes_with_inset(size, "pt-[24px]", true)
                                         } else {
                                             let inset = horizontal_inset.get();
                                             let top = 16.0 + toolbar_inset.get().0;
@@ -4412,16 +4393,17 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 ),
         );
 
-    let content = view()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .on_layout(move |bounds: &Bounds<Points>| {
-            if available.get_untracked() != bounds.size {
-                available.set(bounds.size);
-            }
-        })
-        .child(content);
+    let content = fullscreen_zen::animate_chrome(
+        view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
+        &s,
+        fullscreen_zen::Chrome::Prose,
+    )
+    .on_layout(move |bounds: &Bounds<Points>| {
+        if available.get_untracked() != bounds.size {
+            available.set(bounds.size);
+        }
+    })
+    .child(content);
 
     view()
         .relative()
@@ -4851,7 +4833,24 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
         _ => {}
     }
     #[cfg(not(test))]
-    shell.watch_open_file_locations();
+    {
+        shell.watch_open_file_locations();
+        let hotkey = shell.clone();
+        shell.blitz.install(move || {
+            hotkey
+                .preference(settings::BLITZ_SHORTCUT)
+                .as_str()
+                .unwrap_or(blitz::DEFAULT_SHORTCUT)
+                .to_owned()
+        });
+        if shell
+            .preference(settings::UPDATE_CHECK_ON_STARTUP)
+            .as_bool()
+            == Some(true)
+        {
+            shell.updates.check(&shell, true);
+        }
+    }
     provide_context(crate::origami::VisualPreferences::watch(
         shell.draft_dialog_host,
     ));
@@ -4875,67 +4874,63 @@ fn title_bar(
     let modern = shell.clone();
     let preferences = shell.settings.clone();
     let panel = shell.panel;
-    view()
-        .relative()
-        .flex_shrink_0()
-        .child(
-            view()
-                .element_ref(&focus_scope)
-                .flex_row()
-                .items_center()
-                .h(px(metric("title")))
-                .flex_shrink_0()
-                .pr(move || window.title_bar().right)
-                .border_b(shell_border)
-                .border_color(shell_divider)
-                .window_drag(true)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_shrink_0()
-                        .on_layout(move |bounds: &Bounds<Points>| menu_bounds.set(Some(*bounds)))
-                        .child(title_menu::anchored(shell.clone(), title_icon(preferences)))
-                        .child(
-                            view()
-                                .w(move || {
-                                    px(workspace.title_workspace_slot()
-                                        - 2.0 * TITLE_WORKSPACE_BUTTON)
-                                })
-                                .min_w(px(0.0))
-                                .window_drag(false)
-                                .child(workspace_menu::control(shell.clone())),
-                        ),
-                )
-                .child(
-                    view()
-                        .w(px(TITLE_WORKSPACE_BUTTON))
-                        .flex_shrink_0()
-                        .on_layout(move |bounds: &Bounds<Points>| quick_trigger.set(Some(*bounds)))
-                        .window_drag(false)
-                        .child(
-                            icon_button(SEARCH_ICON, SPOTLIGHT_LABEL, TITLE_WORKSPACE_BUTTON, 18.0)
-                                .style_when(
-                                    move || is_quick_panel(&panel.get()),
-                                    |style| style.bg(|| color("iris-soft")),
-                                )
-                                .on_press(move |_: &()| {
-                                    if is_quick_panel(&search.panel.get()) {
-                                        search.close_panel();
-                                    } else {
-                                        search.run("texzi.navigation.spotlight");
-                                    }
-                                }),
-                        ),
-                )
-                .child(
-                    view().flex_shrink_0().window_drag(false).child(
-                        icon_button(
-                            "M3 5h18v14H3zM9 5v14",
-                            "切换侧边栏",
-                            TITLE_WORKSPACE_BUTTON,
-                            18.0,
-                        )
+    fullscreen_zen::animate_chrome(
+        view().relative().flex_shrink_0(),
+        &shell,
+        fullscreen_zen::Chrome::Title,
+    )
+    .child(
+        view()
+            .element_ref(&focus_scope)
+            .flex_row()
+            .items_center()
+            .h(px(metric("title")))
+            .flex_shrink_0()
+            .pr(move || window.title_bar().right)
+            .border_b(shell_border)
+            .border_color(shell_divider)
+            .window_drag(true)
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .on_layout(move |bounds: &Bounds<Points>| menu_bounds.set(Some(*bounds)))
+                    .child(title_menu::anchored(shell.clone(), title_icon(preferences)))
+                    .child(
+                        view()
+                            .w(move || {
+                                px(workspace.title_workspace_slot() - 2.0 * TITLE_WORKSPACE_BUTTON)
+                            })
+                            .min_w(px(0.0))
+                            .window_drag(false)
+                            .child(workspace_menu::control(shell.clone())),
+                    ),
+            )
+            .child(
+                view()
+                    .w(px(TITLE_WORKSPACE_BUTTON))
+                    .flex_shrink_0()
+                    .on_layout(move |bounds: &Bounds<Points>| quick_trigger.set(Some(*bounds)))
+                    .window_drag(false)
+                    .child(
+                        icon_button(SEARCH_ICON, SPOTLIGHT_LABEL, TITLE_WORKSPACE_BUTTON, 18.0)
+                            .style_when(
+                                move || is_quick_panel(&panel.get()),
+                                |style| style.bg(|| color("iris-soft")),
+                            )
+                            .on_press(move |_: &()| {
+                                if is_quick_panel(&search.panel.get()) {
+                                    search.close_panel();
+                                } else {
+                                    search.run("texzi.navigation.spotlight");
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                view().flex_shrink_0().window_drag(false).child(
+                    icon_button("sidebar-toggle", "切换侧边栏", TITLE_WORKSPACE_BUTTON, 18.0)
                         .style_when(
                             move || sidebar.drawer().get(),
                             |style| style.text_color(|| color("iris")),
@@ -4946,34 +4941,47 @@ fn title_bar(
                             }
                             sidebar_command.run("texzi.sidebar.toggle");
                         }),
-                    ),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(TITLE_DRAG_MIN))
-                        .h_full()
-                        .justify_center()
-                        .child(when(
-                            {
-                                let shell = shelf_path.clone();
-                                move || shell.is_bookshelf() && !shell.compact_menu()
-                            },
-                            move || breadcrumbs::render(shelf_path.clone()),
-                        )),
-                )
-                .child(when(
-                    {
-                        let shell = shelf_switch.clone();
-                        move || shell.is_bookshelf() && !shell.compact_menu()
-                    },
-                    move || bookshelf_controls(shelf_switch.clone()),
-                )),
-        )
-        .child(when(
-            move || !modern.is_bookshelf(),
-            move || tab_bar(modern_tab_bar.clone()),
-        ))
+                ),
+            )
+            .child(
+                view()
+                    .relative()
+                    .flex_1()
+                    .min_w(px(TITLE_DRAG_MIN))
+                    .h_full()
+                    .justify_center()
+                    .child(
+                        view()
+                            .absolute()
+                            .inset(px(0.0))
+                            .child(frame_context::region(
+                                shell.clone(),
+                                view()
+                                    .size_full()
+                                    .window_drag(true)
+                                    .test_id("texzi.frame.title"),
+                            )),
+                    )
+                    .child(when(
+                        {
+                            let shell = shelf_path.clone();
+                            move || shell.is_bookshelf() && !shell.compact_menu()
+                        },
+                        move || breadcrumbs::render(shelf_path.clone()),
+                    )),
+            )
+            .child(when(
+                {
+                    let shell = shelf_switch.clone();
+                    move || shell.is_bookshelf() && !shell.compact_menu()
+                },
+                move || bookshelf_controls(shelf_switch.clone()),
+            )),
+    )
+    .child(when(
+        move || !modern.is_bookshelf(),
+        move || tab_bar(modern_tab_bar.clone()),
+    ))
 }
 
 fn bookshelf_controls(shell: Rc<Shell>) -> impl IntoElement {
@@ -5076,83 +5084,104 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
     let files = s.clone();
     let files_ref = s.library_launcher;
     let search = s.clone();
+    let search_state = s.clone();
     let toolbox = s.clone();
     let toolbox_selection = s.clone();
     let settings = s.clone();
     let activity_window = s.clone();
     let settings_selected = s.settings_tab;
-    view()
-        .element_ref(&s.goto_line.chrome_focus())
-        .w(px(metric("rail")))
-        .flex_shrink_0()
-        .items_center()
-        .pt(px(3.0))
-        .pb(px(4.0))
-        .child(activity_icon(
-            FILES_ICON,
-            "资源管理器",
+    let blitz = s.blitz.clone();
+    let compact = computed(move || activity_window.content_height() < 286.0);
+    fullscreen_zen::animate_chrome(
+        view()
+            .element_ref(&s.goto_line.chrome_focus())
+            .w(px(metric("rail")))
+            .flex_shrink_0()
+            .items_center(),
+        &s,
+        fullscreen_zen::Chrome::Activity,
+    )
+    .pt(move || px(if compact.get() { 1.0 } else { 3.0 }))
+    .pb(move || px(if compact.get() { 2.0 } else { 4.0 }))
+    .child(activity_icon(
+        "explorer",
+        "资源管理器",
+        34.0,
+        compact,
+        Some(files_ref),
+        {
+            let s = s.clone();
+            move || {
+                !s.settings_active()
+                    && s.drawer().get()
+                    && s.panel.get() != "folder"
+                    && !s.toolbox_visible()
+            }
+        },
+        move || files.toggle_files(),
+    ))
+    .child(dynamic(move || {
+        let label = if search_state.root.with(Option::is_some) {
+            "在文件夹中搜索"
+        } else {
+            "当前文件搜索"
+        };
+        let panel = search_state.panel;
+        let search = search.clone();
+        activity_icon(
+            SEARCH_ICON,
+            label,
             34.0,
-            Some(files_ref),
-            {
-                let s = s.clone();
-                move || {
-                    !s.settings_active()
-                        && s.drawer().get()
-                        && s.panel.get() != "folder"
-                        && !s.toolbox_visible()
-                }
-            },
-            move || files.toggle_files(),
-        ))
-        .child(dynamic(move || {
-            let label = if s.root.with(Option::is_some) {
-                "在文件夹中搜索"
-            } else {
-                "当前文件搜索"
-            };
-            let panel = s.panel;
-            let search = search.clone();
-            activity_icon(
-                SEARCH_ICON,
-                label,
-                34.0,
-                None,
-                move || panel.get() == "folder",
-                move || search.run("texzi.find.inFolder"),
-            )
-        }))
-        .child(activity_icon(
-            TOOLBOX_ICON,
-            "文字工具箱",
-            32.0,
+            compact,
             None,
-            move || toolbox_selection.toolbox_visible(),
-            move || toolbox.toggle_toolbox(),
-        ))
-        .child(view().flex_1().min_h(px(0.0)))
-        .child(when(
-            move || {
-                let required = metric("title") + metric("status") + 4.0 * metric("rail") + 7.0;
-                activity_window.content_height() >= required
-            },
-            move || {
-                let settings = settings.clone();
-                activity_icon(
-                    SETTINGS_ICON,
-                    "设置",
-                    34.0,
-                    None,
-                    move || settings_selected.get() == SettingsTab::Active,
-                    move || settings.show_settings(),
-                )
-            },
-        ))
+            move || panel.get() == "folder",
+            move || search.run("texzi.find.inFolder"),
+        )
+    }))
+    .child(activity_icon(
+        TOOLBOX_ICON,
+        "文字工具箱",
+        32.0,
+        compact,
+        None,
+        move || toolbox_selection.toolbox_visible(),
+        move || toolbox.toggle_toolbox(),
+    ))
+    .child(activity_icon(
+        "blitz-bolt",
+        "闪写",
+        34.0,
+        compact,
+        None,
+        || false,
+        move || blitz.open_internal(),
+    ))
+    .child(
+        view()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .child(frame_context::region(
+                s.clone(),
+                view().size_full().test_id("texzi.frame.activity"),
+            )),
+    )
+    .child(activity_icon(
+        SETTINGS_ICON,
+        "设置",
+        34.0,
+        compact,
+        None,
+        move || settings_selected.get() == SettingsTab::Active,
+        move || settings.show_settings(),
+    ))
 }
 
 fn activity_icon(
     path: &'static str,
     label: &'static str,
     target_size: f32,
+    compact: Memo<bool>,
     anchor: Option<ElementRef>,
     selected: impl Fn() -> bool + Clone + 'static,
     activate: impl Fn() + 'static,
@@ -5162,11 +5191,30 @@ fn activity_icon(
     view()
         .relative()
         .w(px(metric("rail")))
-        .h(px(metric("rail")))
+        .h(move || px(if compact.get() { 34.0 } else { metric("rail") }))
         .items_center()
         .justify_center()
         .child(
-            icon_button(path, label, target_size, metric("railIcon"))
+            nsh_base::button()
+                .w(px(target_size))
+                .h(px(target_size))
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .app_class(CONTROL_STATES)
+                .accessibility_label(label)
+                .child(dynamic(move || {
+                    let size = if compact.get() {
+                        18.0
+                    } else {
+                        metric("railIcon")
+                    };
+                    if path == "blitz-bolt" {
+                        crate::origami_icons::duotone_glyph(path, size)
+                    } else {
+                        shell_glyph(path, size)
+                    }
+                }))
                 .when(anchor.is_some(), |button| {
                     button.element_ref(&anchor.unwrap())
                 })
@@ -5199,24 +5247,21 @@ fn activity_icon(
         }))
 }
 
-const FOLDER_ICON: &str = "M3 6h7l2 3h9v10H3z";
-const SPLIT_ICON: &str = "M3 5h18v14H3zM12 5v14";
-const OUTLINE_ICON: &str = "M4 6h16M8 12h12M12 18h8";
-const FILES_ICON: &str = "M7 5V3h8l4 4v12h-2M15 3v5h4M5 7h10v14H5z";
-const SEARCH_ICON: &str = "M15.5 15.5L21 21M17.5 10.5a7 7 0 1 1-14 0 7 7 0 0 1 14 0";
-const TOOLBOX_ICON: &str = "M3 8h18v12H3zM8 8V4h8v4M3 13h18M10 12v3h4v-3";
-const SETTINGS_ICON: &str = "M10 3h4l.5 2.5 2 .9 2.2-1.3 2.2 2.2-1.3 2.2.9 2L23 12l-2.5.5-.9 2 1.3 2.2-2.2 2.2-2.2-1.3-2 .9L14 21h-4l-.5-2.5-2-.9-2.2 1.3-2.2-2.2 1.3-2.2-.9-2L1 12l2.5-.5.9-2-1.3-2.2 2.2-2.2 2.2 1.3 2-.9L10 3zM15 12a3 3 0 1 1-6 0 3 3 0 1 1 6 0";
-const CLOSE_ICON: &str = "M6 6l12 12M18 6L6 18";
-const FORMAT_ICON: &str = "M3 18l5-12 5 12M5 14h6M16 8h5M16 12h5M16 16h5";
-const SOURCE_ICON: &str = "M4 6l6 5-6 5M12 17h8";
-const ADD_ICON: &str = "M5 12h14M12 5v14";
-const CHEVRON_DOWN_ICON: &str = "M6 10l6 6 6-6";
+const FOLDER_ICON: &str = "workspace-folder";
+const SPLIT_ICON: &str = "split-view";
+const OUTLINE_ICON: &str = "outline";
+const FILES_ICON: &str = "open-docs";
+const SEARCH_ICON: &str = "search";
+const TOOLBOX_ICON: &str = "toolbox";
+const SETTINGS_ICON: &str = "settings";
+const CLOSE_ICON: &str = "close";
+const FORMAT_ICON: &str = "rich-mode";
+const SOURCE_ICON: &str = "source-mode";
+const ADD_ICON: &str = "plus";
+const CHEVRON_DOWN_ICON: &str = "chevron-down";
 
-fn shell_glyph(path: &str, size: f32) -> impl IntoElement {
-    let source = ImageSrc::svg_markup(&format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="{path}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
-    ));
-    svg(source).w(px(size)).h(px(size)).flex_shrink_0()
+fn shell_glyph(id: &str, size: f32) -> nsh_core::element::Svg {
+    crate::origami_icons::glyph(id, size)
 }
 
 fn shortcut_cap(label: impl Into<SharedString>) -> View {
@@ -5262,9 +5307,7 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     let panel = s.panel;
     // An editor overlay can change `panel` without changing the sidebar.
     // Keep a visible toolbox mounted so its initial focus never replaces it.
-    let folder_shell = s.clone();
-    let folder_search =
-        computed(move || !folder_shell.is_quiet_writing() && panel.get() == "folder");
+    let folder_search = computed(move || panel.get() == "folder");
     let width = s.sidebar_width;
     let start = s.sidebar_drag_start;
     let layout = s.clone();
@@ -5275,7 +5318,8 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     let layout_max = max_width.clone();
     let visible_width = move || width.get().min(layout_max());
     let drag_start_width = visible_width.clone();
-    let sidebar = view()
+    let open = fullscreen_zen::visible_fraction(&s, fullscreen_zen::Chrome::Sidebar);
+    let sidebar = fullscreen_zen::animate_chrome(view(), &s, fullscreen_zen::Chrome::Sidebar)
         .element_ref(&s.sidebar_host)
         .relative()
         .style_when(
@@ -5300,7 +5344,7 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                 }])
             },
         )
-        .w(move || px(visible_width()))
+        .w(move || px(visible_width() * open()))
         .max_w(relative(1.0))
         .flex_shrink_0()
         .bg(move || {
@@ -5405,16 +5449,12 @@ fn workbench_layout_button(shell: Rc<Shell>) -> impl IntoElement {
     dynamic(move || {
         let switch = shell.clone();
         let (icon, label) = if shell.is_bookshelf() {
-            ("M3 4h18v16H3zM8 4v16M8 8h13", "切换到现代布局")
+            ("layout-modern", "切换到现代布局")
         } else {
-            (
-                "M3 4h18v16H3zM12 4v16M5 8h5m-5 4h5m-5 4h5",
-                "切换到书架布局",
-            )
+            ("layout-bookshelf", "切换到书架布局")
         };
         icon_button(icon, label, 28.0, 16.0)
             .flex_shrink_0()
-            .disabled(shell.is_quiet_writing())
             .on_press(move |_: &()| switch.toggle_workbench_layout())
     })
 }
@@ -5707,9 +5747,13 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                     .h(px(metric("title")))
             },
         )
-        .child(tab_actions::modern_tab_strip(
-            s.tab_drag.strip,
-            workbench_tabs(s, false),
+        .child(view().flex_1().min_w(px(0.0)).h_full().child(
+            frame_context::region(
+                s.clone(),
+                view().size_full().test_id("texzi.frame.tabs").child(
+                    tab_actions::modern_tab_strip(s.tab_drag.strip, workbench_tabs(s, false)),
+                ),
+            ),
         ))
         .child(
             icon_button(ADD_ICON, "新建标签", 32.0, 16.0)
@@ -5858,7 +5902,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             let had_focus = layout.sidebar_focus.get_untracked();
             if old_drawer {
                 layout.compact_drawer.set(false);
-            } else if had_focus && !layout.is_quiet_writing() && layout.sidebar.get_untracked() {
+            } else if had_focus && layout.sidebar.get_untracked() {
                 layout.compact_drawer.set(true);
             }
             if had_focus {
@@ -5952,8 +5996,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         let s = side.clone();
                         move || {
                             !window_metrics::sidebar_is_drawer(s.content_width())
-                                && (s.is_quiet_writing()
-                                    || nav_panel.get() == "folder"
+                                && (nav_panel.get() == "folder"
                                     || s.toolbox_visible()
                                     || (s.sidebar.get() && !zen.get() && !s.settings_active()))
                         }
@@ -6106,6 +6149,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                                 preferences_page.settings_view.clone(),
                                                 preferences_page.root,
                                                 narrow,
+                                                Some(preferences_page.clone()),
                                             ))
                                     },
                                 )),
@@ -6121,15 +6165,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         let shell = compact_side.clone();
                         move || {
                             window_metrics::sidebar_is_drawer(shell.content_width())
-                                && if shell.is_quiet_writing() {
-                                    shell.quiet_drawer.get()
-                                } else {
-                                    nav_panel.get() == "folder"
-                                        || shell.toolbox_visible()
-                                        || (shell.compact_drawer.get()
-                                            && !zen.get()
-                                            && !shell.settings_active())
-                                }
+                                && (nav_panel.get() == "folder"
+                                    || shell.toolbox_visible()
+                                    || (shell.compact_drawer.get()
+                                        && !zen.get()
+                                        && !shell.settings_active()))
                         }
                     },
                     move || file_sidebar(compact_side.clone(), true),
@@ -6139,6 +6179,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             move || !zen.get(),
             move || status_bar(status_shell.clone()),
         ))
+        .child(when(move || zen.get(), {
+            let shell = s.clone();
+            move || fullscreen_zen::exit_pill(shell.clone())
+        }))
         .child(tab_drag::preview(s.clone()))
         .child(workspace_motion::drop_feedback(s.clone()))
         .child(when(
@@ -6169,7 +6213,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                             .py(|| px(6.0 + border_width().0))
                             .child(local_glass_surface(px(16.0)))
                             .child(
-                                text("专注写作")
+                                text("禅模式")
                                     .text_size(px(font_size("meta")))
                                     .text_color(|| color("iris")),
                             )
@@ -6342,101 +6386,116 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
     let status = computed(move || workbench_status(&document));
     let layout = shell.clone();
     let message_layout = shell.clone();
-    view()
-        .element_ref(&shell.goto_line.chrome_focus())
-        .h(px(metric("status")))
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .gap(move || px(if layout.compact_menu() { 4.0 } else { 8.0 }))
-        .px(px(STATUS_INSET))
-        .bg(|| color("mica-statusbar"))
-        .border_t(shell_border)
-        .border_color(shell_divider)
-        .text_color(secondary_foreground)
-        .text_size(px(font_size("meta")))
-        .tabular_nums()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .flex_row()
-                .items_center()
-                .gap(move || {
-                    px(if message_layout.compact_menu() {
-                        4.0
-                    } else {
-                        8.0
-                    })
+    fullscreen_zen::animate_chrome(
+        view()
+            .element_ref(&shell.goto_line.chrome_focus())
+            .h(px(metric("status")))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center(),
+        &shell,
+        fullscreen_zen::Chrome::Status,
+    )
+    .gap(move || px(if layout.compact_menu() { 4.0 } else { 8.0 }))
+    .px(px(STATUS_INSET))
+    .bg(|| color("mica-statusbar"))
+    .border_t(shell_border)
+    .border_color(shell_divider)
+    .text_color(secondary_foreground)
+    .text_size(px(font_size("meta")))
+    .tabular_nums()
+    .child(
+        view()
+            .relative()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex_row()
+            .items_center()
+            .h_full()
+            .child(
+                view()
+                    .absolute()
+                    .inset(px(0.0))
+                    .child(frame_context::region(
+                        shell.clone(),
+                        view().size_full().test_id("texzi.frame.status"),
+                    )),
+            )
+            .gap(move || {
+                px(if message_layout.compact_menu() {
+                    4.0
+                } else {
+                    8.0
                 })
-                .child(save_status::primary(shell.clone()))
-                .child(save_status::secondary(shell.clone()))
-                .child(dynamic(move || {
-                    let (message, tone) = status.get();
-                    (!message.is_empty()).then(|| {
-                        text(message.clone())
-                            .accessible(true)
-                            .label(message)
-                            .text_color(move || color(tone))
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .number_of_lines(1)
-                            .text_overflow(EllipsizeMode::Tail)
-                    })
-                })),
-        )
-        .child(dynamic(move || {
-            let doc = shell.selected_document()?;
-            let compact = shell.compact_menu();
-            if doc.large.is_some() {
-                return None;
+            })
+            .child(save_status::primary(shell.clone()))
+            .child(save_status::secondary(shell.clone()))
+            .child(dynamic(move || {
+                let (message, tone) = status.get();
+                (!message.is_empty()).then(|| {
+                    text(message.clone())
+                        .accessible(true)
+                        .label(message)
+                        .text_color(move || color(tone))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_overflow(EllipsizeMode::Tail)
+                })
+            })),
+    )
+    .child(dynamic(move || {
+        let doc = shell.selected_document()?;
+        let compact = shell.compact_menu();
+        if doc.large.is_some() {
+            return None;
+        }
+        let rich = doc.displayed_rich();
+        let position = if rich {
+            doc.gate.rich_cursor_feedback()
+        } else {
+            doc.source.cursor_feedback(None)
+        };
+        let (encoding, newline) = doc.source.file_status()?;
+        let mut fields = view()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .gap(px(if compact { 4.0 } else { 12.0 }));
+        if let Some(position) = position {
+            fields = fields.child(goto_line::status_button(shell.clone(), position));
+        }
+        if !rich && !compact {
+            let anchor = element_ref();
+            let activate = shell.clone();
+            let label_shell = shell.clone();
+            let label_doc = doc.clone();
+            let resize_doc = doc.clone();
+            if doc.source_wrap_limited() {
+                fields = fields.child(text(LARGE_SOURCE_NO_HIGHLIGHT).number_of_lines(1));
+                fields = fields.child(text(LARGE_SOURCE_NO_WRAP).number_of_lines(1));
             }
-            let rich = doc.displayed_rich();
-            let position = if rich {
-                doc.gate.rich_cursor_feedback()
-            } else {
-                doc.source.cursor_feedback(None)
-            };
-            let (encoding, newline) = doc.source.file_status()?;
-            let mut fields = view()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .gap(px(if compact { 4.0 } else { 12.0 }));
-            if let Some(position) = position {
-                fields = fields.child(goto_line::status_button(shell.clone(), position));
-            }
-            if !rich && !compact {
-                let anchor = element_ref();
-                let activate = shell.clone();
-                let label_shell = shell.clone();
-                let label_doc = doc.clone();
-                let resize_doc = doc.clone();
-                if doc.source_wrap_limited() {
-                    fields = fields.child(text(LARGE_SOURCE_NO_HIGHLIGHT).number_of_lines(1));
-                    fields = fields.child(text(LARGE_SOURCE_NO_WRAP).number_of_lines(1));
-                }
-                fields = fields.child(
-                    center_action(nsh_base::button())
-                        .element_ref(&anchor)
-                        .accessibility_label("当前文档缩进宽度")
-                        .disabled(shell.settings_active())
-                        .child(
-                            text(move || format!("空格：{}", label_shell.tab_size(&label_doc)))
-                                .number_of_lines(1),
-                        )
-                        .on_press(move |_: &()| {
-                            activate.show_tab_size_menu(resize_doc.clone(), anchor)
-                        }),
-                );
-            }
-            let ending = line_endings::status_button(shell.clone(), newline);
-            let language = language_picker::status_button(shell.clone(), doc);
-            if !compact {
-                fields = fields.child(text(encoding).number_of_lines(1));
-            }
-            Some(fields.child(ending).child(language).into_element())
-        }))
+            fields = fields.child(
+                center_action(nsh_base::button())
+                    .element_ref(&anchor)
+                    .accessibility_label("当前文档缩进宽度")
+                    .disabled(shell.settings_active())
+                    .child(
+                        text(move || format!("空格：{}", label_shell.tab_size(&label_doc)))
+                            .number_of_lines(1),
+                    )
+                    .on_press(move |_: &()| {
+                        activate.show_tab_size_menu(resize_doc.clone(), anchor)
+                    }),
+            );
+        }
+        let ending = line_endings::status_button(shell.clone(), newline);
+        let language = language_picker::status_button(shell.clone(), doc);
+        if !compact {
+            fields = fields.child(text(encoding).number_of_lines(1));
+        }
+        Some(fields.child(ending).child(language).into_element())
+    }))
 }
 
 fn is_quick_panel(mode: &str) -> bool {
@@ -6771,7 +6830,7 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                                     if open {
                                         CHEVRON_DOWN_ICON
                                     } else {
-                                        "M10 6l6 6-6 6"
+                                        "chevron-right"
                                     },
                                     12.0,
                                 )

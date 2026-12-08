@@ -74,13 +74,17 @@ const GAP_PROBES: usize = 64;
 pub(crate) struct BlockItem {
     pub(crate) id: u64,
     pub(crate) node: Node,
+    pub(crate) context: super::parts::BlockContext,
     /// The id of the box its frame is measured in.
     pub(crate) parent: u64,
 }
 
 impl PartialEq for BlockItem {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.parent == other.parent && self.node.ptr_eq(&other.node)
+        self.id == other.id
+            && self.parent == other.parent
+            && self.context == other.context
+            && self.node.ptr_eq(&other.node)
     }
 }
 
@@ -3573,8 +3577,33 @@ fn walk(
             .collect()
     };
     let mut items = Vec::with_capacity(children.len());
+    let in_list_item = matches!(node.ty().name(), "listItem" | "taskItem");
+    let mut previous_was_h1 = false;
+    let mut seen_paragraph = false;
     for (index, (child, pos)) in children.iter().enumerate() {
         let (child, pos) = (child, *pos);
+        let kind = child.ty().name();
+        let paragraph = kind == "paragraph";
+        let heading_level = (kind == "heading")
+            .then(|| child.attrs().get("level").and_then(Value::as_u64))
+            .flatten();
+        let last = index + 1 == children.len();
+        let context = super::parts::BlockContext {
+            image_paragraph: paragraph
+                && child.child_count() == 1
+                && child
+                    .first_child()
+                    .is_some_and(|n| n.ty().name() == "image"),
+            nested_list: in_list_item && matches!(kind, "bulletList" | "orderedList" | "taskList"),
+            list_paragraph: in_list_item && paragraph,
+            subsequent_list_paragraph: in_list_item && paragraph && seen_paragraph,
+            last_list_item: last && matches!(kind, "listItem" | "taskItem"),
+            heading_two_after_one: heading_level == Some(2) && previous_was_h1,
+            first_document_block: id == DOC && index == 0,
+            last_document_paragraph: id == DOC && last && paragraph,
+        };
+        previous_was_h1 = heading_level == Some(1);
+        seen_paragraph |= paragraph;
         // The same node first (at the same index in O(1), else indexed by
         // pointer), then the node at its index with its type.
         let same_ptr = if old
@@ -3617,7 +3646,9 @@ fn walk(
                 tree.next
             }
         };
-        if parent == DOC && matched.is_some() && same_ptr.is_none() {
+        if parent == DOC
+            && matched.is_some_and(|index| same_ptr.is_none() || old[index].context != context)
+        {
             tree.changed_roots.push(child_id);
         }
         alive.insert(child_id);
@@ -3626,6 +3657,7 @@ fn walk(
         items.push(BlockItem {
             id: child_id,
             node: child.clone(),
+            context,
             parent,
         });
         let view = views.get(child.ty().name());

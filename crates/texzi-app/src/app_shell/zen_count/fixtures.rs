@@ -80,7 +80,7 @@ impl Screen {
                             if let Some(label) = props.accessibility.label
                                 && matches!(
                                     label.as_ref(),
-                                    "退出 Zen"
+                                    "退出禅模式"
                                         | "格式命令"
                                         | "切换到纯文本"
                                         | "查找文字"
@@ -258,7 +258,7 @@ fn zen_rich_footer_keeps_each_action_and_its_focus_ring_inside_the_viewport() {
         screen.wait_for(&mut core, "1 字");
         assert!(probe.rich.get());
 
-        let controls = ["格式命令", "切换到纯文本", "退出 Zen"].map(|label| {
+        let controls = ["格式命令", "切换到纯文本", "退出禅模式"].map(|label| {
             let id = screen.controls[label];
             let bounds = core.measure(id).expect("mounted footer control");
             assert!(bounds.frame.size.width.0 > 0.0 && bounds.frame.size.height.0 > 0.0);
@@ -273,14 +273,14 @@ fn zen_rich_footer_keeps_each_action_and_its_focus_ring_inside_the_viewport() {
             );
             bounds
         });
-        for (left, right) in controls.iter().zip(&controls[1..]) {
-            let left_center = left.page.y.0 + left.frame.size.height.0 / 2.0;
-            let right_center = right.page.y.0 + right.frame.size.height.0 / 2.0;
-            assert!((left_center - right_center).abs() <= 1.0);
-            assert!(left.page.x.0 + left.frame.size.width.0 <= right.page.x.0);
-        }
+        let [format, mode, exit] = controls;
+        let format_center = format.page.y.0 + format.frame.size.height.0 / 2.0;
+        let mode_center = mode.page.y.0 + mode.frame.size.height.0 / 2.0;
+        assert!((format_center - mode_center).abs() <= 1.0);
+        assert!(format.page.x.0 + format.frame.size.width.0 <= mode.page.x.0);
+        assert!(exit.page.y.0 < 40.0 && exit.page.x.0 > size.width.0 / 2.0);
         assert!(core.component_event(
-            screen.controls["退出 Zen"],
+            screen.controls["退出禅模式"],
             EventKind::Press,
             &EventPayload::None
         ));

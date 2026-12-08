@@ -1501,6 +1501,11 @@ fn handle(
         WM_NCHITTEST if data.top_level || data.window.is_some() => {
             return crate::chrome::nc_hit_test(surface, hwnd, lparam);
         }
+        WM_NCRBUTTONUP if wparam.0 as u32 == HTCAPTION => {
+            if crate::chrome::nc_caption_context(surface, hwnd, lparam) {
+                return Some(LRESULT(0));
+            }
+        }
         WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP
         | WM_NCLBUTTONDBLCLK => {
             return crate::chrome::nc_mouse(surface, hwnd, msg, wparam, lparam);

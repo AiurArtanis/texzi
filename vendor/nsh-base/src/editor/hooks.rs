@@ -665,7 +665,9 @@ impl Ed {
         let height = viewport.height.0;
         let y = (self.rows_top.get() - self.scroll_y.get()).0;
         let state = self.st.borrow();
-        let line = state.buffer.line_of(state.primary_head());
+        // The active paragraph remains at the selection's origin while
+        // its head moves through the document during an extended selection.
+        let line = state.buffer.line_of(state.selections.primary().anchor);
         // The layout of a viewport-sized neighborhood is sufficient: when
         // the paragraph continues past it, its band reaches that view edge.
         let line_height = state.line_height().0.max(1.0);

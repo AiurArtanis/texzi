@@ -784,6 +784,25 @@ fn caption_at(surface: &Surface, hwnd: HWND, x: f32, y: f32) -> Option<u32> {
     crate::shell::caption_buttons(&attrs).get(i).copied()
 }
 
+pub(crate) fn nc_caption_context(surface: &Rc<Surface>, hwnd: HWND, lparam: LPARAM) -> bool {
+    let mut point = POINT {
+        x: (lparam.0 & 0xffff) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+    };
+    let mut client = RECT::default();
+    // Both output values are local and used only when Windows succeeds.
+    if !unsafe { windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) }.as_bool()
+        || unsafe { GetClientRect(hwnd, &mut client) }.is_err()
+        || !(client.left..client.right).contains(&point.x)
+        || !(client.top..client.bottom).contains(&point.y)
+    {
+        return false;
+    }
+    let scale = scale_of(surface, hwnd);
+    let (x, y) = (point.x as f32 / scale, point.y as f32 / scale);
+    caption_at(surface, hwnd, x, y).is_none() && crate::input::drag_context_menu(surface, x, y)
+}
+
 /// `WM_NCHITTEST`: what the pointer is over, for the system to move,
 /// resize and snap the window by. In order: a click-through window is
 /// not there; the system's borders; a frameless window's own border and a

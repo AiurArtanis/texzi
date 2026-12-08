@@ -316,7 +316,7 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                         .trigger(
                             row("… 所有工作区")
                                 .label("所有工作区")
-                                .child(shell_glyph("M10 6l6 6-6 6", 10.0)),
+                                .child(shell_glyph("chevron-right", 10.0)),
                         )
                         .child(
                             view()

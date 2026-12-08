@@ -105,6 +105,11 @@ pub struct RichEditorClasses {
     /// attribute (`heading[level=2]`).
     #[prop(skip_none)]
     pub nodes: Option<BTreeMap<String, String>>,
+    /// Classes applied after a block's type classes, in this order when
+    /// applicable: image paragraph, nested list, list paragraph, subsequent
+    /// list paragraph, last list item, H2 following H1, and document edges.
+    #[prop(skip_none)]
+    pub block_contexts: Option<BTreeMap<String, String>>,
     /// Extra styles for a paragraph that begins with an image and has
     /// other inline content. Its content remains an editable textblock.
     #[prop(skip_none)]
@@ -327,6 +332,42 @@ pub(crate) fn node_classes(classes: &RichEditorClasses, node: &Node) -> Vec<Stri
         result.push(class.to_string());
     }
     result
+}
+
+/// Relationships come from the whole document, independently of which
+/// blocks are currently mounted by the viewport.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockContext {
+    pub image_paragraph: bool,
+    pub nested_list: bool,
+    pub list_paragraph: bool,
+    pub subsequent_list_paragraph: bool,
+    pub last_list_item: bool,
+    pub heading_two_after_one: bool,
+    pub first_document_block: bool,
+    pub last_document_paragraph: bool,
+}
+
+impl BlockContext {
+    pub(crate) fn extend_classes(&self, classes: &RichEditorClasses, result: &mut Vec<String>) {
+        let Some(contexts) = &classes.block_contexts else {
+            return;
+        };
+        for (matches, name) in [
+            (self.image_paragraph, "imageParagraph"),
+            (self.nested_list, "nestedList"),
+            (self.list_paragraph, "listParagraph"),
+            (self.subsequent_list_paragraph, "subsequentListParagraph"),
+            (self.last_list_item, "lastListItem"),
+            (self.heading_two_after_one, "headingTwoAfterOne"),
+            (self.first_document_block, "firstDocumentBlock"),
+            (self.last_document_paragraph, "lastDocumentParagraph"),
+        ] {
+            if matches && let Some(class) = contexts.get(name) {
+                result.push(class.clone());
+            }
+        }
+    }
 }
 
 /// The classes of a mark's part.

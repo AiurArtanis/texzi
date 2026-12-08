@@ -2521,6 +2521,7 @@ dependencies = [
  "nsh-core",
  "nsh-platform-windows",
  "proc-macro2",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -2531,6 +2532,7 @@ dependencies = [
  "unicode-properties",
  "unicode-script",
  "unicode-segmentation",
+ "ureq",
  "url",
  "windows-sys 0.61.2",
 ]

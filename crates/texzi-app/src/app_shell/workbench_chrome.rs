@@ -1,7 +1,7 @@
 use super::*;
 use nsh_core::{ContextMenuEvent, overlay::Align};
 
-const SPLIT_DOWN_ICON: &str = "M3 5h18v14H3zM3 12h18";
+const SPLIT_DOWN_ICON: &str = "split-vertical";
 const SPLIT_RIGHT: &str = "texzi.group.splitRight";
 const SPLIT_DOWN: &str = "texzi.group.splitDown";
 pub(super) const OMNIBAR_HEIGHT: f32 = 32.0;

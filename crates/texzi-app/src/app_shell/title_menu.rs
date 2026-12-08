@@ -1,7 +1,7 @@
 //! The workbench's application menus, anchored below their title buttons.
 use super::*;
 
-const CHEVRON_RIGHT: &str = "M10 6l6 6-6 6";
+const CHEVRON_RIGHT: &str = "chevron-right";
 const POPUP_WIDTH: f32 = 176.0;
 const COMPACT_SUBMENU_WIDTH: f32 = 160.0;
 
@@ -325,50 +325,47 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
     let commands = crate::native_menu::commands();
     if group == MenuGroup::Mode {
         use super::writing_modes::Mode;
-        use crate::native_menu::{
-            QUIET_WRITING_COMMAND, TYPEWRITER_COMMAND, WRITING_SPOTLIGHT_COMMAND, ZEN_COMMAND,
-        };
         return menu_surface()
-            .children(
-                [
-                    (TYPEWRITER_COMMAND, Mode::Typewriter),
-                    (WRITING_SPOTLIGHT_COMMAND, Mode::Spotlight),
-                    (ZEN_COMMAND, Mode::Focus),
-                    (QUIET_WRITING_COMMAND, Mode::Quiet),
-                ]
-                .map(|(id, mode)| {
-                    let command = commands
-                        .iter()
-                        .find(|command| command.id == id)
-                        .expect("writing mode command");
-                    let status = shell.clone();
-                    let run = shell.clone();
-                    let selected = move || status.writing_mode_active(mode);
-                    let mark = selected.clone();
-                    let unavailable = shell.blocked(id);
-                    nsh_base::menu_item()
-                        .accessibility_label(command.name.clone())
-                        .accessibility_description(unavailable.clone().map(SharedString::from))
-                        .checked(move || Some(selected()))
-                        .disabled(unavailable.is_some())
-                        .rounded(px(7.0))
-                        .app_class(CONTROL_STATES)
-                        .child(
-                            row()
-                                .child(when(mark, || text("✓")))
-                                .child(row_label(command.name.clone()))
-                                .child(
-                                    text(
-                                        crate::native_menu::displayed_key(command)
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                    )
-                                    .text_size(px(10.0)),
-                                ),
-                        )
-                        .on_select(move |_: &()| run.run(id))
-                }),
-            )
+            .children(Mode::ALL.map(|mode| {
+                let id = mode.command();
+                let command = commands
+                    .iter()
+                    .find(|command| command.id == id)
+                    .expect("writing mode command");
+                let status = shell.clone();
+                let run = shell.clone();
+                let selected = move || status.writing_mode_active(mode);
+                let mark = selected.clone();
+                let unavailable = shell.blocked(id);
+                let name = mode.label();
+                nsh_base::menu_item()
+                    .accessibility_label(name)
+                    .accessibility_description(unavailable.clone().map(SharedString::from))
+                    .checked(move || Some(selected()))
+                    .disabled(unavailable.is_some())
+                    .rounded(px(7.0))
+                    .app_class(CONTROL_STATES)
+                    .child(
+                        row()
+                            .child(crate::origami_icons::glyph(mode.icon(), 16.0))
+                            .child(row_label(name))
+                            .child(
+                                view()
+                                    .w(px(14.0))
+                                    .items_center()
+                                    .child(when(mark, || text("✓"))),
+                            )
+                            .child(
+                                text(
+                                    crate::native_menu::displayed_key(command)
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                )
+                                .text_size(px(10.0)),
+                            ),
+                    )
+                    .on_select(move |_: &()| run.run(id))
+            }))
             .into_element();
     }
     let mut items = Vec::new();

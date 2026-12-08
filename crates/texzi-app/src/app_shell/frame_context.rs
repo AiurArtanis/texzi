@@ -1,0 +1,231 @@
+//! Application frame commands. Only explicitly mounted chrome hit areas
+//! get this context menu.
+
+use super::*;
+
+#[derive(Clone, Copy)]
+enum Action {
+    Command(&'static str),
+    Blitz,
+    Layout(&'static str),
+}
+
+impl Action {
+    fn blocked(self, shell: &Shell) -> Option<String> {
+        match self {
+            Self::Command("texzi.folder.close") if shell.root.with(Option::is_none) => {
+                Some("没有打开的工作区".into())
+            }
+            Self::Command(command) => shell.blocked(command),
+            _ => None,
+        }
+    }
+
+    fn select(self, shell: &Rc<Shell>) {
+        if shell.modal.get() || self.blocked(shell).is_some() {
+            return;
+        }
+        match self {
+            Self::Command(command) => shell.run(command),
+            Self::Blitz => shell.blitz.open_internal(),
+            Self::Layout(layout) => {
+                if !shell
+                    .settings
+                    .apply(settings::WORKBENCH_LAYOUT, None, Some(layout.into()))
+                {
+                    shell
+                        .notice
+                        .set(shell.settings.error.get().unwrap_or_default());
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    title: &'static str,
+    key: &'static str,
+    icon: &'static str,
+    action: Action,
+}
+
+use Action::{Blitz, Command, Layout};
+
+const fn entry(
+    title: &'static str,
+    key: &'static str,
+    icon: &'static str,
+    action: Action,
+) -> Entry {
+    Entry {
+        title,
+        key,
+        icon,
+        action,
+    }
+}
+
+const SECTIONS: &[&[Entry]] = &[
+    &[
+        entry("新建文件", "Ctrl+N", "file-plus", Command("texzi.file.new")),
+        entry(
+            "打开文件…",
+            "Ctrl+O",
+            "open-docs",
+            Command("texzi.file.open"),
+        ),
+        entry(
+            "打开文件夹…",
+            "Ctrl+Shift+O",
+            "workspace-folder",
+            Command("texzi.folder.open"),
+        ),
+    ],
+    &[
+        entry("闪写", "", "blitz-bolt", Blitz),
+        entry(
+            "统一命令",
+            "Ctrl+K",
+            "command",
+            Command("texzi.navigation.spotlight"),
+        ),
+        entry(
+            "向右拆分编辑组",
+            "Ctrl+\\",
+            "split-view",
+            Command("texzi.group.splitRight"),
+        ),
+    ],
+    &[
+        entry("现代布局", "", "layout-modern", Layout("modern")),
+        entry("书架布局", "", "layout-bookshelf", Layout("bookshelf")),
+        entry(
+            "展开／收起侧边栏",
+            "Ctrl+[",
+            "sidebar-toggle",
+            Command("texzi.sidebar.toggle"),
+        ),
+        entry(
+            "禅模式",
+            "F11",
+            "zen-focus",
+            Command("texzi.view.toggleZen"),
+        ),
+    ],
+    &[
+        entry(
+            "外观与设置…",
+            "Ctrl+,",
+            "settings",
+            Command("texzi.settings.open"),
+        ),
+        entry("关闭工作区", "", "close", Command("texzi.folder.close")),
+    ],
+];
+
+pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
+    let blocked = shell.clone();
+    let restore = shell.clone();
+    let entered = shell.clone();
+    let focus_epoch = stored(None::<u64>);
+    nsh_base::context_menu()
+        .disabled(move || blocked.zen.get() || blocked.escape_blocked())
+        .popup_class("w-[224px] rounded-[12px]")
+        .popup_decoration(|_| local_glass_surface(px(12.0)))
+        .margin(px(6.0))
+        .trigger(trigger)
+        .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
+            if let nsh_base::ContextMenuEvents::OpenChange(true, _) = event {
+                focus_epoch.replace(Some(entered.goto_line.focus_epoch()));
+            }
+        })
+        .on_cancel(move |_: &()| {
+            if focus_epoch.replace(None) == Some(restore.goto_line.focus_epoch()) {
+                restore.restore_editor_focus();
+            }
+        })
+        .child(dynamic(move || {
+            let height = shell.content_height();
+            let mut list = view().p(px(5.0));
+            for (index, section) in SECTIONS.iter().enumerate() {
+                if index != 0 {
+                    list = list.child(
+                        view()
+                            .h(px(1.0))
+                            .my(px(3.0))
+                            .bg(|| color("divider-hairline")),
+                    );
+                }
+                for Entry {
+                    title,
+                    key,
+                    icon,
+                    action,
+                } in section.iter().copied()
+                {
+                    let shell = shell.clone();
+                    let available = shell.clone();
+                    let modifier = if matches!(action, Blitz) {
+                        shell
+                            .preference(settings::BLITZ_SHORTCUT)
+                            .as_str()
+                            .map(crate::native_menu::shortcut_label)
+                            .unwrap_or_default()
+                    } else {
+                        key.into()
+                    };
+                    let checked = match action {
+                        Layout(layout) => {
+                            Some(shell.preference(settings::WORKBENCH_LAYOUT) == layout)
+                        }
+                        _ => None,
+                    };
+                    let reason = action.blocked(&shell);
+                    let accessible = reason
+                        .as_ref()
+                        .map_or_else(|| title.to_owned(), |reason| format!("{title} · {reason}"));
+                    let row = nsh_base::menu_item()
+                        .accessibility_label(accessible)
+                        .disabled(move || action.blocked(&available).is_some())
+                        .h(px(30.0))
+                        .px(px(6.0))
+                        .w_full()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .rounded(px(5.0))
+                        .app_class(CONTROL_STATES)
+                        .when(checked.is_some(), |item| {
+                            item.role(AccessibilityRole::MenuItemRadio).checked(checked)
+                        })
+                        .indicator(view().w(px(11.0)).flex_shrink_0().child(
+                            (checked == Some(true)).then(|| text("✓").text_color(|| color("iris"))),
+                        ))
+                        .child(shell_glyph(icon, 16.0))
+                        .child(text(title).flex_1().number_of_lines(1))
+                        .child(
+                            matches!(action, Command("texzi.folder.close"))
+                                .then(|| {
+                                    reason.map(|reason| {
+                                        text(reason)
+                                            .text_size(px(10.0))
+                                            .text_color(secondary_foreground)
+                                    })
+                                })
+                                .flatten(),
+                        )
+                        .child((!modifier.is_empty()).then(|| {
+                            text(modifier)
+                                .text_size(px(10.0))
+                                .text_color(secondary_foreground)
+                        }))
+                        .on_select(move |_: &()| action.select(&shell));
+                    list = list.child(row);
+                }
+            }
+            scroll()
+                .max_h(px((height - 14.0).clamp(70.0, 394.0)))
+                .child(list)
+        }))
+}

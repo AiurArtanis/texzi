@@ -1,0 +1,789 @@
+//! A separate writing window with its own Markdown document and history.
+
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
+use nsh_base::{
+    button,
+    editor::{ExternalDocument, ExternalSelections, editor},
+    rich_editor::view::rich_editor,
+};
+use nsh_core::{
+    EllipsizeMode,
+    desktop::{TitleBarOptions, TitleBarStyle, WindowKind, WindowPosition},
+    element::{
+        ClipboardWrite, KeyOptions, SignalEquals, blocking,
+        desktop::{WindowRef, current_window, open_window, register_global_shortcut, window},
+        on_key_with,
+    },
+    keymap::When,
+    prelude::*,
+};
+
+use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
+
+#[cfg(windows)]
+mod windows;
+
+pub(super) const DEFAULT_SHORTCUT: &str = "meta+b";
+const WINDOW_ID: &str = "texzi-blitz";
+const TARGET_CHANGED: &str = "原输入焦点已变更，未自动插入；草稿已完整保留，可手动复制。";
+const TARGET_UNAVAILABLE: &str = "无法确认原光标可安全回写；草稿已完整保留，可手动复制。";
+const COMPOSING: &str = "输入法组字中，提交后可按 Ctrl+Enter 回写。";
+const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，可在设置中更改。";
+
+#[derive(Clone)]
+enum Invocation {
+    Internal,
+    Unavailable,
+    #[cfg(windows)]
+    External(windows::Target),
+}
+
+impl Invocation {
+    fn external(&self) -> bool {
+        !matches!(self, Self::Internal)
+    }
+
+    fn caption(&self) -> &str {
+        match self {
+            Self::Internal => "内部起草 · 不改动当前文档",
+            Self::Unavailable => "回填目标不可用",
+            #[cfg(windows)]
+            Self::External(target) => target.caption(),
+        }
+    }
+}
+
+pub(super) struct Blitz {
+    source: Rc<NativeView>,
+    gate: Rc<ModeGate>,
+    invocation: Signal<Option<Invocation>>,
+    warning: Signal<Option<&'static str>>,
+    feedback: Signal<Option<&'static str>>,
+    show_safety: Signal<bool>,
+    sending: Signal<bool>,
+    editor_generation: Signal<u64>,
+    registration: Signal<Option<bool>>,
+    opened_once: Cell<bool>,
+    host: WindowRef,
+    window: RefCell<Option<WindowRef>>,
+}
+
+impl Blitz {
+    pub(super) fn new() -> Rc<Self> {
+        let source = NativeView::reader_placeholder();
+        let gate = ModeGate::new(
+            source.clone(),
+            source
+                .sibling()
+                .expect("scratch document has a sibling view"),
+        );
+        Rc::new(Self {
+            source,
+            gate,
+            invocation: signal_with(None, SignalEquals::Never),
+            warning: signal(None),
+            feedback: signal(None),
+            show_safety: signal(false),
+            sending: signal(false),
+            editor_generation: signal(0),
+            registration: signal(None),
+            opened_once: Cell::new(false),
+            host: current_window(),
+            window: RefCell::default(),
+        })
+    }
+
+    pub(super) fn shortcut_available(&self) -> Option<bool> {
+        self.registration.get()
+    }
+
+    /// The owner of the settings effect is also the owner of the registration.
+    /// NSH releases the old registration as the configured shortcut changes.
+    pub(super) fn install(self: &Rc<Self>, shortcut: impl Fn() -> String + 'static) {
+        let blitz = self.clone();
+        effect(move || {
+            let keystroke = shortcut();
+            blitz.registration.set(None);
+            let open = blitz.clone();
+            let answer = register_global_shortcut(keystroke.trim(), move || {
+                if open.window.borrow().is_some() {
+                    open.focus_window();
+                    return;
+                }
+                open.open(capture());
+            });
+            let registered = blitz.registration;
+            spawn(async move {
+                let _ = registered.try_set(Some(answer.await));
+            });
+        });
+    }
+
+    pub(super) fn open_internal(self: &Rc<Self>) {
+        if self.window.borrow().is_some() && !self.sending.get_untracked() {
+            self.invocation.set(Some(Invocation::Internal));
+            self.warning.set(None);
+            self.feedback.set(self.shortcut_feedback());
+            self.show_safety.set(false);
+            self.focus_window();
+            return;
+        }
+        self.open(Invocation::Internal);
+    }
+
+    fn focus_window(&self) {
+        if let Some(window) = self.window.borrow().clone() {
+            window.focus();
+        }
+    }
+
+    fn open(self: &Rc<Self>, invocation: Invocation) {
+        if self.window.borrow().is_some() {
+            self.focus_window();
+            return;
+        }
+        if !self.opened_once.replace(true) {
+            self.gate.to_rich();
+        }
+        let internal = !invocation.external();
+        self.warning
+            .set(matches!(invocation, Invocation::Unavailable).then_some(TARGET_UNAVAILABLE));
+        self.feedback.set(if internal {
+            self.shortcut_feedback()
+        } else {
+            None
+        });
+        self.show_safety.set(false);
+        self.invocation.set(Some(invocation));
+
+        let mut attributes = crate::origami::VisualPreferences::window_attributes();
+        let mut title = TitleBarOptions::default();
+        title.style = TitleBarStyle::Hidden;
+        title.height = Some(px(38.0));
+        attributes.title_bar = Some(title);
+        attributes.min_size = Some(Some(size(px(360.0), px(260.0))));
+        attributes.close_on_press = Some(false);
+        attributes.close_on_escape = Some(false);
+        attributes.maximizable = Some(false);
+        attributes.minimizable = Some(false);
+
+        let content = self.clone();
+        let close = self.clone();
+        let ended = Rc::downgrade(self);
+        let mut window = window()
+            .id(WINDOW_ID)
+            .kind(WindowKind::Normal)
+            .title("闪写")
+            .attributes(attributes)
+            .default_size(size(px(560.0), px(420.0)))
+            .default_position(WindowPosition::Center)
+            .restore_bounds(true)
+            .on_close_press(move |_| close.close_draft())
+            .on_open_change(move |_| {
+                if let Some(ended) = ended.upgrade() {
+                    ended.closed();
+                }
+            })
+            .content(move || content.clone().view());
+        if let Some(display) = self.host.state().and_then(|state| state.display) {
+            window = window.display(display);
+        }
+        if internal {
+            window = window.parent(self.host.id());
+        }
+        let opened = open_window(window);
+        if opened.is_none() {
+            self.closed();
+        }
+        self.window.replace(opened);
+    }
+
+    fn close_draft(&self) {
+        if !self.sending.get_untracked() {
+            let window = self.window.borrow().clone();
+            if let Some(window) = window {
+                window.close();
+            }
+        }
+    }
+
+    fn shortcut_feedback(&self) -> Option<&'static str> {
+        (self.shortcut_available() == Some(false)).then_some(SHORTCUT_UNAVAILABLE)
+    }
+
+    fn closed(&self) {
+        self.window.take();
+        let _ = self.invocation.try_set(None);
+        let _ = self.sending.try_set(false);
+    }
+
+    fn toggle_mode(&self) {
+        self.set_mode(!self.gate.rich_mode.get_untracked());
+    }
+
+    fn set_mode(&self, rich: bool) {
+        if self.sending.get_untracked() {
+            return;
+        }
+        if rich {
+            self.gate.to_rich();
+        } else {
+            self.gate.to_source();
+        }
+    }
+
+    fn draft(&self) -> Result<String, String> {
+        self.source
+            .snapshot()
+            .map(|snapshot| snapshot.rope.to_string())
+    }
+
+    fn has_draft(&self) -> bool {
+        self.source.track();
+        self.source
+            .snapshot()
+            .is_ok_and(|snapshot| snapshot.rope.len_bytes() != 0)
+    }
+
+    fn clear(&self) {
+        if self.gate.busy() || self.sending.get_untracked() {
+            return;
+        }
+        let rich = self.gate.rich_mode.get_untracked();
+        if rich {
+            self.gate.to_source();
+            if self.gate.rich_mode.get_untracked() {
+                return;
+            }
+        }
+        let result = (|| {
+            let snapshot = self.source.snapshot()?;
+            if snapshot.rope.len_bytes() == 0 {
+                return Ok(());
+            }
+            self.source.edit_scoped(
+                snapshot.revision,
+                snapshot.view_epoch,
+                vec![(0..snapshot.rope.len_bytes(), String::new())],
+                ExternalSelections {
+                    ranges: vec![(0, 0)],
+                    primary: 0,
+                },
+                texzi_document::InputKind::Structural,
+            )?;
+            self.source.notify();
+            Ok::<_, String>(())
+        })();
+        if rich {
+            self.gate.to_rich();
+            self.editor_generation.update(|generation| *generation += 1);
+        }
+        if let Err(error) = result {
+            self.gate.status.set(error);
+        }
+    }
+
+    fn copy(&self) {
+        if self.gate.busy() || self.sending.get_untracked() {
+            return;
+        }
+        let Ok(text) = self.draft() else { return };
+        if text.is_empty() {
+            return;
+        }
+        let copy = nsh_core::element::set_clipboard(text);
+        let feedback = self.feedback;
+        spawn(async move {
+            let message = match copy.await {
+                ClipboardWrite::Written => "已复制草稿",
+                ClipboardWrite::Failed => "无法访问剪贴板，草稿仍在",
+                ClipboardWrite::Requested => "已请求复制草稿",
+            };
+            let _ = feedback.try_set(Some(message));
+        });
+    }
+
+    fn external(&self) -> bool {
+        self.invocation
+            .with(|mode| mode.as_ref().is_some_and(Invocation::external))
+    }
+
+    fn can_send(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.invocation
+                .with(|mode| matches!(mode, Some(Invocation::External(_))))
+                && self.warning.get().is_none()
+                && !self.sending.get()
+                && !self.gate.busy()
+                && self.has_draft()
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
+    fn send(self: &Rc<Self>) {
+        #[cfg(windows)]
+        {
+            if !self.can_send() {
+                return;
+            }
+            let Some(Invocation::External(target)) = self.invocation.get_untracked() else {
+                return;
+            };
+            let Ok(text) = self.draft() else { return };
+            let Some(origin) = windows::active_blitz() else {
+                self.warning.set(Some(TARGET_CHANGED));
+                return;
+            };
+            // Keep the window and source bytes in place until the target
+            // confirms the full insert. A failed or uncertain delivery can
+            // never turn into a second attempt against the same ticket.
+            self.sending.set(true);
+            let blitz = self.clone();
+            spawn(async move {
+                let destination = target.clone();
+                let result = blocking(move || destination.insert(origin, &text)).await;
+                blitz.sending.set(false);
+                match result {
+                    Ok(Ok(())) => {
+                        if target.restore_focus(origin) {
+                            blitz.close_draft();
+                        } else {
+                            blitz
+                                .warning
+                                .set(Some("草稿已回写。原窗口未接回焦点，可手动切回并关闭闪写。"));
+                        }
+                    }
+                    Ok(Err(windows::InsertError::NotDelivered)) => {
+                        blitz.warning.set(Some(TARGET_CHANGED))
+                    }
+                    Ok(Err(windows::InsertError::Unconfirmed)) | Err(_) => blitz.warning.set(Some(
+                        "无法确认目标是否接收了全部草稿。请先检查目标，草稿已保留。",
+                    )),
+                }
+            });
+        }
+    }
+
+    fn bind_shortcuts(self: &Rc<Self>) {
+        let options = KeyOptions {
+            when: When::Always,
+            over_focused: true,
+            ..Default::default()
+        };
+        let toggle = self.clone();
+        on_key_with("mod+e", options, move |_| toggle.toggle_mode());
+        let copy = self.clone();
+        on_key_with("mod+shift+c", options, move |_| copy.copy());
+        let send = self.clone();
+        let dismiss = self.clone();
+        // Keep the editor's own IME/Enter routing for an in-progress
+        // composition and keep normal Ctrl+Enter in the internal editor.
+        effect(move || {
+            if !send.gate.busy() && !send.sending.get() {
+                let dismiss = dismiss.clone();
+                on_key_with("escape", options, move |_| dismiss.close_draft());
+                if send.external() {
+                    let send = send.clone();
+                    on_key_with("ctrl+enter", options, move |_| send.send());
+                }
+            }
+        });
+    }
+
+    fn view(self: Rc<Self>) -> impl IntoElement {
+        self.bind_shortcuts();
+        let close = self.clone();
+        let copy = self.clone();
+        let send = self.clone();
+        let clear = self.clone();
+        let status = self.clone();
+        let editor_ui = self.clone();
+        let footer = self.clone();
+        let title = self.clone();
+        let blocked = self.clone();
+        let busy = self.clone();
+        let empty = self.clone();
+        let external = self.clone();
+        let actions = self.clone();
+        let generation = self.editor_generation;
+        let rich_mode = self.gate.rich_mode;
+        let safety = self.show_safety;
+        let safety_window = self.clone();
+        provide_context(self.source.buffer());
+
+        view()
+            .test_id("texzi.blitz")
+            .size_full()
+            .bg(move || color("paper"))
+            .child(
+                view()
+                    .window_drag(true)
+                    .h(px(38.0))
+                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .border_b(px(1.0))
+                    .border_color(move || color("seam"))
+                    .child(crate::origami_icons::duotone_glyph("blitz-bolt", 17.0))
+                    .child(text("闪写").text_color(move || color("ink-1")).app_class("font-semibold"))
+                    .child(view().min_w(px(0.0)).flex_1().child(dynamic(move || {
+                        let mode = title.invocation.get();
+                        let caption = mode.as_ref().map_or("", Invocation::caption).to_owned();
+                        let badge = text(caption.clone())
+                            .text_color(move || color("muted-readable"))
+                            .text_size(px(11.0))
+                            .number_of_lines(1)
+                            .text_overflow(EllipsizeMode::Tail);
+                        if mode.as_ref().is_some_and(Invocation::external) {
+                            button()
+                                .test_id("texzi.blitz.origin")
+                                .accessibility_label(caption)
+                                .accessibility_hint("查看安全回写说明")
+                                .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
+                                .on_press(move |_: &()| safety.update(|expanded| *expanded = !*expanded))
+                                .child(badge)
+                                .into_element()
+                        } else {
+                            badge.into_element()
+                        }
+                    })))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_shrink_0()
+                            .bg(move || color("surface-recessed"))
+                            .rounded(px(6.0))
+                            .child(mode_button(self.clone(), "富文本", true))
+                            .child(mode_button(self.clone(), "纯文本", false)),
+                    )
+                    .child(
+                        button()
+                            .test_id("texzi.blitz.close")
+                            .accessibility_label("关闭闪写")
+                            .w(px(27.0))
+                            .h(px(27.0))
+                            .items_center()
+                            .justify_center()
+                            .app_class("rounded hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
+                            .on_press(move |_: &()| close.close_draft())
+                            .child(text("×").text_size(px(17.0))),
+                    ),
+            )
+            .child(when(
+                move || safety_window.external() && safety.get(),
+                || text("回写只向起草前的输入框插入草稿，不会发送消息。无法确认原光标时，可复制草稿后手动粘贴。")
+                    .test_id("texzi.blitz.safety")
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_color(move || color("muted-readable"))
+                    .text_size(px(11.0))
+                    .flex_shrink_0(),
+            ))
+            .child(dynamic(move || {
+                let warning = blocked.warning.get().or_else(|| {
+                    (blocked.external() && blocked.gate.busy()).then_some(COMPOSING)
+                });
+                warning.map(|message| {
+                    text(message)
+                        .test_id("texzi.blitz.warning")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .text_size(px(11.0))
+                        .text_color(move || color("warning-fg"))
+                        .flex_shrink_0()
+                })
+            }))
+            .child(
+                view().flex_1().min_h(px(0.0)).min_w(px(0.0)).child(dynamic(move || {
+                    generation.get();
+                    if rich_mode.get() {
+                        rich_editor()
+                            .editor(editor_ui.gate.session())
+                            .classes(crate::app::rich_classes_with_inset(14.5, "px-4 pt-4 pb-4", false))
+                            .placeholder("写下想法…")
+                            .application_shortcuts(vec!["mod+e".into(), "mod+shift+c".into()])
+                            .auto_focus(true)
+                            .editable({
+                                let sending = editor_ui.sending;
+                                move || !sending.get()
+                            })
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .into_element()
+                    } else {
+                        editor_ui.gate.source_mounted();
+                        let sending = editor_ui.sending;
+                        editor()
+                            .language(Some(SharedString::from("markdown")))
+                            .font_size(px(14.5))
+                            .line_height(px(24.0))
+                            .line_numbers(false)
+                            .auto_focus(true)
+                            .read_only(move || sending.get())
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .into_element()
+                    }
+                })),
+            )
+            .child(
+                view()
+                    .test_id("texzi.blitz.actions")
+                    .h(px(40.0))
+                    .px(px(10.0))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .border_t(px(1.0))
+                    .border_color(move || color("seam"))
+                    .child(
+                        text(move || {
+                            let error = status.gate.status.get();
+                            if !error.is_empty() {
+                                error
+                            } else if let Some(feedback) = status.feedback.get() {
+                                feedback.to_owned()
+                            } else if footer.external() {
+                                "Ctrl+Shift+C 复制 · Ctrl+Enter 回写".into()
+                            } else {
+                                "Ctrl+Shift+C 复制 · Esc 关闭".into()
+                            }
+                        })
+                        .text_color(move || color("muted-readable"))
+                        .text_size(px(11.0))
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_overflow(EllipsizeMode::Tail)
+                        .flex_1(),
+                    )
+                    .child(when(move || !external.external(), move || {
+                        let clear = clear.clone();
+                        let enabled = clear.clone();
+                        action_button("texzi.blitz.clear", "清空", move || !enabled.has_draft() || enabled.gate.busy(), false, move || clear.clear())
+                    }))
+                    .child(action_button(
+                        "texzi.blitz.copy",
+                        "复制",
+                        move || !empty.has_draft() || empty.gate.busy() || empty.sending.get(),
+                        !self.external(),
+                        move || copy.copy(),
+                    ))
+                    .child(when(move || actions.external(), move || {
+                        let send = send.clone();
+                        let availability = send.clone();
+                        let running = busy.sending;
+                        action_button("texzi.blitz.send", "回写", move || running.get() || !availability.can_send(), true, move || send.send())
+                    })),
+            )
+    }
+}
+
+fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoElement {
+    let active = blitz.gate.rich_mode;
+    button()
+        .test_id(if rich { "texzi.blitz.rich" } else { "texzi.blitz.source" })
+        .accessibility_label(label)
+        .h(px(26.0))
+        .px(px(6.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .selected(move || active.get() == rich)
+        .app_class("selected:bg-(--paper) hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
+        .on_press(move |_: &()| blitz.set_mode(rich))
+        .child(text(label).text_size(px(11.0)))
+}
+
+fn capture() -> Invocation {
+    #[cfg(windows)]
+    if let Some(target) = windows::Target::capture() {
+        return Invocation::External(target);
+    }
+    Invocation::Unavailable
+}
+
+fn action_button(
+    id: &'static str,
+    label: &'static str,
+    disabled: impl Fn() -> bool + 'static,
+    primary: bool,
+    action: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(id)
+        .accessibility_label(label)
+        .h(px(26.0))
+        .px(px(12.0))
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .app_class(if primary {
+            "bg-(--iris) hover:opacity-90 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)"
+        } else {
+            "hover:bg-(--pill-hover) disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-(--iris)"
+        })
+        .disabled(disabled)
+        .on_press(move |_: &()| action())
+        .child(text(label).text_size(px(12.0)).text_color(move || {
+            color(if primary { "on-primary" } else { "ink-1" })
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId,
+        desktop::DesktopCommand,
+        element::{Environment, Root},
+        platform::Os,
+    };
+
+    #[component]
+    fn BlitzHost() -> impl IntoElement {
+        let blitz = Blitz::new();
+        button()
+            .accessibility_label("打开测试闪写")
+            .on_press(move |_: &()| blitz.open_internal())
+    }
+
+    #[test]
+    fn internal_blitz_opens_one_native_window_and_closes_via_its_button() {
+        let dimensions = size(px(800.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, dimensions);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: dimensions,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<BlitzHost>());
+        let initial = core.commit().expect("host mounts");
+        let launcher = initial
+            .items
+            .iter()
+            .find_map(|item| label(item, "打开测试闪写"))
+            .unwrap();
+        assert!(core.component_event(launcher, EventKind::Press, &EventPayload::None));
+
+        let opened = core.commit().expect("new Blitz window mounts");
+        let windows = opened
+            .items
+            .iter()
+            .filter_map(|item| {
+                let MountItem::Command {
+                    id,
+                    command: Command::Desktop(command),
+                } = item
+                else {
+                    return None;
+                };
+                let DesktopCommand::OpenWindow(opened) = &**command else {
+                    return None;
+                };
+                assert_eq!(opened.options.id, WINDOW_ID);
+                assert_eq!(
+                    opened.options.default_size,
+                    Some(size(px(560.0), px(420.0)))
+                );
+                assert_eq!(
+                    opened.options.attributes.min_size,
+                    Some(Some(size(px(360.0), px(260.0)))),
+                );
+                Some(*id)
+            })
+            .collect::<Vec<_>>();
+        let [new_window] = windows.as_slice() else {
+            panic!("expected one independent window")
+        };
+        let new_window = *new_window;
+        assert!(
+            !opened
+                .items
+                .iter()
+                .any(|item| label(item, "回写").is_some())
+        );
+        let close = opened
+            .items
+            .iter()
+            .find_map(|item| label(item, "关闭闪写"))
+            .unwrap();
+        assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
+        let closed = core.commit().expect("window closes");
+        assert!(closed.items.iter().any(|item| {
+            matches!(item, MountItem::Remove { id } | MountItem::Delete { id } if *id == new_window)
+        }));
+    }
+
+    fn label(item: &MountItem, wanted: &str) -> Option<NodeId> {
+        match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.label.as_deref() == Some(wanted) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn closing_blitz_keeps_the_isolated_source_and_clear_undo_restores_it() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let workbench = NativeView::fixture("workbench stays here");
+        let blitz = Blitz::new();
+        let draft = "# 新标题\n\n- [ ] 草稿😀 &amp;\n";
+        let snapshot = blitz.source.snapshot().unwrap();
+        blitz
+            .source
+            .edit_scoped(
+                snapshot.revision,
+                snapshot.view_epoch,
+                vec![(0..0, draft.into())],
+                ExternalSelections {
+                    ranges: vec![(0, 0)],
+                    primary: 0,
+                },
+                texzi_document::InputKind::Structural,
+            )
+            .unwrap();
+
+        blitz.invocation.set(Some(Invocation::Unavailable));
+        blitz.closed();
+        assert_eq!(blitz.draft().unwrap(), draft);
+        assert_eq!(
+            workbench.snapshot().unwrap().rope.to_string(),
+            "workbench stays here"
+        );
+
+        blitz.toggle_mode();
+        assert!(blitz.gate.rich_mode.get(), "{}", blitz.gate.status.get());
+        assert_eq!(blitz.draft().unwrap(), draft);
+        blitz.source.set_composing(true);
+        blitz.clear();
+        assert_eq!(
+            blitz.draft().unwrap(),
+            draft,
+            "IME must retain committed source"
+        );
+        blitz.source.set_composing(false);
+        blitz.clear();
+        assert_eq!(blitz.draft().unwrap(), "");
+        blitz.gate.shell_history(true).unwrap();
+        assert_eq!(blitz.draft().unwrap(), draft);
+        assert_eq!(
+            workbench.snapshot().unwrap().rope.to_string(),
+            "workbench stays here"
+        );
+    }
+}

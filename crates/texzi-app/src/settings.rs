@@ -34,6 +34,8 @@ pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
 pub const MINIMAP: &str = "editor.minimap";
 pub const RESTORE: &str = "session.restoreOnStartup";
+pub const BLITZ_SHORTCUT: &str = "blitz.globalShortcut";
+pub const UPDATE_CHECK_ON_STARTUP: &str = "updates.checkOnStartup";
 pub const HUGE_FILE_THRESHOLD: &str = "performance.hugeFileThresholdMiB";
 pub const PAGED_PREVIEW_LINES: &str = "performance.pagedPreviewLines";
 
@@ -59,11 +61,41 @@ pub const ENABLED: &[&str] = &[
     AUTO_SAVE,
     MINIMAP,
     RESTORE,
+    BLITZ_SHORTCUT,
+    UPDATE_CHECK_ON_STARTUP,
     HUGE_FILE_THRESHOLD,
     PAGED_PREVIEW_LINES,
 ];
 
 pub fn definition(id: &str) -> &'static Value {
+    static DESKTOP_FEATURES: OnceLock<Value> = OnceLock::new();
+    if matches!(id, BLITZ_SHORTCUT | UPDATE_CHECK_ON_STARTUP) {
+        let definitions = DESKTOP_FEATURES.get_or_init(|| {
+            json!({
+                BLITZ_SHORTCUT: {
+                    "id": BLITZ_SHORTCUT,
+                    "category": "快捷键",
+                    "name": "闪写全局快捷键",
+                    "description": "使用 Win、Ctrl、Alt 或 Shift 加一个键呼出闪写，例如 Win+B。",
+                    "type": "string",
+                    "default": "Win+B",
+                    "apply": "立即生效",
+                    "scope": ["user"]
+                },
+                UPDATE_CHECK_ON_STARTUP: {
+                    "id": UPDATE_CHECK_ON_STARTUP,
+                    "category": "关于与更新",
+                    "name": "启动时检查更新",
+                    "description": "发现新版本时提醒，下载由你发起。",
+                    "type": "boolean",
+                    "default": true,
+                    "apply": "下次启动",
+                    "scope": ["user"]
+                },
+            })
+        });
+        return &definitions[id];
+    }
     if id == PALETTE {
         static PALETTE_DEFINITION: OnceLock<Value> = OnceLock::new();
         return PALETTE_DEFINITION.get_or_init(|| {
@@ -109,6 +141,14 @@ pub fn folder_supported(id: &str) -> bool {
 }
 
 fn validate(id: &str, value: &Value) -> bool {
+    if id == BLITZ_SHORTCUT {
+        return value.as_str().is_some_and(|shortcut| {
+            let shortcut = shortcut.trim();
+            shortcut.contains('+')
+                && nsh_core::keymap::Keystroke::parse(shortcut, nsh_core::platform::Os::Windows)
+                    .is_ok()
+        });
+    }
     let spec = definition(id);
     match spec["type"].as_str() {
         Some("integer") => value.as_i64().is_some_and(|n| {
@@ -278,6 +318,31 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_quiet_layout_falls_back_without_changing_existing_settings() {
+        let legacy = json!({
+            "version": 1,
+            "user": {(WORKBENCH_LAYOUT): "quiet", (SPLIT_DIRECTION): "down"},
+            "folders": {}
+        });
+        assert_eq!(
+            effective(&legacy, WORKBENCH_LAYOUT, None),
+            (json!("modern"), "默认")
+        );
+        assert_eq!(
+            effective(&legacy, SPLIT_DIRECTION, None),
+            (json!("down"), "用户")
+        );
+        assert_eq!(legacy["user"][WORKBENCH_LAYOUT], "quiet");
+        for mode in ["modern", "bookshelf"] {
+            let known = json!({"user": {(WORKBENCH_LAYOUT): mode}});
+            assert_eq!(
+                effective(&known, WORKBENCH_LAYOUT, None),
+                (json!(mode), "用户")
+            );
+        }
+    }
 
     #[test]
     fn editor_accessory_keeps_explicit_sides_and_upgrades_legacy_minimap_settings() {

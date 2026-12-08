@@ -18,26 +18,25 @@ const TOOLS: [Tool; 4] = [
     Tool {
         id: "texzi.markdown.bold",
         label: "粗体",
-        glyph: "M7 5h6a3.5 3.5 0 0 1 0 7H7m0 0h7a3.5 3.5 0 0 1 0 7H7V5",
+        glyph: "bold",
     },
     Tool {
         id: "texzi.markdown.italic",
         label: "斜体",
-        glyph: "M11 5h8M5 19h8M15 5l-6 14",
+        glyph: "italic",
     },
     Tool {
         id: "texzi.markdown.strikethrough",
         label: "删除线",
-        glyph: "M17 7a6 6 0 0 0-5-2C7 5 6 9 10 11m4 2c5 1 4 6-2 6a6 6 0 0 1-5-2M4 12h16",
+        glyph: "strikethrough",
     },
     Tool {
         id: "texzi.markdown.inlineCode",
         label: "行内代码",
-        glyph: "M8 7l-5 5 5 5m8-10 5 5-5 5M14 4l-4 16",
+        glyph: "inline-code",
     },
 ];
-const LINK_GLYPH: &str =
-    "M10 13a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-6-6l-1 1m2 5a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 6 6l1-1";
+const LINK_GLYPH: &str = "link";
 const LINK_COMMAND: &str = "texzi.markdown.insertLink";
 
 pub(super) fn toolbar(

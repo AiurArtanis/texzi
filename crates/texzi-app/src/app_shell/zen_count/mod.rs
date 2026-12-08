@@ -102,7 +102,6 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
     let results = jobs.clone();
     let mode_shell = shell.clone();
     let format_shell = shell.clone();
-    let exit_shell = shell.clone();
     effect(move || {
         if let Some((target, generation)) = pending.get() {
             let results = results.clone();
@@ -187,18 +186,5 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
                         mode_button(mode_shell.clone(), doc, mode_shell.second_active.get(), None).into_element()
                     })
                 }))
-                .child(
-                    center_action(nsh_base::button())
-                        .h(px(28.0))
-                        .px(px(8.0))
-                        .flex_shrink_0()
-                        .rounded(px(8.0))
-                        .text_size(px(font_size("meta")))
-                        .text_color(|| color("muted-readable"))
-                        .app_class(CONTROL_STATES)
-                        .accessibility_label("退出 Zen")
-                        .child(text("退出 Zen"))
-                        .on_press(move |_: &()| exit_shell.run("texzi.view.exitZen")),
-                )
         )
 }

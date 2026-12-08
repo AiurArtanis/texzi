@@ -31,6 +31,7 @@ const CATEGORIES: &[&str] = &[
     "Markdown",
     "窗口与标签",
     "快捷键",
+    "关于与更新",
 ];
 const COMMON: &[&str] = &[
     settings::THEME,
@@ -214,8 +215,6 @@ fn segment_panel() -> View {
         .gap(px(2.0))
         .p(px(3.0))
         .rounded(px(9.0))
-        .border(border_width)
-        .border_color(quiet_control_edge)
         .bg(recessed_surface)
 }
 
@@ -226,10 +225,10 @@ fn choice_control(selected: impl Fn() -> bool + Clone + 'static) -> nsh_base::Bu
     center_action(nsh_base::button())
         .h(px(25.0))
         .px(px(11.0))
-        .app_class(CONTROL_STATES)
+        .app_class(
+            "hover:bg-(--pill-hover) disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        )
         .rounded(px(6.5))
-        .border(border_width)
-        .border_color(quiet_control_edge)
         .style_when(
             move || shadow() && border_width().0 <= 1.0,
             |style| {
@@ -241,13 +240,7 @@ fn choice_control(selected: impl Fn() -> bool + Clone + 'static) -> nsh_base::Bu
                 }])
             },
         )
-        .bg(move || {
-            color(if fill() {
-                "tab-active-bg"
-            } else {
-                "control-face"
-            })
-        })
+        .style_when(fill, |style| style.bg(|| color("tab-active-bg")))
         .text_color(move || color(if ink() { "selected-text" } else { "ink-2" }))
         .selected(selected)
 }
@@ -916,12 +909,9 @@ fn row(
         .w_full()
         .px(move || px(if narrow.get() { 12.0 } else { 18.0 }))
         .py(move || px(if narrow.get() { 14.0 } else { 20.0 }))
-        .border(border_width)
-        .border_color(quiet_control_edge)
-        .border_b_color(quiet_divider_color)
-        .style_when(|| border_width().0 > 1.0, |style| {
-            style.rounded(px(CARD_RADIUS)).bg(recessed_surface)
-        })
+        .border(px(1.0))
+        .border_color(quiet_divider_color)
+        .rounded(px(CARD_RADIUS))
         .flex_row()
         .gap(move || px(if narrow.get() { 10.0 } else { 24.0 }))
         .items_start()
@@ -1034,6 +1024,7 @@ pub(super) fn content(
     state: Rc<SettingsView>,
     root: Signal<Option<PathBuf>>,
     narrow: Signal<bool>,
+    shell: Option<Rc<super::Shell>>,
 ) -> impl IntoElement {
     let query = state.query;
     let target = state.target;
@@ -1097,8 +1088,6 @@ pub(super) fn content(
                             .px(px(10.0))
                             .rounded(px(9.0))
                             .bg(recessed_surface)
-                            .border(border_width)
-                            .border_color(quiet_control_edge)
                             .style_when(move || narrow.get(), |style| style.w_full())
                             .focus_within(input_focus)
                             .child(shell_glyph(SEARCH_ICON, 14.0))
@@ -1181,7 +1170,27 @@ pub(super) fn content(
             .child(page.flex_1().min_h(px(0.0)).child(dynamic(move || {
                 let term = term.get();
                 let results = results.get();
-                if results.len() == 0 && !show_explorer.get() {
+                let category = section.get();
+                let writing = shell.is_some()
+                    && if term.is_empty() {
+                        category == "窗口与标签"
+                    } else {
+                        ["写作模式", "打字机模式", "聚光灯模式", "禅模式"]
+                            .iter()
+                            .any(|label| label.contains(&term))
+                    };
+                let updates = shell.is_some()
+                    && if term.is_empty() {
+                        category == "关于与更新"
+                    } else {
+                        "关于与更新".contains(&term) || "检查更新".contains(&term)
+                    };
+                let blitz = matches!(results, SettingsRows::Bindings(_))
+                    && (term.is_empty()
+                        || ["闪写全局快捷键", settings::BLITZ_SHORTCUT, "win+b"]
+                            .iter()
+                            .any(|label| label.to_lowercase().contains(&term)));
+                if results.len() == 0 && !show_explorer.get() && !writing && !updates && !blitz {
                     return if term.is_empty() {
                         text("此分类暂未接入可调设置")
                             .text_color(secondary_foreground)
@@ -1192,6 +1201,26 @@ pub(super) fn content(
                 }
                 if let SettingsRows::Bindings(indices) = results {
                     let mut items = view().gap(px(6.0));
+                    if blitz {
+                        items = items.child(row(
+                            settings.clone(),
+                            settings::BLITZ_SHORTCUT,
+                            rows.clone(),
+                            root,
+                            narrow,
+                            !term.is_empty(),
+                        ));
+                        if let Some(shell) = &shell {
+                            let blitz = shell.blitz.clone();
+                            items = items.child(when(
+                                move || blitz.shortcut_available() == Some(false),
+                                || {
+                                    text("系统未注册此快捷键，请更改组合。")
+                                        .text_color(|| color("warning-fg"))
+                                },
+                            ));
+                        }
+                    }
                     for index in indices {
                         let binding = &rows.bindings[index];
                         items = items.child(
@@ -1233,6 +1262,14 @@ pub(super) fn content(
                         narrow,
                         !term.is_empty(),
                     ));
+                }
+                if let Some(shell) = &shell {
+                    if writing {
+                        list = list.child(super::writing_modes::settings_card(shell.clone()));
+                    }
+                    if updates {
+                        list = list.child(super::updates::card(shell.clone()));
+                    }
                 }
                 list.child(
                     show_explorer
@@ -1358,7 +1395,7 @@ mod tests {
                     .min_w(px(0.0))
                     .flex_1()
                     .px(px(metric("splitGap") + 1.5))
-                    .child(content(settings, state, root, signal(props.narrow))),
+                    .child(content(settings, state, root, signal(props.narrow), None)),
             )
     }
 
@@ -1731,7 +1768,7 @@ mod tests {
         let settings = Rc::new(settings::Settings::new());
         let view = Rc::new(SettingsView::new());
         view.locate(settings::DEFAULT_ENCODING);
-        content(settings, view, signal(None), signal(props.narrow))
+        content(settings, view, signal(None), signal(props.narrow), None)
     }
 
     #[test]

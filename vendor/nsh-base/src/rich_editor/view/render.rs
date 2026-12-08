@@ -870,6 +870,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             };
             props.classes.with(|c| {
                 let mut list = parts::node_classes(c, &it.node);
+                it.context.extend_classes(c, &mut list);
                 list.extend(decorations);
                 if selected && let Some(s) = c.part(Part::SelectedNode) {
                     list.push(s.to_string());

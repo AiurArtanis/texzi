@@ -392,14 +392,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .gap(px(8.0))
                         .rounded(px(12.0));
                     if spotlight {
-                        s.border(|| {
-                            if tokens().number("workbench-high-contrast") == Some(1.0) {
-                                border_width()
-                            } else {
-                                px(0.0)
-                            }
-                        })
-                        .border_color(move || {
+                        // Reserve equal space at both edges so focus never
+                        // moves the query or changes the list viewport.
+                        s.border_t(px(2.0)).pb(px(2.0)).border_t_color(move || {
                             if query_focused.get() {
                                 color("ring")
                             } else {

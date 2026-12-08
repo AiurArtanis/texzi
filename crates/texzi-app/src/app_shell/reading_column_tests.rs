@@ -42,7 +42,21 @@ fn StickyToolbarFixture() -> impl IntoElement {
     render_shell(shell)
 }
 
-fn inspect<T: 'static>(
+const RHYTHM_SOURCE: &str = "# Rhythm first\n\n## Rhythm child\n\nRhythm body\n\n## Rhythm standalone\n\n- Rhythm item one\n- Rhythm item two\n\n### Rhythm three\n\n#### Rhythm four\n\n##### Rhythm five\n\n###### Rhythm six\n";
+
+#[component]
+fn VerticalRhythmFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture(RHYTHM_SOURCE),
+        Some("vertical-rhythm.md".into()),
+        Some(true),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+pub(super) fn inspect<T: 'static>(
     core: &mut Core<ApproxTextEngine>,
     revise_or_read: impl FnOnce() -> T + 'static,
 ) -> T {
@@ -59,7 +73,7 @@ fn inspect<T: 'static>(
     value.take().expect("the mounted editor callback completed")
 }
 
-fn settle_layout(core: &mut Core<ApproxTextEngine>, mut observe: impl FnMut(MountItem)) {
+pub(super) fn settle_layout(core: &mut Core<ApproxTextEngine>, mut observe: impl FnMut(MountItem)) {
     for _ in 0..12 {
         core.run_component_tasks();
         core.run_frame(Instant::now());
@@ -308,6 +322,64 @@ fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_care
         assert!(caret.is_some_and(|top| (top - 4.0).abs() <= 1.0));
         assert!(requested < restored);
     }
+}
+
+#[test]
+fn rich_vertical_rhythm_uses_the_first_and_adjacent_blocks_without_changing_source() {
+    MOUNTED.with(|fixture| fixture.take());
+    let size = Size::new(px(960.0), px(720.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<VerticalRhythmFixture>(|| ()));
+    let mut toolbar = None;
+    let mut markers = HashMap::new();
+    settle_layout(&mut core, |item| match item {
+        MountItem::ViewProps { id, props }
+            if props.test_id.as_deref() == Some("texzi.rich.sticky-toolbar") =>
+        {
+            toolbar = Some(id);
+        }
+        MountItem::Text { id, text, .. } if text.text.starts_with("Rhythm ") => {
+            markers.insert(text.text.to_string(), id);
+        }
+        _ => {}
+    });
+    let toolbar = core.measure(toolbar.unwrap()).unwrap();
+    let at = |marker: &str| core.measure(markers[marker]).unwrap();
+    let gap = |above: &str, below: &str| {
+        let above = at(above);
+        at(below).page.y.0 - (above.page.y.0 + above.frame.size.height.0)
+    };
+    let top = at("Rhythm first").page.y.0 - toolbar.page.y.0 - toolbar.frame.size.height.0;
+    assert!((top - 16.0).abs() <= 1.0, "heading inset {top}");
+    let heading_gaps = [
+        gap("Rhythm first", "Rhythm child"),
+        gap("Rhythm body", "Rhythm standalone"),
+    ];
+    assert!(heading_gaps[0] + 5.0 < heading_gaps[1], "{heading_gaps:?}");
+    let item_gap = gap("Rhythm item one", "Rhythm item two");
+    assert!(
+        (item_gap - 3.0).abs() <= 1.0,
+        "list item separation {item_gap}"
+    );
+    let smaller = ["Rhythm three", "Rhythm four", "Rhythm five", "Rhythm six"]
+        .map(|marker| at(marker).frame.size.height.0);
+    assert!(
+        smaller.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{smaller:?}"
+    );
+    let (_, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+    let snapshot = inspect(&mut core, move || doc.source.snapshot().unwrap());
+    assert_eq!(snapshot.rope.to_string(), RHYTHM_SOURCE);
 }
 
 #[test]
