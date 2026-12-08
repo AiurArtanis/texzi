@@ -609,13 +609,21 @@ fn release_notes(notes: String) -> impl IntoElement {
         )
 }
 
-fn action(label: &'static str, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+fn action(
+    label: &'static str,
+    glyph: Option<&'static str>,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
     nsh_base::button()
         .h(px(32.0))
         .px(px(10.0))
         .rounded(px(7.0))
         .app_class(CONTROL_STATES)
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
         .accessibility_label(label)
+        .child(glyph.map(|icon| crate::origami_icons::glyph(icon, 14.0)))
         .child(text(label))
         .on_press(move |_: &()| press())
 }
@@ -684,15 +692,34 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
         .child(dynamic(move || {
             let model = controller.clone();
             let check_shell = shell.clone();
-            let check = action("检查更新", move || model.check(&check_shell, false));
+            let check = action("检查更新", Some("update-download"), move || {
+                model.check(&check_shell, false)
+            });
             match controller.state.get() {
                 State::Idle => check.into_element(),
                 State::Checking => {
                     let cancel = controller.clone();
                     view()
                         .gap(px(8.0))
-                        .child(text("正在检查更新…"))
-                        .child(action("取消", move || cancel.cancel()))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    view()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .accessible(false)
+                                        .bg(|| color("iris"))
+                                        .style_when(
+                                            || !nsh_core::element::reduce_motion(),
+                                            |style| style.animate_pulse(),
+                                        ),
+                                )
+                                .child(text("正在检查更新…")),
+                        )
+                        .child(action("取消", None, move || cancel.cancel()))
                         .into_element()
                 }
                 State::Current => view()
@@ -739,16 +766,17 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                         Distribution::Portable => "前往下载压缩包",
                                         Distribution::Installed => "立即下载更新",
                                     },
+                                    Some("update-download"),
                                     move || match distribution {
                                         Distribution::Portable => open_release(url.clone()),
                                         Distribution::Installed => download_model
                                             .download(&download_shell, install_offer.clone()),
                                     },
                                 ))
-                                .child(action("跳过此版本", move || {
+                                .child(action("跳过此版本", None, move || {
                                     skip.dismiss(&skip_shell, &skip_version, true)
                                 }))
-                                .child(action("稍后提醒", move || {
+                                .child(action("稍后提醒", None, move || {
                                     later.dismiss(&later_shell, &later_version, false)
                                 })),
                         )
@@ -760,7 +788,7 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                         .gap(px(8.0))
                         .child(text(format!("正在下载 v{}", offer.version)))
                         .child(progress(received, offer.bytes))
-                        .child(action("取消", move || cancel.cancel()))
+                        .child(action("取消", None, move || cancel.cancel()))
                         .into_element()
                 }
                 State::Ready(update) => {
@@ -773,11 +801,15 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                             text(format!("v{} 已就绪 · 待重启更新", update.offer.version))
                                 .text_color(|| color("success-fg")),
                         )
-                        .child(action("重启更新…", move || {
-                            ready.confirm(&restart, update.clone())
-                        }))
+                        .child(action(
+                            "重启更新…",
+                            Some("update-restart"),
+                            move || ready.confirm(&restart, update.clone()),
+                        ))
                         .child(controller.on_exit.with(Option::is_some).then(|| {
-                            action("取消退出时更新", move || queued.on_exit.set(None))
+                            action("取消退出时更新", None, move || {
+                                queued.on_exit.set(None)
+                            })
                         }))
                         .into_element()
                 }
@@ -794,8 +826,10 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                 .flex_row()
                                 .flex_wrap()
                                 .gap(px(6.0))
-                                .child(action("重试", move || model.check(&retry_shell, false)))
-                                .child(action("手动下载", || {
+                                .child(action("重试", None, move || {
+                                    model.check(&retry_shell, false)
+                                }))
+                                .child(action("手动下载", Some("update-download"), || {
                                     open_release(RELEASE_PAGE.into())
                                 })),
                         )
