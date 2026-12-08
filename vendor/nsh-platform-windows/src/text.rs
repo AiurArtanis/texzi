@@ -2549,6 +2549,20 @@ thread_local! {
     static RESOURCES: RefCell<Option<Rc<Resources>>> = const { RefCell::new(None) };
 }
 
+// The app owns these caches for the lifetime of its UI thread. A Rust test
+// thread has no message loop and must release GPU resources before Windows
+// begins thread-local destruction under its loader lock.
+#[cfg(test)]
+struct TestDevice;
+
+#[cfg(test)]
+impl Drop for TestDevice {
+    fn drop(&mut self) {
+        RESOURCES.with_borrow_mut(Option::take);
+        crate::gfx::lost();
+    }
+}
+
 fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
     let generation = crate::gfx::generation();
     if let Some(r) = RESOURCES.with_borrow(|r| r.clone())
@@ -4727,6 +4741,7 @@ mod tests {
 
     #[test]
     fn baseline_snap_aligns_device_rows_across_fractional_offsets() {
+        let _device_lifetime = TestDevice;
         let Ok(gfx) = crate::gfx::get() else {
             return;
         };
@@ -4910,6 +4925,18 @@ mod tests {
             let ink = a.chunks_exact(4).filter(|p| p[0] < 192).count();
             assert!(ink > 50, "offscreen surface must contain painted glyphs");
             eprintln!("MIXED_REDRAW dpi_scale={scale} ink_pixels={ink}");
+            if let Some(dir) = std::env::var_os("TEXZI_TEST_TEXT_RASTER_DIR") {
+                let image = image::RgbaImage::from_fn(w_px, h_px, |x, y| {
+                    let i = ((y * w_px + x) * 4) as usize;
+                    image::Rgba([a[i + 2], a[i + 1], a[i], 255])
+                });
+                image
+                    .save(
+                        std::path::Path::new(&dir)
+                            .join(format!("mixed-{}.png", (scale * 100.0) as u32)),
+                    )
+                    .unwrap();
+            }
             assert_eq!(a, b, "scale={scale} +0.2px should snap identically");
             assert_eq!(a, c, "scale={scale} -0.2px should snap identically");
         }
