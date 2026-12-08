@@ -4,12 +4,15 @@ import { createRichEditor, Editor, type EditorRef, RichEditor, StarterKit, comma
 import { patchedSource } from "./preserve";
 
 type FileState = { text: string; name: string; writable: boolean; message: string };
+type PendingWrite = { key: string; name: string; originalDone: boolean; draftDone: boolean };
 const richSession = (content: string) => createRichEditor({ extensions: [StarterKit], content, format: "markdown" });
 
 function App() {
   const name = signal("尚未打开文档"), hasFile = signal(false), writable = signal(false);
   const rich = signal(true), dirty = signal(false), busy = signal(false), status = signal("");
   const source = signal("");
+  const pending = signal<PendingWrite | null>(null);
+  const incomplete = signal(false);
   const imeShown = signal(false);
   let baseSource = "", baseMarkdown = "", savedSource = "";
   const active = signal(richSession(""));
@@ -18,7 +21,27 @@ function App() {
   let plain: EditorRef | undefined;
   let detach: (() => void) | undefined;
   host.on("writeLost", () => writable.set(false));
+  host.on("writeIncomplete", () => { incomplete.set(true); writable.set(false); });
   host.on("imeVisible", (visible) => imeShown.set(visible === true));
+  let pendingRequest = 0;
+  async function refreshPending() {
+    const request = ++pendingRequest;
+    try {
+      const entry = await host.call<PendingWrite | null>("pendingWrite", {});
+      if (request === pendingRequest) pending.set(entry);
+    } catch (e) { if (request === pendingRequest) status.set(String(e)); }
+  }
+  void refreshPending();
+  async function exportPending(draft: boolean) {
+    const entry = pending();
+    if (!entry || busy()) return;
+    busy.set(true);
+    try {
+      const message = await host.call<string | null>(draft ? "exportDraft" : "exportOriginal", { key: entry.key }, { timeout: 0 });
+      if (message) status.set(message);
+    } catch (e) { status.set(String(e)); }
+    finally { await refreshPending(); busy.set(false); }
+  }
   const mark = (v: boolean) => {
     if (v !== dirty()) { dirty.set(v); host.post("dirty", v); }
   };
@@ -49,7 +72,7 @@ function App() {
       const file = await host.call<FileState | null>(action, { dirty: dirty() }, { timeout: 0 });
       if (!file) return;
       savedSource = file.text; source.set(file.text); mountRich(file.text); hasFile.set(true);
-      name.set(file.name); writable.set(file.writable); mark(false); status.set(file.message);
+      name.set(file.name); writable.set(file.writable); incomplete.set(false); mark(false); status.set(file.message);
     } catch (e) { status.set(String(e)); }
     finally { busy.set(false); }
   }
@@ -69,13 +92,13 @@ function App() {
       const raw = current();
       const result = await host.call<FileState | null>(copy || !writable() ? "saveAs" : "save", { text: raw }, { timeout: 0 });
       if (!result) return;
-      name.set(result.name); writable.set(result.writable); status.set(result.message);
+      name.set(result.name); writable.set(result.writable); incomplete.set(false); status.set(result.message);
       savedSource = raw;
       // Input can arrive while a provider is writing. Acknowledge only the captured text.
       if (rich() && current() === raw) { baseSource = raw; baseMarkdown = active().getMarkdown(); }
       mark(current() !== savedSource);
     } catch (e) { status.set(String(e)); }
-    finally { busy.set(false); }
+    finally { await refreshPending(); busy.set(false); }
   }
   async function tool(id: string) {
     if (!hasFile() || busy()) return;
@@ -109,8 +132,15 @@ function App() {
       {button(writable() ? "保存原件" : "另存为新文件", () => save(false), hasFile())}
       {hasFile() && writable() ? button("另存为副本", () => save(true)) : null}
     </View>
-    <Text style={{ color: "#40474d" }}>{name()}{dirty() ? " · 未保存" : ""}{hasFile() ? writable() ? " · 原件直写" : " · 副本模式（不改动原件）" : ""}</Text>
+    <Text style={{ color: "#40474d" }}>{name()}{dirty() ? " · 未保存" : ""}{incomplete() ? " · 原件写入待核实" : hasFile() ? writable() ? " · 原件直写" : " · 副本模式（不改动原件）" : ""}</Text>
     <Text style={{ color: "#504c41" }}>{status()}</Text>
+    {pending() && <View>
+      <Text>待处理写入保全 · {pending()!.name} · 原件保存未确认</Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+        {button(pending()!.originalDone ? "写入前原件已导出" : "另存写入前原件", () => exportPending(false), !pending()!.originalDone)}
+        {button(pending()!.draftDone ? "编辑草稿已导出" : "另存编辑草稿", () => exportPending(true), !pending()!.draftDone)}
+      </View>
+    </View>}
     {hasFile() ? <Each of={[surface()]}>
       {(generation) => generation() > 0 ?
         <RichEditor editor={active()} accessibilityLabel="富文本正文" classes={{content:"py-2"}} style={{ flex: 1 }} /> :
