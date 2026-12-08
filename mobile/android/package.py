@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import zipfile
 
@@ -22,6 +23,19 @@ def run(*argv):
 def sha(path):
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+def verify_library(data, machine, name):
+    if data[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<H", data, 18)[0] != machine:
+        raise ValueError(f"Wrong 64-bit ELF architecture in {name}")
+    offset = struct.unpack_from("<Q", data, 32)[0]
+    stride, count = struct.unpack_from("<HH", data, 54)
+    loads = []
+    for index in range(count):
+        kind, _, start, address, _, _, _, alignment = struct.unpack_from("<IIQQQQQQ", data, offset + index * stride)
+        if kind == 1:
+            loads.append(alignment >= 16384 and (address - start) % 16384 == 0)
+    if not loads or not all(loads):
+        raise ValueError(f"Load segments in {name} do not support 16 KiB page alignment")
 
 classes = out / "java"
 dex = out / "dex"
@@ -46,10 +60,14 @@ with zipfile.ZipFile(args.aar) as aar:
     with zipfile.ZipFile(pkg,"a") as apk:
         for path in sorted(dex.glob("classes*.dex")):
             apk.write(path,path.name)
-        for abi, target in (("arm64-v8a","aarch64-linux-android"),("x86_64","x86_64-linux-android")):
-            filename="libtexzi_mobile_document.so"
-            apk.write(args.cargo_target/target/"release"/filename, f"lib/{abi}/{filename}")
-            apk.writestr(f"lib/{abi}/libnsh.so",aar.read(f"jni/{abi}/libnsh.so"))
+        for abi, target, machine in (("arm64-v8a","aarch64-linux-android",183),("x86_64","x86_64-linux-android",62)):
+            for name, data in (
+                ("libtexzi_mobile_document.so", (args.cargo_target/target/"release"/"libtexzi_mobile_document.so").read_bytes()),
+                ("libnsh.so", aar.read(f"jni/{abi}/libnsh.so")),
+            ):
+                member = f"lib/{abi}/{name}"
+                verify_library(data, machine, member)
+                apk.writestr(member, data)
 
 aligned=out/"aligned.apk"
 run(tool/("zipalign"+exe),"-f","-P","16","4",pkg,aligned)
@@ -62,4 +80,5 @@ result=out/"texzi-mobile-lab.apk"
 signer=(jbin/("java"+exe),"-jar",tool/"lib/apksigner.jar")
 run(*signer,"sign","--ks",key,"--ks-pass","pass:android","--out",result,aligned)
 run(*signer,"verify","--verbose","--print-certs",result)
+run(tool/("zipalign"+exe),"-c","-P","16","4",result)
 print(json.dumps(dict(apk=str(result),sha256=sha(result),size=result.stat().st_size,aarSHA256=sha(args.aar))))
