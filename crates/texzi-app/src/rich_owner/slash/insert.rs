@@ -51,7 +51,7 @@ fn source_range(p: &Projection, menu: &SlashMenu) -> Result<Range<usize>, String
     let r = start..end;
     if p.source
         .get(r.clone())
-        .and_then(|s| s.strip_prefix(menu.trigger.character()))
+        .and_then(|s| s.strip_prefix(menu.opener))
         != Some(menu.query.as_str())
     {
         return Err(STALE.into());

@@ -65,8 +65,8 @@ fn check(case: Value) {
 fn trigger_membership_focus_and_keyboard_request() {
     for (id, trigger, prefix) in [
         ("slash-opened", "slash", "/"),
-        ("backtick-opened", "backtick", "`"),
-        ("middle-dot-opened", "middle-dot", "·"),
+        ("backtick-opened", DOT_OR_BACKTICK, "`"),
+        ("middle-dot-opened", DOT_OR_BACKTICK, "·"),
     ] {
         check(
             json!({"id":id,"source":"|\n\nEND","slashTrigger":trigger,"steps":[{"text":prefix},{"text":"h1"},{"key":"enter"},{"slash":{"kind":"h1","query":"h1","request":false}},{"text":"章","path":"doc/heading"}],"final":"# 章\n\nEND"}),
@@ -91,7 +91,7 @@ fn switching_trigger_does_not_consume_existing_text() {
         "steps": [
             {"text": "/"},
             {"slash": {"opened": true}},
-            {"slash": {"trigger": "middle-dot", "closed": true}},
+            {"slash": {"trigger": DOT_OR_BACKTICK, "closed": true}},
             {"text": " /"},
             {"slash": {"closed": true}},
             {"text": " 张·三 、"},
@@ -106,22 +106,118 @@ fn switching_trigger_does_not_consume_existing_text() {
 }
 
 #[test]
-fn middle_dot_ime_commit_opens_after_preedit() {
+fn combined_trigger_waits_for_ime_commit() {
+    for (id, prefix) in [("middle-dot-ime", "·"), ("backtick-ime", "`")] {
+        check(json!({
+            "id": id,
+            "source": "A |tail",
+            "slashTrigger": DOT_OR_BACKTICK,
+            "steps": [
+                {"composing": true, "value": prefix, "unpublished": true},
+                {"sink": prefix, "unpublished": true},
+                {"slash": {"closed": true}},
+                {"composing": false, "value": ""},
+                {"slash": {"opened": true}},
+                {"key": "escape"},
+                {"slash": {"closed": true}}
+            ],
+            "final": format!("A {prefix}tail")
+        }));
+    }
+}
+
+#[test]
+fn combined_trigger_keeps_double_prefixes_and_code_as_editor_input() {
+    for (id, first, second) in [
+        ("mixed-trigger-dot-backtick", "·", "`"),
+        ("mixed-trigger-backtick-dot", "`", "·"),
+        ("repeat-middle-dot", "·", "·"),
+        ("repeat-backtick", "`", "`"),
+    ] {
+        check(json!({
+            "id": id,
+            "source": "A |tail",
+            "slashTrigger": DOT_OR_BACKTICK,
+            "steps": [
+                {"text": first},
+                {"slash": {"opened": true}},
+                {"text": " "},
+                {"text": second},
+                {"slash": {"closed": true}}
+            ],
+            "final": format!("A {first} {second}tail")
+        }));
+    }
+    for (id, dismiss) in [
+        ("backtick-inline-code-with-menu", false),
+        ("backtick-inline-code-after-escape", true),
+    ] {
+        let mut steps = vec![
+            json!({"text": "`"}),
+            json!({"slash": {"opened": true}}),
+            json!({"text": "fmt "}),
+            json!({"slash": {"count": 0}}),
+        ];
+        if dismiss {
+            steps.push(json!({"key": "escape"}));
+        }
+        steps.extend([
+            json!({"text": "`"}),
+            json!({"slash": {"closed": true}, "textContent": "A fmt tail"}),
+        ]);
+        check(json!({
+            "id": id,
+            "source": "A |tail\n\nKEEP",
+            "bom": true,
+            "slashTrigger": DOT_OR_BACKTICK,
+            "steps": steps,
+            "final": "A `fmt `tail\n\nKEEP"
+        }));
+    }
     check(json!({
-        "id": "middle-dot-ime",
-        "source": "A |tail",
-        "slashTrigger": "middle-dot",
+        "id": "combined-in-existing-inline-code",
+        "source": "A `red |blue`",
+        "slashTrigger": DOT_OR_BACKTICK,
         "steps": [
-            {"composing": true, "value": "·", "unpublished": true},
-            {"sink": "·", "unpublished": true},
-            {"slash": {"closed": true}},
-            {"composing": false, "value": ""},
-            {"slash": {"opened": true}},
-            {"key": "escape"},
+            {"text": "·"},
             {"slash": {"closed": true}}
         ],
-        "final": "A ·tail"
+        "final": "A `red ·blue`"
     }));
+    check(json!({
+        "id": "combined-in-existing-fenced-code",
+        "source": "~~~\nx |\n~~~",
+        "slashTrigger": DOT_OR_BACKTICK,
+        "steps": [
+            {"text": "·"},
+            {"slash": {"closed": true}},
+            {"text": " "},
+            {"text": "`"},
+            {"slash": {"closed": true}}
+        ],
+        "final": "~~~\nx · `\n~~~"
+    }));
+}
+
+#[test]
+fn combined_and_slash_modes_leave_other_characters_literally_typed() {
+    for (id, trigger, prefix) in [
+        ("slash-excluded-in-combined", DOT_OR_BACKTICK, "/"),
+        ("period-excluded-in-combined", DOT_OR_BACKTICK, "."),
+        ("backtick-excluded-in-slash", "slash", "`"),
+        ("middle-dot-excluded-in-slash", "slash", "·"),
+    ] {
+        check(json!({
+            "id": id,
+            "source": "A |tail",
+            "slashTrigger": trigger,
+            "steps": [
+                {"text": prefix},
+                {"slash": {"closed": true}}
+            ],
+            "final": format!("A {prefix}tail")
+        }));
+    }
 }
 #[test]
 fn preserve_unselected_author_source_when_inserting_a_block() {

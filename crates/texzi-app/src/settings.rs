@@ -27,6 +27,7 @@ pub const DEFAULT_EOL: &str = "files.defaultEol";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
 pub const MARKDOWN_AUTO_CJK_SPACING: &str = "markdown.autoCjkSpacing";
 pub const MARKDOWN_COMMAND_TRIGGER: &str = "markdown.commandTrigger";
+pub(crate) const DOT_OR_BACKTICK: &str = "dot-or-backtick";
 pub const MARKDOWN_CONTENT_WIDTH: &str = "markdown.contentWidth";
 pub const WORKBENCH_LAYOUT: &str = "workbench.layout";
 pub const SPLIT_DIRECTION: &str = "workbench.splitDirection";
@@ -257,7 +258,14 @@ fn stored_value(id: &str, value: &Value) -> Option<Value> {
     {
         return Some(json!(if enabled { "right" } else { "off" }));
     }
+    if id == MARKDOWN_COMMAND_TRIGGER && legacy_command_trigger(value) {
+        return Some(json!(DOT_OR_BACKTICK));
+    }
     (!value.is_null() && validate(id, value)).then(|| value.clone())
+}
+
+fn legacy_command_trigger(value: &Value) -> bool {
+    matches!(value.as_str(), Some("middle-dot" | "backtick"))
 }
 
 fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>) -> io::Result<()> {
@@ -291,6 +299,14 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
         .open(directory.join("settings.lock"))?;
     lock.lock()?;
     let mut data = read(path)?;
+    if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER]) {
+        change(
+            &mut data,
+            MARKDOWN_COMMAND_TRIGGER,
+            None,
+            Some(json!(DOT_OR_BACKTICK)),
+        )?;
+    }
     edit(&mut data)?;
     let temporary = directory.join(format!(
         "settings-{}-{}.tmp",
@@ -517,16 +533,15 @@ mod tests {
         assert!(!prefs.apply(
             MARKDOWN_COMMAND_TRIGGER,
             Some(folder),
-            Some(json!("middle-dot"))
+            Some(json!(DOT_OR_BACKTICK))
         ));
-        assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("backtick"))));
-        assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("middle-dot"))));
+        assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!(DOT_OR_BACKTICK))));
         assert!(!prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("other"))));
         assert!(prefs.apply(MARKDOWN_CONTENT_WIDTH, Some(folder), Some(json!(640))));
         let reopened = Settings::with_path(Some(path.clone()));
         assert_eq!(
             reopened.effective(MARKDOWN_COMMAND_TRIGGER, None),
-            (json!("middle-dot"), "用户")
+            (json!(DOT_OR_BACKTICK), "用户")
         );
         assert_eq!(
             reopened.effective(MARKDOWN_CONTENT_WIDTH, Some(folder)),
@@ -538,6 +553,51 @@ mod tests {
         );
         fs::remove_file(path).unwrap();
         fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn command_trigger_upgrades_both_legacy_values_without_losing_other_settings() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-trigger-upgrade-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let lock = directory.join("settings.lock");
+        let id = MARKDOWN_COMMAND_TRIGGER;
+        let expected = json!({
+            "version": 1,
+            "user": {(id): DOT_OR_BACKTICK, "future.setting": true},
+            "folders": {"test-folder": {(MARKDOWN_CONTENT_WIDTH): 640}}
+        });
+        for legacy in ["middle-dot", "backtick"] {
+            let mut data = expected.clone();
+            data["user"][id] = json!(legacy);
+            fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            fs::create_dir(&lock).unwrap();
+            let prefs = Settings::with_path(Some(path.clone()));
+            assert_eq!(prefs.effective(id, None), (json!(DOT_OR_BACKTICK), "用户"));
+            assert_eq!(read(&path).unwrap(), data);
+            fs::remove_dir(&lock).unwrap();
+
+            prefs.refresh();
+            assert_eq!(read(&path).unwrap(), expected);
+            let reopened = Settings::with_path(Some(path.clone()));
+            assert_eq!(
+                reopened.effective(id, None),
+                (json!(DOT_OR_BACKTICK), "用户")
+            );
+            assert!(reopened.apply(id, None, Some(json!("slash"))));
+            assert_eq!(read(&path).unwrap()["user"][id], json!("slash"));
+
+            fs::remove_file(&lock).unwrap();
+        }
+        let options = definition(id)["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["value"], "slash");
+        assert_eq!(options[1]["value"], DOT_OR_BACKTICK);
+        fs::remove_file(path).unwrap();
         fs::remove_dir(directory).unwrap();
     }
 
@@ -703,7 +763,12 @@ impl Settings {
     pub fn refresh(&self) {
         if let Some(path) = &self.path {
             match read(path) {
-                Ok(data) => {
+                Ok(mut data) => {
+                    if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER])
+                        && let Ok(migrated) = write(path, |_| Ok(()))
+                    {
+                        data = migrated;
+                    }
                     if self.data.get_untracked() != data {
                         self.data.set(data);
                     }

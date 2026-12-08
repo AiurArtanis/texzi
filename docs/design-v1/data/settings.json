@@ -628,8 +628,7 @@
       "type": "enum",
       "options": [
         { "value": "slash", "label": "斜杠 （/）" },
-        { "value": "backtick", "label": "反引号 （`）" },
-        { "value": "middle-dot", "label": "中点 （·）" }
+        { "value": "dot-or-backtick", "label": "中点「·」与反引号「`」" }
       ],
       "default": "slash",
       "apply": "立即生效",
