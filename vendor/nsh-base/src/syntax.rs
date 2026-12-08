@@ -275,22 +275,23 @@ mod syntect_syntaxes {
     /// The token of `text` (what syntect matched) under `scopes`: that of
     /// its innermost scope that has one, settled by the text.
     pub(crate) fn scope_token(scopes: &ScopeStack, text: &str) -> Option<Token> {
-        scope_token_where(scopes, text, |_| true)
+        scope_token_where(scopes, text, |_, _| true)
     }
 
     pub(super) fn scope_token_where(
         scopes: &ScopeStack,
         text: &str,
-        keep: impl Fn(Scope) -> bool,
+        keep: impl Fn(usize, Scope) -> bool,
     ) -> Option<Token> {
         let token = TOKENS.with_borrow_mut(|names| {
             scopes
                 .as_slice()
                 .iter()
-                .rev()
                 .copied()
-                .filter(|scope| keep(*scope))
-                .find_map(|scope| *names.entry(scope).or_insert_with(|| token(scope)))
+                .enumerate()
+                .rev()
+                .filter(|&(index, scope)| keep(index, scope))
+                .find_map(|(_, scope)| *names.entry(scope).or_insert_with(|| token(scope)))
         });
         token.and_then(|token| token.settle(text.trim()))
     }

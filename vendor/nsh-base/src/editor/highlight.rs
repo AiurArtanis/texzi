@@ -1289,6 +1289,9 @@ mod syntect_lines {
             state: parser,
             scopes,
         } = state;
+        if let Some(heading) = heading.as_mut() {
+            heading.start_line(scopes);
+        }
         // A line syntect cannot parse keeps the scopes it started with;
         // the next line starts over from them.
         let Ok(operations) = parser.parse_line(line, set) else {
@@ -1341,7 +1344,7 @@ mod syntect_lines {
             if range.start < range.end {
                 let text = &line[range.clone()];
                 let token = if atx {
-                    scope_token(scopes, text).or(Some(Token::Keyword))
+                    Some(heading.text_token(scopes, text))
                 } else {
                     without_atx(scopes, text)
                 };

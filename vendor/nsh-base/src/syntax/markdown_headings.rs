@@ -10,9 +10,9 @@ use super::{Token, syntect_syntaxes::scope_token_where};
 
 pub(crate) struct HeadingLine {
     pub(crate) marker: Range<usize>,
-    /// Viewport guesses begun mid-document have no authoritative block context.
     can_be_heading: bool,
     heading: Option<bool>,
+    inherited: Vec<Scope>,
 }
 
 impl HeadingLine {
@@ -41,11 +41,24 @@ impl HeadingLine {
             .as_bytes()
             .get(end)
             .is_none_or(|b| matches!(b, b' ' | b'\t'));
+        let valid = hashes <= 6 && separated;
+        // Keep the bundled colors until a parse with block context can tell
+        // whether this line interrupts a block or is literal Markdown.
+        if valid && !exact_context {
+            return None;
+        }
         Some(Self {
             marker: start..end,
-            can_be_heading: exact_context && hashes <= 6 && separated,
+            can_be_heading: valid,
             heading: None,
+            inherited: Vec::new(),
         })
+    }
+
+    pub(crate) fn start_line(&mut self, scopes: &ScopeStack) {
+        if self.can_be_heading {
+            self.inherited.extend_from_slice(scopes.as_slice());
+        }
     }
 
     /// Call at the first span touching the marker. Subsequent inline scope
@@ -54,6 +67,18 @@ impl HeadingLine {
         *self.heading.get_or_insert_with(|| {
             self.can_be_heading && !scopes.as_slice().iter().any(|scope| blocks_atx(*scope))
         })
+    }
+
+    pub(crate) fn text_token(&self, scopes: &ScopeStack, text: &str) -> Token {
+        // A heading starts a new block. Inline spans left open by the
+        // preceding paragraph cannot color it, but spans opened here can.
+        let inherited = self
+            .inherited
+            .iter()
+            .zip(scopes.as_slice())
+            .take_while(|(before, now)| before == now)
+            .count();
+        scope_token_where(scopes, text, |index, _| index >= inherited).unwrap_or(Token::Keyword)
     }
 }
 
@@ -64,7 +89,7 @@ fn blocks_atx(scope: Scope) -> bool {
         "meta.code-fence",
         "meta.embedded",
         "meta.tag",
-        "meta.table",
+        "meta.disable-markdown",
         "text.html.basic",
         "source",
         "comment",
@@ -95,5 +120,5 @@ pub(crate) fn without_atx(scopes: &ScopeStack, text: &str) -> Option<Token> {
         ]
         .map(|name| Scope::new(name).unwrap())
     });
-    scope_token_where(scopes, text, |scope| !atx.contains(&scope))
+    scope_token_where(scopes, text, |_, scope| !atx.contains(&scope))
 }

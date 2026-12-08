@@ -295,3 +295,45 @@ fn markdown_source_context_probe_respects_html_and_fenced_regions() {
     expect_atx(&highlighted, 4, "#### real");
     expect_atx(&highlighted, 10, "#### after fence");
 }
+
+#[test]
+fn markdown_source_context_probe_keeps_existing_guesses_until_exact_fence_context() {
+    use super::{EditorHighlighter, EditorText, EditorTokens, windowed::WindowedSyntect};
+
+    let source = concat!(
+        "```\ninside\n#### Guessed\n   #### Indented\n####NoSpace\n```\n",
+        "#### Outside\n",
+    );
+    let mut parser = WindowedSyntect::new("md").unwrap();
+    let text = EditorText::new(Rope::from_str(source));
+    for row in 2..5 {
+        let offset = source.split_inclusive('\n').take(row).map(str::len).sum();
+        let mut guessed = EditorTokens::default();
+        assert!(parser.guess(&text, row, offset, row, &mut guessed));
+        let [(at, tokens)] = guessed.lines.as_slice() else {
+            panic!("guess one row");
+        };
+        assert_eq!(*at, row);
+        if row < 4 {
+            let baseline_text = source.split('\n').nth(row).unwrap();
+            let mut bundled = Highlighter::new("md").unwrap();
+            assert!(
+                bundled
+                    .highlight(&Rope::from_str(baseline_text), usize::MAX, Duration::MAX)
+                    .1
+            );
+            assert_eq!(&tokens[..], bundled.tokens(0).unwrap(), "row {row}");
+        } else {
+            assert!(tokens.iter().all(|(_, kind)| *kind != Token::Keyword));
+        }
+    }
+
+    parser.set_window(&[0..7]);
+    let mut exact = EditorTokens::default();
+    while !parser.highlight(&text, 6, Duration::MAX, &mut exact) {}
+    assert_eq!(exact.lines.len(), 7);
+    for (row, tokens) in &exact.lines {
+        let has_heading = tokens.iter().any(|(_, kind)| *kind == Token::Keyword);
+        assert_eq!(has_heading, *row == 6, "exact row {row}");
+    }
+}
