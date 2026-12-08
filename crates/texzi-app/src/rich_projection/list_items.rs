@@ -258,6 +258,7 @@ struct ItemSource {
     checked: Option<usize>,
     parent: Option<usize>,
     previous: Option<usize>,
+    movable: bool,
 }
 
 fn list_name(node: &Node) -> bool {
@@ -268,6 +269,7 @@ fn list_name(node: &Node) -> bool {
 enum LaterParagraphs {
     Reject,
     Allow,
+    MapMovableItems,
 }
 
 fn collect(
@@ -371,6 +373,7 @@ fn collect(
             checked,
             parent,
             previous,
+            movable: true,
         });
         let mut child_base = before + 1 + p.node_size();
         for (j, child) in item.children.iter().enumerate().skip(1) {
@@ -388,8 +391,17 @@ fn collect(
                     )?;
                 }
                 mdast::Node::Paragraph(_)
-                    if matches!(later_paragraphs, LaterParagraphs::Allow)
+                    if !matches!(later_paragraphs, LaterParagraphs::Reject)
                         && rich_child.ty().name() == "paragraph" => {}
+                _ if matches!(later_paragraphs, LaterParagraphs::MapMovableItems) => {
+                    // Keep the rich child's width so later siblings stay addressable.
+                    // Reindenting this subtree or any enclosing item is still protected.
+                    let mut containing = Some(index);
+                    while let Some(item) = containing {
+                        out[item].movable = false;
+                        containing = out[item].parent;
+                    }
+                }
                 _ => return None,
             }
             child_base += rich_child.node_size();
@@ -666,7 +678,8 @@ pub(super) fn transaction_edits(
         if list_name(&block.node) && from < end && to > base {
             in_list = true;
         }
-        let Some(items) = item_sources(block, &projection.source, LaterParagraphs::Allow) else {
+        let Some(items) = item_sources(block, &projection.source, LaterParagraphs::MapMovableItems)
+        else {
             base = end;
             continue;
         };
@@ -679,7 +692,7 @@ pub(super) fn transaction_edits(
             }) || (item.paragraph.is_empty()
                 && from <= base + item.paragraph.start
                 && to >= base + item.paragraph.start);
-            if !matches {
+            if !matches || !item.movable {
                 continue;
             }
             let mut candidates = Vec::new();
