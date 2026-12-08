@@ -121,7 +121,7 @@ function App() {
           }} style={{ flex: 1 }} />}
     </Each> : <View style={{ flex: 1 }} />}
     {(imeShown() || keyboardFrame().height > 0) && hasFile() ?
-      <Scroll horizontal style={{ height: 44, flexShrink: 0 }}>
+      <Scroll horizontal keyboardShouldPersistTaps="always" style={{ height: 44, flexShrink: 0 }}>
         <View style={{ flexDirection: "row" }}>
           {button("#", () => tool("heading"))}{button("B", () => tool("bold"))}{button("列表", () => tool("list"))}
           {button("待办", () => tool("task"))}{button("撤销", () => tool("undo"))}
