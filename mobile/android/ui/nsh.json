@@ -1,0 +1,8 @@
+{
+  "name": "Texzi Mobile",
+  "id": "dev.texzi.mobile",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "App.tsx",
+  "capabilities": { "host": ["open", "create", "save", "saveAs", "dirty"] }
+}
