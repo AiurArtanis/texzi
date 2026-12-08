@@ -4824,6 +4824,7 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
         .then(|| shell.updates.recovery_target(&shell))
         .flatten();
     let recovery = session_recovery::start(&shell, startup, update_window.as_deref());
+    #[cfg(not(test))]
     let recovered = recovery.is_ok();
     if let Err(error) = recovery {
         shell.notice.set(format!("无法启用会话恢复 · {error}"));
