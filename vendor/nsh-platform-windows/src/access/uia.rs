@@ -389,6 +389,24 @@ fn property_changed(provider: &IRawElementProviderSimple, id: UIA_PROPERTY_ID, o
     let _ = unsafe { UiaRaiseAutomationPropertyChangedEvent(provider, id, &old.0, &new.0) };
 }
 
+pub(super) fn accelerator_key_changed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    old: Option<&str>,
+    new: Option<&str>,
+) {
+    if target(surface.key(), view.id()).is_err() {
+        return;
+    }
+    let provider = simple(surface.key(), Some(view));
+    property_changed(
+        &provider,
+        UIA_AcceleratorKeyPropertyId,
+        Var::opt_str(old),
+        Var::opt_str(new),
+    );
+}
+
 fn toggle_state(c: Option<Checked>) -> ToggleState {
     match c {
         Some(Checked::True) => ToggleState_On,
@@ -925,6 +943,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 })
             }
             UIA_AutomationIdPropertyId => Var::opt_str(view.state().props.test_id.as_deref()),
+            UIA_AcceleratorKeyPropertyId => Var::opt_str(view.state().accelerator_key.as_deref()),
             UIA_HelpTextPropertyId => {
                 let s = view.state();
                 Var::opt_str(super::help_of(&s.props.accessibility, Some(control)).as_deref())
@@ -1452,6 +1471,169 @@ mod tests {
                     && matches!(args.as_slice(),
                         [("actionName", PayloadValue::Str(action))] if action == "activate")
         ));
+    }
+
+    thread_local! {
+        static ACCELERATOR_REQUEST: std::cell::RefCell<Option<(NodeId, Option<std::sync::Arc<str>>)>> =
+            const { std::cell::RefCell::new(None) };
+        static ACCELERATOR_RESULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[nsh_core::element::component]
+    fn AcceleratorTaskFixture() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+        view().on_press(|_: &()| {
+            let (id, value) = ACCELERATOR_REQUEST.take().expect("registration request");
+            spawn(async move {
+                let result =
+                    run_on_main_thread(move || super::super::set_node_accelerator_key(id, value))
+                        .await
+                        .expect("live engine task");
+                ACCELERATOR_RESULT.set(Some(result));
+            });
+        })
+    }
+
+    #[test]
+    fn accelerator_key_uses_its_live_surface_and_com_property() {
+        use nsh_core::{ApproxTextEngine, Core, Size, element::Root, prelude::px};
+
+        let surface = Surface::new(Default::default());
+        let other = Surface::new(Default::default());
+        let make = |surface: &Rc<Surface>, id, parent| {
+            mount_control(
+                surface,
+                id,
+                parent,
+                ViewKind::View,
+                Accessibility {
+                    role: AccessibilityRole::Button,
+                    label: Some("Cut text".into()),
+                    hint: Some("Choose text first".into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let button = make(&surface, 2, ROOT_ID);
+        let decoy = make(&other, button.id(), ROOT_ID);
+        let provider = simple(surface.key(), Some(&button));
+        let other_provider = simple(other.key(), Some(&decoy));
+        let read = |raw: &IRawElementProviderSimple, property| -> Option<String> {
+            // SAFETY: the fixture keeps its surface and provider on this thread.
+            let value = Var(unsafe { raw.GetPropertyValue(property) }.expect("COM property"));
+            // SAFETY: Var owns the value, and its discriminant identifies the member.
+            unsafe {
+                let inner = &*value.0.Anonymous.Anonymous;
+                match inner.vt {
+                    VT_BSTR => Some(inner.Anonymous.bstrVal.to_string()),
+                    windows::Win32::System::Variant::VT_EMPTY => None,
+                    other => panic!("text property returned variant {}", other.0),
+                }
+            }
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(60.0), px(30.0)));
+        core.mount_root(&Root::new::<AcceleratorTaskFixture>(|| ()));
+        let trigger = core
+            .commit()
+            .expect("trigger mounted")
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Create { id, .. } if core.listens(id, EventKind::Press) => Some(id),
+                _ => None,
+            })
+            .expect("trigger node");
+
+        let mut register = |id, value: Option<&str>, target: &Rc<Surface>| {
+            ACCELERATOR_REQUEST.set(Some((id, value.map(std::sync::Arc::from))));
+            assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+            core.run_component_tasks();
+            let _ = core.commit();
+            let mut tasks = core.take_main_thread_tasks().into_iter();
+            target.run_engine_task(tasks.next().expect("engine-to-UI task"));
+            assert!(tasks.next().is_none());
+            core.run_component_tasks();
+            ACCELERATOR_RESULT.take().expect("task completed")
+        };
+
+        assert_eq!(read(&provider, UIA_AcceleratorKeyPropertyId), None);
+        assert!(!super::super::set_node_accelerator_key(
+            button.id(),
+            Some("Alt+X".into())
+        ));
+        for key in [Some("Ctrl+X"), Some("Shift+Delete"), None, Some("Ctrl+X")] {
+            assert!(register(button.id(), key, &surface));
+            assert_eq!(
+                read(&provider, UIA_AcceleratorKeyPropertyId).as_deref(),
+                key
+            );
+            assert_eq!(
+                read(&provider, UIA_NamePropertyId).as_deref(),
+                Some("Cut text")
+            );
+            assert_eq!(
+                read(&provider, UIA_HelpTextPropertyId).as_deref(),
+                Some("Choose text first")
+            );
+            assert_eq!(read(&provider, UIA_AccessKeyPropertyId), None);
+            assert_eq!(read(&other_provider, UIA_AcceleratorKeyPropertyId), None);
+        }
+
+        surface
+            .mounter
+            .borrow_mut()
+            .apply(&surface, &MountItem::Delete { id: button.id() });
+        assert!(!register(button.id(), Some("Alt+X"), &surface));
+        // SAFETY: this provider previously belonged to the fixture's deleted control.
+        assert_eq!(
+            unsafe { provider.GetPropertyValue(UIA_AcceleratorKeyPropertyId) }
+                .err()
+                .expect("a deleted button has no property provider")
+                .code(),
+            HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32),
+        );
+        let next = make(&surface, 3, ROOT_ID);
+        let new_provider = simple(surface.key(), Some(&next));
+        assert_eq!(read(&new_provider, UIA_AcceleratorKeyPropertyId), None);
+        assert!(register(next.id(), Some("Ctrl+X"), &surface));
+        assert_eq!(
+            read(&new_provider, UIA_AcceleratorKeyPropertyId).as_deref(),
+            Some("Ctrl+X")
+        );
+        assert_eq!(read(&other_provider, UIA_AcceleratorKeyPropertyId), None);
+
+        let hidden = mount_control(
+            &surface,
+            4,
+            ROOT_ID,
+            ViewKind::View,
+            Accessibility {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let child = make(&surface, 5, hidden.id());
+        let hidden_provider = simple(surface.key(), Some(&child));
+        assert!(register(child.id(), Some("Ctrl+A"), &surface));
+        // SAFETY: the provider is held by this fixture but its ancestor is hidden.
+        assert!(unsafe { hidden_provider.GetPropertyValue(UIA_AcceleratorKeyPropertyId) }.is_err());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::ViewProps {
+                id: hidden.id(),
+                props: Box::new(ViewProps::default()),
+            },
+        );
+        assert_eq!(
+            read(&hidden_provider, UIA_AcceleratorKeyPropertyId).as_deref(),
+            Some("Ctrl+A"),
+            "revealing the ancestor requires no new layout or registration",
+        );
+        surface
+            .mounter
+            .borrow_mut()
+            .apply(&surface, &MountItem::Remove { id: child.id() });
+        assert!(!register(child.id(), Some("Alt+A"), &surface));
     }
 
     #[test]

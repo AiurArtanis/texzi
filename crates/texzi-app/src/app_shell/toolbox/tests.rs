@@ -172,6 +172,83 @@ fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut Labels) {
     }
 }
 
+thread_local! {
+    static ACCELERATOR_TIER: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+}
+
+#[component]
+fn ToolboxAcceleratorFixture() -> impl IntoElement {
+    let width = signal(226.0);
+    let tier = signal(ToolboxTier::Full);
+    let measured = Cell::new(None::<ToolboxTier>);
+    ACCELERATOR_TIER.set(Some(width));
+    let registry = crate::native_menu::commands();
+    let cut = registry
+        .iter()
+        .find(|command| command.id == "texzi.edit.cut")
+        .and_then(displayed_key)
+        .unwrap();
+    let with_key = element_ref();
+    let no_key = element_ref();
+    view()
+        .w(move || px(width.get()))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let mode = ToolboxTier::measure(bounds.size.width.0, measured.get());
+            measured.set(Some(mode));
+            tier.set(mode);
+        })
+        .child(
+            toolbox_grid(tier, true)
+                .child(
+                    toolbox_button("剪切", "cut", Some(cut), tier, computed(|| None))
+                        .element_ref(&with_key)
+                        .on_layout(toolbox_accelerator(with_key, Some(Arc::from(cut)))),
+                )
+                .child(
+                    toolbox_button("删除当前行", "row-delete", None, tier, computed(|| None))
+                        .element_ref(&no_key)
+                        .on_layout(toolbox_accelerator(no_key, None)),
+                ),
+        )
+}
+
+#[test]
+fn mounted_toolbox_registers_each_accelerator_once_across_all_three_tiers() {
+    let size = Size::new(px(640.0), px(480.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<ToolboxAcceleratorFixture>(|| ()));
+    let mut labels = Labels::default();
+    settle(&mut core, &mut labels);
+    assert_eq!(core.take_main_thread_tasks().len(), 2);
+    let keyed = labels.one("剪切");
+    let unkeyed = labels.one("删除当前行");
+    assert!(labels.renders("Ctrl+X"));
+    assert_eq!(labels.button_state(keyed).hint.as_deref(), Some("Ctrl+X"));
+    assert_eq!(labels.button_state(unkeyed).hint, None);
+
+    let width = ACCELERATOR_TIER.take().unwrap();
+    for (w, keycap, caption) in [
+        (196.0, false, true),
+        (112.0, false, false),
+        (226.0, true, true),
+    ] {
+        run(&mut core, move || width.set(w));
+        settle(&mut core, &mut labels);
+        assert!(core.take_main_thread_tasks().is_empty(), "{w} DIP");
+        assert_eq!(labels.one("剪切"), keyed);
+        assert_eq!(labels.one("删除当前行"), unkeyed);
+        assert_eq!(labels.renders("Ctrl+X"), keycap, "{w} DIP");
+        assert_eq!(labels.renders("剪切"), caption, "{w} DIP");
+        assert_eq!(labels.button_state(keyed).hint.as_deref(), Some("Ctrl+X"));
+        assert_eq!(labels.button_state(unkeyed).hint, None);
+    }
+}
+
 #[test]
 fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
     let size = Size::new(px(1280.0), px(720.0));

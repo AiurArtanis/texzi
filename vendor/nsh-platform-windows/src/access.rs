@@ -791,6 +791,39 @@ pub(crate) fn created(view: &NshView) {
     let _ = view;
 }
 
+/// Sets the AcceleratorKey of a mounted button in the calling engine.
+/// Call from an engine main-thread task after the button's layout.
+pub fn set_node_accelerator_key(id: NodeId, key: Option<Arc<str>>) -> bool {
+    let Some(surface) = crate::surface::task_surface() else {
+        return false;
+    };
+    let Some(view) = surface.view(id) else {
+        return false;
+    };
+    if !view.attached() {
+        return false;
+    }
+    let previous = {
+        let mut state = view.state_mut();
+        if control_for(
+            &state.props.accessibility,
+            state.kind,
+            is_pressable(state.events),
+        ) != Some(Control::Button)
+        {
+            return false;
+        }
+        if state.accelerator_key == key {
+            return true;
+        }
+        std::mem::replace(&mut state.accelerator_key, key.clone())
+    };
+    if clients_listening() {
+        uia::accelerator_key_changed(&surface, &view, previous.as_deref(), key.as_deref());
+    }
+    true
+}
+
 /// The view's props changed.
 pub(crate) fn props_changed(view: &NshView) {
     mark(view);

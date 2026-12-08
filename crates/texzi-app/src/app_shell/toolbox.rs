@@ -319,14 +319,17 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
                                 let blocked = computed(move || {
                                     hint.toolbox_blocked(id).map(SharedString::from)
                                 });
+                                let key = displayed_key(command);
+                                let accelerator = toolbox_accelerator(node, key.map(Arc::from));
                                 toolbox_button(
                                     command.name.clone(),
                                     command_icon(id),
-                                    displayed_key(command),
+                                    key,
                                     tier,
                                     blocked,
                                 )
                                 .element_ref(&node)
+                                .on_layout(accelerator)
                                 .disabled(move || blocked.get().is_some())
                                 .on_press(move |_: &()| run.run_toolbox(id))
                             })),
@@ -481,6 +484,30 @@ fn toolbox_grid(tier: Signal<ToolboxTier>, two_columns: bool) -> View {
                 "minmax(0, 1fr)"
             })
         })
+}
+
+fn toolbox_accelerator(reference: ElementRef, key: Option<Arc<str>>) -> impl Fn(&Bounds<Points>) {
+    let submitted = Rc::new(Cell::new(None));
+    move |_: &Bounds<Points>| {
+        let Some(node) = reference.node() else { return };
+        if submitted.replace(Some(node)) == Some(node) {
+            return;
+        }
+        let key = key.clone();
+        let submitted = submitted.clone();
+        spawn(async move {
+            if !matches!(
+                run_on_main_thread(move || {
+                    nsh_platform_windows::set_node_accelerator_key(node, key)
+                })
+                .await,
+                Ok(true)
+            ) && submitted.get() == Some(node)
+            {
+                submitted.set(None);
+            }
+        });
+    }
 }
 
 fn toolbox_button(

@@ -149,6 +149,8 @@ pub(crate) struct ViewState {
     pub(crate) style: Box<ViewStyle>,
     /// Optional glass paint for a live decoration explicitly opted in by the app.
     pub(crate) local_glass: Option<crate::LocalGlassStyle>,
+    /// The accelerator assigned to this live control by its app.
+    pub(crate) accelerator_key: Option<std::sync::Arc<str>>,
     /// Native animation values.
     pub(crate) anim: AnimValues,
     /// Events JS listens to.
@@ -197,6 +199,7 @@ impl ViewState {
             frame: Bounds::default(),
             style: Box::default(),
             local_glass: None,
+            accelerator_key: None,
             anim: AnimValues::default(),
             events: EventMask::default(),
             props: Box::default(),
