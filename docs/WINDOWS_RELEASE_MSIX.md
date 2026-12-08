@@ -27,12 +27,14 @@ $package = @{
 $prepared = ./scripts/package-windows-msix.ps1 @package -OutputDirectory $newStagingDirectory
 ```
 
-The result points to an unsigned MSIX in a staging folder. Send that exact package through the maintainer's signing service with SHA-256. Keep private keys and signing credentials in the signing service. Obtain the SHA-256 of the actual signing leaf in DER form through the approved signing process, independently of the input package.
+Use a new absolute output directory on a directly mounted local drive. Choose ordinary parent directories. Keep the original unsigned MSIX and its reported SHA-256 from preparation. Send a copy of that exact package through the maintainer's signing service with SHA-256. Keep private keys and signing credentials in the signing service. Obtain the SHA-256 of the actual signing leaf in DER form through the approved signing process, independently of the input package.
 
 ## Verify and seal
 
 ```powershell
 $signing = @{
+    PreparedPackage = $prepared.Path
+    ApprovedPreparedPackageSha256 = $prepared.Sha256
     SignedPackage = $signedMsixPath
     ApprovedSignerSha256 = $approvedSigningLeafSha256
     OutputDirectory = $newReleaseDirectory
@@ -40,6 +42,6 @@ $signing = @{
 ./scripts/package-windows-msix.ps1 @package @signing
 ```
 
-The script checks the signer, Windows signature policy, approved manifest and every original ZIP payload file. The release directory contains the approved portable ZIP, `texzi-<commit7>-win-x64.msix`, and a single `SHA256SUMS.txt` naming both packages. The first checksum line is the existing ZIP line. Check the staged MSIX in the installed update acceptance environment before promotion.
+The script checks the signer, Windows signature policy, approved manifest and every original ZIP payload file. It matches all three logo hashes against the independently pinned unsigned MSIX. The release directory contains the approved portable ZIP, `texzi-<commit7>-win-x64.msix`, and a single `SHA256SUMS.txt` naming both packages. The first checksum line is the existing ZIP line. Check the staged MSIX in the installed update acceptance environment before promotion.
 
 The existing GitHub draft workflow continues to publish the portable ZIP and its checksum. Enabling a signed installer in that workflow requires the approved signing and release promotion configuration. The approved archive may still be released through the existing ZIP-only path.
