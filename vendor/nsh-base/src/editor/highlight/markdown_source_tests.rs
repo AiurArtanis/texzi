@@ -198,3 +198,100 @@ fn markdown_source_incremental_markers_and_theme_use_existing_semantic_color() {
     }
     assert_eq!(token_at(&highlighter, 1, 5), Some(token));
 }
+
+fn context_probe(source: &str, row: usize) -> Highlighter {
+    let rope = Rope::from_str(source);
+    let mut bundled = Highlighter::new("md").unwrap();
+    assert!(bundled.highlight(&rope, usize::MAX, Duration::MAX).1);
+    let mut edited = source_highlighter();
+    highlight(&mut edited, source);
+    eprintln!(
+        "row {} {:?}: shipped {:?}; source {:?}",
+        row + 1,
+        source.split('\n').nth(row).unwrap(),
+        bundled.tokens(row),
+        edited.tokens(row),
+    );
+    edited
+}
+
+fn markdown_block_names(source: &str) -> Vec<&'static str> {
+    use markdown::mdast::Node;
+    markdown::to_mdast(source, &markdown::ParseOptions::gfm())
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|block| match block {
+            Node::Heading(_) => "heading",
+            Node::Html(_) => "html",
+            Node::Paragraph(_) => "paragraph",
+            Node::Table(_) => "table",
+            Node::Code(_) => "code",
+            _ => "other",
+        })
+        .collect()
+}
+
+#[test]
+fn markdown_source_context_probe_atx_interrupts_a_gfm_table() {
+    let source = "| a |\n| --- |\n| #### in table |\n   #### Valid\n\n#### After blank\n";
+    assert_eq!(
+        markdown_block_names(source),
+        ["table", "heading", "heading"]
+    );
+    let highlighted = context_probe(source, 3);
+    expect_atx(&highlighted, 3, "   #### Valid");
+    assert_ne!(token_at(&highlighted, 2, 2), Some(Token::Keyword));
+    expect_atx(&highlighted, 5, "#### After blank");
+}
+
+#[test]
+fn markdown_source_context_probe_preserves_only_current_heading_emphasis() {
+    let source = "*Open\n#### Title\nClose*\n\n#### Plain **bold** *italic*\n";
+    assert_eq!(
+        markdown_block_names(source),
+        ["paragraph", "heading", "paragraph", "heading"],
+    );
+    let highlighted = context_probe(source, 1);
+    expect_atx(&highlighted, 1, "#### Title");
+    let line = "#### Plain **bold** *italic*";
+    assert_eq!(
+        token_at(&highlighted, 4, line.find("Plain").unwrap()),
+        Some(Token::Keyword)
+    );
+    assert_eq!(
+        token_at(&highlighted, 4, line.find("bold").unwrap()),
+        Some(Token::Bold)
+    );
+    assert_eq!(
+        token_at(&highlighted, 4, line.find("italic").unwrap()),
+        Some(Token::Italic)
+    );
+}
+
+#[test]
+fn markdown_source_context_probe_respects_html_and_fenced_regions() {
+    let source = concat!(
+        "<div>\n#### literal\n</div>\n\n#### real\n\n",
+        "~~~\n#### fenced\n~~~\n\n#### after fence\n",
+    );
+    assert_eq!(
+        markdown_block_names(source),
+        ["html", "heading", "code", "heading"],
+    );
+    let highlighted = context_probe(source, 1);
+    for row in [1, 7] {
+        let line = source.split('\n').nth(row).unwrap();
+        for offset in 0..line.len() {
+            assert_ne!(
+                token_at(&highlighted, row, offset),
+                Some(Token::Keyword),
+                "literal row {}, offset {offset}, {line}",
+                row + 1,
+            );
+        }
+    }
+    expect_atx(&highlighted, 4, "#### real");
+    expect_atx(&highlighted, 10, "#### after fence");
+}

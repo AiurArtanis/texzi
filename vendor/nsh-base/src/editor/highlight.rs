@@ -977,7 +977,7 @@ mod syntect_lines {
 
     use super::{EditorHighlighter, EditorText, EditorTextEdit, EditorTokens, Tokens, splice};
     use crate::syntax::markdown_headings::{HeadingLine, without_atx};
-    use crate::syntax::{Parse, find_syntax, loaded, plain, scope_token, syntaxes};
+    use crate::syntax::{Parse, Token, find_syntax, loaded, plain, scope_token, syntaxes};
 
     /// The parser and the scopes open at a line's start.
     type State = Parse;
