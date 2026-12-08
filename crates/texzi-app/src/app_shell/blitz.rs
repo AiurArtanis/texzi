@@ -3,6 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Duration,
 };
 
 use nsh_base::{
@@ -12,14 +13,15 @@ use nsh_base::{
 };
 use nsh_core::{
     EllipsizeMode,
-    desktop::{TitleBarOptions, TitleBarStyle, WindowKind, WindowPosition},
+    desktop::{DisplayId, Shortcut, TitleBarOptions, TitleBarStyle, WindowKind, WindowPosition},
     element::{
         ClipboardWrite, KeyOptions, SignalEquals, blocking,
         desktop::{WindowRef, current_window, open_window, register_global_shortcut, window},
-        on_key_with,
+        on_key_with, run_on_main_thread, timer,
     },
     keymap::When,
     prelude::*,
+    storage::Storage,
 };
 
 use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
@@ -29,6 +31,10 @@ mod windows;
 
 pub(super) const DEFAULT_SHORTCUT: &str = "meta+b";
 const WINDOW_ID: &str = "texzi-blitz";
+const LAST_DISPLAY_KEY: &str = "texzi.blitz.lastDisplay";
+const RETRY_SHORTCUT_INTERVAL: Duration = Duration::from_secs(3);
+const FOCUS_SETTLE_INTERVAL: Duration = Duration::from_millis(24);
+const FOCUS_SETTLE_STEPS: u8 = 8;
 const TARGET_CHANGED: &str = "原输入焦点已变更，未自动插入；草稿已完整保留，可手动复制。";
 const TARGET_UNAVAILABLE: &str = "无法确认原光标可安全回写；草稿已完整保留，可手动复制。";
 const COMPOSING: &str = "输入法组字中，提交后可按 Ctrl+Enter 回写。";
@@ -37,7 +43,7 @@ const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，可在设�
 #[derive(Clone)]
 enum Invocation {
     Internal,
-    Unavailable,
+    Unavailable(Option<DisplayId>),
     #[cfg(windows)]
     External(windows::Target),
 }
@@ -50,9 +56,18 @@ impl Invocation {
     fn caption(&self) -> &str {
         match self {
             Self::Internal => "内部起草 · 不改动当前文档",
-            Self::Unavailable => "回填目标不可用",
+            Self::Unavailable(_) => "回填目标不可用",
             #[cfg(windows)]
             Self::External(target) => target.caption(),
+        }
+    }
+
+    fn display(&self) -> Option<DisplayId> {
+        match self {
+            Self::Internal => None,
+            Self::Unavailable(display) => *display,
+            #[cfg(windows)]
+            Self::External(target) => target.display(),
         }
     }
 }
@@ -106,19 +121,52 @@ impl Blitz {
     pub(super) fn install(self: &Rc<Self>, shortcut: impl Fn() -> String + 'static) {
         let blitz = self.clone();
         effect(move || {
-            let keystroke = shortcut();
-            blitz.registration.set(None);
-            let open = blitz.clone();
-            let answer = register_global_shortcut(keystroke.trim(), move || {
-                if open.window.borrow().is_some() {
-                    open.focus_window();
-                    return;
+            let keystroke = shortcut().trim().to_owned();
+            let retry = custom_shortcut(&keystroke);
+            let attempt = Rc::new(Cell::new(None::<Owner>));
+            cleanup({
+                let attempt = attempt.clone();
+                move || {
+                    if let Some(owner) = attempt.take() {
+                        owner.dispose();
+                    }
                 }
-                open.open(capture());
             });
-            let registered = blitz.registration;
+
+            let blitz = blitz.clone();
             spawn(async move {
-                let _ = registered.try_set(Some(answer.await));
+                loop {
+                    blitz.registration.set(None);
+                    let open = blitz.clone();
+                    let (owner, answer) = create_root(|| {
+                        register_global_shortcut(&keystroke, move || {
+                            if open.window.borrow().is_some() {
+                                open.focus_window();
+                            } else {
+                                open.open(capture());
+                            }
+                        })
+                    });
+                    attempt.set(Some(owner));
+                    let available = answer.await;
+                    if !blitz.registration.try_set(Some(available)) {
+                        return;
+                    }
+                    if available {
+                        if untracked(|| blitz.feedback.try_get()).flatten()
+                            == Some(SHORTCUT_UNAVAILABLE)
+                        {
+                            let _ = blitz.feedback.try_set(None);
+                        }
+                        return;
+                    }
+                    attempt.take();
+                    owner.dispose();
+                    if !retry {
+                        return;
+                    }
+                    timer(RETRY_SHORTCUT_INTERVAL).await;
+                }
             });
         });
     }
@@ -150,8 +198,10 @@ impl Blitz {
             self.gate.to_rich();
         }
         let internal = !invocation.external();
+        let target_display = invocation.display();
+        let display = target_display.or_else(|| self.host.state().and_then(|state| state.display));
         self.warning
-            .set(matches!(invocation, Invocation::Unavailable).then_some(TARGET_UNAVAILABLE));
+            .set(matches!(invocation, Invocation::Unavailable(_)).then_some(TARGET_UNAVAILABLE));
         self.feedback.set(if internal {
             self.shortcut_feedback()
         } else {
@@ -189,13 +239,23 @@ impl Blitz {
                 }
             })
             .content(move || content.clone().view());
-        if let Some(display) = self.host.state().and_then(|state| state.display) {
+        if let Some(display) = display {
             window = window.display(display);
         }
         if internal {
             window = window.parent(self.host.id());
         }
         let opened = open_window(window);
+        if let (Some(window), Some(target_display)) = (&opened, target_display) {
+            let saved_display = Storage::get_item(LAST_DISPLAY_KEY)
+                .and_then(|raw| raw.parse().ok())
+                .map(DisplayId);
+            if saved_display != Some(target_display) {
+                // The normal restore command wins over the default display.
+                // Center its restored size on the target before first show.
+                window.center(Some(target_display));
+            }
+        }
         if opened.is_none() {
             self.closed();
         }
@@ -247,6 +307,17 @@ impl Blitz {
         self.source
             .snapshot()
             .is_ok_and(|snapshot| snapshot.rope.len_bytes() != 0)
+    }
+
+    pub(super) fn blocks_restart(&self) -> bool {
+        self.source.track();
+        self.invocation.with(Option::is_some)
+            || self.sending.get()
+            || self.gate.busy()
+            || !self
+                .source
+                .snapshot()
+                .is_ok_and(|snapshot| snapshot.rope.len_bytes() == 0)
     }
 
     fn clear(&self) {
@@ -348,10 +419,17 @@ impl Blitz {
             spawn(async move {
                 let destination = target.clone();
                 let result = blocking(move || destination.insert(origin, &text)).await;
-                blitz.sending.set(false);
+                let focus_restored = if matches!(&result, Ok(Ok(()))) {
+                    restore_target_focus(&target, origin).await
+                } else {
+                    false
+                };
+                if !blitz.sending.try_set(false) {
+                    return;
+                }
                 match result {
                     Ok(Ok(())) => {
-                        if target.restore_focus(origin) {
+                        if focus_restored {
                             blitz.close_draft();
                         } else {
                             blitz
@@ -398,6 +476,13 @@ impl Blitz {
 
     fn view(self: Rc<Self>) -> impl IntoElement {
         self.bind_shortcuts();
+        let window = current_window();
+        let display = computed(move || window.state().and_then(|state| state.display));
+        effect(move || {
+            if let Some(display) = display.get() {
+                let _ = Storage::set_item(LAST_DISPLAY_KEY, display.0.to_string());
+            }
+        });
         let close = self.clone();
         let copy = self.clone();
         let send = self.clone();
@@ -607,10 +692,43 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
 
 fn capture() -> Invocation {
     #[cfg(windows)]
-    if let Some(target) = windows::Target::capture() {
-        return Invocation::External(target);
+    {
+        let origin = windows::foreground_window();
+        let display = nsh_platform_windows::display_for_window(origin);
+        if let Some(target) = windows::Target::capture(origin, display) {
+            return Invocation::External(target);
+        }
+        return Invocation::Unavailable(display);
     }
-    Invocation::Unavailable
+    #[cfg(not(windows))]
+    Invocation::Unavailable(None)
+}
+
+fn custom_shortcut(keystroke: &str) -> bool {
+    let Ok(shortcut) = Shortcut::parse(keystroke, false) else {
+        return false;
+    };
+    // Ask NSH/Windows once for the public default. If the system claims it,
+    // a user can choose a custom shortcut without any global interception.
+    Shortcut::parse(DEFAULT_SHORTCUT, false).is_ok_and(|default| default != shortcut)
+}
+
+#[cfg(windows)]
+async fn restore_target_focus(target: &windows::Target, origin: usize) -> bool {
+    let activate = target.clone();
+    if !run_on_main_thread(move || activate.request_focus(origin))
+        .await
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    for _ in 0..FOCUS_SETTLE_STEPS {
+        if target.has_focus() {
+            return true;
+        }
+        timer(FOCUS_SETTLE_INTERVAL).await;
+    }
+    target.has_focus()
 }
 
 fn action_button(
@@ -644,11 +762,164 @@ fn action_button(
 mod tests {
     use super::*;
     use nsh_core::{
-        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId,
-        desktop::DesktopCommand,
+        ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
+        ROOT_ID,
+        desktop::{DesktopCommand, WindowRequest},
         element::{Environment, Root},
         platform::Os,
+        time::{Clock, now},
     };
+    use std::time::SystemTime;
+
+    const CUSTOM_SHORTCUT: &str = "ctrl+alt+f9";
+
+    #[component]
+    fn ShortcutHost() -> impl IntoElement {
+        let blitz = Blitz::new();
+        blitz.install(|| CUSTOM_SHORTCUT.to_owned());
+        view()
+    }
+
+    #[test]
+    fn a_contended_custom_global_shortcut_retries_then_keeps_the_new_owner() {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let dimensions = size(px(800.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, dimensions);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: dimensions,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<ShortcutHost>());
+        let registered = registration_requests(&mut core);
+        let [first] = registered.as_slice() else {
+            panic!("expected the initial registration")
+        };
+        respond_to_registration(&mut core, *first, false);
+        assert!(registration_requests(&mut core).is_empty());
+        clock.advance_to(now() + RETRY_SHORTCUT_INTERVAL - Duration::from_millis(1));
+        assert!(registration_requests(&mut core).is_empty());
+        clock.advance_to(now() + Duration::from_millis(1));
+        let retried = registration_requests(&mut core);
+        let [next] = retried.as_slice() else {
+            panic!("expected one retry")
+        };
+        assert_ne!(*next, *first);
+
+        respond_to_registration(&mut core, *next, true);
+        assert!(registration_requests(&mut core).is_empty());
+        for _ in 0..3 {
+            clock.advance_to(now() + RETRY_SHORTCUT_INTERVAL);
+            assert!(
+                registration_requests(&mut core).is_empty(),
+                "the owner must not register again"
+            );
+        }
+        assert!(custom_shortcut(CUSTOM_SHORTCUT));
+        assert!(!custom_shortcut(DEFAULT_SHORTCUT));
+        assert!(!custom_shortcut("not-a-shortcut"));
+    }
+
+    fn registration_requests(core: &mut Core<ApproxTextEngine>) -> Vec<u32> {
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            core.run_component_tasks();
+            core.run_frame(now());
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let MountItem::Command {
+                        command: Command::Desktop(command),
+                        ..
+                    } = item
+                    {
+                        if let DesktopCommand::RegisterGlobalShortcut { id, shortcut } = *command {
+                            assert_eq!(shortcut, Shortcut::parse(CUSTOM_SHORTCUT, false).unwrap());
+                            requests.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        requests
+    }
+
+    fn respond_to_registration(core: &mut Core<ApproxTextEngine>, id: u32, available: bool) {
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::Menu,
+            &EventPayload::Map(vec![
+                ("id", PayloadValue::Number(f64::from(id))),
+                ("registered", PayloadValue::Bool(available)),
+            ]),
+        ));
+    }
+
+    #[test]
+    fn rejected_external_target_keeps_its_opening_display_without_a_writeback_ticket() {
+        let display = DisplayId(42);
+        let mode = Invocation::Unavailable(Some(display));
+        assert_eq!(mode.display(), Some(display));
+        assert!(mode.external());
+        assert_eq!(Invocation::Internal.display(), None);
+        #[cfg(windows)]
+        assert_eq!(nsh_platform_windows::display_for_window(0), None);
+    }
+
+    #[component]
+    fn DisplayBlitzHost() -> impl IntoElement {
+        let blitz = Blitz::new();
+        Storage::set_item(LAST_DISPLAY_KEY, "12").unwrap();
+        button()
+            .accessibility_label("从外部显示器唤起")
+            .on_press(move |_: &()| blitz.open(Invocation::Unavailable(Some(DisplayId(42)))))
+    }
+
+    #[test]
+    fn external_open_restores_bounds_then_centers_on_the_captured_display() {
+        let dimensions = size(px(800.0), px(600.0));
+        let mut core = Core::new(ApproxTextEngine, dimensions);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: dimensions,
+            ..Default::default()
+        });
+        core.mount_root(&Root::of::<DisplayBlitzHost>());
+        let host = core.commit().expect("host mounts");
+        let trigger = host
+            .items
+            .iter()
+            .find_map(|item| label(item, "从外部显示器唤起"))
+            .unwrap();
+        assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+        let opened = core.commit().expect("external window mounts");
+        let mut opens = None;
+        let mut centers = None;
+        for item in &opened.items {
+            let MountItem::Command {
+                id,
+                command: Command::Desktop(command),
+            } = item
+            else {
+                continue;
+            };
+            match command.as_ref() {
+                DesktopCommand::OpenWindow(open) if open.options.id == WINDOW_ID => {
+                    assert_eq!(open.options.display, Some(DisplayId(42)));
+                    assert!(open.options.restore_bounds);
+                    opens = Some(*id);
+                }
+                DesktopCommand::Request(WindowRequest::Center { display }) => {
+                    assert_eq!(*display, Some(DisplayId(42)));
+                    assert_eq!(opens, Some(*id), "center follows the restore/open command");
+                    centers = Some(*id);
+                }
+                _ => {}
+            }
+        }
+        assert!(opens.is_some());
+        assert_eq!(opens, centers);
+    }
 
     #[component]
     fn BlitzHost() -> impl IntoElement {
@@ -742,6 +1013,20 @@ mod tests {
         let _entered = runtime.enter();
         let workbench = NativeView::fixture("workbench stays here");
         let blitz = Blitz::new();
+        assert!(
+            !blitz.blocks_restart(),
+            "an empty closed draft permits restart"
+        );
+        blitz.invocation.set(Some(Invocation::Internal));
+        assert!(blitz.blocks_restart(), "an open window reserves its draft");
+        blitz.closed();
+        blitz.source.set_composing(true);
+        assert!(
+            blitz.blocks_restart(),
+            "composition may produce unsaved text"
+        );
+        blitz.source.set_composing(false);
+        assert!(!blitz.blocks_restart());
         let draft = "# 新标题\n\n- [ ] 草稿😀 &amp;\n";
         let snapshot = blitz.source.snapshot().unwrap();
         blitz
@@ -758,9 +1043,13 @@ mod tests {
             )
             .unwrap();
 
-        blitz.invocation.set(Some(Invocation::Unavailable));
+        blitz.invocation.set(Some(Invocation::Unavailable(None)));
         blitz.closed();
         assert_eq!(blitz.draft().unwrap(), draft);
+        assert!(
+            blitz.blocks_restart(),
+            "a closed draft retains unsaved text"
+        );
         assert_eq!(
             workbench.snapshot().unwrap().rope.to_string(),
             "workbench stays here"
@@ -779,8 +1068,16 @@ mod tests {
         blitz.source.set_composing(false);
         blitz.clear();
         assert_eq!(blitz.draft().unwrap(), "");
+        assert!(
+            !blitz.blocks_restart(),
+            "cleared closed draft permits restart"
+        );
         blitz.gate.shell_history(true).unwrap();
         assert_eq!(blitz.draft().unwrap(), draft);
+        assert!(
+            blitz.blocks_restart(),
+            "undo makes the retained draft unsaved again"
+        );
         assert_eq!(
             workbench.snapshot().unwrap().rope.to_string(),
             "workbench stays here"

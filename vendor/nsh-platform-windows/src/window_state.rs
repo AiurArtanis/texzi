@@ -57,6 +57,15 @@ pub(crate) fn displays() -> Vec<Display> {
     with_screens(Screens::displays)
 }
 
+/// The display that contains a known top-level native window. Resolves the
+/// handle through the same stable display IDs as [`nsh_core::element::desktop::displays`].
+pub fn display_for_window(handle: usize) -> Option<DisplayId> {
+    if handle == 0 {
+        return None;
+    }
+    state(HWND(handle as *mut std::ffi::c_void))?.display
+}
+
 /// A top-level window, not a child of the embedding app's.
 pub(crate) fn top_level(hwnd: HWND) -> bool {
     // SAFETY: a plain query of a window of this thread.

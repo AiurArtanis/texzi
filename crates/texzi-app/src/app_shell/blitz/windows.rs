@@ -8,6 +8,7 @@ use std::{
     sync::Arc,
 };
 
+use nsh_core::desktop::DisplayId;
 use windows_sys::Win32::{
     Foundation::{HANDLE, HWND, WAIT_TIMEOUT},
     Security::{
@@ -43,6 +44,7 @@ pub(super) struct Target {
     facts: EditFacts,
     integrity: u32,
     caption: Arc<str>,
+    display: Option<DisplayId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +62,8 @@ pub(super) enum InsertError {
 }
 
 impl Target {
-    pub(super) fn capture() -> Option<Self> {
-        let window = foreground();
+    pub(super) fn capture(window: usize, display: Option<DisplayId>) -> Option<Self> {
+        let window = window as HWND;
         let (thread, pid) = thread_process(window)?;
         if pid == std::process::id() {
             return None;
@@ -92,11 +94,16 @@ impl Target {
             facts,
             integrity,
             caption: caption.into(),
+            display,
         })
     }
 
     pub(super) fn caption(&self) -> &str {
         &self.caption
+    }
+
+    pub(super) fn display(&self) -> Option<DisplayId> {
+        self.display
     }
 
     pub(super) fn insert(&self, origin: usize, text: &str) -> Result<(), InsertError> {
@@ -116,13 +123,12 @@ impl Target {
         if focus.hwndFocus != edit || !usable_focus(&focus) {
             return Err(not_sent);
         }
-        if edit_facts(edit) != Some(self.facts) {
-            return Err(not_sent);
-        }
         let payload = replacement(text, self.facts).ok_or(not_sent)?;
-        if foreground() != origin
-            || thread_process(edit) != Some((self.thread, self.pid))
-            || gui_thread(self.thread).is_none_or(|now| now.hwndFocus != edit)
+        if verify_window(window, edit, self.thread, self.pid).is_none()
+            || edit_facts(edit) != Some(self.facts)
+            || gui_thread(self.thread)
+                .is_none_or(|now| now.hwndFocus != edit || !usable_focus(&now))
+            || foreground() != origin
         {
             return Err(not_sent);
         }
@@ -142,7 +148,7 @@ impl Target {
         Ok(())
     }
 
-    pub(super) fn restore_focus(&self, origin: usize) -> bool {
+    pub(super) fn request_focus(&self, origin: usize) -> bool {
         let origin = origin as HWND;
         let window = self.window as HWND;
         let edit = self.edit as HWND;
@@ -153,7 +159,7 @@ impl Target {
             return false;
         }
         match foreground() {
-            active if active == window => true,
+            active if active == window => self.has_focus(),
             active if active == origin && is_blitz(origin) => {
                 // A user-authorized action while our own window is foreground.
                 // Windows may still refuse; never attach queues or force focus.
@@ -162,11 +168,26 @@ impl Target {
             _ => false,
         }
     }
+
+    pub(super) fn has_focus(&self) -> bool {
+        let window = self.window as HWND;
+        let edit = self.edit as HWND;
+        foreground() == window
+            && process_alive(&self.process)
+            && verify_window(window, edit, self.thread, self.pid).is_some()
+            && gui_thread(self.thread).is_some_and(|focus| {
+                focus.hwndActive == window && focus.hwndFocus == edit && usable_focus(&focus)
+            })
+    }
 }
 
 pub(super) fn active_blitz() -> Option<usize> {
     let window = foreground();
     is_blitz(window).then_some(window as usize)
+}
+
+pub(super) fn foreground_window() -> usize {
+    foreground() as usize
 }
 
 fn is_blitz(window: HWND) -> bool {
@@ -240,9 +261,9 @@ fn edit_facts(edit: HWND) -> Option<EditFacts> {
     {
         return None;
     }
-    let (start, end) = selection(edit)?;
     let length = message(edit, WM_GETTEXTLENGTH, 0, 0)?;
     let capacity = message(edit, EM_GETLIMITTEXT, 0, 0)?;
+    let (start, end) = selection(edit)?;
     // An existing selection is user data: write-back never replaces it.
     (start == end && end <= length && length <= capacity).then_some(EditFacts {
         caret: start,

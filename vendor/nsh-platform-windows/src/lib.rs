@@ -98,6 +98,7 @@ pub use crate::window::{
     ZenFullScreen, app_window_has_transparent_composition, enter_zen_full_screen,
     exit_zen_full_screen,
 };
+pub use crate::window_state::display_for_window;
 pub use nsh_core::{
     Cursor, file_type,
     platform::{Appearance, Locale},
