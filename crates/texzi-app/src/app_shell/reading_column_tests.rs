@@ -4,7 +4,7 @@ use nsh_core::{
     element::{JsEvent, Root, RustCall, RustOp, ToJs},
     platform::Os,
 };
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 
 thread_local! {
     static START_RICH: Cell<bool> = const { Cell::new(true) };
@@ -12,6 +12,7 @@ thread_local! {
 }
 
 const TOOLBAR_SCROLL_MARKER: &str = "QA105 reading line.";
+const TOOLBAR_FOLD_MARKER: &str = "QA105 folding title";
 
 #[component]
 fn ReadingColumnFixture() -> impl IntoElement {
@@ -28,8 +29,8 @@ fn ReadingColumnFixture() -> impl IntoElement {
 #[component]
 fn StickyToolbarFixture() -> impl IntoElement {
     let shell = Shell::new();
-    let mut source = format!("{TOOLBAR_SCROLL_MARKER}\n\n");
-    for row in 1..=40 {
+    let mut source = format!("{TOOLBAR_SCROLL_MARKER}\n\n# {TOOLBAR_FOLD_MARKER}\n\n");
+    for row in 1..=168 {
         source.push_str(&format!("Body paragraph {row}.\n\n"));
     }
     let doc = shell.add_with_mode(
@@ -178,20 +179,36 @@ fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_care
         let mut toolbar: Option<NodeId> = None;
         let mut scroll: Option<NodeId> = None;
         let mut text: Option<NodeId> = None;
+        let mut heading: Option<NodeId> = None;
+        let mut fold: Option<NodeId> = None;
+        let mut behaviors = HashMap::new();
+        let mut extents = HashMap::new();
         settle_layout(&mut core, |item| match item {
             MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
                 Some("texzi.rich.sticky-toolbar") => toolbar = Some(id),
                 Some("rich-editor-document-scroll") => scroll = Some(id),
+                Some("rich-editor-leading-fold") => fold = Some(id),
                 _ => {}
             },
             MountItem::Text { id, text: line, .. } if line.text == TOOLBAR_SCROLL_MARKER => {
                 text = Some(id)
+            }
+            MountItem::Text { id, text: line, .. } if line.text == TOOLBAR_FOLD_MARKER => {
+                heading = Some(id)
+            }
+            MountItem::ScrollBehavior { id, behavior } => {
+                behaviors.insert(id, *behavior);
+            }
+            MountItem::ScrollContent { id, size } => {
+                extents.insert(id, size);
             }
             _ => {}
         });
         let toolbar = toolbar.expect("mounted workbench toolbar");
         let scroll = scroll.expect("mounted document scroller");
         let text = text.expect("measured first line");
+        let heading = heading.expect("measured heading");
+        let fold = fold.expect("mounted leading fold button");
         let (_, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
         let inspect_doc = doc.clone();
         let (initial, selection, revision) = inspect(&mut core, move || {
@@ -206,6 +223,7 @@ fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_care
         let fixed = core.measure(toolbar).unwrap();
         let viewport = core.measure(scroll).unwrap();
         let first = core.measure(text).unwrap();
+        let heading_y = core.measure(heading).unwrap().page.y;
         assert_eq!(fixed.frame.size.height, px(39.0));
         assert_eq!(viewport.page.y, fixed.page.y, "{width} DIP");
         let initial_gap = first.page.y - fixed.page.y - fixed.frame.size.height;
@@ -214,6 +232,22 @@ fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_care
             "scrolling document padding: {initial_gap:?}"
         );
         assert!(initial.is_some());
+
+        let mut scrollbar = nsh_core::scroll::ScrollState::default();
+        scrollbar.content = extents[&scroll];
+        scrollbar.behavior = behaviors.remove(&scroll).unwrap();
+        scrollbar.indicator = true;
+        let viewport_size = viewport.frame.size;
+        let (thumb, _) = scrollbar
+            .thumb(viewport_size)
+            .expect("vertical thumb on a long document");
+        assert_eq!(thumb.size.height, px(32.0));
+        assert!(thumb.origin.y >= fixed.frame.size.height);
+        let grab = Point::new(
+            thumb.origin.x + thumb.size.width * 0.5,
+            thumb.origin.y + thumb.size.height * 0.5,
+        );
+        assert!(scrollbar.grabs_thumb(viewport_size, grab));
 
         let scroll_to = first.page.y - fixed.page.y - px(10.0);
         let inspect_doc = doc.clone();
@@ -245,6 +279,22 @@ fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_care
         assert!(covered.is_none());
         assert_eq!(kept, selection);
         assert_eq!(source_revision, revision);
+
+        let fold_covered_at = heading_y - fixed.page.y;
+        let inspect_doc = doc.clone();
+        inspect(&mut core, move || {
+            inspect_doc
+                .rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .set_scroll_top(fold_covered_at.0);
+        });
+        core.set_scroll_offset(scroll, Point::new(px(0.0), fold_covered_at), u32::MAX);
+        settle_layout(&mut core, |_| {});
+        assert!(
+            core.measure(fold).is_none(),
+            "covered gutter action remains mounted"
+        );
 
         let (restored, caret, requested) = inspect(&mut core, move || {
             let api = doc.rich_reference.api::<RichEditorApi>().unwrap();

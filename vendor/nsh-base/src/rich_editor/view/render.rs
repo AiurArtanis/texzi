@@ -118,6 +118,10 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                     .element_ref(&rv.scroll)
                     .test_id("rich-editor-document-scroll")
                     .flex_auto()
+                    .scrollbar_inset(move || EdgeInsets {
+                        top: props.viewport_top_inset.get(),
+                        ..EdgeInsets::default()
+                    })
                     // The editor's own taps keep its keyboard (Android's scroll
                     // views dismiss it on a tap otherwise).
                     .keyboard_taps(KeyboardTaps::Always)
