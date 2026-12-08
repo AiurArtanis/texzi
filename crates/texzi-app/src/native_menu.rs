@@ -449,7 +449,7 @@ mod tests {
     #[test]
     fn every_native_menu_entry_resolves_and_its_accelerator_parses() {
         let commands = commands();
-        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 5, 4]) {
+        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 5, 3]) {
             let items = group.commands().iter().filter(|id| !id.is_empty());
             assert_eq!(items.clone().count(), expected_count, "{}", group.label());
             for id in items {

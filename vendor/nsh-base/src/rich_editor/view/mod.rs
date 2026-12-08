@@ -478,9 +478,17 @@ impl RichEditorApi {
         if height <= 0.0 || !anchor.parent().is_textblock() {
             return None;
         }
-        let start = self.rv.session.coords_at_pos(anchor.start(anchor.depth));
-        let end = self.rv.session.coords_at_pos(anchor.end(anchor.depth));
-        let (Some(start), Some(end)) = (start, end) else {
+        // Use the mounted paragraph's layout, not its endpoint carets.
+        // The caret at a composition's start intentionally stays before
+        // its preedit span, including when the span wraps at the end.
+        let bounds = {
+            let geo = self.rv.geo.borrow();
+            geo.text_at(anchor.start(anchor.depth))
+                .and_then(|id| geo.text_box(id))
+                .map(|(origin, text)| (origin.y.0, text.frame.size.height.0))
+                .filter(|(_, height)| *height > 0.0)
+        };
+        let Some((y, paragraph_height)) = bounds else {
             // A remote anchor can be outside the mounted block window.
             // Its logical side of the viewport remains exact.
             let visible = self.visible_document_range()?;
@@ -493,9 +501,7 @@ impl RichEditorApi {
                 None
             };
         };
-        let first = start.origin.y.0 - top;
-        let last = end.origin.y.0 + end.size.height.0 - top;
-        (first < last).then_some((first, last, height))
+        Some((y - top, y + paragraph_height - top, height))
     }
 
     /// Document coordinate at the top of the unobstructed viewport layer.

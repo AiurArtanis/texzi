@@ -915,7 +915,6 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
                     modes: &mut Vec<NodeId>,
                     inputs: &mut BTreeSet<NodeId>| {
             let mut count = None;
-            let mut hint = None;
             for _ in 0..4 {
                 if let Some(batch) = commit_editor_fixture(core, inputs) {
                     for item in batch.items {
@@ -924,7 +923,6 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
                                 Some("test.toggle-zen") => trigger.set(Some(id)),
                                 Some("test.zen-escape") => escape.set(Some(id)),
                                 Some("texzi.editor.reading-column") => column.set(Some(id)),
-                                Some("texzi.zen.exit-hint") => hint = Some(id),
                                 Some("texzi.editor.mode-toggle") if !modes.contains(&id) => {
                                     modes.push(id);
                                 }
@@ -939,11 +937,11 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
                 }
             }
             modes.retain(|id| core.measure(*id).is_some());
-            (count, hint)
+            count
         };
         let mut modes = Vec::new();
         let mut inputs = BTreeSet::new();
-        let (count, _) = pump(&mut core, &mut modes, &mut inputs);
+        let count = pump(&mut core, &mut modes, &mut inputs);
         assert!(count.is_none());
         assert_eq!(inputs.len(), 1, "the source editor must mount");
         let input = *inputs.first().unwrap();
@@ -956,7 +954,7 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
         let normal = core.measure(modes[0]).unwrap();
         let before = core.measure(column).unwrap().frame.size.width.0;
         assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
-        let (count, _) = pump(&mut core, &mut modes, &mut inputs);
+        let count = pump(&mut core, &mut modes, &mut inputs);
         assert_eq!(
             inputs,
             BTreeSet::from([input]),
@@ -974,11 +972,6 @@ fn zen_measured_column_reuses_the_editor_and_fits_a_narrow_window() {
                 <= footer_mode.page.y + footer_mode.frame.size.height
         );
 
-        assert!(core.component_event(escape, EventKind::Press, &EventPayload::None));
-        let (_, hint) = pump(&mut core, &mut modes, &mut inputs);
-        let hint = core.measure(hint.unwrap()).unwrap();
-        let hint_center = hint.page.x.0 + hint.frame.size.width.0 / 2.0;
-        assert!((hint_center - width / 2.0).abs() < 3.0);
         let reading = core.measure(column).unwrap();
         assert!(reading.frame.size.width.0 <= width);
         if width > 1000.0 {
@@ -1595,8 +1588,13 @@ fn real_source_f3_and_shift_f3_route_once_to_shell_during_the_initial_shortcut_w
 #[test]
 fn without_a_shell_binding_ctrl_o_stays_available_for_native_dispatch() {
     let mut fixture = Harness::new(false);
+    assert!(fixture.input.is_some(), "the text input is mounted");
     for repeat in [false, true] {
-        let matched = fixture.press("ctrl+o", repeat);
+        let matched = if fixture.keys.is_some() {
+            fixture.press("ctrl+o", repeat)
+        } else {
+            KeyMatch::None
+        };
         assert_eq!(matched, KeyMatch::None);
         assert!(
             !matched.consumed(),

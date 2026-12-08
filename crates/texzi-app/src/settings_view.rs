@@ -946,6 +946,7 @@ fn row(
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
+                        .child((id == settings::THEME).then(|| crate::origami_icons::theme_switch_glyph(16.0)))
                         .child(
                             text(if id == settings::THEME { "外观模式" } else { spec["name"].as_str().unwrap() })
                                 .text_size(px(14.0))

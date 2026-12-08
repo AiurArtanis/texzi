@@ -260,7 +260,7 @@ impl Geometry {
     }
 
     /// Textblock `id`'s text box in the content box.
-    fn text_box(&self, id: u64) -> Option<(Point<Points>, &TextGeo)> {
+    pub(super) fn text_box(&self, id: u64) -> Option<(Point<Points>, &TextGeo)> {
         let geo = self.texts.get(&id)?;
         let origin = self.origin(geo.owner.unwrap_or(id))?;
         Some((

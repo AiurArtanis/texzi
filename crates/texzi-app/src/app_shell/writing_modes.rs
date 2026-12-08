@@ -622,6 +622,7 @@ mod tests {
         core.mount_root(&Root::new::<SpotlightWorkbench>(|| ()));
         let mut bands = std::collections::HashSet::new();
         let mut inputs = std::collections::HashSet::new();
+        let mut preedit = std::collections::HashSet::new();
         let mut settle_band = |core: &mut Core<ApproxTextEngine>| {
             settle_layout(core, |item| match item {
                 MountItem::ViewProps { id, props }
@@ -633,9 +634,17 @@ mod tests {
                 MountItem::Input { id, config } if config.multiline => {
                     inputs.insert(id);
                 }
+                MountItem::Text { id, text, .. } => {
+                    if text.text.contains("pinyin pinyin") {
+                        preedit.insert(id);
+                    } else {
+                        preedit.remove(&id);
+                    }
+                }
                 MountItem::Delete { id } => {
                     bands.remove(&id);
                     inputs.remove(&id);
+                    preedit.remove(&id);
                 }
                 _ => {}
             });
@@ -648,9 +657,16 @@ mod tests {
                 1,
                 "only the active group's Spotlight is laid out"
             );
-            (bounds[0], inputs.iter().copied().collect::<Vec<NodeId>>())
+            let composing = preedit
+                .iter()
+                .find_map(|&id| core.measure(id).filter(|rect| rect.page.x.0 >= 480.0));
+            (
+                bounds[0],
+                inputs.iter().copied().collect::<Vec<NodeId>>(),
+                composing,
+            )
         };
-        let (initial, _) = settle_band(&mut core);
+        let (initial, _, _) = settle_band(&mut core);
         let (shell, left, right) = SPOTLIGHT.with(|slot| slot.take().unwrap());
         assert!(initial.page.x.0 >= 480.0, "{initial:?}");
         let view = right.clone();
@@ -659,7 +675,7 @@ mod tests {
             let right_of_break = api.selection_state().doc().child(0).node_size() as u32 + 3;
             api.set_selection(2, right_of_break);
         });
-        let (selected, inputs) = settle_band(&mut core);
+        let (selected, inputs, _) = settle_band(&mut core);
         assert!(
             (selected.page.y - initial.page.y).0.abs() <= 1.0,
             "{selected:?}"
@@ -699,7 +715,7 @@ mod tests {
                     api.scroll_top() >= 849.0
                 }
             }));
-            let (band, _) = settle_band(&mut core);
+            let (band, _, _) = settle_band(&mut core);
             assert!(
                 (band.frame.size.height.0 - 8.0).abs() <= 1.0,
                 "the remote anchor is an edge marker: {band:?}"
@@ -719,7 +735,8 @@ mod tests {
                 api.set_scroll_top(0.0);
             }
         });
-        let (caret, _) = settle_band(&mut core);
+        let (caret, _, _) = settle_band(&mut core);
+        assert!((caret.frame.size.height.0 - 24.0).abs() <= 1.0, "{caret:?}");
         let compose = |core: &mut Core<ApproxTextEngine>, composing, text: &str| {
             assert!(core.component_event(
                 input,
@@ -730,26 +747,74 @@ mod tests {
                 ]),
             ));
         };
+        let selection = |core: &mut Core<ApproxTextEngine>| {
+            let doc = right.clone();
+            inspect(core, move || {
+                let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                let state = api.selection_state();
+                (state.selection().anchor(), state.selection().head())
+            })
+        };
         let source = spotlight_source();
         let source_bytes = |core: &mut Core<ApproxTextEngine>| {
             let doc = right.clone();
             inspect(core, move || doc.source.current_body().unwrap().to_utf8())
         };
-        compose(&mut core, true, &"pinyin ".repeat(60));
-        let (wrapped, _) = settle_band(&mut core);
-        assert!(
-            (wrapped.page.y - caret.page.y).0.abs() <= 1.0,
-            "{wrapped:?}"
-        );
-        assert!(
-            wrapped.frame.size.height.0 > caret.frame.size.height.0 + 16.0,
-            "Spotlight must cover every wrapped preedit line: {caret:?} -> {wrapped:?}"
-        );
-        assert_eq!(source_bytes(&mut core), source.as_bytes());
-        compose(&mut core, false, "");
-        let (cancelled, _) = settle_band(&mut core);
-        assert_eq!(cancelled.frame.size.height, caret.frame.size.height);
-        assert_eq!(source_bytes(&mut core), source.as_bytes());
+        for trailing in [false, true] {
+            inspect(&mut core, {
+                let doc = right.clone();
+                move || {
+                    let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                    let first = api.selection_state().doc().child(0).node_size() as u32;
+                    let caret = if trailing { first - 1 } else { 2 };
+                    api.set_selection(caret, caret);
+                }
+            });
+            let _ = settle_band(&mut core);
+            let anchor = selection(&mut core);
+            assert_eq!(anchor.0, anchor.1);
+            assert_eq!(anchor.0 == 2, !trailing);
+            compose(&mut core, true, &"pinyin ".repeat(60));
+            let (wrapped, _, paint) = settle_band(&mut core);
+            assert!(inspect(&mut core, {
+                let doc = right.clone();
+                move || doc.gate.busy()
+            }));
+            let paint = paint.expect("the right rich paragraph emitted the actual preedit text");
+            assert!(
+                paint.frame.size.height.0 > caret.frame.size.height.0 + 16.0,
+                "the rich editor's own text layout must wrap: {caret:?} -> {paint:?}"
+            );
+            assert!(
+                (wrapped.page.y - caret.page.y).0.abs() <= 1.0,
+                "{wrapped:?}"
+            );
+            assert!(
+                (wrapped.frame.size.height - paint.frame.size.height)
+                    .0
+                    .abs()
+                    <= 1.0,
+                "Spotlight must cover every painted preedit line: {wrapped:?} vs {paint:?}"
+            );
+            assert_eq!(source_bytes(&mut core), source.as_bytes());
+            assert_eq!(selection(&mut core), anchor);
+            compose(&mut core, false, "");
+            let (cancelled, _, paint) = settle_band(&mut core);
+            assert!(paint.is_none(), "the canceled preedit no longer renders");
+            assert_eq!(cancelled.frame.size.height, caret.frame.size.height);
+            assert_eq!(source_bytes(&mut core), source.as_bytes());
+            assert_eq!(selection(&mut core), anchor);
+        }
+        inspect(&mut core, {
+            let doc = right.clone();
+            move || {
+                doc.rich_reference
+                    .api::<RichEditorApi>()
+                    .unwrap()
+                    .set_selection(2, 2)
+            }
+        });
+        let _ = settle_band(&mut core);
 
         compose(&mut core, true, "ni");
         assert!(core.component_event(
@@ -766,8 +831,10 @@ mod tests {
             let doc = right.clone();
             move || doc.gate.busy()
         }));
+        assert_eq!(selection(&mut core), (2, 2));
         compose(&mut core, false, "");
         let _ = settle_band(&mut core);
+        assert_eq!(selection(&mut core), (3, 3));
         assert_eq!(
             source_bytes(&mut core),
             source.replacen("First", "F你irst", 1).as_bytes()
@@ -778,7 +845,7 @@ mod tests {
         }));
 
         inspect(&mut core, move || shell.focus_group(1));
-        let (other, _) = settle_band(&mut core);
+        let (other, _, _) = settle_band(&mut core);
         assert!(other.page.x.0 < 480.0, "{other:?}");
         assert_eq!(
             inspect(&mut core, move || left
@@ -788,6 +855,8 @@ mod tests {
                 .to_utf8()),
             source.replacen("First", "F你irst", 1).as_bytes()
         );
+        drop(core);
+        runtime.block_on(tokio::task::yield_now());
     }
 
     #[cfg(windows)]
