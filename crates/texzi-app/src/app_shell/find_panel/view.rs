@@ -97,7 +97,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
             let compact = signal(false);
             let query_focused = signal(false);
             let nav_width = move || px(if compact.get() { 22.0 } else { 27.0 });
-            let glyph = move || {
+            let mode_glyph = move || {
                 if mode.get() == "replace" {
                     "⌄"
                 } else {
@@ -127,7 +127,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .flex_shrink_0()
                         .rounded(px(7.0))
                         .app_class(CONTROL_STATES)
-                        .child(text(glyph))
+                        .child(text(mode_glyph))
                         .on_press(move |_: &()| {
                             if expand.panel.get() == "replace" {
                                 expand.panel.set("find".into());

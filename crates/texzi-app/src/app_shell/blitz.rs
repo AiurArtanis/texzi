@@ -16,7 +16,9 @@ use nsh_core::{
     desktop::{DisplayId, Shortcut, TitleBarOptions, TitleBarStyle, WindowKind, WindowPosition},
     element::{
         ClipboardWrite, KeyOptions, SignalEquals, blocking, create_root,
-        desktop::{WindowRef, current_window, open_window, register_global_shortcut, window},
+        desktop::{
+            WindowRef, current_window, displays, open_window, register_global_shortcut, window,
+        },
         on_key_with, run_on_main_thread, timer,
     },
     keymap::When,
@@ -198,8 +200,23 @@ impl Blitz {
             self.gate.to_rich();
         }
         let internal = !invocation.external();
-        let target_display = invocation.display();
-        let display = target_display.or_else(|| self.host.state().and_then(|state| state.display));
+        let saved_display = Storage::get_item(LAST_DISPLAY_KEY)
+            .and_then(|raw| raw.parse().ok())
+            .map(DisplayId);
+        let connected = displays();
+        let recovered_display = saved_display
+            .filter(|saved| connected.iter().all(|display| display.id != *saved))
+            .and_then(|_| {
+                connected
+                    .iter()
+                    .find(|display| display.primary)
+                    .or(connected.first())
+            })
+            .map(|display| display.id);
+        let display = recovered_display
+            .or(saved_display)
+            .or(invocation.display())
+            .or_else(|| self.host.state().and_then(|state| state.display));
         self.warning
             .set(matches!(invocation, Invocation::Unavailable(_)).then_some(TARGET_UNAVAILABLE));
         self.feedback.set(if internal {
@@ -246,15 +263,10 @@ impl Blitz {
             window = window.parent(self.host.id());
         }
         let opened = open_window(window);
-        if let (Some(window), Some(target_display)) = (&opened, target_display) {
-            let saved_display = Storage::get_item(LAST_DISPLAY_KEY)
-                .and_then(|raw| raw.parse().ok())
-                .map(DisplayId);
-            if saved_display != Some(target_display) {
-                // The normal restore command wins over the default display.
-                // Center its restored size on the target before first show.
-                window.center(Some(target_display));
-            }
+        if let (Some(window), Some(recovered_display)) = (&opened, recovered_display) {
+            // Preserve the usual restored dimensions, and move before first
+            // show only when the saved monitor actually disconnected.
+            window.center(Some(recovered_display));
         }
         if opened.is_none() {
             self.closed();
@@ -764,7 +776,7 @@ mod tests {
     use nsh_core::{
         ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
         ROOT_ID,
-        desktop::{DesktopCommand, WindowRequest},
+        desktop::{DesktopCommand, Display, WindowRequest},
         element::{Environment, Root},
         platform::Os,
         time::{Clock, now},
@@ -866,17 +878,34 @@ mod tests {
         assert_eq!(nsh_platform_windows::display_for_window(0), None);
     }
 
+    thread_local! {
+        static DISPLAY_TEST_OPEN: Cell<(Option<DisplayId>, bool)> = const { Cell::new((None, true)) };
+    }
+
     #[component]
     fn DisplayBlitzHost() -> impl IntoElement {
         let blitz = Blitz::new();
-        Storage::set_item(LAST_DISPLAY_KEY, "12").unwrap();
+        let (saved, external) = DISPLAY_TEST_OPEN.get();
+        if let Some(saved) = saved {
+            Storage::set_item(LAST_DISPLAY_KEY, saved.0.to_string()).unwrap();
+        } else {
+            Storage::remove_item(LAST_DISPLAY_KEY);
+        }
         button()
-            .accessibility_label("从外部显示器唤起")
-            .on_press(move |_: &()| blitz.open(Invocation::Unavailable(Some(DisplayId(42)))))
+            .accessibility_label("测试闪写显示器")
+            .on_press(move |_: &()| {
+                if external {
+                    blitz.open(Invocation::Unavailable(Some(DisplayId(42))));
+                } else {
+                    blitz.open_internal();
+                }
+            })
     }
 
-    #[test]
-    fn external_open_restores_bounds_then_centers_on_the_captured_display() {
+    fn blitz_open_display(
+        saved: Option<DisplayId>,
+        external: bool,
+    ) -> (Option<DisplayId>, Option<DisplayId>) {
         let dimensions = size(px(800.0), px(600.0));
         let mut core = Core::new(ApproxTextEngine, dimensions);
         core.set_environment(Environment {
@@ -884,16 +913,27 @@ mod tests {
             window: dimensions,
             ..Default::default()
         });
+        let primary = Bounds::new(point(px(0.0), px(0.0)), dimensions);
+        let secondary = Bounds::new(point(px(800.0), px(0.0)), dimensions);
+        core.set_displays(
+            [
+                Display::new(DisplayId(1), primary, primary, true),
+                Display::new(DisplayId(42), secondary, secondary, false),
+            ]
+            .into(),
+        );
+        DISPLAY_TEST_OPEN.set((saved, external));
         core.mount_root(&Root::of::<DisplayBlitzHost>());
         let host = core.commit().expect("host mounts");
         let trigger = host
             .items
             .iter()
-            .find_map(|item| label(item, "从外部显示器唤起"))
+            .find_map(|item| label(item, "测试闪写显示器"))
             .unwrap();
         assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
         let opened = core.commit().expect("external window mounts");
         let mut opens = None;
+        let mut display = None;
         let mut centers = None;
         for item in &opened.items {
             let MountItem::Command {
@@ -905,20 +945,44 @@ mod tests {
             };
             match command.as_ref() {
                 DesktopCommand::OpenWindow(open) if open.options.id == WINDOW_ID => {
-                    assert_eq!(open.options.display, Some(DisplayId(42)));
                     assert!(open.options.restore_bounds);
                     opens = Some(*id);
+                    display = open.options.display;
                 }
                 DesktopCommand::Request(WindowRequest::Center { display }) => {
-                    assert_eq!(*display, Some(DisplayId(42)));
                     assert_eq!(opens, Some(*id), "center follows the restore/open command");
-                    centers = Some(*id);
+                    centers = *display;
                 }
                 _ => {}
             }
         }
         assert!(opens.is_some());
-        assert_eq!(opens, centers);
+        (display, centers)
+    }
+
+    #[test]
+    fn first_external_open_defaults_to_the_captured_display() {
+        assert_eq!(blitz_open_display(None, true), (Some(DisplayId(42)), None));
+    }
+
+    #[test]
+    fn both_entries_keep_the_saved_monitor_while_it_is_connected() {
+        for external in [false, true] {
+            assert_eq!(
+                blitz_open_display(Some(DisplayId(1)), external),
+                (Some(DisplayId(1)), None)
+            );
+        }
+    }
+
+    #[test]
+    fn a_disconnected_saved_monitor_centers_both_entries_on_the_primary_display() {
+        for external in [false, true] {
+            assert_eq!(
+                blitz_open_display(Some(DisplayId(12)), external),
+                (Some(DisplayId(1)), Some(DisplayId(1))),
+            );
+        }
     }
 
     #[component]
