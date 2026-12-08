@@ -127,7 +127,6 @@ const SECTIONS: &[&[Entry]] = &[
 pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
     let blocked = shell.clone();
     let restore = shell.clone();
-    let entered = shell.clone();
     let focus_epoch = stored(None::<u64>);
     nsh_base::context_menu()
         .disabled(move || blocked.zen.get() || blocked.escape_blocked())
@@ -136,13 +135,21 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
         .margin(px(6.0))
         .trigger(trigger)
         .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
-            if let nsh_base::ContextMenuEvents::OpenChange(true, _) = event {
-                focus_epoch.replace(Some(entered.goto_line.focus_epoch()));
-            }
-        })
-        .on_cancel(move |_: &()| {
-            if focus_epoch.replace(None) == Some(restore.goto_line.focus_epoch()) {
-                restore.restore_editor_focus();
+            if let nsh_base::ContextMenuEvents::OpenChange(open, reason) = event {
+                let epoch = restore.goto_line.focus_epoch();
+                if *open {
+                    focus_epoch.replace(Some(epoch));
+                } else if focus_epoch.replace(None) == Some(epoch)
+                    && matches!(
+                        reason,
+                        nsh_base::OpenChangeReason::Cancel
+                            | nsh_base::OpenChangeReason::BackdropPress
+                    )
+                {
+                    // An outside press owns its new target. Keyboard dismissal
+                    // restores the page once, while this menu still owns the focus intent.
+                    restore.focus_active_page();
+                }
             }
         })
         .child(dynamic(move || {
