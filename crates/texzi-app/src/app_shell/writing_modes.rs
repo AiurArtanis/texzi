@@ -323,7 +323,12 @@ fn active_pane(shell: &Shell, doc: &Rc<Document>, second: bool) -> bool {
             .is_some_and(|current| Rc::ptr_eq(&current, doc))
 }
 
-pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+pub(super) fn editor_layer(
+    shell: Rc<Shell>,
+    doc: Rc<Document>,
+    second: bool,
+    rich_insets: impl Fn() -> (f32, f32) + 'static,
+) -> impl IntoElement {
     let viewport = signal((0.0, 0.0));
     let target = doc.clone();
     let typing_shell = shell.clone();
@@ -415,23 +420,32 @@ pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
             last_band.set(None);
             return None;
         }
-        let _ = (viewport.get(), mount_epoch.get());
+        let (width, _) = viewport.get();
+        let _ = mount_epoch.get();
         let composing = doc.gate.busy();
         let retain_edge = composing || doc.gate.selection_view().has_selection();
-        let band = if doc.displayed_rich() {
-            doc.rich_reference
+        let (paragraph, span) = if doc.displayed_rich() {
+            let (left, right) = rich_insets();
+            let paragraph = doc
+                .rich_reference
                 .api::<RichEditorApi>()
-                .and_then(|api| api.paragraph_viewport())
+                .and_then(|api| api.paragraph_viewport());
+            (paragraph, Some((left, width - right)))
+        } else if let Some(api) = doc.reference.api::<EditorApi>() {
+            (api.paragraph_viewport(), api.text_viewport_span())
         } else {
-            doc.reference
-                .api::<EditorApi>()
-                .and_then(|api| api.paragraph_viewport())
-        }
-        .and_then(|band| clip_anchor(band, retain_edge));
+            (None, None)
+        };
+        let band = paragraph.and_then(|band| clip_anchor(band, retain_edge));
         // The native input can briefly replace its selection before the
         // composed layout is available. Keep the visible band through it.
-        keep_composing_band(&last_band, composing, band)
+        let band = keep_composing_band(&last_band, composing, band)?;
+        let (left, right) = span?;
+        let (left, right) = (left.clamp(0.0, width), right.clamp(0.0, width));
+        (left < right).then_some((band, (left, width - right)))
     });
+    // The reading column sets the horizontal bounds. Follow the editor
+    // body only on the vertical axis, beneath its breadcrumb.
     view()
         .absolute()
         .inset(px(0.0))
@@ -448,14 +462,19 @@ pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
         .child(when(
             move || spotlight_band.with(Option::is_some),
             move || {
-                let data = move || spotlight_band.get().unwrap_or_default();
+                let layout = move || spotlight_band.get().unwrap_or_default();
+                let data = move || layout().0;
+                let insets = move || layout().1;
                 let top = move || data().0;
                 let bottom = move || data().1;
                 let after = move || data().2 - bottom();
                 let material = || tokens().number("shell-wash") != Some(0.0);
                 view()
                     .absolute()
-                    .inset(px(0.0))
+                    .top_0()
+                    .bottom_0()
+                    .left(move || px(insets().0))
+                    .right(move || px(insets().1))
                     .pointer_events(PointerEvents::None)
                     .child(when(
                         move || material() && top() > 0.0,

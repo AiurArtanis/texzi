@@ -4030,6 +4030,14 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         (width > 0.0 && !zen.get()).then(|| px(width))
     });
 
+    let rich_spotlight_insets = move || {
+        let padding = if zen.get() {
+            0.0
+        } else {
+            horizontal_inset.get()
+        };
+        (padding + gutter_width(), padding)
+    };
     let content = view()
         .test_id("texzi.editor.reading-column")
         .relative()
@@ -4386,7 +4394,13 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         .number_of_lines(1)
                         .text_overflow(EllipsizeMode::Tail),
                 ),
-        );
+        )
+        .child(writing_modes::editor_layer(
+            s.clone(),
+            doc.clone(),
+            second,
+            rich_spotlight_insets,
+        ));
 
     let content = fullscreen_zen::animate_chrome(
         view().flex_1().min_w(px(0.0)).min_h(px(0.0)),
@@ -4433,7 +4447,6 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             second,
                             content,
                         ))
-                        .child(writing_modes::editor_layer(s.clone(), doc.clone(), second))
                         .child(find_panel::overlay(s.clone(), doc))
                         .child(text_transform_panel::overlay(s, second)),
                 )

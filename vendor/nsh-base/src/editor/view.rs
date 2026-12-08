@@ -793,13 +793,22 @@ fn text_area(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) ->
     let a = ed.clone();
     let b = ed.clone();
     let c = lh.clone();
+    let span = ed.text_viewport_span;
+    let measure_text_viewport = move |bounds: &Bounds<Points>| {
+        let left = bounds.origin.x.0;
+        let edges = (left, left + bounds.size.width.0);
+        if span.get_untracked() != edges {
+            span.set(edges);
+        }
+    };
     when(wrap, move || {
         let ed = a.clone();
-        part(view().flex_1().pl(px(4.0)), props, EditorPart::Content).child(rows_box(
-            ed,
-            c.clone(),
-            layer,
-        ))
+        let area = part(view().flex_1().pl(px(4.0)), props, EditorPart::Content);
+        let area = match layer {
+            Layer::Hit => area.on_layout(measure_text_viewport),
+            Layer::Paint => area,
+        };
+        area.child(rows_box(ed, c.clone(), layer))
     })
     .otherwise(move || {
         let ed = b.clone();
@@ -833,7 +842,10 @@ fn text_area(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) ->
             .flex_1()
             .element_ref(&ed.hscroll)
             .on_scroll(move |e: &ScrollEvent| scroll_ed.scroll_x.set(e.offset.x))
-            .on_layout(move |bounds: &Bounds<Points>| layout_ed.text_width.set(bounds.size.width))
+            .on_layout(move |bounds: &Bounds<Points>| {
+                layout_ed.text_width.set(bounds.size.width);
+                measure_text_viewport(bounds);
+            })
             .child(
                 part(
                     view().min_w(relative(1.0)).pl(px(4.0)),

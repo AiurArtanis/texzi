@@ -103,6 +103,8 @@ pub(crate) struct Ed {
     pub(crate) viewport: Signal<Size<Points>>,
     /// The width the text area shows (wrapping and horizontal scrolling).
     pub(crate) text_width: Signal<Points>,
+    /// Horizontal bounds of the text area, excluding the gutter.
+    pub(crate) text_viewport_span: Signal<(f32, f32)>,
     /// Where the rows' box is in the vertical scroll view's content.
     pub(crate) rows_top: Signal<Points>,
     /// The editor has the keyboard focus.
@@ -198,6 +200,7 @@ impl Ed {
             scroll_x: signal(px(0.0)),
             viewport: signal(Size::default()),
             text_width: signal(px(0.0)),
+            text_viewport_span: signal((0.0, 0.0)),
             rows_top: signal(px(0.0)),
             focused: signal(false),
             blink: signal(true),

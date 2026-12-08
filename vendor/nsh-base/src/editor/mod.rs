@@ -550,6 +550,13 @@ impl EditorApi {
         self.ed.paragraph_viewport()
     }
 
+    /// The visible text area's left and right edges in editor coordinates,
+    /// excluding line numbers and folding controls.
+    pub fn text_viewport_span(&self) -> Option<(f32, f32)> {
+        let (left, right) = self.ed.text_viewport_span.get();
+        (left < right).then_some((left, right))
+    }
+
     /// The first one-based line where a windowed highlighter lost context
     /// because of its line budget, if the highlighter has reached such a line.
     pub fn first_highlight_limit_line(&self) -> Option<usize> {
