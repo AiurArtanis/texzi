@@ -38,13 +38,11 @@ use std::{
 struct Probe {
     install_shell: bool,
     calls: RefCell<Vec<String>>,
-    resets: Cell<usize>,
     focus_events: Cell<usize>,
     input_changes: Cell<usize>,
     input_text: RefCell<String>,
     answers: Cell<usize>,
     zen: Cell<bool>,
-    zen_armed: Cell<bool>,
     source: RefCell<Option<Rc<NativeView>>>,
     rich_session: RefCell<Option<EditorSession>>,
 }
@@ -1221,13 +1219,11 @@ impl Probe {
         Rc::new(Self {
             install_shell,
             calls: RefCell::new(Vec::new()),
-            resets: Cell::new(0),
             focus_events: Cell::new(0),
             input_changes: Cell::new(0),
             input_text: RefCell::new("保留输入框正文".into()),
             answers: Cell::new(0),
             zen: Cell::new(false),
-            zen_armed: Cell::new(false),
             source: RefCell::new(None),
             rich_session: RefCell::new(None),
         })
@@ -1249,7 +1245,6 @@ impl Probe {
         let probe = self.clone();
         effect(move || {
             probe.zen.set(shell.zen.get());
-            probe.zen_armed.set(shell.zen_exit.armed.get());
         });
     }
 
@@ -1353,15 +1348,6 @@ fn FocusedRichZenFixture() -> impl IntoElement {
 
 fn bind_fixture_shortcuts(probe: Rc<Probe>) {
     let owner = Owner::current();
-    let armed = signal(true);
-    let reset = probe.clone();
-    // Use the actual early, pass-through Zen observers, not a synthetic
-    // consumed shortcut that could make the old negative control misleading.
-    crate::zen_state::bind_reset_on_other_keys(
-        armed,
-        Rc::new(move || reset.resets.set(reset.resets.get() + 1)),
-    );
-
     if probe.install_shell {
         let run = probe.clone();
         bind_shell_shortcuts(Rc::new(move |id| owner.run(|| run.run(id))));
@@ -1546,11 +1532,6 @@ fn actual_shell_ctrl_o_fires_once_in_input_and_held_repeat_emits_no_second_open_
         "the platform must stop native-menu fallback"
     );
     assert_eq!(fixture.probe.calls.borrow().as_slice(), ["texzi.file.open"]);
-    assert_eq!(
-        fixture.probe.resets.get(),
-        0,
-        "the early observer did not mask Open"
-    );
     assert_eq!(fixture.requests.len(), 1);
     let (request, kind, multiple) = fixture.requests[0];
     assert_eq!(kind, OpenDialogKind::Files);
@@ -1612,17 +1593,16 @@ fn real_source_f3_and_shift_f3_route_once_to_shell_during_the_initial_shortcut_w
 }
 
 #[test]
-fn observer_only_old_ctrl_o_path_notifies_without_consuming_or_opening() {
+fn without_a_shell_binding_ctrl_o_stays_available_for_native_dispatch() {
     let mut fixture = Harness::new(false);
     for repeat in [false, true] {
         let matched = fixture.press("ctrl+o", repeat);
-        assert!(matches!(matched, KeyMatch::Notify(_)));
+        assert_eq!(matched, KeyMatch::None);
         assert!(
             !matched.consumed(),
-            "Notify must leave native menu handling available"
+            "the text input leaves native menu handling available"
         );
     }
-    assert_eq!(fixture.probe.resets.get(), 2);
     assert!(fixture.probe.calls.borrow().is_empty());
     assert!(fixture.requests.is_empty());
     assert_eq!(fixture.probe.input_changes.get(), 0);
@@ -1931,7 +1911,7 @@ fn real_rich_ctrl_b_still_toggles_stored_bold_marks_without_source_or_history_wr
 }
 
 #[test]
-fn zen_double_escape_reaches_the_shell_with_a_focused_source_input() {
+fn zen_source_single_escape_exits_after_selection_and_ime_have_priority() {
     let mut fixture = Harness::with_root(false, Root::new::<FocusedZenFixture>(|| ()));
     fixture.focus_window();
 
@@ -1940,19 +1920,8 @@ fn zen_double_escape_reaches_the_shell_with_a_focused_source_input() {
     assert_eq!(fixture.matched("escape", false), KeyMatch::None);
     assert!(fixture.press("f8", false).consumed());
     assert!(fixture.probe.zen.get());
-    assert!(matches!(
-        fixture.press("escape", false),
-        KeyMatch::Notify(_)
-    ));
-    assert!(fixture.probe.zen_armed.get());
-    fixture.press("escape", true);
-    assert!(fixture.probe.zen.get());
-    assert!(matches!(
-        fixture.press("escape", false),
-        KeyMatch::Notify(_)
-    ));
+    assert!(fixture.press("escape", false).consumed());
     assert!(!fixture.probe.zen.get());
-    assert!(!fixture.probe.zen_armed.get());
     assert_eq!(fixture.matched("escape", false), KeyMatch::None);
     fixture.display_frame();
 
@@ -1970,26 +1939,45 @@ fn zen_double_escape_reaches_the_shell_with_a_focused_source_input() {
         assert!(fixture.press("f8", false).consumed());
         assert_eq!(fixture.press("escape", false), collapse);
         assert!(fixture.probe.zen.get());
-        assert!(!fixture.probe.zen_armed.get());
         assert!(matches!(selections().as_slice(), [(a, h)] if a == h));
-        assert!(matches!(
-            fixture.press("escape", false),
-            KeyMatch::Notify(_)
-        ));
-        assert!(fixture.probe.zen_armed.get());
-        assert!(matches!(
-            fixture.press("escape", false),
-            KeyMatch::Notify(_)
-        ));
+        assert_eq!(fixture.press("escape", true), KeyMatch::Held);
+        assert!(fixture.probe.zen.get());
+        assert!(fixture.press("escape", false).consumed());
         assert!(!fixture.probe.zen.get());
         fixture.display_frame();
     }
 
     assert!(fixture.press("f8", false).consumed());
+    for composing in [true, false] {
+        assert!(fixture.core.component_event(
+            fixture.input.unwrap(),
+            EventKind::CompositionChange,
+            &EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(composing)),
+                (
+                    "text",
+                    PayloadValue::Str(if composing {
+                        "ni".into()
+                    } else {
+                        String::new()
+                    })
+                ),
+            ]),
+        ));
+        fixture.flush();
+        if composing {
+            assert!(!fixture.press("escape", false).consumed());
+            assert!(fixture.probe.zen.get());
+        }
+    }
+    assert!(fixture.press("escape", false).consumed());
+    assert!(!fixture.probe.zen.get());
+    fixture.display_frame();
+
+    assert!(fixture.press("f8", false).consumed());
     assert!(fixture.press("ctrl+f", false).consumed());
     assert_eq!(fixture.press("escape", false), KeyMatch::None);
     assert!(fixture.probe.zen.get());
-    assert!(!fixture.probe.zen_armed.get());
 }
 
 struct EscapePlugin(Arc<AtomicBool>);
@@ -2006,7 +1994,7 @@ impl PluginSpec for EscapePlugin {
 }
 
 #[test]
-fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
+fn zen_rich_single_escape_defers_to_selection_plugin_panel_and_ime() {
     let mut fixture = Harness::with_root(false, Root::new::<FocusedRichZenFixture>(|| ()));
     fixture.focus_window();
     let session = fixture
@@ -2025,7 +2013,6 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
 
     let escape = fixture.press("escape", false);
     assert!(matches!(escape, KeyMatch::Fire(_)));
-    assert!(!fixture.probe.zen_armed.get());
     assert!(fixture.press("f8", false).consumed());
     assert!(fixture.probe.zen.get());
 
@@ -2033,19 +2020,17 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
     assert!(!session.state().selection().empty());
     assert_eq!(fixture.press("escape", false), escape);
     assert!(session.state().selection().cursor().is_some());
-    assert!(!fixture.probe.zen_armed.get());
+    assert!(fixture.probe.zen.get());
 
     plugin_active.store(true, Ordering::Relaxed);
     assert_eq!(fixture.press("escape", false), escape);
-    assert!(!fixture.probe.zen_armed.get());
+    assert!(fixture.probe.zen.get());
     plugin_active.store(false, Ordering::Relaxed);
 
     assert!(fixture.press("ctrl+f", false).consumed());
     assert_eq!(fixture.press("escape", false), escape);
-    assert!(!fixture.probe.zen_armed.get());
+    assert!(fixture.probe.zen.get());
 
-    assert_eq!(fixture.press("escape", false), escape);
-    assert!(fixture.probe.zen_armed.get());
     let before_composition = session.state();
     for composing in [true, false] {
         assert!(fixture.core.component_event(
@@ -2065,10 +2050,9 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
         ));
         fixture.flush();
         assert_eq!(session.composing(), composing);
-        assert!(!fixture.probe.zen_armed.get());
         if composing {
             assert_eq!(fixture.press("escape", false), escape);
-            assert!(!fixture.probe.zen_armed.get());
+            assert!(fixture.probe.zen.get());
         }
     }
     let after_composition = session.state();
@@ -2080,13 +2064,7 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
     );
 
     assert_eq!(fixture.press("escape", false), escape);
-    assert!(fixture.probe.zen.get());
-    assert!(fixture.probe.zen_armed.get());
-    fixture.press("escape", true);
-    assert!(fixture.probe.zen.get());
-    assert_eq!(fixture.press("escape", false), escape);
     assert!(!fixture.probe.zen.get());
-    assert!(!fixture.probe.zen_armed.get());
 
     let state = session.state();
     let before_rule = state.doc().resolve(0).unwrap();
@@ -2099,19 +2077,16 @@ fn zen_rich_escape_defers_to_the_editor_before_counting_an_empty_text_caret() {
     assert!(session.state().selection().is_gap_cursor());
     assert!(fixture.press("f8", false).consumed());
     assert_eq!(fixture.press("escape", false), escape);
-    assert!(fixture.probe.zen_armed.get());
-    assert_eq!(fixture.press("escape", false), escape);
     assert!(!fixture.probe.zen.get());
     assert!(session.state().selection().is_gap_cursor());
 }
 
 #[test]
-fn native_format_popup_breaks_the_zen_escape_sequence() {
+fn native_format_popup_closes_before_the_next_escape_exits_zen() {
     let mut fixture = Harness::with_root(false, Root::new::<FocusedRichZenFixture>(|| ()));
     fixture.focus_window();
     assert!(fixture.press("f8", false).consumed());
-    let escape = fixture.press("escape", false);
-    assert!(fixture.probe.zen_armed.get());
+    let escape = fixture.matched("escape", false);
 
     assert!(fixture.core.component_event(
         fixture.format_button.expect("mounted format button"),
@@ -2121,7 +2096,6 @@ fn native_format_popup_breaks_the_zen_escape_sequence() {
     fixture.flush();
     assert_eq!(fixture.popup_requests, 1);
     assert!(fixture.probe.zen.get());
-    assert!(!fixture.probe.zen_armed.get());
 
     // Win32 sends only the close notification. Core settles the popup and
     // returns false so that a JS observer could still see the notification.
@@ -2134,9 +2108,7 @@ fn native_format_popup_breaks_the_zen_escape_sequence() {
         ]),
     ));
     fixture.flush();
-    assert_eq!(fixture.press("escape", false), escape);
     assert!(fixture.probe.zen.get());
-    assert!(fixture.probe.zen_armed.get());
     assert_eq!(fixture.press("escape", false), escape);
     assert!(!fixture.probe.zen.get());
 }

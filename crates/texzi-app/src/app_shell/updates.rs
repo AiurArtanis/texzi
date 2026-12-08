@@ -1,14 +1,28 @@
 //! Window-owned update requests. Cancelled and superseded replies cannot
 //! reopen an earlier offer.
 
-use super::{Shell, notifications, update_release};
-use crate::origami::{CONTROL_STATES, color, font_size};
-use nsh_core::{element::blocking, prelude::*};
+use super::{Shell, notifications, update_msix, update_release};
+use crate::{
+    origami::{CONTROL_STATES, color, font_size, ribbon},
+    settings::{UpdateAttempt, UpdateReminder},
+};
+use nsh_core::{
+    element::{blocking, set_interval},
+    prelude::*,
+};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use update_release::{CheckError, Distribution, Offer, RELEASE_PAGE};
+
+const REMIND_AFTER: Duration = Duration::from_secs(24 * 3600);
+const INSTALL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(3600);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
@@ -16,14 +30,34 @@ enum State {
     Checking,
     Current,
     Available(Offer),
-    Failed(CheckError),
+    Downloading {
+        offer: Offer,
+        received: Arc<Progress>,
+    },
+    Ready(Arc<update_msix::Staged>),
+    Applying,
+    Failed(String),
 }
+
+#[derive(Debug, Default)]
+struct Progress {
+    bytes: AtomicU64,
+}
+
+impl PartialEq for Progress {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Progress {}
 
 pub(super) struct Controller {
     distribution: Distribution,
     state: Signal<State>,
     request: Cell<u64>,
-    hidden_version: RefCell<Option<semver::Version>>,
+    cancel_download: RefCell<Option<Arc<AtomicBool>>>,
+    on_exit: RefCell<Option<Arc<update_msix::Staged>>>,
 }
 
 impl Controller {
@@ -32,12 +66,16 @@ impl Controller {
             distribution: Distribution::running(),
             state: signal(State::Idle),
             request: Cell::new(0),
-            hidden_version: RefCell::new(None),
+            cancel_download: RefCell::new(None),
+            on_exit: RefCell::new(None),
         })
     }
 
     pub(super) fn check(self: &Rc<Self>, shell: &Rc<Shell>, automatic: bool) {
-        if self.state.get_untracked() == State::Checking {
+        if matches!(
+            self.state.get_untracked(),
+            State::Checking | State::Downloading { .. } | State::Ready(_) | State::Applying
+        ) {
             return;
         }
         let ticket = self.next_request();
@@ -52,15 +90,25 @@ impl Controller {
             if controller.request.get() != ticket {
                 return;
             }
+            let active = shell.upgrade();
+            if result.is_ok()
+                && let Some(active) = &active
+            {
+                let _ = active
+                    .settings
+                    .write_update_preferences(|state| state.last_check = Some(now()));
+            }
             let next = match result {
                 Ok(Some(offer))
                     if automatic
-                        && controller.hidden_version.borrow().as_ref() == Some(&offer.version) =>
+                        && active
+                            .as_ref()
+                            .is_some_and(|shell| quietly_deferred(shell, &offer.version)) =>
                 {
                     State::Idle
                 }
                 Ok(Some(offer)) => {
-                    if let Some(active) = shell.upgrade() {
+                    if let Some(active) = active {
                         let goto = shell.clone();
                         active.notifications.post(
                             "updates.available",
@@ -94,7 +142,7 @@ impl Controller {
                             })),
                         );
                     }
-                    State::Failed(error)
+                    State::Failed(error.message().into())
                 }
             };
             let _ = controller.state.try_set(next);
@@ -109,15 +157,352 @@ impl Controller {
 
     fn cancel(&self) {
         self.next_request();
-        self.state.set(State::Idle);
-    }
-
-    fn dismiss(&self, version: Option<semver::Version>) {
-        if let Some(version) = version {
-            self.hidden_version.replace(Some(version));
+        if let Some(cancel) = self.cancel_download.borrow_mut().take() {
+            cancel.store(true, Ordering::Release);
         }
         self.state.set(State::Idle);
     }
+
+    fn dismiss(self: &Rc<Self>, shell: &Rc<Shell>, version: &semver::Version, skip: bool) {
+        let key = version.to_string();
+        if let Err(error) = shell.settings.write_update_preferences(|state| {
+            if skip {
+                state.skipped_version = Some(key.clone());
+                state.reminder = None;
+            } else {
+                state.reminder = Some(UpdateReminder {
+                    version: key.clone(),
+                    after: now().saturating_add(REMIND_AFTER.as_secs()),
+                });
+            }
+        }) {
+            shell
+                .notice
+                .set(format!("无法记住更新选择：{error}").into());
+            return;
+        }
+        self.state.set(State::Idle);
+        if !skip {
+            let shell = Rc::downgrade(shell);
+            set_timeout(REMIND_AFTER, move || {
+                if let Some(shell) = shell.upgrade()
+                    && shell
+                        .settings
+                        .update_preferences()
+                        .reminder
+                        .is_some_and(|reminder| reminder.version == key)
+                {
+                    shell.updates.check(&shell, true);
+                }
+            });
+        }
+    }
+
+    pub(super) fn present_install_result(&self, shell: &Shell) -> bool {
+        let Some(attempt) = shell.settings.update_preferences().awaiting_result else {
+            return false;
+        };
+        let Some(result) =
+            crate::update_deploy::read_result(&attempt.staging_directory, attempt.version)
+        else {
+            return false;
+        };
+        let mut presented = false;
+        let stored = shell.settings.write_update_preferences(|state| {
+            if state
+                .awaiting_result
+                .as_ref()
+                .is_some_and(|current| current.staging_directory == attempt.staging_directory)
+            {
+                state.awaiting_result = None;
+                presented = true;
+            }
+        });
+        if stored.is_err() || !presented {
+            return false;
+        }
+        match (result.installed, result.error, result.relaunch_error) {
+            (true, _, None) => shell.notifications.post(
+                "updates.installed",
+                notifications::Severity::Success,
+                "已安装更新",
+                format!("当前版本 v{}。", env!("CARGO_PKG_VERSION")),
+                None,
+            ),
+            (installed, failure, relaunch) => {
+                let message = failure
+                    .or(relaunch)
+                    .unwrap_or_else(|| "Windows 未确认更新完成。".into());
+                self.state.set(State::Failed(message.clone()));
+                let title = if installed {
+                    "已安装更新，未能自动启动"
+                } else {
+                    "更新未安装"
+                };
+                shell.notifications.post(
+                    "updates.install-result",
+                    notifications::Severity::Warning,
+                    title,
+                    message,
+                    None,
+                );
+            }
+        }
+        true
+    }
+
+    fn download(self: &Rc<Self>, shell: &Rc<Shell>, offer: Offer) {
+        if self.distribution != Distribution::Installed
+            || !matches!(self.state.get_untracked(), State::Available(ref offered) if offered == &offer)
+        {
+            return;
+        }
+        let id = self.next_request();
+        let received = Arc::<Progress>::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_download.replace(Some(cancel.clone()));
+        self.state.set(State::Downloading {
+            offer: offer.clone(),
+            received: received.clone(),
+        });
+        let controller = self.clone();
+        let shell = Rc::downgrade(shell);
+        spawn(async move {
+            let result = blocking(move || update_msix::download(offer, &cancel, &received.bytes))
+                .await
+                .unwrap_or_else(|_| Err("更新下载任务中断。".into()));
+            if controller.request.get() != id {
+                return;
+            }
+            controller.cancel_download.replace(None);
+            let next = match result {
+                Ok(update) => {
+                    if let Some(shell) = shell.upgrade() {
+                        let open = Rc::downgrade(&shell);
+                        shell.notifications.post(
+                            "updates.ready",
+                            notifications::Severity::Success,
+                            "更新已就绪",
+                            "更新包已验证，重启前可保留编辑草稿。",
+                            Some(notifications::Action::new("查看更新", move || {
+                                if let Some(shell) = open.upgrade() {
+                                    shell.settings_view.open_updates();
+                                    shell.open_settings(true);
+                                }
+                            })),
+                        );
+                    }
+                    State::Ready(Arc::new(update))
+                }
+                Err(error) => State::Failed(error),
+            };
+            let _ = controller.state.try_set(next);
+        });
+    }
+
+    pub(super) fn handle_close(self: &Rc<Self>, shell: &Rc<Shell>) -> bool {
+        let queued = self.on_exit.borrow_mut().take();
+        if let Some(update) = queued {
+            self.apply(shell, update);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply(self: &Rc<Self>, shell: &Rc<Shell>, update: Arc<update_msix::Staged>) {
+        if shell.escape_blocked()
+            || shell.handoff_pending.get()
+            || shell.saving_explicitly.get()
+            || shell.auto_saving.get().is_some()
+            || shell.folder_replace.in_progress()
+        {
+            shell
+                .notice
+                .set("请先结束正在进行的编辑或文件操作，再安装更新。".into());
+            return;
+        }
+        if shell.blitz.blocks_restart() {
+            shell
+                .notice
+                .set("请先处理闪写草稿并关闭闪写窗口，再安装更新。".into());
+            return;
+        }
+        let dirty = unmatched_drafts(shell);
+        if dirty > 0 && !super::session_recovery::can_keep_drafts(shell) {
+            shell
+                .notice
+                .set("本窗口不能保留恢复草稿。请先保存文档，再安装更新。".into());
+            return;
+        }
+        let controller = self.clone();
+        let owner = shell.clone();
+        let retained = update.clone();
+        shell.modal.set(true);
+        self.state.set(State::Applying);
+        spawn(async move {
+            let mut reserved = false;
+            let result = async {
+                let helper = blocking(move || {
+                    crate::update_deploy::prepare(
+                        &retained.path(),
+                        retained.offer.bytes,
+                        retained.offer.sha256,
+                        retained.package_version,
+                    )
+                })
+                .await
+                .map_err(|error| error.to_string())??;
+                if owner.blitz.blocks_restart()
+                    || owner.panel_composing()
+                    || owner.current().is_some_and(|doc| doc.gate.busy())
+                    || owner.folder_replace.in_progress()
+                    || owner.saving_explicitly.get()
+                    || owner.auto_saving.get().is_some()
+                {
+                    return Err("预检期间编辑或文件操作发生变化，更新已停在原处。".into());
+                }
+                owner
+                    .settings
+                    .write_update_preferences(|state| {
+                        let started = now();
+                        if state.awaiting_result.as_ref().is_none_or(|attempt| {
+                            started.saturating_sub(attempt.started)
+                                >= INSTALL_RECEIPT_TIMEOUT.as_secs()
+                        }) {
+                            state.awaiting_result = Some(UpdateAttempt {
+                                staging_directory: update.stage_name().into(),
+                                version: update.package_version,
+                                started,
+                            });
+                            reserved = true;
+                        }
+                    })
+                    .map_err(|error| format!("未能记录更新结果的位置：{error}"))?;
+                if !reserved {
+                    return Err("已有一个更新仍在等待 Windows 完成。".into());
+                }
+                if unmatched_drafts(&owner) > 0 {
+                    super::session_recovery::finish_retaining_drafts(&owner)
+                        .await
+                        .map_err(|error| format!("未能保留更新前草稿：{error}"))?;
+                } else {
+                    super::session_recovery::finish(&owner, false)
+                        .map_err(|error| format!("未能保留更新前的会话：{error}"))?;
+                }
+                helper.commit()
+            }
+            .await;
+            owner.modal.set(false);
+            match result {
+                Ok(()) => owner.window.close(),
+                Err(error) => {
+                    if reserved {
+                        let _ = owner.settings.write_update_preferences(|state| {
+                            if state.awaiting_result.as_ref().is_some_and(|attempt| {
+                                attempt.staging_directory == update.stage_name()
+                            }) {
+                                state.awaiting_result = None;
+                            }
+                        });
+                    }
+                    controller.state.set(State::Ready(update));
+                    owner.notice.set(error.clone());
+                    owner.notifications.post(
+                        "updates.restart-failed",
+                        notifications::Severity::Error,
+                        "更新未安装",
+                        error,
+                        None,
+                    );
+                }
+            }
+        });
+    }
+
+    fn confirm(self: &Rc<Self>, shell: &Rc<Shell>, update: Arc<update_msix::Staged>) {
+        if shell.escape_blocked() {
+            return;
+        }
+        let count = unmatched_drafts(shell);
+        let target = shell.clone();
+        let controller = self.clone();
+        super::await_shell_modal(
+            &shell.owner,
+            shell.modal.clone(),
+            move || {
+                nsh_base::alert_dialog()
+                    .title("重启安装更新")
+                    .description(format!(
+                        "未保存的文档：{count} 份。安装前会保留恢复草稿，原文与设置继续可用。"
+                    ))
+                    .cancel("cancel", "继续编辑")
+                    .action("on-exit", "退出时自动更新")
+                    .action("restart", "保存草稿并立即重启")
+                    .close_on_escape(true)
+                    .show()
+            },
+            move |result| match result.ok().and_then(|result| result.action).as_deref() {
+                Some("restart") => controller.apply(&target, update.clone()),
+                Some("on-exit") => {
+                    controller.on_exit.replace(Some(update.clone()));
+                    target.notice.set("退出此窗口时安装更新。".into());
+                }
+                _ => target.restore_editor_focus(),
+            },
+        );
+    }
+}
+
+fn unmatched_drafts(shell: &Shell) -> usize {
+    shell.docs.with(|docs| {
+        docs.iter()
+            .filter(|doc| doc.needs_close_confirmation())
+            .count()
+    })
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn quietly_deferred(shell: &Shell, version: &semver::Version) -> bool {
+    let preferences = shell.settings.update_preferences();
+    let version = version.to_string();
+    preferences.skipped_version.as_ref() == Some(&version)
+        || preferences
+            .reminder
+            .is_some_and(|reminder| reminder.version == version && now() < reminder.after)
+}
+
+fn last_checked(shell: &Shell) -> String {
+    let Some(checked) = shell.settings.update_preferences().last_check else {
+        return "上次检查：尚未检查".into();
+    };
+    match now().saturating_sub(checked) {
+        0..60 => "上次检查：刚刚".into(),
+        seconds @ 60..3600 => format!("上次检查：{} 分钟前", seconds / 60),
+        seconds @ 3600..86400 => format!("上次检查：{} 小时前", seconds / 3600),
+        seconds => format!("上次检查：{} 天前", seconds / 86400),
+    }
+}
+
+fn release_notes(notes: String) -> impl IntoElement {
+    use nsh_base::text_view::{Image, text_view};
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(|| color("surface-recessed"))
+        .child(
+            text_view()
+                .markdown(notes)
+                .render_image(|image: &Image| text(image.alt.clone())),
+        )
 }
 
 fn action(label: &'static str, press: impl Fn() + 'static) -> nsh_base::ButtonElement {
@@ -135,9 +520,45 @@ fn open_release(url: SharedString) {
     let _ = nsh_core::element::open_url(url.to_string());
 }
 
+fn progress(received: Arc<Progress>, total: u64) -> impl IntoElement {
+    let measurement = signal((received.bytes.load(Ordering::Acquire), 0));
+    let interval = set_interval(Duration::from_millis(500), move || {
+        let bytes = received.bytes.load(Ordering::Acquire);
+        let previous = measurement.get_untracked().0;
+        measurement.set((bytes, bytes.saturating_sub(previous).saturating_mul(2)));
+    });
+    cleanup(move || interval.cancel());
+    view()
+        .gap(px(7.0))
+        .child(text(move || {
+            let (received, speed) = measurement.get();
+            if received >= total {
+                return "正在核验 SHA-256、安装包身份和签名…".into();
+            }
+            format!(
+                "已下载 {:.1} / {:.1} MiB · {:.0} KiB/s",
+                received as f64 / 1_048_576.0,
+                total as f64 / 1_048_576.0,
+                speed as f64 / 1024.0
+            )
+        }))
+        .child(
+            view()
+                .h(px(5.0))
+                .w_full()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(|| color("surface-recessed"))
+                .child(ribbon(view().h_full().w(move || {
+                    relative((measurement.get().0 as f64 / total as f64).clamp(0.0, 1.0) as f32)
+                }))),
+        )
+}
+
 pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
     let controller = shell.updates.clone();
     let distribution = controller.distribution;
+    let checked = shell.clone();
     view()
         .test_id("texzi.settings.update")
         .w_full()
@@ -155,6 +576,7 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                 Distribution::Installed => "安装版",
             }
         )))
+        .child(text(move || last_checked(&checked)).text_size(px(font_size("meta"))))
         .child(dynamic(move || {
             let model = controller.clone();
             let check_shell = shell.clone();
@@ -177,8 +599,14 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                 State::Available(offer) => {
                     let skip = controller.clone();
                     let later = controller.clone();
-                    let version = offer.version.clone();
-                    let url: SharedString = offer.source.into();
+                    let skip_version = offer.version.clone();
+                    let later_version = offer.version.clone();
+                    let skip_shell = shell.clone();
+                    let later_shell = shell.clone();
+                    let url: SharedString = offer.source.clone().into();
+                    let download_model = controller.clone();
+                    let download_shell = shell.clone();
+                    let install_offer = offer.clone();
                     let sha = offer.sha256[..8]
                         .iter()
                         .map(|byte| format!("{byte:02x}"))
@@ -196,7 +624,7 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                             ))
                             .text_size(px(font_size("meta"))),
                         )
-                        .child((!offer.notes.is_empty()).then(|| text(offer.notes)))
+                        .child((!offer.notes.is_empty()).then(|| release_notes(offer.notes)))
                         .child(
                             view()
                                 .flex_row()
@@ -205,24 +633,54 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                 .child(action(
                                     match distribution {
                                         Distribution::Portable => "前往下载压缩包",
-                                        Distribution::Installed => "查看安装包",
+                                        Distribution::Installed => "立即下载更新",
                                     },
-                                    move || open_release(url.clone()),
+                                    move || match distribution {
+                                        Distribution::Portable => open_release(url.clone()),
+                                        Distribution::Installed => download_model
+                                            .download(&download_shell, install_offer.clone()),
+                                    },
                                 ))
                                 .child(action("跳过此版本", move || {
-                                    skip.dismiss(Some(version.clone()))
+                                    skip.dismiss(&skip_shell, &skip_version, true)
                                 }))
-                                .child(action("稍后提醒", move || later.dismiss(None))),
+                                .child(action("稍后提醒", move || {
+                                    later.dismiss(&later_shell, &later_version, false)
+                                })),
                         )
                         .into_element()
                 }
+                State::Downloading { offer, received } => {
+                    let cancel = controller.clone();
+                    view()
+                        .gap(px(8.0))
+                        .child(text(format!("正在下载 v{}", offer.version)))
+                        .child(progress(received, offer.bytes))
+                        .child(action("取消", move || cancel.cancel()))
+                        .into_element()
+                }
+                State::Ready(update) => {
+                    let ready = controller.clone();
+                    let restart = shell.clone();
+                    view()
+                        .gap(px(8.0))
+                        .child(
+                            text(format!("v{} 已就绪 · 待重启更新", update.offer.version))
+                                .text_color(|| color("success-fg")),
+                        )
+                        .child(action("重启更新…", move || {
+                            ready.confirm(&restart, update.clone())
+                        }))
+                        .into_element()
+                }
+                State::Applying => text("正在保护会话并准备安装更新…").into_element(),
                 State::Failed(error) => {
                     let model = controller.clone();
                     let retry_shell = shell.clone();
                     view()
                         .gap(px(8.0))
-                        .child(text(error.message()).text_color(|| color("error-fg")))
-                        .child(text("当前版本可继续使用，文件没有改动。"))
+                        .child(text(error).text_color(|| color("error-fg")))
+                        .child(text("当前版本可继续使用，文档和用户设置仍可用。"))
                         .child(
                             view()
                                 .flex_row()

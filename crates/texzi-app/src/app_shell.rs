@@ -41,6 +41,7 @@ mod table_hud;
 mod text_transform_panel;
 mod title_menu;
 mod toolbox;
+mod update_msix;
 mod update_release;
 mod updates;
 mod wiki_navigation;
@@ -644,7 +645,6 @@ struct Shell {
     updates: Rc<updates::Controller>,
     zen: Signal<bool>,
     zen_window: fullscreen_zen::WindowSession,
-    zen_exit: Rc<crate::zen_state::ZenState>,
     source_ref: Cell<Option<ComponentRef<Editor>>>,
     modal: Rc<Cell<bool>>,
     draft_dialog_host: ElementRef,
@@ -785,7 +785,6 @@ impl Shell {
         if self.modal.get() || self.current().is_some_and(|doc| doc.gate.busy()) {
             return;
         }
-        self.zen_exit.reset();
         self.cancel_quick(false);
         self.panel.set(String::new());
         self.leave_editor_document(None);
@@ -1065,16 +1064,15 @@ impl Shell {
         settings::source_font_stack(family.as_str().unwrap())
     }
 
-    fn zen_reading_width(&self, rich: bool) -> Points {
+    fn zen_reading_width(&self, rich: bool, zoom: f32) -> Points {
         let (family, size) = if rich {
             ("system-ui".to_owned(), self.rich_body_font_size())
         } else {
             (self.source_font_family(), self.source_font_size())
         };
         let family = nsh_core::css_font_families(&family);
-        let size = size * nsh_core::element::font_scale();
+        let size = size * zoom * nsh_core::element::font_scale();
         nsh_core::element::measure_text(&format!("{size}px {family}"), &"0".repeat(68))
-            .min(px(620.0))
     }
 
     fn tab_size(&self, doc: &Document) -> u32 {
@@ -1143,7 +1141,6 @@ impl Shell {
             updates: updates::Controller::new(),
             zen: signal(false),
             zen_window: fullscreen_zen::WindowSession::new(),
-            zen_exit: crate::zen_state::ZenState::new(),
             source_ref: Cell::new(None),
             modal: Rc::new(Cell::new(false)),
             draft_dialog_host: element_ref(),
@@ -1286,18 +1283,6 @@ impl Shell {
                 previous.gate.invalidate_implicit_table_roundtrip();
             }
         });
-        // Notify observers must precede actual Shell bindings: NSH chooses
-        // one newest match, so later registration could shadow a real command.
-        let reset = s.zen_exit.clone();
-        crate::zen_state::bind_reset_on_other_keys(reset.armed, Rc::new(move || reset.reset()));
-        let shell = s.clone();
-        effect(move || {
-            if !shell.window.state().is_some_and(|state| state.focused)
-                || shell.zen.get() && shell.current().is_some_and(|doc| doc.gate.busy())
-            {
-                untracked(|| shell.zen_exit.reset());
-            }
-        });
         let quick = s.clone();
         effect(move || {
             let root = quick.root.get();
@@ -1379,13 +1364,14 @@ impl Shell {
                 return;
             }
             let escape = escape.clone();
-            // Windows treats Escape as a text key. Let Zen observe it before
-            // the focused input's native Escape handling can blur the field.
+            // This binding only exists when the editor has no selection or
+            // an overlay owns Escape. Consume it before the native fallback
+            // can blur the editor, and let the platform suppress its repeat.
             on_key_with(
                 "escape",
                 KeyOptions {
                     when: nsh_core::keymap::When::Always,
-                    pass_through: true,
+                    over_focused: true,
                     ..Default::default()
                 },
                 move |_| {
@@ -1871,19 +1857,6 @@ impl Shell {
                 s.restore_editor_focus();
             },
         );
-    }
-    fn zen_stamp(&self) -> Option<crate::zen_state::Stamp> {
-        let doc = self.current()?;
-        let snapshot = doc.source.snapshot().ok()?;
-        let rich_mode = doc.gate.rich_mode.get();
-        Some(crate::zen_state::Stamp {
-            document: doc.id,
-            group: if self.second_active.get() { 2 } else { 1 },
-            rich_mode,
-            revision: snapshot.revision,
-            view_epoch: snapshot.view_epoch,
-            rich_state_revision: rich_mode.then(|| doc.gate.session().state().revision()),
-        })
     }
     fn remember(&self, path: &Path) {
         self.recent.update(|paths| {
@@ -2529,6 +2502,9 @@ impl Shell {
             self.notice.set("自动保存完成后可关闭窗口".into());
             return;
         }
+        if self.updates.handle_close(self) {
+            return;
+        }
         let dirty = self.docs.with(|ds| {
             ds.iter()
                 .filter(|d| d.needs_close_confirmation())
@@ -3028,7 +3004,6 @@ impl Shell {
         }))
     }
     fn focus_group(&self, index: u8) {
-        self.zen_exit.reset();
         if index > 2 {
             self.notice
                 .set(format!("编辑组 {index} 不存在，未创建新文档"));
@@ -3123,7 +3098,6 @@ impl Shell {
 
     fn handle_escape(self: &Rc<Self>) {
         if self.escape_blocked() {
-            self.zen_exit.escape(None, true);
             return;
         }
         if tab_drag::cancel(self)
@@ -3133,33 +3107,22 @@ impl Shell {
             return;
         }
         if self.panel.get() == goto_line::PANEL {
-            self.zen_exit.escape(None, true);
             goto_line::escape(self);
         } else if self.panel.get() == language_picker::PANEL {
-            self.zen_exit.escape(None, true);
             language_picker::escape(self);
         } else if self.panel.get() == text_transform_panel::PANEL {
-            self.zen_exit.escape(None, true);
             text_transform_panel::escape(self);
         } else if !self.panel.get().is_empty() {
-            self.zen_exit.escape(None, true);
             self.close_panel();
         } else if outline_panel::dismiss_drawer(self) {
-            self.zen_exit.escape(None, true);
+            // The outline consumed this Escape.
         } else if self.toolbox_visible() {
             self.dismiss_toolbox();
         } else if self.navigation_drawer_open() {
             self.close_navigation_drawer();
             self.restore_editor_focus();
-        } else {
-            let stamp = self.zen.get().then(|| self.zen_stamp()).flatten();
-            match self.zen_exit.escape(stamp, false) {
-                crate::zen_state::EscapeAction::Exit => self.set_zen(false),
-                crate::zen_state::EscapeAction::Armed => {
-                    self.notice.set(fullscreen_zen::ESC_HINT.into())
-                }
-                crate::zen_state::EscapeAction::Ignored => {}
-            }
+        } else if self.zen.get() {
+            self.set_zen(false);
         }
     }
 
@@ -3186,7 +3149,6 @@ impl Shell {
         }
         let second = self.second_active.get();
         self.find_panel.close();
-        self.zen_exit.reset();
         self.cancel_quick(false);
         self.panel.set(String::new());
         if let Some(doc) = previous {
@@ -3266,7 +3228,6 @@ impl Shell {
     fn hide_quick(&self) {
         self.quick_composing.set(false);
         self.find_panel.close();
-        self.zen_exit.reset();
         self.cancel_quick(false);
         self.panel.set(String::new());
     }
@@ -3310,7 +3271,6 @@ impl Shell {
         self.run_checked(id, |shell| shell.run_ready(id));
     }
     fn run_checked(self: &Rc<Self>, id: &str, action: impl FnOnce(&Rc<Self>)) {
-        self.zen_exit.reset();
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
             log::info!("TX_SHELL_COMMAND id={id} modal={}", self.modal.get());
         }
@@ -3482,7 +3442,7 @@ impl Shell {
             "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get())=>find_panel::select_all(self),
             "texzi.find.selectAllMatches"=>find_panel::select_all(self),
             "texzi.appearance.light"=>self.set_theme("light"),"texzi.appearance.dark"=>self.set_theme("dark"),
-            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开统一搜索。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出禅模式，也可连按两次 Esc 退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
+            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开统一搜索。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出禅模式。Esc 先处理当前编辑操作或浮层，空闲时退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
             "texzi.help.about"=>self.explain("关于 texzi","texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。"),
             _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
         }
@@ -3505,7 +3465,6 @@ impl Shell {
         if self.modal.get() || doc.gate.busy() || !doc.editable_body_ready() || !doc.is_markdown() {
             return;
         }
-        self.zen_exit.reset();
         self.request_mode(doc, rich);
     }
 
@@ -3686,7 +3645,6 @@ impl Shell {
                             })
                     })
                     .collect();
-                shell.zen_exit.reset();
                 popup_menu_at(
                     items,
                     point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
@@ -3743,7 +3701,6 @@ impl Shell {
                         })
                     })
                     .collect();
-                shell.zen_exit.reset();
                 let _ = popup_menu_at(entries, point(bounds.page.x, bounds.page.y));
             });
         });
@@ -4048,9 +4005,12 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
             8.0
         }
     });
+    let column_doc = doc.clone();
     let reading_width = computed(move || {
         if column_shell.zen.get() {
-            return Some(column_shell.zen_reading_width(rich_mode.get()));
+            let width =
+                column_shell.zen_reading_width(rich_mode.get(), column_doc.page_zoom.scale());
+            return Some(width + px(gutter_width()));
         }
         rich_mode.get().then(|| {
             let body = column_shell
@@ -4878,10 +4838,11 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
                 .unwrap_or(blitz::DEFAULT_SHORTCUT)
                 .to_owned()
         });
-        if shell
-            .preference(settings::UPDATE_CHECK_ON_STARTUP)
-            .as_bool()
-            == Some(true)
+        if !shell.updates.present_install_result(&shell)
+            && shell
+                .preference(settings::UPDATE_CHECK_ON_STARTUP)
+                .as_bool()
+                == Some(true)
         {
             shell.updates.check(&shell, true);
         }
@@ -5969,7 +5930,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let drop_shell = s.clone();
     let tab_focus = s.clone();
     let zen = s.zen;
-    let zen_armed = s.zen_exit.armed;
     let zen_notice = s.notice;
     let nav_panel = s.panel;
     let workbench_focused = signal(false);
@@ -6226,7 +6186,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             move || zen_count::footer(zen_footer.clone()),
         ))
         .child(when(
-            move || zen.get() && (zen_armed.get() || zen_notice.with(|s| s == NO_PAGED_PREVIEW)),
+            move || zen.get() && zen_notice.with(|s| s == NO_PAGED_PREVIEW),
             move || {
                 view()
                     .absolute()
@@ -6253,17 +6213,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                     .text_size(px(font_size("meta")))
                                     .text_color(|| color("iris")),
                             )
-                            .child(when(move || zen_armed.get(), || shortcut_cap("Esc")))
                             .child(
-                                text(move || {
-                                    if zen_armed.get() {
-                                        fullscreen_zen::ESC_HINT
-                                    } else {
-                                        NO_PAGED_PREVIEW
-                                    }
-                                })
-                                .text_size(px(font_size("label")))
-                                .number_of_lines(1),
+                                text(NO_PAGED_PREVIEW)
+                                    .text_size(px(font_size("label")))
+                                    .number_of_lines(1),
                             )
                             .child(crate::origami::ribbon(
                                 view()

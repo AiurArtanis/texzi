@@ -147,7 +147,6 @@ fn open(shell: &Rc<Shell>, doc: &Rc<Document>) {
     batch(|| {
         shell.cancel_quick(false);
         shell.find_panel.close();
-        shell.zen_exit.reset();
         shell.language_picker.query.set(SharedString::from(""));
         shell.language_picker.target.set(Some(target));
         shell.panel.set(PANEL.into());

@@ -78,7 +78,6 @@ impl Shell {
 
     fn show_toolbox(&self) {
         self.show_documents();
-        self.zen_exit.reset();
         self.find_panel.close();
         self.cancel_quick(false);
         self.panel.set(String::new());

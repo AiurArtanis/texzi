@@ -544,8 +544,8 @@ pub struct EditorApi {
 }
 
 impl EditorApi {
-    /// Visible top and bottom of the current paragraph and the height of
-    /// the viewport, in device-independent pixels.
+    /// The selection anchor paragraph relative to the viewport, including
+    /// portions outside its edges, and the viewport height.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.ed.paragraph_viewport()
     }

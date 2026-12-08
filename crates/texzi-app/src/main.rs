@@ -48,8 +48,8 @@ mod syntax_matrix_tests;
 #[cfg(windows)]
 mod tab_transfer;
 #[cfg(windows)]
-mod zen_state;
-
+mod update_deploy;
+#[cfg(windows)]
 #[cfg(windows)]
 use texzi_app::{explorer_menu, quick_open, workspace};
 

@@ -1,4 +1,5 @@
 //! The rendered workbench's real Command keymap and controlled query.
+mod frame_menu;
 mod rich_origin;
 mod wiki_link;
 
@@ -110,6 +111,8 @@ struct Harness {
     active_descendants: HashMap<NodeId, NodeId>,
     texts: BTreeMap<NodeId, String>,
     list_scroll: Option<Point<Points>>,
+    frame_regions: HashMap<String, NodeId>,
+    menu_nodes: HashMap<NodeId, nsh_core::Accessibility>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -151,6 +154,8 @@ impl Harness {
             active_descendants: HashMap::new(),
             texts: BTreeMap::new(),
             list_scroll: None,
+            frame_regions: HashMap::new(),
+            menu_nodes: HashMap::new(),
             _runtime: runtime,
         };
         harness.settle();
@@ -193,6 +198,21 @@ impl Harness {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
+                        if let Some(area) = props
+                            .test_id
+                            .as_deref()
+                            .filter(|id| id.starts_with("texzi.frame."))
+                        {
+                            self.frame_regions.insert(area.to_owned(), *id);
+                        }
+                        if matches!(
+                            a11y.role,
+                            AccessibilityRole::Menu
+                                | AccessibilityRole::Menuitem
+                                | AccessibilityRole::MenuItemRadio
+                        ) {
+                            self.menu_nodes.insert(*id, a11y.clone());
+                        }
                         if a11y.role == AccessibilityRole::Option {
                             self.option_nodes.insert(*id);
                             if let Some(label) = a11y.label.as_deref() {
@@ -306,6 +326,8 @@ impl Harness {
                             self.hidden.remove(&id);
                             self.active_descendants.remove(&id);
                             self.texts.remove(&id);
+                            self.frame_regions.retain(|_, node| *node != id);
+                            self.menu_nodes.remove(&id);
                         }
                         _ => {}
                     }

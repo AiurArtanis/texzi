@@ -657,7 +657,7 @@ impl Ed {
         (offset >= 0.0 && offset + state.line_height().0 <= height).then_some(offset)
     }
 
-    // Visible band of the editable paragraph, in viewport coordinates.
+    // The anchor paragraph can extend outside the viewport coordinates.
     pub(crate) fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.text_rev.get();
         self.sel_rev.get();
@@ -696,8 +696,8 @@ impl Ed {
                 last += 1;
             }
         }
-        let top = line_band(first, false).clamp(0.0, height);
-        let bottom = (line_band(last, true) + line_height).clamp(0.0, height);
+        let top = line_band(first, false);
+        let bottom = line_band(last, true) + line_height;
         (top < bottom && height > 0.0).then_some((top, bottom, height))
     }
 

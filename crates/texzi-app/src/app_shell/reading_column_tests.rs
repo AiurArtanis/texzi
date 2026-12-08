@@ -56,8 +56,8 @@ fn VerticalRhythmFixture() -> impl IntoElement {
     render_shell(shell)
 }
 
-pub(super) fn inspect<T: 'static>(
-    core: &mut Core<ApproxTextEngine>,
+pub(super) fn inspect<T: 'static, E: nsh_core::TextEngine>(
+    core: &mut Core<E>,
     revise_or_read: impl FnOnce() -> T + 'static,
 ) -> T {
     let value = Rc::new(RefCell::new(None));
@@ -73,7 +73,10 @@ pub(super) fn inspect<T: 'static>(
     value.take().expect("the mounted editor callback completed")
 }
 
-pub(super) fn settle_layout(core: &mut Core<ApproxTextEngine>, mut observe: impl FnMut(MountItem)) {
+pub(super) fn settle_layout<E: nsh_core::TextEngine>(
+    core: &mut Core<E>,
+    mut observe: impl FnMut(MountItem),
+) {
     for _ in 0..12 {
         core.run_component_tasks();
         core.run_frame(Instant::now());

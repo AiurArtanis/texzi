@@ -2521,6 +2521,7 @@ dependencies = [
  "nsh-core",
  "nsh-platform-windows",
  "proc-macro2",
+ "roxmltree 0.21.2",
  "semver",
  "serde",
  "serde_json",
@@ -2534,7 +2535,9 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "url",
+ "windows",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

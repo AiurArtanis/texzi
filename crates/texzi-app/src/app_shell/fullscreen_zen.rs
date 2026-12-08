@@ -1,9 +1,8 @@
 use super::*;
 use nsh_core::desktop::WindowPlacement;
 
-pub(super) const ESC_HINT: &str = "再按一次 Esc 退出禅模式";
-
 const FRAME_SWITCH: f32 = 0.70;
+#[cfg(not(test))]
 const ENTER_CHROME_MS: f32 = 188.0;
 const ENTER_PROSE_MS: f32 = 140.0;
 const EXIT_MS: f32 = 326.0;
@@ -381,11 +380,7 @@ impl Shell {
         if enter && !keep_find && !matches!(panel.as_str(), "" | "folder" | "outline") {
             self.close_panel();
         }
-        self.zen_exit.reset();
         self.zen.set(enter);
-        if self.notice.get_untracked() == ESC_HINT {
-            self.notice.set(String::new());
-        }
         let refocus = (enter
             && !keep_find
             && !self.modal.get()

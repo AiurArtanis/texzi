@@ -711,6 +711,28 @@ pub struct Settings {
     pub error: Signal<Option<String>>,
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct UpdatePreferences {
+    pub last_check: Option<u64>,
+    pub skipped_version: Option<String>,
+    pub reminder: Option<UpdateReminder>,
+    pub awaiting_result: Option<UpdateAttempt>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct UpdateReminder {
+    pub version: String,
+    pub after: u64,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct UpdateAttempt {
+    pub staging_directory: String,
+    pub version: [u16; 4],
+    pub started: u64,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct PendingWrite {
     id: String,
@@ -808,6 +830,24 @@ impl Settings {
 
     pub fn effective(&self, id: &str, root: Option<&Path>) -> (Value, &'static str) {
         self.data.with(|data| effective(data, id, root))
+    }
+
+    pub(crate) fn update_preferences(&self) -> UpdatePreferences {
+        self.data.with(read_update_preferences)
+    }
+
+    pub(crate) fn write_update_preferences(
+        &self,
+        edit: impl FnOnce(&mut UpdatePreferences),
+    ) -> io::Result<()> {
+        let data = self.write_settings(|data| {
+            let mut preferences = read_update_preferences(data);
+            edit(&mut preferences);
+            data["updateState"] = serde_json::to_value(preferences)?;
+            Ok(())
+        })?;
+        self.data.set(data);
+        Ok(())
     }
 
     pub(super) fn palette(&self) -> PaletteId {
@@ -917,4 +957,8 @@ impl Settings {
             )),
         }
     }
+}
+
+fn read_update_preferences(data: &Value) -> UpdatePreferences {
+    serde_json::from_value(data["updateState"].clone()).unwrap_or_default()
 }

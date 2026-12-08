@@ -228,6 +228,7 @@ impl Shell {
         });
     }
 
+    #[cfg(not(test))]
     pub(super) fn abort_writing_origin(&self, created: bool) {
         if created {
             self.writing_modes.origin.take();
@@ -387,12 +388,30 @@ pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
     });
     let follow = doc.body;
     let last_band = Cell::new(None);
+    let spotlight = shell.writing_modes.spotlight;
+    let rich = doc.gate.rich_mode;
+    let mount_epoch = signal(0_u64);
+    effect(move || {
+        if spotlight.get() {
+            let _ = rich.get();
+            // A component ref's node is not reactive. When this editor
+            // replaces its rich/source view, read the new API after commit
+            // even if its viewport has the same dimensions as before.
+            nsh_core::element::after_answer(move || {
+                if let Some(epoch) = untracked(|| mount_epoch.try_get()) {
+                    mount_epoch.try_set(epoch.wrapping_add(1));
+                }
+            });
+        }
+    });
     let spotlight_band = computed(move || {
-        if !shell.writing_modes.spotlight.get() || !active_pane(&shell, &doc, second) {
+        if !spotlight.get() || !active_pane(&shell, &doc, second) {
             last_band.set(None);
             return None;
         }
+        let _ = (viewport.get(), mount_epoch.get());
         let composing = doc.gate.busy();
+        let retain_edge = composing || doc.gate.selection_view().has_selection();
         let band = if doc.displayed_rich() {
             doc.rich_reference
                 .api::<RichEditorApi>()
@@ -401,7 +420,8 @@ pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
             doc.reference
                 .api::<EditorApi>()
                 .and_then(|api| api.paragraph_viewport())
-        };
+        }
+        .and_then(|band| clip_anchor(band, retain_edge));
         // The native input can briefly replace its selection before the
         // composed layout is available. Keep the visible band through it.
         keep_composing_band(&last_band, composing, band)
@@ -445,6 +465,21 @@ pub(super) fn editor_layer(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
 }
 
 type ParagraphBand = (f32, f32, f32);
+
+fn clip_anchor((top, bottom, viewport): ParagraphBand, retain_edge: bool) -> Option<ParagraphBand> {
+    let edge = 8.0_f32.min(viewport);
+    if retain_edge {
+        if bottom <= 0.0 {
+            return Some((0.0, edge, viewport));
+        }
+        if top >= viewport {
+            return Some((viewport - edge, viewport, viewport));
+        }
+    }
+    let top = top.clamp(0.0, viewport);
+    let bottom = bottom.clamp(0.0, viewport);
+    (top < bottom).then_some((top, bottom, viewport))
+}
 
 fn keep_composing_band(
     previous: &Cell<Option<ParagraphBand>>,
@@ -537,6 +572,13 @@ mod tests {
 
     const PARAGRAPHS: &str = "First paragraph.\r\n\r\nSecond paragraph.\n\nThird paragraph.\n";
 
+    fn spotlight_source() -> String {
+        let rest = (4..=80)
+            .map(|number| format!("\nParagraph {number:02} retains its exact source.\n"))
+            .collect::<String>();
+        format!("{PARAGRAPHS}{rest}")
+    }
+
     thread_local! {
         static SPOTLIGHT: RefCell<Option<(Rc<Shell>, Rc<Document>, Rc<Document>)>> =
             const { RefCell::new(None) };
@@ -546,7 +588,7 @@ mod tests {
     fn SpotlightWorkbench() -> impl IntoElement {
         let shell = Shell::new();
         let left = shell.add_with_mode(
-            NativeView::fixture(PARAGRAPHS),
+            NativeView::fixture(&spotlight_source()),
             Some("spotlight-writing.md".into()),
             Some(true),
         );
@@ -629,43 +671,247 @@ mod tests {
             })
             .expect("the active rich native input");
         assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
-        for composing in [true, false] {
+
+        // A manual scroll away from both endpoints should retain the writing
+        // anchor at the appropriate viewport edge, in either selection direction.
+        let mut clipped = Vec::new();
+        for reverse in [false, true] {
+            inspect(&mut core, {
+                let doc = right.clone();
+                move || {
+                    let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                    let last = api.selection_state().doc().content().size() as u32 - 2;
+                    let (anchor, head) = if reverse { (last, 2) } else { (2, last) };
+                    api.set_selection(anchor, head);
+                }
+            });
+            let _ = settle_band(&mut core);
+            assert!(inspect(&mut core, {
+                let doc = right.clone();
+                move || {
+                    let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                    api.set_scroll_top(850.0);
+                    api.scroll_top() >= 849.0
+                }
+            }));
+            let (band, _) = settle_band(&mut core);
+            assert!(
+                (band.frame.size.height.0 - 8.0).abs() <= 1.0,
+                "the remote anchor is an edge marker: {band:?}"
+            );
+            clipped.push(band.page.y.0);
+        }
+        assert!(
+            clipped[1] - clipped[0] > 300.0,
+            "forward and reverse anchors must identify opposite edges: {clipped:?}"
+        );
+
+        inspect(&mut core, {
+            let doc = right.clone();
+            move || {
+                let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                api.set_selection(2, 2);
+                api.set_scroll_top(0.0);
+            }
+        });
+        let (caret, _) = settle_band(&mut core);
+        let compose = |core: &mut Core<ApproxTextEngine>, composing, text: &str| {
             assert!(core.component_event(
                 input,
                 EventKind::CompositionChange,
                 &EventPayload::Map(vec![
                     ("composing", PayloadValue::Bool(composing)),
-                    (
-                        "text",
-                        PayloadValue::Str(if composing {
-                            "ni".into()
-                        } else {
-                            String::new()
-                        })
-                    ),
+                    ("text", PayloadValue::Str(text.into())),
                 ]),
             ));
-            let (composed, _) = settle_band(&mut core);
-            assert!(
-                (composed.page.y - initial.page.y).0.abs() <= 1.0,
-                "{composed:?}"
-            );
-            assert_eq!(
-                inspect(&mut core, {
-                    let view = right.clone();
-                    move || view.gate.busy()
-                }),
-                composing,
-            );
-        }
+        };
+        let source = spotlight_source();
+        let source_bytes = |core: &mut Core<ApproxTextEngine>| {
+            let doc = right.clone();
+            inspect(core, move || doc.source.current_body().unwrap().to_utf8())
+        };
+        compose(&mut core, true, &"pinyin ".repeat(60));
+        let (wrapped, _) = settle_band(&mut core);
+        assert!(
+            (wrapped.page.y - caret.page.y).0.abs() <= 1.0,
+            "{wrapped:?}"
+        );
+        assert!(
+            wrapped.frame.size.height.0 > caret.frame.size.height.0 + 16.0,
+            "Spotlight must cover every wrapped preedit line: {caret:?} -> {wrapped:?}"
+        );
+        assert_eq!(source_bytes(&mut core), source.as_bytes());
+        compose(&mut core, false, "");
+        let (cancelled, _) = settle_band(&mut core);
+        assert_eq!(cancelled.frame.size.height, caret.frame.size.height);
+        assert_eq!(source_bytes(&mut core), source.as_bytes());
+
+        compose(&mut core, true, "ni");
+        assert!(core.component_event(
+            input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                count: 1,
+                text: "你".into(),
+            },
+        ));
+        let _ = settle_band(&mut core);
+        assert_eq!(source_bytes(&mut core), source.as_bytes());
+        assert!(inspect(&mut core, {
+            let doc = right.clone();
+            move || doc.gate.busy()
+        }));
+        compose(&mut core, false, "");
+        let _ = settle_band(&mut core);
+        assert_eq!(
+            source_bytes(&mut core),
+            source.replacen("First", "F你irst", 1).as_bytes()
+        );
+        assert!(!inspect(&mut core, {
+            let doc = right.clone();
+            move || doc.gate.busy()
+        }));
+
         inspect(&mut core, move || shell.focus_group(1));
         let (other, _) = settle_band(&mut core);
         assert!(other.page.x.0 < 480.0, "{other:?}");
-        assert!(inspect(&mut core, move || {
-            [left, right]
-                .iter()
-                .all(|doc| doc.source.current_body().unwrap().to_utf8() == PARAGRAPHS.as_bytes())
-        }));
+        assert_eq!(
+            inspect(&mut core, move || left
+                .source
+                .current_body()
+                .unwrap()
+                .to_utf8()),
+            source.replacen("First", "F你irst", 1).as_bytes()
+        );
+    }
+
+    #[cfg(windows)]
+    fn zen_probe_source() -> String {
+        format!("{}\n", "000000 ".repeat(9).trim_end())
+    }
+
+    #[cfg(windows)]
+    #[component]
+    fn ZenReadingWorkbench() -> impl IntoElement {
+        let shell = Shell::new();
+        let doc = shell.add_with_mode(
+            NativeView::fixture(&zen_probe_source()),
+            Some("zen-reading-width.md".into()),
+            Some(true),
+        );
+        ZEN_READING.with(|slot| slot.replace(Some((shell.clone(), doc))));
+        render_shell(shell)
+    }
+
+    #[cfg(windows)]
+    thread_local! {
+        static ZEN_READING: RefCell<Option<(Rc<Shell>, Rc<Document>)>> =
+            const { RefCell::new(None) };
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn zen_68ch_reflows_the_real_dwrite_paragraph_at_page_zoom() {
+        use super::super::workspace_motion::{Zoom, page_zoom};
+        use nsh_core::element::Environment;
+        use nsh_core::platform::Os;
+        use nsh_platform_windows::DWriteTextEngine;
+
+        let large = Size::new(px(1600.0), px(900.0));
+        let mut core = Core::new(DWriteTextEngine::default(), large);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: large,
+            ..Default::default()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<ZenReadingWorkbench>(|| ()));
+        let mut column = None;
+        let mut settle = |core: &mut Core<DWriteTextEngine>| {
+            settle_layout(core, |item| match item {
+                MountItem::ViewProps { id, props }
+                    if props.test_id.as_deref() == Some("texzi.editor.reading-column") =>
+                {
+                    column = Some(id);
+                }
+                MountItem::Delete { id } if column == Some(id) => column = None,
+                _ => {}
+            });
+            core.measure(column.expect("the active reading column"))
+                .unwrap()
+        };
+        let _ = settle(&mut core);
+        let (shell, doc) = ZEN_READING.with(|slot| slot.take().unwrap());
+        inspect(&mut core, {
+            let shell = shell.clone();
+            move || shell.zen.set(true)
+        });
+        let normal = settle(&mut core);
+        for _ in 0..3 {
+            let shell = shell.clone();
+            assert!(inspect(&mut core, move || page_zoom(&shell, Zoom::In)));
+            let _ = settle(&mut core);
+        }
+        let large_zen = settle(&mut core);
+        let (zoom, expected_width) = inspect(&mut core, {
+            let doc = doc.clone();
+            move || {
+                let zoom = doc.page_zoom.scale();
+                let font = shell.rich_body_font_size() * zoom * nsh_core::element::font_scale();
+                let family = nsh_core::css_font_families("system-ui");
+                let glyph_width =
+                    nsh_core::element::measure_text(&format!("{font}px {family}"), &"0".repeat(68));
+                let lines = if shell.preference(settings::LINE_NUMBERS) == true {
+                    doc.gate.source_line_marks().0
+                } else {
+                    0
+                };
+                let gutter = nsh_base::rich_editor::view::source_gutter_width(lines);
+                (zoom, glyph_width + px(gutter))
+            }
+        });
+        assert!(zoom >= 1.3, "actual zoom: {zoom}");
+        assert!(large_zen.frame.size.width.0 > 620.0, "{large_zen:?}");
+        assert!(large_zen.frame.size.width.0 > normal.frame.size.width.0 + 40.0);
+        assert!(
+            (large_zen.frame.size.width - expected_width).0.abs() <= 1.0,
+            "{large_zen:?}, DWrite expected {expected_width:?}"
+        );
+        let paragraph_height = |core: &mut Core<DWriteTextEngine>| {
+            let doc = doc.clone();
+            inspect(core, move || {
+                let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                let (top, bottom, _) = api.paragraph_viewport().expect("real DWrite geometry");
+                bottom - top
+            })
+        };
+        let single_line = paragraph_height(&mut core);
+        let small = Size::new(px(420.0), px(680.0));
+        core.set_viewport(small);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: small,
+            ..Default::default()
+        });
+        let clipped = settle(&mut core);
+        assert!(clipped.frame.size.width <= small.width, "{clipped:?}");
+        let wrapped = paragraph_height(&mut core);
+        assert!(
+            wrapped >= single_line * 1.8,
+            "the same actual paragraph must wrap: {single_line} -> {wrapped}"
+        );
+        assert_eq!(
+            inspect(&mut core, move || doc
+                .source
+                .current_body()
+                .unwrap()
+                .to_utf8()),
+            zen_probe_source().as_bytes()
+        );
     }
 
     #[component]

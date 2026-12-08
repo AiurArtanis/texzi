@@ -37,7 +37,6 @@ pub(super) fn handler(
             if !context.valid() {
                 return;
             }
-            context.shell.zen_exit.reset();
             let focus_epoch = context.shell.goto_line.focus_epoch();
             popup_menu_at(context.items(), at).await;
             if context.active()

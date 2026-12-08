@@ -198,12 +198,7 @@ fn read_offer(
 pub(super) fn check(distribution: Distribution) -> Result<Option<Offer>, CheckError> {
     let current =
         semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("Cargo supplies a valid version");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(4)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
+    let agent = client(Duration::from_secs(15));
     read_offer(&current, distribution, |url, limit| {
         agent
             .get(url)
@@ -212,6 +207,15 @@ pub(super) fn check(distribution: Distribution) -> Result<Option<Offer>, CheckEr
             .and_then(|mut response| response.body_mut().with_config().limit(limit).read_to_vec())
             .map_err(|_| CheckError::Network)
     })
+}
+
+pub(super) fn client(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(4)
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
 }
 
 #[cfg(test)]

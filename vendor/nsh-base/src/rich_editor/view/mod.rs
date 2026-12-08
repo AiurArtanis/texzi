@@ -462,8 +462,9 @@ impl RichEditorApi {
         Some(from.min(to)..from.max(to))
     }
 
-    /// Visible top and bottom of the current paragraph and the height of
-    /// the viewport, in device-independent pixels.
+    /// The selection anchor paragraph relative to the unobstructed
+    /// viewport, which may extend beyond either edge, and the height of
+    /// that viewport in device-independent pixels.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.rv.layout_rev.get();
         self.rv.sel_rev.get();
@@ -472,14 +473,28 @@ impl RichEditorApi {
         let height = size.height.0;
         let state = self.rv.session.state();
         // An extended selection keeps its original paragraph in focus.
-        let anchor = state.selection().resolved_anchor();
+        let selection = state.selection();
+        let anchor = selection.resolved_anchor();
         if height <= 0.0 || !anchor.parent().is_textblock() {
             return None;
         }
-        let start = self.rv.session.coords_at_pos(anchor.start(anchor.depth))?;
-        let end = self.rv.session.coords_at_pos(anchor.end(anchor.depth))?;
-        let first = (start.origin.y.0 - top).clamp(0.0, height);
-        let last = (end.origin.y.0 + end.size.height.0 - top).clamp(0.0, height);
+        let start = self.rv.session.coords_at_pos(anchor.start(anchor.depth));
+        let end = self.rv.session.coords_at_pos(anchor.end(anchor.depth));
+        let (Some(start), Some(end)) = (start, end) else {
+            // A remote anchor can be outside the mounted block window.
+            // Its logical side of the viewport remains exact.
+            let visible = self.visible_document_range()?;
+            let pos = selection.anchor();
+            return if pos < visible.start {
+                Some((-1.0, 0.0, height))
+            } else if pos >= visible.end {
+                Some((height, height + 1.0, height))
+            } else {
+                None
+            };
+        };
+        let first = start.origin.y.0 - top;
+        let last = end.origin.y.0 + end.size.height.0 - top;
         (first < last).then_some((first, last, height))
     }
 
