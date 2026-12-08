@@ -1,11 +1,20 @@
 use super::*;
 use nsh_core::desktop::WindowPlacement;
 
+#[cfg(test)]
+mod timing_tests;
+
 const FRAME_SWITCH: f32 = 0.70;
-#[cfg(not(test))]
 const ENTER_CHROME_MS: f32 = 188.0;
 const ENTER_PROSE_MS: f32 = 140.0;
 const EXIT_MS: f32 = 326.0;
+
+type NativeSwitch = (
+    Option<nsh_platform_windows::TextMenuTarget>,
+    Result<Option<nsh_platform_windows::ZenFullScreen>, &'static str>,
+);
+#[cfg(test)]
+type NativeProbe = std::sync::Arc<dyn Fn(bool) -> NativeSwitch + Send + Sync>;
 
 #[derive(Clone, Copy)]
 pub(super) enum Chrome {
@@ -40,8 +49,9 @@ pub(super) struct WindowSession {
     previous: Signal<Option<WindowPlacement>>,
     queued_toggle: Cell<bool>,
     motion: Signal<Option<f32>>,
-    #[cfg(not(test))]
     native: Cell<Option<nsh_platform_windows::ZenFullScreen>>,
+    #[cfg(test)]
+    native_probe: RefCell<Option<NativeProbe>>,
 }
 
 pub(super) struct PaneScroll {
@@ -88,8 +98,9 @@ impl WindowSession {
             previous: signal(None),
             queued_toggle: Cell::new(false),
             motion: signal(None),
-            #[cfg(not(test))]
             native: Cell::new(None),
+            #[cfg(test)]
+            native_probe: RefCell::new(None),
         }
     }
 }
@@ -261,8 +272,11 @@ impl Shell {
         // Core tests exercise the product's shortcut routing without an AppWindow.
         #[cfg(test)]
         {
-            let _ = created;
-            self.apply_zen_view(enter, epoch, false);
+            if let Some(probe) = self.zen_window.native_probe.borrow().clone() {
+                self.animate_zen(enter, epoch, created, move || probe(enter));
+            } else {
+                self.apply_zen_view(enter, epoch, false);
+            }
         }
 
         #[cfg(not(test))]
@@ -274,82 +288,92 @@ impl Shell {
                 return;
             };
             let current_session = self.zen_window.native.get();
-            if enter {
-                self.zen_window
-                    .previous
-                    .set(self.window.state().map(|state| state.placement));
-            }
-            self.zen_window.changing.set(true);
-            let animated = !nsh_core::element::reduce_motion();
-            if animated {
-                self.zen_window
-                    .motion
-                    .set(Some(if enter { 0.0 } else { 1.0 }));
-            }
-            let weak = Rc::downgrade(self);
-            self.owner.run(|| {
-                spawn(async move {
-                    if animated
-                        && enter
-                        && !move_motion(&weak, epoch, 0.0, FRAME_SWITCH, ENTER_CHROME_MS).await
-                    {
-                        return;
+            self.animate_zen(enter, epoch, created, move || {
+                let focus = created
+                    .then(|| nsh_platform_windows::focused_text_menu_target(host))
+                    .flatten();
+                let result = if enter {
+                    nsh_platform_windows::enter_zen_full_screen(host).map(Some)
+                } else if let Some(session) = current_session {
+                    nsh_platform_windows::exit_zen_full_screen(host, session).map(|()| None)
+                } else {
+                    Err("全屏会话已失效")
+                };
+                (focus, result)
+            });
+        }
+    }
+
+    fn animate_zen(
+        self: &Rc<Self>,
+        enter: bool,
+        epoch: u64,
+        created: bool,
+        switch_window: impl FnOnce() -> NativeSwitch + Send + 'static,
+    ) {
+        if enter {
+            self.zen_window
+                .previous
+                .set(self.window.state().map(|state| state.placement));
+        }
+        self.zen_window.changing.set(true);
+        let animated = !nsh_core::element::reduce_motion();
+        if animated {
+            self.zen_window
+                .motion
+                .set(Some(if enter { 0.0 } else { 1.0 }));
+        }
+        let weak = Rc::downgrade(self);
+        self.owner.run(|| {
+            spawn(async move {
+                if animated
+                    && enter
+                    && !move_motion(&weak, epoch, 0.0, FRAME_SWITCH, ENTER_CHROME_MS).await
+                {
+                    return;
+                }
+                if let Some(shell) = weak.upgrade()
+                    && (shell.modal.get()
+                        || shell.panel_composing()
+                        || shell.current().is_some_and(|doc| doc.gate.busy()))
+                {
+                    shell.zen_window.queued_toggle.set(false);
+                    shell.zen_window.motion.set(None);
+                    shell.abort_writing_origin(created);
+                    shell.finish_writing_transition(epoch);
+                    shell.zen_window.changing.set(false);
+                    if enter {
+                        shell.zen_window.previous.set(None);
                     }
-                    if let Some(shell) = weak.upgrade()
-                        && (shell.modal.get()
-                            || shell.panel_composing()
-                            || shell.current().is_some_and(|doc| doc.gate.busy()))
-                    {
+                    return;
+                }
+                let (focus, result) = run_on_main_thread(switch_window)
+                    .await
+                    .unwrap_or((None, Err("窗口线程未响应")));
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(native) => {
+                        shell.zen_window.native.set(native);
+                        shell.capture_writing_focus(epoch, focus);
+                        shell.apply_zen_view(enter, epoch, animated);
+                    }
+                    Err(reason) => {
                         shell.zen_window.queued_toggle.set(false);
                         shell.zen_window.motion.set(None);
                         shell.abort_writing_origin(created);
                         shell.finish_writing_transition(epoch);
-                        shell.zen_window.changing.set(false);
                         if enter {
                             shell.zen_window.previous.set(None);
                         }
-                        return;
+                        let action = if enter { "进入" } else { "退出" };
+                        shell.notice.set(format!("未能{action}禅模式（{reason}）"));
                     }
-                    let (focus, result) = run_on_main_thread(move || {
-                        let focus = created
-                            .then(|| nsh_platform_windows::focused_text_menu_target(host))
-                            .flatten();
-                        let result = if enter {
-                            nsh_platform_windows::enter_zen_full_screen(host).map(Some)
-                        } else if let Some(session) = current_session {
-                            nsh_platform_windows::exit_zen_full_screen(host, session).map(|()| None)
-                        } else {
-                            Err("全屏会话已失效")
-                        };
-                        (focus, result)
-                    })
-                    .await
-                    .unwrap_or((None, Err("窗口线程未响应")));
-                    let Some(shell) = weak.upgrade() else {
-                        return;
-                    };
-                    match result {
-                        Ok(native) => {
-                            shell.zen_window.native.set(native);
-                            shell.capture_writing_focus(epoch, focus);
-                            shell.apply_zen_view(enter, epoch, animated);
-                        }
-                        Err(reason) => {
-                            shell.zen_window.queued_toggle.set(false);
-                            shell.zen_window.motion.set(None);
-                            shell.abort_writing_origin(created);
-                            shell.finish_writing_transition(epoch);
-                            if enter {
-                                shell.zen_window.previous.set(None);
-                            }
-                            let action = if enter { "进入" } else { "退出" };
-                            shell.notice.set(format!("未能{action}禅模式（{reason}）"));
-                        }
-                    }
-                    shell.zen_window.changing.set(false);
-                });
+                }
+                shell.zen_window.changing.set(false);
             });
-        }
+        });
     }
 
     pub(super) fn toggle_zen(self: &Rc<Self>) {
@@ -396,7 +420,7 @@ impl Shell {
         });
         let focus_epoch = self.goto_line.focus_epoch();
         #[cfg(test)]
-        if enter {
+        if enter && self.zen_window.native_probe.borrow().is_none() {
             self.finish_writing_transition(epoch);
         }
         let shell = Rc::downgrade(self);

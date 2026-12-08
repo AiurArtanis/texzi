@@ -233,14 +233,12 @@ impl Shell {
         });
     }
 
-    #[cfg(not(test))]
     pub(super) fn abort_writing_origin(&self, created: bool) {
         if created {
             self.writing_modes.origin.take();
         }
     }
 
-    #[cfg(not(test))]
     pub(super) fn capture_writing_focus(
         &self,
         epoch: u64,
