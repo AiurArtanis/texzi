@@ -8,7 +8,7 @@ use crate::origami::{
 };
 use crate::{native_menu, settings};
 use nsh_core::{
-    AccessibilityRole,
+    AccessibilityRole, PointerEvents,
     element::{input, scroll},
     prelude::*,
 };
@@ -269,30 +269,41 @@ fn palette_choice(
     selected: impl Fn() -> bool + Clone + 'static,
 ) -> nsh_base::RadioElement {
     let chosen = selected.clone();
-    let width = selected.clone();
+    let stroke = selected.clone();
     let checked = selected.clone();
     let paper = palette_sample(palette, "paper");
     let midpoint = nsh_core::geometry::percentage(0.5);
+    let radius = px(10.0);
     center_action(nsh_base::radio())
         .checked(selected)
         .app_class(CONTROL_STATES)
-        .rounded(px(10.0))
+        .relative()
+        .rounded(radius)
         .bg(recessed_surface)
         .text_color(|| color("ink-1"))
         .w(px(PALETTE_CARD_WIDTH))
         .max_w(relative(1.0))
         .h(px(86.0))
-        .p(px(7.0))
+        .p(|| px(7.0) + border_width())
         .gap(px(6.0))
-        .border(move || if width() { px(2.0) } else { border_width() })
-        .border_color(move || {
-            if chosen() {
-                color("iris")
-            } else {
-                quiet_control_edge()
-            }
-        })
         .accessibility_label(palette.label())
+        // Paint the selection stroke without changing the preview's content box.
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .accessible(false)
+                .rounded(radius)
+                .border(move || if stroke() { px(2.0) } else { border_width() })
+                .border_color(move || {
+                    if chosen() {
+                        color("iris")
+                    } else {
+                        quiet_control_edge()
+                    }
+                }),
+        )
         .child(
             view()
                 .bg_linear(deg(110.0))
@@ -1444,6 +1455,216 @@ mod tests {
                     modes.iter().all(|mode| mode.page.x.0 >= 0.0
                         && mode.page.x.0 + mode.frame.size.width.0 <= width)
                 );
+            }
+        }
+    }
+
+    #[component]
+    fn PaletteSelectionFixture() -> impl IntoElement {
+        let settings = Rc::new(settings::Settings::new());
+        let state = Rc::new(SettingsView::new());
+        view()
+            .size_full()
+            .p(px(11.0))
+            .child(palette_choices(settings, state, signal(None)))
+    }
+
+    #[test]
+    fn selecting_each_palette_preserves_its_mounted_badge_geometry_and_image() {
+        use nsh_core::{
+            ApproxTextEngine, Checked, Core, EventKind, EventPayload, ImageOptions, ImageSource,
+            MountItem, NodeId, ResizeMode, Size,
+            element::{Environment, Root},
+            platform::Os,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        #[derive(Default)]
+        struct MountedPalettes {
+            radios: BTreeMap<NodeId, (String, Option<Checked>, bool)>,
+            parents: BTreeMap<NodeId, NodeId>,
+            images: BTreeMap<NodeId, (ImageSource, ResizeMode, ImageOptions)>,
+            marks: BTreeSet<NodeId>,
+        }
+
+        impl MountedPalettes {
+            fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
+                for _ in 0..6 {
+                    core.run_component_tasks();
+                    if let Some(batch) = core.commit() {
+                        for item in batch.items {
+                            match item {
+                                MountItem::ViewProps { id, props }
+                                    if props.accessibility.role == AccessibilityRole::Radio =>
+                                {
+                                    let a11y = props.accessibility;
+                                    if let Some(label) = a11y.label {
+                                        self.radios.insert(
+                                            id,
+                                            (
+                                                label.to_string(),
+                                                a11y.state.checked,
+                                                a11y.state.selected,
+                                            ),
+                                        );
+                                    }
+                                }
+                                MountItem::Insert { parent, child, .. } => {
+                                    self.parents.insert(child, parent);
+                                }
+                                MountItem::Image {
+                                    id,
+                                    source,
+                                    resize_mode,
+                                    options,
+                                } => {
+                                    self.images.remove(&id);
+                                    if let Some(source) = source {
+                                        self.images.insert(id, (source, resize_mode, options));
+                                    }
+                                }
+                                MountItem::Text { id, text, .. } => {
+                                    self.marks.remove(&id);
+                                    if text.visible_text() == "✓" {
+                                        self.marks.insert(id);
+                                    }
+                                }
+                                MountItem::Delete { id } => {
+                                    self.radios.remove(&id);
+                                    self.parents.remove(&id);
+                                    self.images.remove(&id);
+                                    self.marks.remove(&id);
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+            }
+
+            fn is_in(&self, child: NodeId, card: NodeId) -> bool {
+                let mut node = child;
+                while let Some(&parent) = self.parents.get(&node) {
+                    if parent == card {
+                        return true;
+                    }
+                    node = parent;
+                }
+                false
+            }
+
+            fn card(&self, palette: PaletteId) -> NodeId {
+                self.radios
+                    .iter()
+                    .find_map(|(&id, (label, _, _))| (label == palette.label()).then_some(id))
+                    .unwrap()
+            }
+
+            fn snapshot(
+                &self,
+                core: &Core<ApproxTextEngine>,
+                palette: PaletteId,
+            ) -> ([f32; 4], [f32; 4], ImageSource, ResizeMode, ImageOptions) {
+                let card = self.card(palette);
+                let frame = |id| {
+                    let m = core.measure(id).expect("mounted palette frame");
+                    [
+                        m.page.x.0,
+                        m.page.y.0,
+                        m.frame.size.width.0,
+                        m.frame.size.height.0,
+                    ]
+                };
+                let mut images = self.images.iter().filter(|&(&id, _)| self.is_in(id, card));
+                let (&id, (source, mode, options)) =
+                    images.next().expect("the card's real badge image");
+                assert!(images.next().is_none(), "one badge per card");
+                (
+                    frame(card),
+                    frame(id),
+                    source.clone(),
+                    *mode,
+                    options.clone(),
+                )
+            }
+        }
+
+        for pixel_ratio in [1.0, 1.25, 1.5] {
+            let window = Size::new(px(640.0), px(240.0));
+            let mut core = Core::new(ApproxTextEngine, window);
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window,
+                pixel_ratio,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<PaletteSelectionFixture>(|| ()));
+            let mut mounted = MountedPalettes::default();
+            mounted.settle(&mut core);
+            let original = PaletteId::ALL.map(|palette| mounted.snapshot(&core, palette));
+            for (_, frame, _, _, _) in &original {
+                for size in [frame[2], frame[3]] {
+                    assert!(
+                        (size - 31.0).abs() * pixel_ratio < 1.0,
+                        "badge drawing size {frame:?} at {pixel_ratio}"
+                    );
+                }
+            }
+
+            // Every card is selected and deselected on the same mounted settings row.
+            for chosen in PaletteId::ALL
+                .into_iter()
+                .skip(1)
+                .chain([PaletteId::default()])
+            {
+                assert!(core.component_event(
+                    mounted.card(chosen),
+                    EventKind::Press,
+                    &EventPayload::None
+                ));
+                mounted.settle(&mut core);
+                for (
+                    palette,
+                    (before_card, before_badge, before_source, before_mode, before_options),
+                ) in PaletteId::ALL.into_iter().zip(&original)
+                {
+                    let card = mounted.card(palette);
+                    let (_, checked, selected) = mounted.radios[&card];
+                    let active = chosen == palette;
+                    assert_eq!(selected, active);
+                    assert_eq!(
+                        checked,
+                        Some(if active {
+                            Checked::True
+                        } else {
+                            Checked::False
+                        })
+                    );
+                    assert_eq!(
+                        mounted
+                            .marks
+                            .iter()
+                            .filter(|&&id| core.measure(id).is_some() && mounted.is_in(id, card))
+                            .count(),
+                        usize::from(active)
+                    );
+                    let (after_card, after_badge, source, mode, options) =
+                        mounted.snapshot(&core, palette);
+                    assert_eq!(
+                        after_card, *before_card,
+                        "card {palette:?} at {pixel_ratio} after {chosen:?}"
+                    );
+                    assert_eq!(
+                        after_badge, *before_badge,
+                        "badge {palette:?} at {pixel_ratio} after {chosen:?}"
+                    );
+                    assert!(
+                        source == *before_source
+                            && mode == *before_mode
+                            && options == *before_options,
+                        "badge asset and drawing options changed for {palette:?}"
+                    );
+                }
             }
         }
     }
