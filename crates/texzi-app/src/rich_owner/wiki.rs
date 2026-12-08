@@ -8,7 +8,7 @@ use nsh_base::rich_editor::state::{
     ClickEvent, EditorState, KeyEvent, Plugin, PluginKey, PluginSpec, Transaction,
 };
 use nsh_core::prelude::{Signal, signal};
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, rc::Rc, sync::Arc};
 
 #[cfg(all(test, windows))]
 mod tests;
@@ -34,6 +34,18 @@ impl WikiState {
 }
 
 impl ModeGate {
+    pub(super) fn current_wiki_link(&self) -> Option<(Rc<RichOwner>, WikiLink)> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        self.rich.track_selection();
+        let owner = self.active.borrow().as_ref()?.clone();
+        let state = owner.session.state();
+        let cursor = state.selection().cursor()?;
+        let (_, link) = owner.wiki_at(&state, cursor.pos)?;
+        Some((owner, link))
+    }
+
     /// A shell effect follows rich mode, then the pending signal on its live
     /// owner. A second read can't reopen the same file.
     pub(crate) fn take_wiki_activation(&self) -> Option<WikiActivation> {
@@ -65,7 +77,7 @@ impl RichOwner {
         self.projection.try_borrow().ok()?.wiki_at(state.doc(), pos)
     }
 
-    fn request_wiki(&self, link: WikiLink) -> bool {
+    pub(super) fn request_wiki(&self, link: WikiLink) -> bool {
         if self.native.is_composing() || self.session.composing() {
             return false;
         }

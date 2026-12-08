@@ -3343,6 +3343,45 @@ impl Shell {
         self.quick_notice.set("正在准备文件候选".into());
         self.panel.set("spotlight".into());
     }
+    fn open_spotlight_current_link(self: &Rc<Self>) {
+        let origin = self.quick_focus_origin.take();
+        self.hide_quick();
+        let origin_doc = origin.as_ref().and_then(|origin| {
+            let saved = origin.document.upgrade()?;
+            self.current()
+                .filter(|doc| self.second_active.get() == origin.second && Rc::ptr_eq(&saved, doc))
+        });
+        let still_at_link =
+            origin_doc
+                .as_ref()
+                .zip(origin.as_ref())
+                .is_some_and(|(doc, origin)| {
+                    doc.displayed_rich() == origin.rich
+                        && origin.selection.is_some()
+                        && doc.gate.capture_focus_selection() == origin.selection
+                });
+        if !still_at_link {
+            self.notice
+                .set("链接所在的编辑视图已变化，请重新打开命令面板。".into());
+            if let Some(doc) = origin_doc
+                && !self.settings_active()
+                && !self.modal.get()
+                && !doc.controls.open()
+                && self.open_title_menu.with(Option::is_none)
+                && self.window.state().is_none_or(|window| window.focused)
+            {
+                self.focus_active_page();
+            }
+            return;
+        }
+        self.run(crate::rich_links::OPEN_COMMAND);
+        if self.panel.get().is_empty()
+            && !self.modal.get()
+            && !self.current().is_some_and(|d| d.controls.open())
+        {
+            self.restore_editor_focus();
+        }
+    }
     fn run_ready(self: &Rc<Self>, id: &str) {
         if let Some(option) = find_panel::Toggle::command(id) {
             find_panel::change(self, option);

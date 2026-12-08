@@ -15,7 +15,7 @@ impl Drop for File {
 
 const ORIGINAL: &str = "\u{feff}alpha &amp; beta\r\n\r\n末行\n";
 
-fn checked(harness: &mut Harness, run: impl FnOnce(&Rc<Shell>) + 'static) {
+pub(super) fn checked(harness: &mut Harness, run: impl FnOnce(&Rc<Shell>) + 'static) {
     // Core contains panics from component callbacks. Verify completion outside it.
     let finished = Rc::new(Cell::new(false));
     let verified = finished.clone();

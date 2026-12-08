@@ -729,7 +729,7 @@ fn accent(dark: bool) -> Color {
 /// `open`): whether one took it. The URL passed `nsh_core::open_url`'s
 /// check, so it names no file or program to run: `ShellExecuteW` would
 /// run one given its path, which is why the check takes no `C:/…`.
-pub(crate) fn open_url(url: &str) -> bool {
+fn open_url(url: &str) -> bool {
     // SAFETY: plain call with valid NUL-terminated strings.
     let instance = unsafe {
         ShellExecuteW(
@@ -743,6 +743,47 @@ pub(crate) fn open_url(url: &str) -> bool {
     };
     // Above 32 is success; the rest are error codes.
     instance.0 as isize > 32
+}
+
+fn request_url(surface: &Surface, id: u32, url: &str) {
+    surface.control(|control| {
+        let control = control.clone();
+        start_url_open(id, url, open_url, move |payload| {
+            control.dispatch_event(ROOT_ID, EventKind::OpenUrl, payload);
+        });
+    });
+}
+
+fn start_url_open(
+    id: u32,
+    url: &str,
+    launch: impl FnOnce(&str) -> bool + Send + 'static,
+    answer: impl Fn(EventPayload) + Clone + Send + 'static,
+) {
+    let url = url.to_owned();
+    let finish = answer.clone();
+    // ShellExecuteW may pump the caller's window messages while the mount
+    // batch is still borrowing its mounter. Use a separate STA for the shell.
+    if let Err(error) = std::thread::Builder::new()
+        .name("nsh-open-url".into())
+        .spawn(move || {
+            let opened = crate::file_requests::with_com(|| launch(&url)).unwrap_or_else(|error| {
+                log::warn!("cannot initialize a URL request: {error}");
+                false
+            });
+            finish(url_open_answer(id, opened));
+        })
+    {
+        log::warn!("cannot start a URL request: {error}");
+        answer(url_open_answer(id, false));
+    }
+}
+
+fn url_open_answer(id: u32, opened: bool) -> EventPayload {
+    EventPayload::Map(vec![
+        ("id", PayloadValue::Number(id as f64)),
+        ("opened", PayloadValue::Bool(opened)),
+    ])
 }
 
 /// Reports a clipboard write's result (`clipboard_write_result`).
@@ -843,17 +884,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             *scale,
             *format,
         ),
-        Command::OpenUrl { id, url } => {
-            let opened = open_url(url);
-            surface.event(
-                ROOT_ID,
-                EventKind::OpenUrl,
-                EventPayload::Map(vec![
-                    ("id", PayloadValue::Number(*id as f64)),
-                    ("opened", PayloadValue::Bool(opened)),
-                ]),
-            );
-        }
+        Command::OpenUrl { id, url } => request_url(surface, *id, url),
         Command::Back => crate::navigation::default_back(surface),
         Command::ExitApp => {
             // Closing destroys the window, whose handler stops the surface:
@@ -4241,6 +4272,40 @@ pub(crate) fn clipboard_has_text() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_request_answers_from_a_worker_with_the_original_url() {
+        use std::{sync::mpsc, time::Duration};
+
+        const URL: &str = "https://127.0.0.1:49152/texzi?q=a%20b&x=%23#frag";
+        let caller = std::thread::current().id();
+        for opened in [true, false] {
+            let (resume, wait) = mpsc::channel();
+            let (reply, result) = mpsc::channel();
+            start_url_open(
+                37,
+                URL,
+                move |url| {
+                    assert_ne!(std::thread::current().id(), caller);
+                    assert_eq!(url, URL);
+                    // The caller must return before the shell can finish.
+                    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                    opened
+                },
+                move |answer| reply.send(answer).unwrap(),
+            );
+            resume.send(()).unwrap();
+            let EventPayload::Map(fields) = result.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected a root OpenUrl response");
+            };
+            assert!(matches!(
+                fields.as_slice(),
+                [("id", PayloadValue::Number(id)), ("opened", PayloadValue::Bool(answer))]
+                    if *id == 37.0 && *answer == opened
+            ));
+        }
+    }
 
     #[test]
     fn an_ending_session_puts_the_app_in_the_background() {

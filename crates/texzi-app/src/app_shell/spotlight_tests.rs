@@ -1,5 +1,6 @@
 //! The rendered workbench's real Command keymap and controlled query.
 mod rich_origin;
+mod wiki_link;
 
 use super::{QuickScope, SPOTLIGHT_LABEL, Shell, render_shell};
 use crate::editor_owner::NativeView;
@@ -95,6 +96,7 @@ struct Harness {
     observation: Observation,
     shell: Option<Rc<Shell>>,
     keys: Option<Arc<Keymap>>,
+    focus_request: Option<NodeId>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
     scope_buttons: HashMap<String, NodeId>,
@@ -135,6 +137,7 @@ impl Harness {
             observation,
             shell: None,
             keys: None,
+            focus_request: None,
             trigger: None,
             input: None,
             scope_buttons: HashMap::new(),
@@ -223,6 +226,12 @@ impl Harness {
                             }
                         }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::Command {
+                            id,
+                            command: Command::Focus,
+                        } => {
+                            self.focus_request = Some(id);
+                        }
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Button
                                 && props.accessibility.label.as_deref()
