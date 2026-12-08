@@ -1,6 +1,6 @@
 use super::*;
 use crate::origami::{center_action, input_focus};
-use crate::origami_icons::{glyph, state_glyph};
+use crate::origami_icons::{duotone_glyph, glyph, state_glyph};
 use nsh_base::{
     editor::{EditorDecoration, EditorPosition, EditorRange},
     rich_editor::state::Decoration,
@@ -215,7 +215,12 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .child(toggle(&s, Toggle::Case, "match-case", "区分大小写"))
                         .child(toggle(&s, Toggle::Word, "whole-word", "整词匹配"))
                         .child(toggle(&s, Toggle::Regex, "regex", "正则表达式"))
-                        .child(toggle(&s, Toggle::Selection, "选区", "仅在选区内查找")),
+                        .child(toggle(
+                            &s,
+                            Toggle::Selection,
+                            "selection-filter",
+                            "仅在选区内查找",
+                        )),
                 );
             let button_group = || {
                 view()
@@ -502,7 +507,7 @@ fn action(label: &'static str) -> nsh_base::ButtonElement {
 fn toggle(
     s: &Rc<Shell>,
     which: Toggle,
-    label: &'static str,
+    icon: &'static str,
     name: &'static str,
 ) -> impl IntoElement {
     let run = s.clone();
@@ -555,9 +560,9 @@ fn toggle(
             )
         })
         .child(if which == Toggle::Selection {
-            text(label).text_size(px(10.5)).into_element()
+            duotone_glyph(icon, 14.0).into_element()
         } else {
-            state_glyph(label, 14.0, move || flag.get()).into_element()
+            state_glyph(icon, 14.0, move || flag.get()).into_element()
         })
         .on_press(move |_: &()| change(&run, which))
 }

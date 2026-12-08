@@ -280,7 +280,16 @@ mod tests {
 
     #[test]
     fn origami_motion_tracks_change_native_ink_and_settle_to_each_state() {
-        assert_eq!(motion::MOTION.len(), 22);
+        assert_eq!(
+            motion::MOTION
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>(),
+            catalog::ASSETS
+                .iter()
+                .map(|(id, _, _)| *id)
+                .collect::<Vec<_>>()
+        );
         let mut toggles = 0;
         for (name, outline, duotone) in motion::MOTION {
             for asset in [outline, duotone] {
@@ -294,9 +303,20 @@ mod tests {
                     Motion::Deactivate,
                 ] {
                     let Some(strip) = Strip::read(asset, motion) else {
-                        assert!(matches!(*name, "blitz-bolt" | "info-help"));
+                        assert!(
+                            !matches!(motion, Motion::HoverOff),
+                            "missing hover for {name}"
+                        );
+                        assert!(Strip::read(asset, Motion::Activate).is_none(), "{name}");
                         continue;
                     };
+                    if motion.is_hover() {
+                        assert_eq!(
+                            strip.frame(Duration::ZERO),
+                            strip.settled(),
+                            "{name}/{motion:?} returns to its idle art"
+                        );
+                    }
                     let mut visible = std::collections::HashSet::new();
                     for frame in strip.frames.lines() {
                         nsh_core::svg::drawing(frame)
@@ -347,6 +367,67 @@ mod tests {
         let lifted = info.frame(Duration::from_millis(180));
         assert!(ink(lifted, 10, 5, 14, 7) > ink(info.settled(), 10, 5, 14, 7));
         assert!(ink(lifted, 10, 11, 14, 13) < ink(info.settled(), 10, 11, 14, 13));
+    }
+
+    #[component]
+    fn HoverIconFixture() -> impl IntoElement {
+        glyph("row-insert-above", 24.0)
+    }
+
+    #[test]
+    fn mounted_hover_preserves_node_and_returns_to_its_resting_art() {
+        use nsh_core::{EventKind, EventPayload, MouseEvent};
+
+        let size = Size::new(px(120.0), px(60.0));
+        for reduced in [false, true] {
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                window: size,
+                reduce_motion: reduced,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<HoverIconFixture>(|| ()));
+            let drawing = |core: &mut Core<ApproxTextEngine>| {
+                core.run_component_tasks();
+                core.commit()?
+                    .items
+                    .into_iter()
+                    .find_map(|item| match item {
+                        MountItem::Canvas { id, drawing } => Some((id, drawing)),
+                        _ => None,
+                    })
+            };
+
+            let (node, resting) = drawing(&mut core).expect("mounted icon");
+            assert!(core.component_event(
+                node,
+                EventKind::MouseEnter,
+                &EventPayload::Mouse(MouseEvent::default()),
+            ));
+            let _ = drawing(&mut core);
+            assert_eq!(core.wants_frame(), !reduced);
+            if reduced {
+                continue;
+            }
+
+            let start = Instant::now();
+            let mut advanced = false;
+            let mut latest = resting.clone();
+            for elapsed in [0, 36, 76, 143, 212, 342, 700, 734, 768] {
+                core.run_frame(start + Duration::from_millis(elapsed));
+                if let Some((same, frame)) = drawing(&mut core) {
+                    assert_eq!(same, node);
+                    advanced |= frame != resting;
+                    latest = frame;
+                }
+            }
+            assert!(advanced, "native mount never received an animated frame");
+            assert!(
+                latest == resting,
+                "native mount did not return to resting art"
+            );
+            assert!(!core.wants_frame());
+        }
     }
 
     #[test]
