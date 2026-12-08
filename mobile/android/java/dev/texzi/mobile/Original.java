@@ -17,7 +17,13 @@ import java.util.Arrays;
 
 /** The picker URI, last verified bytes and the grant returned by the same result. */
 final class Original {
-    private static final int MAX_BYTES = 1024 * 1024;
+    static final class Unconfirmed extends IOException {
+        Unconfirmed(Exception cause) {
+            super("原件可能已部分写入。写入前原件和编辑草稿均已保全，可分别另存。" +
+                  (cause.getMessage() == null ? "" : cause.getMessage()), cause);
+        }
+    }
+    static final int MAX_BYTES = 1024 * 1024;
     final Uri uri;
     final String name;
     final boolean grantedWrite;
@@ -75,29 +81,48 @@ final class Original {
         } catch (SecurityException e) { return false; }
     }
     boolean sameDocument(Context c, Original other) {
-        if (uri.equals(other.uri)) return true;
-        return uri.getAuthority().equals(other.uri.getAuthority())
-            && DocumentsContract.isDocumentUri(c, uri) && DocumentsContract.isDocumentUri(c, other.uri)
-            && DocumentsContract.getDocumentId(uri).equals(DocumentsContract.getDocumentId(other.uri));
+        return sameDocument(c, uri, other.uri);
     }
-    String writeVerified(Context c, byte[] bytes) throws IOException {
+    static String documentKey(Context c, Uri uri) {
+        if (!DocumentsContract.isDocumentUri(c, uri)) return uri.toString();
+        return DocumentsContract.buildDocumentUri(uri.getAuthority(), DocumentsContract.getDocumentId(uri)).toString();
+    }
+    static boolean sameDocument(Context c, Uri first, Uri second) {
+        return first.equals(second) || documentKey(c, first).equals(documentKey(c, second));
+    }
+    String writeVerified(Context c, byte[] bytes, WriteRecovery recovery) throws IOException {
         if (!writable(c)) throw new SecurityException("已失去原件写权限，请另存为副本。");
         ContentResolver resolver = c.getContentResolver();
         if (!Arrays.equals(read(resolver, uri), baseline)) throw new IOException("原件已被其他应用修改，请另存为副本。");
+        String cleanup = "";
         if (!Arrays.equals(bytes, baseline)) {
-            try (OutputStream out = resolver.openOutputStream(uri, "rwt")) {
-                if (out == null) throw new IOException("提供者未打开写入流。");
-                out.write(bytes);
-                out.flush();
+            if (recovery == null && baseline.length != 0) throw new IOException("请选择一个新的空文件。");
+            String key = recovery == null ? null : recovery.begin(this, bytes);
+            if (key != null && !Arrays.equals(read(resolver, uri), baseline)) {
+                throw new IOException("原件在写入前已变化，已停止。可导出写入前原件和编辑草稿。");
+            }
+            try {
+                try (OutputStream out = resolver.openOutputStream(uri, "rwt")) {
+                    if (out == null) throw new IOException("提供者未打开写入流。");
+                    out.write(bytes);
+                    out.flush();
+                }
+                if (!Arrays.equals(read(resolver, uri), bytes)) throw new IOException("提供者写后回读不符。");
+            } catch (IOException | RuntimeException e) {
+                if (key == null) throw e;
+                throw new Unconfirmed(e);
+            }
+            if (key != null) {
+                try { recovery.finish(key); }
+                catch (IOException e) { cleanup = "。本地保全待处理"; }
             }
         }
-        if (!Arrays.equals(read(resolver, uri), bytes)) throw new IOException("提供者写后回读不符，请检查原件并另存为副本。");
         java.util.ArrayList<String> kept = new java.util.ArrayList<>();
         if (bom(baseline) && bom(bytes)) kept.add("UTF-8 BOM");
         if (crlfOnly(baseline) && crlfOnly(bytes)) kept.add("CRLF");
         if (hasAmpEntity(baseline) && hasAmpEntity(bytes)) kept.add("&amp;");
         baseline = bytes.clone();
-        return kept.isEmpty() ? "已逐字节回读" : "逐字节回读，保留 " + android.text.TextUtils.join(" / ", kept);
+        return (kept.isEmpty() ? "已逐字节回读" : "逐字节回读，保留 " + android.text.TextUtils.join(" / ", kept)) + cleanup;
     }
     private static byte[] read(ContentResolver r, Uri uri) throws IOException {
         try (InputStream in = r.openInputStream(uri); ByteArrayOutputStream memory = new ByteArrayOutputStream()) {
