@@ -126,6 +126,103 @@ fn combined_trigger_waits_for_ime_commit() {
     }
 }
 
+fn windows_ime_trigger_undo(prefix: &str, trigger: &str, eol: &str) {
+    crate::quiet_input_tests::run_case(
+        &json!({
+            "id": format!("windows-ime-trigger-undo-{prefix}"),
+            "source": "A |tail\n\nKEEP",
+            "bom": true,
+            "slashTrigger": trigger,
+            "steps": [
+                {"text": "Q"},
+                {"text": " "},
+                {"composing": true, "value": prefix, "preserveEditorState": true},
+                {"slash": {"closed": true}},
+                {"sink": format!("Q {prefix}"), "preserveEditorState": true},
+                {"slash": {"closed": true}},
+                {"composing": false, "value": "", "textContent": format!("A Q {prefix}tail"), "ownUndo": true},
+                {"slash": {"opened": true}},
+                {"key": "escape", "preserveEditorState": true},
+                {"slash": {"closed": true}}
+            ],
+            "final": format!("A Q {prefix}tail\n\nKEEP")
+        }),
+        eol,
+    );
+}
+
+macro_rules! windows_ime_trigger_undo_for {
+    ($tests:ident, $prefix:literal, $setting:expr) => {
+        mod $tests {
+            #[test]
+            fn lf() {
+                super::windows_ime_trigger_undo($prefix, $setting, "\n");
+            }
+
+            #[test]
+            fn crlf() {
+                super::windows_ime_trigger_undo($prefix, $setting, "\r\n");
+            }
+        }
+    };
+}
+
+windows_ime_trigger_undo_for!(windows_ime_slash_undo, "/", "slash");
+windows_ime_trigger_undo_for!(windows_ime_middle_dot_undo, "·", super::DOT_OR_BACKTICK);
+windows_ime_trigger_undo_for!(windows_ime_backtick_undo, "`", super::DOT_OR_BACKTICK);
+
+#[test]
+fn windows_ime_cancel_without_sink_change_leaves_later_typing_in_its_ordinary_undo_group() {
+    for (id, typed, opens) in [("plain-letter", "x", false), ("direct-slash", "/", true)] {
+        let mut steps = vec![
+            json!({"text": "Q"}),
+            json!({"text": " "}),
+            json!({"composing": true, "value": "/", "preserveEditorState": true}),
+            json!({"slash": {"closed": true}}),
+            json!({"composing": false, "value": "", "preserveEditorState": true}),
+            json!({"slash": {"closed": true}}),
+            json!({"text": typed, "textContent": format!("A Q {typed}tail")}),
+        ];
+        if opens {
+            steps.extend([
+                json!({"slash": {"opened": true}}),
+                json!({"key": "escape", "preserveEditorState": true}),
+            ]);
+        }
+        steps.extend([
+            json!({"slash": {"closed": true}}),
+            json!({"undo": true, "textContent": "A tail"}),
+            json!({"undo": false, "textContent": format!("A Q {typed}tail")}),
+        ]);
+        check(json!({
+            "id": format!("windows-ime-cancel-{id}"),
+            "source": "A |tail\n\nKEEP",
+            "bom": true,
+            "steps": steps,
+            "final": format!("A Q {typed}tail\n\nKEEP")
+        }));
+    }
+}
+
+#[test]
+fn windows_ime_cancel_without_sink_change_keeps_ordinary_trigger_rules_for_batched_text() {
+    check(json!({
+        "id": "windows-ime-cancel-batched-typing",
+        "source": "A |tail\n\nKEEP",
+        "bom": true,
+        "steps": [
+            {"composing": true, "value": "/", "preserveEditorState": true},
+            {"slash": {"closed": true}},
+            {"composing": false, "value": "", "preserveEditorState": true},
+            {"text": "Q /", "textContent": "A Q /tail"},
+            {"slash": {"opened": true}},
+            {"key": "escape", "preserveEditorState": true},
+            {"slash": {"closed": true}}
+        ],
+        "final": "A Q /tail\n\nKEEP"
+    }));
+}
+
 #[test]
 fn combined_trigger_keeps_double_prefixes_and_code_as_editor_input() {
     for (id, first, second) in [
