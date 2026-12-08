@@ -88,12 +88,30 @@ fn escape_followed_by_opening_find_yields_to_the_query() {
 }
 
 #[test]
+fn pressing_outside_to_refocus_an_open_find_query_keeps_its_focus_command() {
+    let (mut h, body) = scene(false);
+    h.run("texzi.find.open");
+    let query = h.find_input.expect("the Find field is already mounted");
+    let menu = open(&mut h, "texzi.frame.title");
+    close_frame_menu(&mut h, menu, true);
+    h.focus_request = None;
+    h.run("texzi.find.open");
+    assert_eq!(h.focus_request, Some(query), "Find requests its own input");
+    advance_frame(&mut h);
+    eprintln!(
+        "frame-menu existing query={query:?} body={body:?} final={:?}",
+        h.focus_request
+    );
+    assert_eq!(h.focus_request, Some(query));
+}
+
+#[test]
 fn pressing_outside_then_focusing_the_other_group_does_not_reissue_focus() {
     let (mut h, left) = scene(true);
     let menu = open(&mut h, "texzi.frame.status");
     close_frame_menu(&mut h, menu, true);
     h.focus_request = None;
-    h.with_shell(|s| s.focus_group(2));
+    assert!(h.press("ctrl+2").consumed());
     let right = h.focus_request.take().expect("right editor accepts focus");
     assert_ne!(left, right);
     assert!(h.state().current_path.unwrap().ends_with("east/同名.md"));
