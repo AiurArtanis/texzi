@@ -56,6 +56,20 @@ fn VerticalRhythmFixture() -> impl IntoElement {
     render_shell(shell)
 }
 
+const LIST_RHYTHM_SOURCE: &str = "- QA114 tight first\n- QA114 tight second\n\n## Direct paragraphs\n\n- QA114 direct first\n\n  QA114 direct second\n\n## Mixed blocks\n\n- QA114 mixed first\n\n  - QA114 nested child\n\n  QA114 mixed second\n\n  QA114 mixed third\n";
+
+#[component]
+fn ListRhythmFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture(LIST_RHYTHM_SOURCE),
+        Some("list-rhythm.md".into()),
+        Some(true),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
 pub(super) fn inspect<T: 'static, E: nsh_core::TextEngine>(
     core: &mut Core<E>,
     revise_or_read: impl FnOnce() -> T + 'static,
@@ -383,6 +397,94 @@ fn rich_vertical_rhythm_uses_the_first_and_adjacent_blocks_without_changing_sour
     let (_, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
     let snapshot = inspect(&mut core, move || doc.source.snapshot().unwrap());
     assert_eq!(snapshot.rope.to_string(), RHYTHM_SOURCE);
+}
+
+#[test]
+fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
+    use nsh_platform_windows::DWriteTextEngine;
+
+    MOUNTED.with(|fixture| fixture.take());
+    let window = Size::new(px(960.0), px(1100.0));
+    let mut core = Core::new(DWriteTextEngine::default(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<ListRhythmFixture>(|| ()));
+    let mut markers = HashMap::new();
+    let mut measure_layout = |core: &mut Core<DWriteTextEngine>| {
+        settle_layout(core, |item| match item {
+            MountItem::Text { id, text, .. } if text.text.starts_with("QA114 ") => {
+                markers.insert(text.text.to_string(), id);
+            }
+            MountItem::Delete { id } => markers.retain(|_, marker| *marker != id),
+            _ => {}
+        });
+        let at = |marker: &str| core.measure(markers[marker]).unwrap();
+        let vertical = |above: &str, below: &str| {
+            let above = at(above);
+            at(below).page.y.0 - (above.page.y.0 + above.frame.size.height.0)
+        };
+        [
+            vertical("QA114 tight first", "QA114 tight second"),
+            vertical("QA114 direct first", "QA114 direct second"),
+            vertical("QA114 mixed first", "QA114 nested child"),
+            vertical("QA114 nested child", "QA114 mixed second"),
+            vertical("QA114 mixed second", "QA114 mixed third"),
+            at("QA114 nested child").page.x.0 - at("QA114 mixed first").page.x.0,
+        ]
+    };
+
+    let normal = measure_layout(&mut core);
+    let (_, doc) = MOUNTED.with(|fixture| fixture.take().expect("mounted list workbench"));
+    let initial_revision = inspect(&mut core, {
+        let doc = doc.clone();
+        move || doc.source.snapshot().unwrap().revision
+    });
+    let percent = inspect(&mut core, {
+        let doc = doc.clone();
+        move || {
+            doc.page_zoom.restore_percent(150);
+            doc.page_zoom.percent()
+        }
+    });
+    assert_eq!(percent, 150);
+    let enlarged = measure_layout(&mut core);
+    let snapshot = inspect(&mut core, move || doc.source.snapshot().unwrap());
+    assert_eq!(snapshot.revision, initial_revision);
+    assert_eq!(snapshot.rope.to_string(), LIST_RHYTHM_SOURCE);
+
+    for (percent, actual) in [(100, normal), (150, enlarged)] {
+        eprintln!(
+            "list_rhythm zoom={percent} tight={} adjacent={} nested_top={} nested_bottom={} next_adjacent={} nested_indent={}",
+            actual[0], actual[1], actual[2], actual[3], actual[4], actual[5],
+        );
+    }
+    for (scale, actual) in [(1.0, normal), (1.5, enlarged)] {
+        for (feature, (actual, expected)) in [
+            "tight item gap",
+            "adjacent paragraph gap",
+            "nested list top gap",
+            "nested list bottom gap",
+            "adjacent paragraph gap after mixed blocks",
+            "nested list left indent",
+        ]
+        .into_iter()
+        .zip(actual.into_iter().zip([3.0, 6.0, 3.0, 2.0, 6.0, 20.0]))
+        {
+            assert!(
+                (actual - expected * scale).abs() <= 0.5,
+                "{feature} at zoom {scale}: got {actual}, expected {}",
+                expected * scale
+            );
+        }
+    }
 }
 
 #[test]
