@@ -715,6 +715,171 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
 }
 
 #[test]
+fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
+    use super::super::updates::{RecoveryTarget, attempt_recovery_target, take_install_result};
+    use crate::settings::{Settings, UpdateAttempt};
+
+    let mut workbench = Workbench::new();
+    assert!(workbench.finish_update_checkpoint());
+    let pid = std::process::id();
+    let serial = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let family = "Texzi.UpdateLab_claim";
+    let attempt = move |suffix| UpdateAttempt {
+        staging_directory: format!("texzi-update-{pid}-{serial}-{suffix}"),
+        version: [0, 6, 1, 0],
+        started: 0,
+        family: family.into(),
+        window: RECORD_ID.into(),
+        worker_pid: 0,
+        worker_created: 0,
+        helper: format!("texzi-update-{pid}-0.exe"),
+        checkpoint_written: true,
+    };
+    let exact = attempt(0);
+    let stage = std::env::temp_dir().join(&exact.staging_directory);
+    fs::create_dir(&stage).unwrap();
+    let receipt = stage.join(crate::update_deploy::RECEIPT);
+    let fixture_settings = workbench.folder.0.join("receipt-settings.json");
+    let path = fixture_settings.clone();
+    let folder = workbench.folder.0.clone();
+    let receipt_path = receipt.clone();
+    let (taken_late, taken_locked) = workbench.in_shell(move |_| {
+        let settings = Settings::update_fixture(path);
+        settings
+            .write_update_preferences(|state| state.awaiting_result = Some(attempt(0)))
+            .unwrap();
+        let no_result = attempt_recovery_target(&exact, family);
+        assert!(no_result.is_none());
+        let late = select_application_startup(&folder, &StartupMode::RestoreAll, false, no_result)
+            .unwrap();
+        assert!(!late.1 && late.0.record.is_none());
+        let late_lock = late.0.disk.path.with_extension("lock");
+        drop(late);
+        fs::remove_file(late_lock).unwrap();
+
+        fs::write(
+            receipt_path,
+            serde_json::json!({
+                "version": exact.version, "family": family, "installed": false,
+                "uncertain": false, "error": "Known deployment failure", "helper": exact.helper,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            crate::update_deploy::read_result(&exact.staging_directory, exact.version, family)
+                .is_some()
+        );
+        let taken_late = take_install_result(&settings, &exact, None);
+        settings
+            .write_update_preferences(|state| state.awaiting_result = Some(attempt(0)))
+            .unwrap();
+
+        let target = attempt_recovery_target(&exact, family);
+        assert_eq!(target, Some(RECORD_ID));
+        let locked =
+            select_application_startup(&folder, &StartupMode::RestoreAll, false, target).unwrap();
+        assert!(!locked.1 && locked.0.record.is_none());
+        let fallback_lock = locked.0.disk.path.with_extension("lock");
+        drop(locked);
+        fs::remove_file(fallback_lock).unwrap();
+        let taken_locked = take_install_result(&settings, &exact, None);
+        (taken_late, taken_locked)
+    });
+    assert!(
+        !taken_late && !taken_locked,
+        "a late result or a locked checkpoint consumed its exact recovery pointer: {taken_late}/{taken_locked}"
+    );
+    assert!(receipt.is_file());
+    workbench.assert_original_files();
+
+    let Workbench {
+        core,
+        _runtime,
+        shell,
+        disk,
+        folder,
+        ..
+    } = workbench;
+    drop(core);
+    drop(shell);
+    drop(disk);
+    drop(_runtime);
+    let mut reopened = Workbench::with_drafts(false);
+    let exact = attempt(0);
+    let (startup, claimed) =
+        select_application_startup(&folder.0, &StartupMode::RestoreAll, false, Some(RECORD_ID))
+            .unwrap();
+    assert!(claimed);
+    let path = fixture_settings.clone();
+    let restored = reopened.in_shell(move |shell| {
+        shell
+            .session
+            .replace(Some(Rc::new(Session::new(startup.disk))));
+        restore(
+            shell,
+            startup.record.expect("claim named update checkpoint"),
+        );
+        let settings = Settings::update_fixture(path);
+        let wrong = RecoveryTarget::for_attempt(&attempt(1));
+        assert!(!take_install_result(&settings, &exact, Some(&wrong)));
+        let selected = RecoveryTarget::for_attempt(&exact);
+        assert!(take_install_result(&settings, &exact, Some(&selected)));
+        assert!(!take_install_result(&settings, &exact, Some(&selected)));
+
+        let mut no_checkpoint = attempt(2);
+        no_checkpoint.checkpoint_written = false;
+        settings
+            .write_update_preferences(|state| state.awaiting_result = Some(attempt(2)))
+            .unwrap();
+        assert!(take_install_result(&settings, &no_checkpoint, None));
+        tabs(shell)
+    });
+    assert!(restored.iter().any(|(name, bytes, dirty)| name == A
+        && bytes == format!("{A_CHANGE}{A_ORIGINAL}").as_bytes()
+        && *dirty));
+    assert!(restored.iter().any(|(name, bytes, dirty)| name == B
+        && bytes == format!("{B_CHANGE}{B_ORIGINAL}").as_bytes()
+        && *dirty));
+    fs::remove_file(receipt).unwrap();
+    fs::remove_dir(stage).unwrap();
+    fs::remove_file(fixture_settings).unwrap();
+    fs::remove_file(folder.0.join("settings.lock")).unwrap();
+}
+
+#[test]
+fn locked_update_checkpoint_keeps_the_normal_restore_all_fallback() {
+    let workbench = Workbench::new();
+    let ordinary = Disk::claim(&workbench.folder.0, "733").unwrap().unwrap();
+    let ordinary_record = workbench.disk.read().unwrap();
+    ordinary.update(1, || Ok(Some(ordinary_record))).unwrap();
+    drop(ordinary);
+    let (selected, claimed) = select_application_startup(
+        &workbench.folder.0,
+        &StartupMode::RestoreAll,
+        true,
+        Some(RECORD_ID),
+    )
+    .unwrap();
+    let selected_original = selected.disk.path.ends_with("733.json") && selected.record.is_some();
+    let selected_lock = selected.disk.path.with_extension("lock");
+    drop(selected);
+    if !selected_original {
+        fs::remove_file(selected_lock).unwrap();
+    }
+    fs::remove_file(workbench.folder.0.join("733.json")).unwrap();
+    fs::remove_file(workbench.folder.0.join("733.lock")).unwrap();
+    assert!(!claimed);
+    assert!(
+        selected_original,
+        "the live update lease suppressed a different prior workspace"
+    );
+}
+
+#[test]
 fn continue_then_keep_only_closes_the_chosen_tab_and_survives_a_checkpoint() {
     let mut workbench = Workbench::new();
     let initial = workbench.in_shell(|shell| tabs(shell));

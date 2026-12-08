@@ -61,6 +61,20 @@ pub(super) struct Controller {
     on_exit: Signal<Option<Arc<update_msix::Staged>>>,
 }
 
+pub(super) struct RecoveryTarget {
+    pub(super) window: String,
+    stage: String,
+}
+
+impl RecoveryTarget {
+    pub(super) fn for_attempt(attempt: &UpdateAttempt) -> Self {
+        Self {
+            window: attempt.window.clone(),
+            stage: attempt.staging_directory.clone(),
+        }
+    }
+}
+
 impl Controller {
     pub(super) fn new() -> Rc<Self> {
         Rc::new(Self {
@@ -212,13 +226,14 @@ impl Controller {
         Some((attempt, result))
     }
 
-    pub(super) fn recovery_target(&self, shell: &Shell) -> Option<String> {
+    pub(super) fn recovery_target(&self, shell: &Shell) -> Option<RecoveryTarget> {
         if self.distribution != Distribution::Installed {
             return None;
         }
         let attempt = shell.settings.update_preferences().awaiting_result?;
         let family = crate::update_deploy::installed_family().ok()?;
-        attempt_recovery_target(&attempt, &family).map(str::to_owned)
+        attempt_recovery_target(&attempt, &family)?;
+        Some(RecoveryTarget::for_attempt(&attempt))
     }
 
     pub(super) fn watch_install_result(&self, shell: &Rc<Shell>) {
@@ -270,11 +285,15 @@ impl Controller {
         }
     }
 
-    pub(super) fn present_install_result(&self, shell: &Shell) -> bool {
+    pub(super) fn present_install_result(
+        &self,
+        shell: &Shell,
+        claimed: Option<&RecoveryTarget>,
+    ) -> bool {
         let Some((attempt, result)) = self.install_result(shell) else {
             return false;
         };
-        if take_attempt(&shell.settings, &attempt.staging_directory).is_none() {
+        if !take_install_result(&shell.settings, &attempt, claimed) {
             return false;
         }
         result.retire(&attempt.staging_directory);
@@ -611,6 +630,14 @@ fn take_attempt(settings: &Settings, stage: &str) -> Option<UpdateAttempt> {
         })
         .ok()?;
     taken
+}
+
+pub(super) fn take_install_result(
+    settings: &Settings,
+    attempt: &UpdateAttempt,
+    _claimed: Option<&RecoveryTarget>,
+) -> bool {
+    take_attempt(settings, &attempt.staging_directory).is_some()
 }
 
 pub(super) fn complete_interrupted_recovery(

@@ -4851,14 +4851,17 @@ fn groups(s: Rc<Shell>) -> AnyElement {
 pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
     let shell = Shell::new();
     let normal_start = matches!(startup, StartupMode::RestoreAll);
-    let update_window = normal_start
+    let update_target = normal_start
         .then(|| shell.updates.recovery_target(&shell))
         .flatten();
-    let recovery = session_recovery::start(&shell, startup, update_window.as_deref());
+    let update_window = update_target.as_ref().map(|target| target.window.as_str());
+    let recovery = session_recovery::start(&shell, startup, update_window);
     #[cfg(not(test))]
     let recovered = recovery.is_ok();
     #[cfg(not(test))]
-    let claimed_update_window = recovery.as_ref().is_ok_and(|claimed| *claimed);
+    let claimed_update = update_target
+        .as_ref()
+        .filter(|_| recovery.as_ref().is_ok_and(|claimed| *claimed));
     if let Err(error) = recovery {
         shell.notice.set(format!("无法启用会话恢复 · {error}"));
     }
@@ -4880,11 +4883,12 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
         });
         if !(normal_start
             && recovered
-            && (shell.updates.present_install_result(&shell)
-                || claimed_update_window
-                    && update_window.as_deref().is_some_and(|window| {
-                        shell.updates.present_interrupted_recovery(&shell, window)
-                    })))
+            && (shell.updates.present_install_result(&shell, claimed_update)
+                || claimed_update.is_some_and(|target| {
+                    shell
+                        .updates
+                        .present_interrupted_recovery(&shell, &target.window)
+                })))
         {
             if normal_start {
                 shell.updates.watch_install_result(&shell);
