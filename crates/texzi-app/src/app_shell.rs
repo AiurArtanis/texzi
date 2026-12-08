@@ -37,6 +37,8 @@ mod spotlight_tests;
 mod tab_actions;
 mod tab_drag;
 mod tab_handoff;
+#[cfg(all(test, windows))]
+mod table_header_fill_tests;
 mod table_hud;
 mod text_transform_panel;
 mod title_menu;
