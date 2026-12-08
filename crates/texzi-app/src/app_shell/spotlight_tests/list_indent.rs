@@ -149,6 +149,8 @@ fn rich_list_indent_spotlight_blocks_non_list_readonly_ime_and_stale_carets() {
         });
         open_command(&mut harness, INDENT);
         harness.option_row("增加缩进 · 请先把光标或选区放在同一列表内", false);
+        harness.press("enter");
+        assert_eq!(harness.state().panel, "spotlight");
         assert!(harness.press("escape").consumed());
     }
 

@@ -117,7 +117,7 @@ struct Harness {
     frame_regions: HashMap<String, NodeId>,
     menu_nodes: HashMap<NodeId, nsh_core::Accessibility>,
     format_buttons: HashSet<NodeId>,
-    popup_items: Vec<MenuItem>,
+    popup_items: Arc<[MenuItem]>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -163,7 +163,7 @@ impl Harness {
             frame_regions: HashMap::new(),
             menu_nodes: HashMap::new(),
             format_buttons: HashSet::new(),
-            popup_items: Vec::new(),
+            popup_items: Arc::default(),
             _runtime: runtime,
         };
         harness.settle();
