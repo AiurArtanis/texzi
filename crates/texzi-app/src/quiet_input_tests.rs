@@ -82,6 +82,10 @@ fn run(id: &str, eol: &str) {
 }
 
 pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
+    run_case_on_platform(case, eol, Os::Windows);
+}
+
+pub(crate) fn run_case_on_platform(case: &serde_json::Value, eol: &str, os: Os) {
     let id = case["id"].as_str().unwrap();
     let marked = case["source"].as_str().unwrap();
     let (byte, end, raw) = if let Some(byte) = case["caretByte"].as_u64() {
@@ -133,7 +137,7 @@ pub(crate) fn run_case(case: &serde_json::Value, eol: &str) {
     let _runtime = rt.enter();
     let mut core = Core::new(ApproxTextEngine, Size::new(px(800.), px(600.)));
     let mut env = Environment::default();
-    env.os = Os::Windows;
+    env.os = os;
     core.set_environment(env);
     core.set_task_runtime(rt.handle().clone());
     core.mount_root(&Root::new::<QuietWorkbench>(|| ()));

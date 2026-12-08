@@ -224,6 +224,33 @@ fn windows_ime_cancel_without_sink_change_keeps_ordinary_trigger_rules_for_batch
 }
 
 #[test]
+fn non_windows_ime_trigger_keeps_its_undo_group_when_commit_follows_end() {
+    use nsh_core::platform::Os;
+
+    for (os, label) in [(Os::MacOs, "macos"), (Os::Android, "android")] {
+        crate::quiet_input_tests::run_case_on_platform(
+            &json!({
+                "id": format!("{label}-ime-late-commit"),
+                "source": "A |tail\n\nKEEP",
+                "steps": [
+                    {"text": "Q"},
+                    {"text": " "},
+                    {"composing": true, "value": "/", "preserveEditorState": true},
+                    {"composing": false, "value": "", "preserveEditorState": true},
+                    {"slash": {"closed": true}},
+                    {"sink": "Q /", "textContent": "A Q /tail", "ownUndo": true},
+                    {"slash": {"opened": true}},
+                    {"key": "escape", "preserveEditorState": true}
+                ],
+                "final": "A Q /tail\n\nKEEP"
+            }),
+            "\n",
+            os,
+        );
+    }
+}
+
+#[test]
 fn combined_trigger_keeps_double_prefixes_and_code_as_editor_input() {
     for (id, first, second) in [
         ("mixed-trigger-dot-backtick", "·", "`"),

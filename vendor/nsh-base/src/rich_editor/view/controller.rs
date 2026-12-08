@@ -16,6 +16,7 @@ use std::{
 use nsh_core::{
     input::PRESS_SLOP,
     keymap::{Keystroke, Modifiers, When},
+    platform::Os,
     prelude::*,
 };
 use serde_json::Value;
@@ -1139,8 +1140,20 @@ impl Rv {
             return;
         }
         let (from, to) = (state.selection().from(), state.selection().to());
-        if self.some_hook(&state, |p, d| {
-            p.handle_text_input(&state, from, to, text, d)
+        let composition = if composed {
+            self.sink.borrow().composition
+        } else {
+            None
+        };
+        if self.some_hook(&state, |plugin, dispatch| {
+            plugin.handle_text_input(&state, from, to, text, &mut |mut tr| {
+                if let Some(id) = composition
+                    && tr.doc_changed()
+                {
+                    tr.set_meta("composition", Value::from(id));
+                }
+                dispatch(tr);
+            })
         }) {
             return;
         }
@@ -1148,7 +1161,7 @@ impl Rv {
         tr.insert_text(text, None, None);
         tr.set_origin(TransactionOrigin::Input);
         tr.scroll_into_view();
-        if composed && let Some(id) = self.sink.borrow().composition {
+        if let Some(id) = composition {
             tr.set_meta("composition", Value::from(id));
         }
         self.dispatch(tr);
@@ -1361,7 +1374,13 @@ impl Rv {
                 sink.composition = Some(id);
             }
             sink.composing = composing;
-            (if composing { None } else { sink.held.take() }, changed)
+            let held = if composing { None } else { sink.held.take() };
+            if changed && !composing && held.is_none() && os() == Os::Windows {
+                // RichEdit sends committed text before the end. A bare end
+                // cancelled the composition, so the next input is ordinary.
+                sink.composition = None;
+            }
+            (held, changed)
         };
         self.session.set_composing(composing);
         if let Some(held) = held {
