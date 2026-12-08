@@ -144,7 +144,10 @@ pub struct RichEditorProps {
     /// Rich block positions annotated with their logical source lines.
     #[prop(default)]
     pub source_line_numbers: Prop<Vec<RichEditorLineNumber>>,
-    /// Total source lines, used to keep the number column width stable.
+    /// Show each labeled block's 1-based index; its source line remains available.
+    #[prop(default)]
+    pub number_projected_blocks: Prop<bool>,
+    /// Number of lines in the displayed coordinate system, for a stable column width.
     #[prop(default)]
     pub source_line_count: Prop<u32>,
     /// Inline styles of the parts, over their classes.

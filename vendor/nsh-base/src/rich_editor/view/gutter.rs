@@ -44,13 +44,32 @@ fn first_text_start(node: &Node, position: usize) -> Option<usize> {
     first
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct LineLabel {
+    source: u32,
+    block: Option<u32>,
+}
+
+impl LineLabel {
+    fn caption(self) -> String {
+        self.block.unwrap_or(self.source).to_string()
+    }
+
+    fn description(self) -> String {
+        match self.block {
+            Some(block) => format!("富文第 {block} 行，源码第 {} 行", self.source),
+            None => format!("源码第 {} 行", self.source),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Marker {
     id: u64,
     top: Points,
     left: Points,
     label_width: Points,
-    number: Option<u32>,
+    number: Option<LineLabel>,
     fold: Option<(bool, SharedString)>,
 }
 
@@ -62,6 +81,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
         }
         geometry.doc_rev.get();
         geometry.layout_rev.get();
+        let number_blocks = geometry.props.number_projected_blocks.get();
         let (inset, viewport) = geometry.visible_viewport();
         let visible_top = geometry.scroll_y.get() + inset;
         let label_width = px(number_width(geometry.props.source_line_count.get()));
@@ -87,7 +107,10 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                     let number = u32::try_from(position)
                         .ok()
                         .and_then(|pos| numbers.binary_search_by_key(&pos, |n| n.position).ok())
-                        .map(|index| numbers[index].line);
+                        .map(|index| LineLabel {
+                            source: numbers[index].line,
+                            block: number_blocks.then(|| (index + 1) as u32),
+                        });
                     let node = state.doc().node_at(position)?;
                     let fold = matches!(node.ty().name(), "heading" | "listItem" | "taskItem")
                         .then(|| geometry.fold_button(id))
@@ -148,14 +171,23 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                             .pr(px(NUMBER_INSET))
                             .items_end()
                             .justify_center()
-                            .pointer_events(PointerEvents::None)
+                            .pointer_events(PointerEvents::BoxNone)
                             .child(when(
                                 move || marker.with(|marker| marker.number.is_some()),
                                 move || {
+                                    let description = move || {
+                                        marker.with(|m| {
+                                            m.number.map(LineLabel::description).unwrap_or_default()
+                                        })
+                                    };
                                     text(move || {
-                                        marker.get().number.unwrap_or_default().to_string()
+                                        marker.with(|m| {
+                                            m.number.map(LineLabel::caption).unwrap_or_default()
+                                        })
                                     })
                                     .test_id("rich-editor-source-line")
+                                    .accessibility_label(description)
+                                    .tooltip(crate::tooltip().child(text(description)))
                                     .font_family("Cascadia Mono, Consolas, monospace")
                                     .text_color(move || {
                                         tokens()
