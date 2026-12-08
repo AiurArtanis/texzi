@@ -826,6 +826,13 @@ pub fn set_node_accelerator_key(id: NodeId, key: Option<Arc<str>>) -> bool {
 
 /// The view's props changed.
 pub(crate) fn props_changed(view: &NshView) {
+    let no_longer_button = {
+        let state = view.state();
+        state.accelerator_key.is_some() && part(&state) != Part::Element(Control::Button)
+    };
+    if no_longer_button {
+        view.state_mut().accelerator_key = None;
+    }
     mark(view);
 }
 

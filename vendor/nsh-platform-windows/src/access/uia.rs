@@ -943,7 +943,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 })
             }
             UIA_AutomationIdPropertyId => Var::opt_str(view.state().props.test_id.as_deref()),
-            UIA_AcceleratorKeyPropertyId => Var::opt_str(view.state().accelerator_key.as_deref()),
+            UIA_AcceleratorKeyPropertyId if control == Control::Button => {
+                Var::opt_str(view.state().accelerator_key.as_deref())
+            }
             UIA_HelpTextPropertyId => {
                 let s = view.state();
                 Var::opt_str(super::help_of(&s.props.accessibility, Some(control)).as_deref())
@@ -1601,6 +1603,29 @@ mod tests {
             Some("Ctrl+X")
         );
         assert_eq!(read(&other_provider, UIA_AcceleratorKeyPropertyId), None);
+
+        for role in [AccessibilityRole::Link, AccessibilityRole::Button] {
+            surface.mounter.borrow_mut().apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: next.id(),
+                    props: Box::new(ViewProps {
+                        accessibility: Accessibility {
+                            role,
+                            label: Some("Reused control".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+            assert_eq!(read(&new_provider, UIA_AcceleratorKeyPropertyId), None);
+        }
+        assert!(register(next.id(), Some("Ctrl+Z"), &surface));
+        assert_eq!(
+            read(&new_provider, UIA_AcceleratorKeyPropertyId).as_deref(),
+            Some("Ctrl+Z")
+        );
 
         let hidden = mount_control(
             &surface,
