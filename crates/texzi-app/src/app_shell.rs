@@ -11,6 +11,7 @@ mod goto_line;
 mod language_picker;
 mod large_file;
 mod line_endings;
+pub(crate) mod notifications;
 mod outline_panel;
 #[cfg(all(test, windows))]
 mod reading_column_tests;
@@ -622,6 +623,7 @@ struct Shell {
     compact_drawer: Signal<bool>,
     sidebar_drag_start: Signal<f32>,
     notice: Signal<String>,
+    notifications: Rc<notifications::Center>,
     panel: Signal<String>,
     line_endings_target: Cell<Option<(u64, bool)>>,
     line_endings_cancel: ElementRef,
@@ -990,9 +992,15 @@ impl Shell {
         if !self
             .settings
             .apply(settings::WORKBENCH_LAYOUT, None, Some(layout.into()))
+            && let Some(error) = self.settings.error.get()
         {
-            self.notice
-                .set(self.settings.error.get().unwrap_or_default());
+            self.notifications.post(
+                "workbench-layout",
+                notifications::Severity::Warning,
+                "布局设置未保存",
+                error,
+                None,
+            );
         }
     }
 
@@ -1001,9 +1009,15 @@ impl Shell {
         if !self
             .settings
             .apply(settings::SPLIT_DIRECTION, None, Some(direction.into()))
+            && let Some(error) = self.settings.error.get()
         {
-            self.notice
-                .set(self.settings.error.get().unwrap_or_default());
+            self.notifications.post(
+                "split-axis",
+                notifications::Severity::Warning,
+                "分屏方向未保存",
+                error,
+                None,
+            );
         }
     }
 
@@ -1073,9 +1087,15 @@ impl Shell {
         if !self
             .settings
             .apply(settings::THEME, None, Some(theme.into()))
+            && let Some(error) = self.settings.error.get()
         {
-            self.notice
-                .set(self.settings.error.get().unwrap_or_default());
+            self.notifications.post(
+                "theme",
+                notifications::Severity::Warning,
+                "主题设置未保存",
+                error,
+                None,
+            );
         }
     }
 
@@ -1102,6 +1122,7 @@ impl Shell {
             compact_drawer: signal(false),
             sidebar_drag_start: signal(window_metrics::DEFAULT_SIDEBAR_WIDTH),
             notice: signal(String::new()),
+            notifications: notifications::Center::new(),
             panel: signal(String::new()),
             line_endings_target: Cell::new(None),
             line_endings_cancel: element_ref(),
@@ -2079,10 +2100,28 @@ impl Shell {
         })
     }
 
-    fn close_workspace(&self) {
+    fn close_workspace(self: &Rc<Self>) {
+        let previous_root = self.root.get();
         self.root.set(None);
         self.failed_root.set(None);
-        self.notice.set("已关闭文件夹，已打开标签保持不变".into());
+        let shell = Rc::downgrade(self);
+        let reopen = previous_root.map(|path| {
+            notifications::Action::new("重新打开文件夹", move || {
+                if let Some(shell) = shell.upgrade()
+                    && shell.root.get().is_none()
+                    && shell.failed_root.get().is_none()
+                {
+                    shell.load_window_workspace(&path, false);
+                }
+            })
+        });
+        self.notifications.post(
+            "workspace-close",
+            notifications::Severity::Info,
+            "已关闭文件夹",
+            "已打开标签保持不变。",
+            reopen,
+        );
     }
 
     fn open_launch_request(self: &Rc<Self>, request: &StartupLaunchRequest) {
@@ -2133,10 +2172,13 @@ impl Shell {
             });
         }
         if !failures.is_empty() {
-            self.notice.set(format!(
-                "部分启动目标未打开或定位 · {}",
-                failures.join("；")
-            ));
+            self.notifications.post(
+                "startup-targets",
+                notifications::Severity::Error,
+                "部分启动目标未打开或定位",
+                failures.join("\n"),
+                None,
+            );
         }
     }
 
@@ -3392,7 +3434,7 @@ impl Shell {
                 };
                 tab_actions::request_close(self, target);
             },
-            "texzi.window.new"=>match session_recovery::spawn_blank_window(){Ok(())=>self.notice.set("已启动新的 texzi 窗口".into()),Err(e)=>self.explain("新建窗口失败",&e.to_string())},
+            "texzi.window.new"=>match session_recovery::spawn_blank_window(){Ok(())=>self.notifications.post("new-window", notifications::Severity::Success, "已启动新的 Texzi 窗口", "", None),Err(e)=>self.explain("新建窗口失败",&e.to_string())},
             "texzi.group.splitRight"|"texzi.group.splitDown"=>self.split_editor(id.ends_with("Down")),
             "texzi.group.joinAll"=>{self.leave_second_group();self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());},
             "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
@@ -6176,6 +6218,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             let shell = s.clone();
             move || fullscreen_zen::exit_pill(shell.clone())
         }))
+        .child(notifications::layer(s.clone()))
         .child(tab_drag::preview(s.clone()))
         .child(workspace_motion::drop_feedback(s.clone()))
         .child(when(
@@ -6423,6 +6466,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
             })
             .child(save_status::primary(shell.clone()))
             .child(save_status::secondary(shell.clone()))
+            .child(notifications::status_badge(shell.notifications.clone()))
             .child(dynamic(move || {
                 let (message, tone) = status.get();
                 (!message.is_empty()).then(|| {

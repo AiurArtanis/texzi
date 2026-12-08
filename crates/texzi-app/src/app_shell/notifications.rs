@@ -1,0 +1,956 @@
+use super::{EditorApi, RichEditorApi, Shell, language_picker};
+use crate::origami::{center_action, color, local_glass_description, local_glass_surface, metric};
+use nsh_core::{
+    AccessibilityRole, EllipsizeMode, LiveRegion, PointerEvents,
+    element::{Spawned, scroll, set_timeout},
+    prelude::*,
+    time::{Instant, now},
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
+
+const EDGE: f32 = 12.0;
+const CARET_CLEARANCE: f32 = 96.0;
+const BACKLOG_LIMIT: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Severity {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl Severity {
+    fn lifetime(self, actionable: bool) -> Option<Duration> {
+        match self {
+            Self::Info => Some(Duration::from_millis(4500)),
+            Self::Success => Some(Duration::from_millis(3500)),
+            Self::Warning if !actionable => Some(Duration::from_millis(7000)),
+            Self::Warning | Self::Error => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Info => "信息",
+            Self::Success => "成功",
+            Self::Warning => "警告",
+            Self::Error => "错误",
+        }
+    }
+
+    fn tone(self) -> &'static str {
+        match self {
+            Self::Info => "iris",
+            Self::Success => "success-fg",
+            Self::Warning => "warning-fg",
+            Self::Error => "error-fg",
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        // The icon catalog can replace these four marks without changing the announced severity.
+        match self {
+            Self::Info => "ⓘ",
+            Self::Success => "✓",
+            Self::Warning => "△",
+            Self::Error => "⊘",
+        }
+    }
+}
+
+pub(crate) struct Action {
+    label: String,
+    run: Box<dyn Fn()>,
+}
+
+impl Action {
+    pub(crate) fn new(label: impl Into<String>, run: impl Fn() + 'static) -> Self {
+        Self {
+            label: label.into(),
+            run: Box::new(run),
+        }
+    }
+}
+
+struct Notice {
+    severity: Severity,
+    key: &'static str,
+    title: String,
+    body: String,
+    action: Option<Action>,
+}
+
+struct Entry {
+    id: u64,
+    notice: Rc<Notice>,
+    count: u32,
+    expanded: bool,
+    hovered: bool,
+    focused: bool,
+    remaining: Option<Duration>,
+    deadline: Option<Instant>,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Presentation {
+    visible: Vec<u64>,
+    overflow: usize,
+    collapsed: bool,
+    all: usize,
+    detail: Vec<(u64, u32, bool)>,
+}
+
+#[derive(Default)]
+struct Queue {
+    entries: Vec<Entry>,
+    next_id: u64,
+    limit: usize,
+    discarded: usize,
+}
+
+impl Queue {
+    fn insert(&mut self, notice: Notice) {
+        if notice.severity == Severity::Error
+            && let Some(existing) = self.entries.iter_mut().find(|entry| {
+                entry.notice.severity == notice.severity
+                    && entry.notice.key == notice.key
+                    && entry.notice.title == notice.title
+                    && entry.notice.body == notice.body
+            })
+        {
+            existing.count = existing.count.saturating_add(1);
+            return;
+        }
+        if self.entries.len() == BACKLOG_LIMIT {
+            let replaceable = self.entries.iter().position(|entry| {
+                entry.notice.severity != Severity::Error && entry.notice.action.is_none()
+            });
+            self.discarded = self.discarded.saturating_add(1);
+            let Some(replaceable) = replaceable else {
+                return;
+            };
+            self.entries.remove(replaceable);
+        }
+        self.next_id += 1;
+        self.entries.push(Entry {
+            id: self.next_id,
+            count: 1,
+            expanded: false,
+            hovered: false,
+            focused: false,
+            remaining: notice.severity.lifetime(notice.action.is_some()),
+            deadline: None,
+            notice: Rc::new(notice),
+        });
+    }
+
+    fn expire(&mut self, at: Instant) {
+        self.entries
+            .retain(|entry| entry.deadline.is_none_or(|deadline| deadline > at));
+    }
+
+    fn restore_deadlines(&mut self, at: Instant) {
+        let hidden = self.entries.len().saturating_sub(self.limit);
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            let visible = index >= hidden;
+            if !visible {
+                entry.hovered = false;
+                entry.focused = false;
+            }
+            if visible && !entry.hovered && !entry.focused {
+                if entry.deadline.is_none() {
+                    entry.deadline = entry.remaining.map(|remaining| at + remaining);
+                }
+            } else if let Some(deadline) = entry.deadline.take() {
+                entry.remaining = Some(deadline.saturating_duration_since(at));
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.entries.iter().filter_map(|entry| entry.deadline).min()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.discarded = 0;
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Rc<Notice>> {
+        let index = self.entries.iter().position(|entry| entry.id == id)?;
+        let entry = self.entries.remove(index);
+        Some(entry.notice)
+    }
+
+    fn state(&self) -> Presentation {
+        let hidden = self.entries.len().saturating_sub(self.limit);
+        let visible = &self.entries[hidden..];
+        Presentation {
+            visible: visible.iter().map(|entry| entry.id).collect(),
+            overflow: hidden.saturating_add(self.discarded),
+            collapsed: self.limit == 0,
+            all: self.entries.len().saturating_add(self.discarded),
+            detail: visible
+                .iter()
+                .map(|entry| (entry.id, entry.count, entry.expanded))
+                .collect(),
+        }
+    }
+}
+
+pub(crate) struct Center {
+    owner: Owner,
+    queue: RefCell<Queue>,
+    display: Signal<Presentation>,
+    timer: RefCell<Option<Spawned<()>>>,
+    scheduled: Cell<Option<Instant>>,
+    generation: Cell<u64>,
+}
+
+impl Center {
+    pub(crate) fn new() -> Rc<Self> {
+        Rc::new(Self {
+            owner: Owner::current(),
+            queue: RefCell::new(Queue::default()),
+            display: signal(Presentation::default()),
+            timer: RefCell::new(None),
+            scheduled: Cell::new(None),
+            generation: Cell::new(0),
+        })
+    }
+
+    pub(crate) fn post(
+        self: &Rc<Self>,
+        key: &'static str,
+        severity: Severity,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        action: Option<Action>,
+    ) {
+        self.change(|queue| {
+            queue.insert(Notice {
+                key,
+                severity,
+                title: title.into(),
+                body: body.into(),
+                action,
+            })
+        });
+    }
+
+    fn change<T>(self: &Rc<Self>, edit: impl FnOnce(&mut Queue) -> T) -> T {
+        let at = now();
+        let (result, display, deadline) = {
+            let mut queue = self.queue.borrow_mut();
+            queue.expire(at);
+            let result = edit(&mut queue);
+            queue.restore_deadlines(at);
+            (result, queue.state(), queue.next_deadline())
+        };
+        self.schedule(deadline);
+        self.display.set(display);
+        result
+    }
+
+    fn schedule(self: &Rc<Self>, deadline: Option<Instant>) {
+        if self.scheduled.replace(deadline) == deadline {
+            return;
+        }
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        if let Some(timer) = self.timer.borrow_mut().take() {
+            timer.cancel();
+        }
+        if let Some(deadline) = deadline {
+            let weak = Rc::downgrade(self);
+            let delay = deadline.saturating_duration_since(now());
+            let timer = self.owner.run(|| {
+                set_timeout(delay, move || {
+                    let Some(center) = weak.upgrade() else { return };
+                    if center.generation.get() == generation {
+                        center.timer.borrow_mut().take();
+                        center.scheduled.set(None);
+                        center.change(|_| ());
+                    }
+                })
+            });
+            self.timer.replace(Some(timer));
+        }
+    }
+
+    fn set_limit(self: &Rc<Self>, limit: usize) {
+        if self.queue.borrow().limit != limit {
+            self.change(|queue| queue.limit = limit);
+        }
+    }
+
+    fn update_entry(self: &Rc<Self>, id: u64, edit: impl FnOnce(&mut Entry)) {
+        self.change(|queue| {
+            if let Some(entry) = queue.entries.iter_mut().find(|entry| entry.id == id) {
+                edit(entry);
+            }
+        });
+    }
+
+    fn activate(self: &Rc<Self>, id: u64) {
+        if let Some(notice) = self.change(|queue| queue.remove(id))
+            && let Some(action) = &notice.action
+        {
+            (action.run)();
+        }
+    }
+
+    fn notice(&self, id: u64) -> Option<Rc<Notice>> {
+        self.queue
+            .borrow()
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.notice.clone())
+    }
+}
+
+fn lane_width(width: f32) -> f32 {
+    (width - 2.0 * EDGE).clamp(0.0, 360.0)
+}
+
+fn capacity(width: f32) -> usize {
+    if width < 480.0 { 2 } else { 3 }
+}
+
+fn caret_covered(window_width: f32, x_right: f32, top: f32, height: f32) -> bool {
+    height - top <= CARET_CLEARANCE && x_right >= window_width - EDGE - lane_width(window_width)
+}
+
+fn occluded(shell: &Shell, width: f32) -> bool {
+    if shell.panel.with(|panel| panel == language_picker::PANEL) {
+        return true;
+    }
+    let Some(doc) = shell.current() else {
+        return false;
+    };
+    if doc.gate.busy() {
+        return true;
+    }
+    let rich = doc.displayed_rich();
+    if doc.editing_focus.get() != Some(rich) {
+        return false;
+    }
+    let bounds = if rich {
+        doc.rich_reference.api::<RichEditorApi>().and_then(|api| {
+            let height = api.paragraph_viewport()?.2;
+            let caret = api.selection_state().selection().head();
+            let bounds = doc.gate.session().page_coords_at_pos(caret)?;
+            Some((bounds, height))
+        })
+    } else {
+        doc.reference.api::<EditorApi>().and_then(|api| {
+            let height = api.paragraph_viewport()?.2;
+            Some((api.caret_bounds()?.page_bounds, height))
+        })
+    };
+    // The viewport queries above track layout, selection and scrolling. A
+    // fully scrolled-off cursor cannot collide with a card.
+    doc.viewport_caret_top().is_some_and(|top| {
+        bounds.is_none_or(|(bounds, height)| {
+            caret_covered(width, bounds.origin.x.0 + bounds.size.width.0, top, height)
+        })
+    })
+}
+
+fn small_action() -> nsh_base::ButtonElement {
+    center_action(nsh_base::button())
+        .min_h(px(24.0))
+        .px(px(6.0))
+}
+
+fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
+    let focus = element_ref();
+    let hover_in = center.clone();
+    let hover_out = center.clone();
+    let focus_in = center.clone();
+    let focus_out = center.clone();
+    let dismiss = center.clone();
+    let expand = center.clone();
+    let action_center = center.clone();
+    let display = center.display;
+    let details = computed(move || {
+        display.with(|state| {
+            state
+                .detail
+                .iter()
+                .find(|item| item.0 == id)
+                .map_or((1, false), |item| (item.1, item.2))
+        })
+    });
+    focus.on_focus_in(move || focus_in.update_entry(id, |entry| entry.focused = true));
+    focus.on_focus_out(move || focus_out.update_entry(id, |entry| entry.focused = false));
+
+    let severity = notice.severity;
+    let title_label = format!("{}：{}", severity.label(), notice.title);
+    let dismiss_label = format!("关闭通知：{}", notice.title);
+    let body = notice.body.clone();
+    let expanded_button = severity == Severity::Error
+        && (body.chars().take(51).count() > 50 || body.matches('\n').take(3).count() >= 3);
+    let action = notice.action.as_ref().map(|action| {
+        small_action()
+            .accessibility_label(action.label.clone())
+            .child(text(action.label.clone()))
+            .on_press(move |_: &()| action_center.activate(id))
+    });
+    let close = small_action()
+        .accessibility_label(dismiss_label)
+        .child(text("×"))
+        .on_press(move |_: &()| {
+            dismiss.change(|queue| queue.remove(id));
+        });
+
+    view()
+        .element_ref(&focus)
+        .relative()
+        .flex_shrink_0()
+        .w_full()
+        .min_w(px(0.0))
+        .flex_col()
+        .p(px(10.0))
+        .gap(px(4.0))
+        .test_id("texzi.notifications.card")
+        .role(AccessibilityRole::Alert)
+        .accessible(true)
+        .label(title_label)
+        .accessibility_description(body.clone())
+        .accessibility_live_region(move || {
+            if severity == Severity::Error {
+                LiveRegion::Assertive
+            } else {
+                LiveRegion::Polite
+            }
+        })
+        .on_mouse_enter(move |_: &MouseEvent| {
+            hover_in.update_entry(id, |entry| entry.hovered = true)
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            hover_out.update_entry(id, |entry| entry.hovered = false)
+        })
+        .child(local_glass_surface(px(12.0)))
+        .child(
+            view()
+                .absolute()
+                .left_0()
+                .top(px(5.0))
+                .bottom(px(5.0))
+                .w(px(3.0))
+                .rounded(px(1.5))
+                .bg(move || color(severity.tone()))
+                .pointer_events(PointerEvents::None),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(text(severity.symbol()).text_color(move || color(severity.tone())))
+                .child(
+                    text(notice.title.clone())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .number_of_lines(1)
+                        .text_overflow(EllipsizeMode::Tail)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_color(|| color("ink-1")),
+                )
+                .child(when(
+                    move || details.get().0 > 1,
+                    move || {
+                        text(move || format!("×{}", details.get().0)).text_color(|| color("ink-1"))
+                    },
+                ))
+                .child(close),
+        )
+        .child((!body.is_empty()).then(|| {
+            text(body.clone())
+                .accessible(true)
+                .label(body)
+                .text_color(local_glass_description("ink-1"))
+                .number_of_lines(move || if details.get().1 { 0_u32 } else { 3_u32 })
+                .text_overflow(EllipsizeMode::Tail)
+        }))
+        .child(expanded_button.then(|| {
+            small_action()
+                .child(text(move || {
+                    if details.get().1 {
+                        "收起详情"
+                    } else {
+                        "展开详情"
+                    }
+                }))
+                .on_press(move |_: &()| {
+                    expand.update_entry(id, |entry| entry.expanded = !entry.expanded)
+                })
+        }))
+        .child(action)
+}
+
+fn clear_button(center: Rc<Center>, title: &'static str) -> impl IntoElement {
+    small_action()
+        .accessibility_label(title)
+        .child(text(title).number_of_lines(1))
+        .on_press(move |_: &()| center.change(Queue::clear))
+}
+
+pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
+    let center = shell.notifications.clone();
+    let display = center.display;
+    let layout_shell = shell.clone();
+    let geometry = computed(move || {
+        let width = layout_shell.content_width();
+        let has_notices = display.with(|state| state.all) > 0;
+        let limit = if has_notices && !occluded(&layout_shell, width) {
+            capacity(width)
+        } else {
+            0
+        };
+        (lane_width(width), layout_shell.content_height(), limit)
+    });
+    let sync = center.clone();
+    effect(move || sync.set_limit(geometry.get().2));
+
+    let rows = computed(move || display.with(|state| state.visible.clone()));
+    let row_center = center.clone();
+    let overflow =
+        computed(move || display.with(|state| if state.collapsed { 0 } else { state.overflow }));
+    view()
+        .test_id("texzi.notifications.stack")
+        .absolute()
+        .right(px(EDGE))
+        .bottom(px(metric("status") + EDGE))
+        .w(move || px(geometry.get().0))
+        .max_h(move || px((geometry.get().1 - metric("status") - EDGE * 2.0).max(0.0)))
+        .z_index(8)
+        .pointer_events(PointerEvents::BoxNone)
+        .flex_col()
+        .gap(px(8.0))
+        .child(when(
+            move || !rows.get().is_empty(),
+            move || {
+                let row_center = row_center.clone();
+                scroll().flex_shrink(1.0).min_h(px(0.0)).child(
+                    view().flex_col().gap(px(8.0)).child(each(
+                        move || rows.get(),
+                        |id| *id,
+                        move |id, _| {
+                            let current = id.get_untracked();
+                            row_center
+                                .notice(current)
+                                .map(|notice| card(row_center.clone(), current, notice))
+                        },
+                    )),
+                )
+            },
+        ))
+        .child(when(
+            move || overflow.get() > 0,
+            move || {
+                view()
+                    .test_id("texzi.notifications.overflow")
+                    .relative()
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .px(px(8.0))
+                    .gap(px(6.0))
+                    .child(local_glass_surface(px(12.0)))
+                    .child(
+                        text(move || format!("还有 {} 条通知", overflow.get()))
+                            .flex_1()
+                            .number_of_lines(1),
+                    )
+                    .child(clear_button(center.clone(), "全部清除"))
+            },
+        ))
+}
+
+pub(super) fn status_badge(center: Rc<Center>) -> impl IntoElement {
+    let display = center.display;
+    let count = computed(move || display.with(|state| if state.collapsed { state.all } else { 0 }));
+    when(
+        move || count.get() != 0,
+        move || {
+            text(move || format!("{} 条通知", count.get()))
+                .test_id("texzi.notifications.collapsed")
+                .accessible(true)
+                .label(move || format!("{} 条通知暂时收起", count.get()))
+                .number_of_lines(1)
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::{
+        ApproxTextEngine, Core, MountItem, NodeId, Op,
+        element::{JsEvent, Root, RustCall, RustOp, ToJs},
+        platform::Os,
+        time::Clock,
+    };
+    use std::{collections::HashSet, time::SystemTime};
+
+    fn notice(severity: Severity, title: &str, body: &str, action: Option<Action>) -> Notice {
+        Notice {
+            severity,
+            key: "fixture",
+            title: title.into(),
+            body: body.into(),
+            action,
+        }
+    }
+
+    #[test]
+    fn lifetimes_pause_while_hovered_focused_or_covered_and_resume_at_the_same_age() {
+        let start = now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut queue = Queue {
+            limit: 3,
+            ..Default::default()
+        };
+        queue.insert(notice(Severity::Info, "info", "", None));
+        queue.insert(notice(Severity::Success, "success", "", None));
+        queue.insert(notice(Severity::Warning, "warning", "", None));
+        queue.restore_deadlines(start);
+        assert_eq!(queue.next_deadline(), Some(at(3500)));
+        assert_eq!(queue.entries[0].deadline, Some(at(4500)));
+        assert_eq!(queue.entries[2].deadline, Some(at(7000)));
+        queue.entries[1].hovered = true;
+        queue.restore_deadlines(at(1000));
+        queue.entries[1].focused = true;
+        queue.entries[1].hovered = false;
+        queue.restore_deadlines(at(2000));
+        assert_eq!(
+            queue.entries[1].remaining,
+            Some(Duration::from_millis(2500))
+        );
+        queue.limit = 0;
+        queue.restore_deadlines(at(3000));
+        assert_eq!(queue.next_deadline(), None);
+        assert!(queue.state().collapsed);
+        assert!(!queue.entries[1].focused);
+        queue.expire(at(30_000));
+        queue.limit = 3;
+        queue.restore_deadlines(at(30_000));
+        assert_eq!(queue.next_deadline(), Some(at(31_500)));
+        queue.expire(at(31_500));
+        assert_eq!(queue.state().visible, [2, 3]);
+        queue.expire(at(32_500));
+        assert_eq!(queue.state().visible, [3]);
+        queue.expire(at(34_000));
+        assert!(queue.state().visible.is_empty());
+    }
+
+    #[test]
+    fn error_deduplication_and_actionable_overflow_preserve_existing_persistent_entries() {
+        let mut queue = Queue {
+            limit: 2,
+            ..Default::default()
+        };
+        queue.insert(notice(Severity::Error, "source", "same", None));
+        queue.insert(notice(Severity::Error, "source", "same", None));
+        queue.insert(notice(Severity::Error, "source", "different", None));
+        queue.insert(notice(
+            Severity::Warning,
+            "warning",
+            "",
+            Some(Action::new("retry", || {})),
+        ));
+        queue.restore_deadlines(now());
+        assert_eq!(
+            queue
+                .entries
+                .iter()
+                .map(|entry| entry.count)
+                .collect::<Vec<_>>(),
+            [2, 1, 1]
+        );
+        assert_eq!(queue.state().visible, [2, 3]);
+        assert_eq!(queue.state().overflow, 1);
+        assert_eq!(queue.next_deadline(), None);
+        for number in 0..BACKLOG_LIMIT {
+            queue.insert(notice(
+                Severity::Error,
+                &format!("error {number}"),
+                "",
+                None,
+            ));
+        }
+        assert_eq!(queue.entries.len(), BACKLOG_LIMIT);
+        assert_eq!(queue.state().all, BACKLOG_LIMIT + 3);
+        assert_eq!(queue.entries[0].count, 2);
+        assert!(queue.entries[2].notice.action.is_some());
+        assert_eq!(queue.state().overflow, BACKLOG_LIMIT + 1);
+        assert!(queue.remove(3).is_some());
+        assert!(queue.remove(3).is_none());
+        queue.clear();
+        assert_eq!(queue.state().all, 0);
+    }
+
+    #[test]
+    fn overlap_depends_on_active_caret_vertical_and_horizontal_positions() {
+        assert_eq!(lane_width(335.0), 311.0);
+        assert_eq!(lane_width(960.0), 360.0);
+        assert_eq!((capacity(335.0), capacity(960.0)), (2, 3));
+        assert!(caret_covered(960.0, 589.0, 305.0, 400.0));
+        assert!(!caret_covered(960.0, 587.0, 305.0, 400.0));
+        assert!(!caret_covered(960.0, 589.0, 303.0, 400.0));
+    }
+
+    thread_local! {
+        static MOUNTED: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn NotificationWorkbench() -> impl IntoElement {
+        let shell = Shell::new();
+        shell.add_blank();
+        MOUNTED.with(|fixture| fixture.replace(Some(shell.clone())));
+        super::super::render_shell(shell)
+    }
+
+    fn inspect<T: 'static>(
+        core: &mut Core<ApproxTextEngine>,
+        revise_or_read: impl FnOnce() -> T + 'static,
+    ) -> T {
+        let value = Rc::new(RefCell::new(None));
+        let result = value.clone();
+        core.apply(Op::Rust(RustOp {
+            call: 1,
+            run: RustCall::Op(Box::new(move |_| {
+                result.replace(Some(revise_or_read()));
+                Ok(Box::new(()) as Box<dyn ToJs>)
+            })),
+        }))
+        .unwrap();
+        value
+            .take()
+            .expect("the mounted notification callback completed")
+    }
+
+    #[derive(Default)]
+    struct Mounted {
+        stack: Option<NodeId>,
+        overflow: Option<NodeId>,
+        cards: HashSet<NodeId>,
+    }
+
+    fn settle(core: &mut Core<ApproxTextEngine>, nodes: &mut Mounted) {
+        for _ in 0..12 {
+            core.run_component_tasks();
+            core.run_frame(now());
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                            Some("texzi.notifications.stack") => nodes.stack = Some(id),
+                            Some("texzi.notifications.overflow") => nodes.overflow = Some(id),
+                            Some("texzi.notifications.card") => {
+                                nodes.cards.insert(id);
+                            }
+                            _ => {}
+                        },
+                        MountItem::Delete { id } => {
+                            nodes.cards.remove(&id);
+                            if nodes.overflow == Some(id) {
+                                nodes.overflow = None;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            for event in events {
+                match event {
+                    JsEvent::Event(
+                        id,
+                        kind @ (EventKind::Layout | EventKind::TextLayout),
+                        data,
+                    ) => {
+                        core.component_event(id, kind, &data);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_workbench_anchors_reflows_and_temporarily_collapses_the_same_cards() {
+        for (width, expected_count, expected_width) in [(960.0, 3, 360.0), (335.0, 2, 311.0)] {
+            let height = 400.0;
+            let viewport = Size::new(px(width), px(height));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let mut core = Core::new(ApproxTextEngine, viewport);
+            core.set_task_runtime(runtime.handle().clone());
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window: viewport,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<NotificationWorkbench>(|| ()));
+            let mut mounted = Mounted::default();
+            settle(&mut core, &mut mounted);
+            let shell = MOUNTED.with(|shell| shell.take().expect("real workbench"));
+            let active = shell.clone();
+            inspect(&mut core, move || {
+                for number in 0..4 {
+                    active.notifications.post(
+                        "layout",
+                        Severity::Error,
+                        format!("Notice {number}"),
+                        "Test detail",
+                        None,
+                    );
+                }
+            });
+            settle(&mut core, &mut mounted);
+            let stack = core
+                .measure(mounted.stack.expect("mounted notification layer"))
+                .unwrap()
+                .frame;
+            assert_eq!(stack.size.width.0, expected_width);
+            assert!(
+                (width - (stack.origin.x.0 + stack.size.width.0) - 12.0).abs() < 0.01,
+                "{stack:?}"
+            );
+            assert!(
+                (height - (stack.origin.y.0 + stack.size.height.0) - 38.0).abs() < 0.01,
+                "{stack:?}"
+            );
+            assert_eq!(mounted.cards.len(), expected_count);
+            let mut cards: Vec<_> = mounted
+                .cards
+                .iter()
+                .map(|id| core.measure(*id).unwrap().frame)
+                .collect();
+            cards.sort_by(|left, right| left.origin.y.0.total_cmp(&right.origin.y.0));
+            for pair in cards.windows(2) {
+                let gap = pair[1].origin.y.0 - (pair[0].origin.y.0 + pair[0].size.height.0);
+                assert!((gap - 8.0).abs() < 0.01, "{cards:?}");
+            }
+            assert!(mounted.overflow.is_some());
+            let active = shell.clone();
+            inspect(&mut core, move || {
+                active.panel.set(language_picker::PANEL.into())
+            });
+            settle(&mut core, &mut mounted);
+            assert!(mounted.cards.is_empty());
+            assert!(mounted.overflow.is_none());
+            let active = shell.clone();
+            assert_eq!(
+                inspect(&mut core, move || active.notifications.display.get().all),
+                4
+            );
+            let active = shell.clone();
+            inspect(&mut core, move || active.panel.set(String::new()));
+            settle(&mut core, &mut mounted);
+            assert_eq!(mounted.cards.len(), expected_count);
+            let active = shell.clone();
+            inspect(&mut core, move || {
+                active.current().unwrap().source.set_composing(true)
+            });
+            settle(&mut core, &mut mounted);
+            assert!(mounted.cards.is_empty());
+            inspect(&mut core, move || {
+                shell.current().unwrap().source.set_composing(false)
+            });
+            settle(&mut core, &mut mounted);
+            assert_eq!(mounted.cards.len(), expected_count);
+        }
+    }
+
+    #[test]
+    fn mounted_window_timer_cancels_the_old_deadline_and_keeps_a_warning_until_its_action() {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let viewport = Size::new(px(960.0), px(400.0));
+        let mut core = Core::new(ApproxTextEngine, viewport);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: viewport,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<NotificationWorkbench>(|| ()));
+        let mut mounted = Mounted::default();
+        settle(&mut core, &mut mounted);
+        let shell = MOUNTED.with(|shell| shell.take().unwrap());
+        let calls = Rc::new(Cell::new(0));
+        let calls_for_action = calls.clone();
+        let active = shell.clone();
+        inspect(&mut core, move || {
+            active.close_workspace();
+            active.notifications.post(
+                "action",
+                Severity::Warning,
+                "Warning",
+                "",
+                Some(Action::new("retry", move || {
+                    calls_for_action.set(calls_for_action.get() + 1);
+                })),
+            );
+        });
+        settle(&mut core, &mut mounted);
+        assert_eq!(mounted.cards.len(), 2);
+        clock.advance_to(now() + Duration::from_millis(1000));
+        let active = shell.clone();
+        inspect(&mut core, move || {
+            active
+                .notifications
+                .update_entry(1, |entry| entry.hovered = true)
+        });
+        settle(&mut core, &mut mounted);
+        clock.advance_to(now() + Duration::from_secs(10));
+        settle(&mut core, &mut mounted);
+        assert_eq!(mounted.cards.len(), 2);
+        let active = shell.clone();
+        inspect(&mut core, move || {
+            active
+                .notifications
+                .update_entry(1, |entry| entry.hovered = false)
+        });
+        settle(&mut core, &mut mounted);
+        clock.advance_to(now() + Duration::from_millis(3499));
+        settle(&mut core, &mut mounted);
+        assert_eq!(mounted.cards.len(), 2);
+        clock.advance_to(now() + Duration::from_millis(1));
+        settle(&mut core, &mut mounted);
+        assert_eq!(mounted.cards.len(), 1);
+        inspect(&mut core, move || {
+            shell.notifications.activate(2);
+            shell.notifications.activate(2);
+        });
+        settle(&mut core, &mut mounted);
+        assert_eq!(calls.get(), 1);
+        assert!(mounted.cards.is_empty());
+    }
+}
