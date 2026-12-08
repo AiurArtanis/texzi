@@ -186,7 +186,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                                         })
                                     })
                                     .test_id("rich-editor-source-line")
-                                    .accessibility_label(description)
+                                    .label(description)
                                     .tooltip(crate::tooltip().child(text(description)))
                                     .font_family("Cascadia Mono, Consolas, monospace")
                                     .text_color(move || {
