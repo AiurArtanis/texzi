@@ -1,5 +1,50 @@
 use super::*;
 
+fn assert_painted_marks(view: &Mounted, expected: &[(u32, u32)]) {
+    let actual = view
+        .gutter_descriptions
+        .iter()
+        .filter_map(|(id, description)| {
+            let frame = view.core.measure(*id)?.frame;
+            (frame.size.width > px(0.0) && frame.size.height > px(0.0))
+                .then(|| (view.drawn_text[id].clone(), description.clone()))
+        })
+        .collect::<BTreeSet<_>>();
+    let wanted = expected
+        .iter()
+        .map(|(block, source)| {
+            (
+                block.to_string(),
+                format!("富文第 {block} 行，源码第 {source} 行"),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actual, wanted);
+}
+
+#[test]
+fn heading_enter_draws_block_numbers_with_source_labels_and_keeps_the_next_fold_number() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let original = "# A\n\nchild\n\n# B\n\nend";
+    let file = FixtureFile::new(original);
+    let (mut mounted, _, doc) = mount(&file.0, &runtime);
+    jump(&mut mounted, &doc, "1:4", 3);
+    assert_painted_marks(&mounted, &[(1, 1), (2, 3), (3, 5), (4, 7)]);
+    mounted.key_in("enter", true);
+    mounted.key_in("enter", true);
+    let expanded = [(1, 1), (2, 3), (3, 5), (4, 7), (5, 9), (6, 11)];
+    assert_painted_marks(&mounted, &expanded);
+    mounted.click("折叠正文 · A");
+    assert_painted_marks(&mounted, &[(1, 1), (5, 9), (6, 11)]);
+    mounted.click("展开正文 · A");
+    assert_painted_marks(&mounted, &expanded);
+    assert_eq!(history(&doc), (2, 0));
+    assert_eq!(fs::read(&file.0).unwrap(), original.as_bytes());
+}
+
 fn last_marks(mounted: &mut Mounted, doc: &Rc<Document>, skip: usize) -> Vec<(u32, u32)> {
     let doc = doc.clone();
     observe(mounted, move || {
