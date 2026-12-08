@@ -1,6 +1,9 @@
 use super::fullscreen_zen::{PaneScroll, capture_panes, restore_panes};
 use super::*;
 
+#[cfg(test)]
+mod spotlight_column_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Typewriter,
