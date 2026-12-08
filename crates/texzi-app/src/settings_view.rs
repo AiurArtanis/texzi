@@ -67,6 +67,12 @@ pub(super) struct SettingsView {
 }
 
 impl SettingsView {
+    pub(super) fn open_updates(&self) {
+        self.section.set("关于与更新");
+        self.target.set(None);
+        self.query.set(String::new());
+    }
+
     pub fn new() -> Self {
         let names = native_menu::commands();
         let rows = native_menu::SHELL_SHORTCUTS

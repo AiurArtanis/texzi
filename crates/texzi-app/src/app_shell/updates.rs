@@ -1,7 +1,7 @@
 //! Window-owned update requests. Cancelled and superseded replies cannot
 //! reopen an earlier offer.
 
-use super::{Shell, update_release};
+use super::{Shell, notifications, update_release};
 use crate::origami::{CONTROL_STATES, color, font_size};
 use nsh_core::{element::blocking, prelude::*};
 use std::{
@@ -60,16 +60,42 @@ impl Controller {
                     State::Idle
                 }
                 Ok(Some(offer)) => {
-                    if automatic && let Some(shell) = shell.upgrade() {
-                        shell
-                            .notice
-                            .set(format!("发现更新 v{} · 请查看关于与更新", offer.version));
+                    if let Some(active) = shell.upgrade() {
+                        let goto = shell.clone();
+                        active.notifications.post(
+                            "updates.available",
+                            notifications::Severity::Info,
+                            format!("发现更新 v{}", offer.version),
+                            "打开关于与更新可查看下载方式。",
+                            Some(notifications::Action::new("查看更新", move || {
+                                if let Some(shell) = goto.upgrade() {
+                                    shell.settings_view.open_updates();
+                                    shell.open_settings(true);
+                                }
+                            })),
+                        );
                     }
                     State::Available(offer)
                 }
                 Ok(None) => State::Current,
                 Err(_) if automatic => State::Idle,
-                Err(error) => State::Failed(error),
+                Err(error) => {
+                    if let Some(active) = shell.upgrade() {
+                        let retry = shell.clone();
+                        active.notifications.post(
+                            "updates.check-failed",
+                            notifications::Severity::Error,
+                            "无法检查更新",
+                            error.message(),
+                            Some(notifications::Action::new("重试", move || {
+                                if let Some(shell) = retry.upgrade() {
+                                    shell.updates.check(&shell, false);
+                                }
+                            })),
+                        );
+                    }
+                    State::Failed(error)
+                }
             };
             let _ = controller.state.try_set(next);
         });

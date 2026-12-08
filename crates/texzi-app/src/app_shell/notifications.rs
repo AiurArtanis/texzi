@@ -52,13 +52,12 @@ impl Severity {
         }
     }
 
-    fn symbol(self) -> &'static str {
-        // The icon catalog can replace these four marks without changing the announced severity.
+    fn icon(self) -> &'static str {
         match self {
-            Self::Info => "ⓘ",
-            Self::Success => "✓",
-            Self::Warning => "△",
-            Self::Error => "⊘",
+            Self::Info => "info-help",
+            Self::Success => "check-confirm",
+            Self::Warning => "warning-draft",
+            Self::Error => "error-octagon",
         }
     }
 }
@@ -454,7 +453,11 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(text(severity.symbol()).text_color(move || color(severity.tone())))
+                .child(
+                    view()
+                        .text_color(move || color(severity.tone()))
+                        .child(crate::origami_icons::glyph(severity.icon(), 14.0)),
+                )
                 .child(
                     text(notice.title.clone())
                         .font_weight(FontWeight::SEMIBOLD)
@@ -565,6 +568,7 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
                     .px(px(8.0))
                     .gap(px(6.0))
                     .child(local_glass_surface(px(12.0)))
+                    .child(crate::origami_icons::glyph("bell-notice", 14.0))
                     .child(
                         text(move || format!("还有 {} 条通知", overflow.get()))
                             .flex_1()
@@ -581,11 +585,15 @@ pub(super) fn status_badge(center: Rc<Center>) -> impl IntoElement {
     when(
         move || count.get() != 0,
         move || {
-            text(move || format!("{} 条通知", count.get()))
+            view()
                 .test_id("texzi.notifications.collapsed")
                 .accessible(true)
                 .label(move || format!("{} 条通知暂时收起", count.get()))
-                .number_of_lines(1)
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(crate::origami_icons::glyph("bell-notice", 14.0))
+                .child(text(move || format!("{} 条通知", count.get())).number_of_lines(1))
         },
     )
 }
