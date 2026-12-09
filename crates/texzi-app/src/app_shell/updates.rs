@@ -1269,14 +1269,14 @@ mod download_notice_tests {
 
     #[derive(Clone, PartialEq, Props)]
     struct StartupPolicyProps {
-        path: std::path::PathBuf,
+        path: String,
     }
 
     #[component]
     fn StartupPolicyWorkbench(props: StartupPolicyProps) -> impl IntoElement {
         let shell = Shell::new();
         shell.settings_view.open_updates();
-        let settings = Rc::new(Settings::update_fixture(props.path));
+        let settings = Rc::new(Settings::update_fixture(props.path.into()));
         super::super::settings_view::content(
             settings,
             shell.settings_view.clone(),
@@ -1311,7 +1311,7 @@ mod download_notice_tests {
         let _entered = runtime.enter();
         core.set_task_runtime(runtime.handle().clone());
         core.mount_root(&Root::new::<StartupPolicyWorkbench>({
-            let path = path.clone();
+            let path = path.to_str().expect("private settings path").to_owned();
             move || StartupPolicyProps { path: path.clone() }
         }));
         let mut controls = SettingsControls::default();
