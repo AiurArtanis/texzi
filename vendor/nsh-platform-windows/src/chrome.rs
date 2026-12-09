@@ -775,15 +775,31 @@ fn top_border(hwnd: HWND) -> i32 {
 /// hit test code.
 fn caption_at(surface: &Surface, hwnd: HWND, x: f32, y: f32) -> Option<u32> {
     let attrs = framed_attrs(hwnd).filter(|a| a.hidden_title_bar())?;
-    if !(0.0..caption_height(hwnd)).contains(&y) {
+    caption_button_at(
+        &attrs,
+        client_width(surface, hwnd),
+        caption_height(hwnd),
+        x,
+        y,
+    )
+}
+
+fn caption_button_at(
+    attrs: &crate::shell::Attrs,
+    width: f32,
+    height: f32,
+    x: f32,
+    y: f32,
+) -> Option<u32> {
+    if !(0.0..height).contains(&y) {
         return None;
     }
-    let from_right = client_width(surface, hwnd) - x;
+    let from_right = width - x;
     if from_right < 0.0 {
         return None;
     }
     let i = (from_right / BUTTON_WIDTH).floor() as usize;
-    crate::shell::caption_buttons(&attrs).get(i).copied()
+    crate::shell::caption_buttons(attrs).get(i).copied()
 }
 
 pub(crate) fn nc_caption_context(surface: &Rc<Surface>, hwnd: HWND, lparam: LPARAM) -> bool {
@@ -2901,6 +2917,8 @@ pub(crate) fn appearance_changed(surface: &Surface) {
 
 #[cfg(test)]
 mod tests {
+    mod caption_hit_slots;
+
     use nsh_core::{
         AttributedText, Bounds, NodeId, Points, TextLayout, ViewKind, platform::Environment,
     };
