@@ -866,7 +866,7 @@ mod tests {
     use crate::editor_owner::NativeView;
     use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection, ExternalDocument};
     use nsh_core::{
-        ApproxTextEngine, Command, Core, MountItem, NodeId, Op,
+        ApproxTextEngine, Command, Core, MountItem, NodeId, Op, TextEngine,
         element::{JsEvent, Root, RustCall, RustOp, ToJs},
         platform::Os,
         time::Clock,
@@ -1123,8 +1123,8 @@ mod tests {
         super::super::render_shell(shell)
     }
 
-    fn inspect<T: 'static>(
-        core: &mut Core<ApproxTextEngine>,
+    fn inspect<E: TextEngine, T: 'static>(
+        core: &mut Core<E>,
         revise_or_read: impl FnOnce() -> T + 'static,
     ) -> T {
         let value = Rc::new(RefCell::new(None));
@@ -1173,7 +1173,7 @@ mod tests {
         }
     }
 
-    fn settle(core: &mut Core<ApproxTextEngine>, nodes: &mut Mounted) {
+    fn settle<E: TextEngine>(core: &mut Core<E>, nodes: &mut Mounted) {
         for _ in 0..12 {
             core.run_component_tasks();
             core.run_frame(now());
@@ -1264,12 +1264,14 @@ mod tests {
 
     #[test]
     fn mounted_tall_notice_yields_to_the_active_line_above_the_bottom_clearance() {
+        use nsh_platform_windows::DWriteTextEngine;
+
         let viewport = size(px(960.0), px(640.0));
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         let _entered = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, viewport);
+        let mut core = Core::new(DWriteTextEngine::default(), viewport);
         core.set_task_runtime(runtime.handle().clone());
         core.set_environment(Environment {
             os: Os::Windows,
@@ -1379,7 +1381,7 @@ mod tests {
             }
         }
 
-        let notice_state = |core: &mut Core<ApproxTextEngine>| {
+        let notice_state = |core: &mut Core<DWriteTextEngine>| {
             let shell = shell.clone();
             inspect(core, move || shell.notifications.display.get())
         };
