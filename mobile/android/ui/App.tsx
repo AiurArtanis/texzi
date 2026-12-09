@@ -66,10 +66,10 @@ function App() {
     active.set(next);
     documentGeneration.set(documentGeneration() + 1);
   }
-  function current() {
+  function current(capturedMarkdown?: string) {
     if (!rich()) return source();
     const session = active();
-    const rendered = session.getMarkdown();
+    const rendered = capturedMarkdown ?? session.getMarkdown();
     if (rendered === baseMarkdown) return baseSource;
     const expected = JSON.stringify(session.getJSON());
     return patchedSource(baseSource, baseMarkdown, rendered,
@@ -114,7 +114,8 @@ function App() {
     if (!hasFile() || busy()) return;
     busy.set(true);
     try {
-      const raw = current();
+      const capturedMarkdown = rich() ? active().getMarkdown() : undefined;
+      const raw = current(capturedMarkdown);
       const asCopy = copy || !writable();
       const result = await host.call<FileState | null>(asCopy ? "saveAs" : "save", { document: documentId, text: raw }, { timeout: 0 });
       if (!result) return;
@@ -125,9 +126,12 @@ function App() {
       } else if (result.document !== documentId) throw new Error("保存回执与当前文档不符。");
       name.set(result.name); writable.set(result.writable); incomplete.set(false); status.set(result.message);
       savedSource = raw;
-      // Input can arrive while a provider is writing. Acknowledge only the captured text.
-      if (rich() && current() === raw) { baseSource = raw; baseMarkdown = active().getMarkdown(); }
-      mark(current() !== savedSource);
+      // The verified bytes and the rendered Markdown that produced them are one save point.
+      // Keep the mounted editor and its undo history, including later input.
+      if (capturedMarkdown !== undefined) {
+        baseSource = raw; baseMarkdown = capturedMarkdown;
+        mark(active().getMarkdown() !== baseMarkdown);
+      } else mark(source() !== savedSource);
     } catch (e) { status.set(String(e)); }
     finally { await refreshPending(); busy.set(false); }
   }
