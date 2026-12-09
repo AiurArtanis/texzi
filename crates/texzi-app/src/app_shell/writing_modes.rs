@@ -3,6 +3,8 @@ use super::*;
 
 #[cfg(test)]
 mod spotlight_column_tests;
+#[cfg(test)]
+mod typewriter_eof_tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {

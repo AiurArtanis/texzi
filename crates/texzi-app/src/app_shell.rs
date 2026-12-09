@@ -4167,6 +4167,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let typography = controls_shell.clone();
                 let zoomed = focus_doc.clone();
                 let fold_doc = focus_doc.clone();
+                let typewriter_shell = escape.clone();
+                let typewriter_doc = focus_doc.clone();
                 // Use the native view that owns the editor and its viewport tools.
                 let focus_scope = body;
                 focus_scope.on_focus_in(move || focus_shell.body_focused(&focus_doc, second, true));
@@ -4205,6 +4207,13 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                     // overlay. Its content keeps the initial gap.
                                     .mt(move || px(-toolbar_inset.get().0))
                                     .viewport_top_inset(move || toolbar_inset.get())
+                                    .centered_caret_scroll_tail(move || {
+                                        typewriter_shell.writing_mode_active(writing_modes::Mode::Typewriter)
+                                            && typewriter_shell.second_active.get() == second
+                                            && typewriter_shell.current().is_some_and(|current| {
+                                                Rc::ptr_eq(&current, &typewriter_doc)
+                                            })
+                                    })
                                     .editable(move || !handoff.get())
                                     .source_line_count(move || numbered_lines.with(|(count, _)| *count))
                                     .source_line_numbers(move || numbered_lines.with(|(_, marks)| marks.clone()))

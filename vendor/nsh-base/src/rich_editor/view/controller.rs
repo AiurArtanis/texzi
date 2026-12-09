@@ -345,6 +345,8 @@ pub(crate) struct Rv {
     pub(crate) viewport: Signal<Size<Points>>,
     /// The content box's height, how far the scroll view scrolls.
     pub(crate) content_height: Signal<Points>,
+    /// Root layout's most recently measured extra scroll extent.
+    pub(super) laid_out_scroll_tail: Rc<Cell<Points>>,
     /// Intrinsic flow extent, without the content box's minimum viewport height.
     pub(crate) document_size: Signal<Size<Points>>,
     /// A drag scrolling on its own past the viewport's edge.
@@ -431,6 +433,7 @@ impl Rv {
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
             content_height: signal(px(0.0)),
+            laid_out_scroll_tail: Rc::new(Cell::new(px(0.0))),
             document_size: signal(Size::default()),
             autoscroll: Rc::default(),
             scroll_pending: signal(false),

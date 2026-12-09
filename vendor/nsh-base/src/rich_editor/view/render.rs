@@ -190,11 +190,30 @@ fn content(rv: Rv) -> impl IntoElement {
     let claim = rv.clone();
     let placed = rv.clone();
     let height = rv.content_height;
+    let tail = {
+        let rv = rv.clone();
+        computed(move || {
+            let visible = rv.visible_viewport().1.height;
+            if rv.props.centered_caret_scroll_tail.get() && rv.document_size.get().height > visible
+            {
+                visible / 2.0
+            } else {
+                px(0.0)
+            }
+        })
+    };
     part(
         view()
             .element_ref(&rv.content)
             .on_layout(move |b: &Bounds<Points>| {
+                let current = tail.get_untracked();
+                let previous = placed.laid_out_scroll_tail.replace(current);
                 height.set(b.size.height);
+                let max = (b.size.height - placed.viewport.get_untracked().height).max(px(0.0));
+                let scroll = placed.scroll_y.get_untracked();
+                if previous > current && scroll > max {
+                    placed.set_viewport_scroll(scroll.0);
+                }
                 placed.place();
             })
             .relative()
@@ -318,6 +337,16 @@ fn content(rv: Rv) -> impl IntoElement {
     // to shrink an overestimated height and discover offscreen blocks
     // without progressively enlarging the editor.
     .child(document_flow(rv.clone()))
+    .child(when(
+        move || tail.get() > px(0.0),
+        move || {
+            view()
+                .h(move || tail.get())
+                .flex_shrink_0()
+                .pointer_events(PointerEvents::None)
+                .accessible(false)
+        },
+    ))
     .child(super::gutter::layer(rv.clone()))
     .child(table::controls(rv.clone()))
     .child(table::drop_line(rv.clone()))

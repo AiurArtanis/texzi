@@ -67,9 +67,11 @@ impl EditorView {
             tabs: doc.tab_size.get(),
             selection: doc.gate.recovery_selection().map(|s| (s.ranges, s.primary)),
             zoom_percent: (doc.page_zoom.percent() != 100).then(|| doc.page_zoom.percent()),
-            reading_anchor: super::workspace_motion::PortableReadingAnchor::capture(doc),
+            reading_anchor: super::workspace_motion::PortableReadingAnchor::capture_for_recovery(
+                doc,
+            ),
             scroll: (displayed == rich)
-                .then(|| scroll_position(doc))
+                .then(|| recovery_scroll_position(doc))
                 .flatten()
                 .or_else(|| {
                     doc.retained_scroll
@@ -156,8 +158,18 @@ pub(super) fn scroll_position(doc: &Document) -> Option<(f32, f32)> {
     }
 }
 
+fn recovery_scroll_position(doc: &Document) -> Option<(f32, f32)> {
+    if doc.displayed_rich() {
+        doc.rich_reference
+            .api::<RichEditorApi>()
+            .map(|editor| (0.0, editor.scroll_top_without_tail()))
+    } else {
+        scroll_position(doc)
+    }
+}
+
 pub(super) fn keep_scroll(doc: &Document) {
-    if let Some((x, y)) = scroll_position(doc) {
+    if let Some((x, y)) = recovery_scroll_position(doc) {
         doc.retained_scroll.set(Some((doc.displayed_rich(), x, y)));
     }
 }

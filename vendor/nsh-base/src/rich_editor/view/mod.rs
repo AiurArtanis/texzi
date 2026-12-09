@@ -190,6 +190,10 @@ pub struct RichEditorProps {
     /// unobstructed area below it.
     #[prop(default = px(0.0))]
     pub viewport_top_inset: Prop<Points>,
+    /// Let a long document scroll past its last block far enough to center
+    /// the caret. The extra space is outside the intrinsic document flow.
+    #[prop(default = false)]
+    pub centered_caret_scroll_tail: Prop<bool>,
 }
 
 /// A block's starting model position and 1-based authored line.
@@ -346,11 +350,20 @@ impl RichEditorApi {
     /// Captures a reading position from the actual visible lines without
     /// changing the editor selection or requesting a second text layout.
     pub fn reading_anchor(&self) -> Option<RichReadingAnchor> {
+        self.reading_anchor_at_scroll_top(self.rv.scroll_y.get_untracked())
+    }
+
+    /// Captures a reading position that can be restored without the temporary scroll tail.
+    pub fn reading_anchor_without_tail(&self) -> Option<RichReadingAnchor> {
+        self.reading_anchor_at_scroll_top(px(self.scroll_top_without_tail()))
+    }
+
+    fn reading_anchor_at_scroll_top(&self, scroll_top: Points) -> Option<RichReadingAnchor> {
         let (inset, size) = untracked(|| self.rv.visible_viewport());
         self.rv
             .geo
             .borrow()
-            .reading_anchor(self.rv.scroll_y.get_untracked() + inset, size)
+            .reading_anchor(scroll_top + inset, size)
     }
 
     /// Restores a reading anchor after the view has reflowed.
@@ -551,6 +564,19 @@ impl RichEditorApi {
     /// How far the rich document is scrolled vertically.
     pub fn scroll_top(&self) -> f32 {
         self.rv.scroll_y.get_untracked().0
+    }
+
+    /// The offset that can be restored without the temporary scroll tail.
+    pub fn scroll_top_without_tail(&self) -> f32 {
+        let tail = self.rv.laid_out_scroll_tail.get();
+        if tail == px(0.0) {
+            return self.scroll_top();
+        }
+        let max = (self.rv.content_height.get_untracked()
+            - tail
+            - self.rv.viewport.get_untracked().height)
+            .max(px(0.0));
+        self.scroll_top().min(max.0)
     }
 
     /// Restores a saved vertical position in the current rich layout.

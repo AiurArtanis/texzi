@@ -93,12 +93,12 @@ pub(super) enum PortableReadingAnchor {
 }
 
 impl PortableReadingAnchor {
-    pub(super) fn capture(doc: &Document) -> Option<Self> {
+    pub(super) fn capture_for_recovery(doc: &Document) -> Option<Self> {
         if doc.displayed_rich() {
             let anchor = doc
                 .rich_reference
                 .api::<RichEditorApi>()?
-                .reading_anchor()?;
+                .reading_anchor_without_tail()?;
             return Some(Self::Rich {
                 position: anchor.position(),
                 downstream: anchor
