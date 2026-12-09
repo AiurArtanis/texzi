@@ -1,8 +1,8 @@
 use super::{EditorApi, RichEditorApi, Shell, language_picker};
 use crate::origami::{center_action, color, local_glass_description, local_glass_surface, metric};
 use nsh_core::{
-    AccessibilityRole, EllipsizeMode, LiveRegion, PointerEvents, ScrollEvent,
-    element::{Spawned, scroll, set_timeout},
+    AccessibilityRole, EllipsizeMode, LiveRegion, PointerEvents,
+    element::{ScrollEvent, Spawned, scroll, set_timeout},
     prelude::*,
     time::{Instant, now},
 };
