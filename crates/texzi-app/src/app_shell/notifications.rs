@@ -1145,6 +1145,30 @@ mod tests {
         assert_eq!(engine.lines(&nodes.body(&fitting).1).len(), 1);
         assert!(nodes.button(EXPAND).is_none());
 
+        const THREE: &str = "保留草稿\n写入位置\n完成 😀  ";
+        let units = THREE.encode_utf16().count();
+        let meaningful_end = THREE.trim_end().encode_utf16().count();
+        assert_eq!(units, THREE.chars().count() + 1);
+        assert_eq!(meaningful_end + 2, units);
+        inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                shell
+                    .notifications
+                    .post("utf16", Severity::Error, "Three lines", THREE, None);
+            }
+        });
+        nodes.update(&mut core);
+        let three_lines = engine.lines(&nodes.body(THREE).1);
+        assert_eq!(three_lines.len(), 3);
+        let visible_end = three_lines.last().unwrap().end as usize;
+        eprintln!(
+            "three fitting lines with a surrogate pair: visible end={visible_end}, meaningful end={meaningful_end}, total={units}"
+        );
+        assert!((meaningful_end..=units).contains(&visible_end));
+        assert!(nodes.button(EXPAND).is_none());
+        assert!(nodes.button(COLLAPSE).is_none());
+
         let long = (1..=18)
             .map(|line| format!("通知详情第 {line} 行"))
             .collect::<Vec<_>>()
