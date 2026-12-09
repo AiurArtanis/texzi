@@ -1,4 +1,6 @@
 //! Application shell. Native menus and the palette share command identities.
+#[cfg(test)]
+mod activity_geometry_tests;
 mod blitz;
 mod breadcrumbs;
 mod caption_art;
@@ -16,8 +18,6 @@ mod large_file;
 mod line_endings;
 pub(crate) mod notifications;
 mod outline_panel;
-#[cfg(test)]
-mod activity_geometry_tests;
 #[cfg(all(test, windows))]
 mod reading_column_tests;
 mod rich_block_menu;
@@ -4964,6 +4964,7 @@ fn title_bar(
     shell: Rc<Shell>,
     quick_trigger: Signal<Option<Bounds<Points>>>,
     menu_bounds: Signal<Option<Bounds<Points>>>,
+    rail: Memo<ActivityRailLayout>,
 ) -> impl IntoElement {
     let focus_scope = shell.goto_line.chrome_focus();
     let window = shell.window.clone();
@@ -5089,7 +5090,7 @@ fn title_bar(
             )),
     )
     .child(when(
-        move || !modern.is_bookshelf(),
+        move || !modern.is_bookshelf() && rail.get().beside_height == 0.0,
         move || tab_bar(modern_tab_bar.clone()),
     ))
 }
@@ -5190,7 +5191,52 @@ fn title_icon(preferences: Rc<settings::Settings>) -> impl IntoElement {
         .accessible(false)
 }
 
-fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
+const COMPACT_BOOKSHELF_HEIGHT: f32 = 31.0;
+
+#[derive(Clone, Copy, PartialEq)]
+struct ActivityRailLayout {
+    compact: bool,
+    beside_height: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl ActivityRailLayout {
+    fn for_shell(shell: &Shell) -> Self {
+        let height = shell.content_height();
+        let compact = height < 286.0;
+        let (slot, top, bottom) = if compact {
+            (34.0, 1.0_f32, 2.0_f32)
+        } else {
+            (metric("rail"), 3.0, 4.0)
+        };
+        let second_row = if !shell.compact_menu() {
+            0.0
+        } else if shell.is_bookshelf() {
+            COMPACT_BOOKSHELF_HEIGHT
+        } else {
+            metric("tabTrack")
+        };
+        let after_primary = height - metric("title") - metric("status");
+        let slots = 5.0 * slot;
+        // At short heights the rail can share the second header row.
+        let beside_height = if after_primary - second_row < slots + top + bottom {
+            second_row
+        } else {
+            0.0
+        };
+        let remaining = (after_primary - second_row + beside_height - slots).max(0.0);
+        let top = top.min(remaining);
+        Self {
+            compact,
+            beside_height,
+            top,
+            bottom: bottom.min(remaining - top),
+        }
+    }
+}
+
+fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElement {
     let files = s.clone();
     let files_ref = s.library_launcher;
     let search = s.clone();
@@ -5198,10 +5244,9 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
     let toolbox = s.clone();
     let toolbox_selection = s.clone();
     let settings = s.clone();
-    let activity_window = s.clone();
     let settings_selected = s.settings_tab;
     let blitz = s.blitz.clone();
-    let compact = computed(move || activity_window.content_height() < 286.0);
+    let compact = computed(move || rail.get().compact);
     fullscreen_zen::animate_chrome(
         view()
             .element_ref(&s.goto_line.chrome_focus())
@@ -5211,8 +5256,8 @@ fn activity_bar(s: Rc<Shell>) -> impl IntoElement {
         &s,
         fullscreen_zen::Chrome::Activity,
     )
-    .pt(move || px(if compact.get() { 1.0 } else { 3.0 }))
-    .pb(move || px(if compact.get() { 2.0 } else { 4.0 }))
+    .pt(move || px(rail.get().top))
+    .pb(move || px(rail.get().bottom))
     .child(activity_icon(
         "explorer",
         "资源管理器",
@@ -5415,6 +5460,14 @@ fn icon_button_base(target: f32) -> nsh_base::ButtonElement {
 }
 
 fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
+    file_sidebar_with_top(s, compact, || px(0.0))
+}
+
+fn file_sidebar_with_top(
+    s: Rc<Shell>,
+    compact: bool,
+    top: impl Fn() -> Points + Clone + 'static,
+) -> impl IntoElement {
     let drop = s.clone();
     let close = s.clone();
     let header = s.clone();
@@ -5446,11 +5499,11 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
         .relative()
         .style_when(
             move || compact,
-            |style| {
+            move |style| {
                 style
                     .absolute()
                     .left(px(metric("rail")))
-                    .top(px(0.0))
+                    .top(top.clone())
                     .bottom(px(0.0))
                     .z_index(2)
             },
@@ -5992,6 +6045,22 @@ fn restore_sidebar_after_resize(shell: Rc<Shell>) {
     });
 }
 
+fn compact_bookshelf_row(shell: Rc<Shell>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .h(px(COMPACT_BOOKSHELF_HEIGHT))
+        .flex_shrink_0()
+        .pl(px(8.0))
+        .child(
+            view()
+                .min_w(px(0.0))
+                .flex_1()
+                .child(breadcrumbs::render(shell.clone())),
+        )
+        .child(bookshelf_controls(shell))
+}
+
 fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let preferences = s.settings.clone();
     crate::origami::install(move || preferences.palette());
@@ -6004,6 +6073,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let toolbar = s.clone();
     let compact_shelf = s.clone();
     let shelf_strip = s.clone();
+    let beside_tabs = s.clone();
+    let rail = computed({
+        let s = s.clone();
+        move || ActivityRailLayout::for_shell(&s)
+    });
     let side = s.clone();
     let compact_side = s.clone();
     let activity = s.clone();
@@ -6080,6 +6154,170 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .on_focus_out(move || workbench_focused.set(false));
     let caption_layout = caption_art::bind(&s);
     let drop_layout = workspace_motion::bind_drop_admission(&s);
+    let workspace = view()
+        .flex_row()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(when(
+            {
+                let s = side.clone();
+                move || {
+                    !window_metrics::sidebar_is_drawer(s.content_width()) && s.inline_sidebar_open()
+                }
+            },
+            move || file_sidebar(side.clone(), false),
+        ))
+        .child(when(
+            move || {
+                !zen.get()
+                    && nav_panel.get() != "folder"
+                    && settings_tab.get() == SettingsTab::Active
+                    && settings_pane.get().is_none()
+                    && settings_side.content_width() >= metric("settingsStackBelow")
+            },
+            move || settings_view::sidebar(preferences_side.settings_view.clone(), false),
+        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .element_ref(&s.tab_drag.body)
+                        .style_when(
+                            move || settings_pane.get() == Some(tab_drag::Edge::Left),
+                            |layout| layout.flex_row_reverse(),
+                        )
+                        .style_when(
+                            move || settings_pane.get() == Some(tab_drag::Edge::Right),
+                            |layout| layout.flex_row(),
+                        )
+                        .style_when(
+                            move || settings_pane.get() == Some(tab_drag::Edge::Top),
+                            |layout| layout.flex_col_reverse(),
+                        )
+                        .gap(move || {
+                            px(if settings_pane.get().is_some() {
+                                4.0
+                            } else {
+                                0.0
+                            })
+                        })
+                        .child(
+                            view()
+                                .size_full()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .min_h(px(0.0))
+                                .w(move || {
+                                    if settings_tab.get() == SettingsTab::Active {
+                                        editor_width
+                                            .get()
+                                            .map(Length::from)
+                                            .unwrap_or_else(|| relative(1.0).into())
+                                    } else {
+                                        relative(1.0).into()
+                                    }
+                                })
+                                .on_layout(move |bounds: &Bounds<Points>| {
+                                    if settings_tab.get_untracked() != SettingsTab::Active {
+                                        editor_width.set(Some(bounds.size.width));
+                                    }
+                                })
+                                .style_when(
+                                    move || {
+                                        settings_pane.get().is_none()
+                                            && settings_tab.get() == SettingsTab::Active
+                                    },
+                                    |style| style.invisible(),
+                                )
+                                .style_when(
+                                    move || settings_pane.get().is_some(),
+                                    |style| style.w(auto()).h(auto()).flex_1(),
+                                )
+                                .child(dynamic(move || groups(content.clone()))),
+                        )
+                        // Keep the native scroller alive until the settings tab closes.
+                        .child(when(
+                            move || settings_tab.get() != SettingsTab::Closed,
+                            move || {
+                                let categories = preferences_page.settings_view.clone();
+                                // The document layout has different sidebars. Keep the last
+                                // settings viewport while hidden so it cannot clamp the scroll.
+                                let retained_size = move || {
+                                    (settings_pane.get().is_none()
+                                        && settings_tab.get() == SettingsTab::Inactive)
+                                        .then(|| settings_size.get())
+                                        .flatten()
+                                };
+                                view()
+                                    .element_ref(&settings_group_focus)
+                                    .absolute()
+                                    .top(px(metric("splitGap")))
+                                    .left(px(metric("splitGap")))
+                                    .right(px(metric("splitGap")))
+                                    .bottom(px(metric("splitGap")))
+                                    .w(move || {
+                                        retained_size()
+                                            .map_or(Length::from(auto()), |size| size.width.into())
+                                    })
+                                    .h(move || {
+                                        retained_size()
+                                            .map_or(Length::from(auto()), |size| size.height.into())
+                                    })
+                                    .on_layout(move |bounds: &Bounds<Points>| {
+                                        if settings_tab.get_untracked() == SettingsTab::Active {
+                                            settings_size.set(Some(bounds.size));
+                                        }
+                                    })
+                                    .min_h(px(0.0))
+                                    .rounded(px(metric("paperRadius")))
+                                    .style_when(
+                                        move || {
+                                            settings_pane.get().is_none()
+                                                && settings_tab.get() != SettingsTab::Active
+                                        },
+                                        |style| style.invisible(),
+                                    )
+                                    .style_when(
+                                        move || settings_pane.get().is_some(),
+                                        |style| {
+                                            style
+                                                .relative()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .right_0()
+                                                .flex_1()
+                                                .min_w(px(0.0))
+                                        },
+                                    )
+                                    .border(shell_border)
+                                    .border_color(shell_divider)
+                                    .bg(|| color("paper"))
+                                    .overflow_hidden()
+                                    .child(when(stack_settings_categories, move || {
+                                        settings_view::sidebar(categories.clone(), true)
+                                    }))
+                                    .child(settings_view::content(
+                                        preferences_page.settings.clone(),
+                                        preferences_page.settings_view.clone(),
+                                        preferences_page.root,
+                                        narrow,
+                                        Some(preferences_page.clone()),
+                                    ))
+                            },
+                        )),
+                )
+                .child(dynamic(move || {
+                    (!is_quick_panel(&panels.panel.get()))
+                        .then(|| panel(panels.clone()))
+                        .flatten()
+                })),
+        );
     crate::origami::mica_shell(view())
         .element_ref(&s.draft_dialog_host)
         .relative()
@@ -6101,25 +6339,16 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         })
         .child(when(
             move || !zen.get(),
-            move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
+            move || title_bar(toolbar.clone(), quick_trigger, menu_bounds, rail),
         ))
         .child(when(
-            move || !zen.get() && compact_shelf.is_bookshelf() && compact_shelf.compact_menu(),
             move || {
-                view()
-                    .flex_row()
-                    .items_center()
-                    .h(px(31.0))
-                    .flex_shrink_0()
-                    .pl(px(8.0))
-                    .child(
-                        view()
-                            .min_w(px(0.0))
-                            .flex_1()
-                            .child(breadcrumbs::render(shelf_strip.clone())),
-                    )
-                    .child(bookshelf_controls(shelf_strip.clone()))
+                !zen.get()
+                    && compact_shelf.is_bookshelf()
+                    && compact_shelf.compact_menu()
+                    && rail.get().beside_height == 0.0
             },
+            move || compact_bookshelf_row(shelf_strip.clone()),
         ))
         .child(
             view()
@@ -6128,174 +6357,40 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                 .flex_1()
                 .child(when(
                     move || !zen.get(),
-                    move || activity_bar(activity.clone()),
-                ))
-                .child(when(
-                    {
-                        let s = side.clone();
-                        move || {
-                            !window_metrics::sidebar_is_drawer(s.content_width())
-                                && s.inline_sidebar_open()
-                        }
-                    },
-                    move || file_sidebar(side.clone(), false),
-                ))
-                .child(when(
-                    move || {
-                        !zen.get()
-                            && nav_panel.get() != "folder"
-                            && settings_tab.get() == SettingsTab::Active
-                            && settings_pane.get().is_none()
-                            && settings_side.content_width() >= metric("settingsStackBelow")
-                    },
-                    move || settings_view::sidebar(preferences_side.settings_view.clone(), false),
+                    move || activity_bar(activity.clone(), rail),
                 ))
                 .child(
                     view()
                         .flex_1()
                         .min_w(px(0.0))
-                        .child(
-                            view()
-                                .relative()
-                                .flex_1()
-                                .min_h(px(0.0))
-                                .element_ref(&s.tab_drag.body)
-                                .style_when(
-                                    move || settings_pane.get() == Some(tab_drag::Edge::Left),
-                                    |layout| layout.flex_row_reverse(),
+                        .min_h(px(0.0))
+                        .child(when(
+                            move || !zen.get() && rail.get().beside_height > 0.0,
+                            move || {
+                                fullscreen_zen::animate_chrome(
+                                    view().flex_shrink_0(),
+                                    &beside_tabs,
+                                    fullscreen_zen::Chrome::Title,
                                 )
-                                .style_when(
-                                    move || settings_pane.get() == Some(tab_drag::Edge::Right),
-                                    |layout| layout.flex_row(),
-                                )
-                                .style_when(
-                                    move || settings_pane.get() == Some(tab_drag::Edge::Top),
-                                    |layout| layout.flex_col_reverse(),
-                                )
-                                .gap(move || {
-                                    px(if settings_pane.get().is_some() {
-                                        4.0
-                                    } else {
-                                        0.0
-                                    })
-                                })
                                 .child(
-                                    view()
-                                        .size_full()
-                                        .flex_1()
-                                        .min_w(px(0.0))
-                                        .min_h(px(0.0))
-                                        .w(move || {
-                                            if settings_tab.get() == SettingsTab::Active {
-                                                editor_width
-                                                    .get()
-                                                    .map(Length::from)
-                                                    .unwrap_or_else(|| relative(1.0).into())
-                                            } else {
-                                                relative(1.0).into()
-                                            }
-                                        })
-                                        .on_layout(move |bounds: &Bounds<Points>| {
-                                            if settings_tab.get_untracked() != SettingsTab::Active {
-                                                editor_width.set(Some(bounds.size.width));
-                                            }
-                                        })
-                                        .style_when(
-                                            move || {
-                                                settings_pane.get().is_none()
-                                                    && settings_tab.get() == SettingsTab::Active
-                                            },
-                                            |style| style.invisible(),
-                                        )
-                                        .style_when(
-                                            move || settings_pane.get().is_some(),
-                                            |style| style.w(auto()).h(auto()).flex_1(),
-                                        )
-                                        .child(dynamic(move || groups(content.clone()))),
+                                    when(
+                                        {
+                                            let shell = beside_tabs.clone();
+                                            move || shell.is_bookshelf()
+                                        },
+                                        {
+                                            let shell = beside_tabs.clone();
+                                            move || compact_bookshelf_row(shell.clone())
+                                        },
+                                    )
+                                    .otherwise({
+                                        let shell = beside_tabs.clone();
+                                        move || tab_bar(shell.clone())
+                                    }),
                                 )
-                                // Keep the native scroller alive until the settings tab closes.
-                                .child(when(
-                                    move || settings_tab.get() != SettingsTab::Closed,
-                                    move || {
-                                        let categories = preferences_page.settings_view.clone();
-                                        // The document layout has different sidebars. Keep the last
-                                        // settings viewport while hidden so it cannot clamp the scroll.
-                                        let retained_size = move || {
-                                            (settings_pane.get().is_none()
-                                                && settings_tab.get() == SettingsTab::Inactive)
-                                                .then(|| settings_size.get())
-                                                .flatten()
-                                        };
-                                        view()
-                                            .element_ref(&settings_group_focus)
-                                            .absolute()
-                                            .top(px(metric("splitGap")))
-                                            .left(px(metric("splitGap")))
-                                            .right(px(metric("splitGap")))
-                                            .bottom(px(metric("splitGap")))
-                                            .w(move || {
-                                                retained_size()
-                                                    .map_or(Length::from(auto()), |size| {
-                                                        size.width.into()
-                                                    })
-                                            })
-                                            .h(move || {
-                                                retained_size()
-                                                    .map_or(Length::from(auto()), |size| {
-                                                        size.height.into()
-                                                    })
-                                            })
-                                            .on_layout(move |bounds: &Bounds<Points>| {
-                                                if settings_tab.get_untracked()
-                                                    == SettingsTab::Active
-                                                {
-                                                    settings_size.set(Some(bounds.size));
-                                                }
-                                            })
-                                            .min_h(px(0.0))
-                                            .rounded(px(metric("paperRadius")))
-                                            .style_when(
-                                                move || {
-                                                    settings_pane.get().is_none()
-                                                        && settings_tab.get() != SettingsTab::Active
-                                                },
-                                                |style| style.invisible(),
-                                            )
-                                            .style_when(
-                                                move || settings_pane.get().is_some(),
-                                                |style| {
-                                                    style
-                                                        .relative()
-                                                        .top_0()
-                                                        .bottom_0()
-                                                        .left_0()
-                                                        .right_0()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                },
-                                            )
-                                            .border(shell_border)
-                                            .border_color(shell_divider)
-                                            .bg(|| color("paper"))
-                                            .overflow_hidden()
-                                            .child(when(stack_settings_categories, move || {
-                                                settings_view::sidebar(categories.clone(), true)
-                                            }))
-                                            .child(settings_view::content(
-                                                preferences_page.settings.clone(),
-                                                preferences_page.settings_view.clone(),
-                                                preferences_page.root,
-                                                narrow,
-                                                Some(preferences_page.clone()),
-                                            ))
-                                    },
-                                )),
-                        )
-                        .child(dynamic(move || {
-                            (!is_quick_panel(&panels.panel.get()))
-                                .then(|| panel(panels.clone()))
-                                .flatten()
-                        })),
+                            },
+                        ))
+                        .child(workspace),
                 )
                 .child(when(
                     {
@@ -6309,7 +6404,15 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                         && !shell.settings_active()))
                         }
                     },
-                    move || file_sidebar(compact_side.clone(), true),
+                    move || {
+                        file_sidebar_with_top(compact_side.clone(), true, move || {
+                            px(if zen.get() {
+                                0.0
+                            } else {
+                                rail.get().beside_height
+                            })
+                        })
+                    },
                 )),
         )
         .child(when(
