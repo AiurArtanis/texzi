@@ -1112,10 +1112,18 @@ mod tests {
 
         const DRAFT: &str = "原应用草稿😀\n第二行 &amp;";
 
+        #[derive(Clone, Copy)]
+        pub(in super::super) enum ProbeFocus {
+            Waiting,
+            Ready,
+            Changed,
+        }
+
         pub(in super::super) struct WritebackProbe {
             pub(in super::super) delivery: Result<(), InsertError>,
             pub(in super::super) insertions: RefCell<Vec<String>>,
             focus_restored: bool,
+            pub(in super::super) focus: Cell<ProbeFocus>,
             focus_attempts: Cell<usize>,
         }
 
@@ -1250,32 +1258,79 @@ mod tests {
                 delivery,
                 insertions: RefCell::default(),
                 focus_restored,
+                focus: Cell::new(ProbeFocus::Ready),
                 focus_attempts: Cell::new(0),
             })
         }
 
         #[test]
-        fn ctrl_enter_closes_after_confirmed_writeback_even_if_focus_is_denied() {
+        fn ctrl_enter_closes_after_confirmed_writeback_to_the_restored_edit() {
             let clock = Clock::manual(SystemTime::UNIX_EPOCH);
             let _clock = clock.enter();
-            for focus_restored in [true, false] {
-                let probe = probe(Ok(()), focus_restored);
+            let probe = probe(Ok(()), true);
+            probe.focus.set(ProbeFocus::Waiting);
+            let mut mounted = MountedWriteback::new(Some(probe.clone()));
+            let window = mounted.window.unwrap();
+            assert!(mounted.ctrl_enter(window));
+            assert_eq!(mounted.closed, 0, "wait for the external target");
+            assert!(
+                !mounted.ctrl_enter(window),
+                "a pending insert cannot repeat"
+            );
+            assert!(
+                probe.insertions.borrow().is_empty(),
+                "the original Edit must regain focus before an insert"
+            );
+
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(probe.focus_attempts.get(), 1);
+            assert!(probe.insertions.borrow().is_empty());
+
+            probe.focus.set(ProbeFocus::Ready);
+            clock.advance_to(now() + FOCUS_SETTLE_INTERVAL);
+            mounted.pump();
+            assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
+            assert_eq!(probe.focus_attempts.get(), 1);
+            assert_eq!(mounted.closed, 1, "confirmed insert must close the draft");
+            assert!(!mounted.ctrl_enter(window));
+            assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
+        }
+
+        #[test]
+        fn ctrl_enter_keeps_the_draft_when_activation_is_denied_or_focus_leaves_the_ticket() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for (request_succeeds, state) in [
+                (false, ProbeFocus::Waiting),
+                (true, ProbeFocus::Changed),
+                (true, ProbeFocus::Waiting),
+            ] {
+                let probe = probe(Ok(()), request_succeeds);
+                probe.focus.set(ProbeFocus::Waiting);
                 let mut mounted = MountedWriteback::new(Some(probe.clone()));
                 let window = mounted.window.unwrap();
                 assert!(mounted.ctrl_enter(window));
-                assert_eq!(mounted.closed, 0, "await the insertion result");
-                assert!(
-                    !mounted.ctrl_enter(window),
-                    "a pending insert cannot repeat"
-                );
-                assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
-
                 clock.advance_to(now() + Duration::from_millis(1));
                 mounted.pump();
+                probe.focus.set(state);
+                for _ in 0..FOCUS_SETTLE_STEPS {
+                    clock.advance_to(now() + FOCUS_SETTLE_INTERVAL);
+                    mounted.pump();
+                }
+
+                let blitz = mounted.blitz.clone();
+                let (draft, warning) = inspect(&mut mounted.core, move || {
+                    (blitz.draft().unwrap(), blitz.warning.get_untracked())
+                });
+                assert_eq!(draft, DRAFT);
+                assert_eq!(warning, Some(TARGET_CHANGED));
+                assert_eq!(mounted.window, Some(window));
+                assert_eq!(mounted.closed, 0);
                 assert_eq!(probe.focus_attempts.get(), 1);
-                assert_eq!(mounted.closed, 1, "confirmed insert must close the draft");
-                assert!(!mounted.ctrl_enter(window));
-                assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
+                mounted.ctrl_enter(window);
+                assert!(probe.insertions.borrow().is_empty());
+                assert_eq!(probe.focus_attempts.get(), 1);
             }
         }
 
@@ -1297,7 +1352,7 @@ mod tests {
                 });
                 assert_eq!(draft, DRAFT);
                 assert!(warning.is_some());
-                assert_eq!(probe.focus_attempts.get(), 0);
+                assert_eq!(probe.focus_attempts.get(), 1);
                 assert_eq!(mounted.window, Some(window));
                 assert_eq!(mounted.closed, 0);
                 mounted.ctrl_enter(window);
