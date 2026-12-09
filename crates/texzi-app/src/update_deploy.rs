@@ -133,27 +133,40 @@ fn valid_helper(name: &str, pid: &str) -> bool {
         })
 }
 
-pub(crate) fn read_result(stage: &str, expected: [u16; 4], family: &str) -> Option<UpdateResult> {
-    let (stage, pid) = stage_directory(stage)?;
-    let mut result: UpdateResult =
-        serde_json::from_slice(&read_result_file(&stage, RECEIPT)?).ok()?;
+pub(crate) enum ReceiptRead {
+    Unavailable,
+    OtherHelper,
+    Matched(UpdateResult),
+}
+
+pub(crate) fn read_result(
+    stage: &str,
+    expected: [u16; 4],
+    family: &str,
+    helper: &str,
+) -> ReceiptRead {
+    let Some((stage, pid)) = stage_directory(stage) else {
+        return ReceiptRead::Unavailable;
+    };
+    let Some(mut result): Option<UpdateResult> =
+        read_result_file(&stage, RECEIPT).and_then(|body| serde_json::from_slice(&body).ok())
+    else {
+        return ReceiptRead::Unavailable;
+    };
     if result.version != expected
         || !result.family.eq_ignore_ascii_case(family)
         || result.installed == result.error.is_some()
         || result.installed && result.uncertain
         || !valid_helper(&result.helper, pid)
     {
-        return None;
+        return ReceiptRead::Unavailable;
+    }
+    if result.helper != helper {
+        return ReceiptRead::OtherHelper;
     }
     result.relaunch_error =
         read_result_file(&stage, RELAUNCH_ERROR).and_then(|body| String::from_utf8(body).ok());
-    Some(result)
-}
-
-impl UpdateResult {
-    pub(crate) fn retire(&self, stage: &str) {
-        retire_stage(stage, &self.helper);
-    }
+    ReceiptRead::Matched(result)
 }
 
 pub(crate) fn retire_stage(stage: &str, helper: &str) {

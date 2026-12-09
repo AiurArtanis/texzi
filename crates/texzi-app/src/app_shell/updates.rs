@@ -5,7 +5,7 @@ use super::{Shell, notifications, update_msix, update_release};
 use crate::{
     origami::{CONTROL_STATES, color, font_size, ribbon},
     settings::{Settings, UpdateAttempt, UpdateReminder},
-    update_deploy::{WorkerStatus, worker_status},
+    update_deploy::{ReceiptRead, WorkerStatus, worker_status},
 };
 use nsh_core::{
     element::{blocking, set_interval},
@@ -292,12 +292,20 @@ impl Controller {
                     shell.updates.watch_install_result(&shell);
                 }
             });
-        } else if interrupted_checkpoint(&attempt) {
+        } else if let Some(recovery) = interrupted_checkpoint(&attempt) {
+            let message = match recovery {
+                InterruptedRecovery::MissingReceipt => {
+                    "更新助手未留下完成回执。请关闭此窗口并重新打开 Texzi，以恢复更新前的工作区。"
+                }
+                InterruptedRecovery::OtherHelperReceipt => {
+                    "收到的回执不属于本次更新。请关闭此窗口并重新打开 Texzi，以恢复更新前的工作区。"
+                }
+            };
             shell.notifications.post(
                 "updates.recovery-ready",
                 notifications::Severity::Warning,
                 "无法确认更新结果",
-                "更新助手未留下完成回执。请关闭此窗口并重新打开 Texzi，以恢复更新前的工作区。",
+                message,
                 None,
             );
         }
@@ -319,7 +327,7 @@ impl Controller {
         ) {
             return false;
         }
-        result.retire(&attempt.staging_directory);
+        crate::update_deploy::retire_stage(&attempt.staging_directory, &attempt.helper);
         let uncertain = result.uncertain;
         match (result.installed, result.error, result.relaunch_error) {
             (true, _, None) => shell.notifications.post(
@@ -364,14 +372,23 @@ impl Controller {
         let Ok(family) = crate::update_deploy::installed_family() else {
             return false;
         };
-        if !complete_interrupted_recovery(&shell.settings, &family, Some(claimed)) {
+        let Some(recovery) = complete_interrupted_recovery(&shell.settings, &family, Some(claimed))
+        else {
             return false;
-        }
+        };
+        let message = match recovery {
+            InterruptedRecovery::MissingReceipt => {
+                "更新助手未留下完成回执。已读取更新前的恢复记录，请核对草稿和当前版本。"
+            }
+            InterruptedRecovery::OtherHelperReceipt => {
+                "收到的回执不属于本次更新。已读取更新前的恢复记录，请核对草稿和当前版本。"
+            }
+        };
         shell.notifications.post(
             "updates.result-missing",
             notifications::Severity::Warning,
             "无法确认更新结果",
-            "更新助手未留下完成回执。已读取更新前的恢复记录，请核对草稿和当前版本。",
+            message,
             None,
         );
         true
@@ -502,6 +519,9 @@ impl Controller {
                 .set("请先处理闪写草稿并关闭闪写窗口，再安装更新。".into());
             return;
         }
+        // Busy operations can defer an exit update. Once preparation is
+        // attempted, a failure should leave a manual retry and normal close.
+        self.on_exit.set(None);
         let window = match super::session_recovery::update_window(shell) {
             Ok(window) => window,
             Err(error) => {
@@ -655,7 +675,9 @@ fn install_result_for(
     if !attempt.family.eq_ignore_ascii_case(family) {
         return None;
     }
-    let result = read_attempt_result(attempt)?;
+    let ReceiptRead::Matched(result) = read_attempt_result(attempt) else {
+        return None;
+    };
     if result.installed && update_msix::Identity::current()?.version < attempt.version {
         return None;
     }
@@ -669,22 +691,42 @@ pub(super) fn attempt_recovery_target<'a>(
     if !attempt.family.eq_ignore_ascii_case(family) {
         return None;
     }
-    (install_result_for(attempt, family).is_some() || interrupted_checkpoint(attempt))
+    (install_result_for(attempt, family).is_some() || interrupted_checkpoint(attempt).is_some())
         .then_some(attempt.window.as_str())
 }
 
-fn read_attempt_result(attempt: &UpdateAttempt) -> Option<crate::update_deploy::UpdateResult> {
-    crate::update_deploy::read_result(&attempt.staging_directory, attempt.version, &attempt.family)
+fn read_attempt_result(attempt: &UpdateAttempt) -> ReceiptRead {
+    crate::update_deploy::read_result(
+        &attempt.staging_directory,
+        attempt.version,
+        &attempt.family,
+        &attempt.helper,
+    )
 }
 
 fn attempt_worker_status(attempt: &UpdateAttempt) -> WorkerStatus {
     worker_status(attempt.worker_pid, attempt.worker_created)
 }
 
-fn interrupted_checkpoint(attempt: &UpdateAttempt) -> bool {
-    attempt.checkpoint_written != Some(false)
-        && attempt_worker_status(attempt) == WorkerStatus::Exited
-        && read_attempt_result(attempt).is_none()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InterruptedRecovery {
+    MissingReceipt,
+    OtherHelperReceipt,
+}
+
+fn interrupted_checkpoint(attempt: &UpdateAttempt) -> Option<InterruptedRecovery> {
+    if attempt.checkpoint_written == Some(false)
+        || attempt_worker_status(attempt) != WorkerStatus::Exited
+    {
+        return None;
+    }
+    // The saved window belongs to the recorded attempt, independently of
+    // any receipt whose helper does not match that attempt.
+    match read_attempt_result(attempt) {
+        ReceiptRead::Unavailable => Some(InterruptedRecovery::MissingReceipt),
+        ReceiptRead::OtherHelper => Some(InterruptedRecovery::OtherHelperReceipt),
+        ReceiptRead::Matched(_) => None,
+    }
 }
 
 pub(super) fn expired_attempt_can_retire(
@@ -699,9 +741,13 @@ pub(super) fn expired_attempt_can_retire(
     {
         return false;
     }
+    let result = read_attempt_result(attempt);
+    if matches!(result, ReceiptRead::OtherHelper) {
+        return false;
+    }
     match attempt.checkpoint_written {
-        Some(false) => read_attempt_result(attempt).is_none(),
-        None => read_attempt_result(attempt).is_none() && checkpoint_absent(&attempt.window),
+        Some(false) => matches!(result, ReceiptRead::Unavailable),
+        None => matches!(result, ReceiptRead::Unavailable) && checkpoint_absent(&attempt.window),
         Some(true) => checkpoint_absent(&attempt.window),
     }
 }
@@ -727,28 +773,28 @@ pub(super) fn take_install_result(
     let may_consume = attempt.checkpoint_written == Some(false)
         || claimed.is_some_and(|target| target.matches(attempt))
         || attempt.checkpoint_written.is_none() && checkpoint_absent(&attempt.window);
-    may_consume && take_attempt(settings, attempt).is_some()
+    may_consume
+        && !matches!(read_attempt_result(attempt), ReceiptRead::OtherHelper)
+        && take_attempt(settings, attempt).is_some()
 }
 
 pub(super) fn complete_interrupted_recovery(
     settings: &Settings,
     family: &str,
     claimed: Option<&RecoveryTarget>,
-) -> bool {
-    let Some(attempt) = settings.update_preferences().awaiting_result else {
-        return false;
-    };
+) -> Option<InterruptedRecovery> {
+    let attempt = settings.update_preferences().awaiting_result?;
     if !claimed.is_some_and(|target| target.matches(&attempt))
         || !attempt.family.eq_ignore_ascii_case(family)
-        || !interrupted_checkpoint(&attempt)
     {
-        return false;
+        return None;
     }
-    let Some(taken) = take_attempt(settings, &attempt) else {
-        return false;
-    };
-    crate::update_deploy::retire_stage(&taken.staging_directory, &taken.helper);
-    true
+    let recovery = interrupted_checkpoint(&attempt)?;
+    let taken = take_attempt(settings, &attempt)?;
+    if recovery == InterruptedRecovery::MissingReceipt {
+        crate::update_deploy::retire_stage(&taken.staging_directory, &taken.helper);
+    }
+    Some(recovery)
 }
 
 fn unmatched_drafts(shell: &Shell) -> usize {
@@ -1161,6 +1207,89 @@ mod download_notice_tests {
             assert!(button(&nodes, TITLE).is_none());
             assert!(!core.component_event(retry, EventKind::Press, &EventPayload::None));
         });
+    }
+
+    #[test]
+    fn failed_exit_update_preflight_allows_the_next_normal_close() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("texzi-queued-close-{}-{stamp}", std::process::id()));
+        let original = base.with_extension("txt");
+        std::fs::write(
+            &original,
+            b"original on disk
+",
+        )
+        .unwrap();
+        std::fs::create_dir(&base).unwrap();
+        let staged = Arc::new(update_msix::Staged::fixture(base));
+        std::fs::write(staged.path(), b"staged update fixture").unwrap();
+        let again = Cell::new(None);
+        with_workbench(|core, shell, controller| {
+            let update = staged.clone();
+            let path = original.canonicalize().unwrap();
+            again.set(Some(inspect(core, move || {
+                use crate::app_shell::ExternalSelections;
+                use nsh_base::editor::{ExternalDocument, ExternalEditKind};
+                let doc = shell.open_canonical_with_view(path, None).unwrap();
+                let snapshot = doc.source.snapshot().unwrap();
+                doc.source
+                    .edit(
+                        snapshot.revision,
+                        snapshot.view_epoch,
+                        vec![(0..0, "draft ".into())],
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(6, 6)],
+                        },
+                        ExternalEditKind::Other,
+                    )
+                    .unwrap();
+                controller.state.set(State::Ready(update.clone()));
+                controller.on_exit.set(Some(update.clone()));
+
+                // The transient guard must leave the same scheduled update available.
+                shell.handoff_pending.set(true);
+                assert!(controller.handle_close(&shell));
+                assert!(controller.on_exit.get_untracked().is_some());
+                shell.handoff_pending.set(false);
+
+                // Missing recovery identity blocks before any Windows helper is prepared.
+                assert!(shell.session.borrow().is_none());
+                assert!(controller.handle_close(&shell));
+                assert_eq!(shell.notice.get_untracked(), "本窗口无法保留更新前的工作区");
+                assert!(matches!(
+                    controller.state.get_untracked(),
+                    State::Ready(ref current) if Arc::ptr_eq(current, &update)
+                ));
+                assert_eq!(
+                    std::fs::read(update.path()).unwrap(),
+                    b"staged update fixture"
+                );
+                assert_eq!(
+                    doc.source.current_body().unwrap().to_utf8(),
+                    b"draft original on disk
+"
+                );
+                assert!(doc.source.is_dirty().unwrap());
+                controller.handle_close(&shell)
+            })));
+        });
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            b"original on disk
+"
+        );
+        std::fs::remove_file(&original).unwrap();
+        drop(staged);
+        assert_eq!(
+            again.get(),
+            Some(false),
+            "a failed exit update intercepted another ordinary close"
+        );
     }
 
     #[test]

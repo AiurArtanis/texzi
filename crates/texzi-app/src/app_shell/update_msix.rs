@@ -264,6 +264,21 @@ pub(super) struct Staged {
 }
 
 impl Staged {
+    #[cfg(test)]
+    pub(super) fn fixture(directory: PathBuf) -> Self {
+        Self {
+            directory,
+            offer: Offer {
+                version: semver::Version::new(0, 6, 1),
+                notes: String::new(),
+                source: "offline-fixture-no-uri".into(),
+                bytes: 0,
+                sha256: [0; 32],
+            },
+            package_version: [0, 6, 1, 0],
+        }
+    }
+
     pub(super) fn path(&self) -> PathBuf {
         self.directory.join("texzi-update.msix")
     }

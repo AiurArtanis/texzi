@@ -78,13 +78,22 @@ fn receipts_bind_the_staging_window_owner_and_exact_package_family() {
         },
     )
     .unwrap();
-    assert!(
-        read_result(&stage, version, family)
-            .is_some_and(|result| result.uncertain && !result.installed)
-    );
-    assert!(read_result(&stage, version, "different_family").is_none());
-    assert!(read_result(&stage, [0, 6, 0, 0], family).is_none());
-    assert!(read_result("../texzi-update-1-2-3", version, family).is_none());
+    assert!(matches!(
+        read_result(&stage, version, family, &helper),
+        ReceiptRead::Matched(result) if result.uncertain && !result.installed
+    ));
+    assert!(matches!(
+        read_result(&stage, version, "different_family", &helper),
+        ReceiptRead::Unavailable
+    ));
+    assert!(matches!(
+        read_result(&stage, [0, 6, 0, 0], family, &helper),
+        ReceiptRead::Unavailable
+    ));
+    assert!(matches!(
+        read_result("../texzi-update-1-2-3", version, family, &helper),
+        ReceiptRead::Unavailable
+    ));
     let running_since = process_created(unsafe { GetCurrentProcess() }).unwrap();
     assert_eq!(worker_status(pid, running_since), WorkerStatus::Running);
     assert_eq!(worker_status(pid, running_since + 1), WorkerStatus::Exited);

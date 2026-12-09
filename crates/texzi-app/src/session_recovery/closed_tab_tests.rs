@@ -407,9 +407,18 @@ fn update_checkpoint_keeps_clean_tabs_and_exact_drafts_with_ordinary_recovery_di
 
 #[test]
 fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
+    interrupted_update_reopens_own_workspace(false);
+}
+
+#[test]
+fn interrupted_update_reopens_own_workspace_despite_a_foreign_receipt() {
+    interrupted_update_reopens_own_workspace(true);
+}
+
+fn interrupted_update_reopens_own_workspace(with_foreign_receipt: bool) {
     use super::super::updates::{
-        RecoveryTarget, attempt_recovery_target, complete_interrupted_recovery,
-        expired_attempt_can_retire,
+        InterruptedRecovery, RecoveryTarget, attempt_recovery_target,
+        complete_interrupted_recovery, expired_attempt_can_retire,
     };
     use crate::{
         settings::{Settings, UpdateAttempt},
@@ -516,7 +525,21 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
     let stage = std::env::temp_dir().join(&attempt.staging_directory);
     fs::create_dir(&stage).unwrap();
     fs::write(stage.join("texzi-update.msix"), b"staged artifact fixture").unwrap();
-    fs::write(stage.join(&attempt.helper), b"helper artifact fixture").unwrap();
+    let own_helper = stage.join(&attempt.helper);
+    fs::write(&own_helper, b"helper artifact fixture").unwrap();
+    let foreign = with_foreign_receipt.then(|| {
+        let helper = format!("texzi-update-{}-1.exe", std::process::id());
+        let foreign_helper = stage.join(&helper);
+        fs::write(&foreign_helper, b"foreign helper fixture").unwrap();
+        let receipt_path = stage.join(crate::update_deploy::RECEIPT);
+        let receipt = serde_json::json!({
+            "version": attempt.version, "family": family, "installed": false,
+            "uncertain": false, "error": "Foreign deployment fixture", "helper": helper,
+        });
+        let receipt_bytes = serde_json::to_vec(&receipt).unwrap();
+        fs::write(&receipt_path, &receipt_bytes).unwrap();
+        (foreign_helper, receipt_path, receipt_bytes)
+    });
     assert_eq!(
         worker_status(attempt.worker_pid, worker_created),
         WorkerStatus::Running
@@ -539,78 +562,85 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
     );
     attempt.checkpoint_written = Some(false);
     assert_eq!(attempt_recovery_target(&attempt, family), None);
+    if with_foreign_receipt {
+        assert!(!expired_attempt_can_retire(&attempt, family, 3_601, |_| {
+            true
+        }));
+    }
     attempt.checkpoint_written = Some(true);
     attempt.worker_created = 0;
     assert_eq!(worker_status(attempt.worker_pid, 0), WorkerStatus::Unknown);
     assert_eq!(attempt_recovery_target(&attempt, family), None);
     attempt.worker_created = worker_created;
-    let folder_path = &workbench.folder.0;
-    let absent = |id: &str| checkpoint_absent(folder_path, id);
-    let expired = 3600;
-    let mut legacy = serde_json::to_value(&attempt).unwrap();
-    legacy.as_object_mut().unwrap().remove("checkpoint_written");
-    let mut legacy: UpdateAttempt = serde_json::from_value(legacy).unwrap();
-    assert_eq!(legacy.checkpoint_written, None);
-    assert!(
-        serde_json::to_value(&legacy)
-            .unwrap()
-            .get("checkpoint_written")
-            .is_none()
-    );
-    assert_eq!(attempt_recovery_target(&legacy, family), Some(RECORD_ID));
-    assert!(!expired_attempt_can_retire(
-        &legacy, family, expired, absent
-    ));
-    assert!(!expired_attempt_can_retire(
-        &attempt, family, expired, absent
-    ));
-    let missing_lease = Disk::claim(folder_path, "734").unwrap().unwrap();
-    legacy.window = "734".into();
-    assert!(!expired_attempt_can_retire(
-        &legacy, family, expired, absent
-    ));
-    drop(missing_lease);
-    assert!(!expired_attempt_can_retire(
-        &legacy,
-        family,
-        expired - 1,
-        absent
-    ));
-    assert!(!expired_attempt_can_retire(
-        &legacy,
-        "Texzi.Other_family",
-        expired,
-        absent
-    ));
-    assert!(expired_attempt_can_retire(&legacy, family, expired, absent));
-    fs::write(folder_path.join("734.json"), b"corrupt recovery fixture").unwrap();
-    assert!(!expired_attempt_can_retire(
-        &legacy, family, expired, absent
-    ));
-    fs::remove_file(folder_path.join("734.json")).unwrap();
-    legacy.checkpoint_written = Some(true);
-    assert!(expired_attempt_can_retire(&legacy, family, expired, absent));
-    fs::remove_file(folder_path.join("734.lock")).unwrap();
-    let receipt_path = stage.join(crate::update_deploy::RECEIPT);
-    let receipt = |installed, error| {
-        serde_json::json!({
-            "version": attempt.version, "family": family,
-            "installed": installed, "uncertain": false, "error": error, "helper": attempt.helper,
-        })
-    };
-    fs::write(&receipt_path, receipt(true, None::<&str>).to_string()).unwrap();
-    assert_eq!(
-        attempt_recovery_target(&attempt, family),
-        None,
-        "an installed receipt cannot be consumed from the unversioned test image"
-    );
-    fs::write(
-        &receipt_path,
-        receipt(false, Some("deployment rejected")).to_string(),
-    )
-    .unwrap();
-    assert_eq!(attempt_recovery_target(&attempt, family), Some(RECORD_ID));
-    fs::remove_file(receipt_path).unwrap();
+    if !with_foreign_receipt {
+        let folder_path = &workbench.folder.0;
+        let absent = |id: &str| checkpoint_absent(folder_path, id);
+        let expired = 3600;
+        let mut legacy = serde_json::to_value(&attempt).unwrap();
+        legacy.as_object_mut().unwrap().remove("checkpoint_written");
+        let mut legacy: UpdateAttempt = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.checkpoint_written, None);
+        assert!(
+            serde_json::to_value(&legacy)
+                .unwrap()
+                .get("checkpoint_written")
+                .is_none()
+        );
+        assert_eq!(attempt_recovery_target(&legacy, family), Some(RECORD_ID));
+        assert!(!expired_attempt_can_retire(
+            &legacy, family, expired, absent
+        ));
+        assert!(!expired_attempt_can_retire(
+            &attempt, family, expired, absent
+        ));
+        let missing_lease = Disk::claim(folder_path, "734").unwrap().unwrap();
+        legacy.window = "734".into();
+        assert!(!expired_attempt_can_retire(
+            &legacy, family, expired, absent
+        ));
+        drop(missing_lease);
+        assert!(!expired_attempt_can_retire(
+            &legacy,
+            family,
+            expired - 1,
+            absent
+        ));
+        assert!(!expired_attempt_can_retire(
+            &legacy,
+            "Texzi.Other_family",
+            expired,
+            absent
+        ));
+        assert!(expired_attempt_can_retire(&legacy, family, expired, absent));
+        fs::write(folder_path.join("734.json"), b"corrupt recovery fixture").unwrap();
+        assert!(!expired_attempt_can_retire(
+            &legacy, family, expired, absent
+        ));
+        fs::remove_file(folder_path.join("734.json")).unwrap();
+        legacy.checkpoint_written = Some(true);
+        assert!(expired_attempt_can_retire(&legacy, family, expired, absent));
+        fs::remove_file(folder_path.join("734.lock")).unwrap();
+        let receipt_path = stage.join(crate::update_deploy::RECEIPT);
+        let receipt = |installed, error| {
+            serde_json::json!({
+                "version": attempt.version, "family": family,
+                "installed": installed, "uncertain": false, "error": error, "helper": attempt.helper,
+            })
+        };
+        fs::write(&receipt_path, receipt(true, None::<&str>).to_string()).unwrap();
+        assert_eq!(
+            attempt_recovery_target(&attempt, family),
+            None,
+            "an installed receipt cannot be consumed from the unversioned test image"
+        );
+        fs::write(
+            &receipt_path,
+            receipt(false, Some("deployment rejected")).to_string(),
+        )
+        .unwrap();
+        assert_eq!(attempt_recovery_target(&attempt, family), Some(RECORD_ID));
+        fs::remove_file(receipt_path).unwrap();
+    }
 
     let fixture_settings = workbench.folder.0.join("update-settings.json");
     let written_settings = fixture_settings.clone();
@@ -625,15 +655,17 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
     let target = workbench.in_shell(move |_| {
         let settings = Settings::update_fixture(read_settings);
         let attempt = settings.update_preferences().awaiting_result.unwrap();
-        assert!(!complete_interrupted_recovery(&settings, family, None));
-        assert!(!complete_interrupted_recovery(
-            &settings,
-            "Texzi.Other_family",
-            Some(&RecoveryTarget::for_attempt(&attempt))
-        ));
+        assert!(complete_interrupted_recovery(&settings, family, None).is_none());
+        assert!(
+            complete_interrupted_recovery(
+                &settings,
+                "Texzi.Other_family",
+                Some(&RecoveryTarget::for_attempt(&attempt))
+            )
+            .is_none()
+        );
         attempt_recovery_target(&attempt, family).map(str::to_owned)
     });
-    assert_eq!(target.as_deref(), Some(RECORD_ID));
     let (held, claimed) = select_application_startup(
         &workbench.folder.0,
         &StartupMode::RestoreAll,
@@ -682,7 +714,10 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         target.as_deref(),
     )
     .unwrap();
-    assert!(claimed);
+    assert!(
+        claimed && startup.record.is_some() && startup.disk.path.ends_with("730.json"),
+        "dead worker's checkpoint was skipped with ordinary recovery disabled (target={target:?})"
+    );
     let mut reopened = Workbench::with_drafts(false);
     let settings_path = fixture_settings.clone();
     let staged_files = stage.clone();
@@ -706,19 +741,11 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         let mut wrong_attempt = attempt.clone();
         wrong_attempt.staging_directory.push('9');
         let wrong_stage = RecoveryTarget::for_attempt(&wrong_attempt);
-        assert!(!complete_interrupted_recovery(
-            &settings,
-            family,
-            Some(&wrong_stage)
-        ));
+        assert!(complete_interrupted_recovery(&settings, family, Some(&wrong_stage)).is_none());
         let settings_lock = settings_path.with_file_name("settings.lock");
         fs::remove_file(&settings_lock).unwrap();
         fs::create_dir(&settings_lock).unwrap();
-        assert!(!complete_interrupted_recovery(
-            &settings,
-            family,
-            Some(&selected)
-        ));
+        assert!(complete_interrupted_recovery(&settings, family, Some(&selected)).is_none());
         assert!(
             Settings::update_fixture(settings_path.clone())
                 .update_preferences()
@@ -727,22 +754,22 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
         );
         assert!(staged_files.is_dir());
         fs::remove_dir(settings_lock).unwrap();
-        assert!(complete_interrupted_recovery(
-            &settings,
-            family,
-            Some(&selected)
-        ));
+        let expected = if with_foreign_receipt {
+            InterruptedRecovery::OtherHelperReceipt
+        } else {
+            InterruptedRecovery::MissingReceipt
+        };
+        assert_eq!(
+            complete_interrupted_recovery(&settings, family, Some(&selected)),
+            Some(expected)
+        );
         let reread = Settings::update_fixture(settings_path);
         assert!(reread.update_preferences().awaiting_result.is_none());
         assert_eq!(
             reread.effective(settings::RESTORE, None).0.as_bool(),
             Some(false)
         );
-        assert!(!complete_interrupted_recovery(
-            &reread,
-            family,
-            Some(&selected)
-        ));
+        assert!(complete_interrupted_recovery(&reread, family, Some(&selected)).is_none());
         (tabs(shell), active)
     });
     assert_eq!(loaded, expected);
@@ -754,24 +781,44 @@ fn interrupted_update_reopens_the_durable_workspace_without_a_receipt() {
     ] {
         assert_eq!(fs::read(folder.0.join(name)).unwrap(), original.as_bytes());
     }
-    let deadline = Instant::now() + Duration::from_secs(12);
-    while stage.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "only the claimed dead helper stage should be retired"
+    if let Some((foreign_helper, receipt_path, receipt_bytes)) = foreign {
+        let payload = stage.join("texzi-update.msix");
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
+        assert_eq!(fs::read(&own_helper).unwrap(), b"helper artifact fixture");
+        assert_eq!(
+            fs::read(&foreign_helper).unwrap(),
+            b"foreign helper fixture"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(fs::read(&payload).unwrap(), b"staged artifact fixture");
+        eprintln!(
+            "Windows worker exited; checkpoint 730 restored two drafts while both helper files, the foreign receipt and package remained"
+        );
+        for file in [own_helper, foreign_helper, receipt_path, payload] {
+            fs::remove_file(file).unwrap();
+        }
+        fs::remove_dir(stage).unwrap();
+    } else {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while stage.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "only the claimed dead helper stage should be retired"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        eprintln!(
+            "Windows worker was observed alive, terminated, and absent; exact checkpoint 730 restored two drafts and its stage was retired once"
+        );
     }
-    eprintln!(
-        "Windows worker was observed alive, terminated, and absent; exact checkpoint 730 restored two drafts and its stage was retired once"
-    );
     fs::remove_file(fixture_settings).unwrap();
     fs::remove_file(folder.0.join("settings.lock")).unwrap();
 }
 
 #[test]
 fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
-    use super::super::updates::{RecoveryTarget, attempt_recovery_target, take_install_result};
+    use super::super::updates::{
+        RecoveryTarget, attempt_recovery_target, complete_interrupted_recovery, take_install_result,
+    };
     use crate::settings::{Settings, UpdateAttempt};
 
     let mut workbench = Workbench::new();
@@ -815,19 +862,45 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
         drop(late);
         fs::remove_file(late_lock).unwrap();
 
-        fs::write(
-            receipt_path,
-            serde_json::json!({
-                "version": exact.version, "family": family, "installed": false,
-                "uncertain": false, "error": "Known deployment failure", "helper": exact.helper,
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(
-            crate::update_deploy::read_result(&exact.staging_directory, exact.version, family)
-                .is_some()
+        let write_result = |helper: &str| {
+            fs::write(
+                &receipt_path,
+                serde_json::json!({
+                    "version": exact.version, "family": family, "installed": false,
+                    "uncertain": false, "error": "Known deployment failure", "helper": helper,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        };
+        // The worker identity is unknown here. A valid-looking receipt from
+        // another helper does not confer ownership of the saved window.
+        write_result(&format!("texzi-update-{pid}-1.exe"));
+        assert_eq!(
+            attempt_recovery_target(&exact, family),
+            None,
+            "a different helper serial nominated the saved window"
         );
+        let selected = RecoveryTarget::for_attempt(&exact);
+        assert!(complete_interrupted_recovery(&settings, family, Some(&selected)).is_none());
+        assert!(!take_install_result(
+            &settings,
+            &exact,
+            Some(&selected),
+            |id| checkpoint_absent(&folder, id),
+        ));
+        assert!(settings.update_preferences().awaiting_result.as_ref() == Some(&exact));
+        assert!(receipt_path.is_file());
+        write_result(&exact.helper);
+        assert!(matches!(
+            crate::update_deploy::read_result(
+                &exact.staging_directory,
+                exact.version,
+                family,
+                &exact.helper,
+            ),
+            crate::update_deploy::ReceiptRead::Matched(_)
+        ));
         let absent = |id: &str| checkpoint_absent(&folder, id);
         let taken_late = take_install_result(&settings, &exact, None, absent);
         settings
@@ -913,6 +986,10 @@ fn update_receipt_waits_for_the_same_stage_and_claimed_window() {
 
         let mut legacy = attempt(3);
         legacy.checkpoint_written = None;
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(serialized["helper"].as_str(), Some(legacy.helper.as_str()));
+        assert!(serialized.get("checkpoint_written").is_none());
+        assert!(serde_json::from_value::<UpdateAttempt>(serialized).unwrap() == legacy);
         let persisted = legacy.clone();
         settings
             .write_update_preferences(|state| state.awaiting_result = Some(persisted))
