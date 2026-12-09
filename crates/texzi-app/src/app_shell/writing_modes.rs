@@ -450,6 +450,9 @@ pub(super) fn editor_layer(
         .absolute()
         .inset(px(0.0))
         .follow(Some(follow))
+        // Solid accessibility fills belong behind the editor, so glyphs,
+        // selection highlights and composition text keep their full contrast.
+        .z_index(|| if spotlight_glass() { 0 } else { -1 })
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
         .accessible(false)
@@ -468,7 +471,6 @@ pub(super) fn editor_layer(
                 let top = move || data().0;
                 let bottom = move || data().1;
                 let after = move || data().2 - bottom();
-                let material = || tokens().number("shell-wash") != Some(0.0);
                 view()
                     .absolute()
                     .top_0()
@@ -476,17 +478,18 @@ pub(super) fn editor_layer(
                     .left(move || px(insets().0))
                     .right(move || px(insets().1))
                     .pointer_events(PointerEvents::None)
+                    .child(when(move || top() > 0.0, move || veil(|| 0.0, top, false)))
                     .child(when(
-                        move || material() && top() > 0.0,
-                        move || veil(|| 0.0, top, false),
-                    ))
-                    .child(when(
-                        move || material() && after() > 0.0,
+                        move || after() > 0.0,
                         move || veil(bottom, after, true),
                     ))
-                    .child(spotlight_accent(top, bottom, material))
+                    .child(spotlight_accent(top, bottom))
             },
         ))
+}
+
+fn spotlight_glass() -> bool {
+    tokens().number("shell-wash") != Some(0.0)
 }
 
 type ParagraphBand = (f32, f32, f32);
@@ -521,7 +524,6 @@ fn keep_composing_band(
 fn spotlight_accent(
     top: impl Fn() -> f32 + Copy + 'static,
     bottom: impl Fn() -> f32 + Copy + 'static,
-    material: impl Fn() -> bool + Copy + 'static,
 ) -> View {
     let height = move || bottom() - top();
     let inset = move || (height() / 4.0).min(6.0);
@@ -533,7 +535,7 @@ fn spotlight_accent(
         .right(px(0.0))
         .h(move || px(height()))
         .pointer_events(PointerEvents::None)
-        .style_when(material, |style| {
+        .style_when(spotlight_glass, |style| {
             style
                 .bg_linear(deg(90.0))
                 .gradient_from(|| color("iris").opacity(0.065))
@@ -550,7 +552,7 @@ fn spotlight_accent(
                 .w(px(2.5))
                 .rounded_full()
                 .bg(|| color("iris"))
-                .style_when(material, |style| {
+                .style_when(spotlight_glass, |style| {
                     style
                         .bg_linear(deg(180.0))
                         .gradient_from(|| color("iris").opacity(0.35))
@@ -576,13 +578,29 @@ fn veil(
         .left(px(0.0))
         .right(px(0.0))
         .h(move || px(height()))
-        .backdrop_blur(px(1.05))
-        .backdrop_saturate(1.06)
-        .bg_linear(deg(if below_paragraph { 0.0 } else { 180.0 }))
-        .gradient_from(tint)
-        .gradient_via(tint)
-        .gradient_via_position(nsh_core::geometry::percentage(0.8))
-        .gradient_to(|| color("paper").opacity(0.02))
+        .style_when(spotlight_glass, move |style| {
+            style
+                .backdrop_blur(px(1.05))
+                .backdrop_saturate(1.06)
+                .bg_linear(deg(if below_paragraph { 0.0 } else { 180.0 }))
+                .gradient_from(tint)
+                .gradient_via(tint)
+                .gradient_via_position(nsh_core::geometry::percentage(0.8))
+                .gradient_to(|| color("paper").opacity(0.02))
+        })
+        .style_when(
+            || !spotlight_glass(),
+            |style| {
+                style.bg(|| {
+                    let paper = color("paper");
+                    if tokens().number("workbench-high-contrast") == Some(1.0) {
+                        return paper;
+                    }
+                    let tint = color("paper-subtle").opacity(0.72);
+                    AdaptiveColor::new(paper.light.blend(tint.light), paper.dark.blend(tint.dark))
+                })
+            },
+        )
         .pointer_events(PointerEvents::None)
 }
 
