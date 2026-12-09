@@ -15,6 +15,7 @@ use std::{
 
 const EDGE: f32 = 12.0;
 const CARET_CLEARANCE: f32 = 96.0;
+const BODY_PREVIEW_LINES: u32 = 3;
 const TRANSIENT_BACKLOG_LIMIT: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -428,8 +429,7 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
     let title_label = format!("{}：{}", severity.label(), notice.title);
     let dismiss_label = format!("关闭通知：{}", notice.title);
     let body = notice.body.clone();
-    let expanded_button = severity == Severity::Error
-        && (body.chars().take(51).count() > 50 || body.matches('\n').take(3).count() >= 3);
+    let needs_details = signal(false);
     let action = notice.action.as_ref().map(|action| {
         small_action()
             .accessibility_label(action.label.clone())
@@ -510,26 +510,53 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
                 .child(close),
         )
         .child((!body.is_empty()).then(|| {
-            text(body.clone())
+            let body_end = body.trim_end().encode_utf16().count();
+            let content = text(body.clone())
                 .accessible(true)
                 .label(body)
                 .text_color(local_glass_description("ink-1"))
-                .number_of_lines(move || if details.get().1 { 0_u32 } else { 3_u32 })
-                .text_overflow(EllipsizeMode::Tail)
-        }))
-        .child(expanded_button.then(|| {
-            small_action()
-                .child(text(move || {
+                .number_of_lines(move || {
                     if details.get().1 {
-                        "收起详情"
+                        0
                     } else {
-                        "展开详情"
+                        BODY_PREVIEW_LINES
                     }
-                }))
-                .on_press(move |_: &()| {
-                    expand.update_entry(id, |entry| entry.expanded = !entry.expanded)
                 })
+                .text_overflow(EllipsizeMode::Tail);
+            if severity == Severity::Error {
+                content.on_text_layout(move |geometry| {
+                    let lines = geometry.lines();
+                    // Use the body's own layout. While clamped, its last line
+                    // ends at the last source offset covered by the preview.
+                    let preview_lines = BODY_PREVIEW_LINES as usize;
+                    let overflow = lines
+                        .get(preview_lines - 1)
+                        .is_some_and(|line| (line.end as usize) < body_end);
+                    if needs_details.get_untracked() != overflow {
+                        needs_details.set(overflow);
+                    }
+                })
+            } else {
+                content
+            }
         }))
+        .child(when(
+            move || needs_details.get(),
+            move || {
+                let expand = expand.clone();
+                small_action()
+                    .child(text(move || {
+                        if details.get().1 {
+                            "收起详情"
+                        } else {
+                            "展开详情"
+                        }
+                    }))
+                    .on_press(move |_: &()| {
+                        expand.update_entry(id, |entry| entry.expanded = !entry.expanded)
+                    })
+            },
+        ))
         .child(action)
 }
 
@@ -1102,6 +1129,21 @@ mod tests {
         core.set_viewport(narrow);
         nodes.update(&mut core);
         assert!(nodes.button(EXPAND).is_some());
+
+        let fitting = "i".repeat(60);
+        inspect(&mut core, {
+            let shell = shell.clone();
+            let fitting = fitting.clone();
+            move || {
+                shell.notifications.change(Queue::clear);
+                shell
+                    .notifications
+                    .post("fits", Severity::Error, "Fitting error", fitting, None);
+            }
+        });
+        nodes.update(&mut core);
+        assert_eq!(engine.lines(&nodes.body(&fitting).1).len(), 1);
+        assert!(nodes.button(EXPAND).is_none());
 
         let long = (1..=18)
             .map(|line| format!("通知详情第 {line} 行"))
