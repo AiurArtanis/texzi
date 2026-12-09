@@ -266,6 +266,9 @@ impl Tracker {
         Decision::Fit(expected)
     }
 
+    #[cfg(test)]
+    fn fit_rejected(&mut self, _request: Location, _observed: Location) {}
+
     /// Completes a move after the HWND's native outer rectangle was read
     /// back at the exact rectangle submitted by this call.
     pub(super) fn confirm_fit(
@@ -534,10 +537,6 @@ mod tests {
         assert!(!tracker.confirm_fit(original, &displays[0], || Some(false)));
         assert!(tracker.confirm_fit(fitted, &displays[0], || panic!()));
         assert_eq!(
-            tracker.observe(original, &displays, false, |_| Some(false)),
-            Decision::Hold
-        );
-        assert_eq!(
             tracker.observe(fitted, &displays, false, |_| panic!()),
             Decision::Publish
         );
@@ -658,6 +657,125 @@ mod tests {
             Decision::Publish
         );
         assert_eq!(tracker.anchor.unwrap().1, user_moved);
+    }
+
+    #[test]
+    fn only_a_hard_failure_and_a_real_position_change_allow_one_retry() {
+        let before = displays();
+        let after = [before[0].clone(), before[2].clone()];
+        let mut tracker = Tracker::default();
+        let original = at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0));
+        let interim = at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0));
+        let next = at(SURVIVOR, rect(-776.0, 24.0, 720.0, 560.0));
+        let later = at(SURVIVOR, rect(-772.0, 24.0, 720.0, 560.0));
+        let requested = at(PRIMARY, rect(0.0, 0.0, 800.0, 600.0));
+        let safe_landing = at(PRIMARY, rect(10.0, 10.0, 750.0, 570.0));
+
+        assert_eq!(
+            tracker.observe(original, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Fit(requested)
+        );
+        assert_eq!(
+            tracker.observe(next, &after, false, |_| panic!()),
+            Decision::Hold
+        );
+        tracker.fit_rejected(requested, next);
+        assert_eq!(
+            tracker.observe(next, &after, false, |_| panic!()),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(later, &after, false, |_| panic!()),
+            Decision::Fit(requested)
+        );
+        tracker.fit_rejected(requested, later);
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Hold
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert_eq!(
+            tracker.observe(safe_landing, &after, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, safe_landing);
+    }
+
+    #[test]
+    fn a_real_drag_with_reachable_controls_can_end_a_rejected_fit() {
+        let before = displays();
+        let after = [before[0].clone(), before[2].clone()];
+        let mut tracker = Tracker::default();
+        let original = at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0));
+        let interim = at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0));
+        let requested = at(PRIMARY, rect(0.0, 0.0, 800.0, 600.0));
+        let dragged = at(PRIMARY, rect(-20.0, 24.0, 600.0, 420.0));
+
+        assert_eq!(
+            tracker.observe(original, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Fit(requested)
+        );
+        tracker.fit_rejected(requested, interim);
+        assert_eq!(
+            tracker.observe(dragged, &after, true, |_| Some(false)),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(dragged, &after, true, |_| Some(true)),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, dragged);
+        assert_eq!(tracker.pending, None);
+    }
+
+    #[test]
+    fn a_confirmed_move_can_repair_one_later_unreachable_native_position() {
+        let before = displays();
+        let after = [before[0].clone(), before[2].clone()];
+        let mut tracker = Tracker::default();
+        let original = at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0));
+        let interim = at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0));
+        let requested = at(PRIMARY, rect(0.0, 0.0, 800.0, 600.0));
+        let inaccessible = at(PRIMARY, rect(0.0, -55.0, 800.0, 600.0));
+
+        assert_eq!(
+            tracker.observe(original, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Fit(requested)
+        );
+        assert!(tracker.confirm_fit(requested, &after[0], || panic!()));
+        assert_eq!(
+            tracker.observe(requested, &after, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(inaccessible, &after, false, |_| Some(false)),
+            Decision::Fit(requested)
+        );
+        assert_eq!(
+            tracker.observe(inaccessible, &after, false, |_| Some(false)),
+            Decision::Hold
+        );
+        assert!(tracker.confirm_fit(requested, &after[0], || panic!()));
+        assert_eq!(
+            tracker.observe(inaccessible, &after, false, |_| Some(false)),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(requested, &after, false, |_| panic!()),
+            Decision::Publish
+        );
     }
 
     #[test]
