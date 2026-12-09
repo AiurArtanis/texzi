@@ -166,13 +166,21 @@ impl NodeView for ImageNodeView {
             .flatten()
             .map(|w| w as f32);
         let loaded = signal(false);
-        let shares_paragraph_card = cx.pos().is_some_and(|position| {
-            let state = cx.session.state();
-            state.doc().resolve(position).is_ok_and(|resolved| {
-                resolved.index(resolved.depth) == 0
-                    && RichEditorClasses::is_image_paragraph(resolved.parent())
+        let (shares_paragraph_card, standalone) = cx
+            .pos()
+            .and_then(|position| {
+                let state = cx.session.state();
+                let resolved = state.doc().resolve(position).ok()?;
+                if resolved.index(resolved.depth) != 0 {
+                    return None;
+                }
+                let parent = resolved.parent();
+                Some((
+                    RichEditorClasses::is_image_paragraph(parent),
+                    RichEditorClasses::is_standalone_image_paragraph(parent),
+                ))
             })
-        });
+            .unwrap_or_default();
         let preview = signal(None::<f32>);
         let column = cx.inline_image_column_width();
         let thumbnail_only = move || {
@@ -209,7 +217,11 @@ impl NodeView for ImageNodeView {
                 column.map_or(px(desired), |limit| px(desired).min(limit.get()))
             })
             .max_w(relative(1.0))
-            .mb(px(if shares_paragraph_card { 0.0 } else { 16.0 }))
+            .mb(px(if shares_paragraph_card || standalone {
+                0.0
+            } else {
+                16.0
+            }))
             .p(px(1.0))
             .gap(px(2.0))
             .rounded(px(9.0))

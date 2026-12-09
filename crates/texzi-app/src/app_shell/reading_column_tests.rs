@@ -6,6 +6,8 @@ use nsh_core::{
 };
 use std::{collections::HashMap, time::Instant};
 
+mod image_rhythm;
+
 thread_local! {
     static START_RICH: Cell<bool> = const { Cell::new(true) };
     static MOUNTED: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };

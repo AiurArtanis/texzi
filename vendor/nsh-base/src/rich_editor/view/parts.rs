@@ -246,6 +246,15 @@ pub(crate) enum Part {
 }
 
 impl RichEditorClasses {
+    /// A paragraph whose only inline node is an image.
+    pub fn is_standalone_image_paragraph(node: &Node) -> bool {
+        node.ty().name() == "paragraph"
+            && node.child_count() == 1
+            && node
+                .first_child()
+                .is_some_and(|child| child.ty().name() == "image")
+    }
+
     /// Whether the paragraph has a leading image followed by inline content.
     pub fn is_image_paragraph(node: &Node) -> bool {
         node.ty().name() == "paragraph"

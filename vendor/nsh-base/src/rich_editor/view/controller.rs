@@ -3603,23 +3603,20 @@ fn walk(
         let (child, pos) = (child, *pos);
         let kind = child.ty().name();
         let paragraph = kind == "paragraph";
+        let image_paragraph = super::parts::RichEditorClasses::is_standalone_image_paragraph(child);
         let heading_level = (kind == "heading")
             .then(|| child.attrs().get("level").and_then(Value::as_u64))
             .flatten();
         let last = index + 1 == children.len();
         let context = super::parts::BlockContext {
-            image_paragraph: paragraph
-                && child.child_count() == 1
-                && child
-                    .first_child()
-                    .is_some_and(|n| n.ty().name() == "image"),
+            image_paragraph,
             nested_list: in_list_item && matches!(kind, "bulletList" | "orderedList" | "taskList"),
             list_paragraph: in_list_item && paragraph,
             subsequent_list_paragraph: in_list_item && paragraph && previous_was_paragraph,
             last_list_item: last && matches!(kind, "listItem" | "taskItem"),
             heading_two_after_one: heading_level == Some(2) && previous_was_h1,
             first_document_block: id == DOC && index == 0,
-            last_document_paragraph: id == DOC && last && paragraph,
+            last_document_paragraph: id == DOC && last && paragraph && !image_paragraph,
         };
         previous_was_h1 = heading_level == Some(1);
         previous_was_paragraph = paragraph;
