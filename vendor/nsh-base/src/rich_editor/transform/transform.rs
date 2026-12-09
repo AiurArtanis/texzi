@@ -245,7 +245,17 @@ impl Transform {
     /// Joins the blocks around `pos`, and `depth - 1` levels of their last
     /// and first descendants.
     pub fn join(&mut self, pos: usize, depth: usize) -> Result<&mut Self, StepError> {
-        self.atomic(|tr| structure::join(tr, pos, depth))
+        self.atomic(|tr| structure::join(tr, pos, depth, false))
+    }
+
+    /// Joins identical paragraph types without promoting existing text LFs
+    /// to hard-break nodes.
+    pub(crate) fn join_preserving_soft_breaks(
+        &mut self,
+        pos: usize,
+        depth: usize,
+    ) -> Result<&mut Self, StepError> {
+        self.atomic(|tr| structure::join(tr, pos, depth, true))
     }
 
     /// Wraps `range` in `wrappers`, outermost first (see

@@ -1011,8 +1011,12 @@ pub(super) fn transaction_edits(
 
 #[cfg(test)]
 mod tests {
-    use super::Projection;
+    use super::{Projection, ReplaceStep};
     use crate::rich_projection::manager;
+    use nsh_base::rich_editor::{
+        extensions::list_keymap::{ListKeymapOptions, list_keymap},
+        state::{EditorState, EditorStateConfig, TextSelection},
+    };
 
     #[test]
     fn mixed_list_families_keep_opening_indent_and_literal_checkboxes() {
@@ -1104,6 +1108,79 @@ mod tests {
     fn mounted_delete_hoists_then_joins_without_rewriting_list_source() {
         let cases: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("list_items/hoist_delete_cases.json")).unwrap();
+        for case in &cases {
+            if case["originalDisk"].is_string() {
+                crate::quiet_input_tests::run_case(case, "mixed");
+            } else {
+                for eol in ["\n", "\r\n"] {
+                    crate::quiet_input_tests::run_case(case, eol);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn list_delete_keeps_soft_breaks_as_text_in_the_key_transaction() {
+        let manager = manager();
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/primary_lazy_delete_cases.json"))
+                .unwrap();
+        let (_, delete) = list_keymap(&ListKeymapOptions::default())
+            .into_iter()
+            .find(|(key, _)| key == "Delete")
+            .unwrap();
+        for case in cases.iter().filter(|case| case["requiresEdit"] == true) {
+            let (left, right) = case["source"].as_str().unwrap().split_once('|').unwrap();
+            let input = Projection::parse(manager.schema(), format!("{left}{right}")).unwrap();
+            let final_source = case["final"]
+                .as_str()
+                .or_else(|| case["finalDisk"].as_str())
+                .unwrap()
+                .trim_start_matches('\u{feff}')
+                .replace("\r\n", "\n");
+            let expected = Projection::parse(manager.schema(), final_source).unwrap();
+            let from = input.rich_position(left.len()).unwrap();
+            let selection = TextSelection::create(&input.doc, from, None);
+            let state = EditorState::create(
+                EditorStateConfig::new(manager.schema().clone())
+                    .doc(input.doc)
+                    .selection(selection),
+            )
+            .unwrap();
+            let mut captured = None;
+            assert!(delete(&state, Some(&mut |tr| captured = Some(tr))));
+            let joined = captured.unwrap();
+            let [step] = joined.steps.as_slice() else {
+                panic!(
+                    "list Delete must only emit a structural join: {}",
+                    case["id"]
+                );
+            };
+            let join = step.as_any().downcast_ref::<ReplaceStep>().unwrap();
+            assert!(join.structure && join.slice.content.size() == 0);
+            assert_eq!((join.from, join.to), (from, from + 4));
+            assert_eq!(joined.selection().from(), from);
+            assert_eq!(joined.doc(), &expected.doc, "{}", case["id"]);
+
+            if case["id"] == "V060-list-join-lazy-line" {
+                let mut legacy = state.tr();
+                legacy.join(from + 2, 2).unwrap();
+                let [_, step] = legacy.steps.as_slice() else {
+                    panic!("generic join must still convert the inline LF");
+                };
+                let conversion = step.as_any().downcast_ref::<ReplaceStep>().unwrap();
+                assert_eq!((conversion.from, conversion.to), (17, 18));
+                assert_eq!(conversion.slice.content.child(0).ty().name(), "hardBreak");
+                assert_ne!(legacy.doc(), joined.doc());
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_list_delete_preserves_the_right_paragraph_soft_breaks() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/primary_lazy_delete_cases.json"))
+                .unwrap();
         for case in &cases {
             if case["originalDisk"].is_string() {
                 crate::quiet_input_tests::run_case(case, "mixed");

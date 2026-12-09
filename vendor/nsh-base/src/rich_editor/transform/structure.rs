@@ -554,7 +554,12 @@ pub fn join_point(doc: &Node, pos: usize, dir: i32) -> Option<usize> {
     }
 }
 
-pub(crate) fn join(tr: &mut Transform, pos: usize, depth: usize) -> Result<(), StepError> {
+pub(crate) fn join(
+    tr: &mut Transform,
+    pos: usize,
+    depth: usize,
+    preserve_soft_breaks: bool,
+) -> Result<(), StepError> {
     let before = resolve(
         &tr.doc,
         pos.checked_sub(depth)
@@ -586,7 +591,7 @@ pub(crate) fn join(tr: &mut Transform, pos: usize, depth: usize) -> Result<(), S
     let start = mapping.map(pos - depth, 1);
     let end = mapping.map(pos + depth, -1);
     tr.step(Box::new(ReplaceStep::new(start, end, Slice::empty(), true)))?;
-    if convert == Some(true) {
+    if convert == Some(true) && !preserve_soft_breaks {
         let full = resolve(&tr.doc, start)?;
         let node = full.parent().clone();
         let steps = tr.steps.len();

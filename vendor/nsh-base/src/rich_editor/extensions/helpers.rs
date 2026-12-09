@@ -212,7 +212,11 @@ pub(crate) fn delete_current_node(state: &EditorState, dispatch: Dispatch<'_>) -
 /// Joins the node at the selection's start with the one after it, two
 /// levels deep (the next list item into this one; Tiptap's
 /// `joinItemForward`).
-pub(crate) fn join_item_forward(state: &EditorState, dispatch: Dispatch<'_>) -> bool {
+pub(crate) fn join_item_forward(
+    state: &EditorState,
+    dispatch: Dispatch<'_>,
+    item: &NodeType,
+) -> bool {
     let Some(point) = join_point(state.doc(), state.selection().from(), 1) else {
         return false;
     };
@@ -226,7 +230,29 @@ pub(crate) fn join_item_forward(state: &EditorState, dispatch: Dispatch<'_>) -> 
         return false;
     }
     let mut tr = state.tr();
-    if tr.join(point, 2).is_err() {
+    let joined = if at.depth == 1
+        && at.parent().ty().is_in_group("list")
+        && before.ty() == item
+        && after.ty() == item
+        && before.child_count() == 1
+        && point.checked_sub(2) == Some(state.selection().from())
+        && let (Some(left), Some(right)) = (before.first_child(), after.first_child())
+        && left.ty().name() == "paragraph"
+        && left.content().size() > 0
+        && left.same_markup(right)
+        && right
+            .content()
+            .iter()
+            .any(|node| node.text().is_some_and(|text| text.contains('\n')))
+    {
+        // Preserve the author's paragraph continuation as text. The regular
+        // join converts it to a hard break that Markdown would have to spell
+        // differently on disk.
+        tr.join_preserving_soft_breaks(point, 2)
+    } else {
+        tr.join(point, 2)
+    };
+    if joined.is_err() {
         return false;
     }
     if let Some(dispatch) = dispatch {
