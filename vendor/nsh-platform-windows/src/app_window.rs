@@ -36,6 +36,8 @@
 //!   (`WindowEvent::TitleBar`): reported as soon as the window is made, so
 //!   the app's first frame reserves it, and again whenever it changes.
 
+#[cfg(test)]
+mod native_topology_tests;
 mod work_area;
 
 use std::{

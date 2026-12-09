@@ -85,6 +85,10 @@ fn text(units: &[u16]) -> String {
 impl Screens {
     /// The monitors there are now.
     pub(crate) fn read() -> Screens {
+        #[cfg(test)]
+        if let Some(screens) = super::TEST_SCREEN_READ.with(|value| value.borrow().clone()) {
+            return screens;
+        }
         unsafe extern "system" fn collect(
             monitor: HMONITOR,
             _: HDC,

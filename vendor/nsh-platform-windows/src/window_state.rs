@@ -30,6 +30,46 @@ thread_local! {
     static SCREENS: RefCell<Option<Screens>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCREEN_READ: RefCell<Option<Screens>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestScreenRead {
+    saved_cache: Option<Screens>,
+    // The read override and production cache belong to this test's UI thread.
+    _thread_only: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl TestScreenRead {
+    pub(crate) fn install(first: Screens) -> Self {
+        TEST_SCREEN_READ.with(|screens| {
+            let mut screens = screens.borrow_mut();
+            assert!(screens.is_none(), "a screen override is already installed");
+            *screens = Some(first);
+        });
+        Self {
+            saved_cache: SCREENS.with(|screens| screens.take()),
+            _thread_only: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn set_next(&self, next: Screens) {
+        // Leave SCREENS intact until production refreshes after the broadcast.
+        TEST_SCREEN_READ.with(|screens| screens.replace(Some(next)));
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestScreenRead {
+    fn drop(&mut self) {
+        TEST_SCREEN_READ.with(|screens| screens.take());
+        SCREENS.with(|screens| screens.replace(self.saved_cache.take()));
+    }
+}
+
 /// Runs `f` with the monitors.
 fn with_screens<R>(f: impl FnOnce(&Screens) -> R) -> R {
     SCREENS.with(|s| {
