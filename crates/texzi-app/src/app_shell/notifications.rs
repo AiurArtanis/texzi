@@ -370,7 +370,8 @@ impl Center {
     }
 
     fn is_visible(&self, id: u64) -> bool {
-        self.display.with_untracked(|state| state.visible.contains(&id))
+        self.display
+            .with_untracked(|state| state.visible.contains(&id))
     }
 
     fn notice(&self, id: u64) -> Option<Rc<Notice>> {
@@ -452,7 +453,11 @@ fn avoidance(shell: &Shell, width: f32) -> Avoidance {
                 page_origin + point(px(left), px(0.0)),
                 size(px(right - left), px(height)),
             );
-            Some((caret.page_bounds.intersect(&viewport), caret.bounds.top().0, height))
+            Some((
+                caret.page_bounds.intersect(&viewport),
+                caret.bounds.top().0,
+                height,
+            ))
         })
     };
     match bounds {
@@ -538,7 +543,9 @@ fn card(
     focus.on_focus_in(move || focus_in.update_entry(id, |entry| entry.focused = true));
     focus.on_focus_out(move || focus_out.update_entry(id, |entry| entry.focused = false));
     cleanup(move || {
-        update_geometry(geometry, |frames| frames.cards.retain(|(key, _)| *key != id));
+        update_geometry(geometry, |frames| {
+            frames.cards.retain(|(key, _)| *key != id)
+        });
     });
 
     let severity = notice.severity;
@@ -749,7 +756,13 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
     let rows = computed(move || display.with(|state| state.layout.clone()));
     let row_center = center.clone();
     let overflow = computed(move || {
-        display.with(|state| if state.layout.is_empty() { 0 } else { state.overflow })
+        display.with(|state| {
+            if state.layout.is_empty() {
+                0
+            } else {
+                state.overflow
+            }
+        })
     });
     let collapsed = computed(move || display.with(|state| state.collapsed));
     view()
@@ -800,9 +813,9 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
                         |id| *id,
                         move |id, _| {
                             let current = id.get_untracked();
-                            row_center.notice(current).map(|notice| {
-                                card(row_center.clone(), current, notice, geometry)
-                            })
+                            row_center
+                                .notice(current)
+                                .map(|notice| card(row_center.clone(), current, notice, geometry))
                         },
                     )))
             },
@@ -1130,7 +1143,9 @@ mod tests {
         let shell = Shell::new();
         let body = "A notification collision is measured here.\n".repeat(32);
         let left = shell.add_with_mode(NativeView::fixture(&body), None, Some(false));
-        shell.mount_split(&left, false).expect("split source editor");
+        shell
+            .mount_split(&left, false)
+            .expect("split source editor");
         MOUNTED.with(|fixture| fixture.replace(Some(shell.clone())));
         super::super::render_shell(shell)
     }
@@ -1139,7 +1154,9 @@ mod tests {
     fn WideTableNotificationWorkbench() -> impl IntoElement {
         let shell = Shell::new();
         let introduction = "A paragraph before the table.\n\n".repeat(8);
-        let headers = (1..=11).map(|n| format!("QA-COLUMN-{n:02}")).collect::<Vec<_>>();
+        let headers = (1..=11)
+            .map(|n| format!("QA-COLUMN-{n:02}"))
+            .collect::<Vec<_>>();
         let body = format!(
             "{introduction}| {} |\n| {} |\n| {} |\n\nFollowing paragraph.\n",
             headers.join(" | "),
@@ -1342,7 +1359,9 @@ mod tests {
             }
         });
         settle(&mut core, &mut mounted);
-        let expand = mounted.button_text("展开详情").expect("long error can expand");
+        let expand = mounted
+            .button_text("展开详情")
+            .expect("long error can expand");
         assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
         settle(&mut core, &mut mounted);
         assert!(mounted.button_text("收起详情").is_some());
@@ -1358,7 +1377,9 @@ mod tests {
                     .find(|&i| is_table(doc.child(i)))
                     .expect("wide table follows the introduction");
                 let table = (0..block).map(|i| doc.child(i).node_size()).sum();
-                let table_clip = session.table_viewport(table).expect("measured table viewport");
+                let table_clip = session
+                    .table_viewport(table)
+                    .expect("measured table viewport");
                 let (target, local) = (0..11)
                     .filter_map(|column| {
                         let target = cell_position(doc, block, 0, column)? + 1;
@@ -1377,7 +1398,9 @@ mod tests {
             }
         });
         assert!(scroll_to > px(0.0));
-        let scroll = mounted.rich_table_scroll.expect("left rich table scroll view");
+        let scroll = mounted
+            .rich_table_scroll
+            .expect("left rich table scroll view");
         let report_scroll = |core: &mut Core<DWriteTextEngine>, x| {
             let offset = point(x, px(0.0));
             core.set_scroll_offset(scroll, offset, u32::MAX);
@@ -1418,7 +1441,10 @@ mod tests {
                 assert!(local.left() > table_clip.right());
                 assert!(page.left() > card.left() && page.left() < card.right());
                 assert!(page.bottom().min(card.bottom()) - page.top().max(card.top()) >= px(8.0));
-                assert!(api.paragraph_viewport().unwrap().2 - api.viewport_caret_top().unwrap() >= 120.0);
+                assert!(
+                    api.paragraph_viewport().unwrap().2 - api.viewport_caret_top().unwrap()
+                        >= 120.0
+                );
                 shell.notifications.display.get()
             }
         });
@@ -1469,7 +1495,9 @@ mod tests {
             }
         });
         settle(&mut core, &mut mounted);
-        let expand = mounted.button_text("展开详情").expect("long error can expand");
+        let expand = mounted
+            .button_text("展开详情")
+            .expect("long error can expand");
         assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
         settle(&mut core, &mut mounted);
         assert!(mounted.button_text("收起详情").is_some());
@@ -1498,8 +1526,8 @@ mod tests {
                     .find(|&position| {
                         let line = box_at(position);
                         let y = line.origin.y.0;
-                        let intersection = (y + line.size.height.0).min(card_bottom)
-                            - y.max(card_top);
+                        let intersection =
+                            (y + line.size.height.0).min(card_bottom) - y.max(card_top);
                         viewport_bottom - y >= 120.0
                             && intersection >= 8.0
                             && line.origin.x.0 > card_left
@@ -1525,7 +1553,9 @@ mod tests {
                 }
             });
             settle(&mut core, &mut mounted);
-            let focus = mounted.focus.expect("the actual source editor requests focus");
+            let focus = mounted
+                .focus
+                .expect("the actual source editor requests focus");
             assert!(core.component_event(focus, EventKind::Focus, &EventPayload::None));
             settle(&mut core, &mut mounted);
             let (x, y, row_height, from_bottom) = inspect(&mut core, move || {
