@@ -190,11 +190,16 @@ impl Controller {
     }
 
     fn cancel(&self) {
+        let next = match self.state.get_untracked() {
+            State::Checking => State::Idle,
+            State::Downloading { offer, .. } => State::Available(offer),
+            _ => return,
+        };
         self.next_request();
         if let Some(cancel) = self.cancel_download.borrow_mut().take() {
             cancel.store(true, Ordering::Release);
         }
-        self.state.set(State::Idle);
+        self.state.set(next);
     }
 
     fn dismiss(self: &Rc<Self>, shell: &Rc<Shell>, version: &semver::Version, skip: bool) {

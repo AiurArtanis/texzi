@@ -89,6 +89,10 @@ pub fn definition(id: &str) -> &'static Value {
                     "name": "启动时检查更新",
                     "description": "发现新版本时提醒，下载由你发起。",
                     "type": "boolean",
+                    "options": [
+                        {"label": "on", "value": true},
+                        {"label": "off", "value": false}
+                    ],
                     "default": true,
                     "apply": "下次启动",
                     "scope": ["user"]
