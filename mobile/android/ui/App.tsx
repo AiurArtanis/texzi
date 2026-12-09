@@ -3,7 +3,7 @@ import { Window } from "nsh/desktop";
 import { createRichEditor, Editor, type EditorRef, RichEditor, StarterKit, command, undo, redo } from "nsh/base";
 import { patchedSource } from "./preserve";
 
-type FileState = { text: string; name: string; writable: boolean; message: string };
+type FileState = { document: string; text: string; name: string; writable: boolean; message: string };
 type PendingWrite = { key: string; name: string; originalDone: boolean; draftDone: boolean };
 const richSession = (content: string) => createRichEditor({ extensions: [StarterKit], content, format: "markdown" });
 
@@ -15,13 +15,16 @@ function App() {
   const incomplete = signal(false);
   const imeShown = signal(false);
   let baseSource = "", baseMarkdown = "", savedSource = "";
+  let documentId: string | null = null, editRevision = 0;
   const active = signal(richSession(""));
   const documentGeneration = signal(0);
   const surface = () => rich() ? documentGeneration() : -documentGeneration();
   let plain: { editor: EditorRef; surface: number } | undefined;
   let detach: (() => void) | undefined;
-  host.on("writeLost", () => writable.set(false));
-  host.on("writeIncomplete", () => { incomplete.set(true); writable.set(false); });
+  host.on("writeLost", owner => { if (owner === documentId) writable.set(false); });
+  host.on("writeIncomplete", owner => {
+    if (owner === documentId) { incomplete.set(true); writable.set(false); }
+  });
   host.on("imeVisible", (visible) => imeShown.set(visible === true));
   let pendingRequest = 0;
   async function refreshPending() {
@@ -45,16 +48,23 @@ function App() {
   const mark = (v: boolean) => {
     if (v !== dirty()) { dirty.set(v); host.post("dirty", v); }
   };
-  function mountRich(raw: string) {
-    detach?.();
+  function mountRich(raw: string, accept?: () => void) {
     const next = richSession(raw);
-    baseSource = raw;
-    baseMarkdown = next.getMarkdown();
+    let observed = next.getMarkdown();
+    const stop = next.on("update", () => {
+      if (active() !== next || !rich()) return;
+      const markdown = next.getMarkdown();
+      if (observed === markdown) return;
+      observed = markdown;
+      editRevision++;
+      mark(markdown !== baseMarkdown || baseSource !== savedSource);
+    });
+    // Finish parsing and wiring the proposed editor before committing its URI.
+    try { accept?.(); } catch (e) { stop(); throw e; }
+    detach?.(); detach = stop;
+    baseSource = raw; baseMarkdown = observed;
     active.set(next);
     documentGeneration.set(documentGeneration() + 1);
-    detach = next.on("update", () => {
-      if (active() === next) mark(next.getMarkdown() !== baseMarkdown || baseSource !== savedSource);
-    });
   }
   function current() {
     if (!rich()) return source();
@@ -68,13 +78,28 @@ function App() {
   async function pick(action: "open" | "create") {
     if (busy()) return;
     busy.set(true);
+    const started = editRevision;
+    let proposal: FileState | null = null;
     try {
-      const file = await host.call<FileState | null>(action, { dirty: dirty() }, { timeout: 0 });
+      const file = await host.call<FileState | null>(action, { document: documentId, dirty: dirty() }, { timeout: 0 });
       if (!file) return;
-      savedSource = file.text; source.set(file.text); mountRich(file.text); hasFile.set(true);
+      if (!file.document) throw new Error("文件选择结果缺少文档标识。");
+      proposal = file;
+      if (editRevision !== started) {
+        status.set(action === "create" ? "已创建新文件。选择期间编辑的草稿仍在当前文档。" : "选择期间编辑的草稿仍在当前文档。");
+        return;
+      }
+      mountRich(file.text, () => {
+        host.post("finishPick", { document: file.document, accepted: true });
+        documentId = file.document; proposal = null;
+      });
+      savedSource = file.text; source.set(file.text); hasFile.set(true);
       name.set(file.name); writable.set(file.writable); incomplete.set(false); mark(false); status.set(file.message);
     } catch (e) { status.set(String(e)); }
-    finally { busy.set(false); }
+    finally {
+      try { if (proposal) host.post("finishPick", { document: proposal.document, accepted: false }); }
+      finally { busy.set(false); }
+    }
   }
   function mode() {
     if (!hasFile() || busy()) return;
@@ -90,8 +115,14 @@ function App() {
     busy.set(true);
     try {
       const raw = current();
-      const result = await host.call<FileState | null>(copy || !writable() ? "saveAs" : "save", { text: raw }, { timeout: 0 });
+      const asCopy = copy || !writable();
+      const result = await host.call<FileState | null>(asCopy ? "saveAs" : "save", { document: documentId, text: raw }, { timeout: 0 });
       if (!result) return;
+      if (asCopy) {
+        if (!result.document || result.document === documentId) throw new Error("另存回执缺少新文档标识。");
+        host.post("finishPick", { document: result.document, accepted: true });
+        documentId = result.document;
+      } else if (result.document !== documentId) throw new Error("保存回执与当前文档不符。");
       name.set(result.name); writable.set(result.writable); incomplete.set(false); status.set(result.message);
       savedSource = raw;
       // Input can arrive while a provider is writing. Acknowledge only the captured text.
@@ -158,8 +189,8 @@ function App() {
           if (key === surface()) plain = ref ? { editor: ref, surface: key } : undefined;
         }} accessibilityLabel="纯文本正文" value={source()}
           onChange={({ value }) => {
-            if (generation() !== surface()) return;
-            source.set(value); mark(value !== savedSource);
+            if (generation() !== surface() || source() === value) return;
+            editRevision++; source.set(value); mark(value !== savedSource);
           }} style={{ flex: 1 }} />}
     </Each> : <View style={{ flex: 1 }} />}
     {(imeShown() || keyboardFrame().height > 0) && hasFile() ?
