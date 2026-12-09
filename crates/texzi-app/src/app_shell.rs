@@ -116,6 +116,7 @@ use crate::origami::{
 const TITLE_ICON_WIDTH: f32 = 44.0;
 const TITLE_WORKSPACE_BUTTON: f32 = 32.0;
 const TITLE_COMPACT_WORKSPACE: f32 = 106.0;
+const TITLE_MIN_INLINE_WORKSPACE: f32 = 150.0;
 const TITLE_MENU_WIDTH: f32 = 50.0;
 const TITLE_SEARCH_GAP: f32 = 10.0;
 const TITLE_DRAG_MIN: f32 = 18.0;
@@ -626,8 +627,8 @@ struct Shell {
     sidebar: Signal<bool>,
     toolbox_open: Signal<bool>,
     sidebar_width: Signal<f32>,
+    toolbox_width: Signal<Option<f32>>,
     compact_drawer: Signal<bool>,
-    sidebar_drag_start: Signal<f32>,
     notice: Signal<String>,
     notifications: Rc<notifications::Center>,
     panel: Signal<String>,
@@ -1123,7 +1124,7 @@ impl Shell {
             toolbox_open: signal(false),
             sidebar_width: signal(window_metrics::DEFAULT_SIDEBAR_WIDTH),
             compact_drawer: signal(false),
-            sidebar_drag_start: signal(window_metrics::DEFAULT_SIDEBAR_WIDTH),
+            toolbox_width: signal(None),
             notice: signal(String::new()),
             notifications: notifications::Center::new(),
             panel: signal(String::new()),
@@ -1436,7 +1437,12 @@ impl Shell {
         let preferred = if window_metrics::sidebar_is_drawer(width) {
             window_metrics::DEFAULT_SIDEBAR_WIDTH
         } else {
-            window_metrics::sidebar_width(width, self.sidebar_width.get(), false)
+            let effective = window_metrics::sidebar_width(width, self.sidebar_preference(), false);
+            if self.inline_sidebar_open() {
+                effective.max(TITLE_MIN_INLINE_WORKSPACE)
+            } else {
+                effective
+            }
         };
         let room = self.title_room() - TITLE_ICON_WIDTH - TITLE_DRAG_MIN - 84.0;
         preferred.min(room).max(TITLE_COMPACT_WORKSPACE)
@@ -1480,6 +1486,26 @@ impl Shell {
 
     fn toolbox_visible(&self) -> bool {
         self.toolbox_open.get() && !self.zen.get() && !self.settings_active()
+    }
+
+    fn toolbox_sidebar_active(&self) -> bool {
+        self.toolbox_visible() && self.panel.get() != "folder"
+    }
+
+    fn sidebar_preference(&self) -> f32 {
+        if self.toolbox_sidebar_active() {
+            self.toolbox_width
+                .get()
+                .unwrap_or_else(|| self.sidebar_width.get())
+        } else {
+            self.sidebar_width.get()
+        }
+    }
+
+    fn inline_sidebar_open(&self) -> bool {
+        self.panel.get() == "folder"
+            || self.toolbox_visible()
+            || (self.sidebar.get() && !self.zen.get() && !self.settings_active())
     }
 
     fn show_title_menu(self: &Rc<Self>, group: Option<MenuGroup>) {
@@ -5381,14 +5407,22 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
     // Keep a visible toolbox mounted so its initial focus never replaces it.
     let folder_search = computed(move || panel.get() == "folder");
     let width = s.sidebar_width;
-    let start = s.sidebar_drag_start;
+    let toolbox_width = s.toolbox_width;
+    let toolbox_active = computed({
+        let shell = s.clone();
+        move || shell.toolbox_sidebar_active()
+    });
     let layout = s.clone();
     let max_width = move || {
         let width = layout.content_width() - if compact { metric("rail") } else { 0.0 };
         window_metrics::sidebar_width(width, f32::INFINITY, compact)
     };
     let layout_max = max_width.clone();
-    let visible_width = move || width.get().min(layout_max());
+    let preference = computed({
+        let shell = s.clone();
+        move || shell.sidebar_preference()
+    });
+    let visible_width = move || preference.get().min(layout_max());
     let drag_start_width = visible_width.clone();
     let open = fullscreen_zen::visible_fraction(&s, fullscreen_zen::Chrome::Sidebar);
     let sidebar = fullscreen_zen::animate_chrome(view(), &s, fullscreen_zen::Chrome::Sidebar)
@@ -5428,11 +5462,15 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
         })
         .border_r(shell_border)
         .border_color(shell_divider)
-        .child(when(
-            move || !folder_search.get(),
-            move || {
-                let header = header.clone();
-                let close = close.clone();
+        .child(dynamic(move || {
+            if folder_search.get() {
+                return None;
+            }
+            if toolbox_active.get() {
+                return Some(toolbox::sidebar_header(header.clone()).into_element());
+            }
+            let close = close.clone();
+            Some(
                 view()
                     .h(px(33.0))
                     .px(px(16.0))
@@ -5441,38 +5479,22 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     .items_center()
                     .justify_between()
                     .child(
-                        text(move || {
-                            if header.toolbox_visible() {
-                                "文字工具箱"
-                            } else {
-                                "资源管理器"
-                            }
-                        })
-                        .text_size(px(font_size("meta")))
-                        .text_color(|| color("ink-2"))
-                        .font_weight(FontWeight::SEMIBOLD),
+                        text("资源管理器")
+                            .text_size(px(font_size("meta")))
+                            .text_color(|| color("ink-2"))
+                            .font_weight(FontWeight::SEMIBOLD),
                     )
-                    .child(dynamic(move || {
-                        let close = close.clone();
-                        let toolbox = close.toolbox_visible();
-                        (compact || toolbox).then(|| {
-                            let label = if toolbox {
-                                "关闭文字工具箱"
-                            } else {
-                                "关闭资源管理器"
-                            };
-                            icon_button(CLOSE_ICON, label, 24.0, 12.0).on_press(move |_: &()| {
-                                if toolbox {
-                                    close.dismiss_toolbox();
-                                } else {
-                                    close.close_navigation_drawer();
-                                    close.restore_editor_focus();
-                                }
-                            })
-                        })
+                    .child(compact.then(|| {
+                        icon_button(CLOSE_ICON, "关闭资源管理器", 24.0, 12.0).on_press(
+                            move |_: &()| {
+                                close.close_navigation_drawer();
+                                close.restore_editor_focus();
+                            },
+                        )
                     }))
-            },
-        ))
+                    .into_element(),
+            )
+        }))
         .child(dynamic(move || {
             if folder_search.get() {
                 folder_search_panel(s.clone()).into_element()
@@ -5498,20 +5520,40 @@ fn file_sidebar(s: Rc<Shell>, compact: bool) -> impl IntoElement {
                     .into_element()
             }
         }))
-        .child(
+        .child(dynamic(move || {
+            // A panel switch retires this handle and its in-flight gesture.
+            let toolbox = toolbox_active.get();
+            let minimum = if toolbox {
+                window_metrics::MIN_TOOLBOX_WIDTH
+            } else {
+                160.0
+            };
+            let label = if toolbox {
+                "调整文字工具箱宽度"
+            } else {
+                "调整资源管理器宽度"
+            };
+            let start = stored(0.0_f32);
+            let visible = drag_start_width.clone();
+            let limit = max_width.clone();
             nsh_base::resize_handle()
                 .edge(nsh_base::HandleEdge::Trailing)
-                .accessibility_label("调整资源管理器宽度")
-                .on_drag_start(move || start.set(drag_start_width()))
+                .accessibility_label(label)
+                .on_drag_start(move || {
+                    start.replace(visible());
+                })
                 .on_drag_move(move |offset: &Points| {
-                    let limit = max_width();
-                    let next =
-                        (start.get_untracked() + offset.0).clamp(160.0_f32.min(limit), limit);
-                    if next != width.get_untracked().min(limit) {
-                        width.set(next);
+                    let limit = limit();
+                    let next = (start.get() + offset.0).clamp(minimum.min(limit), limit);
+                    if next != preference.get_untracked().min(limit) {
+                        if toolbox {
+                            toolbox_width.set(Some(next));
+                        } else {
+                            width.set(next);
+                        }
                     }
-                }),
-        );
+                })
+        }));
     workspace_motion::drop_zone(drop, workspace_motion::DropTarget::Library, sidebar)
 }
 
@@ -6077,9 +6119,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         let s = side.clone();
                         move || {
                             !window_metrics::sidebar_is_drawer(s.content_width())
-                                && (nav_panel.get() == "folder"
-                                    || s.toolbox_visible()
-                                    || (s.sidebar.get() && !zen.get() && !s.settings_active()))
+                                && s.inline_sidebar_open()
                         }
                     },
                     move || file_sidebar(side.clone(), false),

@@ -7,8 +7,11 @@ use nsh_base::rich_editor::{tables::find_table, view::RichEditorApi};
 
 #[cfg(test)]
 mod code_scroll_tests;
+mod header;
 #[cfg(test)]
 mod tests;
+
+pub(super) use header::sidebar_header;
 
 const TOOLBOX_CONTROL_STATES: &str = "hover:bg-accent hover:text-accent-foreground active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring";
 

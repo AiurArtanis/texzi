@@ -402,6 +402,8 @@ struct WindowRecord {
     folder: Option<LocalPath>,
     sidebar: bool,
     sidebar_width: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toolbox_width: Option<f32>,
     placement: Option<WindowPlacement>,
     tabs: Vec<Tab>,
     active: u64,
@@ -1010,6 +1012,7 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
             .map(LocalPath::from_path),
         sidebar: shell.sidebar.get(),
         sidebar_width: shell.sidebar_width.get(),
+        toolbox_width: shell.toolbox_width.get(),
         placement: shell.window_placement_for_recovery(),
         tabs,
         active: shell.active.get(),
@@ -1367,6 +1370,17 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
     shell
         .sidebar_width
         .set(record.sidebar_width.clamp(120.0, 520.0));
+    shell.toolbox_width.set(
+        record
+            .toolbox_width
+            .filter(|width| width.is_finite())
+            .map(|width| {
+                width.clamp(
+                    super::window_metrics::MIN_TOOLBOX_WIDTH,
+                    super::window_metrics::MAX_SIDEBAR_WIDTH,
+                )
+            }),
+    );
     if let Some(placement) = record.placement {
         shell.window.set_placement(placement);
     }
@@ -1786,6 +1800,7 @@ mod tests {
             folder: None,
             sidebar: true,
             sidebar_width: 240.0,
+            toolbox_width: None,
             placement: None,
             active: tab.id,
             tabs: vec![tab],

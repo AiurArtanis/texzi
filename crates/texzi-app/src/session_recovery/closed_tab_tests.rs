@@ -970,6 +970,53 @@ fn locked_update_checkpoint_keeps_the_normal_restore_all_fallback() {
 }
 
 #[test]
+fn toolbox_width_round_trips_while_a_legacy_window_keeps_its_sidebar_width() {
+    let mut workbench = Workbench::with_drafts(false);
+    let json_record = |disk: &Disk| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(&disk.path).unwrap()).unwrap()
+    };
+    let mut legacy = json_record(&workbench.disk);
+    assert!(legacy.get("toolbox_width").is_none());
+    legacy["sidebar_width"] = 296.0.into();
+    fs::write(&workbench.disk.path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    let old = workbench.disk.read().unwrap();
+    let (signature, bodies) = workbench.in_shell(move |shell| {
+        restore(shell, old);
+        assert_eq!(shell.sidebar_width.get(), 296.0);
+        assert_eq!(shell.toolbox_width.get(), None);
+        collect(shell, false)
+    });
+    write_snapshot(&workbench.disk, 2, signature.0, bodies, false).unwrap();
+    assert!(json_record(&workbench.disk).get("toolbox_width").is_none());
+
+    let (signature, bodies) = workbench.in_shell(|shell| {
+        shell.toolbox_width.set(Some(88.0));
+        collect(shell, false)
+    });
+    write_snapshot(&workbench.disk, 3, signature.0, bodies, false).unwrap();
+    let json = json_record(&workbench.disk);
+    assert_eq!(json["toolbox_width"], 88.0);
+    assert_eq!(json["sidebar_width"], 296.0);
+    let saved = workbench.disk.read().unwrap();
+    workbench.in_shell(move |_| {
+        let reopened = Shell::new();
+        restore(&reopened, saved.clone());
+        assert_eq!(reopened.toolbox_width.get(), Some(88.0));
+        assert_eq!(reopened.sidebar_width.get(), 296.0);
+        for (width, expected) in [(80.0, 88.0), (600.0, 560.0)] {
+            let mut record = saved.clone();
+            record.toolbox_width = Some(width);
+            record.sidebar_width = 600.0;
+            restore(&reopened, record);
+            assert_eq!(reopened.toolbox_width.get(), Some(expected));
+            assert_eq!(reopened.sidebar_width.get(), 520.0);
+        }
+    });
+    workbench.assert_original_files();
+}
+
+#[test]
 fn continue_then_keep_only_closes_the_chosen_tab_and_survives_a_checkpoint() {
     let mut workbench = Workbench::new();
     let initial = workbench.in_shell(|shell| tabs(shell));

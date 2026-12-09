@@ -15,7 +15,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "windows")]
+mod header_dwrite;
 mod hover;
+mod real_drag;
 
 const LEFT: &str = concat!(
     "First paragraph.\r\n\r\n",
