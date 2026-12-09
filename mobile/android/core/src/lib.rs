@@ -46,6 +46,13 @@ impl Document {
         Ok(bytes)
     }
 
+    /// Preserve the format of the original whose provider bytes were last verified.
+    pub fn encode_edit(original: Vec<u8>, text: &str) -> Result<Vec<u8>, String> {
+        let mut doc = Self::open(original)?;
+        doc.change(text)?;
+        doc.encoded()
+    }
+
     /// The view supplies the normalized document. Limit the transaction to the
     /// changed scalars so mixed line endings outside the edit keep their tags.
     pub fn change(&mut self, text: &str) -> Result<(), String> {
@@ -90,6 +97,32 @@ mod bridge;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_and_failed_encode_cannot_change_another_originals_format() {
+        let a = "\u{feff}# 甲\r\n保留 &amp;\n尾\r";
+        let b = "# 乙\nB\n";
+        let before = Document::open(a.as_bytes().to_vec())
+            .unwrap()
+            .text()
+            .unwrap();
+        assert_eq!(
+            Document::open(b.as_bytes().to_vec())
+                .unwrap()
+                .text()
+                .unwrap(),
+            b
+        );
+        assert!(Document::encode_edit(vec![0xff], &before).is_err());
+        let updated = before.replace('甲', "甲制");
+        let bytes = Document::encode_edit(a.as_bytes().to_vec(), &updated).unwrap();
+        assert_eq!(bytes, a.replace('甲', "甲制").as_bytes());
+        assert_eq!(Document::encode_edit(bytes, &before).unwrap(), a.as_bytes());
+        assert_eq!(
+            Document::encode_edit(b.as_bytes().to_vec(), b).unwrap(),
+            b.as_bytes()
+        );
+    }
+
     #[test]
     fn heading_edit_keeps_original_bom_crlf_entity_and_unrelated_mixed_endings() {
         for tail in ["\r\n", "\n", "\r"] {

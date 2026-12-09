@@ -4,5 +4,5 @@
   "version": "0.2.0",
   "build": 2,
   "entry": "App.tsx",
-  "capabilities": { "host": ["open", "create", "save", "saveAs", "dirty", "pendingWrite", "exportOriginal", "exportDraft"] }
+  "capabilities": { "host": ["open", "create", "finishPick", "save", "saveAs", "dirty", "pendingWrite", "exportOriginal", "exportDraft"] }
 }
