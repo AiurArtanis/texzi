@@ -607,13 +607,19 @@ pub(super) fn split_edit(projection: &Projection, next: &Node, step: &ReplaceSte
     split_candidate(projection, next, step)
 }
 
-fn indentation(span: Range<usize>, source: &str, amount: usize, add: bool) -> Option<Vec<Edit>> {
+fn indentation(
+    span: Range<usize>,
+    source: &str,
+    amount: usize,
+    add: bool,
+    required_indent: &str,
+) -> Option<Vec<Edit>> {
     let mut edits = Vec::new();
     let mut at = span.start;
     let padding = " ".repeat(amount);
     loop {
         let line = source.get(at..span.end)?.split('\n').next()?;
-        if !line.trim_matches([' ', '\t']).is_empty() {
+        if line.starts_with(required_indent) && !line.trim_matches([' ', '\t']).is_empty() {
             if add {
                 edits.push((at..at, padding.clone()));
             } else {
@@ -756,6 +762,7 @@ fn hoist_branching_list(
             &projection.source,
             amount,
             false,
+            "",
         )?);
     }
     verified(projection, next, edits)
@@ -804,8 +811,8 @@ fn join_adjacent_items(
     }
 
     // Reparenting the remainder of the right item can change the Markdown
-    // column its nonempty lines are relative to. Keep the author's relative
-    // indentation, markers, and line endings.
+    // column its explicitly indented lines are relative to. Leave lazy
+    // continuations and empty lines at their original source indentation.
     let source = &projection.source;
     let left_column = content_column(source, left);
     let right_column = content_column(source, right);
@@ -818,6 +825,7 @@ fn join_adjacent_items(
         source,
         left_column.abs_diff(right_column),
         left_column > right_column,
+        &" ".repeat(right_column),
     )?);
     verified(projection, next, edits)
 }
@@ -940,7 +948,7 @@ pub(super) fn transaction_edits(
                 );
                 if let Some(amount) = column.checked_sub(item.indent).filter(|n| *n > 0) {
                     if let Some(edits) =
-                        indentation(item.span.clone(), &projection.source, amount, true)
+                        indentation(item.span.clone(), &projection.source, amount, true, "")
                     {
                         indent_candidates(
                             &projection.source,
@@ -956,7 +964,7 @@ pub(super) fn transaction_edits(
                 let parent = &items[parent];
                 if let Some(amount) = item.indent.checked_sub(parent.indent).filter(|n| *n > 0) {
                     if let Some(edits) =
-                        indentation(item.span.clone(), &projection.source, amount, false)
+                        indentation(item.span.clone(), &projection.source, amount, false, "")
                     {
                         indent_candidates(
                             &projection.source,
