@@ -695,6 +695,12 @@ fn applicable_table_controls(
                             || !writable.gate.session().is_editable()))
                     .then(|| "当前正文为只读。".to_owned())
                 })
+                .or_else(|| {
+                    writable
+                        .gate
+                        .busy()
+                        .then(|| "请先完成或取消中文组合".to_owned())
+                })
                 .map(SharedString::from)
         });
         toolbox_button(name, icon, None, tier, reason)
