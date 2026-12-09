@@ -108,6 +108,19 @@ mod session_recovery;
 #[path = "settings_view.rs"]
 mod settings_view;
 
+#[cfg(test)]
+pub(super) fn settings_material_fixture() -> impl IntoElement {
+    let state = Rc::new(settings_view::SettingsView::new());
+    state.locate(settings::PALETTE);
+    settings_view::content(
+        Rc::new(settings::Settings::new()),
+        state,
+        signal(None),
+        signal(false),
+        None,
+    )
+}
+
 use crate::origami::{
     CONTROL_STATES, INPUT_FOCUS_WITHIN, border_width, center_action, color, current_color,
     font_size, form_input, input_focus, local_glass_description, local_glass_surface,

@@ -730,6 +730,10 @@ impl SystemVisuals {
     }
 
     fn read(mica_applied: bool) -> Self {
+        #[cfg(test)]
+        if let Some(sample) = live_material_tests::read_sample() {
+            return sample;
+        }
         use nsh_platform_windows::windows::{
             Win32::{
                 System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
@@ -813,6 +817,9 @@ impl SystemColors {
         }
     }
 }
+
+#[cfg(test)]
+mod live_material_tests;
 
 #[cfg(test)]
 mod tests {
