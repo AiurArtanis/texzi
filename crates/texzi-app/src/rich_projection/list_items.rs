@@ -4,7 +4,7 @@ use super::{Block, Projection};
 use markdown::mdast;
 use nsh_base::rich_editor::{
     formats::DocFormat,
-    model::{Fragment, Node, Schema},
+    model::{Fragment, Node, ResolvedPos, Schema},
     state::Transaction,
     transform::{ReplaceAroundStep, ReplaceStep},
 };
@@ -493,6 +493,51 @@ fn starts_atx_heading(text: &str) -> bool {
         )
 }
 
+fn selected_break_source(
+    projection: &Projection,
+    block: &Block,
+    from: &ResolvedPos,
+    to: usize,
+) -> Option<Range<usize>> {
+    let depth = from.depth;
+    let end = projection.doc.resolve(to).ok()?;
+    if from.parent().ty().name() != "paragraph"
+        || end.depth != depth
+        || end.start(depth) != from.start(depth)
+    {
+        return None;
+    }
+    let index = from.index(depth);
+    let leaf = from.parent().maybe_child(index)?;
+    if !leaf.is_text()
+        || !leaf.marks().is_empty()
+        || to > from.pos_at_index(index, depth) + leaf.node_size()
+    {
+        return None;
+    }
+
+    // Use the selected sides of both endpoints. An adjacent hard break or
+    // other inline atom can share a rich position but own other source bytes.
+    let base = from.before(1);
+    let mut rich = from.pos - base;
+    let end = to - base;
+    let units = &block.text_map.units[..block.text_map.inline_start];
+    let first = units.partition_point(|unit| unit.rich.end <= rich);
+    let start = units.get(first)?.source.start;
+    let mut byte = start;
+    for unit in &units[first..] {
+        if unit.rich.start != rich || unit.rich.end > end || unit.source.start != byte {
+            return None;
+        }
+        rich = unit.rich.end;
+        byte = unit.source.end;
+        if rich == end {
+            return (!projection.source.get(start..byte)?.contains('\n')).then_some(start..byte);
+        }
+    }
+    None
+}
+
 fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> Option<Edit> {
     let split_item = step.structure && step.slice.open_start == 2 && step.slice.open_end == 2;
     let hard_break = !step.structure
@@ -500,7 +545,7 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
         && step.slice.open_end == 0
         && step.slice.content.child_count() == 1
         && step.slice.content.child(0).ty().name() == "hardBreak";
-    if step.from != step.to || !(split_item || hard_break) {
+    if !(hard_break || split_item && step.from == step.to) {
         return None;
     }
     let caret = projection.doc.resolve(step.from).ok()?;
@@ -508,14 +553,21 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
         return None;
     }
     let block = projection.blocks.get(caret.index(0))?;
-    let position = step.from - caret.before(1);
+    let base = caret.before(1);
+    let position = step.from - base;
+    let end_position = step.to - base;
     let item = item_sources(block, &projection.source, LaterParagraphs::Allow)?
         .into_iter()
-        .find(|item| (item.paragraph.start..=item.paragraph.end).contains(&position))?;
+        .find(|item| item.paragraph.start <= position && end_position <= item.paragraph.end)?;
     // A continued paragraph can span several source lines. Its end excludes
     // nested lists and other children of the same item.
-    let at = projection.source_position(step.from)?;
-    if !(item.body.start..=item.paragraph_source_end).contains(&at) {
+    let range = if step.from == step.to {
+        let at = projection.source_position(step.from)?;
+        at..at
+    } else {
+        selected_break_source(projection, block, &caret, step.to)?
+    };
+    if range.start < item.body.start || range.end > item.paragraph_source_end {
         return None;
     }
     let mut insertion = if hard_break {
@@ -528,7 +580,8 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
     } else {
         format!("\n{}", continuation(&item, &projection.source)?)
     };
-    let verify = |text| verified(projection, next, vec![(at..at, text)])?.pop();
+    let verify = |text| verified(projection, next, vec![(range.clone(), text)])?.pop();
+    let at = range.end;
     let suffix = projection.source.get(at..)?;
     if hard_break && (starts_atx_heading(suffix) || suffix.starts_with('>')) {
         if let Some(edit) = verify(insertion.clone()) {
@@ -536,8 +589,11 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
         }
         // Moving literal text to the next line can start a heading or quote.
         // Only escape a single unmarked source character at the caret.
-        let unit = block.text_map.unit_at(position)?;
-        let right = caret.parent().maybe_child(caret.index(caret.depth))?;
+        let unit = block.text_map.unit_at(end_position)?;
+        let before_suffix = projection.doc.resolve(step.to).ok()?;
+        let right = before_suffix
+            .parent()
+            .maybe_child(before_suffix.index(before_suffix.depth))?;
         if unit.source != (at..at + 1) || !right.is_text() || !right.marks().is_empty() {
             return None;
         }
@@ -866,6 +922,21 @@ mod tests {
         for case in &cases {
             for eol in ["\n", "\r\n"] {
                 crate::quiet_input_tests::run_case(case, eol);
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_list_hard_break_replaces_only_a_plain_selection_in_its_item() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/selected_break_cases.json")).unwrap();
+        for case in &cases {
+            if case["originalDisk"].is_string() {
+                crate::quiet_input_tests::run_case(case, "mixed");
+            } else {
+                for eol in ["\n", "\r\n"] {
+                    crate::quiet_input_tests::run_case(case, eol);
+                }
             }
         }
     }

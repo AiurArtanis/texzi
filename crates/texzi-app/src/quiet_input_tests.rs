@@ -197,6 +197,7 @@ pub(crate) fn run_case_on_platform(case: &serde_json::Value, eol: &str, os: Os) 
         .or_else(|| case.get("tableRectangle"))
         .cloned();
     let copy_node = case.get("copyNode").cloned();
+    let reverse_selection = case["reverseSelection"] == true;
     let spacing = case["autoCjkSpacing"].as_bool();
     let trigger = case["slashTrigger"]
         .as_str()
@@ -215,11 +216,16 @@ pub(crate) fn run_case_on_platform(case: &serde_json::Value, eol: &str, os: Os) 
         let pos = projection.rich_position(byte).expect("exact source caret");
         let mut tr = state.tr();
         let to = projection.rich_position(end).expect("exact selection end");
+        let (anchor, head) = if reverse_selection {
+            (to, pos)
+        } else {
+            (pos, to)
+        };
         let selection = if let Some(node) = copy_node {
             Projection::copy_test_node(&state, &node)
         } else {
             rectangle.as_ref().map_or_else(
-                || TextSelection::create(state.doc(), pos, Some(to)),
+                || TextSelection::create(state.doc(), anchor, Some(head)),
                 |cells| crate::rich_projection::table_alignment::tests::rectangle(&state, cells),
             )
         };
