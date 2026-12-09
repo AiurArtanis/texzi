@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod hover;
+
 const LEFT: &str = concat!(
     "First paragraph.\r\n\r\n",
     "| A | B | C |\r\n| :--- | ---: | --- |\r\n",
@@ -78,6 +80,7 @@ struct Labels {
     names: BTreeMap<NodeId, String>,
     buttons: BTreeMap<NodeId, ButtonState>,
     visible_text: BTreeMap<NodeId, String>,
+    parents: BTreeMap<NodeId, NodeId>,
 }
 
 impl Labels {
@@ -105,9 +108,18 @@ impl Labels {
 }
 
 fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut Labels) {
+    settle_events(core, labels, Instant::now, |_, _| {});
+}
+
+fn settle_events(
+    core: &mut Core<ApproxTextEngine>,
+    labels: &mut Labels,
+    at: impl Fn() -> Instant,
+    mut observe: impl FnMut(NodeId, EventKind),
+) {
     for _ in 0..12 {
         core.run_component_tasks();
-        core.run_frame(Instant::now());
+        core.run_frame(at());
         if let Some(batch) = core.commit() {
             for item in batch.items {
                 match item {
@@ -143,6 +155,13 @@ fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut Labels) {
                         labels.names.remove(&id);
                         labels.buttons.remove(&id);
                         labels.visible_text.remove(&id);
+                        labels.parents.remove(&id);
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        labels.parents.insert(child, parent);
+                    }
+                    MountItem::Remove { id } => {
+                        labels.parents.remove(&id);
                     }
                     MountItem::Text { id, text, .. } => {
                         labels.visible_text.insert(id, text.text.clone());
@@ -155,7 +174,17 @@ fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut Labels) {
         core.take_events(&mut events);
         for event in events {
             match event {
-                JsEvent::Event(id, kind @ (EventKind::Layout | EventKind::TextLayout), payload) => {
+                JsEvent::Event(
+                    id,
+                    kind @ (EventKind::Layout
+                    | EventKind::TextLayout
+                    | EventKind::MouseEnter
+                    | EventKind::MouseLeave
+                    | EventKind::Show
+                    | EventKind::Dismiss),
+                    payload,
+                ) => {
+                    observe(id, kind);
                     core.component_event(id, kind, &payload);
                 }
                 JsEvent::LayoutListener {

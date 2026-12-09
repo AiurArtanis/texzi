@@ -528,12 +528,10 @@ fn toolbox_button(
     nsh_base::button()
         .w_full()
         .h(px(TILE))
-        .px(move || {
-            px(if tier.get() == ToolboxTier::Labels {
-                2.0
-            } else {
-                4.0
-            })
+        .px(move || match tier.get() {
+            ToolboxTier::Full => px(4.0),
+            ToolboxTier::Labels => px(2.0),
+            ToolboxTier::Tiles => px(0.0),
         })
         .rounded(px(5.0))
         .flex_row()
@@ -551,6 +549,12 @@ fn toolbox_button(
                 .min_w(px(0.0))
                 .flex_1()
                 .flex_row()
+                // The tooltip lives on this view. In icon-only mode its hit
+                // box fills the tile, with the original padding inside it.
+                .style_when(
+                    move || tier.get() == ToolboxTier::Tiles,
+                    |style| style.h_full().px(px(4.0)),
+                )
                 .gap(move || {
                     px(if tier.get() == ToolboxTier::Labels {
                         2.0
