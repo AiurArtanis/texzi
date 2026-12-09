@@ -793,9 +793,10 @@ mod tests {
             ),
             ("restored", Some(true), true, None, false),
         ] {
-            core.set_environment(nsh_core::element::Environment {
-                dark,
-                ..environment
+            core.set_appearance(if dark {
+                Appearance::Dark
+            } else {
+                Appearance::Light
             });
             inspect(&mut core, {
                 let visual = visual.clone();
@@ -810,6 +811,17 @@ mod tests {
                     current_color("selected-text"),
                 )
             });
+            if contrast.is_none() {
+                let paper_color = crate::origami::sample_color("paper");
+                assert_eq!(
+                    paper,
+                    if dark {
+                        paper_color.dark
+                    } else {
+                        paper_color.light
+                    }
+                );
+            }
             let paper_mix = paper.to_rgb().blend(tint.opacity(0.72).to_rgb());
             eprintln!(
                 "{label}: band={band:?}, marker={marker:?}, regions={regions:?}, beneath_text={beneath_text}, ink={ink:?}"
