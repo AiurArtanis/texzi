@@ -1267,7 +1267,7 @@ mod download_notice_tests {
         }
     }
 
-    #[derive(Clone, PartialEq)]
+    #[derive(Clone, PartialEq, Props)]
     struct StartupPolicyProps {
         path: std::path::PathBuf,
     }
