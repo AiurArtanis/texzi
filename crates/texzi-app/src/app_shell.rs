@@ -4413,7 +4413,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         .text_overflow(EllipsizeMode::Tail),
                 ),
         )
-        .child(writing_modes::editor_layer(
+        .children(writing_modes::editor_layer(
             s.clone(),
             doc.clone(),
             second,

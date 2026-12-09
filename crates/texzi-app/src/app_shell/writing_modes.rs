@@ -328,7 +328,7 @@ pub(super) fn editor_layer(
     doc: Rc<Document>,
     second: bool,
     rich_insets: impl Fn() -> (f32, f32) + 'static,
-) -> impl IntoElement {
+) -> [nsh_core::element::AnyElement; 2] {
     let viewport = signal((0.0, 0.0));
     let target = doc.clone();
     let typing_shell = shell.clone();
@@ -444,18 +444,52 @@ pub(super) fn editor_layer(
         let (left, right) = (left.clamp(0.0, width), right.clamp(0.0, width));
         (left < right).then_some((band, (left, width - right)))
     });
-    // The reading column sets the horizontal bounds. Follow the editor
-    // body only on the vertical axis, beneath its breadcrumb.
-    view()
-        .absolute()
-        .inset(px(0.0))
-        .follow(Some(follow))
-        // Solid accessibility fills belong behind the editor, so glyphs,
-        // selection highlights and composition text keep their full contrast.
-        .z_index(|| if spotlight_glass() { 0 } else { -1 })
-        .overflow_hidden()
-        .pointer_events(PointerEvents::None)
-        .accessible(false)
+    let layer = move || {
+        // Follow the editor vertically below its breadcrumb. The computed
+        // paragraph insets keep both layers inside the same reading column.
+        view()
+            .absolute()
+            .inset(px(0.0))
+            .follow(Some(follow))
+            .overflow_hidden()
+            .pointer_events(PointerEvents::None)
+            .accessible(false)
+    };
+    let layout = move || spotlight_band.get().unwrap_or_default();
+    let data = move || layout().0;
+    let insets = move || layout().1;
+    let top = move || data().0;
+    let bottom = move || data().1;
+    let after = move || data().2 - bottom();
+    let column = move || {
+        view()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(move || px(insets().0))
+            .right(move || px(insets().1))
+            .pointer_events(PointerEvents::None)
+    };
+    let veils = move |glass| {
+        column()
+            .test_id("texzi.writing.spotlight-context")
+            .child(when(
+                move || top() > 0.0,
+                move || veil(|| 0.0, top, false, glass),
+            ))
+            .child(when(
+                move || after() > 0.0,
+                move || veil(bottom, after, true, glass),
+            ))
+    };
+    let has_band = move || spotlight_band.with(Option::is_some);
+    // Solid fills stay behind text, selection and preedit. The accent stays
+    // above the editor even when a block has an opaque background or border.
+    let underlay = when(
+        move || has_band() && !spotlight_glass(),
+        move || layer().z_index(-1).child(veils(false)),
+    );
+    let overlay = layer()
         .on_layout(move |bounds: &Bounds<Points>| {
             let size = (bounds.size.width.0, bounds.size.height.0);
             if size != viewport.get_untracked() {
@@ -463,29 +497,13 @@ pub(super) fn editor_layer(
             }
         })
         .child(when(
-            move || spotlight_band.with(Option::is_some),
-            move || {
-                let layout = move || spotlight_band.get().unwrap_or_default();
-                let data = move || layout().0;
-                let insets = move || layout().1;
-                let top = move || data().0;
-                let bottom = move || data().1;
-                let after = move || data().2 - bottom();
-                view()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(move || px(insets().0))
-                    .right(move || px(insets().1))
-                    .pointer_events(PointerEvents::None)
-                    .child(when(move || top() > 0.0, move || veil(|| 0.0, top, false)))
-                    .child(when(
-                        move || after() > 0.0,
-                        move || veil(bottom, after, true),
-                    ))
-                    .child(spotlight_accent(top, bottom))
-            },
+            move || has_band() && spotlight_glass(),
+            move || veils(true),
         ))
+        .child(when(has_band, move || {
+            column().child(spotlight_accent(top, bottom))
+        }));
+    [underlay.into_element(), overlay.into_element()]
 }
 
 fn spotlight_glass() -> bool {
@@ -567,41 +585,38 @@ fn veil(
     top: impl Fn() -> f32 + 'static,
     height: impl Fn() -> f32 + 'static,
     below_paragraph: bool,
+    glass: bool,
 ) -> View {
     let tint = || {
         let paper = color("paper");
         AdaptiveColor::new(paper.light.alpha(0.44), paper.dark.alpha(0.46))
     };
-    view()
+    let region = view()
         .absolute()
         .top(move || px(top()))
         .left(px(0.0))
         .right(px(0.0))
         .h(move || px(height()))
-        .style_when(spotlight_glass, move |style| {
-            style
-                .backdrop_blur(px(1.05))
-                .backdrop_saturate(1.06)
-                .bg_linear(deg(if below_paragraph { 0.0 } else { 180.0 }))
-                .gradient_from(tint)
-                .gradient_via(tint)
-                .gradient_via_position(nsh_core::geometry::percentage(0.8))
-                .gradient_to(|| color("paper").opacity(0.02))
+        .pointer_events(PointerEvents::None);
+    if glass {
+        region
+            .backdrop_blur(px(1.05))
+            .backdrop_saturate(1.06)
+            .bg_linear(deg(if below_paragraph { 0.0 } else { 180.0 }))
+            .gradient_from(tint)
+            .gradient_via(tint)
+            .gradient_via_position(nsh_core::geometry::percentage(0.8))
+            .gradient_to(|| color("paper").opacity(0.02))
+    } else {
+        region.bg(|| {
+            let paper = color("paper");
+            if tokens().number("workbench-high-contrast") == Some(1.0) {
+                return paper;
+            }
+            let tint = color("paper-subtle").opacity(0.72);
+            AdaptiveColor::new(paper.light.blend(tint.light), paper.dark.blend(tint.dark))
         })
-        .style_when(
-            || !spotlight_glass(),
-            |style| {
-                style.bg(|| {
-                    let paper = color("paper");
-                    if tokens().number("workbench-high-contrast") == Some(1.0) {
-                        return paper;
-                    }
-                    let tint = color("paper-subtle").opacity(0.72);
-                    AdaptiveColor::new(paper.light.blend(tint.light), paper.dark.blend(tint.dark))
-                })
-            },
-        )
-        .pointer_events(PointerEvents::None)
+    }
 }
 
 #[cfg(test)]
