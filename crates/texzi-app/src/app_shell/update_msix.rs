@@ -1,5 +1,8 @@
 //! Identity and trust checks for an update to the currently installed MSIX.
 
+mod device_family;
+
+use device_family::DeviceFamily;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
@@ -27,6 +30,12 @@ pub(super) enum VerifyError {
     InvalidPackage,
     WrongIdentity,
     WrongVersion,
+    UnknownSystem,
+    WrongDeviceFamily,
+    WindowsTooOld {
+        minimum: [u16; 4],
+        current: [u16; 4],
+    },
     Untrusted(i32),
 }
 
@@ -37,6 +46,14 @@ impl VerifyError {
             Self::InvalidPackage => "更新包格式无效。".into(),
             Self::WrongIdentity => "更新包的安装标识、签发者或架构不匹配。".into(),
             Self::WrongVersion => "更新包与发布版本不符，或版本没有提高。".into(),
+            Self::UnknownSystem => "无法读取当前 Windows 的设备系列或版本，已停止更新。".into(),
+            Self::WrongDeviceFamily => "更新包不支持此 Windows 设备系列。".into(),
+            Self::WindowsTooOld {
+                minimum: [a, b, c, d],
+                current: [w, x, y, z],
+            } => {
+                format!("更新包要求 Windows {a}.{b}.{c}.{d} 或更高版本，当前为 {w}.{x}.{y}.{z}。")
+            }
             Self::Untrusted(status) => {
                 format!("Windows 未能验证更新包的签名（0x{:08X}）。", status as u32)
             }
@@ -130,6 +147,7 @@ fn verify_manifest(
     raw: &str,
     current: &Identity,
     expected: &semver::Version,
+    device: &DeviceFamily,
 ) -> Result<[u16; 4], VerifyError> {
     let document = roxmltree::Document::parse(raw).map_err(|_| VerifyError::InvalidPackage)?;
     let package = document.root_element();
@@ -167,6 +185,7 @@ fn verify_manifest(
     {
         return Err(VerifyError::WrongVersion);
     }
+    device.check_manifest(package)?;
     Ok(version)
 }
 
@@ -204,7 +223,12 @@ pub(super) fn verify_payload<R: Read + Seek>(
     if manifest.len() as u64 > MANIFEST_LIMIT {
         return Err(VerifyError::InvalidPackage);
     }
-    verify_manifest(&manifest, current, &offer.version)
+    verify_manifest(
+        &manifest,
+        current,
+        &offer.version,
+        &DeviceFamily::current()?,
+    )
 }
 
 pub(super) fn verify_windows_trust(file: &Path) -> Result<(), VerifyError> {
@@ -387,31 +411,36 @@ mod tests {
             version: [0, 5, 4, 0],
         };
         let version = semver::Version::new(0, 5, 5);
+        let device = DeviceFamily {
+            name: "Windows.Desktop".into(),
+            version: [10, 0, 19045, 0],
+        };
         let manifest = format!(
-            r#"<Package xmlns="{PACKAGE_NS}"><Identity Name="Texzi.UpdateLab" Publisher="CN=Texzi Update Lab" ProcessorArchitecture="x64" Version="0.5.5.0"/></Package>"#
+            r#"<Package xmlns="{PACKAGE_NS}"><Identity Name="Texzi.UpdateLab" Publisher="CN=Texzi Update Lab" ProcessorArchitecture="x64" Version="0.5.5.0"/><Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0"/></Dependencies></Package>"#
+        );
+        let verify = |xml: &str| verify_manifest(xml, &current, &version, &device);
+        assert_eq!(verify(&manifest), Ok([0, 5, 5, 0]));
+        assert_eq!(
+            verify(&manifest.replace("10.0.19041.0", "10.0.22621.0")),
+            Err(VerifyError::WindowsTooOld {
+                current: device.version,
+                minimum: [10, 0, 22621, 0],
+            })
         );
         assert_eq!(
-            verify_manifest(&manifest, &current, &version),
-            Ok([0, 5, 5, 0])
-        );
-        assert_eq!(
-            verify_manifest(&manifest.replace("x64", "arm64"), &current, &version),
+            verify(&manifest.replace("x64", "arm64")),
             Err(VerifyError::WrongIdentity)
         );
         assert_eq!(
-            verify_manifest(
-                &manifest.replace("CN=Texzi Update Lab", "CN=Other"),
-                &current,
-                &version
-            ),
+            verify(&manifest.replace("CN=Texzi Update Lab", "CN=Other")),
             Err(VerifyError::WrongIdentity)
         );
         assert_eq!(
-            verify_manifest(&manifest.replace("0.5.5.0", "0.5.4.0"), &current, &version),
+            verify(&manifest.replace("0.5.5.0", "0.5.4.0")),
             Err(VerifyError::WrongVersion)
         );
         assert_eq!(
-            verify_manifest(&manifest.replace("0.5.5.0", "0.5.6.0"), &current, &version),
+            verify(&manifest.replace("0.5.5.0", "0.5.6.0")),
             Err(VerifyError::WrongVersion)
         );
     }
