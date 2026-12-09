@@ -702,7 +702,10 @@ mod tests {
                     styles.insert(id, style);
                 }
                 MountItem::Text { id, text, .. } => {
-                    if text.text == "First paragraph." {
+                    if text.text == "First paragraph."
+                        || (text.text.starts_with("Paragraph ")
+                            && text.text.ends_with(" retains its exact source."))
+                    {
                         painted_ink.insert(id, text.spans[0].style.color);
                     } else {
                         painted_ink.remove(&id);
@@ -754,7 +757,7 @@ mod tests {
                     }
                     None
                 })
-                .expect("first paragraph is painted in the active pane");
+                .expect("body text is painted in the active pane");
             let stack_position = |id| stack.iter().position(|&child| child == id).unwrap();
             let beneath_text = stack_position(veil_layer) < stack_position(text_branch);
             let marker = parents.iter().find(|(_, parent)| **parent == id).unwrap().0;
@@ -787,10 +790,13 @@ mod tests {
         let _ = settle(&mut core);
         let (_, _, right) = SPOTLIGHT.with(|slot| slot.take().unwrap());
         let visual = SPOTLIGHT_VISUALS.with(|slot| slot.take().unwrap());
-        inspect(&mut core, move || {
-            let api = right.rich_reference.api::<RichEditorApi>().unwrap();
-            let middle = api.selection_state().doc().child(0).node_size() as u32 + 3;
-            api.set_selection(middle, middle);
+        inspect(&mut core, {
+            let right = right.clone();
+            move || {
+                let api = right.rich_reference.api::<RichEditorApi>().unwrap();
+                let middle = api.selection_state().doc().child(0).node_size() as u32 + 3;
+                api.set_selection(middle, middle);
+            }
         });
 
         const SYSTEM: [u32; 4] = [0x172c41, 0xffecc1, 0x78e5ae, 0x102318];
@@ -907,6 +913,42 @@ mod tests {
                     );
                 }
             }
+        }
+
+        inspect(&mut core, move || visual(Some(false), false, None));
+        for reverse in [false, true] {
+            inspect(&mut core, {
+                let right = right.clone();
+                move || {
+                    let api = right.rich_reference.api::<RichEditorApi>().unwrap();
+                    let last = api.selection_state().doc().content().size() as u32 - 2;
+                    let (anchor, head) = if reverse { (last, 2) } else { (2, last) };
+                    api.set_selection(anchor, head);
+                }
+            });
+            let _ = settle(&mut core);
+            inspect(&mut core, {
+                let right = right.clone();
+                move || {
+                    right
+                        .rich_reference
+                        .api::<RichEditorApi>()
+                        .unwrap()
+                        .set_scroll_top(850.0)
+                }
+            });
+            let (band, _, regions, beneath_text, _) = settle(&mut core);
+            let [(veil, filters, _)] = regions.as_slice() else {
+                panic!("only the non-zero side is painted, reverse={reverse}: {regions:?}")
+            };
+            assert!(beneath_text && filters.is_empty());
+            assert_eq!(band.frame.size.height, px(8.0));
+            if reverse {
+                assert_eq!(veil.page.y + veil.frame.size.height, band.page.y);
+            } else {
+                assert_eq!(veil.page.y, band.page.y + band.frame.size.height);
+            }
+            eprintln!("reduced edge reverse={reverse}: band={band:?}, veil={veil:?}");
         }
     }
 
