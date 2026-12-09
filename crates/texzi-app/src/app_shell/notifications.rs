@@ -930,6 +930,226 @@ mod tests {
     }
 
     #[test]
+    fn mounted_error_details_follow_directwrite_wrapping_and_scroll() {
+        use super::super::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{AttributedText, TextEngine, TextLayout};
+        use nsh_platform_windows::DWriteTextEngine;
+        use std::sync::Arc;
+
+        #[derive(Default)]
+        struct DetailNodes {
+            stack: Option<NodeId>,
+            parents: HashMap<NodeId, NodeId>,
+            buttons: HashSet<NodeId>,
+            texts: HashMap<NodeId, (Arc<AttributedText>, TextLayout, Size<Points>)>,
+            scroll: HashMap<NodeId, Size<Points>>,
+        }
+
+        impl DetailNodes {
+            fn update(&mut self, core: &mut Core<DWriteTextEngine>) {
+                settle_layout(core, |item| match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        self.parents.insert(child, parent);
+                    }
+                    MountItem::ViewProps { id, props } => {
+                        if props.test_id.as_deref() == Some("texzi.notifications.stack") {
+                            self.stack = Some(id);
+                        }
+                        if props.accessibility.role == AccessibilityRole::Button {
+                            self.buttons.insert(id);
+                        }
+                    }
+                    MountItem::Text {
+                        id,
+                        text,
+                        layout,
+                        content,
+                    } => {
+                        self.texts.insert(id, (text, layout, content.size));
+                    }
+                    MountItem::ScrollContent { id, size } => {
+                        self.scroll.insert(id, size);
+                    }
+                    MountItem::Delete { id } => {
+                        self.parents.remove(&id);
+                        self.texts.remove(&id);
+                        self.buttons.remove(&id);
+                        self.scroll.remove(&id);
+                    }
+                    MountItem::Remove { id } => {
+                        self.parents.remove(&id);
+                    }
+                    _ => {}
+                });
+            }
+
+            fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+                std::iter::successors(Some(id), |id| self.parents.get(id).copied())
+            }
+
+            fn in_stack(&self, id: NodeId) -> bool {
+                self.ancestors(id).any(|parent| Some(parent) == self.stack)
+            }
+
+            fn body(&self, value: &str) -> &(Arc<AttributedText>, TextLayout, Size<Points>) {
+                self.texts
+                    .iter()
+                    .find_map(|(id, entry)| {
+                        (entry.0.text.as_ref() == value && self.in_stack(*id)).then_some(entry)
+                    })
+                    .expect("mounted notification text")
+            }
+
+            fn button(&self, title: &str) -> Option<NodeId> {
+                let (&id, _) = self
+                    .texts
+                    .iter()
+                    .find(|(id, entry)| entry.0.text.as_ref() == title && self.in_stack(**id))?;
+                self.ancestors(id).find(|id| self.buttons.contains(id))
+            }
+        }
+
+        let narrow = Size::new(px(335.0), px(400.0));
+        let mut core = Core::new(DWriteTextEngine::default(), narrow);
+        let engine = DWriteTextEngine::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: narrow,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<NotificationWorkbench>(|| ()));
+        let mut nodes = DetailNodes::default();
+        nodes.update(&mut core);
+        let shell = MOUNTED.with(|slot| slot.take().unwrap());
+        const EXPAND: &str = "展开详情";
+        const COLLAPSE: &str = "收起详情";
+        const SHORT: &str = "权限不足";
+        inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                shell
+                    .notifications
+                    .post("short", Severity::Error, "Short error", SHORT, None)
+            }
+        });
+        nodes.update(&mut core);
+        assert_eq!(engine.lines(&nodes.body(SHORT).1).len(), 1);
+        assert!(nodes.button(EXPAND).is_none());
+
+        let body = ["文".repeat(24), "磁".repeat(9), "请".repeat(9)].join("\n");
+        assert!(body.chars().count() <= 50);
+        assert_eq!(body.matches('\n').count(), 2);
+        inspect(&mut core, {
+            let shell = shell.clone();
+            let body = body.clone();
+            move || {
+                shell
+                    .notifications
+                    .post("wrapped", Severity::Error, "Wrapped error", body, None)
+            }
+        });
+        nodes.update(&mut core);
+        let (mounted, layout, size) = nodes.body(&body);
+        let mut full = mounted.as_ref().clone();
+        full.max_lines = 0;
+        let full_lines = engine.lines(&engine.layout(&engine.prepare(&full), *size));
+        let visible = engine.lines(layout);
+        eprintln!(
+            "335 DIP body width={} source points={} explicit breaks=2 full lines={} visible lines={} visible end={:?}",
+            size.width.0,
+            body.chars().count(),
+            full_lines.len(),
+            visible.len(),
+            visible.last().map(|line| line.end)
+        );
+        assert_eq!(full_lines.len(), 4);
+        assert_eq!(visible.len(), 3);
+        assert!(visible.last().unwrap().end < body.encode_utf16().count() as u32);
+
+        let expand = nodes
+            .button(EXPAND)
+            .expect("the fourth rendered line needs a details button");
+        assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        assert_eq!(engine.lines(&nodes.body(&body).1).len(), 4);
+        let collapse = nodes.button(COLLAPSE).expect("details can be collapsed");
+        assert!(core.component_event(collapse, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        assert_eq!(engine.lines(&nodes.body(&body).1).len(), 3);
+        assert!(nodes.button(EXPAND).is_some());
+
+        core.set_viewport(Size::new(px(960.0), px(400.0)));
+        nodes.update(&mut core);
+        let (_, layout, size) = nodes.body(&body);
+        let wide_lines = engine.lines(layout);
+        eprintln!(
+            "960 DIP body width={} lines={} visible end={:?}",
+            size.width.0,
+            wide_lines.len(),
+            wide_lines.last().map(|line| line.end)
+        );
+        assert_eq!(
+            wide_lines.last().unwrap().end as usize,
+            body.encode_utf16().count()
+        );
+        assert!(nodes.button(EXPAND).is_none());
+        assert!(nodes.button(COLLAPSE).is_none());
+        core.set_viewport(narrow);
+        nodes.update(&mut core);
+        assert!(nodes.button(EXPAND).is_some());
+
+        let long = (1..=18)
+            .map(|line| format!("通知详情第 {line} 行"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        inspect(&mut core, {
+            let shell = shell.clone();
+            let long = long.clone();
+            move || {
+                shell.notifications.change(Queue::clear);
+                shell
+                    .notifications
+                    .post("long", Severity::Error, "Scrollable error", long, None);
+            }
+        });
+        nodes.update(&mut core);
+        let expand = nodes.button(EXPAND).unwrap();
+        assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        assert_eq!(engine.lines(&nodes.body(&long).1).len(), 18);
+        let collapse = nodes.button(COLLAPSE).unwrap();
+        let (&scroller, extent) = nodes
+            .scroll
+            .iter()
+            .find(|(id, _)| nodes.in_stack(**id))
+            .unwrap();
+        let viewport = core.measure(scroller).unwrap();
+        let offset = extent.height - viewport.frame.size.height;
+        assert!(offset > px(0.0));
+        let before = core.measure(collapse).unwrap().page.y;
+        core.set_scroll_offset(scroller, Point::new(px(0.0), offset), u32::MAX);
+        nodes.update(&mut core);
+        let after = core.measure(collapse).unwrap();
+        eprintln!(
+            "expanded notice scroll offset={} button y {} -> {}",
+            offset.0, before.0, after.page.y.0
+        );
+        assert!(after.page.y < before);
+        assert!(
+            after.page.y + after.frame.size.height
+                <= viewport.page.y + viewport.frame.size.height + px(1.0)
+        );
+        assert!(core.component_event(collapse, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        assert_eq!(engine.lines(&nodes.body(&long).1).len(), 3);
+    }
+
+    #[test]
     fn mounted_notification_browse_reveals_the_persistent_action_and_starts_waiting_time() {
         for (width, limit) in [(960.0, 3), (335.0, 2)] {
             let clock = Clock::manual(SystemTime::UNIX_EPOCH);
