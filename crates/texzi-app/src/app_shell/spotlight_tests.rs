@@ -1,6 +1,7 @@
 //! The rendered workbench's real Command keymap and controlled query.
 mod frame_menu;
 mod list_indent;
+mod live_material;
 mod native_mode_checks;
 mod rich_origin;
 mod wiki_link;

@@ -6,6 +6,7 @@ use nsh_core::{
 };
 use std::collections::HashMap;
 
+mod live_material;
 mod toolbar_inset;
 
 const COUNT: &str = "1 / 2";

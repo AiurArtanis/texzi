@@ -6,7 +6,7 @@ use nsh_core::{
     geometry::point,
     platform::Os,
     tailwind::state::{FOCUS_WITHIN, FOCUSED},
-    time::Clock,
+    time::{Clock, Instant},
 };
 use std::{
     collections::HashMap,
@@ -33,20 +33,110 @@ impl Drop for ScopedSample {
     }
 }
 
-#[component]
-fn MaterialSettings() -> impl IntoElement {
-    let root = element_ref();
+pub(crate) fn install_material_watch(root: ElementRef) {
     let preferences = VisualPreferences::watch(root);
     provide_context(preferences);
     effect(move || {
         preferences.0.get();
         PUBLICATIONS.set(PUBLICATIONS.get() + 1);
     });
+}
+
+pub(crate) fn install_material_poll(root: ElementRef) {
+    install_material_watch(root);
     install(PaletteId::default);
+}
+
+#[component]
+fn MaterialSettings() -> impl IntoElement {
+    let root = element_ref();
+    install_material_poll(root);
     view()
         .size_full()
         .element_ref(&root)
         .child(crate::app_shell::settings_material_fixture())
+}
+
+fn normal_sample() -> SystemVisuals {
+    SystemVisuals {
+        transparency: Some(true),
+        ..Default::default()
+    }
+}
+
+const CONTRAST: SystemColors = SystemColors {
+    surface: 0x193553,
+    text: 0xeff1ec,
+    highlight: 0xff9359,
+    highlight_text: 0x17110d,
+    button_face: 0x193553,
+    button_text: 0xeff1ec,
+    disabled_text: 0xbdc0c5,
+};
+
+pub(crate) struct MaterialClock {
+    clock: Clock,
+    start: Instant,
+}
+
+pub(crate) fn with_material_clock(test: impl FnOnce(&MaterialClock)) {
+    let _sample = ScopedSample(SAMPLE.replace(Some(normal_sample())));
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let start = clock.now();
+    test(&MaterialClock { clock, start });
+}
+
+impl MaterialClock {
+    pub(crate) fn environment(&self, width: f32, height: f32) -> Environment {
+        visible_environment(width, height)
+    }
+
+    pub(crate) fn advance(&self, ms: u64, high_contrast: bool) {
+        SAMPLE.set(Some(SystemVisuals {
+            high_contrast: high_contrast.then_some(CONTRAST),
+            ..normal_sample()
+        }));
+        self.clock
+            .advance_to(self.start + Duration::from_millis(ms));
+    }
+
+    pub(crate) fn counts(&self) -> (usize, usize) {
+        (READS.get(), PUBLICATIONS.get())
+    }
+}
+
+fn visible_environment(width: f32, height: f32) -> Environment {
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(width), px(height)),
+    };
+    let mut window = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+    window.visible = true;
+    window.focused = true;
+    Environment {
+        os: Os::Windows,
+        window: bounds.size,
+        window_state: Some(window),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn drain_material(
+    core: &mut Core<ApproxTextEngine>,
+    mut observe: impl FnMut(MountItem),
+) {
+    for _ in 0..4 {
+        core.run_component_tasks();
+        if let Some(batch) = core.commit() {
+            for item in batch.items {
+                observe(item);
+            }
+        }
+        for task in core.take_main_thread_tasks() {
+            task.run();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -60,48 +150,37 @@ struct MountedField {
 
 impl MountedField {
     fn pump(&mut self, core: &mut Core<ApproxTextEngine>) {
-        for _ in 0..4 {
-            core.run_component_tasks();
-            if let Some(batch) = core.commit() {
-                for item in batch.items {
-                    match item {
-                        MountItem::Input { id, config }
-                            if config.placeholder == "搜索设置项或键名…" =>
-                        {
-                            self.input = Some(id);
-                        }
-                        MountItem::Insert { child, parent, .. } => {
-                            self.parents.insert(child, parent);
-                        }
-                        MountItem::Remove { id } | MountItem::Delete { id } => {
-                            assert!(
-                                !self
-                                    .pinned
-                                    .is_some_and(|(input, parent)| id == input || id == parent),
-                                "settings search was detached during the poll"
-                            );
-                            self.parents.remove(&id);
-                            self.paint.remove(&id);
-                            self.values.remove(&id);
-                            if self.input == Some(id) {
-                                self.input = None;
-                            }
-                        }
-                        MountItem::ViewStyle { id, style } => {
-                            self.paint
-                                .insert(id, (style.background_color, style.outline));
-                        }
-                        MountItem::InputValue { id, text, .. } => {
-                            self.values.insert(id, text);
-                        }
-                        _ => {}
-                    }
+        drain_material(core, |item| match item {
+            MountItem::Input { id, config } if config.placeholder == "搜索设置项或键名…" =>
+            {
+                self.input = Some(id);
+            }
+            MountItem::Insert { child, parent, .. } => {
+                self.parents.insert(child, parent);
+            }
+            MountItem::Remove { id } | MountItem::Delete { id } => {
+                assert!(
+                    !self
+                        .pinned
+                        .is_some_and(|(input, parent)| id == input || id == parent),
+                    "settings search was detached during the poll"
+                );
+                self.parents.remove(&id);
+                self.paint.remove(&id);
+                self.values.remove(&id);
+                if self.input == Some(id) {
+                    self.input = None;
                 }
             }
-            for task in core.take_main_thread_tasks() {
-                task.run();
+            MountItem::ViewStyle { id, style } => {
+                self.paint
+                    .insert(id, (style.background_color, style.outline));
             }
-        }
+            MountItem::InputValue { id, text, .. } => {
+                self.values.insert(id, text);
+            }
+            _ => {}
+        });
     }
 
     fn style(&self) -> (Color, Outline) {
@@ -117,37 +196,14 @@ impl MountedField {
 
 #[test]
 fn settings_search_repaints_on_system_poll_and_skips_unchanged_sample() {
-    let normal = SystemVisuals {
-        transparency: Some(true),
-        ..Default::default()
-    };
-    let contrast = SystemColors {
-        surface: 0x193553,
-        text: 0xeff1ec,
-        highlight: 0xff9359,
-        highlight_text: 0x17110d,
-        button_face: 0x193553,
-        button_text: 0xeff1ec,
-        disabled_text: 0xbdc0c5,
-    };
+    let normal = normal_sample();
+    let contrast = CONTRAST;
     let _sample = ScopedSample(SAMPLE.replace(Some(normal)));
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _entered = clock.enter();
     let start = clock.now();
-    let bounds = Bounds {
-        origin: point(px(0.0), px(0.0)),
-        size: size(px(900.0), px(600.0)),
-    };
-    let mut window = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
-    window.visible = true;
-    window.focused = true;
-    let environment = Environment {
-        os: Os::Windows,
-        window: bounds.size,
-        window_state: Some(window),
-        ..Default::default()
-    };
-    let mut core = Core::new(ApproxTextEngine, bounds.size);
+    let environment = visible_environment(900.0, 600.0);
+    let mut core = Core::new(ApproxTextEngine, environment.window);
     core.set_environment(environment);
     core.mount_root(&Root::of::<MaterialSettings>().tokens(initial_tokens()));
     let mut field = MountedField::default();

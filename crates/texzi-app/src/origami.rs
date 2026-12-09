@@ -819,7 +819,7 @@ impl SystemColors {
 }
 
 #[cfg(test)]
-mod live_material_tests;
+pub(crate) mod live_material_tests;
 
 #[cfg(test)]
 mod tests {
