@@ -689,8 +689,10 @@ pub(super) fn status_badge(center: Rc<Center>) -> impl IntoElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor_owner::NativeView;
+    use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection, ExternalDocument};
     use nsh_core::{
-        ApproxTextEngine, Core, MountItem, NodeId, Op,
+        ApproxTextEngine, Command, Core, MountItem, NodeId, Op,
         element::{JsEvent, Root, RustCall, RustOp, ToJs},
         platform::Os,
         time::Clock,
@@ -869,6 +871,16 @@ mod tests {
         super::super::render_shell(shell)
     }
 
+    #[component]
+    fn SplitNotificationWorkbench() -> impl IntoElement {
+        let shell = Shell::new();
+        let body = "A notification collision is measured here.\n".repeat(32);
+        let left = shell.add_with_mode(NativeView::fixture(&body), None, Some(false));
+        shell.mount_split(&left, false).expect("split source editor");
+        MOUNTED.with(|fixture| fixture.replace(Some(shell.clone())));
+        super::super::render_shell(shell)
+    }
+
     fn inspect<T: 'static>(
         core: &mut Core<ApproxTextEngine>,
         revise_or_read: impl FnOnce() -> T + 'static,
@@ -893,7 +905,11 @@ mod tests {
         stack: Option<NodeId>,
         overflow: Option<NodeId>,
         browse: Option<NodeId>,
+        focus: Option<NodeId>,
         cards: HashSet<NodeId>,
+        buttons: HashSet<NodeId>,
+        parents: HashMap<NodeId, NodeId>,
+        texts: HashMap<NodeId, String>,
         labels: HashMap<NodeId, String>,
     }
 
@@ -902,6 +918,16 @@ mod tests {
             self.labels
                 .iter()
                 .find_map(|(id, text)| (text == label).then_some(*id))
+        }
+
+        fn button_text(&self, title: &str) -> Option<NodeId> {
+            self.texts.iter().find_map(|(&id, text)| {
+                if text != title {
+                    return None;
+                }
+                std::iter::successors(Some(id), |id| self.parents.get(id).copied())
+                    .find(|id| self.buttons.contains(id))
+            })
         }
     }
 
@@ -912,7 +938,13 @@ mod tests {
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     match item {
+                        MountItem::Insert { parent, child, .. } => {
+                            nodes.parents.insert(child, parent);
+                        }
                         MountItem::ViewProps { id, props } => {
+                            if props.accessibility.role == AccessibilityRole::Button {
+                                nodes.buttons.insert(id);
+                            }
                             if let Some(label) = props.accessibility.label {
                                 nodes.labels.insert(id, label.to_string());
                             }
@@ -926,8 +958,25 @@ mod tests {
                                 _ => {}
                             }
                         }
+                        MountItem::Text { id, text, .. } => {
+                            nodes.texts.insert(id, text.text.to_string());
+                        }
+                        MountItem::AccessibilityLabel { id, label } => {
+                            if let Some(label) = label {
+                                nodes.labels.insert(id, label.to_string());
+                            } else {
+                                nodes.labels.remove(&id);
+                            }
+                        }
+                        MountItem::Command {
+                            id,
+                            command: Command::Focus,
+                        } => nodes.focus = Some(id),
                         MountItem::Delete { id } => {
                             nodes.cards.remove(&id);
+                            nodes.buttons.remove(&id);
+                            nodes.parents.remove(&id);
+                            nodes.texts.remove(&id);
                             nodes.labels.remove(&id);
                             if nodes.overflow == Some(id) {
                                 nodes.overflow = None;
@@ -935,6 +984,9 @@ mod tests {
                             if nodes.browse == Some(id) {
                                 nodes.browse = None;
                             }
+                        }
+                        MountItem::Remove { id } => {
+                            nodes.parents.remove(&id);
                         }
                         _ => {}
                     }
@@ -966,6 +1018,152 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mounted_tall_notice_yields_to_the_active_line_above_the_bottom_clearance() {
+        let viewport = size(px(960.0), px(640.0));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let mut core = Core::new(ApproxTextEngine, viewport);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: viewport,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<SplitNotificationWorkbench>(|| ()));
+        let mut mounted = Mounted::default();
+        settle(&mut core, &mut mounted);
+        let shell = MOUNTED.with(|slot| slot.take().expect("split workbench"));
+        let (left, right) = inspect(&mut core, {
+            let shell = shell.clone();
+            move || (shell.primary().unwrap(), shell.visible_split().unwrap())
+        });
+        let initial = left.source.snapshot().unwrap();
+        inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                shell.notifications.post(
+                    "tall-activity",
+                    Severity::Error,
+                    "Tall error",
+                    "The workspace error is still available.\n".repeat(18),
+                    None,
+                );
+            }
+        });
+        settle(&mut core, &mut mounted);
+        let expand = mounted.button_text("展开详情").expect("long error can expand");
+        assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
+        settle(&mut core, &mut mounted);
+        assert!(mounted.button_text("收起详情").is_some());
+        let card = core.measure(*mounted.cards.iter().next().unwrap()).unwrap();
+        let card_top = card.page.y.0;
+        let card_bottom = card_top + card.frame.size.height.0;
+        let card_left = card.page.x.0;
+        let card_right = card_left + card.frame.size.width.0;
+
+        let column = 30;
+        let first = EditorPosition::new(0, column);
+        let target = inspect(&mut core, {
+            let right = right.clone();
+            move || {
+                let api = right.reference.api::<EditorApi>().unwrap();
+                let (caret, height) = api.caret_viewport_bounds().unwrap();
+                let viewport_bottom =
+                    caret.page_bounds.origin.y.0 - api.viewport_caret_top().unwrap() + height;
+                let box_at = |position| {
+                    api.range_bounds(EditorRange::new(position, position))[0].page_bounds
+                };
+                let first_box = box_at(first);
+                assert!(card_top - (first_box.origin.y.0 + first_box.size.height.0) >= 8.0);
+                (1..24)
+                    .map(|line| EditorPosition::new(line, column))
+                    .find(|&position| {
+                        let line = box_at(position);
+                        let y = line.origin.y.0;
+                        let intersection = (y + line.size.height.0).min(card_bottom)
+                            - y.max(card_top);
+                        viewport_bottom - y >= 120.0
+                            && intersection >= 8.0
+                            && line.origin.x.0 > card_left
+                            && line.origin.x.0 < card_right
+                    })
+                    .expect("a real visible right line overlaps the expanded card beyond 96 DIP")
+            }
+        });
+
+        // Focus the left group at the same document position first. Its caret
+        // lies outside the notification lane, although its line has the same Y.
+        for (group, doc) in [(1, left.clone()), (2, right.clone())] {
+            mounted.focus = None;
+            inspect(&mut core, {
+                let shell = shell.clone();
+                let doc = doc.clone();
+                move || {
+                    doc.reference
+                        .api::<EditorApi>()
+                        .unwrap()
+                        .set_selections(vec![EditorSelection::caret(target)]);
+                    shell.focus_group(group);
+                }
+            });
+            settle(&mut core, &mut mounted);
+            let focus = mounted.focus.expect("the actual source editor requests focus");
+            assert!(core.component_event(focus, EventKind::Focus, &EventPayload::None));
+            settle(&mut core, &mut mounted);
+            let (x, y, row_height, from_bottom) = inspect(&mut core, move || {
+                assert_eq!(doc.editing_focus.get(), Some(false));
+                let api = doc.reference.api::<EditorApi>().unwrap();
+                let (caret, height) = api.caret_viewport_bounds().unwrap();
+                (
+                    caret.page_bounds.origin.x.0,
+                    caret.page_bounds.origin.y.0,
+                    caret.page_bounds.size.height.0,
+                    height - api.viewport_caret_top().unwrap(),
+                )
+            });
+            assert!(from_bottom >= 120.0);
+            assert!((y + row_height).min(card_bottom) - y.max(card_top) >= 8.0);
+            if group == 1 {
+                assert!(x < card_left);
+                assert!(mounted.button_text("收起详情").is_some());
+                assert!(mounted.label("1 条通知暂时收起").is_none());
+            } else {
+                assert!(x > card_left && x < card_right);
+            }
+        }
+
+        let notice_state = |core: &mut Core<ApproxTextEngine>| {
+            let shell = shell.clone();
+            inspect(core, move || shell.notifications.display.get())
+        };
+        for _ in 0..2 {
+            assert!(notice_state(&mut core).visible.is_empty());
+            assert!(mounted.label("1 条通知暂时收起").is_some());
+            settle(&mut core, &mut mounted);
+        }
+
+        inspect(&mut core, {
+            let right = right.clone();
+            move || {
+                let api = right.reference.api::<EditorApi>().unwrap();
+                assert_eq!(api.selections(), [EditorSelection::caret(target)]);
+                api.set_selections(vec![EditorSelection::caret(first)]);
+            }
+        });
+        settle(&mut core, &mut mounted);
+        let state = notice_state(&mut core);
+        assert_eq!(state.visible, [1]);
+        assert_eq!(state.detail, [(1, 1, true)]);
+        assert!(mounted.button_text("收起详情").is_some());
+        assert!(mounted.label("1 条通知暂时收起").is_none());
+        let after = left.source.snapshot().unwrap();
+        assert_eq!(after.revision, initial.revision);
+        assert_eq!(after.rope.to_string(), initial.rope.to_string());
     }
 
     #[test]
