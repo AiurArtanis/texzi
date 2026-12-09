@@ -24,6 +24,7 @@ use update_release::{CheckError, Distribution, Offer, RELEASE_PAGE};
 
 const REMIND_AFTER: Duration = Duration::from_secs(24 * 3600);
 const INSTALL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(3600);
+const CHECKSUM_NOTICE_KEY: &str = "updates.checksum-failed";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
@@ -38,6 +39,10 @@ enum State {
     Ready(Arc<update_msix::Staged>),
     Applying,
     Failed(String),
+    ChecksumFailed {
+        error: String,
+        offer: Offer,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -95,7 +100,7 @@ impl Controller {
         ) {
             return;
         }
-        let ticket = self.next_request();
+        let ticket = self.begin_request(shell);
         let distribution = self.distribution;
         let controller = self.clone();
         let shell = Rc::downgrade(shell);
@@ -164,6 +169,12 @@ impl Controller {
             };
             let _ = controller.state.try_set(next);
         });
+    }
+
+    fn begin_request(&self, shell: &Shell) -> u64 {
+        let id = self.next_request();
+        shell.notifications.dismiss_source(CHECKSUM_NOTICE_KEY);
+        id
     }
 
     fn next_request(&self) -> u64 {
@@ -372,7 +383,20 @@ impl Controller {
         {
             return;
         }
-        let id = self.next_request();
+        self.start_download(shell, offer);
+    }
+
+    fn retry_checksum(self: &Rc<Self>, shell: &Rc<Shell>, id: u64) {
+        if self.request.get() == id
+            && self.distribution == Distribution::Installed
+            && let State::ChecksumFailed { offer, .. } = self.state.get_untracked()
+        {
+            self.start_download(shell, offer);
+        }
+    }
+
+    fn start_download(self: &Rc<Self>, shell: &Rc<Shell>, offer: Offer) {
+        let id = self.begin_request(shell);
         let received = Arc::<Progress>::default();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_download.replace(Some(cancel.clone()));
@@ -385,34 +409,69 @@ impl Controller {
         spawn(async move {
             let result = blocking(move || update_msix::download(offer, &cancel, &received.bytes))
                 .await
-                .unwrap_or_else(|_| Err("更新下载任务中断。".into()));
-            if controller.request.get() != id {
-                return;
-            }
-            controller.cancel_download.replace(None);
-            let next = match result {
-                Ok(update) => {
-                    if let Some(shell) = shell.upgrade() {
-                        let open = Rc::downgrade(&shell);
-                        shell.notifications.post(
-                            "updates.ready",
-                            notifications::Severity::Success,
-                            "更新已就绪",
-                            "更新包已验证，重启前可保留编辑草稿。",
-                            Some(notifications::Action::new("查看更新", move || {
-                                if let Some(shell) = open.upgrade() {
-                                    shell.settings_view.open_updates();
-                                    shell.open_settings(true);
-                                }
-                            })),
-                        );
-                    }
-                    State::Ready(Arc::new(update))
-                }
-                Err(error) => State::Failed(error),
-            };
-            let _ = controller.state.try_set(next);
+                .unwrap_or_else(|_| Err("更新下载任务中断。".to_owned().into()));
+            controller.finish_download(shell.upgrade().as_ref(), id, result);
         });
+    }
+
+    fn finish_download(
+        self: &Rc<Self>,
+        shell: Option<&Rc<Shell>>,
+        id: u64,
+        result: Result<update_msix::Staged, update_msix::DownloadError>,
+    ) {
+        if self.request.get() != id {
+            return;
+        }
+        self.cancel_download.replace(None);
+        let next = match result {
+            Ok(update) => {
+                if let Some(shell) = shell {
+                    let open = Rc::downgrade(shell);
+                    shell.notifications.post(
+                        "updates.ready",
+                        notifications::Severity::Success,
+                        "更新已就绪",
+                        "更新包已验证，重启前可保留编辑草稿。",
+                        Some(notifications::Action::new("查看更新", move || {
+                            if let Some(shell) = open.upgrade() {
+                                shell.settings_view.open_updates();
+                                shell.open_settings(true);
+                            }
+                        })),
+                    );
+                }
+                State::Ready(Arc::new(update))
+            }
+            Err(update_msix::DownloadError::Verification(
+                error @ update_msix::VerifyError::Checksum,
+            )) => {
+                let State::Downloading { offer, .. } = self.state.get_untracked() else {
+                    return;
+                };
+                let error = error.message();
+                if let Some(shell) = shell {
+                    let controller = Rc::downgrade(self);
+                    let active = Rc::downgrade(shell);
+                    shell.notifications.post(
+                        CHECKSUM_NOTICE_KEY,
+                        notifications::Severity::Error,
+                        "更新包完整性校验失败",
+                        format!("{error} 已中止升级，当前版本可继续使用。"),
+                        Some(notifications::Action::new("重试下载", move || {
+                            if let (Some(controller), Some(shell)) =
+                                (controller.upgrade(), active.upgrade())
+                            {
+                                controller.retry_checksum(&shell, id);
+                            }
+                        })),
+                    );
+                }
+                State::ChecksumFailed { error, offer }
+            }
+            Err(error) => State::Failed(error.message()),
+        };
+        let _ = self.state.try_set(next);
     }
 
     pub(super) fn handle_close(self: &Rc<Self>, shell: &Rc<Shell>) -> bool {
@@ -948,7 +1007,7 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                         .into_element()
                 }
                 State::Applying => text("正在保护会话并准备安装更新…").into_element(),
-                State::Failed(error) => {
+                State::Failed(error) | State::ChecksumFailed { error, .. } => {
                     let model = controller.clone();
                     let retry_shell = shell.clone();
                     view()
@@ -971,4 +1030,214 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                 }
             }
         }))
+}
+
+#[cfg(test)]
+mod download_notice_tests {
+    use super::*;
+    use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+    use nsh_core::{ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os};
+    use std::collections::HashMap;
+
+    const TITLE: &str = "错误：更新包完整性校验失败";
+    const RETRY: &str = "重试下载";
+
+    thread_local! {
+        static MOUNTED: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn UpdateNoticeWorkbench() -> impl IntoElement {
+        let shell = Shell::new();
+        shell.add_blank();
+        MOUNTED.with(|mounted| mounted.replace(Some(shell.clone())));
+        super::super::render_shell(shell)
+    }
+
+    fn read_notices(core: &mut Core<ApproxTextEngine>, nodes: &mut HashMap<NodeId, Arc<str>>) {
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props } => {
+                if let Some(label) = props.accessibility.label {
+                    nodes.insert(id, label);
+                }
+            }
+            MountItem::Delete { id } => {
+                nodes.remove(&id);
+            }
+            _ => {}
+        });
+    }
+
+    fn with_workbench(run: impl FnOnce(&mut Core<ApproxTextEngine>, Rc<Shell>, Rc<Controller>)) {
+        let size = Size::new(px(960.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<UpdateNoticeWorkbench>(|| ()));
+        settle_layout(&mut core, |_| {});
+        let shell = MOUNTED.with(|mounted| mounted.take().unwrap());
+        let controller = inspect(&mut core, || {
+            Rc::new(Controller {
+                distribution: Distribution::Installed,
+                ..Rc::into_inner(Controller::new()).unwrap()
+            })
+        });
+        run(&mut core, shell, controller);
+    }
+
+    fn fail_checksum(
+        controller: &Rc<Controller>,
+        shell: &Rc<Shell>,
+        request: u64,
+        patch: u64,
+    ) -> Offer {
+        let offer = Offer {
+            version: semver::Version::new(0, 6, patch),
+            notes: String::new(),
+            source: "offline-test-no-uri".into(),
+            bytes: 16,
+            sha256: [0x42; 32],
+        };
+        controller.state.set(State::Downloading {
+            offer: offer.clone(),
+            received: Arc::default(),
+        });
+        controller.finish_download(
+            Some(shell),
+            request,
+            Err(update_msix::DownloadError::Verification(
+                update_msix::VerifyError::Checksum,
+            )),
+        );
+        offer
+    }
+
+    fn button(nodes: &HashMap<NodeId, Arc<str>>, name: &str) -> Option<NodeId> {
+        nodes
+            .iter()
+            .find_map(|(&id, label)| (label.as_ref() == name).then_some(id))
+    }
+
+    #[test]
+    fn mounted_checksum_failure_is_persistent_and_its_retry_is_consumed_once() {
+        use nsh_core::time::{Clock, now};
+
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        with_workbench(|core, shell, controller| {
+            let mut nodes = HashMap::new();
+            let (offer, request) = inspect(core, {
+                let controller = controller.clone();
+                move || {
+                    let request = controller.begin_request(&shell);
+                    (fail_checksum(&controller, &shell, request, 1), request)
+                }
+            });
+            read_notices(core, &mut nodes);
+            clock.advance_to(now() + Duration::from_secs(30));
+            read_notices(core, &mut nodes);
+            assert!(
+                button(&nodes, TITLE).is_some(),
+                "completed checksum failure must display its persistent workbench alert"
+            );
+            let retry = button(&nodes, RETRY).unwrap();
+            assert!(core.component_event(retry, EventKind::Press, &EventPayload::None));
+            let (state, after) = inspect(core, move || {
+                let result = (controller.state.get_untracked(), controller.request.get());
+                controller.cancel();
+                result
+            });
+            assert!(matches!(state, State::Downloading { offer: next, .. } if next == offer));
+            assert_eq!(after, request + 1);
+            read_notices(core, &mut nodes);
+            assert!(button(&nodes, TITLE).is_none());
+            assert!(!core.component_event(retry, EventKind::Press, &EventPayload::None));
+        });
+    }
+
+    #[test]
+    fn newer_download_replaces_only_its_own_stale_checksum_action() {
+        with_workbench(|core, shell, controller| {
+            let mut nodes = HashMap::new();
+            inspect(core, {
+                let (controller, shell) = (controller.clone(), shell.clone());
+                move || {
+                    shell.notifications.post(
+                        "different-warning",
+                        notifications::Severity::Warning,
+                        "Unrelated pending warning",
+                        "",
+                        Some(notifications::Action::new("Handle warning", || {})),
+                    );
+                    let request = controller.begin_request(&shell);
+                    fail_checksum(&controller, &shell, request, 1);
+                }
+            });
+            read_notices(core, &mut nodes);
+            let old = button(&nodes, RETRY).expect("request A action");
+            let warning = button(&nodes, "警告：Unrelated pending warning").unwrap();
+            let request = inspect(core, {
+                let (controller, shell) = (controller.clone(), shell.clone());
+                move || {
+                    let request = controller.begin_request(&shell);
+                    controller.state.set(State::Checking);
+                    request
+                }
+            });
+            read_notices(core, &mut nodes);
+            let visible_while_checking = button(&nodes, RETRY).is_some();
+            let (offer, request) = inspect(core, {
+                let (controller, shell) = (controller.clone(), shell.clone());
+                move || {
+                    assert_eq!(controller.request.get(), request);
+                    let request = controller.begin_request(&shell);
+                    (fail_checksum(&controller, &shell, request, 2), request)
+                }
+            });
+            read_notices(core, &mut nodes);
+            let delivered_old = core.component_event(old, EventKind::Press, &EventPayload::None);
+            let current = inspect(core, {
+                let controller = controller.clone();
+                move || {
+                    let current = controller.request.get();
+                    if delivered_old {
+                        controller.cancel();
+                    }
+                    current
+                }
+            });
+            assert!(
+                !visible_while_checking && !delivered_old && current == request,
+                "superseded A action stayed visible={visible_while_checking}, delivered={delivered_old}, request={current} expected={request}"
+            );
+            assert_eq!(
+                button(&nodes, "警告：Unrelated pending warning"),
+                Some(warning)
+            );
+            let new = button(&nodes, RETRY).expect("fresh request B action");
+            assert_ne!(old, new);
+            assert!(core.component_event(new, EventKind::Press, &EventPayload::None));
+            let (state, current) = inspect(core, move || {
+                let result = (controller.state.get_untracked(), controller.request.get());
+                controller.cancel();
+                result
+            });
+            assert_eq!(current, request + 1);
+            assert!(matches!(state, State::Downloading { offer: next, .. } if next == offer));
+            read_notices(core, &mut nodes);
+            assert!(!core.component_event(new, EventKind::Press, &EventPayload::None));
+            assert_eq!(
+                button(&nodes, "警告：Unrelated pending warning"),
+                Some(warning)
+            );
+        });
+    }
 }

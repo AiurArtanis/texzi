@@ -331,6 +331,18 @@ impl Center {
         });
     }
 
+    pub(super) fn dismiss_source(self: &Rc<Self>, key: &'static str) {
+        if self
+            .queue
+            .borrow()
+            .entries
+            .iter()
+            .any(|entry| entry.notice.key == key)
+        {
+            self.change(|queue| queue.entries.retain(|entry| entry.notice.key != key));
+        }
+    }
+
     fn activate(self: &Rc<Self>, id: u64) {
         if let Some(notice) = self.change(|queue| queue.remove(id))
             && let Some(action) = &notice.action
@@ -968,6 +980,7 @@ mod tests {
             stack: Option<NodeId>,
             parents: HashMap<NodeId, NodeId>,
             buttons: HashSet<NodeId>,
+            labels: HashMap<NodeId, Arc<str>>,
             texts: HashMap<NodeId, (Arc<AttributedText>, TextLayout, Size<Points>)>,
             scroll: HashMap<NodeId, Size<Points>>,
         }
@@ -985,6 +998,16 @@ mod tests {
                         if props.accessibility.role == AccessibilityRole::Button {
                             self.buttons.insert(id);
                         }
+                        if let Some(label) = props.accessibility.label {
+                            self.labels.insert(id, label);
+                        }
+                    }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        if let Some(label) = label {
+                            self.labels.insert(id, label);
+                        } else {
+                            self.labels.remove(&id);
+                        }
                     }
                     MountItem::Text {
                         id,
@@ -1001,6 +1024,7 @@ mod tests {
                         self.parents.remove(&id);
                         self.texts.remove(&id);
                         self.buttons.remove(&id);
+                        self.labels.remove(&id);
                         self.scroll.remove(&id);
                     }
                     MountItem::Remove { id } => {
@@ -1025,6 +1049,12 @@ mod tests {
                         (entry.0.text == value && self.in_stack(*id)).then_some(entry)
                     })
                     .expect("mounted notification text")
+            }
+
+            fn labeled(&self, title: &str) -> Option<NodeId> {
+                self.labels
+                    .iter()
+                    .find_map(|(&id, label)| (label.as_ref() == title).then_some(id))
             }
 
             fn button(&self, title: &str) -> Option<NodeId> {
@@ -1213,6 +1243,64 @@ mod tests {
         assert!(core.component_event(collapse, EventKind::Press, &EventPayload::None));
         nodes.update(&mut core);
         assert_eq!(engine.lines(&nodes.body(&long).1).len(), 3);
+
+        inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                for number in 0..3 {
+                    shell.notifications.post(
+                        "newer",
+                        Severity::Error,
+                        format!("Newer error {number}"),
+                        "",
+                        None,
+                    );
+                }
+            }
+        });
+        nodes.update(&mut core);
+        let browse = nodes.labeled("还有 2 条通知").expect("narrow overflow");
+        assert!(core.component_event(browse, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        let expand = nodes.button(EXPAND).expect("older detail after browsing");
+        assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        let before_language = inspect(&mut core, {
+            let shell = shell.clone();
+            move || shell.notifications.display.get()
+        });
+        assert_eq!(before_language.visible.len(), 2);
+        assert_eq!(before_language.overflow, 2);
+        assert_eq!(engine.lines(&nodes.body(&long).1).len(), 18);
+
+        let language = nodes
+            .labeled("选择语言模式（当前：纯文本）")
+            .expect("language button");
+        assert!(core.component_event(language, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        let cancel_language = nodes.labeled("取消语言选择").expect("language dialog");
+        assert!(nodes.button(COLLAPSE).is_none());
+        assert!(nodes.labeled("4 条通知暂时收起").is_some());
+        assert!(core.component_event(cancel_language, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        let after_language = inspect(&mut core, move || shell.notifications.display.get());
+        assert!(
+            after_language == before_language,
+            "restore the same page, order and detail flags"
+        );
+        assert!(nodes.button(COLLAPSE).is_some());
+        assert_eq!(engine.lines(&nodes.body(&long).1).len(), 18);
+        eprintln!(
+            "language cancel restored notification IDs {:?}, {} waiting, and 18 rendered detail lines",
+            after_language.visible, after_language.overflow
+        );
+
+        let close = nodes.labeled("关闭通知：Scrollable error").unwrap();
+        assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
+        nodes.update(&mut core);
+        assert!(nodes.labeled("错误：Scrollable error").is_none());
+        assert!(nodes.labeled("还有 1 条通知").is_some());
+        assert!(!core.component_event(close, EventKind::Press, &EventPayload::None));
     }
 
     #[test]

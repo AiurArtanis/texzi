@@ -44,6 +44,26 @@ impl VerifyError {
     }
 }
 
+pub(super) enum DownloadError {
+    Verification(VerifyError),
+    Other(String),
+}
+
+impl DownloadError {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Verification(error) => error.message(),
+            Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for DownloadError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 impl Identity {
     pub(super) fn current() -> Option<Self> {
         use windows_sys::Win32::{
@@ -267,7 +287,7 @@ pub(super) fn download(
     offer: Offer,
     cancelled: &AtomicBool,
     received: &AtomicU64,
-) -> Result<Staged, String> {
+) -> Result<Staged, DownloadError> {
     stage_from(offer, cancelled, received, |source| {
         client(Duration::from_secs(90))
             .get(source)
@@ -283,7 +303,7 @@ fn stage_from<R: Read>(
     cancelled: &AtomicBool,
     received: &AtomicU64,
     open: impl FnOnce(&str) -> Result<R, String>,
-) -> Result<Staged, String> {
+) -> Result<Staged, DownloadError> {
     let current = Identity::current().ok_or_else(|| "无法确认当前安装包身份。".to_owned())?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let time = SystemTime::now()
@@ -334,8 +354,8 @@ fn stage_from<R: Read>(
         &current,
         &staged.offer,
     )
-    .map_err(VerifyError::message)?;
-    verify_windows_trust(&staged.path()).map_err(VerifyError::message)?;
+    .map_err(DownloadError::Verification)?;
+    verify_windows_trust(&staged.path()).map_err(DownloadError::Verification)?;
     assert_live()?;
     Ok(staged)
 }
