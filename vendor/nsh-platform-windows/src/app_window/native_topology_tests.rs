@@ -227,11 +227,10 @@ impl Fixture {
         options.options.kind = WindowKind::Normal;
         options.options.attributes.activate = Some(false);
         options.options.attributes.title = Some(format!("Texzi #69 private fixture {name}"));
-        options.options.attributes.title_bar = Some(TitleBarOptions {
-            style: TitleBarStyle::Hidden,
-            height: Some(Points(38.0)),
-            ..Default::default()
-        });
+        let mut title_bar = TitleBarOptions::default();
+        title_bar.style = TitleBarStyle::Hidden;
+        title_bar.height = Some(Points(38.0));
+        options.options.attributes.title_bar = Some(title_bar);
         options.options.attributes.close_on_press = Some(true);
         if name == BLITZ {
             options.options.attributes.min_size = Some(Some(size(Points(360.0), Points(260.0))));
