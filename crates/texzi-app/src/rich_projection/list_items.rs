@@ -529,12 +529,13 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
         format!("\n{}", continuation(&item, &projection.source)?)
     };
     let verify = |text| verified(projection, next, vec![(at..at, text)])?.pop();
-    if hard_break && starts_atx_heading(projection.source.get(at..)?) {
+    let suffix = projection.source.get(at..)?;
+    if hard_break && (starts_atx_heading(suffix) || suffix.starts_with('>')) {
         if let Some(edit) = verify(insertion.clone()) {
             return Some(edit);
         }
-        // A literal '#' in the middle of a paragraph may start an ATX heading
-        // after the break. Escape only the original, unmarked text at the caret.
+        // Moving literal text to the next line can start a heading or quote.
+        // Only escape a single unmarked source character at the caret.
         let unit = block.text_map.unit_at(position)?;
         let right = caret.parent().maybe_child(caret.index(caret.depth))?;
         if unit.source != (at..at + 1) || !right.is_text() || !right.marks().is_empty() {
