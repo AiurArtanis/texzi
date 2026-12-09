@@ -4465,7 +4465,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             second,
                             content,
                         ))
-                        .child(find_panel::overlay(s.clone(), doc))
+                        .child(find_panel::overlay(s.clone(), doc, toolbar_inset))
                         .child(text_transform_panel::overlay(s, second)),
                 )
                 .child(when(

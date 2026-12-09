@@ -11,7 +11,11 @@ use texzi_search::Rope;
 #[cfg(test)]
 mod layout_tests;
 
-pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+pub(in crate::app_shell) fn overlay(
+    s: Rc<Shell>,
+    doc: Rc<Document>,
+    toolbar_inset: Memo<Points>,
+) -> impl IntoElement {
     let observer = s.clone();
     let rich_doc = doc.clone();
     effect(move || {
@@ -386,7 +390,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 ));
             view()
                 .absolute()
-                .top(px(10.0))
+                .top(move || toolbar_inset.get() + px(10.0))
                 .left(px(metric("findInset")))
                 .right(px(metric("findInset")))
                 .items_end()
