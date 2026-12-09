@@ -613,7 +613,8 @@ mod tests {
         Size, element::Root, tailwind::state::FOCUSED,
     };
 
-    const PARAGRAPHS: &str = "First paragraph.\r\n\r\nSecond paragraph.\n\nThird paragraph.\n";
+    const PARAGRAPHS: &str =
+        "First paragraph.\r\n\r\nSecond paragraph.\n\nThird paragraph.\n\n> Quoted paragraph.\n";
 
     fn spotlight_source() -> String {
         let rest = (4..=80)
@@ -671,12 +672,13 @@ mod tests {
         core.mount_root(&Root::new::<SpotlightWorkbench>(|| ()));
 
         let mut bands = HashMap::new();
+        let mut contexts = std::collections::HashSet::new();
         let mut parents = HashMap::new();
         let mut stacks = HashMap::<NodeId, Vec<NodeId>>::new();
         let mut styles = HashMap::<NodeId, Box<ViewStyle>>::new();
-        let mut painted_ink = HashMap::<NodeId, Color>::new();
+        let mut painted_ink = HashMap::<NodeId, (Color, bool)>::new();
         let mut pointer = HashMap::new();
-        let mut settle = |core: &mut Core<_>| {
+        let mut settle = |core: &mut Core<_>, quote: bool| {
             settle_layout(core, |item| match item {
                 MountItem::Insert {
                     child,
@@ -696,23 +698,29 @@ mod tests {
                     {
                         bands.insert(id, ());
                     }
+                    if props.test_id.as_deref() == Some("texzi.writing.spotlight-context") {
+                        contexts.insert(id);
+                    }
                     pointer.insert(id, props.pointer_events);
                 }
                 MountItem::ViewStyle { id, style } => {
                     styles.insert(id, style);
                 }
                 MountItem::Text { id, text, .. } => {
-                    if text.text == "First paragraph."
+                    let quoted = text.text == "Quoted paragraph.";
+                    if quoted
+                        || text.text == "First paragraph."
                         || (text.text.starts_with("Paragraph ")
                             && text.text.ends_with(" retains its exact source."))
                     {
-                        painted_ink.insert(id, text.spans[0].style.color);
+                        painted_ink.insert(id, (text.spans[0].style.color, quoted));
                     } else {
                         painted_ink.remove(&id);
                     }
                 }
                 MountItem::Delete { id } => {
                     bands.remove(&id);
+                    contexts.remove(&id);
                     if let Some(parent) = parents.remove(&id) {
                         stacks
                             .get_mut(&parent)
@@ -741,17 +749,37 @@ mod tests {
                 visible.next().is_none(),
                 "only one active group draws Spotlight"
             );
-            let column = parents[&id];
+            let accent_column = parents[&id];
+            let accent_layer = parents[&accent_column];
+            let column = contexts
+                .iter()
+                .copied()
+                .find(|node| core.measure(*node).is_some())
+                .unwrap_or(accent_column);
             let veil_layer = parents[&column];
             let pane = parents[&veil_layer];
+            assert_eq!(parents[&accent_layer], pane);
             let stack = &stacks[&pane];
-            let (text_branch, ink) = painted_ink
+            let (text_branch, ink, quote_frame) = painted_ink
                 .iter()
-                .find_map(|(&id, &ink)| {
+                .find_map(|(&id, &(ink, quoted))| {
+                    if quoted != quote {
+                        return None;
+                    }
                     let mut branch = id;
+                    let mut quote_frame = None;
                     while let Some(&parent) = parents.get(&branch) {
+                        if quote
+                            && styles.get(&branch).is_some_and(|style| {
+                                style.borders.widths.left == px(3.0)
+                                    && !style.borders.colors[3].is_transparent()
+                                    && !style.background_color.is_transparent()
+                            })
+                        {
+                            quote_frame = core.measure(branch);
+                        }
                         if parent == pane {
-                            return Some((branch, ink));
+                            return Some((branch, ink, quote_frame));
                         }
                         branch = parent;
                     }
@@ -762,6 +790,24 @@ mod tests {
             let beneath_text = stack_position(veil_layer) < stack_position(text_branch);
             let marker = parents.iter().find(|(_, parent)| **parent == id).unwrap().0;
             let marker_color = styles[marker].background_color;
+            if quote {
+                let quote =
+                    quote_frame.expect("the current quote has its 3 DIP border and filled box");
+                let active_mark = core.measure(*marker).expect("laid-out quote accent");
+                assert!(active_mark.page.x < quote.page.x + px(3.0));
+                assert!(active_mark.page.x + active_mark.frame.size.width > quote.page.x);
+                assert!(active_mark.page.y >= quote.page.y);
+                assert!(
+                    active_mark.page.y + active_mark.frame.size.height
+                        <= quote.page.y + quote.frame.size.height
+                );
+                eprintln!("quote border={quote:?}, marker={active_mark:?}, order={stack:?}");
+                assert!(
+                    stack_position(accent_layer) > stack_position(text_branch),
+                    "the system Highlight accent must paint over the quote's 3 DIP border"
+                );
+                assert_eq!(marker_color, Color::from(nsh_core::color::rgb(SYSTEM[2])));
+            }
             let mut regions: Vec<_> =
                 parents
                     .iter()
@@ -787,7 +833,7 @@ mod tests {
             regions.sort_by(|(a, ..), (b, ..)| a.page.y.0.total_cmp(&b.page.y.0));
             (band, marker_color, regions, beneath_text, ink)
         };
-        let _ = settle(&mut core);
+        let _ = settle(&mut core, false);
         let (_, _, right) = SPOTLIGHT.with(|slot| slot.take().unwrap());
         let visual = SPOTLIGHT_VISUALS.with(|slot| slot.take().unwrap());
         inspect(&mut core, {
@@ -826,7 +872,7 @@ mod tests {
                 let visual = visual.clone();
                 move || visual(transparency, mica, contrast)
             });
-            let (band, marker, regions, beneath_text, ink) = settle(&mut core);
+            let (band, marker, regions, beneath_text, ink) = settle(&mut core, false);
             let (paper, tint, selection, selected_ink) = inspect(&mut core, || {
                 (
                     current_color("paper"),
@@ -915,7 +961,10 @@ mod tests {
             }
         }
 
-        inspect(&mut core, move || visual(Some(false), false, None));
+        inspect(&mut core, {
+            let visual = visual.clone();
+            move || visual(Some(false), false, None)
+        });
         for reverse in [false, true] {
             inspect(&mut core, {
                 let right = right.clone();
@@ -926,7 +975,7 @@ mod tests {
                     api.set_selection(anchor, head);
                 }
             });
-            let _ = settle(&mut core);
+            let _ = settle(&mut core, false);
             inspect(&mut core, {
                 let right = right.clone();
                 move || {
@@ -937,7 +986,7 @@ mod tests {
                         .set_scroll_top(850.0)
                 }
             });
-            let (band, _, regions, beneath_text, _) = settle(&mut core);
+            let (band, _, regions, beneath_text, _) = settle(&mut core, false);
             let [(veil, filters, _)] = regions.as_slice() else {
                 panic!("only the non-zero side is painted, reverse={reverse}: {regions:?}")
             };
@@ -950,6 +999,20 @@ mod tests {
             }
             eprintln!("reduced edge reverse={reverse}: band={band:?}, veil={veil:?}");
         }
+
+        inspect(&mut core, move || {
+            visual(Some(false), false, Some(SYSTEM));
+            let api = right.rich_reference.api::<RichEditorApi>().unwrap();
+            let state = api.selection_state();
+            let quoted = (0..3)
+                .map(|index| state.doc().child(index).node_size() as u32)
+                .sum::<u32>()
+                + 3;
+            api.set_selection(quoted, quoted);
+            api.set_scroll_top(0.0);
+        });
+        let (_, _, regions, beneath_text, _) = settle(&mut core, true);
+        assert!(beneath_text && regions.len() == 2);
     }
 
     #[test]
