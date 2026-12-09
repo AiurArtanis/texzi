@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn spotlight_mounts_both_fallback_regions_and_keeps_system_highlight() {
-        use nsh_core::{Color, Filter, Points, ViewStyle};
+        use nsh_core::{Color, Filter, GradientKind, Points, ViewStyle, geometry::percentage};
         use std::collections::HashMap;
 
         let size = Size::new(px(960.0), px(640.0));
@@ -810,11 +810,14 @@ mod tests {
             let stack_position = |id| stack.iter().position(|&child| child == id).unwrap();
             let beneath_text = stack_position(veil_layer) < stack_position(text_branch);
             let marker = parents.iter().find(|(_, parent)| **parent == id).unwrap().0;
-            let marker_color = styles[marker].background_color;
+            let marker_style = &styles[marker];
+            let marker_color = marker_style.background_color;
+            let active_mark = core.measure(*marker).expect("laid-out active accent");
+            assert_eq!(active_mark.frame.size.width, px(2.5));
+            assert!(marker_style.border_radius >= px(1.25));
             if quote {
                 let quote =
                     quote_frame.expect("the current quote has its 3 DIP border and filled box");
-                let active_mark = core.measure(*marker).expect("laid-out quote accent");
                 assert!(active_mark.page.x < quote.page.x + px(3.0));
                 assert!(active_mark.page.x + active_mark.frame.size.width > quote.page.x);
                 assert!(active_mark.page.y >= quote.page.y);
@@ -852,7 +855,17 @@ mod tests {
                     })
                     .collect();
             regions.sort_by(|(a, ..), (b, ..)| a.page.y.0.total_cmp(&b.page.y.0));
-            (band, marker_color, regions, beneath_text, ink)
+            let images = marker_style
+                .effects
+                .as_ref()
+                .map_or_else(Vec::new, |effects| effects.background_images.clone());
+            (
+                band,
+                (marker_color, active_mark.frame.size, images),
+                regions,
+                beneath_text,
+                ink,
+            )
         };
         let _ = settle(&mut core, false);
         let (_, _, right) = SPOTLIGHT.with(|slot| slot.take().unwrap());
@@ -869,8 +882,10 @@ mod tests {
         const SYSTEM: [u32; 4] = [0x172c41, 0xffecc1, 0x78e5ae, 0x102318];
         let visual = Rc::new(visual);
         let mut samples = Vec::new();
+        let mut marker_samples = Vec::new();
         for (label, transparency, mica, contrast, dark) in [
             ("ordinary", Some(true), true, None, false),
+            ("ordinary dark", Some(true), true, None, true),
             ("no Mica", None, false, None, false),
             ("reduced light", Some(false), false, None, false),
             ("reduced dark", Some(false), false, None, true),
@@ -894,12 +909,13 @@ mod tests {
                 move || visual(transparency, mica, contrast)
             });
             let (band, marker, regions, beneath_text, ink) = settle(&mut core, false);
-            let (paper, tint, selection, selected_ink) = inspect(&mut core, || {
+            let (paper, tint, selection, selected_ink, iris) = inspect(&mut core, || {
                 (
                     current_color("paper"),
                     current_color("paper-subtle"),
                     current_color("selected-bg"),
                     current_color("selected-text"),
+                    current_color("iris"),
                 )
             });
             if contrast.is_none() {
@@ -918,15 +934,21 @@ mod tests {
                 "{label}: band={band:?}, marker={marker:?}, regions={regions:?}, beneath_text={beneath_text}, ink={ink:?}"
             );
             if contrast.is_some() {
-                assert_eq!(marker, Color::from(nsh_core::color::rgb(SYSTEM[2])));
+                assert_eq!(marker.0, Color::from(nsh_core::color::rgb(SYSTEM[2])));
                 assert_eq!(ink, Color::from(nsh_core::color::rgb(SYSTEM[1])));
-                assert_eq!(Color::from(selection), marker);
+                assert_eq!(Color::from(selection), marker.0);
                 assert_eq!(
                     Color::from(selected_ink),
                     Color::from(nsh_core::color::rgb(SYSTEM[3]))
                 );
                 assert!(selected_ink.contrast_ratio(selection) >= 4.5);
             }
+            marker_samples.push((
+                label,
+                transparency != Some(false) && contrast.is_none(),
+                marker,
+                iris,
+            ));
             samples.push((
                 label,
                 transparency,
@@ -979,6 +1001,38 @@ mod tests {
                         "{label}: ordinary blur and saturation"
                     );
                 }
+            }
+        }
+
+        for (label, glass, (base, size, images), iris) in marker_samples {
+            if glass {
+                let [gradient] = images.as_slice() else {
+                    panic!("{label}: expected one active accent gradient, got {images:?}");
+                };
+                assert_eq!(gradient.kind, GradientKind::Linear { angle: deg(180.0) });
+                assert!(!gradient.repeating);
+                let mut stops = Vec::new();
+                gradient.resolve_stops(size, &mut stops);
+                let solid = Color::from(iris);
+                let faded = Color::from(iris.opacity(0.35));
+                eprintln!("{label}: accent base={base:?}, resolved stops={stops:?}");
+                assert_eq!(
+                    (base, stops.as_slice()),
+                    (
+                        Color::TRANSPARENT,
+                        [
+                            (faded, percentage(0.0)),
+                            (solid, percentage(0.22)),
+                            (solid, percentage(0.78)),
+                            (faded, percentage(1.0)),
+                        ]
+                        .as_slice()
+                    ),
+                    "{label}: the background painter must receive one untinted base and both 22–78% plateaus"
+                );
+            } else {
+                assert_eq!(base, Color::from(iris), "{label}: solid accent");
+                assert!(images.is_empty(), "{label}: no gradient overlay");
             }
         }
 
