@@ -2,6 +2,8 @@
 #[cfg(test)]
 mod activity_geometry_tests;
 mod blitz;
+#[cfg(windows)]
+pub(crate) use blitz::WORK_AREA_WINDOW;
 mod breadcrumbs;
 mod caption_art;
 mod draft_close;

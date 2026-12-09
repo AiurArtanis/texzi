@@ -257,6 +257,7 @@ pub(crate) struct Surface {
     /// The app's appearance (`nsh.json`, `setColorScheme`): the color
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
+    pub(crate) work_area_window: Cell<Option<crate::app::WorkAreaWindow>>,
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
@@ -376,6 +377,7 @@ impl Surface {
             partial: RefCell::default(),
             environment: Cell::new(environment),
             appearance: Cell::default(),
+            work_area_window: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),

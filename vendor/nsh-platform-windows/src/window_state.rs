@@ -339,11 +339,16 @@ pub(crate) fn report_main(surface: &Surface) {
 /// The displays changed (or may have): tells the engine, and reports the
 /// main window again.
 pub(crate) fn displays_changed(surface: &Surface) {
+    refresh_displays(surface);
+    report_main(surface);
+    crate::app_window::work_areas_changed(surface);
+}
+
+pub(crate) fn refresh_displays(surface: &Surface) {
     if refresh() {
         let displays = displays();
         surface.control(|c| c.set_displays(displays));
     }
-    report_main(surface);
 }
 
 /// The mode `hwnd` itself is in: a hidden window may be held for another
@@ -606,6 +611,45 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
             )
         };
     }
+}
+
+/// Places an opted-in visible normal window on a known display. On a
+/// scale change reapply once at the new DPI, as for the initial placement.
+pub(crate) fn fit_live_window(hwnd: HWND, display: DisplayId, bounds: Bounds<Points>) -> bool {
+    for _ in 0..2 {
+        let dpi = window::dpi(hwnd);
+        let measured = window_rect(hwnd).and_then(|rect| frame_margins(hwnd, rect));
+        let Some(rect) = with_screens(|screens| {
+            let screen = screens.by_id(display)?;
+            let extent = if screen.scale == dpi as f32 / 96.0 {
+                measured.unwrap_or((0, 0, 0, 0))
+            } else {
+                (0, 0, 0, 0)
+            };
+            Some(outset(screen.native_bounds(bounds), extent))
+        }) else {
+            return false;
+        };
+        // SAFETY: a move of the retained window on its own UI thread.
+        let placed = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if placed.is_err() {
+            return false;
+        }
+        if window::dpi(hwnd) == dpi {
+            return true;
+        }
+    }
+    true
 }
 
 fn centered_rect(

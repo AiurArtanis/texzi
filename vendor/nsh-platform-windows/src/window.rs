@@ -1970,13 +1970,16 @@ fn window_api(
         WM_MOUSEACTIVATE if !shell.attrs().focusable => Some(Some(LRESULT(MA_NOACTIVATE as isize))),
         WM_ENTERSIZEMOVE => {
             shell.sizing.set(true);
+            if let Some(id) = data.window {
+                crate::app_window::move_started(surface, id);
+            }
             None
         }
         WM_EXITSIZEMOVE => {
             shell.sizing.set(false);
             crate::chrome::hold_ended(hwnd);
             match data.window {
-                Some(id) => crate::app_window::state_changed(surface, id),
+                Some(id) => crate::app_window::move_ended(surface, id),
                 None => crate::window_state::report_main(surface),
             }
             None

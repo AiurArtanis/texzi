@@ -120,6 +120,13 @@ pub enum AppSource {
     DevServer(String),
 }
 
+/// The app window that follows changes to its display work area.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkAreaWindow {
+    pub window_id: &'static str,
+    pub close_control: &'static str,
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -147,6 +154,8 @@ pub struct AppOptions {
     /// Enables the standalone host's default F11 full-screen shortcut.
     /// Apps that own full screen in their declared workbench can turn it off.
     pub host_full_screen_shortcut: bool,
+    /// The independent app window to keep reachable across display changes.
+    pub work_area_window: Option<WorkAreaWindow>,
     /// A see-through window (Electron's, Tauri's and winit's
     /// `transparent`): where the app draws nothing (no root background),
     /// the desktop shows, and translucent colors blend with it. The
@@ -242,6 +251,7 @@ impl Default for AppOptions {
             icon: None,
             size: (1200, 800),
             host_full_screen_shortcut: true,
+            work_area_window: None,
             transparent: false,
             skip_taskbar: false,
             components: Default::default(),
@@ -317,6 +327,7 @@ impl AppView {
     ) -> windows::core::Result<Rc<AppView>> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
+        surface.work_area_window.set(options.work_area_window);
         if options.notifications {
             crate::notifications::start_app(
                 &options.app_id,

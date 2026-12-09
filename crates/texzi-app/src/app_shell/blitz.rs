@@ -33,6 +33,13 @@ mod windows;
 
 pub(super) const DEFAULT_SHORTCUT: &str = "meta+b";
 const WINDOW_ID: &str = "texzi-blitz";
+const CLOSE_CONTROL_ID: &str = "texzi.blitz.close";
+#[cfg(windows)]
+pub(crate) const WORK_AREA_WINDOW: nsh_platform_windows::WorkAreaWindow =
+    nsh_platform_windows::WorkAreaWindow {
+        window_id: WINDOW_ID,
+        close_control: CLOSE_CONTROL_ID,
+    };
 const LAST_DISPLAY_KEY: &str = "texzi.blitz.lastDisplay";
 const RETRY_SHORTCUT_INTERVAL: Duration = Duration::from_secs(3);
 const FOCUS_SETTLE_INTERVAL: Duration = Duration::from_millis(24);
@@ -644,7 +651,7 @@ impl Blitz {
                     )
                     .child(
                         button()
-                            .test_id("texzi.blitz.close")
+                            .test_id(CLOSE_CONTROL_ID)
                             .accessibility_label("关闭闪写")
                             .w(px(27.0))
                             .h(px(27.0))

@@ -1,0 +1,486 @@
+use nsh_core::{
+    Bounds, Points,
+    desktop::{Display, DisplayId, WindowMode, WindowState},
+    geometry::{point, size},
+};
+
+/// A location read from the native window, never the desired placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Location {
+    pub display: DisplayId,
+    pub bounds: Bounds<Points>,
+}
+
+impl Location {
+    pub(super) fn read(state: WindowState) -> Option<Self> {
+        if !state.visible || state.minimized || state.mode != WindowMode::Normal {
+            return None;
+        }
+        let bounds = state.bounds;
+        if !bounds.origin.x.0.is_finite()
+            || !bounds.origin.y.0.is_finite()
+            || !bounds.size.width.0.is_finite()
+            || !bounds.size.height.0.is_finite()
+            || bounds.size.width.0 <= 0.0
+            || bounds.size.height.0 <= 0.0
+        {
+            return None;
+        }
+        Some(Self {
+            display: state.display?,
+            bounds,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkArea {
+    display: DisplayId,
+    screen: Bounds<Points>,
+    work: Bounds<Points>,
+    scale: f32,
+}
+
+impl From<&Display> for WorkArea {
+    fn from(display: &Display) -> Self {
+        Self {
+            display: display.id,
+            screen: display.bounds,
+            work: display.visible_bounds,
+            scale: display.scale_factor,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Decision {
+    Publish,
+    Hold,
+    Fit(Location),
+}
+
+#[derive(Default)]
+pub(super) struct Tracker {
+    anchor: Option<(WorkArea, Location)>,
+    pending: Option<WorkArea>,
+    protected: bool,
+}
+
+impl Tracker {
+    /// A native input loop or a placement dispatched by our app confirmed a
+    /// move. An ordinary position notification does not carry that intent.
+    pub(super) fn observe(
+        &mut self,
+        current: Location,
+        displays: &[Display],
+        deliberate_move: bool,
+        controls_reachable: impl FnOnce(&Display) -> Option<bool>,
+    ) -> Decision {
+        let current_display = displays
+            .iter()
+            .find(|display| display.id == current.display);
+        let Some((previous_area, previous)) = self.anchor else {
+            let Some(display) = current_display else {
+                return Decision::Hold;
+            };
+            self.confirm(current, display.into());
+            return Decision::Publish;
+        };
+        let previous_display = displays
+            .iter()
+            .find(|display| display.id == previous.display);
+        let Some(target) = previous_display.or_else(|| {
+            displays
+                .iter()
+                .find(|display| display.primary)
+                .or(displays.first())
+        }) else {
+            return Decision::Hold;
+        };
+        let area = WorkArea::from(target);
+
+        if self.pending.is_some()
+            && deliberate_move
+            && let Some(display) = current_display
+            && current.bounds.is_contained_within(&display.visible_bounds)
+        {
+            // An explicit relocation after an unsuccessful fit is new intent.
+            self.confirm(current, display.into());
+            return Decision::Publish;
+        }
+
+        if self.pending == Some(area) {
+            // The native result may settle after SetWindowPos returns. Match
+            // this freshly read state against the same target and work area.
+            if current.display == area.display
+                && (current.bounds.is_contained_within(&area.work)
+                    || controls_reachable(target) == Some(true))
+            {
+                self.confirm(current, area);
+                self.protected = true;
+                return Decision::Publish;
+            }
+            return Decision::Hold;
+        }
+
+        if previous_display.is_none() {
+            let fitted = fit(previous.bounds, area.work, true);
+            if current.display == target.id
+                && current.bounds.is_contained_within(&area.work)
+                && current.bounds.size == fitted.size
+            {
+                self.confirm(current, area);
+                self.protected = true;
+                return Decision::Publish;
+            }
+            return self.fit(area, fitted);
+        }
+
+        if area != previous_area {
+            if deliberate_move
+                && current.display != target.id
+                && let Some(display) = current_display
+                && current.bounds.is_contained_within(&display.visible_bounds)
+            {
+                self.confirm(current, display.into());
+                return Decision::Publish;
+            }
+            if current.display == target.id && current.bounds.is_contained_within(&area.work) {
+                self.confirm(current, area);
+                return Decision::Publish;
+            }
+            match controls_reachable(target) {
+                Some(true) => {
+                    if current.display == target.id {
+                        self.confirm(current, area);
+                    } else {
+                        self.confirm(previous, area);
+                    }
+                    return if current.display == target.id {
+                        Decision::Publish
+                    } else {
+                        Decision::Hold
+                    };
+                }
+                Some(false) => {
+                    let bounds = if current.display == target.id {
+                        current.bounds
+                    } else {
+                        previous.bounds
+                    };
+                    return self.fit(area, fit(bounds, area.work, false));
+                }
+                None => return Decision::Hold,
+            }
+        }
+
+        if deliberate_move {
+            if let Some(display) = current_display {
+                self.confirm(current, display.into());
+                return Decision::Publish;
+            }
+        }
+
+        // The former display can reappear before an earlier fit is confirmed.
+        if self.pending.is_some_and(|pending| pending != area) {
+            self.pending = None;
+        }
+        if current_display.is_none() {
+            return Decision::Hold;
+        }
+        if self.protected {
+            if current.display != previous.display {
+                return Decision::Hold;
+            }
+            if !current.bounds.is_contained_within(&area.work)
+                && controls_reachable(target) != Some(true)
+            {
+                return Decision::Hold;
+            }
+        }
+        // Before a recovery, ordinary placements remain observable. A
+        // passive report still does not promote that location to the anchor.
+        Decision::Publish
+    }
+
+    pub(super) fn can_publish_without_location(&self, display: Option<DisplayId>) -> bool {
+        self.pending.is_none()
+            && self
+                .anchor
+                .is_none_or(|(_, anchor)| display == Some(anchor.display))
+    }
+
+    fn confirm(&mut self, current: Location, area: WorkArea) {
+        self.anchor = Some((area, current));
+        self.pending = None;
+        self.protected = false;
+    }
+
+    fn fit(&mut self, area: WorkArea, bounds: Bounds<Points>) -> Decision {
+        if self.pending == Some(area) {
+            return Decision::Hold;
+        }
+        self.pending = Some(area);
+        Decision::Fit(Location {
+            display: area.display,
+            bounds,
+        })
+    }
+
+    pub(super) fn confirm_fit(
+        &mut self,
+        current: Location,
+        display: &Display,
+        controls_reachable: impl FnOnce() -> Option<bool>,
+    ) -> bool {
+        let Some(area) = self.pending else {
+            return false;
+        };
+        if WorkArea::from(display) != area
+            || current.display != area.display
+            || (!current.bounds.is_contained_within(&area.work)
+                && controls_reachable() != Some(true))
+        {
+            return false;
+        }
+        self.confirm(current, area);
+        self.protected = true;
+        true
+    }
+}
+
+fn fit(bounds: Bounds<Points>, area: Bounds<Points>, center: bool) -> Bounds<Points> {
+    let width = bounds.size.width.0.min(area.size.width.0);
+    let height = bounds.size.height.0.min(area.size.height.0);
+    let place = |at: Points, start: Points, free: f32| {
+        if center {
+            Points(start.0 + free / 2.0)
+        } else {
+            Points(at.0.max(start.0).min(start.0 + free))
+        }
+    };
+    Bounds::new(
+        point(
+            place(bounds.origin.x, area.origin.x, area.size.width.0 - width),
+            place(bounds.origin.y, area.origin.y, area.size.height.0 - height),
+        ),
+        size(Points(width), Points(height)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PRIMARY: DisplayId = DisplayId(1);
+    const DETACHED: DisplayId = DisplayId(42);
+    const SURVIVOR: DisplayId = DisplayId(84);
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
+        Bounds::new(
+            point(Points(x), Points(y)),
+            size(Points(width), Points(height)),
+        )
+    }
+
+    fn displays() -> [Display; 3] {
+        let primary = rect(0.0, 0.0, 800.0, 600.0);
+        let detached = rect(800.0, 0.0, 1600.0, 1100.0);
+        let survivor = rect(-800.0, 0.0, 800.0, 600.0);
+        [
+            Display::new(PRIMARY, primary, primary, true),
+            Display::new(DETACHED, detached, detached, false),
+            Display::new(SURVIVOR, survivor, survivor, false),
+        ]
+    }
+
+    fn at(display: DisplayId, bounds: Bounds<Points>) -> Location {
+        Location { display, bounds }
+    }
+
+    #[test]
+    fn display_removal_keeps_the_original_anchor_in_both_notification_orders() {
+        let original = at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0));
+        let provisional = at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0));
+        let destination = at(PRIMARY, rect(0.0, 0.0, 800.0, 600.0));
+
+        for state_first in [true, false] {
+            let mut tracker = Tracker::default();
+            let before = displays();
+            let after = [before[0].clone(), before[2].clone()];
+            assert_eq!(
+                tracker.observe(original, &before, false, |_| panic!()),
+                Decision::Publish
+            );
+            let observed = if state_first {
+                assert_eq!(
+                    tracker.observe(provisional, &before, false, |_| panic!()),
+                    Decision::Publish
+                );
+                provisional
+            } else {
+                original
+            };
+            assert_eq!(
+                tracker.observe(observed, &after, false, |_| panic!()),
+                Decision::Fit(destination)
+            );
+            assert_eq!(tracker.anchor.unwrap().1, original);
+            assert_eq!(
+                tracker.observe(provisional, &after, false, |_| panic!()),
+                Decision::Hold
+            );
+            assert!(!tracker.confirm_fit(provisional, &after[0], || panic!()));
+            assert_eq!(tracker.anchor.unwrap().1, original);
+
+            assert!(tracker.confirm_fit(destination, &after[0], || panic!()));
+            assert_eq!(tracker.anchor.unwrap().1, destination);
+            assert_eq!(
+                tracker.observe(original, &after, false, |_| panic!()),
+                Decision::Hold
+            );
+            assert_eq!(
+                tracker.observe(provisional, &after, false, |_| panic!()),
+                Decision::Hold
+            );
+            assert_eq!(
+                tracker.observe(destination, &after, false, |_| panic!()),
+                Decision::Publish
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_user_or_app_move_adopts_another_connected_screen() {
+        let before = displays();
+        let mut tracker = Tracker::default();
+        let original = at(DETACHED, rect(880.0, 40.0, 560.0, 420.0));
+        let moved = at(SURVIVOR, rect(-704.0, 42.0, 560.0, 420.0));
+
+        assert_eq!(
+            tracker.observe(original, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(moved, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert_eq!(
+            tracker.observe(moved, &before, true, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, moved);
+        let after = [before[0].clone(), before[2].clone()];
+        assert_eq!(
+            tracker.observe(moved, &after, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, moved);
+    }
+
+    #[test]
+    fn a_smaller_work_area_moves_only_proven_unreachable_controls() {
+        let mut displays = displays();
+        let mut tracker = Tracker::default();
+        let original = at(PRIMARY, rect(90.0, 95.0, 650.0, 500.0));
+        let smaller = rect(0.0, 0.0, 800.0, 510.0);
+        let unreachable = rect(0.0, 134.0, 800.0, 376.0);
+        let fitted = at(PRIMARY, rect(90.0, 134.0, 650.0, 376.0));
+
+        assert_eq!(
+            tracker.observe(original, &displays, false, |_| panic!()),
+            Decision::Publish
+        );
+        displays[0].visible_bounds = smaller;
+        assert_eq!(
+            tracker.observe(original, &displays, false, |_| Some(true)),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        displays[0].visible_bounds = unreachable;
+        assert_eq!(
+            tracker.observe(original, &displays, false, |_| None),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(original, &displays, false, |_| Some(false)),
+            Decision::Fit(fitted)
+        );
+        assert!(!tracker.confirm_fit(original, &displays[0], || Some(false)));
+        assert!(tracker.confirm_fit(fitted, &displays[0], || panic!()));
+        assert_eq!(
+            tracker.observe(original, &displays, false, |_| Some(false)),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(fitted, &displays, false, |_| panic!()),
+            Decision::Publish
+        );
+    }
+
+    #[test]
+    fn a_later_valid_read_confirms_a_fit_without_reissuing_the_native_request() {
+        let before = displays();
+        let after = [before[0].clone(), before[2].clone()];
+        let mut tracker = Tracker::default();
+        let original = at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0));
+        let interim = at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0));
+        let requested = at(PRIMARY, rect(0.0, 0.0, 800.0, 600.0));
+        let actually_placed = at(PRIMARY, rect(3.0, 0.0, 794.0, 594.0));
+
+        assert_eq!(
+            tracker.observe(original, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Fit(requested)
+        );
+        assert!(!tracker.confirm_fit(interim, &after[0], || panic!()));
+        assert!(!tracker.can_publish_without_location(Some(SURVIVOR)));
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(actually_placed, &after, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, actually_placed);
+        assert_eq!(tracker.pending, None);
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Hold
+        );
+    }
+
+    #[test]
+    fn an_old_fit_ack_does_not_commit_after_a_second_topology_change() {
+        let before = displays();
+        let mut after = [before[0].clone(), before[2].clone()];
+        let mut tracker = Tracker::default();
+        let original = at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0));
+        let provisional = at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0));
+        let old_fit = at(PRIMARY, rect(0.0, 0.0, 800.0, 600.0));
+        let latest_fit = at(PRIMARY, rect(0.0, 0.0, 800.0, 490.0));
+
+        assert_eq!(
+            tracker.observe(original, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(provisional, &after, false, |_| panic!()),
+            Decision::Fit(old_fit)
+        );
+        after[0].visible_bounds = latest_fit.bounds;
+        assert!(!tracker.confirm_fit(old_fit, &after[0], || panic!()));
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert_eq!(
+            tracker.observe(provisional, &after, false, |_| panic!()),
+            Decision::Fit(latest_fit)
+        );
+        assert!(tracker.confirm_fit(latest_fit, &after[0], || panic!()));
+        assert_eq!(tracker.anchor.unwrap().1, latest_fit);
+    }
+}

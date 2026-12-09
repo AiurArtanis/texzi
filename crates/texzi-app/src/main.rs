@@ -304,6 +304,7 @@ mod app {
                 app_id: "dev.texzi.tx00".to_owned(),
                 size: (960, 640),
                 host_full_screen_shortcut: false,
+                work_area_window: Some(crate::app_shell::WORK_AREA_WINDOW),
                 ..Default::default()
             },
         )

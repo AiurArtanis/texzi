@@ -36,6 +36,8 @@
 //!   (`WindowEvent::TitleBar`): reported as soon as the window is made, so
 //!   the app's first frame reserves it, and again whenever it changes.
 
+mod work_area;
+
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -44,10 +46,10 @@ use std::{
 use nsh_core::{
     Bounds, Color, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
     desktop::{
-        Backdrop, CloseReason, DesktopCommand, OpenWindow, WindowCloseCause, WindowEvent,
+        Backdrop, CloseReason, DesktopCommand, Display, OpenWindow, WindowCloseCause, WindowEvent,
         WindowKind, WindowPosition, WindowRequest, WindowState,
     },
-    geometry::Edges,
+    geometry::{Edges, point, size},
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -70,6 +72,25 @@ const SHOW_WAIT_MS: u32 = 500;
 const STATE_TIMER: usize = 2;
 /// How long a window must stay put before its new bounds are reported.
 const STATE_WAIT_MS: u32 = 150;
+
+struct WorkAreaTracker {
+    close_control: &'static str,
+    location: RefCell<work_area::Tracker>,
+    moving: Cell<bool>,
+    drag_start: Cell<Option<work_area::Location>>,
+}
+
+impl WorkAreaTracker {
+    fn for_window(policy: Option<crate::app::WorkAreaWindow>, id: &str) -> Option<Self> {
+        let policy = policy.filter(|policy| policy.window_id == id)?;
+        Some(Self {
+            close_control: policy.close_control,
+            location: RefCell::default(),
+            moving: Cell::new(false),
+            drag_start: Cell::new(None),
+        })
+    }
+}
 
 /// A window of the app's own.
 pub(crate) struct AppWindow {
@@ -121,6 +142,7 @@ pub(crate) struct AppWindow {
     closed: Cell<bool>,
     /// The state last reported.
     state: Cell<Option<WindowState>>,
+    work_area: Option<WorkAreaTracker>,
 }
 
 /// The window showing dialog root `id`.
@@ -381,6 +403,23 @@ pub(crate) fn command(
                 crate::shell::request(hwnd, request);
                 crate::file_drop::sync(surface);
             }
+            request @ (WindowRequest::SetBounds(_)
+            | WindowRequest::SetContentSize { .. }
+            | WindowRequest::SetPlacement(_)
+            | WindowRequest::Center { .. })
+                if window.opened.get() && window.work_area.is_some() =>
+            {
+                let tracking = window.work_area.as_ref().unwrap();
+                if let Some(before) = native_location(hwnd) {
+                    tracking.moving.set(true);
+                    crate::shell::request(hwnd, request);
+                    tracking.moving.set(false);
+                    crate::window_state::refresh_displays(surface);
+                    report_position(surface, &window, Some(before));
+                } else {
+                    crate::shell::request(hwnd, request);
+                }
+            }
             request => {
                 crate::shell::request(hwnd, request);
             }
@@ -468,6 +507,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
+        work_area: WorkAreaTracker::for_window(surface.work_area_window.get(), &options.id),
     });
     let weak = Rc::downgrade(&window);
     view.set_invalidate(Rc::new(move |_, _| {
@@ -878,21 +918,201 @@ pub(crate) fn state_changed(surface: &Surface, id: NodeId) {
     }
 }
 
+fn native_location(hwnd: HWND) -> Option<work_area::Location> {
+    work_area::Location::read(crate::window_state::state(hwnd)?)
+}
+
+/// A user entered the native moving or sizing loop for this window.
+pub(crate) fn move_started(surface: &Surface, id: NodeId) {
+    if let Some(window) = get(surface, id)
+        && let Some(tracking) = &window.work_area
+    {
+        tracking.drag_start.set(native_location(window.hwnd));
+    }
+}
+
+/// Only the end of an actual native move loop can confirm a user relocation.
+pub(crate) fn move_ended(surface: &Surface, id: NodeId) {
+    let Some(window) = get(surface, id) else {
+        return;
+    };
+    let Some(tracking) = &window.work_area else {
+        state_changed(surface, id);
+        return;
+    };
+    let before = tracking.drag_start.take();
+    crate::window_state::refresh_displays(surface);
+    report_position(surface, &window, before);
+}
+
+pub(crate) fn work_areas_changed(surface: &Surface) {
+    let windows: Vec<_> = surface
+        .windows
+        .borrow()
+        .iter()
+        .filter(|window| window.work_area.is_some() && window.opened.get() && !window.closed.get())
+        .cloned()
+        .collect();
+    for window in windows {
+        // The open sequence can have marked the window opened before its
+        // first show. Leave its placement and initial report to that sequence.
+        if native_location(window.hwnd).is_some() {
+            report_now(surface, &window);
+        }
+    }
+}
+
 fn report_now(surface: &Surface, window: &AppWindow) {
+    report_position(surface, window, None);
+}
+
+fn report_position(
+    surface: &Surface,
+    window: &AppWindow,
+    before_deliberate_move: Option<work_area::Location>,
+) {
     // SAFETY: the timer of this window, if it runs.
     let _ = unsafe { KillTimer(Some(window.hwnd), STATE_TIMER) };
+    if let Some(tracking) = &window.work_area
+        && (tracking.moving.get()
+            || window.closed.get()
+            || crate::window::shell(window.hwnd).is_some_and(|s| s.sizing.get()))
+    {
+        return;
+    }
     // Its title bar's area, before its first state.
     title_bar_changed(
         surface,
         window.id,
         crate::chrome::title_bar_area(window.hwnd),
     );
-    let Some(state) = crate::window_state::state(window.hwnd) else {
+    let Some(mut state) = crate::window_state::state(window.hwnd) else {
         return;
     };
+    if let Some(tracking) = &window.work_area {
+        let Some(current) = work_area::Location::read(state) else {
+            if tracking
+                .location
+                .borrow()
+                .can_publish_without_location(state.display)
+            {
+                report_state(surface, window, state);
+            }
+            return;
+        };
+        let displays = crate::window_state::displays();
+        let deliberate = before_deliberate_move.is_some_and(|before| before != current);
+        let decision =
+            tracking
+                .location
+                .borrow_mut()
+                .observe(current, &displays, deliberate, |target| {
+                    let display = displays
+                        .iter()
+                        .find(|display| display.id == current.display)
+                        .unwrap_or(target);
+                    controls_reachable(surface, window, tracking.close_control, state, display)
+                });
+        match decision {
+            work_area::Decision::Hold => return,
+            work_area::Decision::Publish => {}
+            work_area::Decision::Fit(destination) => {
+                // SetWindowPos can dispatch position and DPI messages on this
+                // thread before it returns. None of them publish an interim fit.
+                tracking.moving.set(true);
+                let fitted = crate::window_state::fit_live_window(
+                    window.hwnd,
+                    destination.display,
+                    destination.bounds,
+                );
+                tracking.moving.set(false);
+                let Some(result) = crate::window_state::state(window.hwnd).filter(|_| fitted)
+                else {
+                    return;
+                };
+                let Some(actual) = work_area::Location::read(result) else {
+                    return;
+                };
+                let displays = crate::window_state::displays();
+                let Some(display) = displays.iter().find(|display| display.id == actual.display)
+                else {
+                    return;
+                };
+                if !tracking
+                    .location
+                    .borrow_mut()
+                    .confirm_fit(actual, display, || {
+                        controls_reachable(surface, window, tracking.close_control, result, display)
+                    })
+                {
+                    return;
+                }
+                state = result;
+            }
+        }
+    }
+    report_state(surface, window, state);
+}
+
+fn report_state(surface: &Surface, window: &AppWindow, state: WindowState) {
     if window.state.replace(Some(state)) != Some(state) {
         report(surface, window.id, WindowEvent::State(Box::new(state)));
     }
+}
+
+fn control_with_id(view: &NshView, id: &str) -> Option<NshView> {
+    if view.state().props.test_id.as_deref() == Some(id) {
+        return Some(view.clone());
+    }
+    view.with_children(|children| children.iter().find_map(|child| control_with_id(child, id)))
+}
+
+fn view_bounds(view: &NshView, state: WindowState, display: &Display) -> Option<Bounds<Points>> {
+    let extent = view.state().frame.size;
+    let (x, y, width, height) =
+        view.to_root()?
+            .bounds(0.0, 0.0, extent.width.0, extent.height.0)?;
+    let scale = state.scale_factor / display.scale_factor;
+    if width <= 0.0 || height <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let origin = state.content_bounds.origin;
+    Some(Bounds::new(
+        point(origin.x + Points(x * scale), origin.y + Points(y * scale)),
+        size(Points(width * scale), Points(height * scale)),
+    ))
+}
+
+/// Only a known inaccessible control warrants moving a window on a
+/// display that is still connected. An incomplete layout is inconclusive.
+fn controls_reachable(
+    surface: &Surface,
+    window: &AppWindow,
+    close_id: &str,
+    state: WindowState,
+    display: &Display,
+) -> Option<bool> {
+    let close = control_with_id(&window.view, close_id)?;
+    let drag = std::iter::successors(close.parent_view(), NshView::parent_view)
+        .find(|view| view.state().props.window_drag == Some(true))?;
+    let work = display.visible_bounds;
+    let button = view_bounds(&close, state, display)?;
+    let band = view_bounds(&drag, state, display)?;
+    if !work.intersects(&button) || !work.intersects(&band) {
+        return Some(false);
+    }
+    let visible = work.intersect(&band);
+    let scale = display.scale_factor / state.scale_factor;
+    let origin = state.content_bounds.origin;
+    let _root = enter(surface, window.id)?;
+    let local_y = (visible.origin.y.0 + visible.size.height.0 / 2.0 - origin.y.0) * scale;
+    for fraction in [0.1, 0.3, 0.5, 0.7, 0.9] {
+        let x = (visible.origin.x.0 + visible.size.width.0 * fraction - origin.x.0) * scale;
+        if crate::input::drag_view(surface, x, local_y).is_some() {
+            return Some(true);
+        }
+    }
+    None
 }
 
 /// The area of window `id`'s hidden title bar is now `area`.
@@ -1123,6 +1343,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_work_area_tracking_requires_the_exact_opted_in_window() {
+        let policy = crate::app::WorkAreaWindow {
+            window_id: "texzi-blitz",
+            close_control: "texzi.blitz.close",
+        };
+        let tracking = WorkAreaTracker::for_window(Some(policy), "texzi-blitz").unwrap();
+        assert_eq!(tracking.close_control, "texzi.blitz.close");
+        assert!(WorkAreaTracker::for_window(Some(policy), "main").is_none());
+        assert!(WorkAreaTracker::for_window(Some(policy), "portal").is_none());
+        assert!(WorkAreaTracker::for_window(None, "texzi-blitz").is_none());
+    }
+
+    #[test]
     fn only_current_visible_local_glass_presentations_request_pressure() {
         let generation = 7;
         assert_eq!(visible_local_glass(None, generation, || panic!()), None);
@@ -1241,6 +1474,7 @@ mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            work_area: None,
         }));
         // Its attributes, as `open` sets them.
         let mut resolved = crate::shell::Attrs::of_kind(WindowKind::Normal);
@@ -1299,6 +1533,7 @@ mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            work_area: None,
         }));
         (hwnd, view)
     }
