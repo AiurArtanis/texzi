@@ -331,6 +331,43 @@ impl Geometry {
         Some(Bounds::new(origin + local.origin, local.size))
     }
 
+    /// Model start of the displayed textblock nearest the viewport midline.
+    pub(super) fn closest_visible_textblock(
+        &self,
+        top: Points,
+        size: Size<Points>,
+    ) -> Option<usize> {
+        let bottom = top + size.height;
+        let center = top + size.height * 0.5;
+        self.texts
+            .keys()
+            .filter_map(|&id| {
+                let (origin, text) = self.text_box(id)?;
+                let frame = text.frame.size;
+                let end = origin.y + frame.height;
+                if frame.height <= px(0.0)
+                    || end <= top
+                    || origin.y >= bottom
+                    || !self.reading_line_is_visible(
+                        text.owner.unwrap_or(id),
+                        origin.x,
+                        origin.x + frame.width.max(px(1.0)),
+                        size.width,
+                    )
+                {
+                    return None;
+                }
+                let distance = (origin.y - center).max(center - end).max(px(0.0));
+                Some((distance.0, text.start))
+            })
+            .min_by(|(left_distance, left_pos), (right_distance, right_pos)| {
+                left_distance
+                    .total_cmp(right_distance)
+                    .then_with(|| left_pos.cmp(right_pos))
+            })
+            .map(|(_, start)| start)
+    }
+
     /// The first visible authored text row, or the first visible atom if the
     /// viewport contains no rendered text. Reads already-shaped rows only.
     pub(crate) fn reading_anchor(&self, top: Points, size: Size<Points>) -> Option<ReadingAnchor> {
@@ -953,6 +990,33 @@ fn line_of(lines: &[TextLine], t: u32, affinity: Affinity) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn select_all_fallback_uses_the_textblock_nearest_the_visible_midline() {
+        let mut geo = Geometry::default();
+        let frame =
+            |x, y, height| Bounds::new(Point::new(px(x), px(y)), Size::new(px(50.0), px(height)));
+        for (id, start, x, y, height) in [
+            (1, 1, 0.0, 4.0, 16.0),
+            (2, 20, 0.0, 32.0, 15.0),
+            (3, 40, 0.0, 68.0, 20.0),
+            (4, 22, 130.0, 43.0, 20.0),
+        ] {
+            geo.frames.insert(id, (Some(DOC), frame(x, y, height)));
+            geo.texts.insert(
+                id,
+                TextGeo {
+                    start,
+                    frame: frame(0.0, 0.0, height),
+                    ..Default::default()
+                },
+            );
+        }
+        let viewport = Size::new(px(100.0), px(100.0));
+        assert_eq!(geo.closest_visible_textblock(px(0.0), viewport), Some(20));
+        assert_eq!(geo.closest_visible_textblock(px(35.0), viewport), Some(40));
+        assert_eq!(geo.closest_visible_textblock(px(100.0), viewport), None);
+    }
 
     /// A task item's content holds its blocks after the checkbox: their
     /// frames are in the holder, so the holder's offset is part of where

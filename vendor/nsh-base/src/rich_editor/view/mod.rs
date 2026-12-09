@@ -475,20 +475,32 @@ impl RichEditorApi {
         Some(from.min(to)..from.max(to))
     }
 
-    /// The selection anchor paragraph relative to the unobstructed
-    /// viewport, which may extend beyond either edge, and the height of
-    /// that viewport in device-independent pixels.
+    /// The active paragraph relative to the unobstructed viewport, which
+    /// may extend beyond either edge, and the viewport height in DIP.
+    /// Document-wide selection keeps the last text anchor in this view.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.rv.layout_rev.get();
         self.rv.sel_rev.get();
         let (inset, size) = self.rv.visible_viewport();
-        let top = (self.rv.scroll_y.get() + inset).0;
+        let top = self.rv.scroll_y.get() + inset;
         let height = size.height.0;
+        if height <= 0.0 {
+            return None;
+        }
         let state = self.rv.session.state();
         // An extended selection keeps its original paragraph in focus.
         let selection = state.selection();
-        let anchor = selection.resolved_anchor();
-        if height <= 0.0 || !anchor.parent().is_textblock() {
+        let all_anchor;
+        let anchor = if selection.is_all() {
+            let pos = self
+                .rv
+                .all_selection_paragraph_anchor(state.doc(), top, size)?;
+            all_anchor = state.doc().resolve(pos).ok()?;
+            &all_anchor
+        } else {
+            selection.resolved_anchor()
+        };
+        if !anchor.parent().is_textblock() {
             return None;
         }
         // Use the mounted paragraph's layout, not its endpoint carets.
@@ -505,7 +517,7 @@ impl RichEditorApi {
             // A remote anchor can be outside the mounted block window.
             // Its logical side of the viewport remains exact.
             let visible = self.visible_document_range()?;
-            let pos = selection.anchor();
+            let pos = anchor.pos;
             return if pos < visible.start {
                 Some((-1.0, 0.0, height))
             } else if pos >= visible.end {
@@ -514,7 +526,7 @@ impl RichEditorApi {
                 None
             };
         };
-        Some((y - top, y + paragraph_height - top, height))
+        Some((y - top.0, y + paragraph_height - top.0, height))
     }
 
     /// Document coordinate at the top of the unobstructed viewport layer.

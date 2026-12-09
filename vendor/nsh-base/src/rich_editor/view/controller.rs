@@ -277,6 +277,22 @@ struct Sink {
     held: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum ParagraphAnchor {
+    Text(usize),
+    AllSelectionFallback(usize),
+}
+
+impl ParagraphAnchor {
+    fn from_selection(selection: &Selection) -> Option<Self> {
+        let anchor = selection.as_text()?.anchor();
+        anchor
+            .parent()
+            .is_textblock()
+            .then_some(Self::Text(anchor.pos))
+    }
+}
+
 /// The view's controller. Cloned into the closures that need it.
 #[derive(Clone)]
 pub(crate) struct Rv {
@@ -296,6 +312,8 @@ pub(crate) struct Rv {
     pub(crate) doc_rev: Signal<u64>,
     /// The selection changed.
     pub(crate) sel_rev: Signal<u64>,
+    /// View-local model position for the active paragraph during Select All.
+    paragraph_anchor: Rc<Cell<Option<ParagraphAnchor>>>,
     /// The decorations changed.
     pub(crate) deco_rev: Signal<u64>,
     /// A block's frame or a text's lines changed.
@@ -400,6 +418,9 @@ impl Rv {
             external_points: signal(Rc::from([])),
             doc_rev: signal(0),
             sel_rev: signal(0),
+            paragraph_anchor: Rc::new(Cell::new(ParagraphAnchor::from_selection(
+                state.selection(),
+            ))),
             deco_rev: signal(0),
             layout_rev: signal(0),
             block_heights: Rc::default(),
@@ -655,6 +676,17 @@ impl Rv {
     pub(crate) fn take_state(&self, state: EditorState) {
         let old = std::mem::replace(&mut *self.st.borrow_mut(), state.clone());
         let doc_changed = !old.doc().ptr_eq(state.doc());
+        if let Some(anchor) = ParagraphAnchor::from_selection(state.selection()) {
+            self.paragraph_anchor.set(Some(anchor));
+        } else if doc_changed
+            || (!state.selection().is_all()
+                && matches!(
+                    self.paragraph_anchor.get(),
+                    Some(ParagraphAnchor::AllSelectionFallback(_))
+                ))
+        {
+            self.paragraph_anchor.set(None);
+        }
         if doc_changed {
             self.cancel_completed_click();
             self.clear_link_hover();
@@ -703,6 +735,31 @@ impl Rv {
                 )));
         }
         self.restart_blink();
+    }
+
+    /// Gives a document-level selection a textblock to measure, without
+    /// changing the selection or caching any layout coordinates.
+    pub(super) fn all_selection_paragraph_anchor(
+        &self,
+        doc: &Node,
+        top: Points,
+        viewport: Size<Points>,
+    ) -> Option<usize> {
+        if !self.st.borrow().doc().ptr_eq(doc) {
+            return None;
+        }
+        if let Some(ParagraphAnchor::Text(pos) | ParagraphAnchor::AllSelectionFallback(pos)) =
+            self.paragraph_anchor.get()
+        {
+            return Some(pos);
+        }
+        let pos = self.geo.borrow().closest_visible_textblock(top, viewport)?;
+        if !doc.resolve(pos).ok()?.parent().is_textblock() {
+            return None;
+        }
+        self.paragraph_anchor
+            .set(Some(ParagraphAnchor::AllSelectionFallback(pos)));
+        Some(pos)
     }
 
     // The tree of blocks.
