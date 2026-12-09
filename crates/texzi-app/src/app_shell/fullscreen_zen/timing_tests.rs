@@ -742,3 +742,56 @@ fn capsule_exit_restores_the_committed_split_layout(reduce_in_flight: bool) {
         );
     }
 }
+
+#[test]
+fn short_bookshelf_activity_rail_stays_at_title_edge_on_zen_start() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    let window = size(px(335.2), px(240.0));
+    workbench.core.set_viewport(window);
+    workbench.set_environment(Environment {
+        window,
+        pixel_ratio: 1.25,
+        ..Workbench::environment(false)
+    });
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || {
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+    });
+    workbench.pump();
+    let launcher = workbench.shell.library_launcher;
+    let launcher = inspect(&mut workbench.core, move || {
+        launcher.node().expect("activity rail")
+    });
+    let rail_y = |core: &Core<ApproxTextEngine>| core.measure(launcher).unwrap().page.y.0;
+    let normal = rail_y(&workbench.core);
+    assert!((normal - metric("title")).abs() <= 1.0);
+
+    workbench.command(TOGGLE);
+    let start = workbench.sample();
+    assert!(!start.zen && start.busy && start.motion == Some(0.0));
+    assert!(workbench.native.lock().unwrap().is_empty());
+    let initial = rail_y(&workbench.core);
+    let delivered = workbench.next();
+    assert!(!delivered.zen && delivered.fractions[1] > 0.9);
+    let first_frame = rail_y(&workbench.core);
+    eprintln!(
+        "short Bookshelf activity y: steady={normal}, zero-progress={initial}, first frame={first_frame}"
+    );
+
+    assert!(
+        (initial - normal).abs() <= 0.8 && first_frame <= normal + 0.8,
+        "the visible rail jumped below the title at Zen start"
+    );
+}
