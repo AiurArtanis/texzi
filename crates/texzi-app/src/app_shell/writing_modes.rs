@@ -813,8 +813,19 @@ mod tests {
             let marker_style = &styles[marker];
             let marker_color = marker_style.background_color;
             let active_mark = core.measure(*marker).expect("laid-out active accent");
-            assert_eq!(active_mark.frame.size.width, px(2.5));
-            assert!(marker_style.border_radius >= px(1.25));
+            // The mounted frame is snapped to the environment's physical
+            // pixels. The 2.5 DIP layout can present as 2 or 3 DIP at 96 DPI.
+            let width = active_mark.frame.size.width;
+            assert!((width.0 - 2.5).abs() <= 0.5, "marker width {width:?}");
+            assert!(
+                marker_style
+                    .corner_radius
+                    .to_array()
+                    .into_iter()
+                    .all(|radius| {
+                        radius.unwrap_or(marker_style.border_radius).0 >= width.0 / 2.0
+                    })
+            );
             if quote {
                 let quote =
                     quote_frame.expect("the current quote has its 3 DIP border and filled box");
