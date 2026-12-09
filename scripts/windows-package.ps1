@@ -24,6 +24,51 @@ function Read-CandidateEntry {
     try { $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
+function Read-MsixSigningIdentity([IO.Compression.ZipArchive] $Archive) {
+    Add-Type -AssemblyName System.Security.Cryptography.Pkcs
+    $signature = (Get-CandidateEntry $Archive 'AppxSignature.p7x').Open()
+    try {
+        $bytes = [IO.MemoryStream]::new()
+        try {
+            $signature.CopyTo($bytes)
+            $envelope = $bytes.ToArray()
+        } finally { $bytes.Dispose() }
+    } finally { $signature.Dispose() }
+    if ($envelope.Length -le 4 -or [Text.Encoding]::ASCII.GetString($envelope, 0, 4) -cne 'PKCX') {
+        throw 'Invalid MSIX signature envelope.'
+    }
+    $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
+    try { $cms.Decode($envelope[4..($envelope.Length - 1)]) }
+    catch [Security.Cryptography.CryptographicException] { throw 'Invalid MSIX CMS signature.' }
+    if ($cms.SignerInfos.Count -ne 1) {
+        throw 'The MSIX must carry a single identifiable signing certificate.'
+    }
+    $certificate = $cms.SignerInfos[0].Certificate
+    if (!$certificate) {
+        throw 'The MSIX must carry a single identifiable signing certificate.'
+    }
+    try {
+        $fingerprint = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($certificate.RawData))
+        $embeddedLeaf = $cms.Certificates | Where-Object {
+            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($_.RawData)) -ceq $fingerprint
+        } | Select-Object -First 1
+        if (!$embeddedLeaf) { throw 'The MSIX signing leaf must be embedded in the CMS signature.' }
+
+        # Cryptographic verification uses the embedded leaf. Windows trust policy is checked by Seal.
+        try { $cms.CheckSignature($true) }
+        catch [Security.Cryptography.CryptographicException] {
+            throw 'The MSIX CMS signature could not be cryptographically verified.'
+        }
+        [pscustomobject]@{
+            Subject = $certificate.Subject
+            SignerSha256 = $fingerprint
+            SignatureSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($envelope))
+            SelfIssued = [Convert]::ToHexString($certificate.SubjectName.RawData) -ceq
+                [Convert]::ToHexString($certificate.IssuerName.RawData)
+        }
+    } finally { $certificate.Dispose() }
+}
+
 function Confirm-WindowsCandidate {
     param(
         [Parameter(Mandatory)] [string] $Directory,

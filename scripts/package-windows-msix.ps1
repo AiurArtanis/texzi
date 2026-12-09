@@ -237,38 +237,25 @@ function Read-UnsignedMsix([IO.Stream] $PackageStream, [xml] $ExpectedManifest, 
     }
 }
 
-function Confirm-MsixSigner([string] $PackagePath) {
-    Add-Type -AssemblyName System.Security.Cryptography.Pkcs
-    $archive = [IO.Compression.ZipFile]::OpenRead($PackagePath)
+function Confirm-MsixSigner([string] $PackagePath, [IO.Stream] $PackageStream) {
+    $PackageStream.Position = 0
+    $archive = [IO.Compression.ZipArchive]::new($PackageStream, [IO.Compression.ZipArchiveMode]::Read, $true)
     try {
-        $signature = (Get-CandidateEntry $archive 'AppxSignature.p7x').Open()
-        try {
-            $bytes = [IO.MemoryStream]::new()
-            try {
-                $signature.CopyTo($bytes)
-                $raw = $bytes.ToArray()
-            } finally { $bytes.Dispose() }
-        } finally { $signature.Dispose() }
+        $manifestHash = Get-PackageEntrySha256 (Get-CandidateEntry $archive 'AppxManifest.xml')
+        $signer = Read-MsixSigningIdentity $archive
     } finally { $archive.Dispose() }
-    if ($raw.Length -le 4 -or [Text.Encoding]::ASCII.GetString($raw, 0, 4) -cne 'PKCX') {
-        throw 'Invalid MSIX signature envelope.'
-    }
-    $cms = [Security.Cryptography.Pkcs.SignedCms]::new()
-    $cms.Decode($raw[4..($raw.Length - 1)])
-    if ($cms.SignerInfos.Count -ne 1 -or !$cms.SignerInfos[0].Certificate) {
-        throw 'The MSIX must carry a single identifiable signing certificate.'
-    }
-    $certificate = $cms.SignerInfos[0].Certificate
-    $fingerprint = $certificate.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
-    if ($fingerprint -ne $ApprovedSignerSha256 -or $certificate.Subject -cne $Publisher) {
+    if ($signer.SignerSha256 -ne $ApprovedSignerSha256 -or $signer.Subject -cne $Publisher) {
         throw 'The MSIX signing certificate does not match the approved SHA-256 and publisher.'
     }
-    if ([Convert]::ToHexString($certificate.SubjectName.RawData) -ceq
-        [Convert]::ToHexString($certificate.IssuerName.RawData)) {
+    if ($signer.SelfIssued) {
         throw 'A self-issued certificate cannot sign the production MSIX.'
     }
     $signtool = Join-Path $WindowsSdkBinDirectory 'signtool.exe'
     & $signtool verify /pa /all $PackagePath | Out-Host
+    [pscustomobject]@{
+        ManifestSha256 = $manifestHash
+        SignatureSha256 = $signer.SignatureSha256
+    }
 }
 
 function Write-PackageLogos([string] $PayloadDirectory, [string] $IconPath) {
@@ -320,15 +307,19 @@ $approved = @{
     ApprovedZipHash = $ApprovedZipHash
 }
 $candidate = Confirm-WindowsCandidate @approved
-$sourceArchive = [IO.Compression.ZipFile]::OpenRead($candidate.ZipPath)
+$sourceFile = [IO.File]::OpenRead($candidate.ZipPath)
 try {
-    if ((Get-FileHash -LiteralPath $candidate.ZipPath).Hash -cne $candidate.ZipSha256) {
+    if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($sourceFile)) -cne $candidate.ZipSha256) {
         throw 'The approved ZIP changed before its payload could be read.'
     }
-    $identity = ConvertFrom-StringData (Read-CandidateEntry $sourceArchive 'build-identity.txt')
-    if ($identity.version -cne $appVersion) { throw 'The approved ZIP version does not match the release tag.' }
-    $candidatePayload = Get-PayloadHashes $sourceArchive
-} finally { $sourceArchive.Dispose() }
+    $sourceFile.Position = 0
+    $sourceArchive = [IO.Compression.ZipArchive]::new($sourceFile, [IO.Compression.ZipArchiveMode]::Read, $true)
+    try {
+        $identity = ConvertFrom-StringData (Read-CandidateEntry $sourceArchive 'build-identity.txt')
+        if ($identity.version -cne $appVersion) { throw 'The approved ZIP version does not match the release tag.' }
+        $candidatePayload = Get-PayloadHashes $sourceArchive
+    } finally { $sourceArchive.Dispose() }
+} finally { $sourceFile.Dispose() }
 
 $manifest = New-PackageManifest
 $packageNameForRelease = "texzi-$($Commit.Substring(0, 7))-win-x64.msix"
@@ -381,19 +372,32 @@ try {
     $SignedPackage = (Resolve-Path -LiteralPath $SignedPackage).Path
     $signedFile = [IO.File]::OpenRead($SignedPackage)
     $null = Confirm-MsixPayload $signedFile $manifest -ExpectedLogoHashes $preparation.LogoSha256
-    Confirm-MsixSigner $SignedPackage
-    $signedHash = (Get-FileHash -LiteralPath $SignedPackage -Algorithm SHA256).Hash
+    $null = Confirm-MsixSigner $SignedPackage $signedFile
+    $signedFile.Position = 0
+    $signedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($signedFile))
     $zipName = Split-Path $candidate.ZipPath -Leaf
     New-LocalOutputDirectory $OutputDirectory $outputHandles
     $copiedZip = Join-Path $OutputDirectory $zipName
     $copiedMsix = Join-Path $OutputDirectory $packageNameForRelease
     [IO.File]::Copy($candidate.ZipPath, $copiedZip)
-    [IO.File]::Copy($SignedPackage, $copiedMsix)
-    if ((Get-FileHash -LiteralPath $copiedZip).Hash -cne $candidate.ZipSha256 -or
-        (Get-FileHash -LiteralPath $copiedMsix).Hash -cne $signedHash) {
+    $signedFile.Position = 0
+    $outputMsix = [IO.File]::Open($copiedMsix, [IO.FileMode]::CreateNew)
+    try { $signedFile.CopyTo($outputMsix) }
+    finally { $outputMsix.Dispose() }
+    if ((Get-FileHash -LiteralPath $copiedZip).Hash -cne $candidate.ZipSha256) {
         throw 'Release files changed during copy. The release checksums were not written.'
     }
-    $checksum = [IO.File]::Open((Join-Path $OutputDirectory 'SHA256SUMS.txt'), [IO.FileMode]::CreateNew)
+    $outputMsix = [IO.File]::OpenRead($copiedMsix)
+    try {
+        if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($outputMsix)) -cne $signedHash) {
+            throw 'The signed MSIX changed during copy.'
+        }
+        $outputMsix.Position = 0
+        $null = Confirm-MsixPayload $outputMsix $manifest -ExpectedLogoHashes $preparation.LogoSha256
+        $signedMetadata = Confirm-MsixSigner $copiedMsix $outputMsix
+    } finally { $outputMsix.Dispose() }
+    $checksumPath = Join-Path $OutputDirectory 'SHA256SUMS.txt'
+    $checksum = [IO.File]::Open($checksumPath, [IO.FileMode]::CreateNew)
     try {
         $writer = [IO.StreamWriter]::new($checksum, [Text.Encoding]::ASCII)
         try {
@@ -401,6 +405,32 @@ try {
             $writer.WriteLine("$signedHash  $packageNameForRelease")
         } finally { $writer.Dispose() }
     } finally { $checksum.Dispose() }
+
+    $seal = [ordered]@{
+        SchemaVersion = 1
+        Commit = $Commit
+        RunId = $RunId
+        RunAttempt = $RunAttempt
+        Tag = $Tag
+        Target = $candidate.Target
+        ZipName = $zipName
+        ZipSha256 = $candidate.ZipSha256
+        MsixName = $packageNameForRelease
+        MsixSha256 = $signedHash
+        ChecksumSha256 = (Get-FileHash -LiteralPath $checksumPath -Algorithm SHA256).Hash
+        ManifestSha256 = $signedMetadata.ManifestSha256
+        SignatureSha256 = $signedMetadata.SignatureSha256
+        SignerSha256 = $ApprovedSignerSha256.ToUpperInvariant()
+        PackageName = $PackageName
+        Publisher = $Publisher
+        ApplicationId = $ApplicationId
+    }
+    $sealPath = Join-Path $OutputDirectory 'release-seal.json'
+    $sealStream = [IO.File]::Open($sealPath, [IO.FileMode]::CreateNew)
+    try {
+        $sealBytes = [Text.Encoding]::UTF8.GetBytes(($seal | ConvertTo-Json) + "`n")
+        $sealStream.Write($sealBytes, 0, $sealBytes.Length)
+    } finally { $sealStream.Dispose() }
     [pscustomobject]@{
         Mode = 'Signed'
         Zip = $copiedZip
@@ -414,6 +444,8 @@ try {
         PayloadFiles = $candidatePayload.Count
         PreparedPackageSha256 = $preparation.Sha256
         LogoSha256 = $preparation.LogoSha256
+        Seal = $sealPath
+        SealSha256 = (Get-FileHash -LiteralPath $sealPath -Algorithm SHA256).Hash
     }
 } finally {
     if ($signedFile) { $signedFile.Dispose() }
