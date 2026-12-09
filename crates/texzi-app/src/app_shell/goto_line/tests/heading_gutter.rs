@@ -60,6 +60,96 @@ fn last_marks(mounted: &mut Mounted, doc: &Rc<Document>, skip: usize) -> Vec<(u3
 }
 
 #[test]
+fn setext_gutter_tracks_saved_edits_folds_and_the_other_groups_physical_goto() {
+    // Same author bytes as authored_gap_tests::mixed_eol_keeps_every_physical_checkpoint_through_enter_undo_and_redo.
+    const PREFIX: &str = "\u{feff}标题\r\n====\r\n  \r\n";
+    const TAIL: &str = "   # 邻标题 ###\n\n邻文 __guard__ &amp;\r[keep]: ./guard.md";
+    const ROWS: &[(u32, u32)] = &[(1, 1), (2, 4), (3, 6), (4, 8), (5, 10), (6, 12)];
+    let disk = |depth| format!("{PREFIX}{}{TAIL}", "\r\n\r\n".repeat(depth));
+    let heading_end = "标题".len();
+    let first_blank = "标题\n====\n  \n".len();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let file = FixtureFile::new(&disk(0));
+
+    {
+        let (mut mounted, shell, doc) = mount(&file.0, &runtime);
+        jump(&mut mounted, &doc, "1:3", heading_end);
+        assert_caret(&mut mounted, &doc, heading_end, &["doc", "heading"]);
+        assert_painted_marks(&mounted, &ROWS[..3]);
+        for (key, depth, depths) in [
+            ("enter", 1, (1, 0)),
+            ("backspace", 0, (2, 0)),
+            ("ctrl+z", 1, (1, 1)),
+            ("ctrl+y", 0, (2, 0)),
+            ("ctrl+z", 1, (1, 1)),
+            ("enter", 2, (2, 0)),
+            ("enter", 3, (3, 0)),
+            ("ctrl+z", 2, (2, 1)),
+            ("ctrl+z", 1, (1, 2)),
+            ("ctrl+z", 0, (0, 3)),
+            ("ctrl+y", 1, (1, 2)),
+            ("ctrl+y", 2, (2, 1)),
+            ("ctrl+y", 3, (3, 0)),
+        ] {
+            mounted.key_in(key, true);
+            assert_eq!(history(&doc), depths, "{key} at depth {depth}");
+            if depth == 0 {
+                assert_caret(&mut mounted, &doc, heading_end, &["doc", "heading"]);
+            } else {
+                assert_caret(
+                    &mut mounted,
+                    &doc,
+                    first_blank + 2 * (depth - 1),
+                    &["doc", "paragraph"],
+                );
+            }
+            assert_painted_marks(&mounted, &ROWS[..3 + depth]);
+            save(&mut mounted, &shell, &doc, &file.0, &disk(depth));
+            println!(
+                "{key}: painted {:?}, history {depths:?}, {} disk bytes",
+                &ROWS[..3 + depth],
+                disk(depth).len()
+            );
+        }
+        mounted.click("折叠正文 · 标题");
+        assert_painted_marks(&mounted, &[ROWS[0], ROWS[4], ROWS[5]]);
+        mounted.click("展开正文 · 标题");
+        assert_painted_marks(&mounted, ROWS);
+        assert_eq!(history(&doc), (3, 0));
+        assert_eq!(fs::read(&file.0).unwrap(), disk(3).as_bytes());
+    }
+
+    let (mut mounted, shell, left) = mount(&file.0, &runtime);
+    jump(&mut mounted, &left, "8:1", first_blank + 4);
+    assert_caret(&mut mounted, &left, first_blank + 4, &["doc", "paragraph"]);
+    assert_painted_marks(&mounted, ROWS);
+    let active = shell.clone();
+    let first = left.clone();
+    let right = observe(&mut mounted, move || {
+        let right = active.mount_split(&first, false).unwrap();
+        active.focus_group(2);
+        right
+    });
+    mounted.pump();
+    mounted.key_in("ctrl+g", true);
+    assert!(mounted.node(INPUT).is_some());
+    mounted.input_event(EventKind::SubmitEditing, "10:6");
+    assert!(mounted.node(INPUT).is_none());
+    let neighbor = first_blank + 6 + "   # ".len();
+    assert_eq!(
+        right.source.snapshot().unwrap().selections.ranges,
+        [(neighbor, neighbor)]
+    );
+    assert_caret(&mut mounted, &left, first_blank + 4, &["doc", "paragraph"]);
+    assert_painted_marks(&mounted, ROWS);
+    assert_eq!(history(&left), (0, 0));
+    assert_eq!(fs::read(&file.0).unwrap(), disk(3).as_bytes());
+}
+
+#[test]
 fn heading_enter_has_one_rich_row_per_key_and_keeps_physical_goto_in_the_other_group() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
