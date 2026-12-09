@@ -11,6 +11,14 @@ use texzi_search::Rope;
 #[cfg(test)]
 mod layout_tests;
 
+fn input_foreground() -> Hsla {
+    if tokens().number("workbench-high-contrast") == Some(1.0) {
+        current_color("ink-1")
+    } else {
+        foreground()
+    }
+}
+
 pub(in crate::app_shell) fn overlay(
     s: Rc<Shell>,
     doc: Rc<Document>,
@@ -188,7 +196,7 @@ pub(in crate::app_shell) fn overlay(
                                 .min_w(px(0.0))
                                 .h(px(27.0))
                                 .px(px(2.0))
-                                .text_color(foreground)
+                                .text_color(input_foreground)
                                 .text_size(px(font_size("label")))
                                 .value(move || query.get())
                                 .on_focus(move |_: &()| query_focused.set(true))
@@ -312,7 +320,7 @@ pub(in crate::app_shell) fn overlay(
                                     .rounded(px(7.0))
                                     .focus(input_focus)
                                     .placeholder_color(secondary_foreground)
-                                    .text_color(foreground)
+                                    .text_color(input_foreground)
                                     .text_size(px(font_size("label")))
                                     .value(move || value.get())
                                     .on_composition_change(move |e: &Composition| {

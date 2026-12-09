@@ -6,6 +6,7 @@ use nsh_core::{
 };
 use std::collections::HashMap;
 
+mod input_colors;
 mod live_material;
 mod toolbar_inset;
 

@@ -93,7 +93,12 @@ impl MaterialClock {
     }
 
     pub(crate) fn advance(&self, ms: u64, high_contrast: bool) {
+        self.advance_accessibility(ms, true, high_contrast);
+    }
+
+    pub(crate) fn advance_accessibility(&self, ms: u64, transparency: bool, high_contrast: bool) {
         SAMPLE.set(Some(SystemVisuals {
+            transparency: Some(transparency),
             high_contrast: high_contrast.then_some(CONTRAST),
             ..normal_sample()
         }));

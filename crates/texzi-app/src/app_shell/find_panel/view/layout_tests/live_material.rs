@@ -8,11 +8,11 @@ use nsh_core::{Color, Outline, ViewStyle, tailwind::state::FOCUSED};
 const QUERY: &str = "Needle";
 
 thread_local! {
-    static SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    pub(super) static SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
 }
 
 #[component]
-fn MaterialFind() -> impl IntoElement {
+pub(super) fn MaterialFind() -> impl IntoElement {
     let root = element_ref();
     install_material_poll(root);
     let shell = Shell::new();
