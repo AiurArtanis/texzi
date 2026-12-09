@@ -1,6 +1,7 @@
 //! The rendered workbench's real Command keymap and controlled query.
 mod frame_menu;
 mod list_indent;
+mod native_mode_checks;
 mod rich_origin;
 mod wiki_link;
 
@@ -117,6 +118,7 @@ struct Harness {
     frame_regions: HashMap<String, NodeId>,
     menu_nodes: HashMap<NodeId, nsh_core::Accessibility>,
     format_buttons: HashSet<NodeId>,
+    installed_menu: Option<Arc<[MenuItem]>>,
     popup_items: Arc<[MenuItem]>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -163,6 +165,7 @@ impl Harness {
             frame_regions: HashMap::new(),
             menu_nodes: HashMap::new(),
             format_buttons: HashSet::new(),
+            installed_menu: None,
             popup_items: Arc::default(),
             _runtime: runtime,
         };
@@ -217,6 +220,7 @@ impl Harness {
                             a11y.role,
                             AccessibilityRole::Menu
                                 | AccessibilityRole::Menuitem
+                                | AccessibilityRole::MenuItemCheckbox
                                 | AccessibilityRole::MenuItemRadio
                         ) {
                             self.menu_nodes.insert(*id, a11y.clone());
@@ -263,11 +267,11 @@ impl Harness {
                         MountItem::Command {
                             command: Command::Desktop(command),
                             ..
-                        } => {
-                            if let DesktopCommand::PopupMenu { items, .. } = *command {
-                                self.popup_items = items;
-                            }
-                        }
+                        } => match *command {
+                            DesktopCommand::SetMenu(items) => self.installed_menu = items,
+                            DesktopCommand::PopupMenu { items, .. } => self.popup_items = items,
+                            _ => {}
+                        },
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Button
                                 && props.accessibility.label.as_deref() == Some("格式命令") =>
