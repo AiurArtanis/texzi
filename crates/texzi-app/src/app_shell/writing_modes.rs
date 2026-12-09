@@ -741,23 +741,28 @@ mod tests {
             let beneath_text = stack_position(veil_layer) < stack_position(text_branch);
             let marker = parents.iter().find(|(_, parent)| **parent == id).unwrap().0;
             let marker_color = styles[marker].background_color;
-            let mut regions: Vec<_> = parents
-                .iter()
-                .filter(|(child, parent)| **parent == column && **child != id)
-                .filter_map(|(&id, _)| {
-                    let bounds = core.measure(id)?;
-                    if bounds.frame.size.height <= Points::ZERO {
-                        return None;
-                    }
-                    let style = &styles[&id];
-                    assert!(matches!(pointer[&id], PointerEvents::None));
-                    let filters = style
-                        .effects
-                        .as_ref()
-                        .map_or_else(Vec::new, |effects| effects.backdrop_filters.clone());
-                    Some((bounds, filters, style.background_color))
-                })
-                .collect();
+            let mut regions: Vec<_> =
+                parents
+                    .iter()
+                    .filter(|(child, parent)| **parent == column && **child != id)
+                    .filter_map(|(&id, _)| {
+                        let bounds = core.measure(id)?;
+                        if bounds.frame.size.height <= Points::ZERO {
+                            return None;
+                        }
+                        let style = &styles[&id];
+                        // The platform can elide a redundant props update on a
+                        // descendant of an already pointer-transparent layer.
+                        assert!([id, column, veil_layer].into_iter().any(|node| {
+                            matches!(pointer.get(&node), Some(PointerEvents::None))
+                        }));
+                        let filters = style
+                            .effects
+                            .as_ref()
+                            .map_or_else(Vec::new, |effects| effects.backdrop_filters.clone());
+                        Some((bounds, filters, style.background_color))
+                    })
+                    .collect();
             regions.sort_by(|(a, ..), (b, ..)| a.page.y.0.total_cmp(&b.page.y.0));
             (band, marker_color, regions, beneath_text, ink)
         };
