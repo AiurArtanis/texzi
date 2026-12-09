@@ -484,6 +484,15 @@ fn continuation(item: &ItemSource, source: &str) -> Option<String> {
     Some(prefix)
 }
 
+fn starts_atx_heading(text: &str) -> bool {
+    let count = text.bytes().take(7).take_while(|&b| b == b'#').count();
+    (1..=6).contains(&count)
+        && matches!(
+            text.as_bytes().get(count),
+            None | Some(b' ' | b'\t' | b'\n' | b'\r')
+        )
+}
+
 fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> Option<Edit> {
     let split_item = step.structure && step.slice.open_start == 2 && step.slice.open_end == 2;
     let hard_break = !step.structure
@@ -509,7 +518,7 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
     if !(item.body.start..=item.paragraph_source_end).contains(&at) {
         return None;
     }
-    let insertion = if hard_break {
+    let mut insertion = if hard_break {
         // A hard break stays in this item. Replace the ASCII list marker with
         // its width in spaces; preserve its padding and omit any task checkbox.
         let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
@@ -519,7 +528,21 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
     } else {
         format!("\n{}", continuation(&item, &projection.source)?)
     };
-    verified(projection, next, vec![(at..at, insertion)])?.pop()
+    let verify = |text| verified(projection, next, vec![(at..at, text)])?.pop();
+    if hard_break && starts_atx_heading(projection.source.get(at..)?) {
+        if let Some(edit) = verify(insertion.clone()) {
+            return Some(edit);
+        }
+        // A literal '#' in the middle of a paragraph may start an ATX heading
+        // after the break. Escape only the original, unmarked text at the caret.
+        let unit = block.text_map.unit_at(position)?;
+        let right = caret.parent().maybe_child(caret.index(caret.depth))?;
+        if unit.source != (at..at + 1) || !right.is_text() || !right.marks().is_empty() {
+            return None;
+        }
+        insertion.push('\\');
+    }
+    verify(insertion)
 }
 
 // Compatibility with the older flat-list entry point; same full-tree check.
@@ -825,6 +848,10 @@ mod tests {
         let cases: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("list_items/hard_break_cases.json")).unwrap();
         for case in &cases {
+            if case["originalDisk"].is_string() {
+                crate::quiet_input_tests::run_case(case, "mixed");
+                continue;
+            }
             for eol in ["\n", "\r\n"] {
                 crate::quiet_input_tests::run_case(case, eol);
             }

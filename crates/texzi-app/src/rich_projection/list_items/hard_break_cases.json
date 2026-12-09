@@ -76,11 +76,87 @@
     "steps": [
       {
         "key": "shift+enter",
+        "path": "doc/bulletList/listItem/paragraph",
+        "offset": 6,
+        "selection": [9, 9],
+        "textContent": "QA be\n# ordinary",
+        "ownUndo": true,
+        "save": true
+      },
+      { "undo": true, "offset": 5, "selection": [8, 8], "save": true },
+      { "undo": false, "offset": 6, "selection": [9, 9], "save": true }
+    ],
+    "requiresEdit": true,
+    "final": "+ QA be\\\n  \\# ordinary\n+ item\n\nQA-tail\n"
+  },
+  {
+    "id": "V060-list-break-ordered-atx-mixed",
+    "source": "09) 中|###### 标题 &amp;\n10) 同名\n\n## 真实标题 ###\n\n尾 __保留__",
+    "originalDisk": "\ufeff09) 中###### 标题 &amp;\r\n10) 同名\r\n\r\n## 真实标题 ###\n\r\n尾 __保留__",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/orderedList/listItem/paragraph",
+        "offset": 2,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "finalDisk": "\ufeff09) 中\\\r\n    \\###### 标题 &amp;\r\n10) 同名\r\n\r\n## 真实标题 ###\n\r\n尾 __保留__"
+  },
+  {
+    "id": "V060-list-break-nested-checked-atx",
+    "source": "- outer\n  * [X] __留__ A|## 小标题\n  * [ ] 邻项\n- tail",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/bulletList/listItem/taskList/taskItem/paragraph",
+        "offset": 4,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "final": "- outer\n  * [X] __留__ A\\\n    \\## 小标题\n  * [ ] 邻项\n- tail"
+  },
+  {
+    "id": "V060-list-break-already-escaped-hash",
+    "source": "* A|\\# kept\n* literal",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/bulletList/listItem/paragraph",
+        "offset": 2,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "final": "* A\\\n  \\# kept\n* literal"
+  },
+  {
+    "id": "V060-list-break-seven-hashes",
+    "source": "+ A|####### literal\n+ next",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "path": "doc/bulletList/listItem/paragraph",
+        "offset": 2,
+        "ownUndo": true
+      }
+    ],
+    "requiresEdit": true,
+    "final": "+ A\\\n  ####### literal\n+ next"
+  },
+  {
+    "id": "V060-list-break-non-atx-structure-guard",
+    "source": "+ QA be|> ordinary\n+ item\n\nQA-tail\n",
+    "steps": [
+      {
+        "key": "shift+enter",
         "statusContains": "不能保真",
         "preserveEditorState": true
       }
     ],
-    "final": "+ QA be# ordinary\n+ item\n\nQA-tail\n"
+    "final": "+ QA be> ordinary\n+ item\n\nQA-tail\n"
   },
   {
     "id": "Q95-source-list-break",
