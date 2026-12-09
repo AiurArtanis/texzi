@@ -1186,6 +1186,7 @@ mod download_notice_tests {
     #[derive(Default)]
     struct SettingsControls {
         buttons: HashMap<NodeId, Arc<str>>,
+        selected: std::collections::HashSet<NodeId>,
         text: HashMap<NodeId, String>,
     }
 
@@ -1198,12 +1199,18 @@ mod download_notice_tests {
                     } else {
                         self.buttons.remove(&id);
                     }
+                    if props.accessibility.state.selected {
+                        self.selected.insert(id);
+                    } else {
+                        self.selected.remove(&id);
+                    }
                 }
                 MountItem::Text { id, text, .. } => {
                     self.text.insert(id, text.text.to_string());
                 }
                 MountItem::Delete { id } => {
                     self.buttons.remove(&id);
+                    self.selected.remove(&id);
                     self.text.remove(&id);
                 }
                 _ => {}
@@ -1257,6 +1264,87 @@ mod download_notice_tests {
             source: "offline-fixture/texzi-123abc-win-x64.msix".into(),
             bytes: 4 * 1_048_576,
             sha256: [0x3a; 32],
+        }
+    }
+
+    #[derive(Clone, PartialEq)]
+    struct StartupPolicyProps {
+        path: std::path::PathBuf,
+    }
+
+    #[component]
+    fn StartupPolicyWorkbench(props: StartupPolicyProps) -> impl IntoElement {
+        let shell = Shell::new();
+        shell.settings_view.open_updates();
+        let settings = Rc::new(Settings::update_fixture(props.path));
+        super::super::settings_view::content(
+            settings,
+            shell.settings_view.clone(),
+            shell.root,
+            signal(false),
+            Some(shell),
+        )
+    }
+
+    #[test]
+    fn mounted_about_update_policy_persists_true_and_false_in_user_scope() {
+        use crate::settings::UPDATE_CHECK_ON_STARTUP;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "texzi-startup-policy-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let size = Size::new(px(960.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<StartupPolicyWorkbench>({
+            let path = path.clone();
+            move || StartupPolicyProps { path: path.clone() }
+        }));
+        let mut controls = SettingsControls::default();
+        controls.read(&mut core);
+        assert!(controls.has_text("启动时检查更新"));
+        assert!(controls.button("检查更新").is_some());
+        let on = controls
+            .button("开启")
+            .expect("About update policy is missing the On option");
+        let off = controls
+            .button("关闭")
+            .expect("About update policy is missing the Off option");
+        assert!(controls.selected.contains(&on));
+        assert!(!controls.selected.contains(&off));
+        assert!(!path.exists(), "displaying the default wrote settings");
+
+        for (target, other, enabled) in [(off, on, false), (on, off, true)] {
+            assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
+            controls.read(&mut core);
+            assert!(controls.selected.contains(&target));
+            assert!(!controls.selected.contains(&other));
+            let disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                disk["user"][UPDATE_CHECK_ON_STARTUP].as_bool(),
+                Some(enabled)
+            );
+            assert_eq!(disk["folders"], serde_json::json!({}));
+            let reopened = inspect(&mut core, {
+                let path = path.clone();
+                move || Settings::update_fixture(path).effective(UPDATE_CHECK_ON_STARTUP, None)
+            });
+            assert_eq!(reopened, (serde_json::json!(enabled), "用户"));
         }
     }
 
