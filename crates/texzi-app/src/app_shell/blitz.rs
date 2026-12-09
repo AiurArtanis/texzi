@@ -503,6 +503,7 @@ impl Blitz {
         on_key_with("mod+shift+c", options, move |_| copy.copy());
         let send = self.clone();
         let dismiss = self.clone();
+        let draft_owner = Owner::current();
         // Keep the editor's own IME/Enter routing for an in-progress
         // composition and keep normal Ctrl+Enter in the internal editor.
         effect(move || {
@@ -511,7 +512,10 @@ impl Blitz {
                 on_key_with("escape", options, move |_| dismiss.close_draft());
                 if send.external() {
                     let send = send.clone();
-                    on_key_with("ctrl+enter", options, move |_| send.send());
+                    // Sending drops this binding. The pending insert belongs to the draft.
+                    on_key_with("ctrl+enter", options, move |_| {
+                        draft_owner.run(|| send.send())
+                    });
                 }
             }
         });
