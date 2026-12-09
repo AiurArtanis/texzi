@@ -448,7 +448,9 @@ impl Shell {
                     if !move_motion(&shell, epoch, FRAME_SWITCH, to, deadline).await {
                         return;
                     }
-                    let _ = next_frame().await;
+                    if enter {
+                        let _ = next_frame().await;
+                    }
                 }
                 let Some(shell) = shell.upgrade() else {
                     return;
@@ -468,8 +470,11 @@ impl Shell {
                 if enter {
                     shell.finish_writing_transition(epoch);
                 } else {
-                    // The first new layout is in place before restoring the
-                    // pre-session focus receiver and per-view scroll.
+                    if deadline.is_some() {
+                        // Restore against the settled normal layout. A measurement
+                        // waits for its commit without requesting another display frame.
+                        let _ = shell.draft_dialog_host.measure().await;
+                    }
                     shell.complete_writing_transition(epoch, focus_epoch).await;
                 }
                 shell.zen_window.transition_target.set(None);
