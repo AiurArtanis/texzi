@@ -1135,6 +1135,27 @@ mod tests {
         super::super::render_shell(shell)
     }
 
+    #[component]
+    fn WideTableNotificationWorkbench() -> impl IntoElement {
+        let shell = Shell::new();
+        let introduction = "A paragraph before the table.\n\n".repeat(8);
+        let headers = (1..=11).map(|n| format!("QA-COLUMN-{n:02}")).collect::<Vec<_>>();
+        let body = format!(
+            "{introduction}| {} |\n| {} |\n| {} |\n\nFollowing paragraph.\n",
+            headers.join(" | "),
+            ["---"; 11].join(" | "),
+            ["data"; 11].join(" | "),
+        );
+        let left = shell.add_with_mode(
+            NativeView::fixture(&body),
+            Some("notification-wide-table.md".into()),
+            Some(true),
+        );
+        shell.mount_split(&left, false).expect("split editor");
+        MOUNTED.with(|fixture| fixture.replace(Some(shell.clone())));
+        super::super::render_shell(shell)
+    }
+
     fn inspect<E: TextEngine, T: 'static>(
         core: &mut Core<E>,
         revise_or_read: impl FnOnce() -> T + 'static,
@@ -1160,6 +1181,7 @@ mod tests {
         overflow: Option<NodeId>,
         browse: Option<NodeId>,
         focus: Option<NodeId>,
+        rich_table_scroll: Option<NodeId>,
         cards: HashSet<NodeId>,
         buttons: HashSet<NodeId>,
         parents: HashMap<NodeId, NodeId>,
@@ -1206,6 +1228,9 @@ mod tests {
                                 Some("texzi.notifications.stack") => nodes.stack = Some(id),
                                 Some("texzi.notifications.overflow") => nodes.overflow = Some(id),
                                 Some("texzi.notifications.browse") => nodes.browse = Some(id),
+                                Some("rich-editor-table-scroll") => {
+                                    nodes.rich_table_scroll = Some(id);
+                                }
                                 Some("texzi.notifications.card") => {
                                     nodes.cards.insert(id);
                                 }
@@ -1237,6 +1262,9 @@ mod tests {
                             }
                             if nodes.browse == Some(id) {
                                 nodes.browse = None;
+                            }
+                            if nodes.rich_table_scroll == Some(id) {
+                                nodes.rich_table_scroll = None;
                             }
                         }
                         MountItem::Remove { id } => {
@@ -1272,6 +1300,135 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mounted_left_rich_caret_behind_a_wide_table_clip_does_not_hide_a_right_card() {
+        use crate::table_controls::cell_position;
+        use nsh_core::tailwind::state::FOCUSED;
+        use nsh_platform_windows::DWriteTextEngine;
+
+        let viewport = size(px(960.0), px(640.0));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let mut core = Core::new(DWriteTextEngine::default(), viewport);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: viewport,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<WideTableNotificationWorkbench>(|| ()));
+        let mut mounted = Mounted::default();
+        settle(&mut core, &mut mounted);
+        let shell = MOUNTED.with(|slot| slot.take().expect("split workbench"));
+        let left = inspect(&mut core, {
+            let shell = shell.clone();
+            move || shell.primary().unwrap()
+        });
+        let initial = left.source.snapshot().unwrap();
+        inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                shell.notifications.post(
+                    "wide-table-overlap",
+                    Severity::Error,
+                    "Error by the table",
+                    "The workspace error is still available.\n".repeat(18),
+                    None,
+                );
+            }
+        });
+        settle(&mut core, &mut mounted);
+        let expand = mounted.button_text("展开详情").expect("long error can expand");
+        assert!(core.component_event(expand, EventKind::Press, &EventPayload::None));
+        settle(&mut core, &mut mounted);
+        assert!(mounted.button_text("收起详情").is_some());
+        let card = core.measure(*mounted.cards.iter().next().unwrap()).unwrap();
+        let card = bounds(card.page, card.frame.size);
+        let (target, table, scroll_to) = inspect(&mut core, {
+            let left = left.clone();
+            move || {
+                let session = left.gate.session();
+                let state = session.state();
+                let doc = state.doc();
+                let block = (0..doc.child_count())
+                    .find(|&i| is_table(doc.child(i)))
+                    .expect("wide table follows the introduction");
+                let table = (0..block).map(|i| doc.child(i).node_size()).sum();
+                let table_clip = session.table_viewport(table).expect("measured table viewport");
+                let (target, local) = (0..11)
+                    .filter_map(|column| {
+                        let target = cell_position(doc, block, 0, column)? + 1;
+                        let local = session.coords_at_pos(target)?;
+                        let page = session.page_coords_at_pos(target)?;
+                        (local.left() > table_clip.right()
+                            && page.left() > card.left()
+                            && page.left() < card.right()
+                            && page.bottom().min(card.bottom()) - page.top().max(card.top())
+                                >= px(8.0))
+                        .then_some((target, local))
+                    })
+                    .next()
+                    .expect("a clipped left-table caret geometrically overlaps the right card");
+                (target, table, local.left() - table_clip.left() - px(24.0))
+            }
+        });
+        assert!(scroll_to > px(0.0));
+        let scroll = mounted.rich_table_scroll.expect("left rich table scroll view");
+        let report_scroll = |core: &mut Core<DWriteTextEngine>, x| {
+            let offset = point(x, px(0.0));
+            core.set_scroll_offset(scroll, offset, u32::MAX);
+            assert!(core.component_event(scroll, EventKind::Scroll, &EventPayload::Scroll(offset)));
+        };
+        report_scroll(&mut core, scroll_to);
+        settle(&mut core, &mut mounted);
+
+        mounted.focus = None;
+        inspect(&mut core, {
+            let shell = shell.clone();
+            let left = left.clone();
+            move || {
+                let api = left.rich_reference.api::<RichEditorApi>().unwrap();
+                api.set_selection(target as u32, target as u32);
+                shell.focus_group(1);
+            }
+        });
+        settle(&mut core, &mut mounted);
+        let sink = mounted.focus.expect("left rich input receives focus");
+        core.set_states(sink, FOCUSED);
+        assert!(core.component_event(sink, EventKind::Focus, &EventPayload::None));
+        settle(&mut core, &mut mounted);
+
+        report_scroll(&mut core, px(0.0));
+        settle(&mut core, &mut mounted);
+        let after = inspect(&mut core, {
+            let left = left.clone();
+            let shell = shell.clone();
+            move || {
+                assert_eq!(left.editing_focus.get(), Some(true));
+                let api = left.rich_reference.api::<RichEditorApi>().unwrap();
+                let session = left.gate.session();
+                assert_eq!(session.state().selection().head(), target);
+                let local = session.coords_at_pos(target).unwrap();
+                let page = session.page_coords_at_pos(target).unwrap();
+                let table_clip = session.table_viewport(table).unwrap();
+                assert!(local.left() > table_clip.right());
+                assert!(page.left() > card.left() && page.left() < card.right());
+                assert!(page.bottom().min(card.bottom()) - page.top().max(card.top()) >= px(8.0));
+                assert!(api.paragraph_viewport().unwrap().2 - api.viewport_caret_top().unwrap() >= 120.0);
+                shell.notifications.display.get()
+            }
+        });
+        assert_eq!(after.visible, [1]);
+        assert_eq!(after.detail, [(1, 1, true)]);
+        assert!(mounted.button_text("收起详情").is_some());
+        assert!(mounted.label("1 条通知暂时收起").is_none());
+        let saved = left.source.snapshot().unwrap();
+        assert_eq!(saved.revision, initial.revision);
+        assert_eq!(saved.rope.to_string(), initial.rope.to_string());
     }
 
     #[test]
