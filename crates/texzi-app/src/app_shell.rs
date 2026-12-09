@@ -6089,15 +6089,17 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let side = s.clone();
     let compact_side = s.clone();
     let activity = s.clone();
-    let changing = s.zen_window.changing;
-    let zen_for_overlap = s.zen;
-    let rail_overlap = move || {
-        if zen_for_overlap.get() || changing.get() {
-            0.0
-        } else {
-            rail.get().beside_height
+    let rail_overlap = computed({
+        let shell = s.clone();
+        move || {
+            // Bookshelf's second row stays in layout until the Zen handoff.
+            if shell.zen.get() || (shell.zen_window.changing.get() && !shell.is_bookshelf()) {
+                0.0
+            } else {
+                rail.get().beside_height
+            }
         }
-    };
+    });
     let content = s.clone();
     let settings_side = s.clone();
     let preferences_side = s.clone();
@@ -6176,7 +6178,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .mt(move || px(rail_overlap()))
+        .mt(move || px(rail_overlap.get()))
         .child(when(
             {
                 let s = side.clone();
@@ -6371,9 +6373,9 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                 .flex_1()
                 // The second header row keeps its own layout and reserves the
                 // left gutter. Only the activity rail occupies that gutter.
-                .mt(move || px(-rail_overlap()))
+                .mt(move || px(-rail_overlap.get()))
                 .style_when(
-                    move || rail_overlap() > 0.0,
+                    move || rail_overlap.get() > 0.0,
                     |style| style.pointer_events(PointerEvents::BoxNone),
                 )
                 .child(when(
@@ -6394,11 +6396,9 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         }
                     },
                     move || {
-                        file_sidebar_with_top(
-                            compact_side.clone(),
-                            true,
-                            move || px(rail_overlap()),
-                        )
+                        file_sidebar_with_top(compact_side.clone(), true, move || {
+                            px(rail_overlap.get())
+                        })
                     },
                 )),
         )
