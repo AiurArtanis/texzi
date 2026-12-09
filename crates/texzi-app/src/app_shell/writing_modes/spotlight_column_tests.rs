@@ -373,6 +373,34 @@ fn source_spotlight_reprojects_after_edits_in_a_large_visible_paragraph() {
         "the first scroll just clears the caret's row"
     );
     assert!(scroll_samples.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let reverse_samples = inspect(&mut core, {
+        let right = right.clone();
+        move || {
+            let api = right.reference.api::<EditorApi>().unwrap();
+            let anchor = EditorSelection::caret(EditorPosition::new(39_998, 5));
+            batch(|| api.set_selections(vec![anchor]));
+            [51, 44].map(|line| {
+                batch(|| {
+                    api.scroll_to_line(line);
+                    let visible = api.visible_range();
+                    let start = Instant::now();
+                    let (top, bottom, height) = api.paragraph_viewport().unwrap();
+                    let elapsed = start.elapsed();
+                    assert_eq!(
+                        clip_anchor((top, bottom, height), false),
+                        Some((0.0, height, height))
+                    );
+                    assert_eq!(api.selections(), [anchor]);
+                    assert!(visible.end.line < anchor.anchor.line);
+                    (visible.start.line, elapsed.as_nanos())
+                })
+            })
+        }
+    });
+    assert!(reverse_samples[1].0 < reverse_samples[0].0);
+    eprintln!(
+        "opposite-direction far jump and continued scroll (first visible line, geometry ns): {reverse_samples:?}"
+    );
     let expected = format!("qqqqq{source}");
     let actual = inspect(&mut core, move || {
         right.source.current_body().unwrap().to_utf8()

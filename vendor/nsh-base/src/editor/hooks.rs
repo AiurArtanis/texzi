@@ -182,7 +182,7 @@ struct ParagraphLines {
 
 impl ParagraphLines {
     fn at(buffer: &Buffer, line: usize) -> Self {
-        let blank = Self::is_blank(buffer, line);
+        let blank = buffer.first_blank_line(line..line + 1, false).is_some();
         Self {
             version: buffer.version(),
             epoch: buffer.external_epoch,
@@ -193,30 +193,21 @@ impl ParagraphLines {
         }
     }
 
-    fn is_blank(buffer: &Buffer, line: usize) -> bool {
-        let start = buffer.line_start(line);
-        let end = buffer.line_end(line);
-        end - start <= 256
-            && buffer
-                .rope()
-                .byte_slice(start..end)
-                .chars()
-                .all(char::is_whitespace)
-    }
-
     fn extend_to(&mut self, buffer: &Buffer, first: usize, last: usize) {
-        while !self.start_found && self.first > first {
-            if Self::is_blank(buffer, self.first - 1) {
+        if !self.start_found && self.first > first {
+            if let Some(separator) = buffer.first_blank_line(first..self.first, true) {
+                self.first = separator + 1;
                 self.start_found = true;
             } else {
-                self.first -= 1;
+                self.first = first;
             }
         }
-        while !self.end_found && self.last < last {
-            if Self::is_blank(buffer, self.last + 1) {
+        if !self.end_found && self.last < last {
+            if let Some(separator) = buffer.first_blank_line(self.last + 1..last + 1, false) {
+                self.last = separator - 1;
                 self.end_found = true;
             } else {
-                self.last += 1;
+                self.last = last;
             }
         }
     }

@@ -12,7 +12,7 @@
 
 use std::{borrow::Cow, collections::VecDeque, fmt, ops::Range, sync::OnceLock};
 
-use ropey::Rope;
+use ropey::{Rope, RopeSlice};
 
 use super::{
     data::EditorPosition,
@@ -230,6 +230,42 @@ impl Buffer {
     /// The text of `line`, without its `\n`.
     pub(crate) fn line_text(&self, line: usize) -> String {
         self.slice(self.line_start(line)..self.line_end(line))
+    }
+
+    /// Finds a paragraph separator among the given logical lines.
+    pub(crate) fn first_blank_line(&self, lines: Range<usize>, backwards: bool) -> Option<usize> {
+        let blank = |text: RopeSlice<'_>| {
+            let bytes = text.len_bytes();
+            // A rope line includes its ending LF, while an indexed slice does not.
+            (bytes <= 256 || (bytes == 257 && text.byte(256) == b'\n'))
+                && text.chars().all(char::is_whitespace)
+        };
+        let mut numbers = (0..lines.len()).map(|distance| {
+            if backwards {
+                lines.end - 1 - distance
+            } else {
+                lines.start + distance
+            }
+        });
+        if self.is_empty() || self.line_starts.is_some() {
+            // Ropey can count additional Unicode breaks. The editor's line
+            // numbers still follow its own LF index in that case. An empty
+            // buffer also has one logical line in either direction.
+            return numbers.find(|&line| {
+                blank(
+                    self.rope
+                        .byte_slice(self.line_start(line)..self.line_end(line)),
+                )
+            });
+        }
+        let text = if backwards {
+            self.rope.lines_at(lines.end).reversed()
+        } else {
+            self.rope.lines_at(lines.start)
+        };
+        numbers
+            .zip(text)
+            .find_map(|(line, text)| blank(text).then_some(line))
     }
 
     /// The line `offset` is on (the last one past the end).
@@ -869,6 +905,79 @@ fn saturate(value: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{super::types::Selection, *};
+
+    #[test]
+    fn paragraph_separator_scan_matches_logical_lines_in_both_directions() {
+        let empty = Buffer::new("");
+        for backwards in [false, true] {
+            assert_eq!(empty.first_blank_line(0..1, backwards), Some(0));
+            assert_eq!(empty.first_blank_line(0..0, backwards), None);
+            assert_eq!(empty.first_blank_line(1..1, backwards), None);
+        }
+        let limit = format!("\u{2003}{}", " ".repeat(253));
+        let over_limit = format!("{limit} ");
+        let separators = [
+            "plain",
+            "with\u{2028}line\u{0085}breaks\u{000b}here",
+            " \u{2028}\u{0085}\u{000b} ",
+        ];
+        for word in separators {
+            for eol in ["\n", "\r\n"] {
+                for ending in ["", eol] {
+                    for final_line in [&limit, &over_limit] {
+                        let source = format!(
+                            "{}{ending}",
+                            [word, &over_limit, &limit, word, final_line].join(eol)
+                        );
+                        let buffer = Buffer::new(&source);
+                        assert_eq!(buffer.line_count(), if ending.is_empty() { 5 } else { 6 });
+                        if ropey_counts_other_breaks() {
+                            assert_eq!(buffer.line_starts.is_some(), word != "plain");
+                        }
+                        for first in 0..buffer.line_count() {
+                            for last in first..=buffer.line_count() {
+                                let range = first..last;
+                                let blank = |&line: &usize| {
+                                    buffer.line_len(line) <= 256
+                                        && buffer.line_text(line).trim().is_empty()
+                                };
+                                assert_eq!(
+                                    buffer.first_blank_line(range.clone(), false),
+                                    range.clone().find(blank)
+                                );
+                                assert_eq!(
+                                    buffer.first_blank_line(range.clone(), true),
+                                    range.rev().find(blank)
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let source = format!("{limit}\n{over_limit}\n").repeat(160);
+        let buffer = Buffer::new(&source);
+        let spanning = (0..buffer.line_count() - 1)
+            .find(|&line| {
+                line % 2 == 0
+                    && buffer
+                        .rope
+                        .byte_slice(buffer.line_start(line)..buffer.line_end(line))
+                        .chunks()
+                        .count()
+                        > 1
+            })
+            .expect("a 256-byte separator must cross rope leaves in this fixture");
+        assert_eq!(
+            buffer.first_blank_line(spanning..spanning + 2, false),
+            Some(spanning)
+        );
+        assert_eq!(
+            buffer.first_blank_line(spanning..spanning + 2, true),
+            Some(spanning)
+        );
+    }
 
     fn caret(at: usize) -> Selections {
         Selections::single(Selection::caret(at))
