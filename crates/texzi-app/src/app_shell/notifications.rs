@@ -995,7 +995,7 @@ mod tests {
                 self.texts
                     .iter()
                     .find_map(|(id, entry)| {
-                        (entry.0.text.as_ref() == value && self.in_stack(*id)).then_some(entry)
+                        (entry.0.text == value && self.in_stack(*id)).then_some(entry)
                     })
                     .expect("mounted notification text")
             }
@@ -1004,7 +1004,7 @@ mod tests {
                 let (&id, _) = self
                     .texts
                     .iter()
-                    .find(|(id, entry)| entry.0.text.as_ref() == title && self.in_stack(**id))?;
+                    .find(|(id, entry)| entry.0.text == title && self.in_stack(**id))?;
                 self.ancestors(id).find(|id| self.buttons.contains(id))
             }
         }
