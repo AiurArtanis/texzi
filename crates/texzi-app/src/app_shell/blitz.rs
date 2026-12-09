@@ -48,6 +48,8 @@ enum Invocation {
     Unavailable(Option<DisplayId>),
     #[cfg(windows)]
     External(windows::Target),
+    #[cfg(all(windows, test))]
+    WritebackProbe(Rc<tests::WritebackProbe>),
 }
 
 impl Invocation {
@@ -61,6 +63,8 @@ impl Invocation {
             Self::Unavailable(_) => "回填目标不可用",
             #[cfg(windows)]
             Self::External(target) => target.caption(),
+            #[cfg(all(windows, test))]
+            Self::WritebackProbe(_) => "回填目标：测试输入框",
         }
     }
 
@@ -70,6 +74,18 @@ impl Invocation {
             Self::Unavailable(display) => *display,
             #[cfg(windows)]
             Self::External(target) => target.display(),
+            #[cfg(all(windows, test))]
+            Self::WritebackProbe(_) => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn can_write_back(&self) -> bool {
+        match self {
+            Self::External(_) => true,
+            #[cfg(test)]
+            Self::WritebackProbe(_) => true,
+            Self::Internal | Self::Unavailable(_) => false,
         }
     }
 }
@@ -399,7 +415,7 @@ impl Blitz {
         #[cfg(windows)]
         {
             self.invocation
-                .with(|mode| matches!(mode, Some(Invocation::External(_))))
+                .with(|mode| mode.as_ref().is_some_and(Invocation::can_write_back))
                 && self.warning.get().is_none()
                 && !self.sending.get()
                 && !self.gate.busy()
@@ -415,10 +431,25 @@ impl Blitz {
             if !self.can_send() {
                 return;
             }
-            let Some(Invocation::External(target)) = self.invocation.get_untracked() else {
+            let Some(invocation) = self.invocation.get_untracked() else {
                 return;
             };
             let Ok(text) = self.draft() else { return };
+            #[cfg(test)]
+            if let Invocation::WritebackProbe(probe) = invocation {
+                self.sending.set(true);
+                probe.insertions.borrow_mut().push(text);
+                let blitz = self.clone();
+                spawn(async move {
+                    timer(Duration::from_millis(1)).await;
+                    let focus_restored = probe.delivery.is_ok() && probe.restore_focus();
+                    blitz.finish_writeback(probe.delivery, focus_restored);
+                });
+                return;
+            }
+            let Invocation::External(target) = invocation else {
+                return;
+            };
             let Some(origin) = windows::active_blitz() else {
                 self.warning.set(Some(TARGET_CHANGED));
                 return;
@@ -430,33 +461,33 @@ impl Blitz {
             let blitz = self.clone();
             spawn(async move {
                 let destination = target.clone();
-                let result = blocking(move || destination.insert(origin, &text)).await;
-                let focus_restored = if matches!(&result, Ok(Ok(()))) {
-                    restore_target_focus(&target, origin).await
-                } else {
-                    false
-                };
-                if !blitz.sending.try_set(false) {
-                    return;
-                }
-                match result {
-                    Ok(Ok(())) => {
-                        if focus_restored {
-                            blitz.close_draft();
-                        } else {
-                            blitz
-                                .warning
-                                .set(Some("草稿已回写。原窗口未接回焦点，可手动切回并关闭闪写。"));
-                        }
-                    }
-                    Ok(Err(windows::InsertError::NotDelivered)) => {
-                        blitz.warning.set(Some(TARGET_CHANGED))
-                    }
-                    Ok(Err(windows::InsertError::Unconfirmed)) | Err(_) => blitz.warning.set(Some(
-                        "无法确认目标是否接收了全部草稿。请先检查目标，草稿已保留。",
-                    )),
-                }
+                let result = blocking(move || destination.insert(origin, &text))
+                    .await
+                    .unwrap_or(Err(windows::InsertError::Unconfirmed));
+                let focus_restored = result.is_ok() && restore_target_focus(&target, origin).await;
+                blitz.finish_writeback(result, focus_restored);
             });
+        }
+    }
+
+    #[cfg(windows)]
+    fn finish_writeback(&self, result: Result<(), windows::InsertError>, focus_restored: bool) {
+        if !self.sending.try_set(false) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                if focus_restored {
+                    self.close_draft();
+                } else {
+                    self.warning
+                        .set(Some("草稿已回写。原窗口未接回焦点，可手动切回并关闭闪写。"));
+                }
+            }
+            Err(windows::InsertError::NotDelivered) => self.warning.set(Some(TARGET_CHANGED)),
+            Err(windows::InsertError::Unconfirmed) => self.warning.set(Some(
+                "无法确认目标是否接收了全部草稿。请先检查目标，草稿已保留。",
+            )),
         }
     }
 
@@ -1070,6 +1101,221 @@ mod tests {
             _ => None,
         }
     }
+
+    #[cfg(windows)]
+    mod writeback {
+        use super::*;
+        use crate::app_shell::reading_column_tests::inspect;
+        use nsh_core::keymap::{Keymap, Keystroke};
+        use std::sync::Arc;
+        use windows::InsertError;
+
+        const DRAFT: &str = "原应用草稿😀\n第二行 &amp;";
+
+        pub(in super::super) struct WritebackProbe {
+            pub(in super::super) delivery: Result<(), InsertError>,
+            pub(in super::super) insertions: RefCell<Vec<String>>,
+            focus_restored: bool,
+            focus_attempts: Cell<usize>,
+        }
+
+        impl WritebackProbe {
+            pub(in super::super) fn restore_focus(&self) -> bool {
+                self.focus_attempts.update(|attempts| attempts + 1);
+                self.focus_restored
+            }
+        }
+
+        thread_local! {
+            static TARGET: RefCell<Option<Rc<WritebackProbe>>> = const { RefCell::new(None) };
+            static BLITZ: RefCell<Option<Rc<Blitz>>> = const { RefCell::new(None) };
+        }
+
+        #[component]
+        fn WritebackHost() -> impl IntoElement {
+            let blitz = Blitz::new();
+            let mode = TARGET.with(|target| {
+                target
+                    .take()
+                    .map_or(Invocation::Internal, Invocation::WritebackProbe)
+            });
+            let snapshot = blitz.source.snapshot().unwrap();
+            blitz
+                .source
+                .edit_scoped(
+                    snapshot.revision,
+                    snapshot.view_epoch,
+                    vec![(0..0, DRAFT.into())],
+                    ExternalSelections {
+                        ranges: vec![(0, 0)],
+                        primary: 0,
+                    },
+                    texzi_document::InputKind::Structural,
+                )
+                .unwrap();
+            BLITZ.with(|state| state.replace(Some(blitz.clone())));
+            button()
+                .accessibility_label("打开回写夹具")
+                .on_press(move |_: &()| blitz.open(mode.clone()))
+        }
+
+        struct MountedWriteback {
+            core: Core<ApproxTextEngine>,
+            blitz: Rc<Blitz>,
+            keys: Option<Arc<Keymap>>,
+            window: Option<NodeId>,
+            closed: usize,
+        }
+
+        impl MountedWriteback {
+            fn new(probe: Option<Rc<WritebackProbe>>) -> Self {
+                TARGET.with(|target| target.replace(probe));
+                let dimensions = size(px(800.0), px(600.0));
+                let mut core = Core::new(ApproxTextEngine, dimensions);
+                core.set_environment(Environment {
+                    os: Os::Windows,
+                    window: dimensions,
+                    ..Default::default()
+                });
+                core.mount_root(&Root::of::<WritebackHost>());
+                let blitz = BLITZ.with(|state| state.take().unwrap());
+                let launcher = core
+                    .commit()
+                    .expect("host mounts")
+                    .items
+                    .iter()
+                    .find_map(|item| label(item, "打开回写夹具"))
+                    .unwrap();
+                assert!(core.component_event(launcher, EventKind::Press, &EventPayload::None));
+                let mut mounted = Self {
+                    core,
+                    blitz,
+                    keys: None,
+                    window: None,
+                    closed: 0,
+                };
+                mounted.pump();
+                assert!(mounted.window.is_some(), "the draft opens separately");
+                mounted
+            }
+
+            fn pump(&mut self) {
+                for _ in 0..4 {
+                    self.core.run_component_tasks();
+                    if let Some(batch) = self.core.commit() {
+                        for item in batch.items {
+                            match item {
+                                MountItem::Keymap(keys) => self.keys = Some(keys),
+                                MountItem::Command {
+                                    id,
+                                    command: Command::Desktop(command),
+                                } if matches!(command.as_ref(), DesktopCommand::OpenWindow(open) if open.options.id == WINDOW_ID) =>
+                                {
+                                    assert_eq!(self.window.replace(id), None);
+                                }
+                                MountItem::Remove { id } | MountItem::Delete { id }
+                                    if self.window == Some(id) =>
+                                {
+                                    self.window = None;
+                                    self.closed += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            fn ctrl_enter(&mut self, window: NodeId) -> bool {
+                let stroke = Keystroke::parse_with("ctrl+enter", false).unwrap();
+                let Some(binding) = self
+                    .keys
+                    .as_ref()
+                    .and_then(|keys| keys.find_in(window, stroke, true, false).fired())
+                else {
+                    return false;
+                };
+                assert!(self.core.component_event(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    &EventPayload::Value(PayloadValue::Number(binding as f64)),
+                ));
+                self.pump();
+                true
+            }
+        }
+
+        fn probe(delivery: Result<(), InsertError>, focus_restored: bool) -> Rc<WritebackProbe> {
+            Rc::new(WritebackProbe {
+                delivery,
+                insertions: RefCell::default(),
+                focus_restored,
+                focus_attempts: Cell::new(0),
+            })
+        }
+
+        #[test]
+        fn ctrl_enter_closes_after_confirmed_writeback_even_if_focus_is_denied() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for focus_restored in [true, false] {
+                let probe = probe(Ok(()), focus_restored);
+                let mut mounted = MountedWriteback::new(Some(probe.clone()));
+                let window = mounted.window.unwrap();
+                assert!(mounted.ctrl_enter(window));
+                assert_eq!(mounted.closed, 0, "await the insertion result");
+                assert!(
+                    !mounted.ctrl_enter(window),
+                    "a pending insert cannot repeat"
+                );
+                assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
+
+                clock.advance_to(now() + Duration::from_millis(1));
+                mounted.pump();
+                assert_eq!(probe.focus_attempts.get(), 1);
+                assert_eq!(mounted.closed, 1, "confirmed insert must close the draft");
+                assert!(!mounted.ctrl_enter(window));
+                assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
+            }
+        }
+
+        #[test]
+        fn ctrl_enter_keeps_the_draft_and_blocks_retries_on_refused_or_unconfirmed_writeback() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            for error in [InsertError::NotDelivered, InsertError::Unconfirmed] {
+                let probe = probe(Err(error), true);
+                let mut mounted = MountedWriteback::new(Some(probe.clone()));
+                let window = mounted.window.unwrap();
+                assert!(mounted.ctrl_enter(window));
+                clock.advance_to(now() + Duration::from_millis(1));
+                mounted.pump();
+
+                let blitz = mounted.blitz.clone();
+                let (draft, warning) = inspect(&mut mounted.core, move || {
+                    (blitz.draft().unwrap(), blitz.warning.get_untracked())
+                });
+                assert_eq!(draft, DRAFT);
+                assert!(warning.is_some());
+                assert_eq!(probe.focus_attempts.get(), 0);
+                assert_eq!(mounted.window, Some(window));
+                assert_eq!(mounted.closed, 0);
+                mounted.ctrl_enter(window);
+                assert_eq!(&*probe.insertions.borrow(), &[DRAFT]);
+            }
+        }
+
+        #[test]
+        fn ctrl_enter_does_not_bind_external_writeback_in_an_internal_draft() {
+            let mut mounted = MountedWriteback::new(None);
+            let window = mounted.window.unwrap();
+            assert!(!mounted.ctrl_enter(window));
+            assert_eq!(mounted.window, Some(window));
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) use writeback::WritebackProbe;
 
     #[test]
     fn closing_blitz_keeps_the_isolated_source_and_clear_undo_restores_it() {
