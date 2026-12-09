@@ -57,91 +57,114 @@ impl FindReplace {
     }
 }
 
+fn system_appearance(
+    core: &mut Core<ApproxTextEngine>,
+    mounted: &mut FindReplace,
+    mut env: Environment,
+    dark: bool,
+) -> [Field; 2] {
+    env.dark = dark;
+    core.set_environment(env);
+    mounted.pump(core);
+    assert_eq!(inspect(core, nsh_core::element::dark), dark);
+    let pair = mounted.pair();
+    let expected = if dark {
+        Color(0xe5e9f0ff)
+    } else {
+        Color(0x20242bff)
+    };
+    assert_eq!(pair.map(|f| f.ink), [expected; 2]);
+    pair
+}
+
 #[test]
 fn find_and_replace_input_colors_preserve_appearance_except_in_high_contrast() {
-    let mut results = Vec::new();
-    for dark in [false, true] {
-        with_material_clock(|clock| {
-            let env = clock.environment(900.0, 600.0);
-            let mut core = Core::new(ApproxTextEngine, env.window);
-            core.set_environment(env);
-            core.set_appearance(if dark {
-                Appearance::Dark
-            } else {
-                Appearance::Light
-            });
-            core.mount_root(&Root::of::<MaterialFind>().tokens(crate::origami::initial_tokens()));
-            let mut mounted = FindReplace::default();
-            mounted.pump(&mut core);
-            let shell = SHELL.with(|slot| slot.take().unwrap());
-            inspect(&mut core, move || {
-                shell.owner.run(|| shell.run("texzi.find.open"))
-            });
-            mounted.pump(&mut core);
+    with_material_clock(|clock| {
+        let env = clock.environment(900.0, 600.0);
+        let mut core = Core::new(ApproxTextEngine, env.window);
+        core.set_environment(env);
+        core.mount_root(&Root::of::<MaterialFind>().tokens(crate::origami::initial_tokens()));
+        let mut mounted = FindReplace::default();
+        mounted.pump(&mut core);
+        let shell = SHELL.with(|slot| slot.take().unwrap());
+        inspect(&mut core, move || {
+            shell.owner.run(|| {
+                assert_eq!(
+                    shell.settings.effective(settings::THEME, None).0.as_str(),
+                    Some("system")
+                );
+                shell.run("texzi.find.open");
+            })
+        });
+        mounted.pump(&mut core);
+        assert!(core.component_event(
+            mounted.expand.expect("Find's replace disclosure"),
+            EventKind::Press,
+            &EventPayload::None,
+        ));
+        mounted.pump(&mut core);
+        let ids = mounted.pair().map(|field| field.id);
+        for (id, value) in ids.into_iter().zip(VALUES) {
             assert!(core.component_event(
-                mounted.expand.expect("Find's replace disclosure"),
-                EventKind::Press,
-                &EventPayload::None,
+                id,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: value.into(),
+                    count: 1
+                },
             ));
-            mounted.pump(&mut core);
-            let ids = mounted.pair().map(|field| field.id);
-            for (id, value) in ids.into_iter().zip(VALUES) {
-                assert!(core.component_event(
-                    id,
-                    EventKind::ChangeText,
-                    &EventPayload::Text {
-                        text: value.into(),
-                        count: 1
-                    },
-                ));
-            }
-            mounted.pump(&mut core);
-            mounted.removed.clear();
+        }
+        mounted.pump(&mut core);
+        mounted.removed.clear();
+
+        // Prove both appearances on these same inputs before changing accessibility preferences.
+        let light = system_appearance(&mut core, &mut mounted, env, false);
+        let dark = system_appearance(&mut core, &mut mounted, env, true);
+        assert_eq!(light.map(|f| f.id), ids);
+        assert_eq!(dark.map(|f| f.id), ids);
+        assert_ne!(light.map(|f| f.ink), dark.map(|f| f.ink));
+        eprintln!("FIND_REPLACE_SYSTEM ids={ids:?} light={light:?} dark={dark:?}");
+
+        for (dark, start) in [(false, 0), (true, 3000)] {
+            let normal = system_appearance(&mut core, &mut mounted, env, dark);
             let (reads, publications) = clock.counts();
-            for (ms, transparency, high_contrast) in [
+            for (step, transparency, high_contrast) in [
                 (0, true, false),
-                (1000, false, false),
-                (2000, false, true),
-                (3000, true, false),
+                (1, false, false),
+                (2, false, true),
+                (3, true, false),
             ] {
+                let ms = start + step * 1000;
                 clock.advance_accessibility(ms, transparency, high_contrast);
                 mounted.pump(&mut core);
+                let actual_dark = inspect(&mut core, nsh_core::element::dark);
                 let fields = mounted.pair();
                 let (r, p) = clock.counts();
                 let counts = (r - reads, p - publications);
                 let values = ids.map(|id| mounted.values.get(&id).map(String::as_str));
                 eprintln!(
-                    "FIND_REPLACE_INK dark={dark} t={ms} transparency={transparency} high_contrast={high_contrast} counts={counts:?} values={values:?} fields={fields:?}"
+                    "FIND_REPLACE_INK actual_dark={actual_dark} t={ms} transparency={transparency} high_contrast={high_contrast} counts={counts:?} values={values:?} fields={fields:?}"
                 );
-                assert_eq!(counts, (ms as usize / 1000, ms as usize / 1000));
+                assert_eq!(actual_dark, dark);
+                assert_eq!(counts, (step as usize, step as usize));
                 assert_eq!(fields.map(|f| f.id), ids);
                 assert!(ids.iter().all(|id| !mounted.removed.contains(id)));
                 assert_eq!(values, VALUES.map(Some));
-                results.push(fields);
-            }
-        });
-    }
-    for (stages, normal_ink) in results
-        .chunks_exact(4)
-        .zip([Color(0x20242bff), Color(0xe5e9f0ff)])
-    {
-        let normal = stages[0];
-        assert_eq!(stages[1], normal, "reduced transparency keeps normal ink");
-        assert_eq!(
-            stages[3], normal,
-            "restoring both preferences restores both fields"
-        );
-        for (ordinary, contrast) in normal.into_iter().zip(stages[2]) {
-            assert_eq!(ordinary.ink, normal_ink);
-            assert!(ordinary.placeholder.is_some());
-            assert_eq!(contrast.placeholder, Some(Color(0xeff1ecff)));
-            assert_ne!(contrast.placeholder, ordinary.placeholder);
-            for field in [ordinary, contrast] {
-                assert_eq!((field.selection, field.caret), (None, None));
+                for (field, ordinary) in fields.into_iter().zip(normal) {
+                    assert_eq!((field.selection, field.caret), (None, None));
+                    assert!(ordinary.placeholder.is_some());
+                    if high_contrast {
+                        let system_text = Color(0xeff1ecff);
+                        assert_eq!(
+                            (field.ink, field.placeholder),
+                            (system_text, Some(system_text))
+                        );
+                        assert_ne!(field.placeholder, ordinary.placeholder);
+                    } else {
+                        assert_eq!(field, ordinary);
+                    }
+                }
             }
         }
-    }
-    for contrast in [results[2], results[6]] {
-        assert_eq!(contrast.map(|f| f.ink), [Color(0xeff1ecff); 2]);
-    }
+    });
 }
