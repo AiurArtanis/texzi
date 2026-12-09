@@ -63,6 +63,8 @@ pub(super) enum Decision {
 struct PendingFit {
     area: WorkArea,
     expected: Location,
+    follow_up: bool,
+    rejected_at: Option<Location>,
 }
 
 impl PendingFit {
@@ -83,7 +85,7 @@ impl PendingFit {
 enum TopologyGuard {
     #[default]
     Ordinary,
-    PlacementStillReachable,
+    WatchingForLatePosition,
     Corrected,
 }
 
@@ -130,25 +132,42 @@ impl Tracker {
         if self.pending.is_some()
             && deliberate_move
             && let Some(display) = current_display
-            && current.bounds.is_contained_within(&display.visible_bounds)
         {
-            // An explicit relocation after an unsuccessful fit is new intent.
-            self.confirm(current, display.into());
-            return Decision::Publish;
+            if current.bounds.is_contained_within(&display.visible_bounds)
+                || controls_reachable(display) == Some(true)
+            {
+                self.confirm(current, display.into());
+                return Decision::Publish;
+            }
+            return Decision::Hold;
         }
 
         if let Some(pending) = self.pending
             && pending.area == area
         {
-            // A later read can complete this request, even after a failed
-            // synchronous read. A stale placement can fit a larger work area.
-            if pending.matches(current)
-                && (current.bounds.is_contained_within(&area.work)
-                    || controls_reachable(target) == Some(true))
-            {
-                self.confirm(current, area);
-                self.guard = TopologyGuard::Corrected;
+            let moved_after_rejection = pending.rejected_at.is_some_and(|at| at != current);
+            let on_target = current.display == area.display;
+            let exact = pending.matches(current);
+            let reachable = if on_target && (exact || moved_after_rejection) {
+                if current.bounds.is_contained_within(&area.work) {
+                    Some(true)
+                } else {
+                    controls_reachable(target)
+                }
+            } else {
+                None
+            };
+            if reachable == Some(true) {
+                // A confirmed match ends the original request. After a hard
+                // failure, a different reachable landing also needs no move.
+                self.settle_topology(current, area, pending.follow_up);
                 return Decision::Publish;
+            }
+            if moved_after_rejection
+                && !pending.follow_up
+                && (!on_target || reachable == Some(false))
+            {
+                return self.fit(area, pending.expected.bounds, true);
             }
             return Decision::Hold;
         }
@@ -163,11 +182,10 @@ impl Tracker {
                 && current == expected
                 && current.bounds.is_contained_within(&area.work)
             {
-                self.confirm(current, area);
-                self.guard = TopologyGuard::Corrected;
+                self.settle_topology(current, area, false);
                 return Decision::Publish;
             }
-            return self.fit(area, fitted);
+            return self.fit(area, fitted, false);
         }
 
         if area != previous_area {
@@ -181,7 +199,7 @@ impl Tracker {
             }
             if current.display == target.id && current.bounds.is_contained_within(&area.work) {
                 self.confirm(current, area);
-                self.guard = TopologyGuard::PlacementStillReachable;
+                self.guard = TopologyGuard::WatchingForLatePosition;
                 return Decision::Publish;
             }
             match controls_reachable(target) {
@@ -191,7 +209,7 @@ impl Tracker {
                     } else {
                         self.confirm(previous, area);
                     }
-                    self.guard = TopologyGuard::PlacementStillReachable;
+                    self.guard = TopologyGuard::WatchingForLatePosition;
                     return if current.display == target.id {
                         Decision::Publish
                     } else {
@@ -204,7 +222,7 @@ impl Tracker {
                     } else {
                         previous.bounds
                     };
-                    return self.fit(area, fit(bounds, area.work, false));
+                    return self.fit(area, fit(bounds, area.work, false), false);
                 }
                 None => return Decision::Hold,
             }
@@ -231,8 +249,8 @@ impl Tracker {
             if !current.bounds.is_contained_within(&area.work) {
                 match controls_reachable(target) {
                     Some(true) => {}
-                    Some(false) if self.guard == TopologyGuard::PlacementStillReachable => {
-                        return self.fit(area, fit(previous.bounds, area.work, false));
+                    Some(false) if self.guard == TopologyGuard::WatchingForLatePosition => {
+                        return self.fit(area, fit(previous.bounds, area.work, false), true);
                     }
                     _ => return Decision::Hold,
                 }
@@ -257,17 +275,36 @@ impl Tracker {
         self.guard = TopologyGuard::Ordinary;
     }
 
-    fn fit(&mut self, area: WorkArea, bounds: Bounds<Points>) -> Decision {
+    fn settle_topology(&mut self, current: Location, area: WorkArea, follow_up: bool) {
+        self.confirm(current, area);
+        self.guard = if follow_up {
+            TopologyGuard::Corrected
+        } else {
+            TopologyGuard::WatchingForLatePosition
+        };
+    }
+
+    fn fit(&mut self, area: WorkArea, bounds: Bounds<Points>, follow_up: bool) -> Decision {
         let expected = Location {
             display: area.display,
             bounds,
         };
-        self.pending = Some(PendingFit { area, expected });
+        self.pending = Some(PendingFit {
+            area,
+            expected,
+            follow_up,
+            rejected_at: None,
+        });
         Decision::Fit(expected)
     }
 
-    #[cfg(test)]
-    fn fit_rejected(&mut self, _request: Location, _observed: Location) {}
+    pub(super) fn fit_rejected(&mut self, request: Location, observed: Location) {
+        if let Some(pending) = &mut self.pending
+            && pending.expected == request
+        {
+            pending.rejected_at = Some(observed);
+        }
+    }
 
     /// Completes a move after the HWND's native outer rectangle was read
     /// back at the exact rectangle submitted by this call.
@@ -288,8 +325,7 @@ impl Tracker {
         {
             return false;
         }
-        self.confirm(current, area);
-        self.guard = TopologyGuard::Corrected;
+        self.settle_topology(current, area, pending.follow_up);
         true
     }
 }

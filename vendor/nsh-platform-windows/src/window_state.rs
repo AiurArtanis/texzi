@@ -615,9 +615,20 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum LiveWindowFit {
+    Rejected,
+    Unconfirmed,
+    Confirmed,
+}
+
 /// Places an opted-in visible normal window on a known display. On a
 /// scale change reapply once at the new DPI, as for the initial placement.
-pub(crate) fn fit_live_window(hwnd: HWND, display: DisplayId, bounds: Bounds<Points>) -> bool {
+pub(crate) fn fit_live_window(
+    hwnd: HWND,
+    display: DisplayId,
+    bounds: Bounds<Points>,
+) -> LiveWindowFit {
     for _ in 0..2 {
         let dpi = window::dpi(hwnd);
         let measured = window_rect(hwnd).map(|rect| margins(hwnd, rect));
@@ -630,7 +641,7 @@ pub(crate) fn fit_live_window(hwnd: HWND, display: DisplayId, bounds: Bounds<Poi
             };
             Some(outset(screen.native_bounds(bounds), extent))
         }) else {
-            return false;
+            return LiveWindowFit::Unconfirmed;
         };
         // SAFETY: a move of the retained window on its own UI thread.
         let placed = unsafe {
@@ -645,15 +656,19 @@ pub(crate) fn fit_live_window(hwnd: HWND, display: DisplayId, bounds: Bounds<Poi
             )
         };
         if placed.is_err() {
-            return false;
+            return LiveWindowFit::Rejected;
         }
         if window::dpi(hwnd) == dpi {
             // A successful call can still leave the HWND at a different
             // rectangle. Use the native request as the readback identity.
-            return window_rect(hwnd) == Some(rect);
+            return if window_rect(hwnd) == Some(rect) {
+                LiveWindowFit::Confirmed
+            } else {
+                LiveWindowFit::Unconfirmed
+            };
         }
     }
-    false
+    LiveWindowFit::Unconfirmed
 }
 
 fn centered_rect(

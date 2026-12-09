@@ -1059,7 +1059,17 @@ fn report_position(
                 );
                 tracking.finish_move(window.hwnd);
                 let observed = crate::window_state::state(window.hwnd);
-                let Some(result) = observed.filter(|_| fitted) else {
+                if fitted == crate::window_state::LiveWindowFit::Rejected {
+                    tracking.location.borrow_mut().fit_rejected(
+                        destination,
+                        observed
+                            .and_then(work_area::Location::read)
+                            .unwrap_or(current),
+                    );
+                }
+                let Some(result) =
+                    observed.filter(|_| fitted == crate::window_state::LiveWindowFit::Confirmed)
+                else {
                     report_unconfirmed_state(surface, window, observed.unwrap_or(state));
                     return;
                 };
