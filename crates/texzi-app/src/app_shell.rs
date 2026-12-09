@@ -16,6 +16,8 @@ mod large_file;
 mod line_endings;
 pub(crate) mod notifications;
 mod outline_panel;
+#[cfg(test)]
+mod activity_geometry_tests;
 #[cfg(all(test, windows))]
 mod reading_column_tests;
 mod rich_block_menu;
