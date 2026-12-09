@@ -1,5 +1,6 @@
 use super::{EditorApi, RichEditorApi, Shell, language_picker};
 use crate::origami::{center_action, color, local_glass_description, local_glass_surface, metric};
+use nsh_base::rich_editor::tables::is_table;
 use nsh_core::{
     AccessibilityRole, EllipsizeMode, LiveRegion, PointerEvents,
     element::{ScrollEvent, Spawned, scroll, set_timeout},
@@ -420,16 +421,27 @@ fn avoidance(shell: &Shell, width: f32) -> Avoidance {
     let bounds = if rich {
         doc.rich_reference.api::<RichEditorApi>().and_then(|api| {
             let height = api.paragraph_viewport()?.2;
-            let head = api.selection_state().selection().head();
+            let state = api.selection_state();
+            let head = state.selection().resolved_head();
             let session = doc.gate.session();
-            let mut line = session.page_coords_at_pos(head)?;
+            let local = session.coords_at_pos(head.pos)?;
+            let mut line = session.page_coords_at_pos(head.pos)?;
             line.size.width = line.size.width.max(px(1.0));
-            let top = (session.coords_at_pos(head)?.top() - api.viewport_scroll_origin()).0;
+            let top = (local.top() - api.viewport_scroll_origin()).0;
             let viewport = bounds(
                 point(line.left(), line.top() - px(top)),
                 size(line.size.width, px(height)),
             );
-            Some((line.intersect(&viewport), top, height))
+            // The rich editor can locate a caret in a clipped table column.
+            // Apply the same containing table viewports as its pointer hit test.
+            let page_origin = line.origin - local.origin;
+            let line = (1..=head.depth)
+                .filter(|&depth| is_table(head.node(depth)))
+                .filter_map(|depth| session.table_viewport(head.before(depth)))
+                .fold(line.intersect(&viewport), |line, clip| {
+                    line.intersect(&(clip + page_origin))
+                });
+            Some((line, top, height))
         })
     } else {
         doc.reference.api::<EditorApi>().and_then(|api| {
