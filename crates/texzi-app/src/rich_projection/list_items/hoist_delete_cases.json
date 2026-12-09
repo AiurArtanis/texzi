@@ -223,5 +223,131 @@
       }
     ],
     "final": "- Item 1\n  - Item 1.1\n    - Keep child\n  - Item 1.2\n\n  Later __keep__\n- Item 2\n\nTail __keep__\n"
+  },
+  {
+    "id": "V060-list-hoist-asymmetric-BOM-LF",
+    "source": "-  Item 1|\n   - Item 1.1\n     - Grand A\n     - Grand B\n   - Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+    "originalDisk": "\ufeff-  Item 1\n   - Item 1.1\n     - Grand A\n     - Grand B\n   - Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true,
+    "steps": [
+      {
+        "key": "delete",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "Item 1",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "key": "delete",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "Item 1Item 1.1",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      }
+    ],
+    "finalDisk": "\ufeff-  Item 1Item 1.1\n   - Grand A\n   - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+    "stageDisks": {
+      "step-1-save": "\ufeff-  Item 1\n- Item 1.1\n  - Grand A\n  - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+      "step-2-save": "\ufeff-  Item 1Item 1.1\n   - Grand A\n   - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+      "save-final": "\ufeff-  Item 1Item 1.1\n   - Grand A\n   - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+      "undo-1": "\ufeff-  Item 1\n- Item 1.1\n  - Grand A\n  - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+      "undo-0": "\ufeff-  Item 1\n   - Item 1.1\n     - Grand A\n     - Grand B\n   - Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+      "redo-1": "\ufeff-  Item 1\n- Item 1.1\n  - Grand A\n  - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+      "redo-2": "\ufeff-  Item 1Item 1.1\n   - Grand A\n   - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n"
+    }
+  },
+  {
+    "id": "V060-list-hoist-asymmetric-BOM-CRLF",
+    "source": "-  Item 1|\n   - Item 1.1\n     - Grand A\n     - Grand B\n   - Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+    "originalDisk": "\ufeff-  Item 1\r\n   - Item 1.1\r\n     - Grand A\r\n     - Grand B\r\n   - Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n",
+    "requiresEdit": true,
+    "steps": [
+      {
+        "key": "delete",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "Item 1",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "key": "delete",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "Item 1Item 1.1",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      }
+    ],
+    "finalDisk": "\ufeff-  Item 1Item 1.1\r\n   - Grand A\r\n   - Grand B\r\n- Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n",
+    "stageDisks": {
+      "step-1-save": "\ufeff-  Item 1\r\n- Item 1.1\r\n  - Grand A\r\n  - Grand B\r\n- Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n",
+      "step-2-save": "\ufeff-  Item 1Item 1.1\r\n   - Grand A\r\n   - Grand B\r\n- Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n",
+      "save-final": "\ufeff-  Item 1Item 1.1\r\n   - Grand A\r\n   - Grand B\r\n- Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n",
+      "undo-1": "\ufeff-  Item 1\r\n- Item 1.1\r\n  - Grand A\r\n  - Grand B\r\n- Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n",
+      "undo-0": "\ufeff-  Item 1\r\n   - Item 1.1\r\n     - Grand A\r\n     - Grand B\r\n   - Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n",
+      "redo-1": "\ufeff-  Item 1\r\n- Item 1.1\r\n  - Grand A\r\n  - Grand B\r\n- Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n",
+      "redo-2": "\ufeff-  Item 1Item 1.1\r\n   - Grand A\r\n   - Grand B\r\n- Item 1.2\r\n- Item 2\r\n\r\nTail __keep__ &amp;\r\n"
+    }
+  },
+  {
+    "id": "V060-list-hoist-asymmetric-BOM-mixed",
+    "source": "-  Item 1|\n   - Item 1.1\n     - Grand A\n     - Grand B\n   - Item 1.2\n- Item 2\n\nTail __keep__ &amp;\n",
+    "originalDisk": "\ufeff-  Item 1\r\n   - Item 1.1\n     - Grand A\r\n     - Grand B\n   - Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n",
+    "requiresEdit": true,
+    "steps": [
+      {
+        "key": "delete",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "Item 1",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "key": "delete",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "Item 1Item 1.1",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      }
+    ],
+    "finalDisk": "\ufeff-  Item 1Item 1.1\n   - Grand A\r\n   - Grand B\n- Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n",
+    "stageDisks": {
+      "step-1-save": "\ufeff-  Item 1\r\n- Item 1.1\n  - Grand A\r\n  - Grand B\n- Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n",
+      "step-2-save": "\ufeff-  Item 1Item 1.1\n   - Grand A\r\n   - Grand B\n- Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n",
+      "save-final": "\ufeff-  Item 1Item 1.1\n   - Grand A\r\n   - Grand B\n- Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n",
+      "undo-1": "\ufeff-  Item 1\r\n- Item 1.1\n  - Grand A\r\n  - Grand B\n- Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n",
+      "undo-0": "\ufeff-  Item 1\r\n   - Item 1.1\n     - Grand A\r\n     - Grand B\n   - Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n",
+      "redo-1": "\ufeff-  Item 1\r\n- Item 1.1\n  - Grand A\r\n  - Grand B\n- Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n",
+      "redo-2": "\ufeff-  Item 1Item 1.1\n   - Grand A\r\n   - Grand B\n- Item 1.2\r\n- Item 2\n\nTail __keep__ &amp;\r\n"
+    }
   }
 ]

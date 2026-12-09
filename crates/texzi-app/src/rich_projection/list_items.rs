@@ -607,12 +607,12 @@ pub(super) fn split_edit(projection: &Projection, next: &Node, step: &ReplaceSte
     split_candidate(projection, next, step)
 }
 
-fn indentation(item: &ItemSource, source: &str, amount: usize, add: bool) -> Option<Vec<Edit>> {
+fn indentation(span: Range<usize>, source: &str, amount: usize, add: bool) -> Option<Vec<Edit>> {
     let mut edits = Vec::new();
-    let mut at = item.span.start;
+    let mut at = span.start;
     let padding = " ".repeat(amount);
     loop {
-        let line = source.get(at..item.span.end)?.split('\n').next()?;
+        let line = source.get(at..span.end)?.split('\n').next()?;
         if !line.trim_matches([' ', '\t']).is_empty() {
             if add {
                 edits.push((at..at, padding.clone()));
@@ -624,7 +624,7 @@ fn indentation(item: &ItemSource, source: &str, amount: usize, add: bool) -> Opt
             }
         }
         at += line.len() + 1;
-        if at >= item.span.end {
+        if at >= span.end {
             break;
         }
     }
@@ -751,7 +751,12 @@ fn hoist_branching_list(
         if !item.movable {
             return None;
         }
-        edits.extend(indentation(item, &projection.source, amount, false)?);
+        edits.extend(indentation(
+            item.span.clone(),
+            &projection.source,
+            amount,
+            false,
+        )?);
     }
     verified(projection, next, edits)
 }
@@ -793,11 +798,28 @@ fn join_adjacent_items(
     if !gap.contains('\n') || !gap.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')) {
         return None;
     }
-    verified(
-        projection,
-        next,
-        vec![(left.paragraph_source_end..right.body.start, String::new())],
-    )
+    let mut edits = vec![(left.paragraph_source_end..right.body.start, String::new())];
+    if let Some(edits) = verified(projection, next, edits.clone()) {
+        return Some(edits);
+    }
+
+    // Reparenting the remainder of the right item can change the Markdown
+    // column its nonempty lines are relative to. Keep the author's relative
+    // indentation, markers, and line endings.
+    let source = &projection.source;
+    let left_column = content_column(source, left);
+    let right_column = content_column(source, right);
+    let remainder = right.body.end + 1..right.span.end;
+    if left_column == right_column || remainder.is_empty() {
+        return None;
+    }
+    edits.extend(indentation(
+        remainder,
+        source,
+        left_column.abs_diff(right_column),
+        left_column > right_column,
+    )?);
+    verified(projection, next, edits)
 }
 
 pub(super) fn transaction_edits(
@@ -917,7 +939,9 @@ pub(super) fn transaction_edits(
                     |child| child.indent,
                 );
                 if let Some(amount) = column.checked_sub(item.indent).filter(|n| *n > 0) {
-                    if let Some(edits) = indentation(item, &projection.source, amount, true) {
+                    if let Some(edits) =
+                        indentation(item.span.clone(), &projection.source, amount, true)
+                    {
                         indent_candidates(
                             &projection.source,
                             item,
@@ -931,7 +955,9 @@ pub(super) fn transaction_edits(
             if let Some(parent) = item.parent {
                 let parent = &items[parent];
                 if let Some(amount) = item.indent.checked_sub(parent.indent).filter(|n| *n > 0) {
-                    if let Some(edits) = indentation(item, &projection.source, amount, false) {
+                    if let Some(edits) =
+                        indentation(item.span.clone(), &projection.source, amount, false)
+                    {
                         indent_candidates(
                             &projection.source,
                             item,
