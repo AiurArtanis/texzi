@@ -2,6 +2,7 @@ use super::{
     CONTROL_STATES, Document, Shell, color, font_size, local_glass_surface, secondary_foreground,
 };
 use crate::{
+    origami_icons::{glyph, state_glyph},
     rich_commands::FormRequest,
     rich_owner::{SlashKind, SlashMenu, SlashOutcome},
 };
@@ -148,12 +149,20 @@ impl SlashPicker {
                     let menu = menu.clone();
                     let label = item.label;
                     let kind = item.kind;
+                    let icon = kind.origami_icon();
+                    let icon = if kind == SlashKind::Todo {
+                        // The catalog's alternate task-checkbox art is Unchecked.
+                        state_glyph(icon, 16.0, || true)
+                    } else {
+                        glyph(icon, 16.0)
+                    };
                     let item = view()
                         .element_ref(&row)
                         .h(px(ROW_HEIGHT))
                         .px(px(8.0))
                         .flex_row()
                         .items_center()
+                        .gap(px(8.0))
                         .rounded(px(5.0))
                         .focusable(false)
                         .role(AccessibilityRole::Option)
@@ -163,6 +172,7 @@ impl SlashPicker {
                             ..AccessibilityState::default()
                         })
                         .app_class(CONTROL_STATES)
+                        .child(icon)
                         .child(text(label).accessible(false))
                         .on_press(move |_: &()| picker.choose(&menu, kind, true));
                     if selected {

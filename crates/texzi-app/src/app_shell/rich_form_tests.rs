@@ -11,6 +11,8 @@ use nsh_core::{
 };
 use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc, time::Instant};
 
+mod slash_icons;
+
 thread_local! {
     static DOCUMENT: RefCell<Option<Rc<Document>>> = RefCell::new(None);
 }
