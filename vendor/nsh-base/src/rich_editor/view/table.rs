@@ -396,14 +396,6 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
                         return recessed;
                     }
                     let row = at.get().2;
-                    let colors = if markdown_body_stripe(row, has_header.get()) {
-                        AdaptiveColor::new(
-                            paper.light.blend(recessed.light.alpha(0.62)),
-                            paper.dark.blend(recessed.dark.alpha(0.62)),
-                        )
-                    } else {
-                        paper
-                    };
                     if hover.get().is_some()
                         && hover_rv.active_grips().is_some_and(|grip| {
                             grip.table == table_id && i16::try_from(grip.row + 1).ok() == Some(row)
@@ -411,11 +403,18 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
                         && let Some(fill) = tokens().color("pill-hover")
                     {
                         return AdaptiveColor::new(
-                            colors.light.blend(fill.light),
-                            colors.dark.blend(fill.dark),
+                            paper.light.blend(fill.light),
+                            paper.dark.blend(fill.dark),
                         );
                     }
-                    colors
+                    if markdown_body_stripe(row, has_header.get()) {
+                        AdaptiveColor::new(
+                            paper.light.blend(recessed.light.alpha(0.62)),
+                            paper.dark.blend(recessed.dark.alpha(0.62)),
+                        )
+                    } else {
+                        paper
+                    }
                 })
             },
         )

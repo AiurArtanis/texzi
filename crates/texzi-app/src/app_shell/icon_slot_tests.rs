@@ -55,10 +55,15 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
 thread_local! {
     static FIXTURE: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };
     static MENU_CONTRAST: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    static FRAME_GLASS: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 #[component]
 fn IconSlotWorkbench() -> impl IntoElement {
+    if let Some(transparent) = FRAME_GLASS.with(Cell::take) {
+        let set_visuals = crate::origami::VisualPreferences::install_spotlight_fixture();
+        set_visuals(Some(transparent), false, None);
+    }
     if let Some((text, disabled)) = MENU_CONTRAST.with(Cell::take) {
         crate::origami::VisualPreferences::install_menu_contrast_fixture(text, disabled);
     }
@@ -270,6 +275,32 @@ impl Workbench {
         owner
     }
 
+    fn open_frame_menu(&mut self) {
+        use nsh_core::{ContextMenuEvent, keymap::Modifiers};
+
+        let (&trigger, _) = self
+            .props
+            .iter()
+            .find(|(_, props)| props.test_id.as_deref() == Some("texzi.frame.title"))
+            .unwrap();
+        let bounds = self.core.measure(trigger).unwrap();
+        let point = Point::new(
+            bounds.frame.size.width * 0.5,
+            bounds.frame.size.height * 0.5,
+        );
+        assert!(self.core.component_event(
+            trigger,
+            EventKind::ContextMenu,
+            &EventPayload::ContextMenu(ContextMenuEvent::new(
+                point,
+                bounds.page + point,
+                Modifiers::default(),
+                None,
+            )),
+        ));
+        self.settle();
+    }
+
     fn open_workspace_menu(&mut self) {
         let triggers: Vec<_> = self
             .props
@@ -356,8 +387,6 @@ fn ink(drawing: &Drawing) -> Vec<&CanvasOp> {
 
 #[test]
 fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
-    use nsh_core::{ContextMenuEvent, keymap::Modifiers};
-
     let mut issues = Vec::new();
     let mut app = Workbench::new(960.0);
     app.open_workspace_menu();
@@ -373,27 +402,7 @@ fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
     assert!(app.drawings_in(close).is_empty());
 
     let mut frame = Workbench::new(960.0);
-    let (&trigger, _) = frame
-        .props
-        .iter()
-        .find(|(_, props)| props.test_id.as_deref() == Some("texzi.frame.title"))
-        .unwrap();
-    let bounds = frame.core.measure(trigger).unwrap();
-    let point = Point::new(
-        bounds.frame.size.width * 0.5,
-        bounds.frame.size.height * 0.5,
-    );
-    assert!(frame.core.component_event(
-        trigger,
-        EventKind::ContextMenu,
-        &EventPayload::ContextMenu(ContextMenuEvent::new(
-            point,
-            bounds.page + point,
-            Modifiers::default(),
-            None,
-        )),
-    ));
-    frame.settle();
+    frame.open_frame_menu();
     let title_open = frame.named(AccessibilityRole::Menuitem, "打开文件夹…");
     frame.check_icon(&mut issues, title_open, "workspace-open");
     frame.check_icon(
@@ -446,6 +455,60 @@ fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
         app.check_icon(&mut issues, reset, "appearance-reset");
     }
     assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn mounted_frame_menu_small_text_uses_the_effective_material_ink() {
+    let mut mismatches = Vec::new();
+    for (appearance, glass_ink) in [("light", Color(0x292d3bff)), ("dark", Color(0xdde4efff))] {
+        let normal = crate::origami::sample_color("muted-readable");
+        let solid_ink = if appearance == "light" {
+            normal.light
+        } else {
+            normal.dark
+        };
+        for (material, transparency, contrast, expected) in [
+            ("glass", Some(true), None, glass_ink),
+            ("solid", Some(false), None, solid_ink.into()),
+            (
+                "high contrast",
+                None,
+                Some((0xfaf4e9, 0x98b7bb)),
+                Color(0xfaf4e9ff),
+            ),
+        ] {
+            FRAME_GLASS.set(transparency);
+            MENU_CONTRAST.set(contrast);
+            let mut app = Workbench::new(960.0);
+            app.update(move |shell, _| {
+                assert!(
+                    shell
+                        .settings
+                        .apply(settings::THEME, None, Some(appearance.into()))
+                );
+            });
+            app.open_frame_menu();
+            let commands = app.named(AccessibilityRole::Menuitem, "统一命令");
+            let close = app.named(AccessibilityRole::Menuitem, "关闭工作区 · 没有打开的工作区");
+            assert!(!app.props[&commands].accessibility.state.disabled);
+            assert!(app.props[&close].accessibility.state.disabled);
+            for (row, label) in [(commands, "Ctrl+K"), (close, "没有打开的工作区")] {
+                let id = app
+                    .texts
+                    .iter()
+                    .find_map(|(&id, text)| (text == label && app.under(id, row)).then_some(id))
+                    .expect("frame menu row paints its description");
+                let actual = app.text_ink[&id];
+                eprintln!(
+                    "frame menu {appearance} {material} {label}: {actual:?}, expected {expected:?}"
+                );
+                if actual != Some(expected) {
+                    mismatches.push((appearance, material, label, actual, expected));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
 }
 
 #[test]

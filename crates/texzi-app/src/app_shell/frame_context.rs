@@ -128,6 +128,7 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
     let blocked = shell.clone();
     let restore = shell.clone();
     let focus_epoch = stored(None::<u64>);
+    let description = crate::origami::local_glass_description("muted-readable");
     nsh_base::context_menu()
         .disabled(move || blocked.zen.get() || blocked.escape_blocked())
         .popup_class("w-[224px] rounded-[12px]")
@@ -225,18 +226,16 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                             matches!(action, Command("texzi.folder.close"))
                                 .then(|| {
                                     reason.map(|reason| {
-                                        text(reason)
-                                            .text_size(px(10.0))
-                                            .text_color(secondary_foreground)
+                                        text(reason).text_size(px(10.0)).text_color(description)
                                     })
                                 })
                                 .flatten(),
                         )
-                        .child((!modifier.is_empty()).then(|| {
-                            text(modifier)
-                                .text_size(px(10.0))
-                                .text_color(secondary_foreground)
-                        }))
+                        .child(
+                            (!modifier.is_empty()).then(|| {
+                                text(modifier).text_size(px(10.0)).text_color(description)
+                            }),
+                        )
                         .on_select(move |_: &()| action.select(&shell));
                     list = list.child(row);
                 }

@@ -5,15 +5,19 @@ use super::{
 use crate::{origami::PaletteId, table_controls::TableAction};
 use nsh_base::rich_editor::state::TextSelection;
 use nsh_core::{
-    ApproxTextEngine, Borders, Color, Core, MountItem, NodeId, element::Root, platform::Os,
+    ApproxTextEngine, Borders, Color, Core, EventKind, MountItem, MouseEvent, NodeId,
+    element::{JsEvent, Root},
+    platform::{Idiom, InputModality, Os},
 };
 use std::collections::HashMap;
 
 const SOURCE: &str = "| HdrA | HdrB |\r\n| ---- | ---- |\n| RowOneA | RowOneB |\r\n| RowTwoA | RowTwoB |\n| RowThreeA | RowThreeB |\n";
 const COLUMN: [&str; 4] = ["HdrB", "RowOneB", "RowTwoB", "RowThreeB"];
+const FIRST_BODY_LEFT: &str = "RowOneA";
 
 thread_local! {
     static TABLE_WORKBENCH: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };
+    static TABLE_HIT_ROOT: Cell<Option<ElementRef>> = const { Cell::new(None) };
 }
 
 #[component]
@@ -26,6 +30,16 @@ fn TableFillWorkbench() -> impl IntoElement {
     );
     TABLE_WORKBENCH.with(|slot| slot.replace(Some((shell.clone(), document))));
     render_shell(shell)
+}
+
+#[component]
+fn TableHoverWorkbench() -> impl IntoElement {
+    let hit_root = element_ref();
+    TABLE_HIT_ROOT.set(Some(hit_root));
+    view()
+        .element_ref(&hit_root)
+        .size_full()
+        .child(table_fill_workbench())
 }
 
 #[derive(Default)]
@@ -45,7 +59,9 @@ impl Cells {
                 self.styles
                     .insert(id, (style.background_color, style.borders));
             }
-            MountItem::Text { id, text, .. } if COLUMN.contains(&text.text.as_str()) => {
+            MountItem::Text { id, text, .. }
+                if COLUMN.contains(&text.text.as_str()) || text.text == FIRST_BODY_LEFT =>
+            {
                 self.text.insert(id, text.text.clone());
             }
             MountItem::Text { id, .. } => {
@@ -60,29 +76,69 @@ impl Cells {
         }
     }
 
-    fn fills(&self, core: &Core<ApproxTextEngine>) -> [Color; 4] {
-        COLUMN.map(|needle| {
-            let text = self
-                .text
-                .iter()
-                .find(|(_, text)| *text == needle)
-                .unwrap()
-                .0;
-            std::iter::successors(self.parents.get(text).copied(), |id| {
-                self.parents.get(id).copied()
-            })
-            .find_map(|id| {
-                let (fill, edges) = self.styles.get(&id)?;
-                let frame = core.measure(id)?.frame;
-                (edges.widths.right == px(1.0)
-                    && edges.widths.bottom == px(1.0)
-                    && edges.is_visible()
-                    && frame.size.width > px(40.0)
-                    && frame.size.height > px(12.0))
-                .then_some(*fill)
-            })
-            .unwrap_or_else(|| panic!("missing drawn cell for {needle}"))
+    fn cell(&self, core: &Core<ApproxTextEngine>, label: &str) -> (NodeId, Color) {
+        let text = self
+            .text
+            .iter()
+            .find(|(_, text)| *text == label)
+            .unwrap_or_else(|| panic!("missing mounted text {label}"))
+            .0;
+        std::iter::successors(self.parents.get(text).copied(), |id| {
+            self.parents.get(id).copied()
         })
+        .find_map(|id| {
+            let (fill, edges) = self.styles.get(&id)?;
+            let frame = core.measure(id)?.frame;
+            (edges.widths.right == px(1.0)
+                && edges.widths.bottom == px(1.0)
+                && edges.is_visible()
+                && frame.size.width > px(40.0)
+                && frame.size.height > px(12.0))
+            .then_some((id, *fill))
+        })
+        .unwrap_or_else(|| panic!("missing drawn cell for {label}"))
+    }
+
+    fn fills(&self, core: &Core<ApproxTextEngine>) -> [Color; 4] {
+        COLUMN.map(|label| self.cell(core, label).1)
+    }
+
+    fn settle_hover(&mut self, core: &mut Core<ApproxTextEngine>) {
+        for _ in 0..12 {
+            core.run_component_tasks();
+            core.run_frame(std::time::Instant::now());
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    self.track(item);
+                }
+            }
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            for event in events {
+                match event {
+                    JsEvent::Event(
+                        id,
+                        kind @ (EventKind::Layout
+                        | EventKind::TextLayout
+                        | EventKind::MouseEnter
+                        | EventKind::MouseLeave
+                        | EventKind::MouseMove),
+                        payload,
+                    ) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -170,4 +226,89 @@ fn rich_markdown_table_paints_recessed_header_with_existing_body_stripes() {
     let restored = cells.fills(&core);
     eprintln!("table restored fills={restored:?}");
     assert_eq!(restored, [Color(0xeef0f7ff), paper, stripe, paper]);
+}
+
+#[test]
+fn rich_markdown_table_hover_replaces_the_stripe_in_either_body_row() {
+    use nsh_core::element::Environment;
+
+    let size = size(px(1120.0), px(670.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: size,
+        ..Default::default()
+    });
+    core.set_input_modality(InputModality::Pointer);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::of::<TableHoverWorkbench>());
+    let mut cells = Cells::default();
+    cells.settle_hover(&mut core);
+    let (shell, _) = TABLE_WORKBENCH.with(|slot| slot.take().expect("mounted table workbench"));
+    let hit_root = TABLE_HIT_ROOT.take().expect("mounted pointer root");
+
+    let mut mismatches = Vec::new();
+    for (appearance, dark) in [("light", false), ("dark", true)] {
+        let preferences = shell.settings.clone();
+        inspect(&mut core, move || {
+            assert!(preferences.apply(settings::PALETTE, None, Some("soft-ribbon".into())));
+            assert!(preferences.apply(settings::THEME, None, Some(appearance.into())));
+        });
+        cells.settle_hover(&mut core);
+        let ink = |name| {
+            let sample = crate::origami::palette_sample(PaletteId::SoftRibbon, name);
+            if dark { sample.dark } else { sample.light }
+        };
+        let header = ink("surface-recessed");
+        let paper = ink("paper");
+        let stripe = paper.blend(header.alpha(0.62));
+        let hover = paper.blend(ink("pill-hover"));
+        assert_ne!(hover, stripe.blend(ink("pill-hover")));
+
+        let rest = [header.into(), paper.into(), stripe.into(), paper.into()];
+        assert_eq!(cells.fills(&core), rest);
+        for (over, expected) in [
+            (
+                Some("RowOneB"),
+                [header.into(), hover.into(), stripe.into(), paper.into()],
+            ),
+            (
+                Some(FIRST_BODY_LEFT),
+                [header.into(), hover.into(), stripe.into(), paper.into()],
+            ),
+            (
+                Some("RowTwoB"),
+                [header.into(), paper.into(), hover.into(), paper.into()],
+            ),
+            (None, rest),
+        ] {
+            let mouse = over.map(|label| {
+                let (id, _) = cells.cell(&core, label);
+                let bounds = core.measure(id).expect("mounted cell geometry");
+                MouseEvent {
+                    page_position: bounds.page
+                        + Point::new(
+                            bounds.frame.size.width / 2.0,
+                            bounds.frame.size.height / 2.0,
+                        ),
+                    ..Default::default()
+                }
+            });
+            inspect(&mut core, move || hit_root.hover_at(mouse));
+            cells.settle_hover(&mut core);
+            let actual = cells.fills(&core);
+            eprintln!(
+                "table {appearance} pointer over {over:?}: {actual:?}, expected {expected:?}"
+            );
+            if actual != expected {
+                mismatches.push((appearance, over, actual, expected));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
 }
