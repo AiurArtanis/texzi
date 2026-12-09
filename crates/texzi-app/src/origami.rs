@@ -503,6 +503,24 @@ pub(super) struct VisualPreferences(Signal<SystemVisuals>);
 
 impl VisualPreferences {
     #[cfg(test)]
+    pub(super) fn install_menu_contrast_fixture(text: u32, disabled_text: u32) {
+        let system = SystemColors {
+            surface: 0x152537,
+            text,
+            highlight: 0x154242,
+            highlight_text: 0xf8fcce,
+            button_face: 0x152537,
+            button_text: text,
+            disabled_text,
+        };
+        let visuals = SystemVisuals {
+            high_contrast: Some(system),
+            ..Default::default()
+        };
+        nsh_core::element::provide_context(Self(signal(visuals)));
+    }
+
+    #[cfg(test)]
     pub(super) fn install_spotlight_fixture() -> impl Fn(Option<bool>, bool, Option<[u32; 4]>) + Copy
     {
         let current = signal(SystemVisuals::default());

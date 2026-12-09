@@ -1283,6 +1283,13 @@ impl Surface {
         if self.js_frame.replace(false) {
             self.control(|c| c.frame());
         }
+        self.run_frame_clients(now);
+        if let (Some(started), Some(fps)) = (started, self.fps()) {
+            fps.ticked(started.elapsed(), moved);
+        }
+    }
+
+    fn run_frame_clients(self: &Rc<Self>, now: f64) {
         let mut clients = std::mem::take(&mut *self.frame_clients.borrow_mut());
         clients.retain_mut(|(f, deadline)| {
             *deadline = match f(self, now) {
@@ -1296,9 +1303,11 @@ impl Surface {
         let mut added = std::mem::take(&mut *self.frame_clients.borrow_mut());
         clients.append(&mut added);
         *self.frame_clients.borrow_mut() = clients;
-        if let (Some(started), Some(fps)) = (started, self.fps()) {
-            fps.ticked(started.elapsed(), moved);
-        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_draw_clients_at(self: &Rc<Self>, now: f64) {
+        self.run_frame_clients(now);
     }
 }
 

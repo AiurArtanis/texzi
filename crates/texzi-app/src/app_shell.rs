@@ -6587,19 +6587,21 @@ struct FileKind {
     label: &'static str,
     foreground: &'static str,
     surface: &'static str,
+    tree_icon: Option<&'static str>,
 }
 
 fn file_kind(path: &Path) -> Option<FileKind> {
     if let Some(kind) = source_highlight::identify(path) {
-        let (foreground, surface) = if kind.badge == "MD" {
-            ("selected-text", "selected-bg")
+        let (foreground, surface, tree_icon) = if kind.badge == "MD" {
+            ("selected-text", "selected-bg", "markdown-doc")
         } else {
-            ("warning-fg", "apricot-soft")
+            ("warning-fg", "apricot-soft", "file-code")
         };
         return Some(FileKind {
             label: kind.badge,
             foreground,
             surface,
+            tree_icon: Some(tree_icon),
         });
     }
     let extension = path.extension()?.to_str()?;
@@ -6613,6 +6615,7 @@ fn file_kind(path: &Path) -> Option<FileKind> {
         label,
         foreground,
         surface,
+        tree_icon: None,
     })
 }
 
@@ -6912,8 +6915,17 @@ fn folder(s: Rc<Shell>) -> AnyElement {
                                 crate::origami_icons::state_glyph("chevron-right", 12.0, disclosure)
                             }))
                             .child(directory.then(|| {
-                                crate::origami_icons::state_glyph(FOLDER_ICON, 15.0, opened)
+                                dynamic(move || {
+                                    crate::origami_icons::glyph(
+                                        if opened() { "folder-open" } else { FOLDER_ICON },
+                                        15.0,
+                                    )
+                                })
                             }))
+                            .child(
+                                kind.and_then(|kind| kind.tree_icon)
+                                    .map(|icon| crate::origami_icons::glyph(icon, 15.0)),
+                            )
                             .child(kind.map(file_type_chip))
                             .child(
                                 text(label)

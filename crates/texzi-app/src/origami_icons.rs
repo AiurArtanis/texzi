@@ -23,6 +23,20 @@ fn assets(id: &str) -> (&'static str, &'static str) {
     (outline, duotone)
 }
 
+#[cfg(not(test))]
+pub(crate) fn workspace_recycle_icon() -> nsh_platform_windows::WorkspaceRecycleIcon {
+    let index = motion::MOTION
+        .binary_search_by_key(&"trash", |(name, _, _)| *name)
+        .expect("Origami trash hover asset");
+    let (_, outline, _) = motion::MOTION[index];
+    let track = Strip::read(outline, Motion::HoverOff).expect("Origami trash hover frames");
+    nsh_platform_windows::WorkspaceRecycleIcon {
+        resting_svg: track.settled(),
+        hover_frames: track.frames,
+        hover_duration: track.duration,
+    }
+}
+
 fn presentation(source: impl IntoReactive<ImageSrc>, size: f32) -> Svg {
     svg(source)
         .w(px(size))

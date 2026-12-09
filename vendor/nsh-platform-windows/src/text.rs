@@ -2556,9 +2556,14 @@ thread_local! {
 struct TestDevice;
 
 #[cfg(test)]
+pub(crate) fn release_test_resources() {
+    RESOURCES.with_borrow_mut(Option::take);
+}
+
+#[cfg(test)]
 impl Drop for TestDevice {
     fn drop(&mut self) {
-        RESOURCES.with_borrow_mut(Option::take);
+        release_test_resources();
         crate::gfx::lost();
     }
 }

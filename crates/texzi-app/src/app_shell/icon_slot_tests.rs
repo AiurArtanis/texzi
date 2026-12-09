@@ -2,8 +2,9 @@ use super::reading_column_tests::{inspect, settle_layout};
 use super::*;
 use nsh_base::rich_editor::state::TextSelection;
 use nsh_core::{
-    ApproxTextEngine, Core, EventKind, EventPayload, Measurement, MountItem, NodeId, ViewProps,
-    canvas::{CanvasOp, Drawing},
+    ApproxTextEngine, Color, Core, EventKind, EventPayload, Measurement, MountItem, NodeId,
+    ViewProps,
+    canvas::{CanvasOp, Drawing, Paint},
     element::{Environment, Root},
 };
 use std::{
@@ -34,14 +35,33 @@ const ASSETS: &[(&str, &str, f32, bool)] = &[
     ("right-align", "align-right", 14.0, false),
     ("yaml-button", "yaml-frontmatter", 14.0, false),
     ("equation-button", "formula-math", 14.0, false),
+    ("workspace-open", "folder-open", 16.0, false),
+    ("workspace-trash", "trash", 16.0, false),
+    ("frame-open-file", "markdown-doc", 16.0, false),
+    ("settings-keyboard", "keyboard", 15.0, false),
+    ("settings-appearance", "theme-palette", 15.0, false),
+    ("settings-markdown", "markdown-doc", 15.0, false),
+    ("settings-window", "layout-switch", 15.0, false),
+    ("settings-updates", "update-download", 15.0, false),
+    ("appearance-reset", "restore-draft", 14.0, false),
+    ("save-result", "save", 15.0, false),
+    ("tree-collapsed", "workspace-folder", 15.0, false),
+    ("tree-expanded", "folder-open", 15.0, false),
+    ("tree-markdown", "markdown-doc", 15.0, false),
+    ("tree-code", "file-code", 15.0, false),
+    ("paged-preview", "lock-readonly", 14.0, false),
 ];
 
 thread_local! {
     static FIXTURE: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };
+    static MENU_CONTRAST: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
 }
 
 #[component]
 fn IconSlotWorkbench() -> impl IntoElement {
+    if let Some((text, disabled)) = MENU_CONTRAST.with(Cell::take) {
+        crate::origami::VisualPreferences::install_menu_contrast_fixture(text, disabled);
+    }
     let shell = Shell::new();
     let path = PathBuf::from(r"C:\texzi-test").join(NAME);
     let doc = shell.add_with_mode(NativeView::fixture(SOURCE), Some(path.clone()), Some(true));
@@ -73,6 +93,7 @@ struct Workbench {
     parents: HashMap<NodeId, NodeId>,
     drawings: HashMap<NodeId, Arc<Drawing>>,
     texts: HashMap<NodeId, String>,
+    text_ink: HashMap<NodeId, Option<Color>>,
     inputs: HashMap<NodeId, String>,
     autofocus: HashSet<NodeId>,
     _runtime: tokio::runtime::Runtime,
@@ -107,6 +128,7 @@ impl Workbench {
             parents: HashMap::new(),
             drawings: HashMap::new(),
             texts: HashMap::new(),
+            text_ink: HashMap::new(),
             inputs: HashMap::new(),
             autofocus: HashSet::new(),
             _runtime: runtime,
@@ -138,6 +160,7 @@ impl Workbench {
                 self.parents.remove(&id);
                 self.drawings.remove(&id);
                 self.texts.remove(&id);
+                self.text_ink.remove(&id);
                 self.inputs.remove(&id);
                 self.autofocus.remove(&id);
             }
@@ -145,6 +168,8 @@ impl Workbench {
                 self.drawings.insert(id, drawing);
             }
             MountItem::Text { id, text, .. } => {
+                self.text_ink
+                    .insert(id, text.spans.first().map(|first| first.style.color));
                 self.texts.insert(id, text.visible_text().into_owned());
             }
             MountItem::Input { id, config } => {
@@ -237,6 +262,30 @@ impl Workbench {
         self.parents[&titles[0]]
     }
 
+    fn category_button(&self, title: &str) -> NodeId {
+        let mut owner = self.owner_of_text(title);
+        while self.props[&owner].accessibility.role != AccessibilityRole::Button {
+            owner = self.parents[&owner];
+        }
+        owner
+    }
+
+    fn open_workspace_menu(&mut self) {
+        let triggers: Vec<_> = self
+            .props
+            .iter()
+            .filter_map(|(&id, props)| {
+                (props.accessibility.label.as_deref() == Some("工作区菜单")
+                    && self.core.measure(id).is_some())
+                .then_some(id)
+            })
+            .collect();
+        let [trigger] = triggers.as_slice() else {
+            panic!("expected one mounted workspace trigger, got {triggers:?}");
+        };
+        self.click(*trigger);
+    }
+
     fn drawings_in(&self, owner: NodeId) -> Vec<(NodeId, Measurement, &Drawing)> {
         self.drawings
             .iter()
@@ -303,6 +352,287 @@ fn ink(drawing: &Drawing) -> Vec<&CanvasOp> {
             )
         })
         .collect()
+}
+
+#[test]
+fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
+    use nsh_core::{ContextMenuEvent, keymap::Modifiers};
+
+    let mut issues = Vec::new();
+    let mut app = Workbench::new(960.0);
+    app.open_workspace_menu();
+    let open = app.named(AccessibilityRole::Menuitem, "打开文件夹");
+    let delete = app.named(AccessibilityRole::Menuitem, "删除文件夹…");
+    let close = app.named(AccessibilityRole::Menuitem, "关闭工作区");
+    for (row, reference) in [(open, "workspace-open"), (delete, "workspace-trash")] {
+        assert_eq!(app.core.measure(row).unwrap().frame.size.height, px(31.0));
+        app.check_icon(&mut issues, row, reference);
+    }
+    assert!(app.props[&delete].accessibility.state.disabled);
+    assert!(!app.props[&open].accessibility.state.disabled);
+    assert!(app.drawings_in(close).is_empty());
+
+    let mut frame = Workbench::new(960.0);
+    let (&trigger, _) = frame
+        .props
+        .iter()
+        .find(|(_, props)| props.test_id.as_deref() == Some("texzi.frame.title"))
+        .unwrap();
+    let bounds = frame.core.measure(trigger).unwrap();
+    let point = Point::new(
+        bounds.frame.size.width * 0.5,
+        bounds.frame.size.height * 0.5,
+    );
+    assert!(frame.core.component_event(
+        trigger,
+        EventKind::ContextMenu,
+        &EventPayload::ContextMenu(ContextMenuEvent::new(
+            point,
+            bounds.page + point,
+            Modifiers::default(),
+            None,
+        )),
+    ));
+    frame.settle();
+    let title_open = frame.named(AccessibilityRole::Menuitem, "打开文件夹…");
+    frame.check_icon(&mut issues, title_open, "workspace-open");
+    frame.check_icon(
+        &mut issues,
+        frame.named(AccessibilityRole::Menuitem, "打开文件…"),
+        "frame-open-file",
+    );
+
+    for (width, height) in [(960.0, 27.0), (335.0, 28.0)] {
+        let mut app = Workbench::new(width);
+        app.update(|shell, _| shell.run("texzi.settings.open"));
+        let keyboard = app.category_button("快捷键");
+        assert_eq!(
+            app.core.measure(keyboard).unwrap().frame.size.height,
+            px(height)
+        );
+        assert!(!app.props[&keyboard].accessibility.state.selected);
+        app.check_icon(&mut issues, keyboard, "settings-keyboard");
+        assert!(app.drawings_in(app.category_button("常用")).is_empty());
+        app.click(keyboard);
+        assert!(
+            app.props[&app.category_button("快捷键")]
+                .accessibility
+                .state
+                .selected
+        );
+        app.check_icon(
+            &mut issues,
+            app.category_button("快捷键"),
+            "settings-keyboard",
+        );
+        for (category, reference) in [
+            ("外观", "settings-appearance"),
+            ("Markdown", "settings-markdown"),
+            ("窗口与标签", "settings-window"),
+            ("关于与更新", "settings-updates"),
+        ] {
+            let button = app.category_button(category);
+            app.check_icon(&mut issues, button, reference);
+            assert_eq!(
+                app.core.measure(button).unwrap().frame.size.height,
+                px(height)
+            );
+        }
+        app.click(app.category_button("外观"));
+        let reset = app.named(
+            AccessibilityRole::Button,
+            settings_view::APPEARANCE_RESET_LABEL,
+        );
+        app.check_icon(&mut issues, reset, "appearance-reset");
+    }
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn mounted_existing_save_commands_use_the_save_icon() {
+    let mut app = Workbench::new(960.0);
+    app.update(|shell, _| shell.open_spotlight(QuickScope::Commands));
+    app.input(app.field("搜索文件、命令或设置…"), ">texzi.file.save");
+    let mut issues = Vec::new();
+    for (label, shortcut) in [("保存", "Ctrl+S"), ("另存为", "Ctrl+Shift+S")] {
+        let row = app.named(AccessibilityRole::Option, label);
+        assert!(
+            app.texts
+                .iter()
+                .any(|(&child, text)| text == shortcut && app.under(child, row))
+        );
+        app.check_icon(&mut issues, row, "save-result");
+    }
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+const TREE_FILES: &[(&str, &[u8])] = &[
+    ("source/AGENTS.md", b"# Example"),
+    ("source/highlight.rs", b"fn example() {}"),
+    ("source/untyped.unknown-test", b"Synthetic"),
+];
+
+struct IconFiles(PathBuf);
+
+impl IconFiles {
+    fn new() -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("texzi-icon-slots-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let files = Self(base);
+        std::fs::create_dir(files.0.join("source")).unwrap();
+        for &(path, bytes) in TREE_FILES {
+            std::fs::write(files.0.join(path), bytes).unwrap();
+        }
+        files
+    }
+}
+
+impl Drop for IconFiles {
+    fn drop(&mut self) {
+        for &(path, _) in TREE_FILES {
+            let _ = std::fs::remove_file(self.0.join(path));
+        }
+        let _ = std::fs::remove_dir(self.0.join("source"));
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+#[test]
+fn mounted_explorer_draws_file_kind_icons_with_the_original_badges() {
+    let files = IconFiles::new();
+    let mut app = Workbench::new(960.0);
+    let root = files.0.clone();
+    app.update(move |shell, _| {
+        shell.sidebar.set(true);
+        shell.root.set(Some(root));
+    });
+    let folder = app.named(AccessibilityRole::Button, "source");
+    let mut issues = Vec::new();
+    app.check_icon(&mut issues, folder, "tree-collapsed");
+    app.click(folder);
+    app.check_icon(
+        &mut issues,
+        app.named(AccessibilityRole::Button, "source"),
+        "tree-expanded",
+    );
+    for (label, badge, reference) in [
+        ("AGENTS.md", "MD", "tree-markdown"),
+        ("highlight.rs", "RS", "tree-code"),
+    ] {
+        let file = app.named(AccessibilityRole::Button, label);
+        assert!(
+            app.texts
+                .iter()
+                .any(|(&child, text)| text == badge && app.under(child, file))
+        );
+        app.check_icon(&mut issues, file, reference);
+    }
+    assert!(
+        app.drawings_in(app.named(AccessibilityRole::Button, "untyped.unknown-test"))
+            .is_empty()
+    );
+    app.click(app.named(AccessibilityRole::Button, "source"));
+    app.check_icon(
+        &mut issues,
+        app.named(AccessibilityRole::Button, "source"),
+        "tree-collapsed",
+    );
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn mounted_paged_preview_uses_its_own_read_only_mark() {
+    use texzi_document::files::{Encoding, paged::FileSource};
+
+    let files = IconFiles::new();
+    let mut app = Workbench::new(335.0);
+    let path = files.0.join("source/AGENTS.md");
+    app.update(move |shell, _| {
+        let source = Arc::new(FileSource::open(&path).unwrap());
+        shell.open_large(path, source, Some(Encoding::Utf8), None, None);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !app.texts.values().any(|text| text == "只读分页") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the actual preview did not load"
+        );
+        app._runtime
+            .block_on(async { tokio::time::sleep(std::time::Duration::from_millis(4)).await });
+        app.settle();
+    }
+    let owner = app.owner_of_text("只读分页");
+    let mut issues = Vec::new();
+    app.check_icon(&mut issues, owner, "paged-preview");
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
+fn mounted_recycle_menu_icon_and_label_use_the_effective_availability_ink() {
+    let files = IconFiles::new();
+    let label = "删除文件夹…";
+    let mut failures = Vec::new();
+    for contrast in [None, Some((0xfaf4e9, 0x98b7bb))] {
+        let (enabled, disabled) = contrast.map_or_else(
+            || {
+                (
+                    crate::origami::sample_color("error-fg").light.into(),
+                    crate::origami::sample_color("control-disabled")
+                        .light
+                        .into(),
+                )
+            },
+            |(enabled, disabled)| (Color((enabled << 8) | 255), Color((disabled << 8) | 255)),
+        );
+        for (with_workspace, expected) in [(false, disabled), (true, enabled)] {
+            MENU_CONTRAST.with(|fixture| fixture.set(contrast));
+            let mut app = Workbench::new(960.0);
+            if with_workspace {
+                let root = files.0.clone();
+                app.update(move |shell, _| shell.root.set(Some(root)));
+            }
+            app.open_workspace_menu();
+            let row = app.named(AccessibilityRole::Menuitem, label);
+            assert_eq!(
+                app.props[&row].accessibility.state.disabled,
+                !with_workspace
+            );
+            let title = app
+                .texts
+                .iter()
+                .find_map(|(&id, text)| {
+                    (text.as_str() == label && app.under(id, row)).then_some(id)
+                })
+                .unwrap();
+            let actual_text = app.text_ink[&title];
+            let drawings = app.drawings_in(row);
+            let [(_, _, drawing)] = drawings.as_slice() else {
+                panic!("delete menu row owns one icon: {drawings:?}");
+            };
+            let mut current = None;
+            let mut strokes = Vec::new();
+            for op in &drawing.ops {
+                match op {
+                    CanvasOp::StrokeStyle(Paint::Color(color)) => current = Some(*color),
+                    CanvasOp::Stroke(_) => strokes.push(current),
+                    _ => {}
+                }
+            }
+            assert!(!strokes.is_empty(), "read actual resolved stroke paints");
+            eprintln!(
+                "menu recycle with_root={with_workspace} contrast={contrast:?}: expected={expected:?} text={actual_text:?} strokes={strokes:?}"
+            );
+            if actual_text != Some(expected) || strokes.iter().any(|ink| *ink != Some(expected)) {
+                failures.push((with_workspace, contrast));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]

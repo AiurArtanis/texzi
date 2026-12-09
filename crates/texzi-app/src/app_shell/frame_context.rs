@@ -72,13 +72,13 @@ const SECTIONS: &[&[Entry]] = &[
         entry(
             "打开文件…",
             "Ctrl+O",
-            "open-docs",
+            "markdown-doc",
             Command("texzi.file.open"),
         ),
         entry(
             "打开文件夹…",
             "Ctrl+Shift+O",
-            "workspace-folder",
+            "folder-open",
             Command("texzi.folder.open"),
         ),
     ],

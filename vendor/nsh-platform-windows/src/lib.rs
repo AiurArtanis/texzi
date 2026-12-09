@@ -95,9 +95,9 @@ pub use crate::file_requests::{
 pub use crate::image::pasted_raster_mime;
 pub use crate::surface::node_presentation;
 pub use crate::system::{
-    RecoveredDraftChoice, RecoveredDraftDetails, show_file_overwrite_confirmation,
-    show_recovered_draft_dialog, show_recovered_draft_dialog_with_details,
-    show_workspace_recycle_confirmation,
+    RecoveredDraftChoice, RecoveredDraftDetails, WorkspaceRecycleIcon,
+    show_file_overwrite_confirmation, show_recovered_draft_dialog,
+    show_recovered_draft_dialog_with_details, show_workspace_recycle_confirmation,
 };
 pub use crate::window::{
     ZenFullScreen, app_window_has_transparent_composition, enter_zen_full_screen,

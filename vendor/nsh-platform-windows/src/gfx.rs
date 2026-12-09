@@ -129,6 +129,15 @@ impl Gfx {
                 (create_d3d(D3D_DRIVER_TYPE_WARP)?, false)
             }
         };
+        Self::from_d3d(d3d, hardware)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn warp_for_test() -> Result<Self> {
+        Self::from_d3d(create_d3d(D3D_DRIVER_TYPE_WARP)?, false)
+    }
+
+    fn from_d3d(d3d: ID3D11Device, hardware: bool) -> Result<Self> {
         let options = D2D1_FACTORY_OPTIONS {
             debugLevel: D2D1_DEBUG_LEVEL_NONE,
         };

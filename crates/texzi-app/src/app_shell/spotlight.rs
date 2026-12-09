@@ -434,6 +434,8 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         SETTINGS_ICON
                     } else if is_file {
                         FILES_ICON
+                    } else if matches!(entry.id.as_ref(), "texzi.file.save" | "texzi.file.saveAs") {
+                        "save"
                     } else if entry.id.starts_with("texzi.group.") || entry.id.starts_with("texzi.window.") {
                         SPLIT_ICON
                     } else {

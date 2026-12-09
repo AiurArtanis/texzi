@@ -400,12 +400,27 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
         .pr(px(8.0))
         .gap(px(2.0))
         .children(CATEGORIES.iter().copied().map(move |category| {
+            let icon = match category {
+                "外观" => Some("theme-palette"),
+                "Markdown" => Some("markdown-doc"),
+                "窗口与标签" => Some("layout-switch"),
+                "快捷键" => Some("keyboard"),
+                "关于与更新" => Some("update-download"),
+                _ => None,
+            };
             nsh_base::button()
                 .h(px(if compact { 28.0 } else { 27.0 }))
                 .flex_shrink_0()
                 .px(px(12.0))
                 .justify_center()
                 .items_start()
+                .when(icon.is_some(), |button| {
+                    button
+                        .flex_row()
+                        .items_center()
+                        .justify_start()
+                        .gap(px(6.0))
+                })
                 .when(compact, center_action)
                 .rounded(px(7.0))
                 .app_class(CONTROL_STATES)
@@ -424,6 +439,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                     })
                 })
                 .selected(move || section.get() == category)
+                .child(icon.map(|icon| crate::origami_icons::glyph(icon, 15.0)))
                 .child(text(category).text_size(px(font_size("label"))).style_when(
                     move || section.get() == category,
                     |style| style.font_weight(FontWeight::SEMIBOLD),
@@ -865,6 +881,8 @@ fn reset_appearance_action(
     center_action(nsh_base::button())
         .min_h(px(25.0))
         .px(px(7.0))
+        .flex_row()
+        .gap(px(4.0))
         .rounded(px(5.0))
         .app_class(CONTROL_STATES)
         .text_color(secondary_foreground)
@@ -874,6 +892,7 @@ fn reset_appearance_action(
                 settings.reset_appearance();
             }
         })
+        .child(crate::origami_icons::glyph("restore-draft", 14.0))
         .child(text(APPEARANCE_RESET_LABEL).text_size(px(11.0)))
 }
 
