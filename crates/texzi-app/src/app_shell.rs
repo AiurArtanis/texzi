@@ -4964,7 +4964,6 @@ fn title_bar(
     shell: Rc<Shell>,
     quick_trigger: Signal<Option<Bounds<Points>>>,
     menu_bounds: Signal<Option<Bounds<Points>>>,
-    rail: Memo<ActivityRailLayout>,
 ) -> impl IntoElement {
     let focus_scope = shell.goto_line.chrome_focus();
     let window = shell.window.clone();
@@ -5090,7 +5089,7 @@ fn title_bar(
             )),
     )
     .child(when(
-        move || !modern.is_bookshelf() && rail.get().beside_height == 0.0,
+        move || !modern.is_bookshelf(),
         move || tab_bar(modern_tab_bar.clone()),
     ))
 }
@@ -5202,6 +5201,14 @@ struct ActivityRailLayout {
 }
 
 impl ActivityRailLayout {
+    fn header_inset(self) -> f32 {
+        if self.beside_height > 0.0 {
+            metric("rail")
+        } else {
+            0.0
+        }
+    }
+
     fn for_shell(shell: &Shell) -> Self {
         let height = shell.content_height();
         let compact = height < 286.0;
@@ -5912,6 +5919,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
     let split_in_tabs = s.clone();
     let layout = s.clone();
     let expanded = s.clone();
+    let inset = s.clone();
     let compact = s.clone();
     let left = s.clone();
     let right = s.window.clone();
@@ -5921,6 +5929,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
         .flex_shrink_0()
         .items_center()
         .flex_row()
+        .pl(move || px(ActivityRailLayout::for_shell(&inset).header_inset()))
         .window_drag(false)
         .style_when(
             move || !expanded.compact_menu(),
@@ -6045,13 +6054,13 @@ fn restore_sidebar_after_resize(shell: Rc<Shell>) {
     });
 }
 
-fn compact_bookshelf_row(shell: Rc<Shell>) -> impl IntoElement {
+fn compact_bookshelf_row(shell: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElement {
     view()
         .flex_row()
         .items_center()
         .h(px(COMPACT_BOOKSHELF_HEIGHT))
         .flex_shrink_0()
-        .pl(px(8.0))
+        .pl(move || px(8.0 + rail.get().header_inset()))
         .child(
             view()
                 .min_w(px(0.0))
@@ -6073,7 +6082,6 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let toolbar = s.clone();
     let compact_shelf = s.clone();
     let shelf_strip = s.clone();
-    let beside_tabs = s.clone();
     let rail = computed({
         let s = s.clone();
         move || ActivityRailLayout::for_shell(&s)
@@ -6081,6 +6089,15 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let side = s.clone();
     let compact_side = s.clone();
     let activity = s.clone();
+    let changing = s.zen_window.changing;
+    let zen_for_overlap = s.zen;
+    let rail_overlap = move || {
+        if zen_for_overlap.get() || changing.get() {
+            0.0
+        } else {
+            rail.get().beside_height
+        }
+    };
     let content = s.clone();
     let settings_side = s.clone();
     let preferences_side = s.clone();
@@ -6157,7 +6174,9 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
     let workspace = view()
         .flex_row()
         .flex_1()
+        .min_w(px(0.0))
         .min_h(px(0.0))
+        .mt(move || px(rail_overlap()))
         .child(when(
             {
                 let s = side.clone();
@@ -6339,59 +6358,29 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         })
         .child(when(
             move || !zen.get(),
-            move || title_bar(toolbar.clone(), quick_trigger, menu_bounds, rail),
+            move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
         ))
         .child(when(
-            move || {
-                !zen.get()
-                    && compact_shelf.is_bookshelf()
-                    && compact_shelf.compact_menu()
-                    && rail.get().beside_height == 0.0
-            },
-            move || compact_bookshelf_row(shelf_strip.clone()),
+            move || !zen.get() && compact_shelf.is_bookshelf() && compact_shelf.compact_menu(),
+            move || compact_bookshelf_row(shelf_strip.clone(), rail),
         ))
         .child(
             view()
                 .relative()
                 .flex_row()
                 .flex_1()
+                // The second header row keeps its own layout and reserves the
+                // left gutter. Only the activity rail occupies that gutter.
+                .mt(move || px(-rail_overlap()))
+                .style_when(
+                    move || rail_overlap() > 0.0,
+                    |style| style.pointer_events(PointerEvents::BoxNone),
+                )
                 .child(when(
                     move || !zen.get(),
                     move || activity_bar(activity.clone(), rail),
                 ))
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .min_h(px(0.0))
-                        .child(when(
-                            move || !zen.get() && rail.get().beside_height > 0.0,
-                            move || {
-                                fullscreen_zen::animate_chrome(
-                                    view().flex_shrink_0(),
-                                    &beside_tabs,
-                                    fullscreen_zen::Chrome::Title,
-                                )
-                                .child(
-                                    when(
-                                        {
-                                            let shell = beside_tabs.clone();
-                                            move || shell.is_bookshelf()
-                                        },
-                                        {
-                                            let shell = beside_tabs.clone();
-                                            move || compact_bookshelf_row(shell.clone())
-                                        },
-                                    )
-                                    .otherwise({
-                                        let shell = beside_tabs.clone();
-                                        move || tab_bar(shell.clone())
-                                    }),
-                                )
-                            },
-                        ))
-                        .child(workspace),
-                )
+                .child(workspace)
                 .child(when(
                     {
                         let shell = compact_side.clone();
@@ -6405,13 +6394,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         }
                     },
                     move || {
-                        file_sidebar_with_top(compact_side.clone(), true, move || {
-                            px(if zen.get() {
-                                0.0
-                            } else {
-                                rail.get().beside_height
-                            })
-                        })
+                        file_sidebar_with_top(
+                            compact_side.clone(),
+                            true,
+                            move || px(rail_overlap()),
+                        )
                     },
                 )),
         )
