@@ -531,6 +531,10 @@ fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
                 .component_event(capsule, EventKind::Press, &EventPayload::None)
         );
         workbench.pump();
+        workbench.frames(18);
+        let before = workbench.sample();
+        assert!(!before.zen && before.busy && workbench.capsule.is_none());
+        assert_eq!(workbench.native.lock().unwrap().len(), 2);
         if new_focus {
             let reading = shell.clone();
             let (host, epoch) = inspect(&mut workbench.core, move || {
@@ -551,10 +555,6 @@ fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
                 epoch
             );
         }
-        workbench.frames(18);
-        let before = workbench.sample();
-        assert!(!before.zen && before.busy && workbench.capsule.is_none());
-        assert_eq!(workbench.native.lock().unwrap().len(), 2);
         workbench.focus.clear();
         let terminal = workbench.tick(exit + Duration::from_nanos(385_478_400), true);
         assert!(
