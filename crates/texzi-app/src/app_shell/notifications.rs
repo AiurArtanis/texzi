@@ -384,8 +384,8 @@ fn occluded(shell: &Shell, width: f32) -> bool {
         })
     } else {
         doc.reference.api::<EditorApi>().and_then(|api| {
-            let height = api.paragraph_viewport()?.2;
-            Some((api.caret_bounds()?.page_bounds, height))
+            let (caret, height) = api.caret_viewport_bounds()?;
+            Some((caret.page_bounds, height))
         })
     };
     // The viewport queries above track layout, selection and scrolling. A

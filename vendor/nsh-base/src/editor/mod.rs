@@ -544,10 +544,15 @@ pub struct EditorApi {
 }
 
 impl EditorApi {
-    /// The selection anchor paragraph relative to the viewport, including
-    /// portions outside its edges, and the viewport height.
+    /// The selection anchor paragraph relative to the viewport, and the
+    /// viewport height. An entirely offscreen band preserves its direction.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.ed.paragraph_viewport()
+    }
+
+    /// Reactively reads the caret bounds and the laid-out viewport height.
+    pub fn caret_viewport_bounds(&self) -> Option<(EditorBounds, f32)> {
+        self.ed.caret_viewport_bounds()
     }
 
     /// The visible text area's left and right edges in editor coordinates,

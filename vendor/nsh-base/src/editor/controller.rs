@@ -1517,7 +1517,9 @@ impl Ed {
     }
 
     pub(crate) fn report_selections(&self) {
-        {
+        // The external document publishes its selection synchronously. Let
+        // its observers read the editor after the selection is reconciled.
+        batch(|| {
             let mut st = self.st.borrow_mut();
             if let Some(ext) = st.buffer.external.clone() {
                 match ext.0.select(
@@ -1542,7 +1544,7 @@ impl Ed {
                     }
                 }
             }
-        }
+        });
         let selections = {
             let mut st = self.st.borrow_mut();
             let selections = st.editor_selections();
