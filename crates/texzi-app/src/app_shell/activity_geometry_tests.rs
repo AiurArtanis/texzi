@@ -10,6 +10,8 @@ const LABELS: [&str; 5] = ["资源管理器", "当前文件搜索", "文字工�
 
 thread_local! {
     static BOOKSHELF: Cell<bool> = const { Cell::new(false) };
+    static RESIZE: Cell<bool> = const { Cell::new(false) };
+    static STRIP: Cell<Option<ElementRef>> = const { Cell::new(None) };
 }
 
 #[component]
@@ -27,6 +29,16 @@ fn ActivityWorkbench() -> impl IntoElement {
         Some("short-activity.md".into()),
         Some(false),
     );
+    if RESIZE.get() {
+        for index in 1..6 {
+            shell.add_with_mode(
+                NativeView::fixture("More tabs for horizontal scrolling.\n"),
+                Some(format!("short-activity-scroll-{index}.md").into()),
+                Some(false),
+            );
+        }
+        STRIP.set(Some(shell.tab_drag.strip));
+    }
     shell.activate_primary(doc.id);
     render_shell(shell)
 }
@@ -192,4 +204,145 @@ fn mounted_activity_buttons_fit_above_status_in_short_and_normal_windows() {
             );
         }
     }
+}
+
+fn resize_batches(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
+    let mut items = Vec::new();
+    for _ in 0..8 {
+        core.run_component_tasks();
+        if let Some(batch) = core.commit() {
+            items.extend(batch.items);
+        }
+    }
+    items
+}
+
+fn probe_header_node(items: &[MountItem], bookshelf: bool) -> NodeId {
+    items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            MountItem::ViewProps { id, props }
+                if props.focus_stop(true)
+                    && props.accessibility.label.as_deref().is_some_and(|label| {
+                        if bookshelf {
+                            label == "打开的文件"
+                        } else {
+                            label.starts_with("short-activity.md（")
+                        }
+                    }) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("focusable original header control")
+}
+
+#[test]
+fn mounted_second_header_keeps_controls_and_scroll_at_the_rail_breakpoint() {
+    use nsh_core::{
+        Op,
+        element::{RustCall, RustOp, ToJs},
+    };
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+
+    let mut retired_profiles = Vec::new();
+    for bookshelf in [false, true] {
+        let width = 335.2;
+        let environment = |height| nsh_core::element::Environment {
+            os: Os::Windows,
+            window: Size::new(px(width), px(height)),
+            pixel_ratio: 1.25,
+            ..Default::default()
+        };
+        let first = environment(285.0);
+        BOOKSHELF.set(bookshelf);
+        RESIZE.set(true);
+        let mut core = Core::new(ApproxTextEngine, first.window);
+        core.set_environment(first);
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&nsh_core::element::Root::new::<ActivityWorkbench>(|| ()));
+        let items = resize_batches(&mut core);
+        RESIZE.set(false);
+        let header = probe_header_node(&items, bookshelf);
+
+        let strip = if bookshelf {
+            None
+        } else {
+            let strip_ref = STRIP.take().expect("the original scroll ElementRef");
+            let node = Rc::new(Cell::new(None));
+            let slot = node.clone();
+            core.apply(Op::Rust(RustOp {
+                call: 1,
+                run: RustCall::Op(Box::new(move |_| {
+                    slot.set(strip_ref.node());
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .unwrap();
+            Some(node.get().expect("the original native scroll node"))
+        };
+        let offset = |core: &Core<ApproxTextEngine>, strip| {
+            core.measure(header).unwrap().page.x.0 - core.measure(strip).unwrap().page.x.0
+        };
+        let initial_offset = strip.map(|id| {
+            let start = offset(&core, id);
+            core.set_scroll_offset(id, point(px(24.0), px(0.0)), 0);
+            resize_batches(&mut core);
+            let scrolled = offset(&core, id);
+            assert!(
+                (start - scrolled - 24.0).abs() <= PIXEL,
+                "scroll probe reached the tab content"
+            );
+            scrolled
+        });
+        let original = core.measure(header).expect("mounted control").page;
+        for height in [286.0, 240.0, 285.0] {
+            let env = environment(height);
+            core.set_viewport(env.window);
+            core.set_environment(env);
+            let changes = resize_batches(&mut core);
+            let retired = changes.iter().any(|item| match item {
+                MountItem::Remove { id } | MountItem::Delete { id } => {
+                    *id == header || Some(*id) == strip
+                }
+                _ => false,
+            });
+            let current = core.measure(header);
+            eprintln!(
+                "bookshelf={bookshelf} height={height} header={header:?} strip={strip:?} retired={retired} current={current:?}"
+            );
+            if retired || current.is_none() {
+                retired_profiles.push((bookshelf, height));
+                break;
+            }
+            let shift = if height == 285.0 {
+                0.0
+            } else if bookshelf {
+                0.0
+            } else {
+                44.0
+            };
+            assert!(
+                (current.unwrap().page.x.0 - original.x.0 - shift).abs() <= PIXEL,
+                "the same header control should follow its layout area"
+            );
+            if let Some(strip) = strip {
+                assert!(
+                    (offset(&core, strip) - initial_offset.unwrap()).abs() <= PIXEL,
+                    "the same native scroll node should keep the horizontal offset"
+                );
+            }
+        }
+    }
+    assert!(
+        retired_profiles.is_empty(),
+        "resizing across the activity rail breakpoint retired the header control or scroll view: {retired_profiles:?}"
+    );
 }
