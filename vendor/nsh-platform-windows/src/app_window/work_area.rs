@@ -59,11 +59,39 @@ pub(super) enum Decision {
     Fit(Location),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingFit {
+    area: WorkArea,
+    expected: Location,
+}
+
+impl PendingFit {
+    fn matches(&self, current: Location) -> bool {
+        let expected = self.expected.bounds;
+        let actual = current.bounds;
+        // A requested DIP edge is rounded in the native monitor's pixels.
+        let pixel = 1.0 / self.area.scale;
+        current.display == self.expected.display
+            && (actual.origin.x.0 - expected.origin.x.0).abs() <= pixel
+            && (actual.origin.y.0 - expected.origin.y.0).abs() <= pixel
+            && (actual.size.width.0 - expected.size.width.0).abs() <= pixel
+            && (actual.size.height.0 - expected.size.height.0).abs() <= pixel
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum TopologyGuard {
+    #[default]
+    Ordinary,
+    PlacementStillReachable,
+    Corrected,
+}
+
 #[derive(Default)]
 pub(super) struct Tracker {
     anchor: Option<(WorkArea, Location)>,
-    pending: Option<WorkArea>,
-    protected: bool,
+    pending: Option<PendingFit>,
+    guard: TopologyGuard,
 }
 
 impl Tracker {
@@ -109,15 +137,17 @@ impl Tracker {
             return Decision::Publish;
         }
 
-        if self.pending == Some(area) {
-            // The native result may settle after SetWindowPos returns. Match
-            // this freshly read state against the same target and work area.
-            if current.display == area.display
+        if let Some(pending) = self.pending
+            && pending.area == area
+        {
+            // A later read can complete this request, even after a failed
+            // synchronous read. A stale placement can fit a larger work area.
+            if pending.matches(current)
                 && (current.bounds.is_contained_within(&area.work)
                     || controls_reachable(target) == Some(true))
             {
                 self.confirm(current, area);
-                self.protected = true;
+                self.guard = TopologyGuard::Corrected;
                 return Decision::Publish;
             }
             return Decision::Hold;
@@ -125,12 +155,16 @@ impl Tracker {
 
         if previous_display.is_none() {
             let fitted = fit(previous.bounds, area.work, true);
-            if current.display == target.id
+            let expected = Location {
+                display: area.display,
+                bounds: fitted,
+            };
+            if self.pending.is_none()
+                && current == expected
                 && current.bounds.is_contained_within(&area.work)
-                && current.bounds.size == fitted.size
             {
                 self.confirm(current, area);
-                self.protected = true;
+                self.guard = TopologyGuard::Corrected;
                 return Decision::Publish;
             }
             return self.fit(area, fitted);
@@ -147,6 +181,7 @@ impl Tracker {
             }
             if current.display == target.id && current.bounds.is_contained_within(&area.work) {
                 self.confirm(current, area);
+                self.guard = TopologyGuard::PlacementStillReachable;
                 return Decision::Publish;
             }
             match controls_reachable(target) {
@@ -156,6 +191,7 @@ impl Tracker {
                     } else {
                         self.confirm(previous, area);
                     }
+                    self.guard = TopologyGuard::PlacementStillReachable;
                     return if current.display == target.id {
                         Decision::Publish
                     } else {
@@ -182,20 +218,24 @@ impl Tracker {
         }
 
         // The former display can reappear before an earlier fit is confirmed.
-        if self.pending.is_some_and(|pending| pending != area) {
+        if self.pending.is_some_and(|pending| pending.area != area) {
             self.pending = None;
         }
         if current_display.is_none() {
             return Decision::Hold;
         }
-        if self.protected {
+        if self.guard != TopologyGuard::Ordinary {
             if current.display != previous.display {
                 return Decision::Hold;
             }
-            if !current.bounds.is_contained_within(&area.work)
-                && controls_reachable(target) != Some(true)
-            {
-                return Decision::Hold;
+            if !current.bounds.is_contained_within(&area.work) {
+                match controls_reachable(target) {
+                    Some(true) => {}
+                    Some(false) if self.guard == TopologyGuard::PlacementStillReachable => {
+                        return self.fit(area, fit(previous.bounds, area.work, false));
+                    }
+                    _ => return Decision::Hold,
+                }
             }
         }
         // Before a recovery, ordinary placements remain observable. A
@@ -205,46 +245,48 @@ impl Tracker {
 
     pub(super) fn can_publish_without_location(&self, display: Option<DisplayId>) -> bool {
         self.pending.is_none()
-            && self
-                .anchor
-                .is_none_or(|(_, anchor)| display == Some(anchor.display))
+            && (self.guard == TopologyGuard::Ordinary
+                || self
+                    .anchor
+                    .is_some_and(|(_, anchor)| display == Some(anchor.display)))
     }
 
     fn confirm(&mut self, current: Location, area: WorkArea) {
         self.anchor = Some((area, current));
         self.pending = None;
-        self.protected = false;
+        self.guard = TopologyGuard::Ordinary;
     }
 
     fn fit(&mut self, area: WorkArea, bounds: Bounds<Points>) -> Decision {
-        if self.pending == Some(area) {
-            return Decision::Hold;
-        }
-        self.pending = Some(area);
-        Decision::Fit(Location {
+        let expected = Location {
             display: area.display,
             bounds,
-        })
+        };
+        self.pending = Some(PendingFit { area, expected });
+        Decision::Fit(expected)
     }
 
+    /// Completes a move after the HWND's native outer rectangle was read
+    /// back at the exact rectangle submitted by this call.
     pub(super) fn confirm_fit(
         &mut self,
         current: Location,
         display: &Display,
         controls_reachable: impl FnOnce() -> Option<bool>,
     ) -> bool {
-        let Some(area) = self.pending else {
+        let Some(pending) = self.pending else {
             return false;
         };
+        let area = pending.area;
         if WorkArea::from(display) != area
-            || current.display != area.display
+            || !pending.matches(current)
             || (!current.bounds.is_contained_within(&area.work)
                 && controls_reachable() != Some(true))
         {
             return false;
         }
         self.confirm(current, area);
-        self.protected = true;
+        self.guard = TopologyGuard::Corrected;
         true
     }
 }
@@ -268,8 +310,15 @@ fn fit(bounds: Bounds<Points>, area: Bounds<Points>, center: bool) -> Bounds<Poi
     )
 }
 
-pub(super) fn state_during_hold(_last: WindowState, _observed: WindowState) -> Option<WindowState> {
-    None
+/// A raw position may still be provisional. Its lifecycle is current;
+/// keep the prior geometry and placement together until they are confirmed.
+pub(super) fn state_during_hold(last: WindowState, observed: WindowState) -> Option<WindowState> {
+    let mut state = last;
+    state.focused = observed.focused;
+    state.visible = observed.visible;
+    state.minimized = observed.minimized;
+    state.mode = observed.mode;
+    (state != last).then_some(state)
 }
 
 pub(super) fn accessible_drag_band(
@@ -277,7 +326,7 @@ pub(super) fn accessible_drag_band(
     close: Bounds<Points>,
     drag: Bounds<Points>,
 ) -> Option<Bounds<Points>> {
-    (work.intersects(&close) && work.intersects(&drag)).then(|| work.intersect(&drag))
+    (close.is_contained_within(&work) && work.intersects(&drag)).then(|| work.intersect(&drag))
 }
 
 #[cfg(test)]

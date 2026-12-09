@@ -77,6 +77,7 @@ struct WorkAreaTracker {
     close_control: &'static str,
     location: RefCell<work_area::Tracker>,
     moving: Cell<bool>,
+    work_area_changed_during_move: Cell<bool>,
     drag_start: Cell<Option<work_area::Location>>,
 }
 
@@ -87,8 +88,26 @@ impl WorkAreaTracker {
             close_control: policy.close_control,
             location: RefCell::default(),
             moving: Cell::new(false),
+            work_area_changed_during_move: Cell::new(false),
             drag_start: Cell::new(None),
         })
+    }
+
+    fn finish_move(&self, hwnd: HWND) {
+        self.moving.set(false);
+        if self.work_area_changed_during_move.replace(false) {
+            // SetWindowPos can dispatch a topology change before returning.
+            // Recheck the HWND after this native transaction has unwound.
+            // SAFETY: this only posts to our retained window.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    crate::window::WM_NSH_WORK_AREA,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
     }
 }
 
@@ -413,7 +432,7 @@ pub(crate) fn command(
                 if let Some(before) = native_location(hwnd) {
                     tracking.moving.set(true);
                     crate::shell::request(hwnd, request);
-                    tracking.moving.set(false);
+                    tracking.finish_move(window.hwnd);
                     crate::window_state::refresh_displays(surface);
                     report_position(surface, &window, Some(before));
                 } else {
@@ -945,7 +964,7 @@ pub(crate) fn move_ended(surface: &Surface, id: NodeId) {
     report_position(surface, &window, before);
 }
 
-pub(crate) fn work_areas_changed(surface: &Surface) {
+pub(crate) fn work_areas_changed(surface: &Surface, changed: bool) {
     let windows: Vec<_> = surface
         .windows
         .borrow()
@@ -954,6 +973,14 @@ pub(crate) fn work_areas_changed(surface: &Surface) {
         .cloned()
         .collect();
     for window in windows {
+        if let Some(tracking) = &window.work_area
+            && tracking.moving.get()
+        {
+            if changed {
+                tracking.work_area_changed_during_move.set(true);
+            }
+            continue;
+        }
         // The open sequence can have marked the window opened before its
         // first show. Leave its placement and initial report to that sequence.
         if native_location(window.hwnd).is_some() {
@@ -1030,7 +1057,7 @@ fn report_position(
                     destination.display,
                     destination.bounds,
                 );
-                tracking.moving.set(false);
+                tracking.finish_move(window.hwnd);
                 let observed = crate::window_state::state(window.hwnd);
                 let Some(result) = observed.filter(|_| fitted) else {
                     report_unconfirmed_state(surface, window, observed.unwrap_or(state));
@@ -1257,6 +1284,14 @@ pub(crate) fn handle(
         }
         // Its own tree: the views of its dialog root.
         WM_GETOBJECT => Some(crate::access::get_object(surface, id, hwnd, wparam, lparam)),
+        crate::window::WM_NSH_WORK_AREA => {
+            if let Some(window) = &window
+                && window.work_area.is_some()
+            {
+                report_now(surface, window);
+            }
+            Some(Some(LRESULT(0)))
+        }
         // A context menu this window asked for (`Menu.popup` in it).
         crate::window::WM_NSH_MENU => {
             crate::chrome::show_popup(surface, hwnd);

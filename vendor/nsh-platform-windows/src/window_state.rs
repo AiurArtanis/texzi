@@ -339,16 +339,18 @@ pub(crate) fn report_main(surface: &Surface) {
 /// The displays changed (or may have): tells the engine, and reports the
 /// main window again.
 pub(crate) fn displays_changed(surface: &Surface) {
-    refresh_displays(surface);
+    let changed = refresh_displays(surface);
     report_main(surface);
-    crate::app_window::work_areas_changed(surface);
+    crate::app_window::work_areas_changed(surface, changed);
 }
 
-pub(crate) fn refresh_displays(surface: &Surface) {
-    if refresh() {
+pub(crate) fn refresh_displays(surface: &Surface) -> bool {
+    let changed = refresh();
+    if changed {
         let displays = displays();
         surface.control(|c| c.set_displays(displays));
     }
+    changed
 }
 
 /// The mode `hwnd` itself is in: a hidden window may be held for another
@@ -618,7 +620,7 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
 pub(crate) fn fit_live_window(hwnd: HWND, display: DisplayId, bounds: Bounds<Points>) -> bool {
     for _ in 0..2 {
         let dpi = window::dpi(hwnd);
-        let measured = window_rect(hwnd).and_then(|rect| frame_margins(hwnd, rect));
+        let measured = window_rect(hwnd).map(|rect| margins(hwnd, rect));
         let Some(rect) = with_screens(|screens| {
             let screen = screens.by_id(display)?;
             let extent = if screen.scale == dpi as f32 / 96.0 {
@@ -646,10 +648,12 @@ pub(crate) fn fit_live_window(hwnd: HWND, display: DisplayId, bounds: Bounds<Poi
             return false;
         }
         if window::dpi(hwnd) == dpi {
-            return true;
+            // A successful call can still leave the HWND at a different
+            // rectangle. Use the native request as the readback identity.
+            return window_rect(hwnd) == Some(rect);
         }
     }
-    true
+    false
 }
 
 fn centered_rect(

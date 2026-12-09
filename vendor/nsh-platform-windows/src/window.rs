@@ -103,6 +103,8 @@ pub(crate) const WM_NSH_PAINT: u32 = WM_APP + 11;
 pub(crate) const WM_NSH_KEYDOWN: u32 = WM_APP + 12;
 /// A captured `WM_SYSKEYDOWN`, as [`WM_NSH_KEYDOWN`].
 pub(crate) const WM_NSH_SYSKEYDOWN: u32 = WM_APP + 13;
+/// Recheck a secondary window after a topology change during SetWindowPos.
+pub(crate) const WM_NSH_WORK_AREA: u32 = WM_APP + 14;
 
 /// How often the ticker asks for the compositor again while nothing
 /// composes ([`Ticker`]): frames resume within this once it does.
