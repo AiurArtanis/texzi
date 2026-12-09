@@ -278,6 +278,32 @@ impl Drop for Worker {
     }
 }
 
+pub(crate) enum PrepareError {
+    PackageMissing,
+    Other(String),
+}
+
+impl PrepareError {
+    pub(crate) fn message(self) -> String {
+        match self {
+            Self::PackageMissing => "已验证的更新包已不存在。请重新下载后再安装。".into(),
+            Self::Other(message) => message,
+        }
+    }
+}
+
+impl From<String> for PrepareError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for PrepareError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
 /// `package` must be the verified file in a fresh app-owned staging folder.
 /// Run away from the UI thread because the helper rechecks it before replying.
 pub(crate) fn prepare(
@@ -285,13 +311,14 @@ pub(crate) fn prepare(
     bytes: u64,
     sha256: [u8; 32],
     version: [u16; 4],
-) -> Result<PreparedUpdate, String> {
+) -> Result<PreparedUpdate, PrepareError> {
     if !package.is_absolute() || bytes == 0 {
         return Err("更新包的本地路径或长度无效。".into());
     }
-    let package = package
-        .canonicalize()
-        .map_err(|error| format!("找不到已验证的更新包：{error}"))?;
+    let package = package.canonicalize().map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => PrepareError::PackageMissing,
+        _ => PrepareError::Other(format!("找不到已验证的更新包：{error}")),
+    })?;
     let name = package
         .file_name()
         .and_then(|name| name.to_str())
@@ -353,7 +380,7 @@ pub(crate) fn prepare(
         .recv_timeout(READY_TIMEOUT)
         .map_err(|_| "更新助手未及时完成预检。")??;
     if let Some(error) = ready.error {
-        return Err(error);
+        return Err(error.into());
     }
     let worker_pid = child.id();
     let handle = Process(

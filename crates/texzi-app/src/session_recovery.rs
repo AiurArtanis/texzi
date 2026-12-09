@@ -1203,6 +1203,14 @@ pub(super) fn update_window(shell: &Shell) -> io::Result<String> {
         .ok_or_else(|| io::Error::other("本窗口无法保留更新前的工作区"))
 }
 
+#[cfg(test)]
+pub(super) fn claim_update_fixture(shell: &Shell, directory: &Path) -> io::Result<PathBuf> {
+    let disk = claim_new_window(directory)?;
+    let record = disk.path.clone();
+    *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
+    Ok(record)
+}
+
 pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<bool> {
     let session = shell
         .session

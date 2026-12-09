@@ -5,7 +5,7 @@ use super::{Shell, notifications, update_msix, update_release};
 use crate::{
     origami::{CONTROL_STATES, color, font_size, ribbon},
     settings::{Settings, UpdateAttempt, UpdateReminder},
-    update_deploy::{ReceiptRead, WorkerStatus, worker_status},
+    update_deploy::{PrepareError, ReceiptRead, WorkerStatus, worker_status},
 };
 use nsh_core::{
     element::{blocking, set_interval},
@@ -25,6 +25,7 @@ use update_release::{CheckError, Distribution, Offer, RELEASE_PAGE};
 const REMIND_AFTER: Duration = Duration::from_secs(24 * 3600);
 const INSTALL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(3600);
 const CHECKSUM_NOTICE_KEY: &str = "updates.checksum-failed";
+const READY_NOTICE_KEY: &str = "updates.ready";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
@@ -457,7 +458,7 @@ impl Controller {
                 if let Some(shell) = shell {
                     let open = Rc::downgrade(shell);
                     shell.notifications.post(
-                        "updates.ready",
+                        READY_NOTICE_KEY,
                         notifications::Severity::Success,
                         "更新已就绪",
                         "更新包已验证，重启前可保留编辑草稿。",
@@ -547,17 +548,20 @@ impl Controller {
         self.state.set(State::Applying);
         spawn(async move {
             let mut reserved = false;
+            let prepared = blocking(move || {
+                crate::update_deploy::prepare(
+                    &retained.path(),
+                    retained.offer.bytes,
+                    retained.offer.sha256,
+                    retained.package_version,
+                )
+            })
+            .await;
+            let package_missing = matches!(&prepared, Ok(Err(PrepareError::PackageMissing)));
             let result = async {
-                let helper = blocking(move || {
-                    crate::update_deploy::prepare(
-                        &retained.path(),
-                        retained.offer.bytes,
-                        retained.offer.sha256,
-                        retained.package_version,
-                    )
-                })
-                .await
-                .map_err(|error| error.to_string())??;
+                let helper = prepared
+                    .map_err(|error| error.to_string())?
+                    .map_err(PrepareError::message)?;
                 if owner.blitz.blocks_restart()
                     || owner.panel_composing()
                     || owner.current().is_some_and(|doc| doc.gate.busy())
@@ -631,14 +635,27 @@ impl Controller {
                             }
                         });
                     }
-                    controller.state.set(State::Ready(update));
+                    let action = if package_missing {
+                        owner.notifications.dismiss_source(READY_NOTICE_KEY);
+                        controller.state.set(State::Available(update.offer.clone()));
+                        let shell = Rc::downgrade(&owner);
+                        Some(notifications::Action::new("查看更新", move || {
+                            if let Some(shell) = shell.upgrade() {
+                                shell.settings_view.open_updates();
+                                shell.open_settings(true);
+                            }
+                        }))
+                    } else {
+                        controller.state.set(State::Ready(update));
+                        None
+                    };
                     owner.notice.set(error.clone());
                     owner.notifications.post(
                         "updates.restart-failed",
                         notifications::Severity::Error,
                         "更新未安装",
                         error,
-                        None,
+                        action,
                     );
                 }
             }
@@ -1618,6 +1635,183 @@ mod download_notice_tests {
             Some(false),
             "a failed exit update intercepted another ordinary close"
         );
+    }
+
+    fn staged_exit_preflight(keep_package: bool) -> (bool, bool, bool, bool) {
+        use crate::app_shell::ExternalSelections;
+        use nsh_base::editor::{ExternalDocument, ExternalEditKind};
+        use sha2::{Digest, Sha256};
+        use std::{fs, time::Instant};
+        use windows_sys::Win32::{
+            Foundation::APPMODEL_ERROR_NO_PACKAGE,
+            Storage::Packaging::Appx::GetCurrentPackageFullName,
+        };
+
+        // The existing package reaches the real Windows identity check, which
+        // must refuse before preparing or starting an update helper.
+        let mut package_name_len = 0;
+        assert_eq!(
+            unsafe { GetCurrentPackageFullName(&mut package_name_len, std::ptr::null_mut()) },
+            APPMODEL_ERROR_NO_PACKAGE,
+            "run this fixture from an unpackaged test executable"
+        );
+
+        const ORIGINAL: &[u8] = b"original on disk\n";
+        const PACKAGE: &[u8] = b"staged update fixture";
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("texzi-staged-exit-{}-{stamp}", std::process::id()));
+        let stage = base.join("stage");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let original = base.join("original.txt");
+        fs::write(&original, ORIGINAL).unwrap();
+        let mut staged = update_msix::Staged::fixture(stage.clone());
+        staged.offer = settings_offer();
+        staged.offer.bytes = PACKAGE.len() as u64;
+        staged.offer.sha256 = Sha256::digest(PACKAGE).into();
+        staged.package_version = [0, 6, 9, 0];
+        let offer = staged.offer.clone();
+        let package = staged.path();
+        fs::write(&package, PACKAGE).unwrap();
+
+        let mut outcome = None;
+        with_workbench(|core, shell, controller| {
+            let path = original.canonicalize().unwrap();
+            let doc = inspect(core, {
+                let shell = shell.clone();
+                move || {
+                    let doc = shell.open_canonical_with_view(path, None).unwrap();
+                    let snapshot = doc.source.snapshot().unwrap();
+                    doc.source
+                        .edit(
+                            snapshot.revision,
+                            snapshot.view_epoch,
+                            vec![(0..0, "draft ".into())],
+                            ExternalSelections {
+                                primary: 0,
+                                ranges: vec![(6, 6)],
+                            },
+                            ExternalEditKind::Other,
+                        )
+                        .unwrap();
+                    doc
+                }
+            });
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
+            let (record, ready) = inspect(core, {
+                let (base, shell, controller) = (base.clone(), shell.clone(), controller.clone());
+                move || {
+                    let record =
+                        super::super::session_recovery::claim_update_fixture(&shell, &base)
+                            .unwrap();
+                    let ticket = controller.begin_request(&shell);
+                    controller.finish_download(Some(&shell), ticket, Ok(staged));
+                    let State::Ready(ready) = controller.state.get_untracked() else {
+                        panic!("download did not become ready");
+                    };
+                    controller.on_exit.set(Some(ready.clone()));
+                    if !keep_package {
+                        fs::remove_file(ready.path()).unwrap();
+                    }
+                    assert!(controller.handle_close(&shell));
+                    assert_eq!(controller.state.get_untracked(), State::Applying);
+                    (record, ready)
+                }
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                controls.read(core);
+                let applying = inspect(core, {
+                    let controller = controller.clone();
+                    move || controller.state.get_untracked() == State::Applying
+                });
+                if !applying {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "update preflight never finished");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            controls.read(core);
+
+            let (available, retained) = inspect(core, {
+                let offer = offer.clone();
+                move || {
+                    let state = controller.state.get_untracked();
+                    assert!(controller.on_exit.get_untracked().is_none());
+                    assert!(!shell.modal.get());
+                    assert!(
+                        !controller.handle_close(&shell),
+                        "ordinary close was intercepted again"
+                    );
+                    assert!(
+                        shell
+                            .settings
+                            .update_preferences()
+                            .awaiting_result
+                            .is_none()
+                    );
+                    assert_eq!(
+                        doc.source.current_body().unwrap().to_utf8(),
+                        b"draft original on disk\n"
+                    );
+                    assert!(doc.source.is_dirty().unwrap());
+                    let notice = shell.notice.get_untracked();
+                    if keep_package {
+                        assert!(notice.contains("Windows 安装标识"), "{notice}");
+                        assert_eq!(fs::read(ready.path()).unwrap(), PACKAGE);
+                    } else {
+                        assert!(notice.contains("更新包"), "{notice}");
+                        assert!(!ready.path().exists());
+                    }
+                    assert_eq!(
+                        fs::read_dir(ready.path().parent().unwrap())
+                            .unwrap()
+                            .count(),
+                        usize::from(keep_package),
+                        "preflight must leave no staged helper"
+                    );
+                    *shell.session.borrow_mut() = None;
+                    controller.state.set(State::Idle);
+                    (
+                        state == State::Available(offer),
+                        matches!(state, State::Ready(ref current) if Arc::ptr_eq(current, &ready)),
+                    )
+                }
+            });
+            assert!(
+                !record.exists(),
+                "preflight failure wrote a recovery checkpoint"
+            );
+            fs::remove_file(record.with_extension("lock")).unwrap();
+            outcome = Some((
+                available,
+                retained,
+                controls.button("立即下载更新").is_some(),
+                controls.button("重启更新…").is_some(),
+            ));
+        });
+
+        assert_eq!(fs::read(&original).unwrap(), ORIGINAL);
+        assert!(!stage.exists(), "test stage was not retired");
+        fs::remove_file(original).unwrap();
+        fs::remove_dir(base).unwrap();
+        outcome.unwrap()
+    }
+
+    #[test]
+    fn missing_staged_exit_update_returns_to_the_same_download_offer() {
+        assert_eq!(staged_exit_preflight(false), (true, false, true, false));
+    }
+
+    #[test]
+    fn staged_exit_update_keeps_the_package_after_a_windows_identity_error() {
+        assert_eq!(staged_exit_preflight(true), (false, true, false, true));
     }
 
     #[test]
