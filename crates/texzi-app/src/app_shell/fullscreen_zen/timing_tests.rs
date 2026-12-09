@@ -1,8 +1,9 @@
 use super::*;
 use crate::app_shell::reading_column_tests::inspect;
 use nsh_core::{
-    ApproxTextEngine, Core,
-    element::{Environment, Root},
+    ApproxTextEngine, Command, Core, MountItem, NodeId,
+    desktop::WindowState,
+    element::{Environment, JsEvent, Root},
     platform::Os,
     time::{Clock, Instant, now},
 };
@@ -24,12 +25,38 @@ fn ZenClockWorkbench() -> impl IntoElement {
     let zen = shell.zen;
     ZEN_TEST_SHELL.with(|slot| slot.replace(Some(shell.clone())));
     view()
+        .element_ref(&shell.draft_dialog_host)
         .child(animate_chrome(view(), &shell, Chrome::Title))
         .child(animate_chrome(view(), &shell, Chrome::Activity))
         .child(animate_chrome(view(), &shell, Chrome::Sidebar))
         .child(animate_chrome(view(), &shell, Chrome::Status))
         .child(animate_chrome(view(), &shell, Chrome::Prose))
         .child(when(move || zen.get(), move || exit_pill(shell.clone())))
+}
+
+#[component]
+fn ZenLayoutWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    let source = "A line with enough words for the split reading column to wrap.\n\n".repeat(36);
+    let left = shell.add_with_mode(
+        NativeView::fixture(&source),
+        Some("left.md".into()),
+        Some(true),
+    );
+    let right = shell.add_with_mode(
+        NativeView::fixture(&source),
+        Some("right.md".into()),
+        Some(true),
+    );
+    shell.activate_primary(left.id);
+    let second = shell.secondary_document_view(&right).unwrap();
+    second.gate.to_rich();
+    shell.split.set(Some(second));
+    shell
+        .shelf_pair
+        .set(Some(split_tabs::ShelfPair::new(left.id, right.id, false)));
+    ZEN_TEST_SHELL.with(|slot| slot.replace(Some(shell.clone())));
+    render_shell(shell)
 }
 
 #[derive(Debug)]
@@ -48,10 +75,16 @@ struct Workbench {
     start: Instant,
     frame: u64,
     native: Arc<Mutex<Vec<(bool, Duration)>>>,
+    focus: Vec<NodeId>,
+    capsule: Option<NodeId>,
 }
 
 impl Workbench {
     fn new(clock: Clock, reduced: bool) -> Self {
+        Self::mount(clock, reduced, &Root::of::<ZenClockWorkbench>())
+    }
+
+    fn mount(clock: Clock, reduced: bool, root: &Root) -> Self {
         let dimensions = size(px(1100.0), px(720.0));
         let mut core = Core::new(ApproxTextEngine, dimensions);
         core.set_environment(Environment {
@@ -60,7 +93,10 @@ impl Workbench {
             reduce_motion: reduced,
             ..Default::default()
         });
-        core.mount_root(&Root::of::<ZenClockWorkbench>());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            core.set_task_runtime(runtime);
+        }
+        core.mount_root(root);
         core.commit();
         let shell = ZEN_TEST_SHELL.with(|slot| slot.take().expect("mounted Zen workbench"));
         let start = now();
@@ -79,6 +115,8 @@ impl Workbench {
             start,
             frame: 0,
             native,
+            focus: Vec::new(),
+            capsule: None,
         };
         workbench.pump();
         workbench
@@ -87,9 +125,47 @@ impl Workbench {
     fn pump(&mut self) {
         for _ in 0..4 {
             self.core.run_component_tasks();
-            self.core.commit();
+            if let Some(batch) = self.core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::Command {
+                            id,
+                            command: Command::Focus,
+                        } => self.focus.push(id),
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.label.as_deref() == Some("退出禅模式") =>
+                        {
+                            self.capsule = Some(id);
+                        }
+                        MountItem::Delete { id } if self.capsule == Some(id) => self.capsule = None,
+                        _ => {}
+                    }
+                }
+            }
             for task in self.core.take_main_thread_tasks() {
                 task.run();
+            }
+            let mut events = Vec::new();
+            self.core.take_events(&mut events);
+            for event in events {
+                match event {
+                    JsEvent::Event(
+                        id,
+                        kind @ (EventKind::Layout | EventKind::TextLayout),
+                        payload,
+                    ) => {
+                        self.core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        self.core.component_layout(host, id, &listener, frame);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -103,8 +179,14 @@ impl Workbench {
     fn next(&mut self) -> Sample {
         self.frame += 1;
         let at = self.start + Duration::from_nanos(self.frame * 1_000_000_000 / 60);
+        self.tick(at, true)
+    }
+
+    fn tick(&mut self, at: Instant, deliver: bool) -> Sample {
         self.clock.advance_to(at);
-        self.core.run_frame(at);
+        if deliver {
+            self.core.run_frame(at);
+        }
         self.pump();
         self.sample()
     }
@@ -284,4 +366,196 @@ fn zen_clock_toggle_during_both_handoffs_keeps_the_latest_target() {
     eprintln!("mid-transition toggles={calls:?}, settled={settled:?}");
     assert_eq!(calls, [true, false, true]);
     assert!(settled.zen && !settled.busy && settled.motion.is_none());
+}
+
+#[test]
+fn zen_clock_late_exit_settles_on_the_first_delivered_terminal_frame() {
+    for (terminal_ns, old_cleanup_ns) in [(360_017_900, 391_557_500), (385_478_400, 422_736_800)] {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _entered = clock.enter();
+        let mut workbench = Workbench::new(clock, false);
+        workbench.command(TOGGLE);
+        workbench.frames(28);
+        let exit = now();
+        workbench.command(EXIT);
+        workbench.frames(18);
+        let tick = |workbench: &mut Workbench, ns, deliver| {
+            workbench.tick(exit + Duration::from_nanos(ns), deliver)
+        };
+        let before = tick(&mut workbench, 316_568_300, true);
+        assert!(matches!(before.motion, Some(value) if value > 0.0) && before.busy);
+        assert_eq!(
+            tick(&mut workbench, 360_000_000, false).motion,
+            before.motion
+        );
+        let terminal = tick(&mut workbench, terminal_ns, true);
+        let between = tick(&mut workbench, old_cleanup_ns - 1, false);
+        let later = tick(&mut workbench, old_cleanup_ns, true);
+        assert_eq!(terminal.fractions, [1.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
+        assert_eq!(later.fractions, terminal.fractions);
+        eprintln!("exit at {terminal_ns}ns: {terminal:?}; later at {old_cleanup_ns}ns: {later:?}");
+        assert!(!terminal.zen && !terminal.busy && terminal.motion.is_none());
+        assert!(!between.busy && between.motion.is_none());
+        assert_eq!(workbench.shell.zen_window.transition_target.get(), None);
+        assert_eq!(workbench.native.lock().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn zen_clock_late_exit_replays_latest_request_without_a_cleanup_frame() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let mut workbench = Workbench::new(clock, false);
+    workbench.command(TOGGLE);
+    workbench.frames(28);
+    let exit = now();
+    workbench.command(EXIT);
+    workbench.frames(18);
+    assert_eq!(
+        workbench.shell.zen_window.transition_target.get(),
+        Some(false)
+    );
+    workbench.command(TOGGLE);
+    workbench.command(EXIT);
+    workbench.command(TOGGLE);
+    assert_eq!(workbench.shell.zen_window.queued_target.get(), Some(true));
+    let landed = exit + Duration::from_nanos(385_478_400);
+    workbench.tick(landed, true);
+    assert_eq!(
+        workbench.shell.zen_window.transition_target.get(),
+        Some(true)
+    );
+    assert_eq!(workbench.shell.zen_window.queued_target.get(), None);
+    assert_eq!(workbench.native.lock().unwrap().len(), 2);
+    let mut final_view = workbench.sample();
+    for frame in 1..=28 {
+        final_view = workbench.tick(landed + Duration::from_nanos(frame * 16_666_667), true);
+    }
+    assert!(final_view.zen && !final_view.busy && final_view.motion.is_none());
+    let calls: Vec<_> = workbench
+        .native
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.0)
+        .collect();
+    assert_eq!(calls, [true, false, true]);
+}
+
+#[test]
+fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    for (foreground, new_focus) in [(true, false), (false, false), (true, true)] {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _entered = clock.enter();
+        let mut workbench = Workbench::mount(clock, false, &root);
+        workbench.frames(8);
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1100.0), px(720.0)));
+        let mut window = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        window.focused = true;
+        window.visible = true;
+        let mut environment = Environment {
+            os: Os::Windows,
+            window: bounds.size,
+            window_state: Some(window),
+            ..Default::default()
+        };
+        workbench.core.set_environment(environment.clone());
+        let shell = workbench.shell.clone();
+        inspect(&mut workbench.core, move || shell.focus_group(2));
+        workbench.pump();
+        let target = *workbench.focus.last().expect("right editor focus target");
+        let shell = workbench.shell.clone();
+        let docs = inspect(&mut workbench.core, move || {
+            [shell.primary().unwrap(), shell.split.get().unwrap()]
+        });
+        let selections = [(1, 5), (9, 4)];
+        let initial_scrolls = [410.0, 670.0];
+        inspect(&mut workbench.core, {
+            let docs = docs.clone();
+            move || {
+                for ((doc, (anchor, head)), scroll) in
+                    docs.into_iter().zip(selections).zip(initial_scrolls)
+                {
+                    let editor = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                    editor.set_selection(anchor, head);
+                    editor.set_scroll_top(scroll);
+                }
+            }
+        });
+        workbench.pump();
+        let pane_views = |core: &mut Core<ApproxTextEngine>| {
+            let docs = docs.clone();
+            let views = inspect(core, move || {
+                docs.map(|doc| {
+                    let editor = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                    let selected = editor.selection();
+                    (
+                        doc.body.node().unwrap(),
+                        editor.scroll_top(),
+                        (selected.anchor, selected.head),
+                    )
+                })
+            });
+            views.map(|(node, scroll, selection)| (core.measure(node).unwrap(), scroll, selection))
+        };
+        let initial = pane_views(&mut workbench.core);
+        assert_eq!(initial.map(|view| view.1), initial_scrolls);
+        assert_eq!(initial.map(|view| view.2), selections);
+        workbench.command(TOGGLE);
+        workbench.frames(28);
+        assert!(workbench.sample().zen);
+        if !foreground {
+            environment.window_state.as_mut().unwrap().focused = false;
+            workbench.core.set_environment(environment);
+        }
+        let shell = workbench.shell.clone();
+        let right = docs[1].clone();
+        inspect(&mut workbench.core, move || {
+            assert!(shell.second_active.get());
+            let editor = right.rich_reference.api::<RichEditorApi>().unwrap();
+            editor.set_scroll_top(0.0);
+            assert_eq!(editor.scroll_top(), 0.0);
+        });
+        let exit = now();
+        let shell = workbench.shell.clone();
+        let capsule = workbench.capsule.expect("mounted exit capsule button");
+        assert!(
+            workbench
+                .core
+                .component_event(capsule, EventKind::Press, &EventPayload::None)
+        );
+        workbench.pump();
+        if new_focus {
+            let host = inspect(&mut workbench.core, move || {
+                shell.draft_dialog_host.node().unwrap()
+            });
+            let mut tab = KeyEvent::default();
+            tab.key = "Tab".into();
+            assert!(workbench.core.component_event(
+                host,
+                EventKind::KeyDown,
+                &EventPayload::Key(tab)
+            ));
+        }
+        workbench.frames(18);
+        workbench.focus.clear();
+        let terminal = workbench.tick(exit + Duration::from_nanos(385_478_400), true);
+        assert!(
+            !terminal.zen && !terminal.busy && terminal.motion.is_none(),
+            "{terminal:?}"
+        );
+        assert_eq!(pane_views(&mut workbench.core), initial);
+        assert!(workbench.shell.second_active.get());
+        if foreground && !new_focus {
+            assert_eq!(workbench.focus, [target]);
+        } else {
+            assert!(workbench.focus.is_empty());
+        }
+    }
 }
