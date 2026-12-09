@@ -532,8 +532,12 @@ fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
         );
         workbench.pump();
         if new_focus {
-            let host = inspect(&mut workbench.core, move || {
-                shell.draft_dialog_host.node().unwrap()
+            let reading = shell.clone();
+            let (host, epoch) = inspect(&mut workbench.core, move || {
+                (
+                    reading.draft_dialog_host.node().unwrap(),
+                    reading.goto_line.focus_epoch(),
+                )
             });
             let mut tab = KeyEvent::default();
             tab.key = "Tab".into();
@@ -542,8 +546,15 @@ fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
                 EventKind::KeyDown,
                 &EventPayload::Key(tab)
             ));
+            assert_ne!(
+                inspect(&mut workbench.core, move || shell.goto_line.focus_epoch()),
+                epoch
+            );
         }
         workbench.frames(18);
+        let before = workbench.sample();
+        assert!(!before.zen && before.busy && workbench.capsule.is_none());
+        assert_eq!(workbench.native.lock().unwrap().len(), 2);
         workbench.focus.clear();
         let terminal = workbench.tick(exit + Duration::from_nanos(385_478_400), true);
         assert!(
@@ -551,11 +562,18 @@ fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
             "{terminal:?}"
         );
         assert_eq!(pane_views(&mut workbench.core), initial);
-        assert!(workbench.shell.second_active.get());
+        let shell = workbench.shell.clone();
+        assert!(inspect(&mut workbench.core, move || shell
+            .second_active
+            .get()));
         if foreground && !new_focus {
             assert_eq!(workbench.focus, [target]);
         } else {
             assert!(workbench.focus.is_empty());
         }
+        eprintln!(
+            "capsule exit foreground={foreground} new_focus={new_focus}: focus={:?}, scrolls={initial_scrolls:?}, selections={selections:?}",
+            workbench.focus,
+        );
     }
 }
