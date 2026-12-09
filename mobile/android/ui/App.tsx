@@ -18,7 +18,7 @@ function App() {
   const active = signal(richSession(""));
   const documentGeneration = signal(0);
   const surface = () => rich() ? documentGeneration() : -documentGeneration();
-  let plain: EditorRef | undefined;
+  let plain: { editor: EditorRef; surface: number } | undefined;
   let detach: (() => void) | undefined;
   host.on("writeLost", () => writable.set(false));
   host.on("writeIncomplete", () => { incomplete.set(true); writable.set(false); });
@@ -101,24 +101,33 @@ function App() {
     finally { await refreshPending(); busy.set(false); }
   }
   async function tool(id: string) {
-    if (!hasFile() || busy()) return;
+    if (!hasFile()) return;
     if (id === "hide") { Keyboard.dismiss(); return; }
+    if (busy()) return;
     if (rich()) {
       const c = id === "undo" ? undo() : id === "redo" ? redo() :
         id === "heading" ? command("toggleHeading", { level: 1 }) :
         command(id === "bold" ? "toggleBold" : id === "list" ? "toggleBulletList" : "toggleTaskList");
       active().run(c); return;
     }
-    if (!plain) return;
-    if (id === "undo" || id === "redo") { plain.run(id); return; }
-    const sel = (await plain.selections()).at(-1);
-    if (!sel) return;
+    const target = plain;
+    if (!target || target.surface !== surface()) return;
+    const editor = target.editor;
+    if (id === "undo" || id === "redo") { editor.run(id); return; }
+    // Reading the selection can span an editor remount.
+    const stillActive = () => !busy() && target.surface === surface() && plain?.editor === editor;
+    const selections = await editor.selections().catch(error => {
+      if (stillActive()) throw error;
+      return [];
+    });
+    const sel = selections.at(-1);
+    if (!sel || !stillActive()) return;
     const later = sel.anchor.line > sel.head.line || (sel.anchor.line === sel.head.line && sel.anchor.column > sel.head.column);
     const start = later ? sel.head : sel.anchor, end = later ? sel.anchor : sel.head;
     const token = id === "heading" ? "# " : id === "bold" ? "**" : id === "list" ? "- " : "- [ ] ";
     if (id === "bold" && (start.line !== end.line || start.column !== end.column)) {
-      plain.edit([{ range: { start, end: start }, text: token }, { range: { start: end, end }, text: token }]);
-    } else plain.edit([{ range: { start, end: start }, text: token }]);
+      editor.edit([{ range: { start, end: start }, text: token }, { range: { start: end, end }, text: token }]);
+    } else editor.edit([{ range: { start, end: start }, text: token }]);
   }
   const button = (title: string, fn: () => void, enabled = true) => (
     <View role="button" accessibilityLabel={title} onPress={enabled ? fn : undefined}
@@ -144,7 +153,10 @@ function App() {
     {hasFile() ? <Each of={[surface()]}>
       {(generation) => generation() > 0 ?
         <RichEditor editor={active()} accessibilityLabel="富文本正文" classes={{content:"py-2"}} style={{ flex: 1 }} /> :
-        <Editor ref={(ref: EditorRef) => { plain = ref; }} accessibilityLabel="纯文本正文" value={source()}
+        <Editor ref={(ref?: EditorRef) => {
+          const key = generation();
+          if (key === surface()) plain = ref ? { editor: ref, surface: key } : undefined;
+        }} accessibilityLabel="纯文本正文" value={source()}
           onChange={({ value }) => {
             if (generation() !== surface()) return;
             source.set(value); mark(value !== savedSource);
