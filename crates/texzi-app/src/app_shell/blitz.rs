@@ -868,6 +868,8 @@ mod tests {
     };
     use std::time::SystemTime;
 
+    mod live_topology;
+
     const CUSTOM_SHORTCUT: &str = "ctrl+alt+f9";
 
     #[component]
