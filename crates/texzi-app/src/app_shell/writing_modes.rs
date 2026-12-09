@@ -549,6 +549,10 @@ fn spotlight_accent(
     top: impl Fn() -> f32 + Copy + 'static,
     bottom: impl Fn() -> f32 + Copy + 'static,
 ) -> View {
+    use nsh_core::{
+        Gradient, GradientKind, PropertyValue, StyleKey, element::Style, geometry::percentage,
+    };
+
     let height = move || bottom() - top();
     let inset = move || (height() / 4.0).min(6.0);
     view()
@@ -575,14 +579,34 @@ fn spotlight_accent(
                 .left(px(0.0))
                 .w(px(2.5))
                 .rounded_full()
-                .bg(|| color("iris"))
-                .style_when(spotlight_glass, |style| {
-                    style
-                        .bg_linear(deg(180.0))
-                        .gradient_from(|| color("iris").opacity(0.35))
-                        .gradient_via(|| color("iris"))
-                        .gradient_via_position(nsh_core::geometry::percentage(0.22))
-                        .gradient_to(|| color("iris").opacity(0.35))
+                .bg(|| {
+                    if spotlight_glass() {
+                        AdaptiveColor::TRANSPARENT
+                    } else {
+                        color("iris")
+                    }
+                })
+                .inline_style(|| {
+                    let gradients = if spotlight_glass() {
+                        let iris = current_color("iris");
+                        let faded = iris.opacity(0.35);
+                        vec![Gradient {
+                            kind: GradientKind::Linear { angle: deg(180.0) },
+                            stops: vec![
+                                (faded, percentage(0.0)).into(),
+                                (iris, percentage(0.22)).into(),
+                                (iris, percentage(0.78)).into(),
+                                (faded, percentage(1.0)).into(),
+                            ],
+                            repeating: false,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    Style::default().with(
+                        StyleKey::BackgroundImage,
+                        PropertyValue::Gradients(gradients.into()),
+                    )
                 }),
         )
 }
