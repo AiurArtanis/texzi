@@ -442,8 +442,10 @@ impl Blitz {
                 let blitz = self.clone();
                 spawn(async move {
                     timer(Duration::from_millis(1)).await;
-                    let focus_restored = probe.delivery.is_ok() && probe.restore_focus();
-                    blitz.finish_writeback(probe.delivery, focus_restored);
+                    if probe.delivery.is_ok() {
+                        probe.restore_focus();
+                    }
+                    blitz.finish_writeback(probe.delivery);
                 });
                 return;
             }
@@ -464,26 +466,21 @@ impl Blitz {
                 let result = blocking(move || destination.insert(origin, &text))
                     .await
                     .unwrap_or(Err(windows::InsertError::Unconfirmed));
-                let focus_restored = result.is_ok() && restore_target_focus(&target, origin).await;
-                blitz.finish_writeback(result, focus_restored);
+                if result.is_ok() {
+                    restore_target_focus(&target, origin).await;
+                }
+                blitz.finish_writeback(result);
             });
         }
     }
 
     #[cfg(windows)]
-    fn finish_writeback(&self, result: Result<(), windows::InsertError>, focus_restored: bool) {
+    fn finish_writeback(&self, result: Result<(), windows::InsertError>) {
         if !self.sending.try_set(false) {
             return;
         }
         match result {
-            Ok(()) => {
-                if focus_restored {
-                    self.close_draft();
-                } else {
-                    self.warning
-                        .set(Some("草稿已回写。原窗口未接回焦点，可手动切回并关闭闪写。"));
-                }
-            }
+            Ok(()) => self.close_draft(),
             Err(windows::InsertError::NotDelivered) => self.warning.set(Some(TARGET_CHANGED)),
             Err(windows::InsertError::Unconfirmed) => self.warning.set(Some(
                 "无法确认目标是否接收了全部草稿。请先检查目标，草稿已保留。",
@@ -761,21 +758,20 @@ fn custom_shortcut(keystroke: &str) -> bool {
 }
 
 #[cfg(windows)]
-async fn restore_target_focus(target: &windows::Target, origin: usize) -> bool {
+async fn restore_target_focus(target: &windows::Target, origin: usize) {
     let activate = target.clone();
     if !run_on_main_thread(move || activate.request_focus(origin))
         .await
         .unwrap_or(false)
     {
-        return false;
+        return;
     }
     for _ in 0..FOCUS_SETTLE_STEPS {
         if target.has_focus() {
-            return true;
+            return;
         }
         timer(FOCUS_SETTLE_INTERVAL).await;
     }
-    target.has_focus()
 }
 
 fn action_button(
