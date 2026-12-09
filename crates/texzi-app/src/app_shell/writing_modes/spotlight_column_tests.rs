@@ -106,13 +106,16 @@ fn rich_spotlight_keeps_the_active_paragraph_after_ctrl_a() {
 
     settle(&mut core);
     let (shell, left, right) = MOUNTED.with(|slot| slot.take().unwrap());
-    let right_anchor = inspect(&mut core, {
+    let (right_anchor, block_start, block_end) = inspect(&mut core, {
         let right = right.clone();
         move || {
             let api = right.rich_reference.api::<RichEditorApi>().unwrap();
-            let position = api.selection_state().doc().child(0).node_size() as u32 + 2;
-            api.set_selection(position, position);
-            position
+            let state = api.selection_state();
+            let start = state.doc().child(0).node_size() + 1;
+            let end = start + state.doc().child(1).content().size();
+            let position = start + 1;
+            api.set_selection(position as u32, position as u32);
+            (position, start, end)
         }
     });
     let right_start = |core: &mut Core<ApproxTextEngine>| {
@@ -187,25 +190,43 @@ fn rich_spotlight_keeps_the_active_paragraph_after_ctrl_a() {
         })
     };
     let (all, anchor, head, _, scroll_before) = selection(&mut core);
-    assert_eq!(
-        (all, anchor, head),
-        (false, right_anchor as usize, right_anchor as usize)
-    );
-    let command = keys
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .find(Keystroke::parse_with("ctrl+a", false).unwrap(), true, false)
-        .fired()
-        .expect("the focused rich editor registered Ctrl+A");
-    assert!(core.component_event(
-        ROOT_ID,
-        EventKind::KeyCommand,
-        &EventPayload::Value(PayloadValue::Number(command as f64)),
-    ));
+    assert_eq!((all, anchor, head), (false, right_anchor, right_anchor));
+    let registered_command = || {
+        keys.borrow()
+            .as_ref()
+            .unwrap()
+            .find(Keystroke::parse_with("ctrl+a", false).unwrap(), true, false)
+            .fired()
+            .expect("the focused rich editor registered Ctrl+A")
+    };
+    let command = registered_command();
+    let select_all = |core: &mut Core<ApproxTextEngine>| {
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(command as f64)),
+        ));
+    };
+    select_all(&mut core);
+    let (all, anchor, head, _, _) = selection(&mut core);
+    assert_eq!((all, anchor, head), (false, block_start, block_end));
+    assert!(inspect(&mut core, {
+        let right = right.clone();
+        let shell = shell.clone();
+        move || {
+            let api = right.rich_reference.api::<RichEditorApi>().unwrap();
+            shell.second_active.get() && api.selection_state().selection().as_text().is_some()
+        }
+    }));
+    assert_eq!(measure(&mut core, "after block Ctrl+A"), before);
+
+    // Quiet's next Select All stop expands the selected block to the document.
+    // The editor stays focused and receives the same registered command.
+    assert_eq!(registered_command(), command);
+    select_all(&mut core);
     let (all, anchor, head, end, _) = selection(&mut core);
     assert_eq!((all, anchor, head), (true, 0, end));
-    assert_eq!(measure(&mut core, "after Ctrl+A"), before);
+    assert_eq!(measure(&mut core, "after document Ctrl+A"), before);
     assert_eq!(selection(&mut core).4, scroll_before);
 
     core.set_viewport(narrow);
