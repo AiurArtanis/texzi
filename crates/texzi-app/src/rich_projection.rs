@@ -11,6 +11,8 @@ use serde_json::json;
 use std::{cell::OnceCell, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
+mod authored_gap_tests;
 mod block_deletion;
 mod block_handles;
 mod block_styles;
@@ -21,6 +23,7 @@ mod fenced_input;
 mod folded_edits;
 pub(crate) mod footnotes;
 mod frontmatter;
+mod heading_gaps;
 mod heading_import;
 mod heading_spaces;
 mod input_markers;
@@ -535,6 +538,13 @@ impl Projection {
         }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if let [step] = steps.as_slice()
+            && let Some(step) = step.as_any().downcast_ref::<ReplaceStep>()
+            && let Some((edit, verified)) = heading_gaps::edit(self, next, step)
+        {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
+        if let [step] = steps.as_slice()
             && let Some((edits, verified)) = block_deletion::edit(self, next, step.as_ref())
         {
             *projection = Some(verified);
@@ -1026,18 +1036,23 @@ impl Projection {
         // Markdown discards blank paragraphs. Project pairs of otherwise unused
         // LF separators as empty top-level paragraphs without changing source.
         // A normal single terminal LF remains trivia, not an extra paragraph.
-        let mut spaced = Vec::new();
+        let mut spaced: Vec<Block> = Vec::new();
         let mut previous_end = 0;
         for block in blocks {
             let gap = &source[previous_end..block.source.start];
-            let has_previous = !spaced.is_empty();
-            let count = if gap.bytes().all(|b| b == b'\n') {
-                gap.len() / 2 - usize::from(has_previous).min(gap.len() / 2)
+            let reserved = if gap.bytes().all(|b| b == b'\n') {
+                if spaced.is_empty() { 0 } else { 2 }
+            } else if spaced
+                .last()
+                .is_some_and(|b| b.node.ty().name() == "heading")
+            {
+                heading_gaps::separator_end(gap).unwrap_or(gap.len())
             } else {
-                0
+                gap.len()
             };
+            let count = gap.len().saturating_sub(reserved) / 2;
             for i in 0..count {
-                let at = previous_end + 2 * (i + usize::from(has_previous));
+                let at = previous_end + reserved + 2 * i;
                 spaced.push(empty_block(schema, at)?);
             }
             previous_end = block.source.end;
@@ -1192,10 +1207,11 @@ impl Projection {
         } else {
             start
         };
-        // Removing a trailing empty paragraph also removes its separator pair.
+        // An empty paragraph is represented by a pair of line endings.
         if new_end == first && old_end > first && start == end && first > 0 {
-            let previous = self.blocks[first - 1].source.end;
-            if start >= previous + 2 && &self.source[start - 2..start] == "\n\n" {
+            let previous = &self.blocks[first - 1];
+            let gap = &self.source.as_bytes()[previous.source.end..start];
+            if gap.ends_with(b"\n\n") {
                 start -= 2;
             }
         }
