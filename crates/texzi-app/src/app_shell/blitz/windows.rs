@@ -61,7 +61,7 @@ pub(super) enum InsertError {
     Unconfirmed,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TargetFocus {
     Waiting,
     Ready,
@@ -169,18 +169,10 @@ impl Target {
         let Some(focus) = gui_thread(self.thread) else {
             return TargetFocus::Changed;
         };
-        if foreground() != window
-            || focus.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0
-            || (!focus.hwndFocus.is_null() && focus.hwndFocus != edit)
-            || (!focus.hwndCaret.is_null() && focus.hwndCaret != edit)
-        {
+        if foreground() != window {
             return TargetFocus::Changed;
         }
-        if focus.hwndActive == window && focus.hwndFocus == edit && focus.hwndCaret == edit {
-            TargetFocus::Ready
-        } else {
-            TargetFocus::Waiting
-        }
+        classify_edit_focus(window, edit, &focus, origin.is_some())
     }
 
     fn verify_identity(&self) -> bool {
@@ -193,6 +185,35 @@ impl Target {
                 self.pid,
             )
             .is_some()
+    }
+}
+
+fn classify_edit_focus(
+    window: HWND,
+    edit: HWND,
+    focus: &GUITHREADINFO,
+    returning: bool,
+) -> TargetFocus {
+    if focus.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0
+        || (!focus.hwndCaret.is_null() && focus.hwndCaret != edit)
+    {
+        return TargetFocus::Changed;
+    }
+    // The window may receive WM_SETFOCUS before it restores its Edit child.
+    if returning
+        && focus.hwndActive == window
+        && focus.hwndFocus == window
+        && focus.hwndCaret.is_null()
+    {
+        return TargetFocus::Waiting;
+    }
+    if !focus.hwndFocus.is_null() && focus.hwndFocus != edit {
+        return TargetFocus::Changed;
+    }
+    if focus.hwndActive == window && focus.hwndFocus == edit && focus.hwndCaret == edit {
+        TargetFocus::Ready
+    } else {
+        TargetFocus::Waiting
     }
 }
 
@@ -425,6 +446,55 @@ fn integrity(process: HANDLE) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writeback_waits_through_the_target_windows_focus_handoff() {
+        let window = 1usize as HWND;
+        let edit = 2usize as HWND;
+        let other_child = 3usize as HWND;
+        let mut focus = GUITHREADINFO {
+            hwndActive: window,
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_edit_focus(window, edit, &focus, true),
+            TargetFocus::Waiting
+        );
+        focus.hwndFocus = window;
+        assert_eq!(
+            classify_edit_focus(window, edit, &focus, true),
+            TargetFocus::Waiting
+        );
+        assert_eq!(
+            classify_edit_focus(window, edit, &focus, false),
+            TargetFocus::Changed
+        );
+        focus.hwndFocus = edit;
+        assert_eq!(
+            classify_edit_focus(window, edit, &focus, true),
+            TargetFocus::Waiting
+        );
+        focus.hwndCaret = edit;
+        for returning in [true, false] {
+            assert_eq!(
+                classify_edit_focus(window, edit, &focus, returning),
+                TargetFocus::Ready
+            );
+            focus.hwndFocus = other_child;
+            assert_eq!(
+                classify_edit_focus(window, edit, &focus, returning),
+                TargetFocus::Changed
+            );
+            focus.hwndFocus = edit;
+        }
+        focus.hwndFocus = window;
+        focus.hwndCaret = null_mut();
+        focus.flags = GUI_INMENUMODE;
+        assert_eq!(
+            classify_edit_focus(window, edit, &focus, true),
+            TargetFocus::Changed
+        );
+    }
 
     #[test]
     fn writeback_refuses_to_truncate_or_change_the_target_selection() {
