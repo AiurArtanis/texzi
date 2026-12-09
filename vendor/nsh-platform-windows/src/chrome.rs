@@ -775,15 +775,35 @@ fn top_border(hwnd: HWND) -> i32 {
 /// hit test code.
 fn caption_at(surface: &Surface, hwnd: HWND, x: f32, y: f32) -> Option<u32> {
     let attrs = framed_attrs(hwnd).filter(|a| a.hidden_title_bar())?;
-    if !(0.0..caption_height(hwnd)).contains(&y) {
+    caption_button_at(
+        &attrs,
+        client_width(surface, hwnd),
+        caption_height(hwnd),
+        x,
+        y,
+    )
+}
+
+fn caption_button_at(
+    attrs: &crate::shell::Attrs,
+    width: f32,
+    height: f32,
+    x: f32,
+    y: f32,
+) -> Option<u32> {
+    if !(0.0..height).contains(&y) || !(0.0..width).contains(&x) {
         return None;
     }
-    let from_right = client_width(surface, hwnd) - x;
-    if from_right < 0.0 {
-        return None;
-    }
-    let i = (from_right / BUTTON_WIDTH).floor() as usize;
-    crate::shell::caption_buttons(&attrs).get(i).copied()
+    // Buttons are ordered from the right, so each left edge belongs to its own slot.
+    crate::shell::caption_buttons(attrs)
+        .into_iter()
+        .enumerate()
+        .find(|(i, _)| x >= caption_slot_left(width, *i))
+        .map(|(_, code)| code)
+}
+
+fn caption_slot_left(width: f32, index_from_right: usize) -> f32 {
+    width - BUTTON_WIDTH * (index_from_right + 1) as f32
 }
 
 pub(crate) fn nc_caption_context(surface: &Rc<Surface>, hwnd: HWND, lparam: LPARAM) -> bool {
@@ -1827,7 +1847,7 @@ pub(crate) fn draw(
             HTMINBUTTON => CaptionButton::Minimize,
             _ => continue,
         };
-        let x = width - BUTTON_WIDTH * (i + 1) as f32;
+        let x = caption_slot_left(width, i);
         let enabled = code != HTCLOSE || attrs.closable;
         let hovered = enabled && shell.hover.get() == code;
         let mut request = CaptionRequest {
@@ -2901,6 +2921,8 @@ pub(crate) fn appearance_changed(surface: &Surface) {
 
 #[cfg(test)]
 mod tests {
+    mod caption_hit_slots;
+
     use nsh_core::{
         AttributedText, Bounds, NodeId, Points, TextLayout, ViewKind, platform::Environment,
     };
