@@ -6,7 +6,7 @@ use nsh_base::rich_editor::{
     formats::DocFormat,
     model::{Fragment, Node, ResolvedPos, Schema},
     state::Transaction,
-    transform::{ReplaceAroundStep, ReplaceStep},
+    transform::{ReplaceAroundStep, ReplaceStep, Step},
 };
 use std::ops::Range;
 
@@ -685,6 +685,121 @@ fn indent_candidates(
     candidates.extend([edits, adapted]);
 }
 
+fn hoist_branching_list(
+    projection: &Projection,
+    next: &Node,
+    tr: &Transaction,
+) -> Option<Vec<Edit>> {
+    let [remove, insert] = tr.steps.as_slice() else {
+        return None;
+    };
+    let remove = remove.as_any().downcast_ref::<ReplaceStep>()?;
+    let insert = insert.as_any().downcast_ref::<ReplaceStep>()?;
+    if remove.structure
+        || insert.structure
+        || remove.slice.content.size() != 0
+        || remove.slice.open_start != 0
+        || remove.slice.open_end != 0
+        || insert.slice.open_start != 0
+        || insert.slice.open_end != 0
+        || insert.from != insert.to
+        || !tr.selection_set()
+        || tr.docs.first() != Some(&projection.doc)
+    {
+        return None;
+    }
+    // NSH explicitly keeps the caret before the moved wrapper. Resolve it
+    // against the source tree to identify the exact top-level host item.
+    let selection = tr.selection();
+    let caret = projection.doc.resolve(selection.from()).ok()?;
+    if !selection.empty()
+        || caret.depth != 3
+        || !list_name(caret.node(1))
+        || caret.parent().ty().name() != "paragraph"
+        || caret.pos != caret.end(3)
+        || caret.index(2) != 0
+    {
+        return None;
+    }
+    let host = caret.node(2);
+    if host.child_count() != 2 {
+        // Following host content would require moving source across it.
+        return None;
+    }
+    let nested = host.child(1);
+    if nested.ty() != caret.node(1).ty()
+        || !nested.content().iter().any(|item| item.child_count() > 1)
+        || remove.from != caret.after(3)
+        || remove.to != remove.from + nested.node_size()
+        || insert.from != remove.get_map().map(caret.after(2), 1)
+        || &insert.slice.content != nested.content()
+    {
+        return None;
+    }
+
+    // The AST bounds each item and preserves its authored marker and the
+    // line endings of its descendant blocks. Change only the nesting indent.
+    let block = projection.blocks.get(caret.index(0))?;
+    let items = item_sources(block, &projection.source, LaterParagraphs::MapMovableItems)?;
+    let host_start = caret.before(2) - caret.before(1);
+    let index = items
+        .iter()
+        .position(|item| item.parent.is_none() && item.rich.start == host_start)?;
+    let amount = content_column(&projection.source, &items[index]) - items[index].indent;
+    let mut edits = Vec::new();
+    for item in items.iter().filter(|item| item.parent == Some(index)) {
+        if !item.movable {
+            return None;
+        }
+        edits.extend(indentation(item, &projection.source, amount, false)?);
+    }
+    verified(projection, next, edits)
+}
+
+fn join_adjacent_items(
+    projection: &Projection,
+    next: &Node,
+    items: &[ItemSource],
+    base: usize,
+    step: &ReplaceStep,
+) -> Option<Vec<Edit>> {
+    if !step.structure
+        || step.slice.content.size() != 0
+        || step.slice.open_start != 0
+        || step.slice.open_end != 0
+    {
+        return None;
+    }
+    let right = items.iter().find(|item| {
+        item.parent.is_none()
+            && item.movable
+            && !item.paragraph.is_empty()
+            && base + item.paragraph.start == step.to
+    })?;
+    let left = items.get(right.previous?)?;
+    if left.paragraph.is_empty()
+        || left.rich.end != right.rich.start
+        || left.paragraph.end + 2 != left.rich.end
+        || base + left.paragraph.end != step.from
+    {
+        return None;
+    }
+    // The empty structural step joins the two paragraphs and their items.
+    // Keep the right text and descendants verbatim; only consume the gap and
+    // now-redundant right list prefix, after the left author's closing marks.
+    let gap = projection
+        .source
+        .get(left.paragraph_source_end..right.prefix.start)?;
+    if !gap.contains('\n') || !gap.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')) {
+        return None;
+    }
+    verified(
+        projection,
+        next,
+        vec![(left.paragraph_source_end..right.body.start, String::new())],
+    )
+}
+
 pub(super) fn transaction_edits(
     projection: &Projection,
     next: &Node,
@@ -695,6 +810,11 @@ pub(super) fn transaction_edits(
     }
     let steps: Vec<_> = applied.iter().flat_map(|tr| tr.steps.iter()).collect();
     let [step] = steps.as_slice() else {
+        if let [tr] = applied
+            && let Some(edits) = hoist_branching_list(projection, next, tr)
+        {
+            return Ok(Some(edits));
+        }
         let structural = steps.iter().any(|step| {
             step.as_any().is::<ReplaceAroundStep>()
                 || step
@@ -763,6 +883,11 @@ pub(super) fn transaction_edits(
             base = end;
             continue;
         };
+        if let Some(step) = replace
+            && let Some(edits) = join_adjacent_items(projection, next, &items, base, step)
+        {
+            return Ok(Some(edits));
+        }
         for item in &items {
             // A structural step, not a text search, identifies the source item.
             let matches = around.is_some_and(|s| {
@@ -930,6 +1055,21 @@ mod tests {
     fn mounted_list_hard_break_replaces_only_a_plain_selection_in_its_item() {
         let cases: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("list_items/selected_break_cases.json")).unwrap();
+        for case in &cases {
+            if case["originalDisk"].is_string() {
+                crate::quiet_input_tests::run_case(case, "mixed");
+            } else {
+                for eol in ["\n", "\r\n"] {
+                    crate::quiet_input_tests::run_case(case, eol);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_delete_hoists_then_joins_without_rewriting_list_source() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/hoist_delete_cases.json")).unwrap();
         for case in &cases {
             if case["originalDisk"].is_string() {
                 crate::quiet_input_tests::run_case(case, "mixed");
