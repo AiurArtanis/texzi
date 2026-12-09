@@ -84,8 +84,14 @@ impl RecoveryTarget {
 
 impl Controller {
     pub(super) fn new() -> Rc<Self> {
+        #[cfg(test)]
+        let distribution = download_notice_tests::MOUNT_DISTRIBUTION
+            .take()
+            .unwrap_or_else(Distribution::running);
+        #[cfg(not(test))]
+        let distribution = Distribution::running();
         Rc::new(Self {
-            distribution: Distribution::running(),
+            distribution,
             state: signal(State::Idle),
             request: Cell::new(0),
             cancel_download: RefCell::new(None),
@@ -1090,6 +1096,7 @@ mod download_notice_tests {
 
     thread_local! {
         static MOUNTED: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+        pub(super) static MOUNT_DISTRIBUTION: Cell<Option<Distribution>> = const { Cell::new(None) };
     }
 
     #[component]
@@ -1115,6 +1122,13 @@ mod download_notice_tests {
     }
 
     fn with_workbench(run: impl FnOnce(&mut Core<ApproxTextEngine>, Rc<Shell>, Rc<Controller>)) {
+        with_distribution(Distribution::Installed, run);
+    }
+
+    fn with_distribution(
+        distribution: Distribution,
+        run: impl FnOnce(&mut Core<ApproxTextEngine>, Rc<Shell>, Rc<Controller>),
+    ) {
         let size = Size::new(px(960.0), px(640.0));
         let mut core = Core::new(ApproxTextEngine, size);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1127,15 +1141,12 @@ mod download_notice_tests {
             window: size,
             ..Default::default()
         });
+        MOUNT_DISTRIBUTION.set(Some(distribution));
         core.mount_root(&Root::new::<UpdateNoticeWorkbench>(|| ()));
         settle_layout(&mut core, |_| {});
         let shell = MOUNTED.with(|mounted| mounted.take().unwrap());
-        let controller = inspect(&mut core, || {
-            Rc::new(Controller {
-                distribution: Distribution::Installed,
-                ..Rc::into_inner(Controller::new()).unwrap()
-            })
-        });
+        let controller = shell.updates.clone();
+        assert_eq!(controller.distribution, distribution);
         run(&mut core, shell, controller);
     }
 
@@ -1170,6 +1181,204 @@ mod download_notice_tests {
         nodes
             .iter()
             .find_map(|(&id, label)| (label.as_ref() == name).then_some(id))
+    }
+
+    #[derive(Default)]
+    struct SettingsControls {
+        buttons: HashMap<NodeId, Arc<str>>,
+        text: HashMap<NodeId, String>,
+    }
+
+    impl SettingsControls {
+        fn read(&mut self, core: &mut Core<ApproxTextEngine>) {
+            settle_layout(core, |item| match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(label) = props.accessibility.label {
+                        self.buttons.insert(id, label);
+                    } else {
+                        self.buttons.remove(&id);
+                    }
+                }
+                MountItem::Text { id, text, .. } => {
+                    self.text.insert(id, text.text.to_string());
+                }
+                MountItem::Delete { id } => {
+                    self.buttons.remove(&id);
+                    self.text.remove(&id);
+                }
+                _ => {}
+            });
+        }
+
+        fn button(&self, name: &str) -> Option<NodeId> {
+            button(&self.buttons, name)
+        }
+
+        fn has_text(&self, expected: &str) -> bool {
+            self.text.values().any(|line| line == expected)
+        }
+    }
+
+    fn open_update_settings(shell: &Rc<Shell>) {
+        shell.settings_view.open_updates();
+        shell.open_settings(true);
+    }
+
+    fn settings_offer() -> Offer {
+        Offer {
+            version: semver::Version::new(0, 6, 9),
+            notes: "Offline fixture release notes".into(),
+            source: "offline-fixture/texzi-123abc-win-x64.msix".into(),
+            bytes: 4 * 1_048_576,
+            sha256: [0x3a; 32],
+        }
+    }
+
+    #[test]
+    fn mounted_cancelled_download_restores_the_same_offer_after_late_replies() {
+        with_workbench(|core, shell, controller| {
+            let offer = settings_offer();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let ticket = inspect(core, {
+                let (shell, controller, offer, cancel) = (
+                    shell.clone(),
+                    controller.clone(),
+                    offer.clone(),
+                    cancel.clone(),
+                );
+                move || {
+                    open_update_settings(&shell);
+                    let ticket = controller.begin_request(&shell);
+                    controller.cancel_download.replace(Some(cancel));
+                    controller.state.set(State::Downloading {
+                        offer,
+                        received: Arc::new(Progress {
+                            bytes: AtomicU64::new(1_572_864),
+                        }),
+                    });
+                    ticket
+                }
+            });
+            let mut controls = SettingsControls::default();
+            controls.read(core);
+            assert!(
+                controls.has_text("安装版")
+                    || controls
+                        .text
+                        .values()
+                        .any(|line| line.ends_with(" · 安装版"))
+            );
+            assert!(controls.has_text("正在下载 v0.6.9"));
+            assert!(controls.has_text("已下载 1.5 / 4.0 MiB · 0 KiB/s"));
+            let cancel_button = controls
+                .button("取消")
+                .expect("settings download cancel button");
+            assert!(core.component_event(cancel_button, EventKind::Press, &EventPayload::None));
+
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory = std::env::temp_dir().join(format!(
+                "texzi-cancelled-download-{}-{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            let mut late = update_msix::Staged::fixture(directory.clone());
+            late.offer = offer.clone();
+            std::fs::write(late.path(), b"offline delayed payload").unwrap();
+            let (cancelled, after) = inspect(core, move || {
+                assert_eq!(controller.request.get(), ticket + 1);
+                assert!(controller.cancel_download.borrow().is_none());
+                let cancelled = controller.state.get_untracked();
+                controller.finish_download(Some(&shell), ticket, Ok(late));
+                assert!(
+                    !directory.exists(),
+                    "stale success retained its staging directory"
+                );
+                controller.finish_download(
+                    Some(&shell),
+                    ticket,
+                    Err(update_msix::DownloadError::Verification(
+                        update_msix::VerifyError::Checksum,
+                    )),
+                );
+                (cancelled, controller.state.get_untracked())
+            });
+            assert!(cancel.load(Ordering::Acquire));
+            assert_eq!(
+                after, cancelled,
+                "late result changed the cancelled request"
+            );
+            controls.read(core);
+            assert!(controls.button(TITLE).is_none());
+            assert!(controls.button("重启更新…").is_none());
+            assert_eq!(
+                cancelled,
+                State::Available(offer),
+                "cancelled download lost its original offer"
+            );
+            assert!(controls.has_text("发现新版本 v0.6.9"));
+            assert!(controls.has_text("4.0 MiB · SHA-256 3a3a3a3a3a3a3a3a…"));
+            assert!(controls.has_text("Offline fixture release notes"));
+            assert!(controls.button("立即下载更新").is_some());
+            assert!(controls.button("前往下载压缩包").is_none());
+            assert!(controls.button("取消").is_none());
+        });
+    }
+
+    #[test]
+    fn mounted_cancelled_check_returns_to_idle() {
+        with_workbench(|core, shell, controller| {
+            let ticket = inspect(core, {
+                let (shell, controller) = (shell.clone(), controller.clone());
+                move || {
+                    open_update_settings(&shell);
+                    let ticket = controller.begin_request(&shell);
+                    controller.state.set(State::Checking);
+                    ticket
+                }
+            });
+            let mut controls = SettingsControls::default();
+            controls.read(core);
+            assert!(controls.has_text("正在检查更新…"));
+            let cancel = controls
+                .button("取消")
+                .expect("settings check cancel button");
+            assert!(core.component_event(cancel, EventKind::Press, &EventPayload::None));
+            inspect(core, move || {
+                assert_eq!(controller.state.get_untracked(), State::Idle);
+                assert_eq!(controller.request.get(), ticket + 1);
+                assert!(controller.cancel_download.borrow().is_none());
+            });
+            controls.read(core);
+            assert!(controls.button("检查更新").is_some());
+            assert!(controls.button("立即下载更新").is_none());
+            assert!(controls.button("取消").is_none());
+        });
+    }
+
+    #[test]
+    fn mounted_portable_offer_has_only_the_manual_download() {
+        with_distribution(Distribution::Portable, |core, shell, controller| {
+            inspect(core, move || {
+                open_update_settings(&shell);
+                let mut offer = settings_offer();
+                offer.source = "offline-fixture/texzi-123abc-win-x64.zip".into();
+                controller.state.set(State::Available(offer.clone()));
+                let request = controller.request.get();
+                controller.download(&shell, offer.clone());
+                assert_eq!(controller.state.get_untracked(), State::Available(offer));
+                assert_eq!(controller.request.get(), request);
+                assert!(controller.cancel_download.borrow().is_none());
+            });
+            let mut controls = SettingsControls::default();
+            controls.read(core);
+            assert!(controls.button("前往下载压缩包").is_some());
+            assert!(controls.button("立即下载更新").is_none());
+            assert!(controls.button("取消").is_none());
+            assert!(controls.has_text("发现新版本 v0.6.9"));
+        });
     }
 
     #[test]
