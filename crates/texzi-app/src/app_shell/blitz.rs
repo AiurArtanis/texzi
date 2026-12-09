@@ -1178,7 +1178,6 @@ mod tests {
                     ..Default::default()
                 });
                 core.mount_root(&Root::of::<WritebackHost>());
-                let blitz = BLITZ.with(|state| state.take().unwrap());
                 let launcher = core
                     .commit()
                     .expect("host mounts")
@@ -1186,6 +1185,7 @@ mod tests {
                     .iter()
                     .find_map(|item| label(item, "打开回写夹具"))
                     .unwrap();
+                let blitz = BLITZ.with(|state| state.take().expect("host was committed"));
                 assert!(core.component_event(launcher, EventKind::Press, &EventPayload::None));
                 let mut mounted = Self {
                     core,
