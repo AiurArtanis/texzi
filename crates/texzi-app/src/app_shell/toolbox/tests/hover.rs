@@ -19,7 +19,11 @@ thread_local! {
 fn ToolboxHoverWorkbench() -> impl IntoElement {
     let shell = Shell::new();
     let doc = shell.add_with_mode(
-        NativeView::fixture("Ordinary prose.\n\n| Header |\n| --- |\n| Body |\n"),
+        NativeView::fixture(concat!(
+            "Ordinary prose.\n\n| Header |\n| --- |\n| Body |\n\n",
+            "Second table.\n\n| A | B | C |\n| --- | --- | --- |\n",
+            "| A1 | B1 | C1 |\n| A2 | B2 | C2 |\n",
+        )),
         Some(r"C:\texzi-test\tooltip.md".into()),
         Some(true),
     );
@@ -263,4 +267,58 @@ fn mounted_toolbox_tile_hover_covers_enabled_and_disabled_button_edges() {
         workbench.hover(None);
     }
     assert!(missing.is_empty(), "missing tooltip at: {missing:?}");
+}
+
+#[test]
+fn mounted_table_insert_tiles_explain_composition_and_restore_the_same_buttons() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut w = HoverWorkbench::new(clock, runtime.handle().clone());
+    let doc = w.fixture.doc.clone();
+    set_cell(&mut w.core, &doc, 3, 1, 1);
+    w.settle();
+    w.labels.one("表格操作 [R2 · C2]");
+    let original = bytes(&doc);
+    let selection = rich_selection(&mut w.core, &doc);
+    let buttons = ["后插一行", "后插一列"].map(|name| (name, w.labels.one(name)));
+    let mut observed = Vec::new();
+    let mut expected = Vec::new();
+
+    for composing in [false, true, false] {
+        let active = doc.clone();
+        run(&mut w.core, move || {
+            active.gate.selection_view().set_composing(composing)
+        });
+        w.settle();
+        for (name, button) in buttons {
+            assert_eq!(w.labels.one(name), button);
+            let state = w.labels.button_state(button);
+            // This accessibility hint supplies the Windows button's UIA HelpText.
+            let disabled = state.disabled;
+            let help_text = state.hint.clone();
+            let geometry = w.core.measure(button).unwrap();
+            let at = point(geometry.page.x + px(16.0), geometry.page.y + px(16.0));
+            w.advance(350);
+            w.hover(Some(at));
+            w.advance(500);
+            observed.push((name, disabled, help_text, w.tooltip_text()));
+            w.hover(None);
+            assert!(w.tooltip_text().is_empty());
+
+            let why = composing.then(|| "请先完成或取消中文组合".to_owned());
+            let tooltip: Vec<_> = std::iter::once(name.to_owned())
+                .chain(why.clone())
+                .collect();
+            expected.push((name, composing, why, tooltip));
+        }
+        assert_eq!(bytes(&doc), original);
+        assert_eq!(history(&doc), (0, 0));
+        assert!(!doc.source.is_dirty().unwrap());
+        assert_eq!(rich_selection(&mut w.core, &doc), selection);
+    }
+    assert_eq!(observed, expected);
 }
