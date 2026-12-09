@@ -634,16 +634,17 @@ mod tests {
 
     #[test]
     fn spotlight_mounts_both_fallback_regions_and_keeps_system_highlight() {
-        use nsh_core::{effects::Filter, geometry::Points, style::ViewStyle};
+        use nsh_core::{Color, Filter, Points, ViewStyle};
         use std::collections::HashMap;
 
         let size = Size::new(px(960.0), px(640.0));
         let mut core = Core::new(nsh_platform_windows::DWriteTextEngine::default(), size);
-        core.set_environment(nsh_core::element::Environment {
+        let environment = nsh_core::element::Environment {
             os: nsh_core::platform::Os::Windows,
             window: size,
             ..Default::default()
-        });
+        };
+        core.set_environment(environment);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -653,12 +654,24 @@ mod tests {
 
         let mut bands = HashMap::new();
         let mut parents = HashMap::new();
+        let mut stacks = HashMap::<NodeId, Vec<NodeId>>::new();
         let mut styles = HashMap::<NodeId, Box<ViewStyle>>::new();
+        let mut painted_ink = HashMap::<NodeId, Color>::new();
         let mut pointer = HashMap::new();
         let mut settle = |core: &mut Core<_>| {
             settle_layout(core, |item| match item {
-                MountItem::Insert { child, parent, .. } => {
+                MountItem::Insert {
+                    child,
+                    parent,
+                    before,
+                } => {
                     parents.insert(child, parent);
+                    let stack = stacks.entry(parent).or_default();
+                    stack.retain(|&sibling| sibling != child);
+                    let position = before
+                        .and_then(|target| stack.iter().position(|&sibling| sibling == target))
+                        .unwrap_or(stack.len());
+                    stack.insert(position, child);
                 }
                 MountItem::ViewProps { id, props } => {
                     if props.test_id.as_deref() == Some("texzi.writing.spotlight-active-paragraph")
@@ -670,14 +683,32 @@ mod tests {
                 MountItem::ViewStyle { id, style } => {
                     styles.insert(id, style);
                 }
+                MountItem::Text { id, text, .. } => {
+                    if text.text == "First paragraph." {
+                        painted_ink.insert(id, text.spans[0].style.color);
+                    } else {
+                        painted_ink.remove(&id);
+                    }
+                }
                 MountItem::Delete { id } => {
                     bands.remove(&id);
-                    parents.remove(&id);
+                    if let Some(parent) = parents.remove(&id) {
+                        stacks
+                            .get_mut(&parent)
+                            .unwrap()
+                            .retain(|&child| child != id);
+                    }
                     styles.remove(&id);
+                    painted_ink.remove(&id);
                     pointer.remove(&id);
                 }
                 MountItem::Remove { id } => {
-                    parents.remove(&id);
+                    if let Some(parent) = parents.remove(&id) {
+                        stacks
+                            .get_mut(&parent)
+                            .unwrap()
+                            .retain(|&child| child != id);
+                    }
                 }
                 _ => {}
             });
@@ -690,6 +721,24 @@ mod tests {
                 "only one active group draws Spotlight"
             );
             let column = parents[&id];
+            let veil_layer = parents[&column];
+            let pane = parents[&veil_layer];
+            let stack = &stacks[&pane];
+            let (text_branch, ink) = painted_ink
+                .iter()
+                .find_map(|(&id, &ink)| {
+                    let mut branch = id;
+                    while let Some(&parent) = parents.get(&branch) {
+                        if parent == pane {
+                            return Some((branch, ink));
+                        }
+                        branch = parent;
+                    }
+                    None
+                })
+                .expect("first paragraph is painted in the active pane");
+            let stack_position = |id| stack.iter().position(|&child| child == id).unwrap();
+            let beneath_text = stack_position(veil_layer) < stack_position(text_branch);
             let marker = parents.iter().find(|(_, parent)| **parent == id).unwrap().0;
             let marker_color = styles[marker].background_color;
             let mut regions: Vec<_> = parents
@@ -710,7 +759,7 @@ mod tests {
                 })
                 .collect();
             regions.sort_by(|(a, ..), (b, ..)| a.page.y.0.total_cmp(&b.page.y.0));
-            (band, marker_color, regions)
+            (band, marker_color, regions, beneath_text, ink)
         };
         let _ = settle(&mut core);
         let (_, _, right) = SPOTLIGHT.with(|slot| slot.take().unwrap());
@@ -724,29 +773,66 @@ mod tests {
         const SYSTEM: [u32; 4] = [0x172c41, 0xffecc1, 0x78e5ae, 0x102318];
         let visual = Rc::new(visual);
         let mut samples = Vec::new();
-        for (label, transparency, mica, contrast) in [
-            ("ordinary", Some(true), true, None),
-            ("no Mica", None, false, None),
-            ("reduced", Some(false), false, None),
-            ("system contrast", Some(true), false, Some(SYSTEM)),
-            ("contrast and reduced", Some(false), false, Some(SYSTEM)),
-            ("restored", Some(true), true, None),
+        for (label, transparency, mica, contrast, dark) in [
+            ("ordinary", Some(true), true, None, false),
+            ("no Mica", None, false, None, false),
+            ("reduced light", Some(false), false, None, false),
+            ("reduced dark", Some(false), false, None, true),
+            ("system contrast", Some(true), false, Some(SYSTEM), false),
+            (
+                "contrast and reduced",
+                Some(false),
+                false,
+                Some(SYSTEM),
+                true,
+            ),
+            ("restored", Some(true), true, None, false),
         ] {
+            core.set_environment(nsh_core::element::Environment {
+                dark,
+                ..environment
+            });
             inspect(&mut core, {
                 let visual = visual.clone();
                 move || visual(transparency, mica, contrast)
             });
-            let (band, marker, regions) = settle(&mut core);
-            eprintln!("{label}: band={band:?}, marker={marker:?}, regions={regions:?}");
-            samples.push((label, transparency, contrast, band, marker, regions));
+            let (band, marker, regions, beneath_text, ink) = settle(&mut core);
+            let (paper, tint, selection, selected_ink) = inspect(&mut core, || {
+                (
+                    current_color("paper"),
+                    current_color("paper-subtle"),
+                    current_color("selected-bg"),
+                    current_color("selected-text"),
+                )
+            });
+            let paper_mix = paper.to_rgb().blend(tint.opacity(0.72).to_rgb());
+            eprintln!(
+                "{label}: band={band:?}, marker={marker:?}, regions={regions:?}, beneath_text={beneath_text}, ink={ink:?}"
+            );
+            if contrast.is_some() {
+                assert_eq!(marker, Color::from(nsh_core::color::rgb(SYSTEM[2])));
+                assert_eq!(ink, Color::from(nsh_core::color::rgb(SYSTEM[1])));
+                assert_eq!(Color::from(selection), marker);
+                assert_eq!(
+                    Color::from(selected_ink),
+                    Color::from(nsh_core::color::rgb(SYSTEM[3]))
+                );
+                assert!(selected_ink.contrast_ratio(selection) >= 4.5);
+            }
+            samples.push((
+                label,
+                transparency,
+                contrast,
+                band,
+                regions,
+                beneath_text,
+                ink,
+                paper_mix,
+            ));
         }
 
-        for (_, _, contrast, _, marker, _) in &samples {
-            if contrast.is_some() {
-                assert_eq!(*marker, nsh_core::color::rgb(SYSTEM[2]));
-            }
-        }
-        for (label, transparency, contrast, band, _, regions) in samples {
+        for (label, transparency, contrast, band, regions, beneath_text, ink, paper_mix) in samples
+        {
             assert!(band.page.x.0 >= 480.0, "{label}: only the active group");
             assert_eq!(regions.len(), 2, "{label}: both non-active regions");
             let [(above, _, _), (below, _, _)] = regions.as_slice() else {
@@ -754,14 +840,31 @@ mod tests {
             };
             assert_eq!(above.page.y + above.frame.size.height, band.page.y);
             assert_eq!(below.page.y, band.page.y + band.frame.size.height);
-            for (region, filters, _) in &regions {
+            for (region, filters, fill) in &regions {
                 assert_eq!(
                     (region.page.x, region.frame.size.width),
                     (band.page.x, band.frame.size.width)
                 );
                 if transparency == Some(false) || contrast.is_some() {
                     assert!(filters.is_empty(), "{label}: fallback is unfiltered");
+                    assert!(
+                        beneath_text,
+                        "{label}: fill must be beneath real editor text"
+                    );
+                    let expected = if contrast.is_some() {
+                        nsh_core::color::rgb(SYSTEM[0])
+                    } else {
+                        paper_mix
+                    };
+                    assert_eq!(*fill, Color::from(expected), "{label}: painted background");
+                    let ratio = Hsla::from(ink).contrast_ratio(Hsla::from(*fill));
+                    eprintln!("{label}: mounted ink/background contrast {ratio:.3}:1");
+                    assert!(ratio >= 4.5, "{label}: text must remain readable");
                 } else {
+                    assert!(
+                        !beneath_text,
+                        "{label}: blur samples the editor above its paper"
+                    );
                     assert_eq!(
                         filters.as_slice(),
                         &[Filter::Blur(px(1.05)), Filter::Saturate(1.06)],
