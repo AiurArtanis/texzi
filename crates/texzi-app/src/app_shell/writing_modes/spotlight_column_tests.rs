@@ -135,8 +135,8 @@ fn rich_spotlight_keeps_the_active_paragraph_after_ctrl_a() {
     assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
 
     let mut measure = |core: &mut Core<ApproxTextEngine>, stage: &str| {
-        let pane_start = right_start(core);
         let (bands, veils, paragraphs, _) = settle(core);
+        let pane_start = right_start(core);
         let [band] = bands.as_slice() else {
             panic!("{stage}: only the active pane must draw a Spotlight band, got {bands:?}");
         };
