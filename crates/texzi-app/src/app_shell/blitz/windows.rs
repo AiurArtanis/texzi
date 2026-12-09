@@ -61,6 +61,13 @@ pub(super) enum InsertError {
     Unconfirmed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TargetFocus {
+    Waiting,
+    Ready,
+    Changed,
+}
+
 impl Target {
     pub(super) fn capture(window: usize, display: Option<DisplayId>) -> Option<Self> {
         let window = window as HWND;
@@ -107,29 +114,13 @@ impl Target {
     }
 
     pub(super) fn insert(&self, origin: usize, text: &str) -> Result<(), InsertError> {
-        let window = self.window as HWND;
         let edit = self.edit as HWND;
         let not_sent = InsertError::NotDelivered;
-        let origin = origin as HWND;
-        if foreground() != origin
-            || !is_blitz(origin)
-            || !process_alive(&self.process)
-            || integrity_of(&self.process) != Some(self.integrity)
-        {
-            return Err(not_sent);
-        }
-        verify_window(window, edit, self.thread, self.pid).ok_or(not_sent)?;
-        let focus = gui_thread(self.thread).ok_or(not_sent)?;
-        if focus.hwndFocus != edit || !usable_focus(&focus) {
+        if !is_blitz(origin as HWND) || !self.has_focus() {
             return Err(not_sent);
         }
         let payload = replacement(text, self.facts).ok_or(not_sent)?;
-        if verify_window(window, edit, self.thread, self.pid).is_none()
-            || edit_facts(edit) != Some(self.facts)
-            || gui_thread(self.thread)
-                .is_none_or(|now| now.hwndFocus != edit || !usable_focus(&now))
-            || foreground() != origin
-        {
+        if edit_facts(edit) != Some(self.facts) || !self.has_focus() {
             return Err(not_sent);
         }
 
@@ -150,34 +141,58 @@ impl Target {
 
     pub(super) fn request_focus(&self, origin: usize) -> bool {
         let origin = origin as HWND;
-        let window = self.window as HWND;
-        let edit = self.edit as HWND;
-        if !process_alive(&self.process)
-            || verify_window(window, edit, self.thread, self.pid).is_none()
-            || gui_thread(self.thread).is_none_or(|focus| focus.hwndFocus != edit)
-        {
+        if !self.verify_identity() || !is_blitz(origin) || foreground() != origin {
             return false;
         }
-        match foreground() {
-            active if active == window => self.has_focus(),
-            active if active == origin && is_blitz(origin) => {
-                // A user-authorized action while our own window is foreground.
-                // Windows may still refuse; never attach queues or force focus.
-                unsafe { SetForegroundWindow(window) != 0 }
-            }
-            _ => false,
-        }
+        // This user-initiated request is made only while this draft is in front.
+        unsafe { SetForegroundWindow(self.window as HWND) != 0 }
     }
 
     pub(super) fn has_focus(&self) -> bool {
+        self.focus_state(None) == TargetFocus::Ready
+    }
+
+    pub(super) fn focus_state(&self, origin: Option<usize>) -> TargetFocus {
+        if !self.verify_identity() {
+            return TargetFocus::Changed;
+        }
         let window = self.window as HWND;
         let edit = self.edit as HWND;
-        foreground() == window
-            && process_alive(&self.process)
-            && verify_window(window, edit, self.thread, self.pid).is_some()
-            && gui_thread(self.thread).is_some_and(|focus| {
-                focus.hwndActive == window && focus.hwndFocus == edit && usable_focus(&focus)
-            })
+        let active = foreground();
+        if active != window {
+            return if origin == Some(active as usize) && is_blitz(active) {
+                TargetFocus::Waiting
+            } else {
+                TargetFocus::Changed
+            };
+        }
+        let Some(focus) = gui_thread(self.thread) else {
+            return TargetFocus::Changed;
+        };
+        if foreground() != window
+            || focus.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0
+            || (!focus.hwndFocus.is_null() && focus.hwndFocus != edit)
+            || (!focus.hwndCaret.is_null() && focus.hwndCaret != edit)
+        {
+            return TargetFocus::Changed;
+        }
+        if focus.hwndActive == window && focus.hwndFocus == edit && focus.hwndCaret == edit {
+            TargetFocus::Ready
+        } else {
+            TargetFocus::Waiting
+        }
+    }
+
+    fn verify_identity(&self) -> bool {
+        process_alive(&self.process)
+            && integrity_of(&self.process) == Some(self.integrity)
+            && verify_window(
+                self.window as HWND,
+                self.edit as HWND,
+                self.thread,
+                self.pid,
+            )
+            .is_some()
     }
 }
 

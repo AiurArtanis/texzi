@@ -101,6 +101,8 @@ pub(super) struct Blitz {
     editor_generation: Signal<u64>,
     registration: Signal<Option<bool>>,
     opened_once: Cell<bool>,
+    #[cfg(windows)]
+    external_activation_attempted: Cell<bool>,
     host: WindowRef,
     window: RefCell<Option<WindowRef>>,
 }
@@ -125,6 +127,8 @@ impl Blitz {
             editor_generation: signal(0),
             registration: signal(None),
             opened_once: Cell::new(false),
+            #[cfg(windows)]
+            external_activation_attempted: Cell::new(false),
             host: current_window(),
             window: RefCell::default(),
         })
@@ -215,6 +219,8 @@ impl Blitz {
         if !self.opened_once.replace(true) {
             self.gate.to_rich();
         }
+        #[cfg(windows)]
+        self.external_activation_attempted.set(false);
         let internal = !invocation.external();
         let saved_display = Storage::get_item(LAST_DISPLAY_KEY)
             .and_then(|raw| raw.parse().ok())
@@ -438,14 +444,27 @@ impl Blitz {
             #[cfg(test)]
             if let Invocation::WritebackProbe(probe) = invocation {
                 self.sending.set(true);
-                probe.insertions.borrow_mut().push(text);
                 let blitz = self.clone();
                 spawn(async move {
-                    timer(Duration::from_millis(1)).await;
-                    if probe.delivery.is_ok() {
-                        probe.restore_focus();
-                    }
-                    blitz.finish_writeback(probe.delivery);
+                    let request = probe.clone();
+                    let observed = probe.clone();
+                    let result = send_when_target_is_ready(
+                        async move {
+                            timer(Duration::from_millis(1)).await;
+                            request.restore_focus()
+                        },
+                        move || match observed.focus.get() {
+                            tests::ProbeFocus::Waiting => windows::TargetFocus::Waiting,
+                            tests::ProbeFocus::Ready => windows::TargetFocus::Ready,
+                            tests::ProbeFocus::Changed => windows::TargetFocus::Changed,
+                        },
+                        move || async move {
+                            probe.insertions.borrow_mut().push(text);
+                            probe.delivery
+                        },
+                    )
+                    .await;
+                    blitz.finish_writeback(result);
                 });
                 return;
             }
@@ -462,13 +481,22 @@ impl Blitz {
             self.sending.set(true);
             let blitz = self.clone();
             spawn(async move {
-                let destination = target.clone();
-                let result = blocking(move || destination.insert(origin, &text))
-                    .await
-                    .unwrap_or(Err(windows::InsertError::Unconfirmed));
-                if result.is_ok() {
-                    restore_target_focus(&target, origin).await;
-                }
+                let activate = target.clone();
+                let observed = target.clone();
+                let result = send_when_target_is_ready(
+                    async move {
+                        run_on_main_thread(move || activate.request_focus(origin))
+                            .await
+                            .unwrap_or(false)
+                    },
+                    move || observed.focus_state(Some(origin)),
+                    move || async move {
+                        blocking(move || target.insert(origin, &text))
+                            .await
+                            .unwrap_or(Err(windows::InsertError::Unconfirmed))
+                    },
+                )
+                .await;
                 blitz.finish_writeback(result);
             });
         }
@@ -521,6 +549,27 @@ impl Blitz {
     fn view(self: Rc<Self>) -> impl IntoElement {
         self.bind_shortcuts();
         let window = current_window();
+        #[cfg(windows)]
+        if matches!(
+            self.invocation.get_untracked(),
+            Some(Invocation::External(_))
+        ) {
+            let blitz = self.clone();
+            let draft = window.clone();
+            effect(move || {
+                if blitz.external_activation_attempted.get()
+                    || !draft.state().is_some_and(|state| state.visible)
+                {
+                    return;
+                }
+                blitz.external_activation_attempted.set(true);
+                if let Some(Invocation::External(target)) = blitz.invocation.get_untracked()
+                    && target.has_focus()
+                {
+                    draft.focus();
+                }
+            });
+        }
         let display = computed(move || window.state().and_then(|state| state.display));
         effect(move || {
             if let Some(display) = display.get() {
@@ -758,20 +807,25 @@ fn custom_shortcut(keystroke: &str) -> bool {
 }
 
 #[cfg(windows)]
-async fn restore_target_focus(target: &windows::Target, origin: usize) {
-    let activate = target.clone();
-    if !run_on_main_thread(move || activate.request_focus(origin))
-        .await
-        .unwrap_or(false)
-    {
-        return;
+async fn send_when_target_is_ready<F>(
+    request: impl std::future::Future<Output = bool>,
+    focus: impl Fn() -> windows::TargetFocus,
+    insert: impl FnOnce() -> F,
+) -> Result<(), windows::InsertError>
+where
+    F: std::future::Future<Output = Result<(), windows::InsertError>>,
+{
+    if !request.await {
+        return Err(windows::InsertError::NotDelivered);
     }
     for _ in 0..FOCUS_SETTLE_STEPS {
-        if target.has_focus() {
-            return;
+        match focus() {
+            windows::TargetFocus::Ready => return insert().await,
+            windows::TargetFocus::Changed => return Err(windows::InsertError::NotDelivered),
+            windows::TargetFocus::Waiting => timer(FOCUS_SETTLE_INTERVAL).await,
         }
-        timer(FOCUS_SETTLE_INTERVAL).await;
     }
+    Err(windows::InsertError::NotDelivered)
 }
 
 fn action_button(
@@ -1370,7 +1424,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    pub(super) use writeback::WritebackProbe;
+    pub(super) use writeback::{ProbeFocus, WritebackProbe};
 
     #[test]
     fn closing_blitz_keeps_the_isolated_source_and_clear_undo_restores_it() {
