@@ -1219,9 +1219,35 @@ mod download_notice_tests {
         }
     }
 
-    fn open_update_settings(shell: &Rc<Shell>) {
-        shell.settings_view.open_updates();
-        shell.open_settings(true);
+    fn open_update_settings(
+        core: &mut Core<ApproxTextEngine>,
+        shell: &Rc<Shell>,
+        controls: &mut SettingsControls,
+    ) {
+        inspect(core, {
+            let shell = shell.clone();
+            move || shell.open_settings(true)
+        });
+        controls.read(core);
+        let search = inspect(core, {
+            let shell = shell.clone();
+            move || {
+                shell
+                    .settings_view
+                    .search
+                    .node()
+                    .expect("settings search input")
+            }
+        });
+        assert!(core.component_event(
+            search,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "关于与更新".into(),
+                count: 1,
+            },
+        ));
+        controls.read(core);
     }
 
     fn settings_offer() -> Offer {
@@ -1239,6 +1265,8 @@ mod download_notice_tests {
         with_workbench(|core, shell, controller| {
             let offer = settings_offer();
             let cancel = Arc::new(AtomicBool::new(false));
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
             let ticket = inspect(core, {
                 let (shell, controller, offer, cancel) = (
                     shell.clone(),
@@ -1247,7 +1275,6 @@ mod download_notice_tests {
                     cancel.clone(),
                 );
                 move || {
-                    open_update_settings(&shell);
                     let ticket = controller.begin_request(&shell);
                     controller.cancel_download.replace(Some(cancel));
                     controller.state.set(State::Downloading {
@@ -1259,7 +1286,6 @@ mod download_notice_tests {
                     ticket
                 }
             });
-            let mut controls = SettingsControls::default();
             controls.read(core);
             assert!(
                 controls.has_text("安装版")
@@ -1330,16 +1356,16 @@ mod download_notice_tests {
     #[test]
     fn mounted_cancelled_check_returns_to_idle() {
         with_workbench(|core, shell, controller| {
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
             let ticket = inspect(core, {
                 let (shell, controller) = (shell.clone(), controller.clone());
                 move || {
-                    open_update_settings(&shell);
                     let ticket = controller.begin_request(&shell);
                     controller.state.set(State::Checking);
                     ticket
                 }
             });
-            let mut controls = SettingsControls::default();
             controls.read(core);
             assert!(controls.has_text("正在检查更新…"));
             let cancel = controls
@@ -1361,8 +1387,9 @@ mod download_notice_tests {
     #[test]
     fn mounted_portable_offer_has_only_the_manual_download() {
         with_distribution(Distribution::Portable, |core, shell, controller| {
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
             inspect(core, move || {
-                open_update_settings(&shell);
                 let mut offer = settings_offer();
                 offer.source = "offline-fixture/texzi-123abc-win-x64.zip".into();
                 controller.state.set(State::Available(offer.clone()));
@@ -1372,7 +1399,6 @@ mod download_notice_tests {
                 assert_eq!(controller.request.get(), request);
                 assert!(controller.cancel_download.borrow().is_none());
             });
-            let mut controls = SettingsControls::default();
             controls.read(core);
             assert!(controls.button("前往下载压缩包").is_some());
             assert!(controls.button("立即下载更新").is_none());
