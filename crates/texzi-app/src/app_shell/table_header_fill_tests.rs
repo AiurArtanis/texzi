@@ -290,14 +290,13 @@ fn rich_markdown_table_hover_replaces_the_stripe_in_either_body_row() {
             let mouse = over.map(|label| {
                 let (id, _) = cells.cell(&core, label);
                 let bounds = core.measure(id).expect("mounted cell geometry");
-                MouseEvent {
-                    page_position: bounds.page
-                        + Point::new(
-                            bounds.frame.size.width / 2.0,
-                            bounds.frame.size.height / 2.0,
-                        ),
-                    ..Default::default()
-                }
+                let mut mouse = MouseEvent::default();
+                mouse.page_position = bounds.page
+                    + Point::new(
+                        bounds.frame.size.width / 2.0,
+                        bounds.frame.size.height / 2.0,
+                    );
+                mouse
             });
             inspect(&mut core, move || hit_root.hover_at(mouse));
             cells.settle_hover(&mut core);
