@@ -638,9 +638,17 @@ pub fn dialog(
         for (label, _, action, enabled) in controls.buttons() {
             let apply = controls.clone();
             let focus = return_focus.clone();
+            let icon = match action {
+                TableAction::AlignLeft => Some("align-left"),
+                TableAction::AlignCenter => Some("align-center"),
+                TableAction::AlignRight => Some("align-right"),
+                _ => None,
+            };
             body = body.child(
                 center_action(nsh_base::button())
                     .disabled(!enabled)
+                    .when(icon.is_some(), |button| button.flex_row().gap(px(4.0)))
+                    .child(icon.map(|icon| crate::origami_icons::glyph(icon, 14.0)))
                     .child(text(label))
                     .on_press(move |_: &()| {
                         let result = apply.apply(action);

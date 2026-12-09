@@ -1,5 +1,6 @@
 use super::{
     CONTROL_STATES, Document, Shell, center_action, color, form_input, frame, line_column,
+    shell_glyph,
 };
 use crate::editor_owner::CursorFeedback;
 use nsh_base::editor::EditorApi;
@@ -261,7 +262,14 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
         .p(px(8.0))
         .gap(px(8.0))
         .bg(frame)
-        .child(text("转到行/列"))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(shell_glyph("goto-line", 16.0))
+                .child(text("转到行/列")),
+        )
         .child(text(
             "按源码行号定位，包含空行。列按字素簇计数，Tab 算 1 列。",
         ))

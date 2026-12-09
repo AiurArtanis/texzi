@@ -110,10 +110,14 @@ pub(super) fn status_button(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoEle
         .disabled(shell.settings_active() || !doc.editable_body_ready())
         .accessibility_label(description.clone())
         .child(
-            text(if compact { "Aa".to_owned() } else { name })
-                .number_of_lines(1)
+            view()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
                 .text_color(|| color("iris"))
-                .tooltip(nsh_base::tooltip().child(text(description))),
+                .tooltip(nsh_base::tooltip().child(text(description)))
+                .child(super::shell_glyph("language-code", 14.0))
+                .child((!compact).then(|| text(name).number_of_lines(1))),
         )
         .on_press(move |_: &()| open(&shell, &doc));
     view()

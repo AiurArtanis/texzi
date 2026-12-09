@@ -9,6 +9,8 @@ mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+#[cfg(all(test, windows))]
+mod icon_slot_tests;
 mod language_picker;
 mod large_file;
 mod line_endings;

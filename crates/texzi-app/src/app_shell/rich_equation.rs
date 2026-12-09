@@ -21,7 +21,8 @@ const CARD_MIN_WIDTH: f32 = 148.0;
 const PANE_INSET: f32 = 2.0;
 const CARD_GAP: f32 = 4.0;
 const ENTRY_WIDTH: f32 = 76.0;
-const ENTRY_LABEL_WIDTH: f32 = 54.0;
+const ENTRY_ICON_SIZE: f32 = 14.0;
+const ENTRY_LABEL_WIDTH: f32 = 64.0;
 
 #[derive(Clone, Copy, PartialEq)]
 struct FormMetrics {
@@ -197,17 +198,19 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
                         .left(frame.origin.x)
                         .w(frame.size.width)
                         .h(frame.size.height)
+                        .flex_row()
+                        .gap(px(4.0))
                         .rounded(px(10.0))
                         .bg(|| color("pill-hover"))
                         .app_class(CONTROL_STATES)
                         .accessibility_label("编辑公式")
+                        .child(super::shell_glyph(
+                            "formula-math",
+                            ENTRY_ICON_SIZE.min(frame.size.width.0),
+                        ))
                         .child(
-                            text(if frame.size.width.0 < ENTRY_LABEL_WIDTH {
-                                "✎"
-                            } else {
-                                "编辑公式"
-                            })
-                            .text_size(px(11.0)),
+                            (frame.size.width.0 >= ENTRY_LABEL_WIDTH)
+                                .then(|| text("编辑公式").text_size(px(11.0))),
                         )
                         .on_press(move |_: &()| {
                             if active_editor(&shell, &doc, second)

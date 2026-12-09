@@ -291,6 +291,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         Vec::new()
     };
     let command_shell = s.clone();
+    let icon_shell = s.clone();
     let run = s.clone();
     let cancel = s.clone();
     let search = s.clone();
@@ -425,8 +426,11 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     .font_weight(FontWeight::SEMIBOLD).text_color(description))
                 .render_item(move |entry: &nsh_base::CommandEntry| {
                     let is_setting = entry.id.starts_with("setting:");
-                    let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:") || entry.id.starts_with("history:");
-                    let glyph = if is_setting {
+                    let is_history = entry.id.starts_with("history:");
+                    let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:");
+                    let glyph = if is_history {
+                        "history"
+                    } else if is_setting {
                         SETTINGS_ICON
                     } else if is_file {
                         FILES_ICON
@@ -434,6 +438,17 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         SPLIT_ICON
                     } else {
                         SOURCE_ICON
+                    };
+                    let icon = if let Some(mode) = writing_modes::Mode::ALL
+                        .into_iter()
+                        .find(|mode| mode.command() == entry.id.as_ref())
+                    {
+                        let shell = icon_shell.clone();
+                        crate::origami_icons::state_glyph(mode.icon(), 16.0, move || {
+                            shell.writing_mode_active(mode)
+                        })
+                    } else {
+                        shell_glyph(glyph, 15.0)
                     };
                     let caps = entry.shortcut.as_ref().map(|keys| {
                         keys.split(" / ").take(if compact { 1 } else { 3 })
@@ -449,7 +464,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .map(|path| {
                             let absolute = display_path(&path);
                             let parent = path.parent();
-                            let visible = if entry.id.starts_with("history:") {
+                            let visible = if is_history {
                                 parent.map(display_path).unwrap_or_else(|| absolute.clone())
                             } else {
                                 row_root.with_untracked(|root| {
@@ -470,7 +485,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .child(view().w(px(26.0)).h(px(if entry.disabled { 20.0 } else { 26.0 })).flex_shrink_0()
                             .items_center().justify_center().rounded(px(6.0))
                             .bg(|| color("iris-soft")).text_color(|| color("selected-text"))
-                            .child(shell_glyph(glyph, 15.0)))
+                            .child(icon))
                         .child(view().min_w(px(0.0)).flex_1().child(dynamic(move || {
                             query.with(|query| spotlight_match(&label, query))
                         })))

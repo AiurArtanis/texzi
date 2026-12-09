@@ -77,7 +77,7 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
                 .rounded(px(7.0))
                 .child(crate::origami_icons::state_glyph(
                     mode.icon(),
-                    16.0,
+                    18.0,
                     icon_state,
                 ))
                 .child(text(name).flex_shrink_0())
