@@ -268,9 +268,22 @@ fn fit(bounds: Bounds<Points>, area: Bounds<Points>, center: bool) -> Bounds<Poi
     )
 }
 
+pub(super) fn state_during_hold(_last: WindowState, _observed: WindowState) -> Option<WindowState> {
+    None
+}
+
+pub(super) fn accessible_drag_band(
+    work: Bounds<Points>,
+    close: Bounds<Points>,
+    drag: Bounds<Points>,
+) -> Option<Bounds<Points>> {
+    (work.intersects(&close) && work.intersects(&drag)).then(|| work.intersect(&drag))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsh_core::desktop::WindowPlacement;
 
     const PRIMARY: DisplayId = DisplayId(1);
     const DETACHED: DisplayId = DisplayId(42);
@@ -296,6 +309,68 @@ mod tests {
 
     fn at(display: DisplayId, bounds: Bounds<Points>) -> Location {
         Location { display, bounds }
+    }
+
+    #[test]
+    fn pending_geometry_preserves_actual_focus_visibility_and_minimization() {
+        let confirmed = rect(0.0, 0.0, 800.0, 600.0);
+        let stale = rect(-780.0, 24.0, 720.0, 560.0);
+        let mut last = WindowState::new(
+            confirmed,
+            WindowPlacement::new(WindowMode::Normal, confirmed),
+        );
+        last.content_bounds = rect(1.0, 1.0, 798.0, 598.0);
+        last.display = Some(PRIMARY);
+        last.focused = true;
+        last.scale_factor = 1.25;
+
+        let mut observed = WindowState::new(stale, WindowPlacement::new(WindowMode::Normal, stale));
+        observed.display = Some(SURVIVOR);
+        let lost_focus = state_during_hold(last, observed).expect("actual focus loss must publish");
+        assert!(!lost_focus.focused);
+        assert!(lost_focus.visible);
+        observed.visible = false;
+        observed.minimized = true;
+        let hidden =
+            state_during_hold(lost_focus, observed).expect("actual visibility must publish");
+        assert!(!hidden.visible);
+        assert!(hidden.minimized);
+        assert_eq!(hidden.display, last.display);
+        assert_eq!(hidden.bounds, last.bounds);
+        assert_eq!(hidden.content_bounds, last.content_bounds);
+        assert_eq!(hidden.placement, last.placement);
+        assert_eq!(hidden.scale_factor, last.scale_factor);
+        assert!(state_during_hold(hidden, observed).is_none());
+    }
+
+    #[test]
+    fn a_normal_move_to_another_connected_display_can_publish_its_lifecycle() {
+        let screens = displays();
+        let mut tracker = Tracker::default();
+        let original = at(DETACHED, rect(880.0, 40.0, 560.0, 420.0));
+        let moved = at(SURVIVOR, rect(-704.0, 42.0, 560.0, 420.0));
+
+        assert_eq!(
+            tracker.observe(original, &screens, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(moved, &screens, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert!(tracker.can_publish_without_location(Some(SURVIVOR)));
+    }
+
+    #[test]
+    fn a_close_control_touching_the_work_area_by_one_point_is_not_reachable() {
+        let work = rect(0.0, 0.0, 800.0, 600.0);
+        let band = rect(0.0, 0.0, 860.0, 38.0);
+        assert!(accessible_drag_band(work, rect(799.0, 7.0, 27.0, 27.0), band).is_none());
+        assert_eq!(
+            accessible_drag_band(work, rect(773.0, 7.0, 27.0, 27.0), band),
+            Some(rect(0.0, 0.0, 800.0, 38.0))
+        );
     }
 
     #[test]
@@ -427,7 +502,7 @@ mod tests {
         let original = at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0));
         let interim = at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0));
         let requested = at(PRIMARY, rect(0.0, 0.0, 800.0, 600.0));
-        let actually_placed = at(PRIMARY, rect(3.0, 0.0, 794.0, 594.0));
+        let actually_placed = at(PRIMARY, rect(0.0, 0.0, 799.5, 600.0));
 
         assert_eq!(
             tracker.observe(original, &before, false, |_| panic!()),
@@ -453,6 +528,87 @@ mod tests {
             tracker.observe(interim, &after, false, |_| panic!()),
             Decision::Hold
         );
+    }
+
+    #[test]
+    fn a_previous_placement_inside_a_larger_area_is_not_the_new_fit_reply() {
+        let before = displays();
+        let mut after = [before[0].clone(), before[2].clone()];
+        let mut tracker = Tracker::default();
+        let original = at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0));
+        let interim = at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0));
+        let first = at(PRIMARY, rect(0.0, 0.0, 800.0, 600.0));
+        let second = at(PRIMARY, rect(0.0, 0.0, 900.0, 700.0));
+
+        assert_eq!(
+            tracker.observe(original, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Fit(first)
+        );
+        after[0].visible_bounds = second.bounds;
+        assert_eq!(
+            tracker.observe(interim, &after, false, |_| panic!()),
+            Decision::Fit(second)
+        );
+        assert_eq!(
+            tracker.observe(first, &after, false, |_| Some(true)),
+            Decision::Hold
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert!(!tracker.confirm_fit(first, &after[0], || Some(true)));
+        assert_eq!(
+            tracker.observe(first, &after, false, |_| Some(true)),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(second, &after, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, second);
+    }
+
+    #[test]
+    fn a_late_offscreen_title_on_the_same_display_gets_one_fit() {
+        let mut screens = displays();
+        let mut tracker = Tracker::default();
+        let original = at(PRIMARY, rect(0.0, 0.0, 600.0, 400.0));
+        let caption_offscreen = at(PRIMARY, rect(0.0, -55.0, 600.0, 400.0));
+        let user_moved = at(PRIMARY, rect(70.0, 45.0, 600.0, 400.0));
+
+        assert_eq!(
+            tracker.observe(original, &screens, false, |_| panic!()),
+            Decision::Publish
+        );
+        screens[0].visible_bounds = rect(0.0, 0.0, 700.0, 500.0);
+        assert_eq!(
+            tracker.observe(original, &screens, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(caption_offscreen, &screens, false, |_| None),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(caption_offscreen, &screens, false, |_| Some(false)),
+            Decision::Fit(original)
+        );
+        assert_eq!(
+            tracker.observe(caption_offscreen, &screens, false, |_| Some(false)),
+            Decision::Hold
+        );
+        assert!(tracker.confirm_fit(original, &screens[0], || panic!()));
+        assert_eq!(
+            tracker.observe(caption_offscreen, &screens, false, |_| Some(false)),
+            Decision::Hold
+        );
+        assert_eq!(
+            tracker.observe(user_moved, &screens, true, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, user_moved);
     }
 
     #[test]

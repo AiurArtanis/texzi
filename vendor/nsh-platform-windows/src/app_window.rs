@@ -997,6 +997,8 @@ fn report_position(
                 .can_publish_without_location(state.display)
             {
                 report_state(surface, window, state);
+            } else {
+                report_unconfirmed_state(surface, window, state);
             }
             return;
         };
@@ -1014,7 +1016,10 @@ fn report_position(
                     controls_reachable(surface, window, tracking.close_control, state, display)
                 });
         match decision {
-            work_area::Decision::Hold => return,
+            work_area::Decision::Hold => {
+                report_unconfirmed_state(surface, window, state);
+                return;
+            }
             work_area::Decision::Publish => {}
             work_area::Decision::Fit(destination) => {
                 // SetWindowPos can dispatch position and DPI messages on this
@@ -1026,16 +1031,19 @@ fn report_position(
                     destination.bounds,
                 );
                 tracking.moving.set(false);
-                let Some(result) = crate::window_state::state(window.hwnd).filter(|_| fitted)
-                else {
+                let observed = crate::window_state::state(window.hwnd);
+                let Some(result) = observed.filter(|_| fitted) else {
+                    report_unconfirmed_state(surface, window, observed.unwrap_or(state));
                     return;
                 };
                 let Some(actual) = work_area::Location::read(result) else {
+                    report_unconfirmed_state(surface, window, result);
                     return;
                 };
                 let displays = crate::window_state::displays();
                 let Some(display) = displays.iter().find(|display| display.id == actual.display)
                 else {
+                    report_unconfirmed_state(surface, window, result);
                     return;
                 };
                 if !tracking
@@ -1045,6 +1053,7 @@ fn report_position(
                         controls_reachable(surface, window, tracking.close_control, result, display)
                     })
                 {
+                    report_unconfirmed_state(surface, window, result);
                     return;
                 }
                 state = result;
@@ -1052,6 +1061,14 @@ fn report_position(
         }
     }
     report_state(surface, window, state);
+}
+
+fn report_unconfirmed_state(surface: &Surface, window: &AppWindow, observed: WindowState) {
+    if let Some(last) = window.state.get()
+        && let Some(state) = work_area::state_during_hold(last, observed)
+    {
+        report_state(surface, window, state);
+    }
 }
 
 fn report_state(surface: &Surface, window: &AppWindow, state: WindowState) {
@@ -1098,10 +1115,9 @@ fn controls_reachable(
     let work = display.visible_bounds;
     let button = view_bounds(&close, state, display)?;
     let band = view_bounds(&drag, state, display)?;
-    if !work.intersects(&button) || !work.intersects(&band) {
+    let Some(visible) = work_area::accessible_drag_band(work, button, band) else {
         return Some(false);
-    }
-    let visible = work.intersect(&band);
+    };
     let scale = display.scale_factor / state.scale_factor;
     let origin = state.content_bounds.origin;
     let _root = enter(surface, window.id)?;
