@@ -63,13 +63,11 @@ fn SplitFindFixture() -> impl IntoElement {
                                 .label("编辑模式"),
                         ),
                 )
-                .child(
-                    view()
-                        .relative()
-                        .min_h(px(0.0))
-                        .flex_1()
-                        .child(overlay(shell, doc, computed(|| px(0.0)))),
-                ),
+                .child(view().relative().min_h(px(0.0)).flex_1().child(overlay(
+                    shell,
+                    doc,
+                    computed(|| px(0.0)),
+                ))),
         )
 }
 
