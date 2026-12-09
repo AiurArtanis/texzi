@@ -85,6 +85,8 @@ fn setext_gutter_tracks_saved_edits_folds_and_the_other_groups_physical_goto() {
             ("ctrl+z", 1, (1, 1)),
             ("ctrl+y", 0, (2, 0)),
             ("ctrl+z", 1, (1, 1)),
+            ("ctrl+z", 0, (0, 2)),
+            ("enter", 1, (1, 0)),
             ("enter", 2, (2, 0)),
             ("enter", 3, (3, 0)),
             ("ctrl+z", 2, (2, 1)),
@@ -116,8 +118,10 @@ fn setext_gutter_tracks_saved_edits_folds_and_the_other_groups_physical_goto() {
         }
         mounted.click("折叠正文 · 标题");
         assert_painted_marks(&mounted, &[ROWS[0], ROWS[4], ROWS[5]]);
+        assert_caret(&mut mounted, &doc, heading_end, &["doc", "heading"]);
         mounted.click("展开正文 · 标题");
         assert_painted_marks(&mounted, ROWS);
+        assert_caret(&mut mounted, &doc, heading_end, &["doc", "heading"]);
         assert_eq!(history(&doc), (3, 0));
         assert_eq!(fs::read(&file.0).unwrap(), disk(3).as_bytes());
     }
