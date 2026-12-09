@@ -502,6 +502,30 @@ pub(super) fn install(palette: impl Fn() -> PaletteId + 'static) {
 pub(super) struct VisualPreferences(Signal<SystemVisuals>);
 
 impl VisualPreferences {
+    #[cfg(test)]
+    pub(super) fn install_spotlight_fixture() -> impl Fn(Option<bool>, bool, Option<[u32; 4]>) + Copy
+    {
+        let current = signal(SystemVisuals::default());
+        nsh_core::element::provide_context(Self(current));
+        move |transparency, mica_applied, contrast| {
+            let high_contrast =
+                contrast.map(|[surface, text, highlight, highlight_text]| SystemColors {
+                    surface,
+                    text,
+                    highlight,
+                    highlight_text,
+                    button_face: surface,
+                    button_text: text,
+                    disabled_text: text,
+                });
+            current.set(SystemVisuals {
+                transparency,
+                mica_applied,
+                high_contrast,
+            });
+        }
+    }
+
     pub(super) fn watch(root: ElementRef) -> Self {
         let current = signal(SystemVisuals::read(false));
         let window = nsh_core::element::desktop::current_window();
