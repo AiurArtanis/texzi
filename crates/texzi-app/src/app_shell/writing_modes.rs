@@ -138,6 +138,10 @@ impl State {
 }
 
 impl Shell {
+    pub(super) fn writing_mode_checks(&self) -> [(&'static str, bool); 3] {
+        Mode::ALL.map(|mode| (mode.command(), self.writing_mode_active(mode)))
+    }
+
     pub(super) fn writing_mode_active(&self, mode: Mode) -> bool {
         match mode {
             Mode::Typewriter => self.writing_modes.typewriter.get(),

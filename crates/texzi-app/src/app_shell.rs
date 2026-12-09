@@ -1317,7 +1317,7 @@ impl Shell {
             crate::native_menu::install(
                 Rc::new(move |id| run.run(id)),
                 |id| menus.blocked(id),
-                menus.zen.get(),
+                &menus.writing_mode_checks(),
             );
         });
         let shortcuts = s.clone();
@@ -1522,9 +1522,10 @@ impl Shell {
         let run = self.clone();
         let run: Rc<dyn Fn(&str)> = Rc::new(move |id| run.run(id));
         let blocked = |id: &str| self.blocked(id);
+        let checks = self.writing_mode_checks();
         let mut entries = match group {
-            Some(group) => crate::native_menu::entries(group, &run, &blocked, self.zen.get()),
-            None => crate::native_menu::groups(&run, &blocked, self.zen.get()),
+            Some(group) => crate::native_menu::entries(group, &run, &blocked, &checks),
+            None => crate::native_menu::groups(&run, &blocked, &checks),
         };
         if group.is_none() && self.compact_menu() {
             use nsh_core::element::desktop::MenuItem;

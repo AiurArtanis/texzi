@@ -289,18 +289,22 @@ pub fn application_shortcuts() -> Vec<nsh_core::prelude::SharedString> {
     shortcuts.into_iter().map(Into::into).collect()
 }
 
-pub fn install(run: Rc<dyn Fn(&str)>, blocked: impl Fn(&str) -> Option<String>, zen_active: bool) {
-    set_application_menu(groups(&run, &blocked, zen_active));
+pub fn install(
+    run: Rc<dyn Fn(&str)>,
+    blocked: impl Fn(&str) -> Option<String>,
+    checks: &[(&str, bool)],
+) {
+    set_application_menu(groups(&run, &blocked, checks));
 }
 
 pub(super) fn groups(
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
-    zen_active: bool,
+    checks: &[(&str, bool)],
 ) -> Vec<MenuItem> {
     MenuGroup::ALL
         .into_iter()
-        .map(|group| MenuItem::submenu(group.label(), entries(group, run, blocked, zen_active)))
+        .map(|group| MenuItem::submenu(group.label(), entries(group, run, blocked, checks)))
         .collect()
 }
 
@@ -308,7 +312,7 @@ pub(super) fn entries(
     group: MenuGroup,
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
-    zen_active: bool,
+    checks: &[(&str, bool)],
 ) -> Vec<MenuItem> {
     let commands = commands();
     let mut entries = Vec::new();
@@ -343,8 +347,8 @@ pub(super) fn entries(
         } else if let Some(label) = displayed_key {
             item = item.label(format!("{}\t{label}", command.name));
         }
-        if id == ZEN_COMMAND {
-            item = item.checked(zen_active).disabled(unavailable);
+        if let Some((_, checked)) = checks.iter().copied().find(|(command, _)| *command == id) {
+            item = item.checked(checked).disabled(unavailable);
         }
         entries.push(item);
     }
