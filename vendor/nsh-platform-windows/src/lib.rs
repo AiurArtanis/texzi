@@ -77,6 +77,10 @@ mod window_state;
 
 pub use crate::access::set_node_accelerator_key;
 pub use crate::app_window::node_has_mica_alt;
+pub use crate::chrome::caption::{
+    CaptionArtwork, CaptionButton, CaptionContrast, CaptionMotion, CaptionProvider, CaptionRequest,
+    set_caption_provider,
+};
 pub use crate::chrome::{
     TextMenuTarget, finish_text_menu, focused_text_menu_target, focused_text_menu_target_in,
 };

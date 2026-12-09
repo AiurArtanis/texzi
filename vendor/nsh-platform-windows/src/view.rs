@@ -149,6 +149,8 @@ pub(crate) struct ViewState {
     pub(crate) style: Box<ViewStyle>,
     /// Optional glass paint for a live decoration explicitly opted in by the app.
     pub(crate) local_glass: Option<crate::LocalGlassStyle>,
+    /// Window-caption artwork lives only as long as its mounted owner.
+    pub(crate) caption_art: Option<Rc<crate::chrome::caption::CaptionState>>,
     /// The accelerator assigned to this live control by its app.
     pub(crate) accelerator_key: Option<std::sync::Arc<str>>,
     /// Native animation values.
@@ -199,6 +201,7 @@ impl ViewState {
             frame: Bounds::default(),
             style: Box::default(),
             local_glass: None,
+            caption_art: None,
             accelerator_key: None,
             anim: AnimValues::default(),
             events: EventMask::default(),

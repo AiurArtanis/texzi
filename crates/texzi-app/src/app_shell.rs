@@ -1,6 +1,7 @@
 //! Application shell. Native menus and the palette share command identities.
 mod blitz;
 mod breadcrumbs;
+mod caption_art;
 mod draft_close;
 mod file_location;
 pub(crate) mod find_panel;
@@ -6017,6 +6018,8 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .on_focus_in(move || workbench_focused.set(true));
     s.draft_dialog_host
         .on_focus_out(move || workbench_focused.set(false));
+    let caption_layout = caption_art::bind(&s);
+    let drop_layout = workspace_motion::bind_drop_admission(&s);
     crate::origami::mica_shell(view())
         .element_ref(&s.draft_dialog_host)
         .relative()
@@ -6024,7 +6027,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .text_color(|| color("ink-1"))
         .text_size(px(font_size("bodyUI")))
         .style_when(move || zen.get(), |style| style.bg(|| color("paper")))
-        .on_layout(workspace_motion::bind_drop_admission(&s))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            caption_layout(bounds);
+            drop_layout(bounds);
+        })
         .on_file_drop(move |event: &FileDropEvent| {
             drop_shell.open_dropped(&event.uris);
         })

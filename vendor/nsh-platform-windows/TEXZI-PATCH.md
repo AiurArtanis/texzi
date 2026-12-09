@@ -26,6 +26,8 @@ The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23
 
 ## Presentation and fonts
 
+- A mounted workbench can supply prepared, premultiplied BGRA artwork for its own native caption buttons. The renderer centers the artwork inside the existing caption hit rectangles and uses the window's maximize and pointer states. If the window has no provider or a frame is unavailable, the system glyph renderer paints the button. The provider owns no input or accessibility controls.
+
 - The workbench queries the owning AppWindow of its mounted root for transparent composition and the actual DWM tabbed-window backdrop, including before display. An unsupported backdrop or a node without an AppWindow uses the opaque workbench. The compact application menu captures that window's focused receiver before opening. Dismissal restores the still-mounted receiver, and stock text actions dispatch through the native role for that receiver.
 
 - `window/zen.rs` resolves the live declared workbench for a typed full-screen session. It reuses the Win32 popup-frame transition and checks that the client covers its monitor. Leaving restores the native show state and placement. On an unchanged display, a separate saved outer rectangle also restores the visible geometry of a snapped window. Windows still owns Snap group membership. An existing ordinary full screen is retained, and a stale session cannot act on another workbench. The native regression is `window::zen::tests::zen_uses_the_monitor_and_restores_windowed_or_existing_full_screen`.

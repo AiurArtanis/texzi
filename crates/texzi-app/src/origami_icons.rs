@@ -7,6 +7,8 @@ use nsh_core::{
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+pub(crate) mod caption;
+
 #[path = "../assets/origami-icons/catalog.rs"]
 mod catalog;
 

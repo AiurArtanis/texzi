@@ -36,6 +36,8 @@
 //!   theme when it is made, and the menu bar's are made again when the
 //!   appearance or the DPI changes.
 
+pub(crate) mod caption;
+
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -1794,7 +1796,15 @@ pub(crate) fn nc_activate(
 
 /// Draws the caption buttons over the app in window `hwnd` (`width`
 /// points wide), with its title bar hidden.
-pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale: f32, width: f32) {
+pub(crate) fn draw(
+    surface: &Rc<Surface>,
+    hwnd: HWND,
+    dc: &ID2D1DeviceContext,
+    scale: f32,
+    width: f32,
+) {
+    use caption::{CaptionButton, CaptionMotion, CaptionRequest};
+
     let Some(attrs) = framed_attrs(hwnd).filter(|a| a.hidden_title_bar()) else {
         return;
     };
@@ -1802,119 +1812,195 @@ pub(crate) fn draw(surface: &Surface, hwnd: HWND, dc: &ID2D1DeviceContext, scale
         return;
     };
     let dark = crate::shell::dark(surface, hwnd);
-    // Lines one device pixel wide, on pixel centers.
-    let px = 1.0 / scale;
-    let snap = |v: f32| (v * scale).round() / scale + px / 2.0;
-    let glyph = 10.0;
-    let caption = caption_height(hwnd);
+    let height = caption_height(hwnd);
+    let owner = caption::current(surface, shell, hwnd);
+    let now = owner.as_ref().map(|_| surface.clock());
+    let maximized = zoomed(hwnd);
+    let mut animate = false;
     for (i, code) in crate::shell::caption_buttons(&attrs)
         .into_iter()
         .enumerate()
     {
+        let button = match code {
+            HTCLOSE => CaptionButton::Close,
+            HTMAXBUTTON => CaptionButton::Maximize,
+            HTMINBUTTON => CaptionButton::Minimize,
+            _ => continue,
+        };
         let x = width - BUTTON_WIDTH * (i + 1) as f32;
-        // A window that cannot close shows its close button dimmed, inert.
         let enabled = code != HTCLOSE || attrs.closable;
         let hovered = enabled && shell.hover.get() == code;
-        let pressed = hovered && shell.pressed.get() == code;
-        let background = match (code == HTCLOSE, hovered, pressed, dark) {
-            (_, false, ..) => None,
-            (true, true, false, _) => Some(Color::rgba(0xc4, 0x2b, 0x1c, 0xff)),
-            (true, true, true, _) => Some(Color::rgba(0xc4, 0x2b, 0x1c, 0xe6)),
-            (false, true, false, false) => Some(Color::rgba(0, 0, 0, 0x12)),
-            (false, true, true, false) => Some(Color::rgba(0, 0, 0, 0x1c)),
-            (false, true, false, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x14)),
-            (false, true, true, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x0c)),
+        let mut request = CaptionRequest {
+            button,
+            maximized,
+            motion: CaptionMotion::Rest,
+            elapsed_ms: 0,
+            hovered,
+            pressed: hovered && shell.pressed.get() == code,
+            enabled,
+            inactive: shell.inactive.get(),
+            pixels: (18.0 * scale).round() as u32,
         };
-        let foreground = if code == HTCLOSE && hovered {
-            Color(0xffff_ffff)
+        let provider = owner.as_ref().map(|(_, state)| state.as_ref());
+        if let (Some(provider), Some(now)) = (provider, now) {
+            request = provider.sample(request, now);
+        }
+        animate |= draw_caption_button(
+            dc,
+            provider,
+            request,
+            CaptionSlot {
+                x,
+                height,
+                scale,
+                dark,
+            },
+        );
+    }
+    if let Some((root, state)) = owner {
+        state.schedule(surface, root, animate);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CaptionSlot {
+    x: f32,
+    height: f32,
+    scale: f32,
+    dark: bool,
+}
+
+/// Paint the same slot for the workbench and offscreen pixel tests.
+fn draw_caption_button(
+    dc: &ID2D1DeviceContext,
+    provider: Option<&caption::CaptionState>,
+    request: caption::CaptionRequest,
+    slot: CaptionSlot,
+) -> bool {
+    let CaptionSlot {
+        x,
+        height: caption,
+        scale,
+        dark,
+    } = slot;
+    if let Some(animate) = provider.and_then(|provider| provider.paint(dc, request, x, caption)) {
+        return animate;
+    }
+    let (enabled, hovered, pressed) = (request.enabled, request.hovered, request.pressed);
+    let code = match request.button {
+        caption::CaptionButton::Close => HTCLOSE,
+        caption::CaptionButton::Minimize => HTMINBUTTON,
+        caption::CaptionButton::Maximize => HTMAXBUTTON,
+    };
+    // Lines one device pixel wide, on pixel centers.
+    let px = 1.0 / scale;
+    let snap = |v: f32| (v * scale).round() / scale + px / 2.0;
+    let glyph = 10.0;
+    let (background, foreground) =
+        if let Some(contrast) = provider.and_then(|provider| provider.contrast) {
+            contrast.colors(request)
         } else {
-            let alpha = if !enabled || (shell.inactive.get() && !hovered) {
-                0x70
+            let background = match (code == HTCLOSE, hovered, pressed, dark) {
+                (_, false, ..) => None,
+                (true, true, false, _) => Some(Color::rgba(0xc4, 0x2b, 0x1c, 0xff)),
+                (true, true, true, _) => Some(Color::rgba(0xc4, 0x2b, 0x1c, 0xe6)),
+                (false, true, false, false) => Some(Color::rgba(0, 0, 0, 0x12)),
+                (false, true, true, false) => Some(Color::rgba(0, 0, 0, 0x1c)),
+                (false, true, false, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x14)),
+                (false, true, true, true) => Some(Color::rgba(0xff, 0xff, 0xff, 0x0c)),
+            };
+            let foreground = if code == HTCLOSE && hovered {
+                Color(0xffff_ffff)
             } else {
-                0xff
-            };
-            if dark {
-                Color::rgba(0xff, 0xff, 0xff, alpha)
-            } else {
-                Color::rgba(0, 0, 0, alpha)
-            }
-        };
-        // SAFETY: drawing on the context between its BeginDraw / EndDraw.
-        unsafe {
-            use windows::Win32::Graphics::{
-                Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-            };
-            if let Some(bg) = background
-                && let Ok(brush) = dc.CreateSolidColorBrush(&color_f(bg), None)
-            {
-                dc.FillRectangle(&rect_f(x, 0.0, BUTTON_WIDTH, caption), &brush);
-            }
-            let Ok(brush) = dc.CreateSolidColorBrush(&color_f(foreground), None) else {
-                continue;
-            };
-            // The system's own caption glyphs (Windows 11's Segoe Fluent
-            // Icons, Windows 10's Segoe MDL2 Assets), as native title bars
-            // draw them; lines where neither font is installed.
-            if let Some(format) = icon_format() {
-                let ch = match code {
-                    HTMINBUTTON => '\u{E921}',
-                    HTMAXBUTTON if zoomed(hwnd) => '\u{E923}',
-                    HTMAXBUTTON => '\u{E922}',
-                    _ => '\u{E8BB}',
+                let alpha = if !enabled || (request.inactive && !hovered) {
+                    0x70
+                } else {
+                    0xff
                 };
-                let mut buf = [0u16; 2];
-                let units = ch.encode_utf16(&mut buf);
-                dc.DrawText(
-                    units,
-                    &format,
-                    &rect_f(x, 0.0, BUTTON_WIDTH, caption),
-                    &brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
-                    DWRITE_MEASURING_MODE_NATURAL,
-                );
-                continue;
+                if dark {
+                    Color::rgba(0xff, 0xff, 0xff, alpha)
+                } else {
+                    Color::rgba(0, 0, 0, alpha)
+                }
+            };
+            (background, foreground)
+        };
+    // SAFETY: drawing on the context between its BeginDraw / EndDraw.
+    unsafe {
+        use windows::Win32::Graphics::{
+            Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE, DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+        };
+        if let Some(bg) = background
+            && let Ok(brush) = dc.CreateSolidColorBrush(&color_f(bg), None)
+        {
+            dc.FillRectangle(&rect_f(x, 0.0, BUTTON_WIDTH, caption), &brush);
+        }
+        let Ok(brush) = dc.CreateSolidColorBrush(&color_f(foreground), None) else {
+            return false;
+        };
+        // The system's own caption glyphs (Windows 11's Segoe Fluent
+        // Icons, Windows 10's Segoe MDL2 Assets), as native title bars
+        // draw them; lines where neither font is installed.
+        if let Some(format) = icon_format() {
+            let ch = match code {
+                HTMINBUTTON => '\u{E921}',
+                HTMAXBUTTON if request.maximized => '\u{E923}',
+                HTMAXBUTTON => '\u{E922}',
+                _ => '\u{E8BB}',
+            };
+            let mut buf = [0u16; 2];
+            let units = ch.encode_utf16(&mut buf);
+            dc.DrawText(
+                units,
+                &format,
+                &rect_f(x, 0.0, BUTTON_WIDTH, caption),
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+            return false;
+        }
+        let left = snap(x + (BUTTON_WIDTH - glyph) / 2.0);
+        let top = snap((caption - glyph) / 2.0);
+        let (right, bottom) = (left + glyph - px, top + glyph - px);
+        let line = |a: (f32, f32), b: (f32, f32)| {
+            dc.DrawLine(
+                Vector2 { X: a.0, Y: a.1 },
+                Vector2 { X: b.0, Y: b.1 },
+                &brush,
+                px,
+                None,
+            );
+        };
+        match code {
+            HTMINBUTTON => {
+                let y = snap(caption / 2.0);
+                line((left, y), (right + px, y));
             }
-            let left = snap(x + (BUTTON_WIDTH - glyph) / 2.0);
-            let top = snap((caption - glyph) / 2.0);
-            let (right, bottom) = (left + glyph - px, top + glyph - px);
-            let line = |a: (f32, f32), b: (f32, f32)| {
-                dc.DrawLine(
-                    Vector2 { X: a.0, Y: a.1 },
-                    Vector2 { X: b.0, Y: b.1 },
+            HTMAXBUTTON if request.maximized => {
+                // Restore: a square with another behind it.
+                let o = 2.0;
+                dc.DrawRectangle(
+                    &rect_f(left, top + o, glyph - o - px, glyph - o - px),
                     &brush,
                     px,
                     None,
                 );
-            };
-            match code {
-                HTMINBUTTON => {
-                    let y = snap(caption / 2.0);
-                    line((left, y), (right + px, y));
-                }
-                HTMAXBUTTON if zoomed(hwnd) => {
-                    // Restore: a square with another behind it.
-                    let o = 2.0;
-                    dc.DrawRectangle(
-                        &rect_f(left, top + o, glyph - o - px, glyph - o - px),
-                        &brush,
-                        px,
-                        None,
-                    );
-                    line((left + o, top + o), (left + o, top));
-                    line((left + o, top), (right, top));
-                    line((right, top), (right, bottom - o));
-                    line((right, bottom - o), (right - o, bottom - o));
-                }
-                HTMAXBUTTON => {
-                    dc.DrawRectangle(&rect_f(left, top, glyph - px, glyph - px), &brush, px, None);
-                }
-                _ => {
-                    line((left, top), (right + px, bottom + px));
-                    line((right + px, top), (left, bottom + px));
-                }
+                line((left + o, top + o), (left + o, top));
+                line((left + o, top), (right, top));
+                line((right, top), (right, bottom - o));
+                line((right, bottom - o), (right - o, bottom - o));
+            }
+            HTMAXBUTTON => {
+                dc.DrawRectangle(&rect_f(left, top, glyph - px, glyph - px), &brush, px, None);
+            }
+            _ => {
+                line((left, top), (right + px, bottom + px));
+                line((right + px, top), (left, bottom + px));
             }
         }
     }
+    false
 }
 
 /// The caption glyphs' font, the one the system's title bars use, centered
