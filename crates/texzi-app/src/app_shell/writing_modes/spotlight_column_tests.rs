@@ -7,9 +7,243 @@ use nsh_core::{
     element::{Environment, Root},
     keymap::Keystroke,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const SOURCE: &str = "Anchor text in the current paragraph.\r\n\r\nA second paragraph.\n";
+
+#[test]
+fn rich_spotlight_keeps_the_active_paragraph_after_ctrl_a() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let source = concat!(
+        "First paragraph.\r\n\r\n",
+        "Second anchor paragraph contains enough words to wrap in a narrow pane, ",
+        "while still keeping both neighboring paragraphs visible for Spotlight.\n\n",
+        "Third paragraph remains visible.\n\nFourth paragraph.\n",
+    );
+    CASE.set(Case {
+        rich: true,
+        bookshelf: false,
+    });
+    SOURCE_OVERRIDE.set(Some(source.to_owned()));
+    let wide = Size::new(px(1600.0), px(640.0));
+    let narrow = Size::new(px(780.0), px(640.0));
+    let environment = |window| Environment {
+        os: nsh_core::platform::Os::Windows,
+        window,
+        reduce_motion: true,
+        ..Default::default()
+    };
+    let mut core = Core::new(ApproxTextEngine, wide);
+    core.set_environment(environment(wide));
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<SpotlightColumnWorkbench>(|| ()));
+
+    let mut bands = HashSet::new();
+    let mut contexts = HashSet::new();
+    let mut paragraphs = HashSet::new();
+    let mut inputs = HashSet::new();
+    let mut parents = HashMap::new();
+    let keys = RefCell::new(None);
+    let mut settle = |core: &mut Core<ApproxTextEngine>| {
+        settle_layout(core, |item| match item {
+            MountItem::Keymap(map) => *keys.borrow_mut() = Some(map),
+            MountItem::Insert { child, parent, .. } => {
+                parents.insert(child, parent);
+            }
+            MountItem::Remove { id } => {
+                parents.remove(&id);
+            }
+            MountItem::Delete { id } => {
+                parents.remove(&id);
+                bands.remove(&id);
+                contexts.remove(&id);
+                paragraphs.remove(&id);
+                inputs.remove(&id);
+            }
+            MountItem::Input { id, config } if config.multiline => {
+                inputs.insert(id);
+            }
+            MountItem::Text { id, text, .. } => {
+                if text.text.starts_with("Second anchor paragraph") {
+                    paragraphs.insert(id);
+                } else {
+                    paragraphs.remove(&id);
+                }
+            }
+            MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                Some("texzi.writing.spotlight-active-paragraph") => {
+                    bands.insert(id);
+                }
+                Some("texzi.writing.spotlight-context") => {
+                    contexts.insert(id);
+                }
+                _ => {}
+            },
+            _ => {}
+        });
+        let measured = |nodes: &HashSet<NodeId>| {
+            nodes
+                .iter()
+                .filter_map(|&id| core.measure(id))
+                .collect::<Vec<_>>()
+        };
+        let veils = parents
+            .iter()
+            .filter(|(_, parent)| contexts.contains(*parent))
+            .filter_map(|(&id, _)| core.measure(id))
+            .filter(|bounds| bounds.frame.size.height > px(0.0))
+            .collect::<Vec<_>>();
+        (
+            measured(&bands),
+            veils,
+            measured(&paragraphs),
+            inputs.clone(),
+        )
+    };
+
+    settle(&mut core);
+    let (shell, left, right) = MOUNTED.with(|slot| slot.take().unwrap());
+    let right_anchor = inspect(&mut core, {
+        let right = right.clone();
+        move || {
+            let api = right.rich_reference.api::<RichEditorApi>().unwrap();
+            let position = api.selection_state().doc().child(0).node_size() as u32 + 2;
+            api.set_selection(position, position);
+            position
+        }
+    });
+    let right_start = |core: &mut Core<ApproxTextEngine>| {
+        let right = right.clone();
+        let body = inspect(core, move || right.body.node().unwrap());
+        core.measure(body).unwrap().page.x
+    };
+    let pane_start = right_start(&mut core);
+    let (_, _, _, inputs) = settle(&mut core);
+    let input = inputs
+        .into_iter()
+        .find(|&id| {
+            core.measure(id)
+                .is_some_and(|frame| frame.page.x >= pane_start)
+        })
+        .expect("the mounted rich input in the right pane");
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+
+    let mut measure = |core: &mut Core<ApproxTextEngine>, stage: &str| {
+        let pane_start = right_start(core);
+        let (bands, veils, paragraphs, _) = settle(core);
+        let [band] = bands.as_slice() else {
+            panic!("{stage}: only the active pane must draw a Spotlight band, got {bands:?}");
+        };
+        assert!(band.page.x >= pane_start, "{stage}: {band:?}");
+        let paragraph = paragraphs
+            .iter()
+            .find(|paragraph| paragraph.page.x >= pane_start)
+            .expect("the right pane paints the second paragraph");
+        assert_eq!(veils.len(), 2, "{stage}: {veils:?}");
+        let top = band.page.y;
+        let bottom = top + band.frame.size.height;
+        assert!(
+            (top - paragraph.page.y).0.abs() <= 1.0,
+            "{stage}: {band:?}, {paragraph:?}"
+        );
+        assert!(
+            (band.frame.size.height - paragraph.frame.size.height)
+                .0
+                .abs()
+                <= 1.0,
+            "{stage}: {band:?}, {paragraph:?}"
+        );
+        assert!(
+            veils
+                .iter()
+                .any(|veil| { (veil.page.y + veil.frame.size.height - top).0.abs() <= 1.0 }),
+            "{stage}: the upper veil ends at the active paragraph"
+        );
+        assert!(
+            veils
+                .iter()
+                .any(|veil| (veil.page.y - bottom).0.abs() <= 1.0),
+            "{stage}: the lower veil starts after the active paragraph"
+        );
+        (top, band.frame.size.height)
+    };
+    let before = measure(&mut core, "before Ctrl+A");
+    let selection = |core: &mut Core<ApproxTextEngine>| {
+        let right = right.clone();
+        inspect(core, move || {
+            let api = right.rich_reference.api::<RichEditorApi>().unwrap();
+            let state = api.selection_state();
+            let selection = state.selection();
+            (
+                selection.is_all(),
+                selection.anchor(),
+                selection.head(),
+                state.doc().content().size(),
+                api.scroll_top(),
+            )
+        })
+    };
+    let (all, anchor, head, _, scroll_before) = selection(&mut core);
+    assert_eq!(
+        (all, anchor, head),
+        (false, right_anchor as usize, right_anchor as usize)
+    );
+    let command = keys
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .find(Keystroke::parse_with("ctrl+a", false).unwrap(), true, false)
+        .fired()
+        .expect("the focused rich editor registered Ctrl+A");
+    assert!(core.component_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(PayloadValue::Number(command as f64)),
+    ));
+    let (all, anchor, head, end, _) = selection(&mut core);
+    assert_eq!((all, anchor, head), (true, 0, end));
+    assert_eq!(measure(&mut core, "after Ctrl+A"), before);
+    assert_eq!(selection(&mut core).4, scroll_before);
+
+    core.set_viewport(narrow);
+    core.set_environment(environment(narrow));
+    let (reflowed_top, reflowed) = measure(&mut core, "narrow after Ctrl+A");
+    assert!(reflowed > before.1 + px(10.0), "{before:?} -> {reflowed:?}");
+    let (all, anchor, head, end, _) = selection(&mut core);
+    assert_eq!((all, anchor, head), (true, 0, end));
+
+    inspect(&mut core, {
+        let right = right.clone();
+        move || {
+            let api = right.rich_reference.api::<RichEditorApi>().unwrap();
+            let state = api.selection_state();
+            let third = state.doc().child(0).node_size() + state.doc().child(1).node_size() + 2;
+            api.set_selection(third as u32, third as u32);
+        }
+    });
+    let (moved, _, _, _) = settle(&mut core);
+    let [moved] = moved.as_slice() else {
+        panic!("expected one active band after leaving all-selection");
+    };
+    assert!(moved.page.y >= reflowed_top + reflowed - px(1.0));
+    inspect(&mut core, move || shell.focus_group(1));
+    let (other, _, _, _) = settle(&mut core);
+    let [other] = other.as_slice() else {
+        panic!("expected one active band in the left pane");
+    };
+    assert!(other.page.x < right_start(&mut core));
+    assert_eq!(
+        inspect(&mut core, move || {
+            [left, right].map(|doc| doc.source.current_body().unwrap().to_utf8())
+        }),
+        [source.as_bytes(), source.as_bytes()]
+    );
+    drop(core);
+    runtime.block_on(tokio::task::yield_now());
+}
 
 #[derive(Clone, Copy)]
 struct Case {
