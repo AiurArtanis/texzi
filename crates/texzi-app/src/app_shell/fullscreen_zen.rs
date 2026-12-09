@@ -205,28 +205,38 @@ pub(super) fn exit_pill(shell: Rc<Shell>) -> impl IntoElement {
     )
 }
 
+enum MotionEnd {
+    Deadline,
+    Reduced,
+}
+
 async fn move_motion(
     shell: &std::rc::Weak<Shell>,
     epoch: u64,
     from: f32,
     to: f32,
     deadline: Instant,
-) -> bool {
+) -> Option<MotionEnd> {
     let initial = now();
     let duration = deadline.saturating_duration_since(initial);
+    let mut frame = if duration.is_zero() || nsh_core::element::reduce_motion() {
+        initial
+    } else {
+        next_frame().await
+    };
     loop {
-        let frame = if duration.is_zero() {
-            initial
-        } else {
-            next_frame().await
-        };
-        let Some(shell) = shell.upgrade() else {
-            return false;
-        };
+        let shell = shell.upgrade()?;
         if !shell.writing_transition_is_current(epoch) {
-            return false;
+            return None;
         }
-        let progress = if frame >= deadline {
+        let end = if nsh_core::element::reduce_motion() {
+            Some(MotionEnd::Reduced)
+        } else if frame >= deadline {
+            Some(MotionEnd::Deadline)
+        } else {
+            None
+        };
+        let progress = if end.is_some() {
             1.0
         } else {
             frame.saturating_duration_since(initial).as_secs_f32() / duration.as_secs_f32()
@@ -236,8 +246,10 @@ async fn move_motion(
             .motion
             .set(Some(from + (to - from) * progress));
         if progress == 1.0 {
-            return true;
+            return Some(end.unwrap_or(MotionEnd::Deadline));
         }
+        drop(shell);
+        frame = next_frame().await;
     }
 }
 
@@ -353,11 +365,17 @@ impl Shell {
         let weak = Rc::downgrade(self);
         self.owner.run(|| {
             spawn(async move {
-                if let Some((handoff, _)) = timing
-                    && !move_motion(&weak, epoch, from, FRAME_SWITCH, handoff).await
-                {
-                    return;
-                }
+                let deadline = if let Some((handoff, deadline)) = timing {
+                    match move_motion(&weak, epoch, from, FRAME_SWITCH, handoff).await {
+                        Some(MotionEnd::Deadline) => Some(deadline),
+                        // Keep the rest of this transition instant even if the preference
+                        // changes again while the native window switch is pending.
+                        Some(MotionEnd::Reduced) => None,
+                        None => return,
+                    }
+                } else {
+                    None
+                };
                 if let Some(shell) = weak.upgrade()
                     && (shell.modal.get()
                         || shell.panel_composing()
@@ -376,7 +394,7 @@ impl Shell {
                     Ok(native) => {
                         shell.zen_window.native.set(native);
                         shell.capture_writing_focus(epoch, focus);
-                        shell.apply_zen_view(enter, epoch, timing.map(|(_, deadline)| deadline));
+                        shell.apply_zen_view(enter, epoch, deadline);
                         shell.zen_window.changing.set(false);
                     }
                     Err(reason) => {
@@ -412,6 +430,7 @@ impl Shell {
     }
 
     fn apply_zen_view(self: &Rc<Self>, enter: bool, epoch: u64, deadline: Option<Instant>) {
+        let deadline = deadline.filter(|_| !nsh_core::element::reduce_motion());
         // The in-document panel is mounted under the editor and survives a
         // Zen layout change. Leave focus with its current owner.
         let keep_find = find_panel::owns_open_panel(self);
@@ -420,6 +439,9 @@ impl Shell {
             self.close_panel();
         }
         self.zen.set(enter);
+        if deadline.is_none() {
+            self.zen_window.motion.set(None);
+        }
         let refocus = (enter
             && !keep_find
             && !self.modal.get()
@@ -445,11 +467,12 @@ impl Shell {
                 if let Some(deadline) = deadline {
                     // The native handoff and the new layout share one time budget.
                     let to = if enter { 1.0 } else { 0.0 };
-                    if !move_motion(&shell, epoch, FRAME_SWITCH, to, deadline).await {
-                        return;
-                    }
-                    if enter {
-                        let _ = next_frame().await;
+                    match move_motion(&shell, epoch, FRAME_SWITCH, to, deadline).await {
+                        Some(MotionEnd::Deadline) if enter => {
+                            let _ = next_frame().await;
+                        }
+                        Some(_) => {}
+                        None => return,
                     }
                 }
                 let Some(shell) = shell.upgrade() else {

@@ -85,14 +85,9 @@ impl Workbench {
     }
 
     fn mount(clock: Clock, reduced: bool, root: &Root) -> Self {
-        let dimensions = size(px(1100.0), px(720.0));
-        let mut core = Core::new(ApproxTextEngine, dimensions);
-        core.set_environment(Environment {
-            os: Os::Windows,
-            window: dimensions,
-            reduce_motion: reduced,
-            ..Default::default()
-        });
+        let environment = Self::environment(reduced);
+        let mut core = Core::new(ApproxTextEngine, environment.window);
+        core.set_environment(environment);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             core.set_task_runtime(runtime);
         }
@@ -120,6 +115,25 @@ impl Workbench {
         };
         workbench.pump();
         workbench
+    }
+
+    fn environment(reduced: bool) -> Environment {
+        Environment {
+            os: Os::Windows,
+            window: size(px(1100.0), px(720.0)),
+            reduce_motion: reduced,
+            ..Default::default()
+        }
+    }
+
+    fn set_environment(&mut self, environment: Environment) {
+        let reduced = environment.reduce_motion;
+        self.core.set_environment(environment);
+        assert_eq!(
+            inspect(&mut self.core, nsh_core::element::reduce_motion),
+            reduced,
+            "the mounted environment must report the new preference"
+        );
     }
 
     fn pump(&mut self) {
@@ -320,6 +334,134 @@ fn zen_clock_reduced_motion_switches_with_no_animation_frame() {
 }
 
 #[test]
+fn zen_clock_live_reduce_motion_before_handoffs_uses_the_same_generation() {
+    for enter in [true, false] {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _entered = clock.enter();
+        let mut workbench = Workbench::new(clock, false);
+        if !enter {
+            workbench.command(TOGGLE);
+            workbench.frames(28);
+        }
+        let started = now();
+        workbench.command(if enter { TOGGLE } else { EXIT });
+        let before = workbench.frames(4).pop().unwrap();
+        let progress = before
+            .motion
+            .expect("interpolation before the native switch");
+        assert!(if enter {
+            progress > 0.0 && progress < FRAME_SWITCH
+        } else {
+            progress < 1.0 && progress > FRAME_SWITCH
+        });
+        let mut native = workbench.native.lock().unwrap().clone();
+        assert_eq!(native.len(), usize::from(!enter));
+        let frame = now();
+        assert!(frame - started < if enter { ENTER_HANDOFF } else { EXIT_HANDOFF });
+        workbench.set_environment(Workbench::environment(true));
+        assert_eq!(workbench.sample().motion, before.motion);
+        let switched = workbench.tick(frame, true);
+        eprintln!("live-reduce before handoff enter={enter}: {switched:?}");
+        assert!(
+            switched.zen == enter && switched.motion.is_none(),
+            "live reduction did not switch and clear interpolation on the first delivered frame"
+        );
+        assert_eq!(switched.time, before.time);
+        assert!(
+            switched.busy,
+            "the new layout still needs its committed frame"
+        );
+        native.push((enter, before.time));
+        assert_eq!(*workbench.native.lock().unwrap(), native);
+        let settled = workbench.tick(frame, true);
+        assert!(settled.zen == enter && !settled.busy && settled.motion.is_none());
+        assert_eq!(settled.time, before.time);
+        assert_eq!(*workbench.native.lock().unwrap(), native);
+    }
+}
+
+#[test]
+fn zen_clock_live_reduce_motion_aborts_a_guarded_pending_handoff() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let mut workbench = Workbench::new(clock, false);
+    workbench.command(TOGGLE);
+    let before = workbench.frames(4).pop().unwrap();
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.modal.set(true));
+    workbench.set_environment(Workbench::environment(true));
+    let guarded = workbench.tick(now(), true);
+    eprintln!("live-reduce guarded handoff: {guarded:?}");
+    assert!(
+        !guarded.zen && !guarded.busy && guarded.motion.is_none(),
+        "live reduction did not retire the guarded transition on the delivered frame"
+    );
+    assert_eq!(guarded.time, before.time);
+    assert!(workbench.native.lock().unwrap().is_empty());
+    assert_eq!(workbench.shell.zen_window.transition_target.get(), None);
+}
+
+#[test]
+fn zen_clock_live_reduce_motion_after_enter_handoff_needs_only_the_delivered_frame() {
+    for frames_after_handoff in [0, 3] {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _entered = clock.enter();
+        let mut workbench = Workbench::new(clock, false);
+        workbench.command(TOGGLE);
+        let before = workbench.frames(12 + frames_after_handoff).pop().unwrap();
+        assert!(before.zen && before.busy);
+        let progress = before.motion.expect("entry is still animated");
+        assert!(progress >= FRAME_SWITCH && progress < 1.0);
+        let native = workbench.native.lock().unwrap().clone();
+        assert!(matches!(native.as_slice(), [(true, _)]));
+        let frame = now();
+        assert!(frame - workbench.start < ENTER_DURATION);
+        workbench.set_environment(Workbench::environment(true));
+        let settled = workbench.tick(frame, true);
+        eprintln!("live-reduce after entry handoff, frames={frames_after_handoff}: {settled:?}");
+        assert!(
+            settled.zen && !settled.busy && settled.motion.is_none(),
+            "live reduction did not settle the mounted entry on the first delivered frame"
+        );
+        assert_eq!(settled.time, before.time);
+        assert_eq!(settled.fractions[5], 1.0);
+        assert_eq!(*workbench.native.lock().unwrap(), native);
+    }
+}
+
+#[test]
+fn zen_clock_live_reduce_motion_stops_entry_even_if_reenabled_before_native_reply() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let mut workbench = Workbench::new(clock, false);
+    workbench.command(TOGGLE);
+    let before = workbench.frames(4).pop().unwrap();
+    let frame = now();
+    workbench.set_environment(Workbench::environment(true));
+    workbench.core.run_frame(frame);
+    workbench.core.run_component_tasks();
+    let tasks = workbench.core.take_main_thread_tasks();
+    eprintln!("live-reduce pending native handoff count={}", tasks.len());
+    assert_eq!(
+        tasks.len(),
+        1,
+        "live reduction did not dispatch the pending native handoff"
+    );
+    assert!(workbench.native.lock().unwrap().is_empty());
+    workbench.set_environment(Workbench::environment(false));
+    for task in tasks {
+        task.run();
+    }
+    workbench.pump();
+    let switched = workbench.sample();
+    assert!(switched.zen && switched.busy && switched.motion.is_none());
+    let settled = workbench.tick(frame, true);
+    assert!(settled.zen && !settled.busy && settled.motion.is_none());
+    assert_eq!(settled.time, before.time);
+    assert_eq!(*workbench.native.lock().unwrap(), [(true, before.time)]);
+}
+
+#[test]
 fn zen_clock_exit_requested_during_entry_is_not_lost() {
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _entered = clock.enter();
@@ -444,6 +586,15 @@ fn zen_clock_late_exit_replays_latest_request_without_a_cleanup_frame() {
 
 #[test]
 fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
+    capsule_exit_restores_the_committed_split_layout(false);
+}
+
+#[test]
+fn zen_clock_live_reduce_motion_after_exit_handoff_restores_the_committed_split_layout() {
+    capsule_exit_restores_the_committed_split_layout(true);
+}
+
+fn capsule_exit_restores_the_committed_split_layout(reduce_in_flight: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -512,7 +663,7 @@ fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
         assert!(workbench.sample().zen);
         if !foreground {
             environment.window_state.as_mut().unwrap().focused = false;
-            workbench.core.set_environment(environment);
+            workbench.core.set_environment(environment.clone());
         }
         let shell = workbench.shell.clone();
         let right = docs[1].clone();
@@ -556,11 +707,25 @@ fn zen_clock_late_capsule_exit_restores_the_committed_split_layout() {
             );
         }
         workbench.focus.clear();
-        let terminal = workbench.tick(exit + Duration::from_nanos(385_478_400), true);
+        let terminal = if reduce_in_flight {
+            let frame = now();
+            assert!(frame - exit < EXIT_DURATION);
+            assert!(matches!(before.motion, Some(progress) if progress > 0.0));
+            workbench.set_environment(Environment {
+                reduce_motion: true,
+                ..environment
+            });
+            let terminal = workbench.tick(frame, true);
+            assert_eq!(terminal.time, before.time);
+            terminal
+        } else {
+            workbench.tick(exit + Duration::from_nanos(385_478_400), true)
+        };
         assert!(
             !terminal.zen && !terminal.busy && terminal.motion.is_none(),
-            "{terminal:?}"
+            "exit reduce_in_flight={reduce_in_flight} did not settle the committed layout: {terminal:?}"
         );
+        assert_eq!(workbench.native.lock().unwrap().len(), 2);
         assert_eq!(pane_views(&mut workbench.core), initial);
         let shell = workbench.shell.clone();
         assert!(inspect(&mut workbench.core, move || shell
