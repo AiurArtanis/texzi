@@ -1104,11 +1104,11 @@ mod tests {
 
     #[cfg(windows)]
     mod writeback {
+        use self::windows::InsertError;
         use super::*;
         use crate::app_shell::reading_column_tests::inspect;
         use nsh_core::keymap::{Keymap, Keystroke};
         use std::sync::Arc;
-        use windows::InsertError;
 
         const DRAFT: &str = "原应用草稿😀\n第二行 &amp;";
 
