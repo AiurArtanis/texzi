@@ -1,7 +1,7 @@
 use super::{EditorApi, RichEditorApi, Shell, language_picker};
 use crate::origami::{center_action, color, local_glass_description, local_glass_surface, metric};
 use nsh_core::{
-    AccessibilityRole, EllipsizeMode, LiveRegion, PointerEvents,
+    AccessibilityRole, EllipsizeMode, LiveRegion, PointerEvents, ScrollEvent,
     element::{Spawned, scroll, set_timeout},
     prelude::*,
     time::{Instant, now},
@@ -15,6 +15,7 @@ use std::{
 
 const EDGE: f32 = 12.0;
 const CARET_CLEARANCE: f32 = 96.0;
+const REOPEN_CLEARANCE: f32 = 8.0;
 const BODY_PREVIEW_LINES: u32 = 3;
 const TRANSIENT_BACKLOG_LIMIT: usize = 64;
 
@@ -106,6 +107,7 @@ struct Entry {
 #[derive(Clone, Default, PartialEq)]
 struct Presentation {
     visible: Vec<u64>,
+    layout: Vec<u64>,
     overflow: usize,
     collapsed: bool,
     all: usize,
@@ -117,6 +119,7 @@ struct Queue {
     entries: Vec<Entry>,
     next_id: u64,
     limit: usize,
+    obscured: bool,
     browse_from: Option<u64>,
 }
 
@@ -192,7 +195,7 @@ impl Queue {
         }
         let range = self.visible_range();
         for (index, entry) in self.entries.iter_mut().enumerate() {
-            let visible = range.contains(&index);
+            let visible = !self.obscured && range.contains(&index);
             if !visible {
                 entry.hovered = false;
                 entry.focused = false;
@@ -223,13 +226,19 @@ impl Queue {
     }
 
     fn state(&self) -> Presentation {
-        let visible = &self.entries[self.visible_range()];
+        let page = &self.entries[self.visible_range()];
+        let layout: Vec<_> = page.iter().map(|entry| entry.id).collect();
         Presentation {
-            visible: visible.iter().map(|entry| entry.id).collect(),
-            overflow: self.entries.len() - visible.len(),
-            collapsed: self.limit == 0,
+            visible: if self.obscured {
+                Vec::new()
+            } else {
+                layout.clone()
+            },
+            layout,
+            overflow: self.entries.len() - page.len(),
+            collapsed: self.obscured || self.limit == 0,
             all: self.entries.len(),
-            detail: visible
+            detail: page
                 .iter()
                 .map(|entry| (entry.id, entry.count, entry.expanded))
                 .collect(),
@@ -317,9 +326,16 @@ impl Center {
         }
     }
 
-    fn set_limit(self: &Rc<Self>, limit: usize) {
-        if self.queue.borrow().limit != limit {
-            self.change(|queue| queue.limit = limit);
+    fn set_presentation(self: &Rc<Self>, limit: usize, obscured: bool) {
+        let unchanged = {
+            let queue = self.queue.borrow();
+            queue.limit == limit && queue.obscured == obscured
+        };
+        if !unchanged {
+            self.change(|queue| {
+                queue.limit = limit;
+                queue.obscured = obscured;
+            });
         }
     }
 
@@ -344,11 +360,16 @@ impl Center {
     }
 
     fn activate(self: &Rc<Self>, id: u64) {
-        if let Some(notice) = self.change(|queue| queue.remove(id))
+        if self.is_visible(id)
+            && let Some(notice) = self.change(|queue| queue.remove(id))
             && let Some(action) = &notice.action
         {
             (action.run)();
         }
+    }
+
+    fn is_visible(&self, id: u64) -> bool {
+        self.display.with_untracked(|state| state.visible.contains(&id))
     }
 
     fn notice(&self, id: u64) -> Option<Rc<Notice>> {
@@ -373,49 +394,117 @@ fn caret_covered(window_width: f32, x_right: f32, top: f32, height: f32) -> bool
     height - top <= CARET_CLEARANCE && x_right >= window_width - EDGE - lane_width(window_width)
 }
 
-fn occluded(shell: &Shell, width: f32) -> bool {
+enum Avoidance {
+    None,
+    Required,
+    Caret {
+        line: Bounds<Points>,
+        near_bottom: bool,
+    },
+}
+
+fn avoidance(shell: &Shell, width: f32) -> Avoidance {
     if shell.panel.with(|panel| panel == language_picker::PANEL) {
-        return true;
+        return Avoidance::Required;
     }
     let Some(doc) = shell.current() else {
-        return false;
+        return Avoidance::None;
     };
     if doc.gate.busy() {
-        return true;
+        return Avoidance::Required;
     }
     let rich = doc.displayed_rich();
     if doc.editing_focus.get() != Some(rich) {
-        return false;
+        return Avoidance::None;
     }
     let bounds = if rich {
         doc.rich_reference.api::<RichEditorApi>().and_then(|api| {
             let height = api.paragraph_viewport()?.2;
-            let caret = api.selection_state().selection().head();
-            let bounds = doc.gate.session().page_coords_at_pos(caret)?;
-            Some((bounds, height))
+            let head = api.selection_state().selection().head();
+            let session = doc.gate.session();
+            let mut line = session.page_coords_at_pos(head)?;
+            line.size.width = line.size.width.max(px(1.0));
+            let top = (session.coords_at_pos(head)?.top() - api.viewport_scroll_origin()).0;
+            let viewport = bounds(
+                point(line.left(), line.top() - px(top)),
+                size(line.size.width, px(height)),
+            );
+            Some((line.intersect(&viewport), top, height))
         })
     } else {
         doc.reference.api::<EditorApi>().and_then(|api| {
             let (caret, height) = api.caret_viewport_bounds()?;
-            Some((caret.page_bounds, height))
+            let page_origin = caret.page_bounds.origin - caret.bounds.origin;
+            let (left, right) = api.text_viewport_span()?;
+            let viewport = bounds(
+                page_origin + point(px(left), px(0.0)),
+                size(px(right - left), px(height)),
+            );
+            Some((caret.page_bounds.intersect(&viewport), caret.bounds.top().0, height))
         })
     };
-    // The viewport queries above track layout, selection and scrolling. A
-    // fully scrolled-off cursor cannot collide with a card.
-    doc.viewport_caret_top().is_some_and(|top| {
-        bounds.is_none_or(|(bounds, height)| {
-            caret_covered(width, bounds.origin.x.0 + bounds.size.width.0, top, height)
-        })
-    })
+    match bounds {
+        Some((line, top, height)) if !line.is_empty() => Avoidance::Caret {
+            line,
+            near_bottom: caret_covered(width, line.right().0, top, height),
+        },
+        Some(_) => Avoidance::None,
+        // Keep the previous protective fallback while a visible caret is
+        // known only in local editor coordinates.
+        None if doc.viewport_caret_top().is_some() => Avoidance::Required,
+        None => Avoidance::None,
+    }
 }
 
-fn small_action() -> nsh_base::ButtonElement {
+#[derive(Clone, Default, PartialEq)]
+struct LayerGeometry {
+    stack: Option<Bounds<Points>>,
+    viewport: Option<Bounds<Points>>,
+    scroll: Point<Points>,
+    cards: Vec<(u64, Bounds<Points>)>,
+    capsule: Option<Bounds<Points>>,
+}
+
+impl LayerGeometry {
+    fn overlaps(&self, line: Bounds<Points>, state: &Presentation) -> Option<bool> {
+        let stack = self.stack?;
+        let viewport = self.viewport? + stack.origin;
+        let clip = viewport.intersect(&stack);
+        for id in &state.layout {
+            let (_, card) = self.cards.iter().find(|(key, _)| key == id)?;
+            let visible = (*card + viewport.origin - self.scroll).intersect(&clip);
+            if !visible.is_empty() && visible.intersects(&line) {
+                return Some(true);
+            }
+        }
+        if state.overflow != 0 {
+            let capsule = (self.capsule? + stack.origin).intersect(&stack);
+            return Some(!capsule.is_empty() && capsule.intersects(&line));
+        }
+        Some(false)
+    }
+}
+
+fn update_geometry(geometry: Signal<LayerGeometry>, edit: impl FnOnce(&mut LayerGeometry)) {
+    if let Some(mut current) = untracked(|| geometry.try_get()) {
+        edit(&mut current);
+        let _ = geometry.try_set(current);
+    }
+}
+
+fn small_action(display: Signal<Presentation>) -> nsh_base::ButtonElement {
     center_action(nsh_base::button())
         .min_h(px(24.0))
         .px(px(6.0))
+        .disabled(move || display.with(|state| state.collapsed))
 }
 
-fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
+fn card(
+    center: Rc<Center>,
+    id: u64,
+    notice: Rc<Notice>,
+    geometry: Signal<LayerGeometry>,
+) -> impl IntoElement {
     let focus = element_ref();
     let hover_in = center.clone();
     let hover_out = center.clone();
@@ -436,6 +525,9 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
     });
     focus.on_focus_in(move || focus_in.update_entry(id, |entry| entry.focused = true));
     focus.on_focus_out(move || focus_out.update_entry(id, |entry| entry.focused = false));
+    cleanup(move || {
+        update_geometry(geometry, |frames| frames.cards.retain(|(key, _)| *key != id));
+    });
 
     let severity = notice.severity;
     let title_label = format!("{}：{}", severity.label(), notice.title);
@@ -443,16 +535,18 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
     let body = notice.body.clone();
     let needs_details = signal(false);
     let action = notice.action.as_ref().map(|action| {
-        small_action()
+        small_action(display)
             .accessibility_label(action.label.clone())
             .child(text(action.label.clone()))
             .on_press(move |_: &()| action_center.activate(id))
     });
-    let close = small_action()
+    let close = small_action(display)
         .accessibility_label(dismiss_label)
         .child(text("×"))
         .on_press(move |_: &()| {
-            dismiss.change(|queue| queue.remove(id));
+            if dismiss.is_visible(id) {
+                dismiss.change(|queue| queue.remove(id));
+            }
         });
 
     view()
@@ -467,10 +561,21 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
         .test_id("texzi.notifications.card")
         .role(AccessibilityRole::Alert)
         .accessible(true)
+        .on_layout(move |frame: &Bounds<Points>| {
+            update_geometry(geometry, |layout| {
+                if let Some((_, existing)) = layout.cards.iter_mut().find(|(key, _)| *key == id) {
+                    *existing = *frame;
+                } else {
+                    layout.cards.push((id, *frame));
+                }
+            });
+        })
         .label(title_label)
         .accessibility_description(body.clone())
         .accessibility_live_region(move || {
-            if severity == Severity::Error {
+            if display.with(|state| state.collapsed) {
+                LiveRegion::None
+            } else if severity == Severity::Error {
                 LiveRegion::Assertive
             } else {
                 LiveRegion::Polite
@@ -556,7 +661,7 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
             move || needs_details.get(),
             move || {
                 let expand = expand.clone();
-                small_action()
+                small_action(display)
                     .child(text(move || {
                         if details.get().1 {
                             "收起详情"
@@ -565,7 +670,9 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
                         }
                     }))
                     .on_press(move |_: &()| {
-                        expand.update_entry(id, |entry| entry.expanded = !entry.expanded)
+                        if expand.is_visible(id) {
+                            expand.update_entry(id, |entry| entry.expanded = !entry.expanded);
+                        }
                     })
             },
         ))
@@ -573,68 +680,131 @@ fn card(center: Rc<Center>, id: u64, notice: Rc<Notice>) -> impl IntoElement {
 }
 
 fn clear_button(center: Rc<Center>, title: &'static str) -> impl IntoElement {
-    small_action()
+    small_action(center.display)
         .accessibility_label(title)
         .child(text(title).number_of_lines(1))
-        .on_press(move |_: &()| center.change(Queue::clear))
+        .on_press(move |_: &()| {
+            if !center.display.with_untracked(|state| state.collapsed) {
+                center.change(Queue::clear);
+            }
+        })
 }
 
 pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
     let center = shell.notifications.clone();
     let display = center.display;
-    let layout_shell = shell.clone();
-    let geometry = computed(move || {
-        let width = layout_shell.content_width();
-        let has_notices = display.with(|state| state.all) > 0;
-        let limit = if has_notices && !occluded(&layout_shell, width) {
-            capacity(width)
-        } else {
-            0
-        };
-        (lane_width(width), layout_shell.content_height(), limit)
-    });
+    let geometry = signal(LayerGeometry::default());
+    let bounds_shell = shell.clone();
+    let client = computed(move || (bounds_shell.content_width(), bounds_shell.content_height()));
+    let previously_covered = Cell::new(false);
     let sync = center.clone();
-    effect(move || sync.set_limit(geometry.get().2));
+    effect(move || {
+        let (width, _) = client.get();
+        let placement = display.with(|state| {
+            if state.all == 0 {
+                previously_covered.set(false);
+                return (0, false);
+            }
+            match avoidance(&shell, width) {
+                Avoidance::Required => (0, false),
+                Avoidance::None => {
+                    previously_covered.set(false);
+                    (capacity(width), false)
+                }
+                Avoidance::Caret { line, near_bottom } => {
+                    let line = if previously_covered.get() {
+                        line.dilate(px(REOPEN_CLEARANCE))
+                    } else {
+                        line
+                    };
+                    let occupied = if line.right().0 <= width - EDGE - lane_width(width) {
+                        Some(false)
+                    } else if state.layout.is_empty() {
+                        None
+                    } else {
+                        geometry.with(|geometry| geometry.overlaps(line, state))
+                    };
+                    if let Some(occupied) = occupied {
+                        previously_covered.set(occupied);
+                    }
+                    (capacity(width), near_bottom || occupied.unwrap_or(true))
+                }
+            }
+        });
+        sync.set_presentation(placement.0, placement.1);
+    });
 
-    let rows = computed(move || display.with(|state| state.visible.clone()));
+    let rows = computed(move || display.with(|state| state.layout.clone()));
     let row_center = center.clone();
-    let overflow =
-        computed(move || display.with(|state| if state.collapsed { 0 } else { state.overflow }));
+    let overflow = computed(move || {
+        display.with(|state| if state.layout.is_empty() { 0 } else { state.overflow })
+    });
+    let collapsed = computed(move || display.with(|state| state.collapsed));
     view()
         .test_id("texzi.notifications.stack")
         .absolute()
         .right(px(EDGE))
         .bottom(px(metric("status") + EDGE))
-        .w(move || px(geometry.get().0))
-        .max_h(move || px((geometry.get().1 - metric("status") - EDGE * 2.0).max(0.0)))
+        .w(move || px(lane_width(client.get().0)))
+        .max_h(move || px((client.get().1 - metric("status") - EDGE * 2.0).max(0.0)))
         .z_index(8)
-        .pointer_events(PointerEvents::BoxNone)
+        // Keep the prospective expanded frames measurable during a caret
+        // retreat. Unmounting this page would erase the collision geometry.
+        .style_when(move || collapsed.get(), |style| style.invisible())
+        .accessibility_elements_hidden(move || collapsed.get())
+        .pointer_events(move || {
+            if collapsed.get() {
+                PointerEvents::None
+            } else {
+                PointerEvents::BoxNone
+            }
+        })
+        .on_layout(move |frame: &Bounds<Points>| {
+            update_geometry(geometry, |layout| layout.stack = Some(*frame));
+        })
         .flex_col()
         .gap(px(8.0))
         .child(when(
             move || !rows.get().is_empty(),
             move || {
                 let row_center = row_center.clone();
-                scroll().flex_shrink(1.0).min_h(px(0.0)).child(
-                    view().flex_col().gap(px(8.0)).child(each(
+                cleanup(move || {
+                    update_geometry(geometry, |layout| {
+                        layout.viewport = None;
+                        layout.scroll = Point::default();
+                    });
+                });
+                scroll()
+                    .flex_shrink(1.0)
+                    .min_h(px(0.0))
+                    .on_layout(move |frame: &Bounds<Points>| {
+                        update_geometry(geometry, |layout| layout.viewport = Some(*frame));
+                    })
+                    .on_scroll(move |event: &ScrollEvent| {
+                        update_geometry(geometry, |layout| layout.scroll = event.offset);
+                    })
+                    .child(view().flex_col().gap(px(8.0)).child(each(
                         move || rows.get(),
                         |id| *id,
                         move |id, _| {
                             let current = id.get_untracked();
-                            row_center
-                                .notice(current)
-                                .map(|notice| card(row_center.clone(), current, notice))
+                            row_center.notice(current).map(|notice| {
+                                card(row_center.clone(), current, notice, geometry)
+                            })
                         },
-                    )),
-                )
+                    )))
             },
         ))
         .child(when(
             move || overflow.get() > 0,
             move || {
                 let browse = center.clone();
+                cleanup(move || update_geometry(geometry, |layout| layout.capsule = None));
                 view()
                     .test_id("texzi.notifications.overflow")
+                    .on_layout(move |frame: &Bounds<Points>| {
+                        update_geometry(geometry, |layout| layout.capsule = Some(*frame));
+                    })
                     .relative()
                     .flex_shrink_0()
                     .flex_row()
@@ -644,7 +814,7 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
                     .child(local_glass_surface(px(12.0)))
                     .child(crate::origami_icons::glyph("bell-notice", 14.0))
                     .child(
-                        small_action()
+                        small_action(display)
                             .test_id("texzi.notifications.browse")
                             .flex_1()
                             .min_w(px(0.0))
@@ -660,7 +830,11 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
                                 text(move || format!("还有 {} 条通知", overflow.get()))
                                     .number_of_lines(1),
                             )
-                            .on_press(move |_: &()| browse.change(Queue::browse)),
+                            .on_press(move |_: &()| {
+                                if !browse.display.with_untracked(|state| state.collapsed) {
+                                    browse.change(Queue::browse);
+                                }
+                            }),
                     )
                     .child(clear_button(center.clone(), "全部清除"))
             },
@@ -710,6 +884,74 @@ mod tests {
             body: body.into(),
             action,
         }
+    }
+
+    #[test]
+    fn overlap_checks_the_clipped_cards_and_overflow_capsule() {
+        let frame = |x, y, width, height| bounds(point(px(x), px(y)), size(px(width), px(height)));
+        let state = Presentation {
+            layout: vec![5, 6],
+            overflow: 1,
+            ..Default::default()
+        };
+        let geometry = LayerGeometry {
+            stack: Some(frame(588.0, 210.0, 360.0, 392.0)),
+            viewport: Some(frame(0.0, 0.0, 360.0, 362.0)),
+            scroll: point(px(0.0), px(140.0)),
+            cards: vec![
+                (5, frame(0.0, 0.0, 360.0, 100.0)),
+                (6, frame(0.0, 108.0, 360.0, 100.0)),
+            ],
+            capsule: Some(frame(0.0, 368.0, 360.0, 24.0)),
+        };
+        let left_group = frame(400.0, 228.0, 2.0, 22.0);
+        let clipped_out = frame(700.0, 180.0, 2.0, 20.0);
+        let overlapping = frame(700.0, 228.0, 2.0, 22.0);
+        let near_edge = frame(700.0, 282.0, 2.0, 20.0);
+        let capsule = frame(700.0, 584.0, 2.0, 20.0);
+        assert_eq!(geometry.overlaps(left_group, &state), Some(false));
+        assert_eq!(geometry.overlaps(clipped_out, &state), Some(false));
+        assert_eq!(geometry.overlaps(overlapping, &state), Some(true));
+        assert_eq!(geometry.overlaps(near_edge, &state), Some(false));
+        assert_eq!(
+            geometry.overlaps(near_edge.dilate(px(REOPEN_CLEARANCE)), &state),
+            Some(true)
+        );
+        assert_eq!(geometry.overlaps(capsule, &state), Some(true));
+    }
+
+    #[test]
+    fn occlusion_retains_the_layout_page_and_pauses_its_existing_deadline() {
+        let start = now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut queue = Queue {
+            limit: 2,
+            ..Default::default()
+        };
+        queue.insert(notice(Severity::Error, "original error", "details", None));
+        queue.insert(notice(Severity::Info, "info", "body", None));
+        queue.insert(notice(Severity::Error, "new error", "body", None));
+        queue.browse();
+        queue.entries[0].expanded = true;
+        queue.restore_deadlines(start);
+        let expanded = queue.state();
+        assert_eq!(expanded.visible, [1, 2]);
+        assert_eq!(queue.next_deadline(), Some(at(4500)));
+
+        queue.obscured = true;
+        queue.restore_deadlines(at(1000));
+        let covered = queue.state();
+        assert!(covered.visible.is_empty());
+        assert_eq!(covered.layout, expanded.layout);
+        assert_eq!(covered.detail, expanded.detail);
+        assert_eq!(queue.next_deadline(), None);
+        queue.expire(at(9999));
+
+        queue.obscured = false;
+        queue.restore_deadlines(at(10000));
+        assert_eq!(queue.state().visible, expanded.visible);
+        assert_eq!(queue.state().detail, expanded.detail);
+        assert_eq!(queue.next_deadline(), Some(at(13500)));
     }
 
     #[test]
