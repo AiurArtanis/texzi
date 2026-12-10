@@ -144,6 +144,10 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 .pointer_events(PointerEvents::None),
         )
         .child(side(shell, second, true, shelf, primary))
+        .child(when(
+            move || !shelf && settings_tab.get() != SettingsTab::Active,
+            tab_ribbon,
+        ))
 }
 
 fn side(
@@ -218,13 +222,31 @@ fn side(
         .rounded(px(metric("tabRadius") - 2.0))
         .app_class(CONTROL_STATES)
         .bg(move || {
-            if selected() {
+            if shelf && selected() {
                 color("selected-bg")
             } else {
                 rgba(0).into()
             }
         })
-        .text_color(move || color(if selected() { "selected-text" } else { "ink-1" }))
+        .text_color(move || {
+            let foreground = if shelf {
+                if selected() { "selected-text" } else { "ink-1" }
+            } else if settings_tab.get() != SettingsTab::Active
+                && tokens().number("workbench-high-contrast") == Some(1.0)
+            {
+                // Both titles sit on the shared system Highlight background.
+                "selected-text"
+            } else if selected() {
+                "ink-1"
+            } else {
+                "ink-2"
+            };
+            color(foreground)
+        })
+        .style_when(
+            move || !shelf && selected(),
+            |part| part.font_weight(FontWeight::MEDIUM),
+        )
         .accessibility_label(move || {
             Some(SharedString::from(
                 save_status::split_tab_accessibility_label(&naming_doc, group),
