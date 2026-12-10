@@ -33,6 +33,7 @@ mod list_items;
 mod local_patch;
 #[path = "markdown_wiki.rs"]
 pub(crate) mod markdown_wiki;
+mod paragraph_paste;
 mod plain_insert;
 mod references;
 mod resources;
@@ -564,6 +565,10 @@ impl Projection {
                     return Ok(vec![edit]);
                 }
                 if let Some((edit, verified)) = table_inline::paste_edit(self, next, step)? {
+                    *projection = Some(verified);
+                    return Ok(vec![edit]);
+                }
+                if let Some((edit, verified)) = paragraph_paste::edit(self, next, applied, step)? {
                     *projection = Some(verified);
                     return Ok(vec![edit]);
                 }

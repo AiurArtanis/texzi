@@ -42,6 +42,90 @@ fn one_paste_replaces_the_word_and_cross_paragraph_ranges_in_one_undo() {
 }
 
 #[test]
+fn cross_paragraph_list_paste_preserves_both_authored_edges() {
+    let payload = json!({
+        "text": "P\n\n- L\n\nQ",
+        "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
+    });
+    for (name, mark) in [("underscores", "__"), ("asterisks", "**")] {
+        let prefix = format!("{mark}b{mark} ");
+        let suffix = format!(" {mark}z{mark}\n\n* neighbor &amp; \\*");
+        for reverse in [false, true] {
+            let selection = if reverse { [7, 3] } else { [3, 7] };
+            let case = json!({
+                "id": format!("95-F-html-{name}-{reverse}"),
+                "source": format!("{prefix}X\n\nY{suffix}"),
+                "caretByte": prefix.len(),
+                "endByte": prefix.len() + "X\n\nY".len(),
+                "reverseSelection": reverse,
+                "untouchedSuffix": suffix,
+                "final": format!("{prefix}P\n\n- L\n\nQ{suffix}"),
+                "requiresEdit": true,
+                "steps": [
+                    {"matrixPaste": payload, "ownUndo": true, "selection": [14, 14], "save": true},
+                    {"undo": true, "selection": selection, "save": true},
+                    {"undo": false, "selection": [14, 14], "save": true},
+                ],
+            });
+            for eol in ["\n", "\r\n"] {
+                run_case(&case, eol);
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_paragraph_plain_paste_keeps_list_like_text_literal() {
+    for reverse in [false, true] {
+        let selection = if reverse { [7, 3] } else { [3, 7] };
+        let case = json!({
+            "id": format!("95-F-plain-{reverse}"),
+            "source": "__b__ X\n\nY Z",
+            "caretByte": "__b__ ".len(),
+            "endByte": "__b__ X\n\nY".len(),
+            "reverseSelection": reverse,
+            "final": "__b__ P\n\n\\- L\n\nQ Z",
+            "requiresEdit": true,
+            "steps": [
+                {"matrixPaste": {"text": "P\n- L\nQ"}, "ownUndo": true, "selection": [12, 12], "save": true},
+                {"undo": true, "selection": selection, "save": true},
+                {"undo": false, "selection": [12, 12], "save": true},
+            ],
+        });
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
+        }
+    }
+}
+
+#[test]
+fn cross_paragraph_list_paste_cannot_replace_a_source_only_definition() {
+    const SOURCE: &str = "Lead X\n\n[keep]: ./other.md\n\nY tail";
+    for reverse in [false, true] {
+        let case = json!({
+            "id": format!("95-F-definition-{reverse}"),
+            "source": SOURCE,
+            "caretByte": "Lead ".len(),
+            "endByte": SOURCE.len() - " tail".len(),
+            "reverseSelection": reverse,
+            "final": SOURCE,
+            "steps": [{
+                "matrixPaste": {
+                    "text": "P\n\n- L\n\nQ",
+                    "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
+                },
+                "preserveEditorState": true,
+                "statusContains": "原样块",
+                "save": true,
+            }],
+        });
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
+        }
+    }
+}
+
+#[test]
 fn one_coalesced_sink_change_and_individual_character_changes_share_the_q_boundary() {
     for (range, (selected, replacement), intermediate) in [
         ("word", WORD, "Q开始。"),
