@@ -33,6 +33,57 @@ impl Location {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct DeferredReport {
+    current: Location,
+    before_move: Option<Location>,
+}
+
+impl DeferredReport {
+    pub(super) fn before_move_if_current(self, current: Option<Location>) -> Option<Location> {
+        self.before_move.filter(|_| current == Some(self.current))
+    }
+}
+
+/// The size reported to the engine may already be native while its child
+/// frames still describe the prior client. Only the latest layout may recheck.
+#[derive(Default)]
+pub(super) struct LayoutReadback {
+    ticket: Option<usize>,
+    deferred: Option<DeferredReport>,
+}
+
+impl LayoutReadback {
+    pub(super) fn pending(&self) -> bool {
+        self.ticket.is_some()
+    }
+
+    pub(super) fn begin(&mut self, ticket: usize) {
+        self.ticket = Some(ticket);
+    }
+
+    pub(super) fn awaits(&self, ticket: usize) -> bool {
+        self.ticket == Some(ticket)
+    }
+
+    pub(super) fn defer(&mut self, current: Location, before_move: Option<Location>) {
+        if before_move.is_some() || self.deferred.is_none_or(|report| report.current != current) {
+            self.deferred = Some(DeferredReport {
+                current,
+                before_move,
+            });
+        }
+    }
+
+    pub(super) fn committed(&mut self, ticket: usize) -> Option<DeferredReport> {
+        if !self.awaits(ticket) {
+            return None;
+        }
+        self.ticket = None;
+        self.deferred.take()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct WorkArea {
     display: DisplayId,
@@ -362,11 +413,13 @@ pub(super) fn state_during_hold(last: WindowState, observed: WindowState) -> Opt
 
 pub(super) fn accessible_drag_band(
     work: Bounds<Points>,
-    _client: Bounds<Points>,
+    client: Bounds<Points>,
     close: Bounds<Points>,
     drag: Bounds<Points>,
 ) -> Option<Bounds<Points>> {
-    (close.is_contained_within(&work) && work.intersects(&drag)).then(|| work.intersect(&drag))
+    let available = work.intersect(&client);
+    (close.is_contained_within(&available) && available.intersects(&drag))
+        .then(|| available.intersect(&drag))
 }
 
 #[cfg(test)]
@@ -485,6 +538,53 @@ mod tests {
         let stale_title = rect(841.0, 80.0, 100.0, 38.0);
 
         assert!(accessible_drag_band(work, client, close, stale_title).is_none());
+    }
+
+    #[test]
+    fn only_the_latest_layout_replays_the_current_move_once() {
+        let before = at(PRIMARY, rect(440.0, 80.0, 550.0, 290.0));
+        let resized = at(PRIMARY, rect(440.0, 80.0, 400.0, 290.0));
+        let mut layout = LayoutReadback::default();
+        layout.defer(resized, Some(before));
+        layout.begin(1);
+        layout.begin(2);
+        layout.defer(resized, None);
+
+        assert!(layout.pending());
+        assert!(layout.committed(1).is_none());
+        assert!(layout.pending());
+        let report = layout
+            .committed(2)
+            .expect("latest layout commits the deferred report");
+        assert_eq!(report.before_move_if_current(Some(resized)), Some(before));
+        assert_eq!(report.before_move_if_current(Some(before)), None);
+        assert!(layout.committed(2).is_none());
+        assert!(!layout.pending());
+    }
+
+    #[test]
+    fn a_new_passive_location_clears_old_move_intent() {
+        let before = at(PRIMARY, rect(440.0, 80.0, 550.0, 290.0));
+        let resized = at(PRIMARY, rect(440.0, 80.0, 400.0, 290.0));
+        let passive = at(PRIMARY, rect(450.0, 80.0, 400.0, 290.0));
+        let mut layout = LayoutReadback::default();
+        layout.begin(1);
+        layout.defer(resized, Some(before));
+        layout.defer(passive, None);
+        let report = layout
+            .committed(1)
+            .expect("layout commits the latest location");
+        assert_eq!(report.before_move_if_current(Some(passive)), None);
+        assert!(!layout.pending());
+    }
+
+    #[test]
+    fn a_layout_with_no_deferred_report_does_not_recheck() {
+        let mut layout = LayoutReadback::default();
+        layout.begin(1);
+
+        assert!(layout.committed(1).is_none());
+        assert!(!layout.pending());
     }
 
     #[test]
