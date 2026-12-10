@@ -580,9 +580,6 @@ fn paragraph_break(
     } else {
         selected_break_source(projection, block, &caret, positions.end)?
     };
-    if split_item && selected_marked {
-        return None;
-    }
     if range.start < item.body.start || range.end > item.paragraph_source_end {
         return None;
     }
@@ -615,6 +612,9 @@ fn paragraph_break(
         verify(format!("{close}{insertion}{open}"))
     };
     if split_item {
+        if selected_marked {
+            return with_mark_edges(&insertion);
+        }
         return verify(insertion.clone()).or_else(|| with_mark_edges(&insertion));
     }
     let at = range.end;
@@ -664,8 +664,8 @@ fn split_selected_item(projection: &Projection, next: &Node, tr: &Transaction) -
     };
     let deletion = deletion.as_any().downcast_ref::<ReplaceStep>()?;
     let split = split.as_any().downcast_ref::<ReplaceStep>()?;
-    // Enter deletes the selected text, then splits the ordinary list item
-    // at the same position in the intermediate document.
+    // Enter deletes the selected text, then splits its list item at the
+    // same position in the intermediate document.
     if deletion.structure
         || deletion.from >= deletion.to
         || deletion.slice.open_start != 0
@@ -682,14 +682,21 @@ fn split_selected_item(projection: &Projection, next: &Node, tr: &Transaction) -
     let [left, right] = split.slice.content.children() else {
         return None;
     };
-    let ordinary_item = |node: &Node| {
-        node.ty().name() == "listItem"
+    let caret = projection.doc.resolve(deletion.from).ok()?;
+    let item = caret.node(caret.depth.checked_sub(1)?);
+    let empty_wrapper = |node: &Node| {
+        node.ty() == item.ty()
             && node.child_count() == 1
             && node.child(0).ty().name() == "paragraph"
             && node.child(0).child_count() == 0
     };
-    if !ordinary_item(left) || !ordinary_item(right) {
+    if !empty_wrapper(left) || !empty_wrapper(right) || left.attrs() != item.attrs() {
         return None;
+    }
+    match item.ty().name() {
+        "listItem" => {}
+        "taskItem" if right.attrs().get("checked") == Some(&serde_json::Value::Bool(false)) => {}
+        _ => return None,
     }
     paragraph_break(projection, next, deletion.from..deletion.to, true)
 }
