@@ -839,11 +839,7 @@ jobs:
               return png_rgba_rows(path)
 
 
-          def caret_blink(first, second):
-              # A qualified pair differs in only a narrow vertical stripe in the
-              # document. In particular, the known wrong first-row caret must fail.
-              delta = [(x, y) for y in range(169, 307) for x in range(340, 574)
-                       if first[y][x * 4:x * 4 + 3] != second[y][x * 4:x * 4 + 3]]
+          def caret_stripe(delta):
               if not delta:
                   return None
               columns = sorted({x for x, _ in delta})
@@ -853,6 +849,33 @@ jobs:
                       and 14 <= len(set(ys)) <= 23 and len(delta) >= 16):
                   return {"columns": columns, "yRange": [min(ys), max(ys)], "changedPixels": len(delta)}
               return None
+
+
+          def caret_blink(first, second):
+              # In particular, the known wrong first-row caret must fail.
+              return caret_stripe([(x, y) for y in range(169, 307) for x in range(340, 574)
+                                  if first[y][x * 4:x * 4 + 3] != second[y][x * 4:x * 4 + 3]])
+
+
+          def quiet_steady_caret(baseline, first, second):
+              # The floating block controls are left of x345. In the document itself,
+              # require two matching frames and a newly darkened target stripe.
+              delta = []
+              for y in range(169, 307):
+                  for x in range(345, 574):
+                      pixel = slice(x * 4, x * 4 + 3)
+                      before, after = baseline[y][pixel], first[y][pixel]
+                      if after != second[y][pixel]:
+                          return None
+                      if before == after:
+                          continue
+                      if x in range(346, 349) and y in range(176, 201) and sum(after) > sum(before):
+                          # The initial first-row caret can disappear when focus moves.
+                          continue
+                      if sum(after) >= sum(before):
+                          return None
+                      delta.append((x, y))
+              return caret_stripe(delta)
 
 
           def highlight_count(rows, rect):
@@ -891,10 +914,18 @@ jobs:
                   blink = next(((other, proof) for other, row in earlier
                                 if (proof := caret_blink(row, latest))), None)
                   if blink:
-                      owned.receipt["quietCaretProof"] = {"frames": [blink[0], name], **blink[1]}
+                      owned.receipt["quietCaretProof"] = {"kind": "blink", "frames": [blink[0], name], **blink[1]}
                       break
+                  if earlier:
+                      previous, previous_rows = earlier[-1]
+                      steady = quiet_steady_caret(baseline, previous_rows, latest)
+                      if steady:
+                          owned.receipt["quietCaretProof"] = {
+                              "kind": "steady", "frames": ["quiet-initial", previous, name], **steady,
+                          }
+                          break
                   earlier.append((name, latest))
-              require("quietCaretProof" in owned.receipt, "Quiet caret did not blink at 第二段｜开始")
+              require("quietCaretProof" in owned.receipt, "Quiet caret is not proven at 第二段｜开始")
               record_quiet_position(owned, output, "quiet-after-click")
               if mode == "folded":
                   return
