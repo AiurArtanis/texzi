@@ -524,6 +524,12 @@ impl Projection {
         if let Some(edits) = table_structures::transaction_edits(self, next, applied)? {
             return Ok(edits);
         }
+        if let Some((edit, verified)) =
+            paragraph_paste::edit_with_selected_list(self, next, applied)?
+        {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if let Some(edits) = list_items::transaction_edits(self, next, applied)? {
             return Ok(edits);
         }

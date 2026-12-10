@@ -3,6 +3,24 @@ use nsh_base::rich_editor::state::TransactionOrigin;
 
 const REFUSED: &str = "跨段粘贴暂不能保留原文写法，原文未变";
 
+pub(super) fn edit_with_selected_list(
+    current: &Projection,
+    next: &Node,
+    applied: &[Transaction],
+) -> Result<Option<(SourceEdit, Projection)>, String> {
+    if &current.doc == next {
+        return Ok(None);
+    }
+    let mut steps = applied.iter().flat_map(|tr| tr.steps.iter());
+    let Some(step) = steps.next().and_then(|step| step.as_any().downcast_ref()) else {
+        return Ok(None);
+    };
+    if steps.next().is_some() {
+        return Ok(None);
+    }
+    splice(current, next, applied, step, true)
+}
+
 /// The open paragraph edges join the original first and last paragraphs.
 /// Serialize the inserted slice alone, since serializing either joined
 /// paragraph could rewrite authored Markdown beyond the selected range.
@@ -12,8 +30,17 @@ pub(super) fn edit(
     applied: &[Transaction],
     step: &ReplaceStep,
 ) -> Result<Option<(SourceEdit, Projection)>, String> {
+    splice(current, next, applied, step, false)
+}
+
+fn splice(
+    current: &Projection,
+    next: &Node,
+    applied: &[Transaction],
+    step: &ReplaceStep,
+    selected_lists: bool,
+) -> Result<Option<(SourceEdit, Projection)>, String> {
     let content = &step.slice.content;
-    let is_paragraph = |node: &Node| node.ty().name() == "paragraph";
     if step.structure
         || step.from == step.to
         || step.slice.open_start != 1
@@ -35,6 +62,9 @@ pub(super) fn edit(
     {
         return Ok(None);
     }
+    if selected_lists && !(0..content.child_count()).any(|i| is_list(content.child(i))) {
+        return Ok(None);
+    }
 
     let from = current.doc.resolve(step.from).map_err(|_| REFUSED)?;
     let to = current.doc.resolve(step.to).map_err(|_| REFUSED)?;
@@ -49,6 +79,15 @@ pub(super) fn edit(
         return Ok(None);
     }
     let blocks = current.blocks.get(left..=right).ok_or(REFUSED)?;
+    let [left, middle @ .., right] = blocks else {
+        return Err(REFUSED.into());
+    };
+    // The outer endpoints are in top-level text paragraphs, so each middle
+    // block is covered in full. A list containing either endpoint stays with
+    // the ordinary list handler, as does any unsupported list structure.
+    if selected_lists && !middle.iter().any(|block| is_simple_list(&block.node)) {
+        return Ok(None);
+    }
     if blocks
         .iter()
         .any(|block| block.opaque || block.frontmatter.is_some())
@@ -56,19 +95,20 @@ pub(super) fn edit(
         return Err(REFUSED.into());
     }
     // Existing handlers still own selections spanning other known structures.
-    if blocks
-        .iter()
-        .any(|block| !is_paragraph(&block.node) || block.has_source_action())
-    {
+    if blocks.iter().any(|block| {
+        block.has_source_action()
+            || !(is_paragraph(&block.node) || selected_lists && is_simple_list(&block.node))
+    }) {
         return Ok(None);
     }
     // The rich tree cannot account for bytes that have no projected block.
     if !has_only_paragraph_source(&current.source, blocks) {
         return Err(REFUSED.into());
     }
-    let [left, .., right] = blocks else {
-        return Err(REFUSED.into());
-    };
+    if selected_lists {
+        // This path runs before the general projection's inline HTML guard.
+        super::table_inline::protect_html_pairs(&current.doc, step)?;
+    }
 
     // An inline delimiter can give one rich position two source edges. Try
     // the smallest splice first. A wider candidate may include a delimiter of
@@ -100,6 +140,29 @@ pub(super) fn edit(
         }
     }
     Err(REFUSED.into())
+}
+
+fn is_paragraph(node: &Node) -> bool {
+    node.ty().name() == "paragraph"
+}
+
+fn is_list(node: &Node) -> bool {
+    matches!(node.ty().name(), "bulletList" | "orderedList")
+}
+
+fn is_simple_list(node: &Node) -> bool {
+    is_list(node)
+        && node.child_count() > 0
+        && (0..node.child_count()).all(|i| {
+            let item = node.child(i);
+            item.ty().name() == "listItem"
+                && item.child_count() == 1
+                && item.first_child().is_some_and(|paragraph| {
+                    is_paragraph(paragraph)
+                        && paragraph.child_count() > 0
+                        && (0..paragraph.child_count()).all(|i| paragraph.child(i).is_text())
+                })
+        })
 }
 
 fn has_only_paragraph_source(source: &str, blocks: &[Block]) -> bool {
