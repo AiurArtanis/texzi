@@ -456,6 +456,7 @@ fn cross_paragraph_list_paste_replaces_fully_selected_quotes_with_entities_and_c
     replay_fully_selected_source_blocks(&[
         ("quote-entity", "> __A &amp; B__"),
         ("quote-continuation", "> First\n> second"),
+        ("quote-italic-continuation", "> First\n> _second_"),
     ]);
 }
 

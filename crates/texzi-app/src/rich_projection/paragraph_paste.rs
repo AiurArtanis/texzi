@@ -396,85 +396,123 @@ fn is_owned_source_quote(raw: &str) -> bool {
             }
             mdast::Node::Paragraph(paragraph) => {
                 let continuation = "> ".repeat(depth);
-                return owns_inline_source(
+                let prefixes: Option<Vec<_>> = raw
+                    .match_indices('\n')
+                    .map(|(offset, _)| {
+                        let at = offset + 1;
+                        let prefix = at..at + continuation.len();
+                        (raw.get(prefix.clone()) == Some(continuation.as_str())).then_some(prefix)
+                    })
+                    .collect();
+                let Some(prefixes) = prefixes else {
+                    return false;
+                };
+                let mut coverage = QuoteSource {
                     raw,
-                    &paragraph.children,
-                    start..raw.len(),
-                    &continuation,
-                );
+                    at: start,
+                    prefixes: &prefixes,
+                };
+                return owns_inline_source(&mut coverage, &paragraph.children, start..raw.len())
+                    && coverage.prefixes.is_empty();
             }
             _ => return false,
         }
     }
 }
 
+struct QuoteSource<'a> {
+    raw: &'a str,
+    at: usize,
+    prefixes: &'a [Range<usize>],
+}
+
+impl QuoteSource<'_> {
+    // An AST boundary or a text unit may follow an explicit continuation.
+    // No other gap may be consumed, and a prefix is never part of a token.
+    fn advance_to(&mut self, at: usize) -> bool {
+        if self.at == at {
+            return true;
+        }
+        let [prefix, rest @ ..] = self.prefixes else {
+            return false;
+        };
+        if prefix.start != self.at || prefix.end != at {
+            return false;
+        }
+        self.at = at;
+        self.prefixes = rest;
+        true
+    }
+
+    fn consume(&mut self, span: Range<usize>) -> bool {
+        if span.is_empty()
+            || !self.advance_to(span.start)
+            || self
+                .prefixes
+                .first()
+                .is_some_and(|prefix| prefix.start < span.end)
+        {
+            return false;
+        }
+        self.at = span.end;
+        true
+    }
+}
+
 fn owns_inline_source(
-    raw: &str,
+    source: &mut QuoteSource<'_>,
     children: &[mdast::Node],
     range: Range<usize>,
-    continuation: &str,
 ) -> bool {
-    let mut cursor = range.start;
+    if children.is_empty() || !source.advance_to(range.start) {
+        return false;
+    }
     for child in children {
         let Some(span) = child.position() else {
             return false;
         };
-        let end = span.end.offset;
-        if span.start.offset != cursor || end <= cursor || end > range.end {
+        let (start, end) = (span.start.offset, span.end.offset);
+        if end <= start || end > range.end || !source.advance_to(start) {
             return false;
         }
         let owned = match child {
-            mdast::Node::Text(text) => owns_quote_text(raw, text, cursor..end, continuation),
-            mdast::Node::Emphasis(_) | mdast::Node::Strong(_) => source_mark_content(raw, child)
-                .is_some_and(|(_, content_range, children)| {
-                    owns_inline_source(raw, children, content_range, continuation)
-                }),
+            mdast::Node::Text(text) => owns_quote_text(source, text, start..end),
+            mdast::Node::Emphasis(_) | mdast::Node::Strong(_) => {
+                source_mark_content(source.raw, child).is_some_and(|(_, content, children)| {
+                    source.consume(start..content.start)
+                        && owns_inline_source(source, children, content.clone())
+                        && source.consume(content.end..end)
+                })
+            }
             _ => false,
         };
-        if !owned {
+        if !owned || !source.advance_to(end) {
             return false;
         }
-        cursor = end;
     }
-    cursor == range.end && cursor > range.start
+    source.advance_to(range.end)
 }
 
-fn owns_quote_text(raw: &str, text: &mdast::Text, span: Range<usize>, continuation: &str) -> bool {
-    let Some(source) = raw.get(span.clone()) else {
-        return false;
-    };
-    if !source.contains('\n') && source == text.value {
-        return true;
+fn owns_quote_text(source: &mut QuoteSource<'_>, text: &mdast::Text, span: Range<usize>) -> bool {
+    if source.raw.get(span.clone()) == Some(text.value.as_str()) {
+        return source.consume(span);
     }
-    let Some(units) = super::text_map::text_units(text, raw) else {
+    let Some(units) = super::text_map::text_units(text, source.raw) else {
         return false;
     };
-    // Gaps in the text map are structural bytes, not part of its decoded
-    // text. Claim exactly one explicit prefix at the AST depth after each LF.
-    let mut prefixes = source.match_indices('\n').map(|(offset, _)| {
-        let start = span.start + offset + 1;
-        start..start + continuation.len()
-    });
-    let (mut rendered_at, mut source_at) = (0, span.start);
+    let mut rendered_at = 0;
     for (rendered, authored) in units {
         if rendered.start != rendered_at
             || rendered.is_empty()
-            || authored.is_empty()
-            || authored.start < source_at
+            || authored.start < span.start
             || authored.end > span.end
+            || !source.consume(authored)
         {
             return false;
         }
-        if source_at != authored.start {
-            let gap = source_at..authored.start;
-            if prefixes.next().as_ref() != Some(&gap) || raw.get(gap) != Some(continuation) {
-                return false;
-            }
-        }
         rendered_at = rendered.end;
-        source_at = authored.end;
     }
-    rendered_at == text.value.len() && source_at == span.end && prefixes.next().is_none()
+    rendered_at == text.value.len() && source.advance_to(span.end)
 }
 
 fn is_plain_table(table: &Node) -> bool {
@@ -625,6 +663,9 @@ mod tests {
             ("> > __Middle__", "blockquote", true),
             ("> Middle\n> continued", "blockquote", true),
             ("> Middle\r\n> continued", "blockquote", true),
+            ("> First\n> _second_", "blockquote", true),
+            ("> **First**\n> second", "blockquote", true),
+            ("> > __First__\r\n> > _second_", "blockquote", true),
             ("> > First\n> > second", "blockquote", true),
             ("> First\nsecond", "blockquote", false),
             ("> > First\n> second", "blockquote", false),
