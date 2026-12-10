@@ -1,5 +1,5 @@
 use super::{Block, MarkdownFormat, Node, Projection, ReplaceStep, SourceEdit, Transaction};
-use nsh_base::rich_editor::state::TransactionOrigin;
+use nsh_base::rich_editor::{state::TransactionOrigin, transform::ReplaceAroundStep};
 
 const REFUSED: &str = "跨段粘贴暂不能保留原文写法，原文未变";
 
@@ -52,11 +52,7 @@ fn splice(
             let block = content.child(i);
             !is_paragraph(block) && !is_pasted_list(block)
         })
-        || !applied.iter().any(|tr| {
-            tr.origin() == Some(&TransactionOrigin::Paste)
-                && tr.get_meta("paste").and_then(serde_json::Value::as_bool) == Some(true)
-                && tr.steps.len() == 1
-        })
+        || !is_paste(applied)
     {
         return Ok(None);
     }
@@ -140,6 +136,108 @@ fn splice(
     ranges.sort_by_key(|range| range.len());
 
     let inserted = MarkdownFormat::default().serialize_fragment(content);
+    verify_source_splice(current, next, ranges, &inserted)
+        .map(Some)
+        .ok_or_else(|| REFUSED.into())
+}
+
+fn is_paste(applied: &[Transaction]) -> bool {
+    applied.iter().any(|tr| {
+        tr.origin() == Some(&TransactionOrigin::Paste)
+            && tr.get_meta("paste").and_then(serde_json::Value::as_bool) == Some(true)
+            && tr.steps.len() == 1
+    })
+}
+
+/// The fitter moves the right paragraph's unselected inline tail into the
+/// last quoted paragraph. The paste ends at gap_from, before that tail.
+pub(super) fn edit_from_quote(
+    current: &Projection,
+    next: &Node,
+    applied: &[Transaction],
+    step: &ReplaceAroundStep,
+) -> Option<(SourceEdit, Projection)> {
+    if step.structure
+        || step.from >= step.gap_from
+        || step.gap_from >= step.gap_to
+        || (step.slice.open_start, step.slice.open_end) != (2, 0)
+        || step.slice.size().checked_sub(2) != Some(step.insert)
+        || !is_paste(applied)
+    {
+        return None;
+    }
+    let [inserted_quote] = step.slice.content.children() else {
+        return None;
+    };
+    let [first, list, last] = inserted_quote.content().children() else {
+        return None;
+    };
+    if inserted_quote.ty().name() != "blockquote"
+        || !is_nonempty_plain_paragraph(first)
+        || !is_nonempty_plain_paragraph(last)
+        || !is_pasted_list(list)
+        || list.child_count() == 0
+        || !list.content().children().iter().all(|item| {
+            let [paragraph] = item.content().children() else {
+                return false;
+            };
+            item.ty().name() == "listItem" && is_nonempty_plain_paragraph(paragraph)
+        })
+    {
+        return None;
+    }
+
+    let from = current.doc.resolve(step.from).ok()?;
+    let to = current.doc.resolve(step.gap_from).ok()?;
+    if from.depth != 2
+        || to.depth != 1
+        || !is_paragraph(from.parent())
+        || !is_paragraph(to.parent())
+        || from.parent_offset == 0
+        || from.parent_offset >= from.parent().content().size()
+        || to.index(0) != from.index(0) + 1
+        || step.gap_to != to.end(1)
+        || step.to != to.after(1)
+    {
+        return None;
+    }
+    let blocks = current.blocks.get(from.index(0)..=to.index(0))?;
+    let [left, right] = blocks else {
+        return None;
+    };
+    if blocks
+        .iter()
+        .any(|block| block.has_source_action() || block.frontmatter.is_some())
+        || left.node.ty().name() != "blockquote"
+        || !is_replaceable_source_block(left, &current.source)
+        || !has_only_paragraph_source(&current.source, blocks)
+    {
+        return None;
+    }
+    let starts = left.text_map.source_positions(from.pos - from.before(1));
+    let [start] = starts.as_slice() else {
+        return None;
+    };
+    let mut ends = source_edges(right, to.parent_offset);
+    ends.sort_unstable();
+    // Use the existing quote writer for subsequent lines. The authored
+    // first-line prefix is already immediately before the splice.
+    let quoted = MarkdownFormat::default().serialize_fragment(&step.slice.content);
+    let inserted = quoted.strip_prefix("> ")?;
+    verify_source_splice(
+        current,
+        next,
+        ends.into_iter().map(|end| *start..end),
+        inserted,
+    )
+}
+
+fn verify_source_splice(
+    current: &Projection,
+    next: &Node,
+    ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+    inserted: &str,
+) -> Option<(SourceEdit, Projection)> {
     for range in ranges {
         let Some(original) = current.source.get(range.clone()) else {
             continue;
@@ -147,17 +245,17 @@ fn splice(
         let replacement = if original.contains("\r\n") {
             inserted.replace('\n', "\r\n")
         } else {
-            inserted.clone()
+            inserted.to_owned()
         };
         let mut raw = current.source.clone();
         raw.replace_range(range.clone(), &replacement);
         if let Ok(projected) = Projection::parse_live(next, raw)
             && &projected.doc == next
         {
-            return Ok(Some(((range, replacement), projected)));
+            return Some(((range, replacement), projected));
         }
     }
-    Err(REFUSED.into())
+    None
 }
 
 fn is_paragraph(node: &Node) -> bool {
@@ -238,6 +336,10 @@ fn is_plain_table(table: &Node) -> bool {
                         })
                 })
         })
+}
+
+fn is_nonempty_plain_paragraph(node: &Node) -> bool {
+    is_paragraph(node) && node.child_count() > 0 && has_plain_inlines(node)
 }
 
 fn has_plain_inlines(block: &Node) -> bool {

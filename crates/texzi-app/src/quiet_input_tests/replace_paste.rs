@@ -583,22 +583,28 @@ fn cross_paragraph_list_paste_retains_the_heading_endpoint_route() {
 
 #[test]
 fn cross_paragraph_list_paste_retains_the_quote_endpoint_route() {
+    let prefix = "> Mi";
     let through = "> Middle\n\nY";
-    let case = json!({
-        "id": "95-F-quote-endpoint",
-        "source": format!("{through} Z"),
-        "caretByte": "> Mi".len(),
-        "endByte": through.len(),
-        "final": "> MiP\n>\n> - L\n>\n> Q Z",
-        "requiresEdit": true,
-        "steps": [{
-            "matrixPaste": {"text": "QA95F-PLAIN-ONLY", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
-            "ownUndo": true,
-            "save": true,
-        }],
-    });
-    for eol in ["\n", "\r\n"] {
-        run_case(&case, eol);
+    let suffix = " __z__\n\nTail &amp;";
+    for reverse in [false, true] {
+        let case = json!({
+            "id": format!("95-F-quote-endpoint-{reverse}"),
+            "source": format!("{through}{suffix}"),
+            "caretByte": prefix.len(),
+            "endByte": through.len(),
+            "reverseSelection": reverse,
+            "untouchedSuffix": suffix,
+            "final": format!("{prefix}P\n>\n> - L\n>\n> Q{suffix}"),
+            "requiresEdit": true,
+            "steps": [{
+                "matrixPaste": {"text": "QA95F-PLAIN-ONLY", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
+                "ownUndo": true,
+                "save": true,
+            }],
+        });
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
+        }
     }
 }
 

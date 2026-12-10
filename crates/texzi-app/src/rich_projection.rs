@@ -560,6 +560,16 @@ impl Projection {
         if let Some(edits) = block_styles::edits(self, next)? {
             return Ok(edits);
         }
+        if let [step] = steps.as_slice()
+            && let Some(step) = step
+                .as_any()
+                .downcast_ref::<nsh_base::rich_editor::transform::ReplaceAroundStep>()
+            && let Some((edit, verified)) =
+                paragraph_paste::edit_from_quote(self, next, applied, step)
+        {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if steps.len() == 1 {
             if let Some(step) = steps[0].as_any().downcast_ref::<ReplaceStep>() {
                 if let Some((edits, verified)) = wiki_projection::split_label(self, next, step) {
