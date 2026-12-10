@@ -85,7 +85,13 @@ struct WorkAreaTracker {
     layout: RefCell<work_area::LayoutReadback>,
     moving: Cell<bool>,
     work_area_changed_during_move: Cell<bool>,
-    drag_start: Cell<Option<work_area::Location>>,
+    drag_start: Cell<Option<DragStart>>,
+}
+
+#[derive(Clone, Copy)]
+struct DragStart {
+    location: work_area::Location,
+    native_after_dpi_resize: Option<RECT>,
 }
 
 impl WorkAreaTracker {
@@ -994,8 +1000,16 @@ pub(crate) fn move_started(surface: &Surface, id: NodeId) {
     if let Some(window) = get(surface, id)
         && let Some(tracking) = &window.work_area
     {
-        tracking.layout.borrow_mut().cancel_dpi_drag();
-        tracking.drag_start.set(native_location(window.hwnd));
+        let mut layout = tracking.layout.borrow_mut();
+        let start = native_location(window.hwnd).map(|location| DragStart {
+            location,
+            native_after_dpi_resize: layout
+                .begin_native_drag(location, || crate::window_state::window_rect(window.hwnd)),
+        });
+        if start.is_none() {
+            layout.cancel_dpi_drag();
+        }
+        tracking.drag_start.set(start);
     }
 }
 
@@ -1008,18 +1022,29 @@ pub(crate) fn move_ended(surface: &Surface, id: NodeId) {
         state_changed(surface, id);
         return;
     };
-    let before = tracking.drag_start.take();
+    let start = tracking.drag_start.take();
+    let mut before = start.map(|start| start.location);
     crate::window_state::refresh_displays(surface);
-    if let Some(before) = before
-        && let Some(landing) = native_location(window.hwnd)
-        && let Some(target) = crate::window_state::displays()
-            .into_iter()
-            .find(|display| display.id == landing.display)
-    {
-        tracking
-            .layout
-            .borrow_mut()
-            .note_dpi_drag(before, landing, &target);
+    if let Some(start) = start {
+        let landing = native_location(window.hwnd).and_then(|location| {
+            (start.native_after_dpi_resize.is_some() || start.location.display != location.display)
+                .then(|| crate::window_state::window_rect(window.hwnd))
+                .flatten()
+                .map(|native| (location, native))
+        });
+        let mut layout = tracking.layout.borrow_mut();
+        if let Some(native_before) = start.native_after_dpi_resize {
+            layout.end_native_drag(start.location, native_before, landing);
+            before = None;
+        }
+        if let Some((location, native)) = landing
+            && let Some(target) = crate::window_state::displays()
+                .into_iter()
+                .find(|display| display.id == location.display)
+            && layout.note_dpi_drag(start.location, location, native, &target)
+        {
+            before = None;
+        }
     }
     report_position(surface, &window, before);
 }
@@ -1113,6 +1138,10 @@ fn report_position(
             }
             return;
         };
+        tracking
+            .layout
+            .borrow_mut()
+            .read_dpi_position(current, || crate::window_state::window_rect(window.hwnd));
         let before_move = before_deliberate_move.filter(|before| !before.same_position(current));
         if wait_for_layout(window, tracking, state, current, before_move) {
             report_unconfirmed_state(surface, window, state);
@@ -1237,7 +1266,11 @@ fn apply_dpi_rect(
         {
             return None;
         }
-        let resize = tracking.layout.borrow().start_dpi_resize(current, scale)?;
+        let native = crate::window_state::window_rect(hwnd)?;
+        let resize = tracking
+            .layout
+            .borrow()
+            .start_dpi_resize(current, native, scale)?;
         Some((window, tracking, resize))
     });
     if let Some((_, tracking, _)) = resize {
@@ -1271,7 +1304,7 @@ fn apply_dpi_rect(
         tracking
             .layout
             .borrow_mut()
-            .finish_dpi_resize(resize, actual);
+            .finish_dpi_resize(resize, actual, rect);
         tracking.finish_move(hwnd);
         if let Some(state) = state {
             report_unconfirmed_state(surface, window, state);
