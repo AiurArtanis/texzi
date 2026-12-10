@@ -243,5 +243,264 @@
     ],
     "final": "- __ab__\\\n  __cd__\n- next\n\nTail __keep__ &amp;\n",
     "requiresEdit": true
+  },
+  {
+    "id": "list-enter-selection-authored-bold",
+    "source": "- __ab‹XY›cd__\n- next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "- __ab__\n- __cd__\n- next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-enter-selection-padded-italic",
+    "source": "*   _ab‹XY›cd_\n*   next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          7,
+          5
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "*   _ab_\n*   _cd_\n*   next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true,
+    "reverseSelection": true
+  },
+  {
+    "id": "list-enter-selection-double-mark",
+    "source": "- __*ab‹XY›cd*__\n- next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          7,
+          5
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "- __*ab*__\n- __*cd*__\n- next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true,
+    "reverseSelection": true
+  },
+  {
+    "id": "list-enter-selection-ordered-marked",
+    "source": "7)  **ab‹XY›cd**\n9)  next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "7)  **ab**\n8)  **cd**\n9)  next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-enter-selection-checked-task",
+    "source": "- [X] ab‹XY›cd\n- [ ] next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          7,
+          5
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "- [X] ab\n- [ ] cd\n- [ ] next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true,
+    "reverseSelection": true
+  },
+  {
+    "id": "list-enter-selection-italic-task",
+    "source": "* [x] _ab‹XY›cd_\n* [X] next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "* [x] _ab_\n* [ ] _cd_\n* [X] next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-enter-selection-unchecked-task",
+    "source": "- [ ] ab‹XY›cd\n- [X] next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "- [ ] ab\n- [ ] cd\n- [X] next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-enter-selection-crosses-emphasis-runs",
+    "source": "- __ab‹X__ _Y›cd_\n- next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "statusContains": "不能保真",
+        "preserveEditorState": true
+      }
+    ],
+    "final": "- __abX__ _Ycd_\n- next\n\nTail __keep__ &amp;\n",
+    "reverseSelection": true
+  },
+  {
+    "id": "list-enter-selection-crosses-task-hard-break",
+    "source": "- [X] ab‹XY\\\n  YX›cd\n- [ ] next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "statusContains": "不能保真",
+        "preserveEditorState": true
+      }
+    ],
+    "final": "- [X] abXY\\\n  YXcd\n- [ ] next\n\nTail __keep__ &amp;\n"
   }
 ]
