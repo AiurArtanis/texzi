@@ -272,6 +272,8 @@ impl Shell {
         let Some(origin) = self.writing_modes.origin.take() else {
             return;
         };
+        // The normal layout has committed. Restore scroll while native focus is pending.
+        restore_panes(self, origin.scrolls);
         // A live search owns its focus, including a search opened while
         // writing. Otherwise restore the captured receiver if still owned
         // by this editor group, or use that group's normal focus target.
@@ -304,7 +306,6 @@ impl Shell {
             let restored = same_view()
                 .then(|| self.current().map(|doc| (epoch, doc.id, origin.second)))
                 .flatten();
-            restore_panes(self, origin.scrolls);
             self.writing_modes.restored_layout.set(restored);
         }
     }
