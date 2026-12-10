@@ -349,10 +349,15 @@ fn is_plain_source_quote(node: &Node, raw: &str) -> bool {
     })
 }
 
-// Every byte in a fully covered single-line quote must be an explicit quote
-// prefix, ordinary text, or a delimiter owned by the Markdown parser.
+// Every byte in a fully covered quote must belong to explicit quote
+// syntax, a verified text unit, or a delimiter owned by the Markdown parser.
 fn is_owned_source_quote(raw: &str) -> bool {
-    if raw.contains(['\r', '\n']) {
+    if raw
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .any(|(i, &byte)| byte == b'\r' && raw.as_bytes().get(i + 1) != Some(&b'\n'))
+    {
         return false;
     }
     let Ok(ast) = import_format().parse_mdast(raw, &parse_options()) else {
@@ -366,6 +371,7 @@ fn is_owned_source_quote(raw: &str) -> bool {
     };
     let mut node = node;
     let mut start = 0;
+    let mut depth = 0;
     loop {
         if !node
             .position()
@@ -385,40 +391,128 @@ fn is_owned_source_quote(raw: &str) -> bool {
                     return false;
                 }
                 start = child_span.start.offset;
+                depth += 1;
                 node = child;
             }
             mdast::Node::Paragraph(paragraph) => {
-                return owns_inline_source(raw, &paragraph.children, start..raw.len());
+                let continuation = "> ".repeat(depth);
+                let prefixes: Option<Vec<_>> = raw
+                    .match_indices('\n')
+                    .map(|(offset, _)| {
+                        let at = offset + 1;
+                        let prefix = at..at + continuation.len();
+                        (raw.get(prefix.clone()) == Some(continuation.as_str())).then_some(prefix)
+                    })
+                    .collect();
+                let Some(prefixes) = prefixes else {
+                    return false;
+                };
+                let mut coverage = QuoteSource {
+                    raw,
+                    at: start,
+                    prefixes: &prefixes,
+                };
+                return owns_inline_source(&mut coverage, &paragraph.children, start..raw.len())
+                    && coverage.prefixes.is_empty();
             }
             _ => return false,
         }
     }
 }
 
-fn owns_inline_source(raw: &str, children: &[mdast::Node], range: Range<usize>) -> bool {
-    let mut cursor = range.start;
+struct QuoteSource<'a> {
+    raw: &'a str,
+    at: usize,
+    prefixes: &'a [Range<usize>],
+}
+
+impl QuoteSource<'_> {
+    // An AST boundary or a text unit may follow an explicit continuation.
+    // No other gap may be consumed, and a prefix is never part of a token.
+    fn advance_to(&mut self, at: usize) -> bool {
+        if self.at == at {
+            return true;
+        }
+        let [prefix, rest @ ..] = self.prefixes else {
+            return false;
+        };
+        if prefix.start != self.at || prefix.end != at {
+            return false;
+        }
+        self.at = at;
+        self.prefixes = rest;
+        true
+    }
+
+    fn consume(&mut self, span: Range<usize>) -> bool {
+        if span.is_empty()
+            || !self.advance_to(span.start)
+            || self
+                .prefixes
+                .first()
+                .is_some_and(|prefix| prefix.start < span.end)
+        {
+            return false;
+        }
+        self.at = span.end;
+        true
+    }
+}
+
+fn owns_inline_source(
+    source: &mut QuoteSource<'_>,
+    children: &[mdast::Node],
+    range: Range<usize>,
+) -> bool {
+    if children.is_empty() || !source.advance_to(range.start) {
+        return false;
+    }
     for child in children {
         let Some(span) = child.position() else {
             return false;
         };
-        let end = span.end.offset;
-        if span.start.offset != cursor || end <= cursor || end > range.end {
+        let (start, end) = (span.start.offset, span.end.offset);
+        if end <= start || end > range.end || !source.advance_to(start) {
             return false;
         }
         let owned = match child {
-            mdast::Node::Text(text) => raw.get(cursor..end) == Some(text.value.as_str()),
-            mdast::Node::Emphasis(_) | mdast::Node::Strong(_) => source_mark_content(raw, child)
-                .is_some_and(|(_, content_range, children)| {
-                    owns_inline_source(raw, children, content_range)
-                }),
+            mdast::Node::Text(text) => owns_quote_text(source, text, start..end),
+            mdast::Node::Emphasis(_) | mdast::Node::Strong(_) => {
+                source_mark_content(source.raw, child).is_some_and(|(_, content, children)| {
+                    source.consume(start..content.start)
+                        && owns_inline_source(source, children, content.clone())
+                        && source.consume(content.end..end)
+                })
+            }
             _ => false,
         };
-        if !owned {
+        if !owned || !source.advance_to(end) {
             return false;
         }
-        cursor = end;
     }
-    cursor == range.end && cursor > range.start
+    source.advance_to(range.end)
+}
+
+fn owns_quote_text(source: &mut QuoteSource<'_>, text: &mdast::Text, span: Range<usize>) -> bool {
+    if source.raw.get(span.clone()) == Some(text.value.as_str()) {
+        return source.consume(span);
+    }
+    let Some(units) = super::text_map::text_units(text, source.raw) else {
+        return false;
+    };
+    let mut rendered_at = 0;
+    for (rendered, authored) in units {
+        if rendered.start != rendered_at
+            || rendered.is_empty()
+            || authored.start < span.start
+            || authored.end > span.end
+            || !source.consume(authored)
+        {
+            return false;
+        }
+        rendered_at = rendered.end;
+    }
+    rendered_at == text.value.len() && source.advance_to(span.end)
 }
 
 fn is_plain_table(table: &Node) -> bool {
@@ -557,6 +651,9 @@ mod tests {
     #[test]
     fn source_block_splices_require_the_authored_shape() {
         assert!(!super::is_owned_source_quote("> __Middle__ <!-- KEEP -->"));
+        assert!(!super::is_owned_source_quote(
+            "> First\n> <!-- KEEP -->\n> second"
+        ));
         let editor = manager();
         for (source, node_type, eligible) in [
             ("## Middle", "heading", true),
@@ -564,17 +661,27 @@ mod tests {
             ("> Middle", "blockquote", true),
             ("> > Middle", "blockquote", true),
             ("> > __Middle__", "blockquote", true),
-            ("> Middle\n> continued", "blockquote", false),
+            ("> Middle\n> continued", "blockquote", true),
+            ("> Middle\r\n> continued", "blockquote", true),
+            ("> First\n> _second_", "blockquote", true),
+            ("> **First**\n> second", "blockquote", true),
+            ("> > __First__\r\n> > _second_", "blockquote", true),
+            ("> > First\n> > second", "blockquote", true),
+            ("> First\nsecond", "blockquote", false),
+            ("> > First\n> second", "blockquote", false),
+            ("> paragraph\n>\n> separate", "blockquote", false),
             ("> __Middle__", "blockquote", true),
             ("> **Middle**", "blockquote", true),
             ("> _Middle_", "blockquote", true),
             ("> *Middle*", "blockquote", true),
             ("> before __Middle__ after", "blockquote", true),
             ("> _before __Middle__ after_", "blockquote", true),
-            ("> __A &amp; B__", "blockquote", false),
+            ("> __A &amp; B__", "blockquote", true),
+            (r"> A \* B", "blockquote", true),
+            ("> &NotEqualTilde;", "blockquote", true),
             ("> **A**B", "blockquote", true),
             ("> [Middle](https://example.invalid)", "blockquote", false),
-            ("> &amp;", "blockquote", false),
+            ("> &amp;", "blockquote", true),
             ("| H |\n| --- |\n| V |", "table", true),
             ("| H |\n| --- |\n| <span>KEEP</span> |", "table", false),
             (
