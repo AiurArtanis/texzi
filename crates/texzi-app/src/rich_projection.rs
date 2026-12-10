@@ -169,6 +169,11 @@ fn paragraph_mark_edges(raw: &str, range: Range<usize>) -> Option<(String, Strin
     })
 }
 
+fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
+    let (close, open) = paragraph_mark_edges(raw, byte..byte)?;
+    Some(format!("{close}\n\n{open}"))
+}
+
 fn source_mark_content<'source, 'ast>(
     raw: &'source str,
     node: &'ast mdast::Node,
@@ -766,9 +771,7 @@ impl Projection {
             return None;
         }
         let raw = self.source.get(block.source.clone())?;
-        let at = byte - block.source.start;
-        let (close, open) = paragraph_mark_edges(raw, at..at)?;
-        verify(format!("{close}\n\n{open}"))
+        verify(paragraph_mark_separator(raw, byte - block.source.start)?)
     }
 
     /// Only an exact, closed deletion of one parser-owned raw block enters
