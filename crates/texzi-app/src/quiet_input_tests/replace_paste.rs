@@ -160,3 +160,96 @@ fn one_coalesced_sink_change_and_individual_character_changes_share_the_q_bounda
         }
     }
 }
+
+#[test]
+fn cross_paragraph_paste_preserves_mark_seams_and_supports_ordered_lists() {
+    const BULLET: &str = "<p>P</p><ul><li>L</li></ul><p>Q</p>";
+    const ORDERED: &str = "<p>P</p><ol><li>L</li></ol><p>Q</p>";
+    const BEFORE_MARK: &str = "<p>P</p><ul><li>L</li></ul><p>Q:</p>";
+    for (name, source, start, end, html, text, expected) in [
+        (
+            "left-marker",
+            "**b**X\n\nY Z",
+            "**b**",
+            "**b**X\n\nY",
+            BULLET,
+            "P\n\n- L\n\nQ",
+            "**b**P\n\n- L\n\nQ Z",
+        ),
+        (
+            "right-marker",
+            "A X\n\nY**z**",
+            "A ",
+            "A X\n\nY",
+            BULLET,
+            "P\n\n- L\n\nQ",
+            "A P\n\n- L\n\nQ**z**",
+        ),
+        (
+            "selection-includes-mark",
+            "__X__ left\n\nY Z",
+            "__",
+            "__X__ left\n\nY",
+            BULLET,
+            "P\n\n- L\n\nQ",
+            "P\n\n- L\n\nQ Z",
+        ),
+        (
+            "selection-ends-before-mark",
+            "A X\n\n__z__",
+            "A ",
+            "A X\n\n__",
+            BEFORE_MARK,
+            "P\n\n- L\n\nQ:",
+            "A P\n\n- L\n\nQ:__z__",
+        ),
+        (
+            "ordered",
+            "__b__ X\n\nY __z__",
+            "__b__ ",
+            "__b__ X\n\nY",
+            ORDERED,
+            "P\n\n1. L\n\nQ",
+            "__b__ P\n\n1. L\n\nQ __z__",
+        ),
+    ] {
+        for reverse in [false, true] {
+            let case = json!({
+                "id": format!("95-F-{name}-{reverse}"),
+                "source": source,
+                "caretByte": start.len(),
+                "endByte": end.len(),
+                "reverseSelection": reverse,
+                "final": expected,
+                "requiresEdit": true,
+                "steps": [{"matrixPaste": {"text": text, "html": html}, "ownUndo": true, "save": true}],
+            });
+            for eol in ["\n", "\r\n"] {
+                run_case(&case, eol);
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_paragraph_list_paste_preserves_bom_and_neighboring_line_endings() {
+    let before = "\u{feff}__b__ X\r\n\nY __z__\r\n\r\nTail &amp;\n";
+    let after = "\u{feff}__b__ P\r\n\r\n- L\r\n\r\nQ __z__\r\n\r\nTail &amp;\n";
+    let case = json!({
+        "id": "95-F-mixed-eol",
+        "originalDisk": before,
+        "source": "__b__ X\n\nY __z__\n\nTail &amp;\n",
+        "caretByte": "__b__ ".len(),
+        "endByte": "__b__ X\n\nY".len(),
+        "finalDisk": after,
+        "requiresEdit": true,
+        "stageDisks": {"step-1-save": after, "save-final": after, "undo-0": before, "redo-1": after},
+        "steps": [{
+            "matrixPaste": {"text": "P\n\n- L\n\nQ", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
+            "ownUndo": true,
+            "selection": [14, 14],
+            "save": true,
+        }],
+    });
+    run_case(&case, "mixed");
+}

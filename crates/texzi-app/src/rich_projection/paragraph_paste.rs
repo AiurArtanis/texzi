@@ -1,4 +1,4 @@
-use super::{MarkdownFormat, Node, Projection, ReplaceStep, SourceEdit, Transaction};
+use super::{Block, MarkdownFormat, Node, Projection, ReplaceStep, SourceEdit, Transaction};
 use nsh_base::rich_editor::state::TransactionOrigin;
 
 const REFUSED: &str = "跨段粘贴暂不能保留原文写法，原文未变";
@@ -21,8 +21,12 @@ pub(super) fn edit(
         || content.child_count() < 2
         || !content.first_child().is_some_and(is_paragraph)
         || !content.last_child().is_some_and(is_paragraph)
-        || (0..content.child_count())
-            .any(|i| !matches!(content.child(i).ty().name(), "paragraph" | "bulletList"))
+        || (0..content.child_count()).any(|i| {
+            !matches!(
+                content.child(i).ty().name(),
+                "paragraph" | "bulletList" | "orderedList"
+            )
+        })
         || !applied.iter().any(|tr| {
             tr.origin() == Some(&TransactionOrigin::Paste)
                 && tr.get_meta("paste").and_then(serde_json::Value::as_bool) == Some(true)
@@ -54,14 +58,11 @@ pub(super) fn edit(
         return Err(REFUSED.into());
     }
 
-    // An inline delimiter can map one rich position to two different byte
-    // edges. Refuse an ambiguous splice instead of guessing which side owns it.
-    let [start] = left.text_map.source_positions(from.parent_offset + 1)[..] else {
-        return Err(REFUSED.into());
-    };
-    let [end] = right.text_map.source_positions(to.parent_offset + 1)[..] else {
-        return Err(REFUSED.into());
-    };
+    // At a paragraph edge the selection owns the complete inline spelling on
+    // its side of the splice. Inside a paragraph retain the longest untouched
+    // prefix and suffix, including delimiters of neighboring marks.
+    let start = source_edge(left, from.parent_offset, true).ok_or(REFUSED)?;
+    let end = source_edge(right, to.parent_offset, false).ok_or(REFUSED)?;
     let range = start..end;
     let original = current.source.get(range.clone()).ok_or(REFUSED)?;
     let mut replacement = MarkdownFormat::default().serialize_fragment(content);
@@ -75,4 +76,19 @@ pub(super) fn edit(
         return Err(REFUSED.into());
     }
     Ok(Some(((range, replacement), projected)))
+}
+
+fn source_edge(block: &Block, offset: usize, start: bool) -> Option<usize> {
+    if offset == 0 {
+        return Some(block.source.start);
+    }
+    if offset == block.node.content().size() {
+        return Some(block.source.end);
+    }
+    let positions = block.text_map.source_positions(offset + 1).into_iter();
+    if start {
+        positions.max()
+    } else {
+        positions.min()
+    }
 }
