@@ -285,3 +285,113 @@ fn cross_paragraph_list_paste_replaces_fully_selected_inline_marks() {
         }
     }
 }
+
+#[test]
+fn cross_paragraph_list_paste_preserves_source_across_three_or_more_paragraphs() {
+    let payload = json!({
+        "text": "P\n\n- L\n\nQ",
+        "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
+    });
+    for (name, prefix, middle, suffix) in [
+        (
+            "three",
+            "__左__ ",
+            "完全选中的一段",
+            " __右__\n\nTail &amp;",
+        ),
+        (
+            "four",
+            "__左__ ",
+            "Second\n\nThird",
+            " __右__\n\nTail &amp;",
+        ),
+        ("outside-entity", "A &amp; ", "整段已选", " Z"),
+        (
+            "selected-entity",
+            "__b__ ",
+            "Selected &amp; entity",
+            " __z__",
+        ),
+    ] {
+        let selected = format!("X\n\n{middle}\n\nY");
+        for reverse in [false, true] {
+            let case = json!({
+                "id": format!("95-F-paragraph-chain-{name}-{reverse}"),
+                "source": format!("{prefix}{selected}{suffix}"),
+                "caretByte": prefix.len(),
+                "endByte": prefix.len() + selected.len(),
+                "reverseSelection": reverse,
+                "untouchedSuffix": suffix,
+                "final": format!("{prefix}P\n\n- L\n\nQ{suffix}"),
+                "requiresEdit": true,
+                "steps": [{"matrixPaste": payload, "ownUndo": true, "save": true}],
+            });
+            for eol in ["\n", "\r\n"] {
+                run_case(&case, eol);
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_paragraph_list_paste_keeps_existing_structural_routes() {
+    let payload = json!({
+        "text": "P\n\n- L\n\nQ",
+        "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
+    });
+    let heading = json!({
+        "id": "95-F-selected-heading",
+        "source": "A X\n\n## Middle\n\nY Z",
+        "caretByte": 2,
+        "endByte": "A X\n\n## Middle\n\nY".len(),
+        "final": "A P\n\n- L\n\nQ Z",
+        "requiresEdit": true,
+        "steps": [{"matrixPaste": payload, "ownUndo": true, "save": true}],
+    });
+    for (label, middle, status) in [
+        ("list", "- Middle", "列表结构操作"),
+        ("fence", "```sh\nopaque source\n```", "原文未变"),
+        ("html", "<section>\nraw HTML\n</section>", "原样块"),
+    ] {
+        let through = format!("A X\n\n{middle}\n\nY");
+        let source = format!("{through} Z");
+        let case = json!({
+            "id": format!("95-F-protected-selected-{label}"),
+            "source": source,
+            "caretByte": 2,
+            "endByte": through.len(),
+            "final": source,
+            "steps": [{"matrixPaste": payload, "preserveEditorState": true, "statusContains": status, "save": true}],
+        });
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
+        }
+    }
+    for eol in ["\n", "\r\n"] {
+        run_case(&heading, eol);
+    }
+}
+
+#[test]
+fn cross_paragraph_list_paste_preserves_mixed_endings_across_three_paragraphs() {
+    let before = "\u{feff}__b__ X\r\n\nMiddle\r\n\r\nY __z__\r\n\r\nTail &amp;\n";
+    let after = "\u{feff}__b__ P\r\n\r\n- L\r\n\r\nQ __z__\r\n\r\nTail &amp;\n";
+    let case = json!({
+        "id": "95-F-three-paragraph-mixed-eol-reverse",
+        "originalDisk": before,
+        "source": "__b__ X\n\nMiddle\n\nY __z__\n\nTail &amp;\n",
+        "caretByte": "__b__ ".len(),
+        "endByte": "__b__ X\n\nMiddle\n\nY".len(),
+        "reverseSelection": true,
+        "finalDisk": after,
+        "requiresEdit": true,
+        "stageDisks": {"step-1-save": after, "save-final": after, "undo-0": before, "redo-1": after},
+        "steps": [{
+            "matrixPaste": {"text": "P\n\n- L\n\nQ", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
+            "ownUndo": true,
+            "selection": [14, 14],
+            "save": true,
+        }],
+    });
+    run_case(&case, "mixed");
+}

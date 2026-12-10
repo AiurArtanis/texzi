@@ -42,21 +42,33 @@ pub(super) fn edit(
     let right = to.index(0);
     if from.depth != 1
         || to.depth != 1
-        || right != left + 1
+        || right <= left
         || !is_paragraph(from.parent())
         || !is_paragraph(to.parent())
     {
         return Ok(None);
     }
-    let left = &current.blocks[left];
-    let right = &current.blocks[right];
-    let gap = current
-        .source
-        .get(left.source.end..right.source.start)
-        .ok_or(REFUSED)?;
-    if left.opaque || right.opaque || !gap.bytes().all(|byte| byte.is_ascii_whitespace()) {
+    let blocks = current.blocks.get(left..=right).ok_or(REFUSED)?;
+    if blocks
+        .iter()
+        .any(|block| block.opaque || block.frontmatter.is_some())
+    {
         return Err(REFUSED.into());
     }
+    // Existing handlers still own selections spanning other known structures.
+    if blocks
+        .iter()
+        .any(|block| !is_paragraph(&block.node) || block.has_source_action())
+    {
+        return Ok(None);
+    }
+    // The rich tree cannot account for bytes that have no projected block.
+    if !has_only_paragraph_source(&current.source, blocks) {
+        return Err(REFUSED.into());
+    }
+    let [left, .., right] = blocks else {
+        return Err(REFUSED.into());
+    };
 
     // An inline delimiter can give one rich position two source edges. Try
     // the smallest splice first. A wider candidate may include a delimiter of
@@ -90,6 +102,20 @@ pub(super) fn edit(
     Err(REFUSED.into())
 }
 
+fn has_only_paragraph_source(source: &str, blocks: &[Block]) -> bool {
+    blocks
+        .iter()
+        .all(|block| source.get(block.source.clone()).is_some())
+        && blocks.windows(2).all(|pair| {
+            source
+                .get(pair[0].source.end..pair[1].source.start)
+                .is_some_and(|gap| {
+                    gap.bytes()
+                        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+                })
+        })
+}
+
 fn source_edges(block: &Block, offset: usize) -> Vec<usize> {
     // At a paragraph boundary the splice can own the complete markup on the
     // selected side, including delimiters prior to or after its visible text.
@@ -100,4 +126,26 @@ fn source_edges(block: &Block, offset: usize) -> Vec<usize> {
         return vec![block.source.end];
     }
     block.text_map.source_positions(offset + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::manager;
+    use super::{Projection, has_only_paragraph_source};
+
+    #[test]
+    fn paragraph_chain_rejects_unmapped_bytes_in_each_gap() {
+        let editor = manager();
+        let projection = Projection::parse(editor.schema(), "X\n\nM\n\nY".into()).unwrap();
+        assert_eq!(projection.blocks.len(), 3);
+        assert!(has_only_paragraph_source(
+            &projection.source,
+            &projection.blocks
+        ));
+        for gap in [2..3, 5..6] {
+            let mut source = projection.source.clone();
+            source.replace_range(gap, "!");
+            assert!(!has_only_paragraph_source(&source, &projection.blocks));
+        }
+    }
 }
