@@ -54,6 +54,7 @@ pub(super) struct WindowSession {
     queued_target: Cell<Option<bool>>,
     motion: Signal<Option<f32>>,
     folder_before_zen: Cell<Option<bool>>,
+    folder_suspended: Signal<bool>,
     restoring_folder: Cell<bool>,
     native: Cell<Option<nsh_platform_windows::ZenFullScreen>>,
     #[cfg(test)]
@@ -106,11 +107,20 @@ impl WindowSession {
             queued_target: Cell::new(None),
             motion: signal(None),
             folder_before_zen: Cell::new(None),
+            folder_suspended: signal(false),
             restoring_folder: Cell::new(false),
             native: Cell::new(None),
             #[cfg(test)]
             native_probe: RefCell::new(None),
         }
+    }
+
+    pub(super) fn folder_search_suspended(&self) -> bool {
+        self.folder_suspended.get()
+    }
+
+    pub(super) fn reveal_folder_search(&self) {
+        self.folder_suspended.set(false);
     }
 
     pub(super) fn restoring_folder_search(&self) -> bool {
@@ -463,7 +473,7 @@ impl Shell {
                     .get()
                     .unwrap_or_else(|| self.compact_drawer.get_untracked());
                 self.zen_window.folder_before_zen.set(Some(drawer));
-                self.panel.set(String::new());
+                self.zen_window.folder_suspended.set(true);
             } else {
                 self.zen_window.folder_before_zen.set(None);
                 if !keep_find && !matches!(panel.as_str(), "" | "outline") {
@@ -473,10 +483,10 @@ impl Shell {
             None
         } else {
             let drawer = self.zen_window.folder_before_zen.take();
-            if drawer.is_some() && panel.is_empty() {
+            if panel == "folder" && self.zen_window.folder_search_suspended() {
                 self.zen_window.restoring_folder.set(true);
-                self.panel.set("folder".into());
             }
+            self.zen_window.reveal_folder_search();
             drawer
         };
         self.zen.set(enter);

@@ -1521,8 +1521,12 @@ impl Shell {
         }
     }
 
+    fn folder_search_visible(&self) -> bool {
+        self.panel.get() == "folder" && !self.zen_window.folder_search_suspended()
+    }
+
     fn inline_sidebar_open(&self) -> bool {
-        self.panel.get() == "folder"
+        self.folder_search_visible()
             || self.toolbox_visible()
             || (self.sidebar.get() && !self.zen.get() && !self.settings_active())
     }
@@ -3155,13 +3159,14 @@ impl Shell {
         {
             return;
         }
-        if self.panel.get() == goto_line::PANEL {
+        let panel = self.panel.get();
+        if panel == goto_line::PANEL {
             goto_line::escape(self);
-        } else if self.panel.get() == language_picker::PANEL {
+        } else if panel == language_picker::PANEL {
             language_picker::escape(self);
-        } else if self.panel.get() == text_transform_panel::PANEL {
+        } else if panel == text_transform_panel::PANEL {
             text_transform_panel::escape(self);
-        } else if !self.panel.get().is_empty() {
+        } else if !panel.is_empty() && (panel != "folder" || self.folder_search_visible()) {
             self.close_panel();
         } else if outline_panel::dismiss_drawer(self) {
             // The outline consumed this Escape.
@@ -3436,6 +3441,7 @@ impl Shell {
                 if !self.zen.get() {
                     self.drawer().set(true);
                 }
+                self.zen_window.reveal_folder_search();
                 self.panel.set("folder".into());
             }
             "texzi.file.new"=>self.add_blank(),"texzi.file.open"=>self.pick(false),"texzi.folder.open"=>self.pick(true),
@@ -5488,10 +5494,12 @@ fn file_sidebar_with_top(
     let drop = s.clone();
     let close = s.clone();
     let header = s.clone();
-    let panel = s.panel;
-    // An editor overlay can change `panel` without changing the sidebar.
+    // An editor overlay can change the panel without changing the sidebar.
     // Keep a visible toolbox mounted so its initial focus never replaces it.
-    let folder_search = computed(move || panel.get() == "folder");
+    let folder_search = computed({
+        let shell = s.clone();
+        move || shell.folder_search_visible()
+    });
     let width = s.sidebar_width;
     let toolbox_width = s.toolbox_width;
     let toolbox_active = computed({
@@ -6398,7 +6406,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                         let shell = compact_side.clone();
                         move || {
                             window_metrics::sidebar_is_drawer(shell.content_width())
-                                && (nav_panel.get() == "folder"
+                                && (shell.folder_search_visible()
                                     || shell.toolbox_visible()
                                     || (shell.compact_drawer.get()
                                         && !zen.get()

@@ -521,7 +521,18 @@ fn zen_folder_sidebar_retains_the_compact_drawer_and_restores_the_previous_focus
         resize(&mut workbench, 560.0);
         workbench.command(FOLDER_SEARCH);
         let original = folder_search_frame(&mut workbench);
-        assert!(original.open() && workbench.shell.compact_drawer.get_untracked());
+        let drawer_open = |workbench: &mut Workbench| {
+            let drawer = workbench.shell.compact_drawer;
+            inspect(&mut workbench.core, move || drawer.get())
+        };
+        let has_sidebar_focus = |workbench: &mut Workbench| {
+            let focus = workbench.shell.sidebar_focus;
+            inspect(&mut workbench.core, move || focus.get())
+        };
+        assert!(
+            original.open() && drawer_open(&mut workbench),
+            "{original:?}"
+        );
         let original_input = original.input.expect("compact search input");
         let shell = workbench.shell.clone();
         inspect(&mut workbench.core, move || shell.focus_group(2));
@@ -536,16 +547,13 @@ fn zen_folder_sidebar_retains_the_compact_drawer_and_restores_the_previous_focus
             .core
             .set_states(focused, nsh_core::tailwind::state::FOCUSED);
         workbench.pump();
-        assert_eq!(
-            workbench.shell.sidebar_focus.get_untracked(),
-            search_was_focused
-        );
+        assert_eq!(has_sidebar_focus(&mut workbench), search_was_focused);
 
         workbench.command(TOGGLE);
         workbench.frames(28);
         assert!(workbench.sample().zen && folder_search_frame(&mut workbench).concealed());
         resize(&mut workbench, 1100.0);
-        assert!(!workbench.shell.compact_drawer.get_untracked());
+        assert!(!drawer_open(&mut workbench));
         workbench.focus.clear();
         workbench.autofocus.clear();
 
@@ -556,7 +564,10 @@ fn zen_folder_sidebar_retains_the_compact_drawer_and_restores_the_previous_focus
         workbench.frames(28);
         assert!(!workbench.sample().zen, "the first Escape must exit Zen");
         let restored = folder_search_frame(&mut workbench);
-        assert!(restored.open() && workbench.shell.compact_drawer.get_untracked());
+        assert!(
+            restored.open() && drawer_open(&mut workbench),
+            "{restored:?}"
+        );
         let restored_input = restored.input.expect("remounted compact search input");
         assert_ne!(restored_input, original_input);
         assert!(!workbench.autofocus.contains(&restored_input));
@@ -570,11 +581,115 @@ fn zen_folder_sidebar_retains_the_compact_drawer_and_restores_the_previous_focus
             .core
             .set_states(restored_focus, nsh_core::tailwind::state::FOCUSED);
         workbench.pump();
-        assert_eq!(
-            workbench.shell.sidebar_focus.get_untracked(),
-            search_was_focused
-        );
+        assert_eq!(has_sidebar_focus(&mut workbench), search_was_focused);
     }
+}
+
+#[test]
+fn zen_folder_sidebar_preserves_current_file_selection_scope() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    let shell = workbench.shell.clone();
+    let document = inspect(&mut workbench.core, move || {
+        shell.add_with_mode(
+            NativeView::fixture("cat cat"),
+            Some("scope.txt".into()),
+            Some(false),
+        )
+    });
+    workbench.pump();
+    let doc = document.clone();
+    inspect(&mut workbench.core, move || {
+        let (snapshot, epoch) = doc.source.search_snapshot().unwrap();
+        doc.source
+            .select(
+                snapshot.revision.0,
+                epoch,
+                nsh_base::editor::ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(0, 3)],
+                },
+            )
+            .unwrap();
+    });
+    workbench.pump();
+    workbench.command(FOLDER_SEARCH);
+    let shell = workbench.shell.clone();
+    let input = inspect(&mut workbench.core, move || {
+        assert!(shell.folder_search_visible());
+        shell
+            .folder_search_input
+            .node()
+            .expect("mounted search field")
+    });
+    workbench.core.input_changed(input, "cat", 1);
+    assert!(workbench.core.component_event(
+        input,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: "cat".into(),
+            count: 1,
+        },
+    ));
+    workbench.pump();
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || {
+        let (scoped, available, _) = find_panel::sidebar_scope(&shell);
+        assert!(!scoped && available);
+        find_panel::sidebar_toggle(&shell, find_panel::Toggle::Selection);
+    });
+
+    let read = |workbench: &mut Workbench| {
+        let shell = workbench.shell.clone();
+        let doc = document.clone();
+        inspect(&mut workbench.core, move || {
+            assert!(
+                shell
+                    .current()
+                    .is_some_and(|current| Rc::ptr_eq(&current, &doc))
+            );
+            assert_eq!(shell.search_query.get(), "cat");
+            assert_eq!(doc.source.snapshot().unwrap().selections.ranges, [(0, 3)]);
+            let (scoped, available, _) = find_panel::sidebar_scope(&shell);
+            assert!(scoped && available, "the selected search scope was lost");
+            let ranges = find_panel::sidebar_rows(&shell).map(|(hits, _)| {
+                hits.into_iter()
+                    .map(|hit| hit.source_match)
+                    .collect::<Vec<_>>()
+            });
+            (shell.folder_search_input.node(), ranges)
+        })
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        workbench.next();
+        if let (_, Some(ranges)) = read(&mut workbench) {
+            assert_eq!(ranges, [0..3]);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the search index did not complete"
+        );
+        std::thread::yield_now();
+    }
+    workbench.command(TOGGLE);
+    workbench.frames(28);
+    assert!(workbench.sample().zen);
+    assert_eq!(read(&mut workbench), (None, Some(vec![0..3])));
+
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.handle_escape());
+    workbench.pump();
+    workbench.frames(28);
+    assert!(!workbench.sample().zen);
+    let (restored_input, ranges) = read(&mut workbench);
+    assert!(restored_input.is_some());
+    assert_eq!(ranges, Some(vec![0..3]));
 }
 
 #[test]
