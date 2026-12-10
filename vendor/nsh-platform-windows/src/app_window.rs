@@ -1154,7 +1154,8 @@ fn controls_reachable(
     let work = display.visible_bounds;
     let button = view_bounds(&close, state, display)?;
     let band = view_bounds(&drag, state, display)?;
-    let Some(visible) = work_area::accessible_drag_band(work, button, band) else {
+    let Some(visible) = work_area::accessible_drag_band(work, state.content_bounds, button, band)
+    else {
         return Some(false);
     };
     let scale = display.scale_factor / state.scale_factor;

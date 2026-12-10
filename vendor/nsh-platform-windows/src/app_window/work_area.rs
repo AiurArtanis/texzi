@@ -362,6 +362,7 @@ pub(super) fn state_during_hold(last: WindowState, observed: WindowState) -> Opt
 
 pub(super) fn accessible_drag_band(
     work: Bounds<Points>,
+    _client: Bounds<Points>,
     close: Bounds<Points>,
     drag: Bounds<Points>,
 ) -> Option<Bounds<Points>> {
@@ -454,11 +455,36 @@ mod tests {
     fn a_close_control_touching_the_work_area_by_one_point_is_not_reachable() {
         let work = rect(0.0, 0.0, 800.0, 600.0);
         let band = rect(0.0, 0.0, 860.0, 38.0);
-        assert!(accessible_drag_band(work, rect(799.0, 7.0, 27.0, 27.0), band).is_none());
+        assert!(accessible_drag_band(work, work, rect(799.0, 7.0, 27.0, 27.0), band).is_none());
         assert_eq!(
-            accessible_drag_band(work, rect(773.0, 7.0, 27.0, 27.0), band),
+            accessible_drag_band(work, work, rect(773.0, 7.0, 27.0, 27.0), band),
             Some(rect(0.0, 0.0, 800.0, 38.0))
         );
+    }
+
+    #[test]
+    fn a_stale_close_control_outside_the_live_client_is_inaccessible() {
+        let work = rect(0.0, 0.0, 1000.0, 800.0);
+        let client = rect(440.0, 80.0, 400.0, 290.0);
+        let title = rect(440.0, 80.0, 550.0, 38.0);
+        let stale_close = rect(953.0, 86.0, 27.0, 27.0);
+        let fitted_close = rect(803.0, 86.0, 27.0, 27.0);
+
+        assert!(accessible_drag_band(work, client, stale_close, title).is_none());
+        assert_eq!(
+            accessible_drag_band(work, client, fitted_close, title),
+            Some(rect(440.0, 80.0, 400.0, 38.0))
+        );
+    }
+
+    #[test]
+    fn a_drag_band_outside_the_live_client_is_inaccessible() {
+        let work = rect(0.0, 0.0, 1000.0, 800.0);
+        let client = rect(440.0, 80.0, 400.0, 290.0);
+        let close = rect(803.0, 86.0, 27.0, 27.0);
+        let stale_title = rect(841.0, 80.0, 100.0, 38.0);
+
+        assert!(accessible_drag_band(work, client, close, stale_title).is_none());
     }
 
     #[test]
