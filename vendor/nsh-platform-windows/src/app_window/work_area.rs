@@ -786,6 +786,94 @@ mod tests {
         }
     }
 
+    fn cross_dpi_drag_with_pending_layout()
+    -> (Tracker, LayoutReadback, [Display; 3], Location, Location) {
+        let mut screens = displays();
+        screens[2].scale_factor = 1.5;
+        let original = native_at(DETACHED, rect(880.0, 40.0, 400.0, 350.0), 1.0);
+        let stale = native_at(SURVIVOR, rect(-750.0, 40.0, 400.0, 350.0), 1.0);
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.observe(original, &screens, false, |_| panic!()),
+            Decision::Publish
+        );
+        let mut layout = LayoutReadback::default();
+        layout.begin(1);
+        layout.defer(stale, Some(original));
+        (tracker, layout, screens, original, stale)
+    }
+
+    #[test]
+    fn dpi_suggested_resize_preserves_the_cross_monitor_drag_anchor() {
+        let (mut tracker, mut layout, screens, original, stale) =
+            cross_dpi_drag_with_pending_layout();
+        assert!(layout.committed(1));
+        assert_eq!(
+            layout.position_intent(stale, None, stale.at_display_scale(&screens[2])),
+            None
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+
+        // The suggested outer resize was applied to the same HWND on T.
+        // Its resulting visible DIP bounds differ from the exit-drag read.
+        let placed = native_at(SURVIVOR, rect(-730.0, 50.0, 600.0, 480.0), 1.5);
+        layout.begin(2);
+        layout.defer(placed, None);
+        assert!(
+            !layout.committed(1),
+            "the old layout cannot acknowledge the resize"
+        );
+        assert!(layout.committed(2));
+        let deliberate = layout.position_intent(placed, None, true).unwrap();
+        assert_eq!(
+            tracker.observe(placed, &screens, deliberate, |_| panic!()),
+            Decision::Publish
+        );
+
+        let remaining = [screens[0].clone(), screens[2].clone()];
+        assert_eq!(
+            tracker.observe(placed, &remaining, false, |_| panic!()),
+            Decision::Publish,
+            "removing S after the completed drag must keep the window on T"
+        );
+        assert_eq!(tracker.anchor.unwrap().1, placed);
+        assert_eq!(layout.position_intent(placed, None, true), Some(false));
+    }
+
+    #[test]
+    fn an_unattributed_resize_must_not_inherit_the_cross_monitor_drag() {
+        let (mut tracker, mut layout, screens, original, _) = cross_dpi_drag_with_pending_layout();
+        let displaced = native_at(SURVIVOR, rect(-730.0, 50.0, 600.0, 480.0), 1.5);
+        layout.begin(2);
+        layout.defer(displaced, None);
+        assert!(!layout.committed(1));
+        assert!(layout.committed(2));
+        let deliberate = layout.position_intent(displaced, None, true).unwrap();
+        assert!(!deliberate);
+        assert_eq!(
+            tracker.observe(displaced, &screens, deliberate, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+    }
+
+    #[test]
+    fn a_different_landing_display_must_not_inherit_the_cross_monitor_drag() {
+        let (mut tracker, mut layout, screens, original, _) = cross_dpi_drag_with_pending_layout();
+        let displaced = native_at(PRIMARY, rect(14.0, 60.0, 600.0, 480.0), 1.0);
+        layout.begin(2);
+        layout.defer(displaced, None);
+        assert!(!layout.committed(1));
+        assert!(layout.committed(2));
+        let deliberate = layout.position_intent(displaced, None, true).unwrap();
+        assert!(!deliberate);
+        assert_eq!(
+            tracker.observe(displaced, &screens, deliberate, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+    }
+
     #[test]
     fn pending_geometry_preserves_actual_focus_visibility_and_minimization() {
         let confirmed = rect(0.0, 0.0, 800.0, 600.0);
