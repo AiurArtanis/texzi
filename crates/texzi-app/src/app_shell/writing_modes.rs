@@ -283,18 +283,17 @@ impl Shell {
                     == origin.document.as_ref().map(std::rc::Weak::as_ptr)
                 && self.current().as_ref().map(|doc| doc.displayed_rich()) == origin.rich
         };
-        if same_view()
-            && self.goto_line.focus_epoch() == focus_epoch
-            && !find_panel::owns_open_panel(self)
-            && !self.modal.get()
-            && self.window.state().is_none_or(|window| window.focused)
-        {
-            let restored = self.finish_writing_focus(origin.focus).await;
-            if !restored
-                && self.writing_transition_is_current(epoch)
-                && self.goto_line.focus_epoch() == focus_epoch
+        let can_restore_focus = || {
+            self.writing_transition_is_current(epoch)
                 && same_view()
-            {
+                && self.goto_line.focus_epoch() == focus_epoch
+                && !find_panel::owns_open_panel(self)
+                && !self.modal.get()
+                && self.window.state().is_none_or(|window| window.focused)
+        };
+        if can_restore_focus() {
+            let restored = self.finish_writing_focus(origin.focus).await;
+            if !restored && can_restore_focus() {
                 if let Some(anchor) = origin.anchor.filter(|anchor| anchor.node().is_some()) {
                     anchor.focus();
                 } else {
