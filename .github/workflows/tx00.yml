@@ -1,27 +1,33 @@
 name: TX-00 95-F disposable HTML clipboard
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      probe_only:
+        description: Read-only runner preflight (false runs both owned-window arms)
+        type: boolean
+        default: true
 permissions:
   contents: read
   actions: read
 jobs:
-  native-clipboard:
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/v060-95f-hosted-qa' && github.repository == 'AiurArtanis/texzi' }}
+  native-animation:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/v060-110-hosted-qa' && github.repository == 'AiurArtanis/texzi' }}
     runs-on: windows-2025
     timeout-minutes: 14
     steps:
-      - name: Probe the interactive session and replay one Texzi HTML paste
+      - name: Check the interactive session and compare native Zen transitions
         shell: pwsh
         env:
+          QA_PROBE_ONLY: ${{ inputs.probe_only }}
           QA_ARTIFACT_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $script = Join-Path $env:RUNNER_TEMP 'texzi-95f-hosted.py'
+          $script = Join-Path $env:RUNNER_TEMP 'texzi-110-hosted.py'
           @'
           """One disposable, opt-in Windows runner. All input uses Agent Desktop."""
           import ctypes as C
           from ctypes import wintypes as W
           import hashlib
-          import html
           import json
           import os
           from pathlib import Path
@@ -32,11 +38,11 @@ jobs:
           import sys
           import tarfile
           import time
+          from threading import Event, Thread
           from urllib.request import Request, urlopen
           import zipfile
-          import zlib
 
-          REF = "refs/heads/codex/v060-95f-hosted-qa"
+          REF = "refs/heads/codex/v060-110-hosted-qa"
           REPO = "AiurArtanis/texzi"
           COMMIT = "76736f89af1547dbfc6dd8654af9fad88cbd1d72"
           RUN = 48473465673
@@ -47,131 +53,14 @@ jobs:
           AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
           AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
           AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
-          QUIET_NAME = "quiet-md-0.2.3-windows-x64-setup.exe"
-          QUIET_SETUP_SHA = "66498865b63715f204d30af25c3a5edc719502133cd2a7ba99c442a500739e47"
-          QUIET = "cadacf76e2c2cdd1b10749a68d620efdb66152a44246c79eb921a5db422f8ad4"
-          QUIET_DLL = "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"
-          EXTRACTOR_REF = "aa211ee002394ce74dcffa2c35aac22454deaf06"
-          EXTRACTOR_ZIP = "d987918fa192bd05c775492be3f49b73cba526d74102c6bf7d81839c6ca445fa"
-          EXTRACTOR_EXE = "7a648c331807b539af90f84862eec33bab01e149b6137a6deb1819e27a3d58c3"
-          SOURCE = (
-              '第一段 __bold__ 末尾\n\n第二段开始。\n\n'
-              '选外 [ref][id]、&amp;、\\* 保留。\n\n[id]: ./本地文件.md "标题"'
-          ).encode("utf-8")
-          PAYLOAD = "- 前项\n- 第二项\n- 尾项"
-          HTML_CASE = '95F-cross-list-forward'
-          HTML_SOURCE = '# QA95-F 标题 ##\n\n首段 __保留__，截首\n\n截尾，第二段余文。\n\n* 邻项 &amp; 与 \\* 保留\n* [邻引用][keep]\n\n[keep]: ./邻档.md "定义"'.encode()
-          HTML_SELECTION = (40, 54)
-          HTML_SELECTED_TEXT = ("截首\n截尾", "截首\n\n截尾")
-          HTML_FRAGMENT = '<p>接入</p><ul><li>插项甲</li><li>插项乙</li></ul><p>收束</p>'
-          HTML_EXPECTED = '# QA95-F 标题 ##\n\n首段 __保留__，接入\n\n- 插项甲\n- 插项乙\n\n收束，第二段余文。\n\n* 邻项 &amp; 与 \\* 保留\n* [邻引用][keep]\n\n[keep]: ./邻档.md "定义"'.encode()
-          HTML_FALLBACK = "QA95F-PLAIN-FALLBACK-ONLY"
-          PREFIX = "QA95F|"
-          END = 36
-          START = 19
-          REVERSE_TEXT = SOURCE[START:END].decode("utf-8")
-          REVERSE_VISIBLE_COUNT = len(REVERSE_TEXT.replace("\n\n", "\n"))
-          GUARD = b"QA95-F hosted guard. Keep these bytes.\n"
-          REDO = {"texzi": "ctrl+y", "quiet": "ctrl+shift+z"}
-          PRIOR_FOLDED = {
-              "run": 48481493060,
-              "attempt": 1,
-              "receiptSha256": "31aa8ad120fb968ac0edb19bf525a87796d51a0091ce461404df2db561f9a7d1",
-          }
-          PRIOR_REVERSE = {
-              "run": 48482935122,
-              "attempt": 1,
-              "receiptSha256": "119b0b19caa16bd919158b0afab4e3a549a361d67019abb2627fc33164f6bccc",
-          }
-          QUIET_FRAME_SIZE = (986, 616)
-          QUIET_CLIENT_SIZE = (984, 615)
-          QUIET_CLIENT_IN_FRAME = (1, 0)
-          QUIET_FOLDED = (395, 222)
-          QUIET_REVERSE_HEAD = (437, 188)
-          QUIET_CALIBRATION = {
-              "frameSha256": "6f436bf5ba337a6dd7e8fc3fc72112b2e8d2d258fc8eb5e2082ce4e33d2721e5",
-              "patches": {
-                  (342, 105, 542, 144): "19ba0a784ac368edc109a1e3d5748d25c4425bf715473c6f3a2a77e1466fca89",
-                  (357, 176, 473, 200): "76b004d924d5ad529df2bbb9cfd6b87c7e99a1a50dbcf7e94116cdbe7433d875",
-                  (346, 208, 436, 236): "d72349391b6208b29bd814599adbee817b14e67fcedb28723e2af3d875984dc2",
-                  (346, 245, 565, 271): "56cf12af030faee139d3cc692c57e9e804da90d6b926a2edd285c97797c63508",
-              },
-          }
-          QUIET_DRAG_TARGETS = {
-              "末": (439, 180, 452, 198), "尾": (455, 180, 468, 198),
-              "第": (349, 214, 361, 232), "二": (365, 214, 377, 232), "段": (381, 214, 393, 232),
-          }
-          QUIET_DRAG_NEIGHBORS = {
-              "bold-end": (421, 180, 431, 198), "开": (397, 214, 408, 232), "始": (413, 214, 423, 232),
-          }
 
-          PROBE = r"""
-          param([string]$Output, [string]$HtmlPath, [string]$PlainPath, [long]$TargetHwnd, [uint32]$TargetPid)
-          $ErrorActionPreference = 'Stop'
-          Add-Type -AssemblyName System.Windows.Forms
-          if ($HtmlPath) {
-              if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
-                  $env:GITHUB_REF -cne 'refs/heads/codex/v060-95f-hosted-qa' -or
-                  $env:GITHUB_REPOSITORY -ne 'AiurArtanis/texzi' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
-                  $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
-                  (Get-Process -Id $PID).SessionId -ne (Get-Process -Id $TargetPid).SessionId) {
-                  throw 'HTML seed is restricted to the owned hosted session'
-              }
-              Add-Type @"
-          using System;
-          using System.Runtime.InteropServices;
-          public static class SeedClipboardScope {
-              [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-              [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-              [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+          DOCUMENTS = {
+              "QA-left-zen.md": b'\xef\xbb\xbf# QA110_LEFT_ANCHOR\r\n\r\nThis synthetic left group stays intact.\r\n',
+              "QA-right-zen.md": b"\xef\xbb\xbf" + (
+                  "\r\n\r\n".join(f"## QA110R-{n:02}\r\n\r\nQA110_RIGHT_BODY {n:02}"
+                                 for n in range(1, 56)) + '\r\n\r\n'
+              ).encode("ascii"),
           }
-          "@
-              function Assert-OwnedForeground {
-                  $active = [SeedClipboardScope]::GetForegroundWindow()
-                  [uint32]$owner = 0
-                  if ($active.ToInt64() -ne $TargetHwnd -or
-                      [SeedClipboardScope]::GetWindowThreadProcessId($active, [ref]$owner) -eq 0 -or
-                      $owner -ne $TargetPid) {
-                      throw 'Owned HTML target is no longer foreground'
-                  }
-              }
-              $htmlText = [IO.File]::ReadAllText($HtmlPath, [Text.UTF8Encoding]::new($false, $true))
-              $plainText = [IO.File]::ReadAllText($PlainPath, [Text.UTF8Encoding]::new($false, $true))
-              $htmlFormat = [Windows.Forms.DataFormats]::Html
-              $plainFormat = [Windows.Forms.DataFormats]::UnicodeText
-              $seed = [Windows.Forms.DataObject]::new()
-              $seed.SetData($htmlFormat, $false, $htmlText)
-              $seed.SetData($plainFormat, $false, $plainText)
-              Assert-OwnedForeground
-              [Windows.Forms.Clipboard]::SetDataObject($seed, $true)
-              $sequence = [SeedClipboardScope]::GetClipboardSequenceNumber()
-              $actual = [Windows.Forms.Clipboard]::GetDataObject()
-              if ($sequence -eq 0 -or $null -eq $actual -or
-                  -not $actual.GetDataPresent($htmlFormat, $false) -or -not $actual.GetDataPresent($plainFormat, $false) -or
-                  -not [string]::Equals($htmlText, $actual.GetData($htmlFormat, $false), [StringComparison]::Ordinal) -or
-                  -not [string]::Equals($plainText, $actual.GetData($plainFormat, $false), [StringComparison]::Ordinal) -or
-                  $sequence -ne [SeedClipboardScope]::GetClipboardSequenceNumber()) {
-                  throw 'HTML and Unicode text readback did not match one clipboard sequence'
-              }
-              Assert-OwnedForeground
-              [Console]::WriteLine($sequence)
-              return
-          }
-          $form = [Windows.Forms.Form]::new()
-          $form.Text = 'QA95F clipboard probe'
-          $form.Width = 580
-          $form.Height = 300
-          $form.StartPosition = 'CenterScreen'
-          $edit = [Windows.Forms.TextBox]::new()
-          $edit.Multiline = $true
-          $edit.Dock = 'Fill'
-          $edit.AccessibleName = 'QA95F clipboard input'
-          $edit.Text = 'QA95F|'
-          $form.Controls.Add($edit)
-          $edit.Add_TextChanged({ [IO.File]::WriteAllText($Output, $edit.Text) })
-          $form.Add_Shown({ $edit.Focus() | Out-Null; $edit.Select($edit.Text.Length, 0) })
-          [Windows.Forms.Application]::Run($form)
-          """
 
 
           class Halt(Exception):
@@ -189,30 +78,6 @@ jobs:
 
           def file_id(path):
               return {"bytes": path.stat().st_size, "sha256": digest(path.read_bytes())}
-
-
-          def normalize(text):
-              return text.replace("\r\n", "\n").replace("\r", "\n")
-
-
-          def texzi_oracle(mode):
-              first, second, third = PAYLOAD.splitlines()
-              first = first if mode == "folded" else "\\" + first
-              body = (first + "\n\n\\" + second + "\n\n\\" + third).encode()
-              return SOURCE[:END if mode == "folded" else START] + body + SOURCE[END:]
-
-
-          def cf_html(fragment):
-              before = b"<html><body><!--StartFragment-->"
-              after = b"<!--EndFragment--></body></html>"
-              content = fragment.encode("utf-8")
-              template = ("Version:1.0\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\n"
-                          "StartFragment:{:010}\r\nEndFragment:{:010}\r\n")
-              start_html = len(template.format(0, 0, 0, 0))
-              start_fragment = start_html + len(before)
-              end_fragment = start_fragment + len(content)
-              end_html = end_fragment + len(after)
-              return template.format(start_html, end_html, start_fragment, end_fragment).encode("ascii") + before + content + after
 
 
           def report_file(path, value):
@@ -239,7 +104,7 @@ jobs:
                   environment.get("GITHUB_ACTIONS") == "true"
                   and environment.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
                   and environment.get("GITHUB_REF") == REF
-                  and environment.get("GITHUB_REPOSITORY", "").casefold() == REPO.casefold()
+                  and environment.get("GITHUB_REPOSITORY") == REPO
                   and environment.get("RUNNER_ENVIRONMENT") == "github-hosted"
                   and environment.get("RUNNER_OS") == "Windows"
                   and environment.get("RUNNER_ARCH") == "X64"
@@ -247,7 +112,7 @@ jobs:
 
 
           def fetch(url, target=None, token=None, expected=None):
-              request = Request(url, headers={"User-Agent": "texzi-95f-hosted-qa"})
+              request = Request(url, headers={"User-Agent": "texzi-110-hosted-qa"})
               if token:
                   # Do not forward the repository token on a signed artifact redirect.
                   request.add_unredirected_header("Authorization", "Bearer " + token)
@@ -320,37 +185,6 @@ jobs:
               return exe
 
 
-          def prepare_quiet(root, receipt):
-              setup = root / QUIET_NAME
-              url = "https://github.com/s1dashu/quiet-md/releases/download/v0.2.3/" + QUIET_NAME
-              fetch(url, setup, expected=QUIET_SETUP_SHA)
-              receipt["quiet"] = {"setup": file_id(setup)}
-              unpack = root / "quiet-unpacked"
-              unpack.mkdir()
-              # Quiet 0.2.3 ships Inno 7.1.1 setup. Extract the two pinned portable
-              # files, without executing setup, an uninstaller, or its registry tasks.
-              archive = root / "innounp-2.zip"
-              fetch("https://raw.githubusercontent.com/jrathlev/InnoUnpacker-Windows-GUI/"
-                    + EXTRACTOR_REF + "/innounp-2/bin/innounp-2.zip", archive, expected=EXTRACTOR_ZIP)
-              extractor = root / "innounp.exe"
-              with zipfile.ZipFile(archive) as bundle:
-                  require(bundle.namelist().count("innounp.exe") == 1, "unpacker executable not unique")
-                  extractor.write_bytes(bundle.read("innounp.exe"))
-              require(file_id(extractor)["sha256"] == EXTRACTOR_EXE, "Quiet unpacker digest mismatch")
-              extracted = subprocess.run([str(extractor), "-x", "-y", "-d" + str(unpack), str(setup)],
-                                         capture_output=True, timeout=60)
-              require(extracted.returncode == 0, "Quiet setup extraction failed")
-              expected = [p for p in unpack.rglob("*.exe")
-                          if p.stat().st_size == 65959936 and file_id(p)["sha256"] == QUIET]
-              require(len(expected) == 1, "Quiet official setup did not yield the pinned portable GUI")
-              exe = expected[0]
-              dll = exe.with_name("vcruntime140.dll")
-              require(dll.is_file() and file_id(dll)["sha256"] == QUIET_DLL, "Quiet adjacent runtime mismatch")
-              receipt["quiet"].update({"exe": file_id(exe), "runtime": file_id(dll),
-                                       "unpacker": file_id(extractor), "unpackerSource": EXTRACTOR_REF})
-              return exe
-
-
           def windows_call(dll, name, result, *args):
               call = getattr(dll, name)
               call.restype = result
@@ -366,8 +200,12 @@ jobs:
               ]
 
 
+          class MonitorInfo(C.Structure):
+              _fields_ = [("cbSize", W.DWORD), ("rcMonitor", W.RECT), ("rcWork", W.RECT), ("dwFlags", W.DWORD)]
+
+
           class Desktop:
-              """Read input-desktop and HWND identity. Mutating input is CLI-only."""
+              """Read the interactive desktop and own window. SPI writes have a hosted-only gate."""
 
               def __init__(self):
                   user = C.WinDLL("user32", use_last_error=True)
@@ -381,7 +219,13 @@ jobs:
                   self.thread = windows_call(kernel, "GetCurrentThreadId", W.DWORD)
                   self.session = windows_call(kernel, "ProcessIdToSessionId", W.BOOL, W.DWORD, C.POINTER(W.DWORD))
                   self.foreground = windows_call(user, "GetForegroundWindow", W.HWND)
-                  self.clipboard_sequence = windows_call(user, "GetClipboardSequenceNumber", W.DWORD)
+                  self.get_rect = windows_call(user, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+                  self.is_zoomed = windows_call(user, "IsZoomed", W.BOOL, W.HWND)
+                  self.is_iconic = windows_call(user, "IsIconic", W.BOOL, W.HWND)
+                  self.window_style = windows_call(user, "GetWindowLongPtrW", C.c_ssize_t, W.HWND, C.c_int)
+                  self.monitor_from = windows_call(user, "MonitorFromWindow", W.HANDLE, W.HWND, W.DWORD)
+                  self.monitor_info = windows_call(user, "GetMonitorInfoW", W.BOOL, W.HANDLE, C.POINTER(MonitorInfo))
+                  self.spi = windows_call(user, "SystemParametersInfoW", W.BOOL, W.UINT, W.UINT, W.LPVOID, W.UINT)
                   self.window_pid = windows_call(user, "GetWindowThreadProcessId", W.DWORD, W.HWND,
                                                  C.POINTER(W.DWORD))
                   self.visible = windows_call(user, "IsWindowVisible", W.BOOL, W.HWND)
@@ -438,13 +282,31 @@ jobs:
                   info = self.check()
                   require(self.session_of(process.pid) == info["session"], "owned process session changed")
                   pid = W.DWORD()
-                  require(self.window_pid(window, C.byref(pid)) and pid.value == process.pid
-                          and self.generation(process) == generation and self.visible(window),
-                          "owned HWND/process generation changed")
+                  thread = self.window_pid(window, C.byref(pid))
+                  require(thread and pid.value == process.pid and self.generation(process) == generation
+                          and self.visible(window), "owned HWND/process generation changed")
+                  require(self.name_of(self.thread_desktop(thread)).casefold() == info["input"].casefold(),
+                          "owned window thread is not on the current input desktop")
                   active = self.foreground() == window
                   require(active or not foreground, "owned window is not foreground")
                   return {"pid": process.pid, "creation": generation, "hwnd": window,
                           "foreground": active, "session": info["session"]}
+
+              def animation(self):
+                  self.check()
+                  result = W.BOOL(-1)
+                  require(self.spi(0x1042, 0, C.byref(result), 0) and result.value in (0, 1),
+                          "SPI_GETCLIENTAREAANIMATION did not return a BOOL")
+                  return bool(result.value)
+
+              def set_animation(self, enabled):
+                  require(origin_guard(os.environ) and os.environ.get("QA_PROBE_ONLY") == "false",
+                          "session animation write refused")
+                  self.check()
+                  # SET takes the BOOL value in pvParam. No profile update and no broadcast.
+                  require(type(enabled) is bool and self.spi(0x1043, 0, C.c_void_p(int(enabled)), 0),
+                          "SPI_SETCLIENTAREAANIMATION failed")
+                  require(self.animation() is enabled, "animation preference readback differs")
 
               def geometry(self, window):
                   def bounds(rect):
@@ -456,6 +318,12 @@ jobs:
                   try:
                       client_ok = self.client(window, C.byref(client))
                       screen_ok = self.client_to_screen(window, C.byref(screen))
+                      outer = W.RECT()
+                      outer_ok = self.get_rect(window, C.byref(outer))
+                      monitor = self.monitor_from(window, 2)
+                      screen = MonitorInfo()
+                      screen.cbSize = C.sizeof(screen)
+                      monitor_ok = bool(monitor and self.monitor_info(monitor, C.byref(screen)))
                       frame_ok = self.frame_bounds(window, 9, C.byref(frame), C.sizeof(frame)) == 0
                       pid = W.DWORD()
                       thread = self.window_pid(window, C.byref(pid))
@@ -476,26 +344,12 @@ jobs:
                           "coordinateContext": "per-monitor-v2" if previous else "unverified",
                           "clientOriginOnScreen": [screen.x, screen.y] if screen_ok else None,
                           "dwmWindowRect": bounds(frame) if frame_ok else None,
+                          "outer": bounds(outer) if outer_ok and previous else None,
+                          "monitor": {"handle": monitor, "rect": bounds(screen.rcMonitor), "work": bounds(screen.rcWork)}
+                          if monitor_ok and previous else None,
+                          "frameStyle": self.window_style(window, -16) & 0x80C40000,
+                          "maximized": bool(self.is_zoomed(window)), "minimized": bool(self.is_iconic(window)),
                           "guiThread": thread or None, "nativeFocus": focus}
-
-              def qualified_pointer_path(self, window, geometry, points):
-                  previous = self.dpi_context(-4)
-                  require(bool(previous), "per-monitor-v2 pointer coordinates unavailable")
-                  try:
-                      origin_x, origin_y = geometry["dwmWindowRect"][:2]
-                      for x, y in points:
-                          point = W.POINT(x - QUIET_CLIENT_IN_FRAME[0], y - QUIET_CLIENT_IN_FRAME[1])
-                          require(0 <= point.x < QUIET_CLIENT_SIZE[0] and 0 <= point.y < QUIET_CLIENT_SIZE[1],
-                                  "Quiet pointer sample is outside its client")
-                          require(self.client_to_screen(window, C.byref(point))
-                                  and (point.x, point.y) == (origin_x + x, origin_y + y),
-                                  "ClientToScreen disagrees with the calibrated capture")
-                          target = self.window_from_point(point)
-                          require(bool(target) and self.root_window(target, 2) == window,
-                                  "WindowFromPoint left the owned Quiet window")
-                      return [(origin_x + x, origin_y + y) for x, y in points]
-                  finally:
-                      self.dpi_context(previous)
 
 
           def nodes(value):
@@ -512,7 +366,6 @@ jobs:
               def __init__(self, exe, env):
                   self.exe = exe
                   self.env = env
-                  self.clipboard_touched = False
 
               def call(self, *args, data=None, required=True):
                   result = subprocess.run([str(self.exe), *args], input=data, capture_output=True,
@@ -540,20 +393,6 @@ jobs:
                           require("windows" in json.dumps(result).casefold(), "Windows skill missing")
                   receipt["skills"] = statuses
 
-              def set_text(self, value):
-                  self.clipboard_touched = True
-                  self.call("clipboard-set", "--stdin", data=value.encode("utf-8"))
-
-              def clipboard_text(self):
-                  value = self.call("clipboard-get", "--format", "text").get("data")
-                  if isinstance(value, dict):
-                      value = value.get("text")
-                  return normalize(value) if isinstance(value, str) else None
-
-              def copy_matches(self, expected):
-                  # Inspect only internally. An unexpected value is neither emitted nor uploaded.
-                  return self.clipboard_text() == expected
-
 
           class Owned:
               def __init__(self, desk, agent, process, app_name, title, receipt):
@@ -579,6 +418,8 @@ jobs:
                   require(isinstance(self.ident, str) and re.fullmatch(r"w-\d+", self.ident),
                           "unrecognized Agent Desktop window identity")
                   self.hwnd = int(self.ident[2:])
+                  expected = f"windows-proc-v1:{self.generation // 10_000_000}:{self.generation % 10_000_000}"
+                  require(row.get("process_instance") == expected, "Agent Desktop process generation mismatch")
                   self.desk.observe(process, self.hwnd, self.generation, foreground=False)
                   self.agent.call("focus-window", "--window-id", self.ident, "--headed", required=False)
                   wait_until(lambda: desk.foreground() == self.hwnd, "owned target did not gain foreground", 4)
@@ -591,16 +432,17 @@ jobs:
 
               def tree(self, label):
                   self.observe(label)
-                  value = self.agent.call("snapshot", "--window-id", self.ident, "--max-depth", "22")
+                  value = self.agent.call("snapshot", "--window-id", self.ident, "--include-bounds", "--max-depth", "22")
+                  require(value["data"].get("complete") and value["data"].get("window", {}).get("id") == self.ident,
+                          "snapshot is incomplete or belongs to a different window")
                   self.observe(label + "-readback")
                   return list(nodes(value["data"]["tree"]))
 
-              def press(self, key, phase, clipboard_sequence=None):
+              def press(self, key, phase, clock):
                   self.observe(phase + "-before")
-                  if clipboard_sequence is not None:
-                      require(self.desk.clipboard_sequence() == clipboard_sequence,
-                              "verified clipboard sequence changed before native paste")
+                  clock["start"] = time.perf_counter_ns()
                   response = self.agent.call("press", key, "--window-id", self.ident, "--headed", required=False)
+                  clock["return"] = time.perf_counter_ns()
                   outcome = response.get("data") if response.get("ok") else response.get("error")
                   disposition = (outcome or {}).get("disposition", {})
                   self.receipt.setdefault("actions", []).append({
@@ -608,41 +450,9 @@ jobs:
                       "code": (response.get("error") or {}).get("code"),
                       "delivery": disposition.get("delivery"), "retry": disposition.get("retry"),
                   })
-                  require(response.get("ok") or disposition.get("delivery") in
-                          ("delivered", "delivered_unverified"), "Agent Desktop did not deliver " + phase)
+                  require(disposition.get("delivery") in ("delivered", "delivered_verified", "delivered_unverified"),
+                          "Agent Desktop could not confirm delivery of " + phase)
                   self.observe(phase + "-after")
-
-              def quiet_pointer(self, geometry, start, end=None):
-                  label = "quiet-click" if end is None else "quiet-reverse-drag"
-                  self.observe(label + "-before")
-                  require(same_quiet_placement(geometry, self.desk.geometry(self.hwnd)),
-                          "Quiet placement changed before pointer input")
-                  if end is None:
-                      local = [start]
-                  else:
-                      n = max(abs(a - b) for a, b in zip(start, end))
-                      local = [tuple(round(a + (b - a) * step / n) for a, b in zip(start, end))
-                               for step in range(n + 1)]
-                  screen = self.desk.qualified_pointer_path(self.hwnd, geometry, local)
-                  self.observe(label + "-hit-qualified")
-                  point = lambda loc: f"{loc[0]},{loc[1]}"
-                  if end is None:
-                      args = ("mouse-click", "--xy", point(screen[0]), "--count", "1", "--headed")
-                  else:
-                      args = ("drag", "--from-xy", point(screen[0]), "--to-xy", point(screen[-1]),
-                              "--duration", "380", "--drop-delay", "0", "--headed")
-                  response = self.agent.call(*args, required=False)
-                  outcome = response.get("data") if response.get("ok") else response.get("error")
-                  disposition = (outcome or {}).get("disposition", {})
-                  self.receipt.setdefault("actions", []).append({
-                      "phase": label, "command": args[0], "clientFramePoints": [local[0], local[-1]],
-                      "screenEndpoints": [screen[0], screen[-1]], "hitTestedSamples": len(screen),
-                      "ok": response.get("ok"), "code": (response.get("error") or {}).get("code"),
-                      "delivery": disposition.get("delivery"), "retry": disposition.get("retry"),
-                  })
-                  require(response.get("ok") or disposition.get("delivery") in
-                          ("delivered", "delivered_unverified"), "Agent Desktop did not deliver " + label)
-                  self.observe(label + "-after")
 
               def frame(self, directory, name):
                   self.observe(name + "-frame")
@@ -696,606 +506,382 @@ jobs:
               receipt["processExit"] = process.returncode
 
 
-          def run_probe(root, evidence, desk, agent, env, result):
-              shot = evidence / "probe"
-              shot.mkdir()
-              private = root / "probe"
-              private.mkdir()
-              script, observed = private / "probe.ps1", private / "observed.txt"
-              script.write_text(PROBE, encoding="utf-8-sig")
-              executable = shutil.which("pwsh")
-              require(bool(executable), "PowerShell 7 unavailable")
-              process = owned = None
-              try:
-                  result["phase"] = "probe-launch"
-                  process = subprocess.Popen([executable, "-NoProfile", "-Sta", "-File", str(script),
-                                              str(observed)], cwd=private, env=env,
-                                             creationflags=subprocess.CREATE_NO_WINDOW,
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                  owned = Owned(desk, agent, process, "pwsh.exe", lambda t: t == "QA95F clipboard probe", result)
-                  result["phase"] = "probe-focus"
-                  tree = owned.tree("probe-focus")
-                  matches = [node for node in tree if node.get("name") == "QA95F clipboard input"
-                             and "focused" in (node.get("states") or [])]
-                  require(len(matches) == 1, "owned probe text box does not have focus")
-                  result["phase"] = "probe-clipboard"
-                  agent.set_text(PAYLOAD)
-                  require(agent.copy_matches(PAYLOAD), "clipboard does not contain the synthetic probe payload")
-                  owned.press("ctrl+v", "probe-paste")
-
-                  def read_probe():
-                      if observed.is_file():
-                          actual = normalize(observed.read_text(encoding="utf-8"))
-                          return actual == PREFIX + PAYLOAD
-
-                  wait_until(read_probe, "native probe did not receive exactly one payload", 8)
-                  result["observed"] = {"bytes": len((PREFIX + PAYLOAD).encode()),
-                                        "sha256": digest((PREFIX + PAYLOAD).encode())}
-                  owned.frame(shot, "probe-paste")
-              finally:
-                  cleanup(process, owned, result)
-              result.update(status="pass", phase="probe-complete")
 
 
-          def prepare_texzi_profile(env, document, selection):
+          def seed_profile(env, documents):
               prefs = Path(env["LOCALAPPDATA"]) / "texzi"
               (prefs / "recovery").mkdir(parents=True)
-              report_file(prefs / "settings.json", {"version": 1, "user": {
-                  "updates.checkOnStartup": False, "files.autoSave": "off", "appearance.theme": "light"
-              }, "folders": {}})
-              raw = str(document).encode("utf-16-le")
-              path = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
-              view = {"rich": True, "wrap": False, "tabs": None, "scroll": [0.0, 0.0],
-                      "selection": [[list(selection)], 0]}
+              report_file(prefs / "settings.json", {"version": 1, "folders": {}, "user": {
+                  "updates.checkOnStartup": False, "files.autoSave": "off", "appearance.theme": "light",
+                  "workbench.layout": "modern", "editor.lineNumbers": True,
+              }})
+
+              def tab(ident, path, selection, scroll):
+                  raw = str(path).encode("utf-16-le")
+                  return {"id": ident, "path": [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)],
+                          "blank": None, "draft": None, "view": {
+                              "rich": True, "wrap": None, "tabs": None,
+                              "selection": [[[selection, selection]], 0], "scroll": [0.0, scroll],
+                          }}
+
+              left = tab(21, documents[0], 0, 0.0)
+              right = tab(22, documents[1], 373, 820.0)
               report_file(prefs / "recovery" / "95711.json", {
                   "version": 1, "folder": None, "sidebar": False, "sidebar_width": 228,
-                  "placement": None, "active": 21, "split": None,
-                  "tabs": [{"id": 21, "path": path, "blank": None, "draft": None, "view": view}],
+                  "placement": {"mode": "normal", "bounds": {"origin": {"x": 80.0, "y": 76.0},
+                                                             "size": {"width": 962.0, "height": 642.0}}},
+                  "active": left["id"], "tabs": [left, right],
+                  "split": {"id": right["id"], "down": False, "active": True, "view": right["view"]},
               })
 
 
-          def editor_status(tree):
-              pattern = re.compile(r"转到行/列（当前：行 (\d+)，列 (\d+)(?:，已选中 (\d+) 个字符)?）")
-              matches = [pattern.fullmatch(n.get("name") or "") for n in tree if n.get("role") == "button"]
-              positions = [(int(m[1]), int(m[2]), int(m[3] or 0)) for m in matches if m]
-              return positions[0] if len(positions) == 1 else None
+          def owned_focus(desk, window, focus):
+              if not focus:
+                  return "none"
+              if focus == window:
+                  return "root"
+              return "owned-child" if desk.root_window(focus, 2) == window else "other"
 
 
-          def copy_diagnostic(text):
-              sentinel = "QA95F copy-check sentinel"
-              # Never retain unexpected clipboard content, even from the disposable VM.
-              if text is None:
-                  return {"kind": "non-text"}
-              if text == sentinel:
-                  return {"kind": "sentinel-unchanged"}
-              if len(text) > 128 or not set(text) <= set(REVERSE_TEXT + " \t"):
-                  return {"kind": "outside-known-synthetic-content"}
-              return {"kind": "synthetic", "scalarCount": len(text), "lfCount": text.count("\n"),
-                      "sha256": digest(text.encode()), "equalsSourceText": text == REVERSE_TEXT,
-                      "equalsVisibleText": text == REVERSE_TEXT.replace("\n\n", "\n")}
+          def qualified_geometry(owned, label):
+              owned.observe(label + "-identity")
+              d = owned.desk
+              g = d.geometry(owned.hwnd)
+              native = g.pop("nativeFocus")
+              require(g["outer"] and g["monitor"] and g["dpi"] and g["dwmWindowRect"] and native and not g["minimized"],
+                      "owned window geometry is incomplete")
+              g["focus"] = owned_focus(d, owned.hwnd, native["focusHwnd"])
+              g["caret"] = owned_focus(d, owned.hwnd, native["caretHwnd"])
+              require(native["activeHwnd"] == owned.hwnd and g["focus"] in ("root", "owned-child"),
+                      "owned native focus is not qualified")
+              return g
 
 
-          def qualify_html_selection_copy(owned, agent):
-              sentinel = "QA95F copy-check sentinel"
-              owned.observe("selection-copy-sentinel-before")
-              agent.set_text(sentinel)
-              require(agent.copy_matches(sentinel), "selection copy sentinel not verified")
-              owned.press("ctrl+c", "selection-copy-once")
-              text = wait_until(lambda: (value if (value := agent.clipboard_text()) != sentinel else None),
-                                "selection copy did not replace the sentinel with text", 2)
-              owned.observe("selection-copy-readback")
-              require(text in HTML_SELECTED_TEXT, "copied text differs from the four selected glyphs and block break")
-              owned.receipt["selectionCopySha256"] = digest(text.encode("utf-8"))
-
-
-          def quiet_tree_evidence(tree):
-              # Keep window-scoped structure and synthetic text indicators, not arbitrary UI labels.
-              cue = ("qa95f-article.md", "第一段", "第二段", "开始。")
-              return [{
-                  "role": node["role"], "bounds": node.get("bounds"), "states": node.get("states"),
-                  "sourceCues": [text for text in cue if text in (node.get("name") or "")
-                                 or text in str(node.get("value") or "")],
-              } for node in tree]
-
-
-          def record_quiet_position(owned, output, label):
-              owned.observe(label + "-geometry")
-              data = {"geometry": owned.desk.geometry(owned.hwnd)}
-              owned.observe(label + "-geometry-readback")
-              try:
-                  data["tree"] = quiet_tree_evidence(owned.tree(label + "-uia"))
-              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                  data["treeUnavailable"] = public_error(error)
-              target = output / (label + ".json")
-              report_file(target, data)
-              owned.receipt.setdefault("positionDiagnostics", {})[label] = {
-                  "geometry": data["geometry"], "nodes": len(data.get("tree", [])), "evidence": target.name,
-              }
-
-
-          def png_rgba_rows(path):
-              """Decode the fixed Agent Desktop PNG shape, without external screen capture."""
-              width, height = QUIET_FRAME_SIZE
-              data = path.read_bytes()
-              require(len(data) <= 4_000_000 and data[:8] == b"\x89PNG\r\n\x1a\n"
-                      and data[12:16] == b"IHDR" and data[24:29] == b"\x08\x06\x00\x00\x00"
-                      and (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")) == (width, height),
-                      "Quiet frame is not the calibrated 986x616 RGBA capture")
-              pos, chunks = 8, []
-              while pos + 12 <= len(data):
-                  size = int.from_bytes(data[pos:pos + 4], "big")
-                  require(pos + 12 + size <= len(data), "truncated Quiet PNG")
-                  kind = data[pos + 4:pos + 8]
-                  if kind == b"IDAT":
-                      chunks.append(data[pos + 8:pos + 8 + size])
-                  if kind == b"IEND":
-                      break
-                  pos += 12 + size
-              require(kind == b"IEND" and chunks, "Quiet PNG has no complete image data")
-              stride = width * 4
-              expected = (stride + 1) * height
-              try:
-                  decoder = zlib.decompressobj()
-                  raw = decoder.decompress(b"".join(chunks), expected + 1)
-              except zlib.error:
-                  raise Halt("invalid Quiet PNG image data") from None
-              require(decoder.eof and len(raw) == expected, "unexpected Quiet PNG row length")
-              rows, above = [], bytes(stride)
-              for at in range(0, expected, stride + 1):
-                  kind, row = raw[at], bytearray(raw[at + 1:at + stride + 1])
-                  require(kind <= 4, "unexpected Quiet PNG filter")
-                  if kind:
-                      for i in range(stride):
-                          left = row[i - 4] if i >= 4 else 0
-                          up = above[i]
-                          if kind == 1:
-                              value = left
-                          elif kind == 2:
-                              value = up
-                          elif kind == 3:
-                              value = (left + up) // 2
-                          else:
-                              upper_left = above[i - 4] if i >= 4 else 0
-                              a, b, c = abs(up - upper_left), abs(left - upper_left), abs(left + up - 2 * upper_left)
-                              value = left if a <= min(b, c) else up if b <= c else upper_left
-                          row[i] = (row[i] + value) & 255
-                  above = bytes(row)
-                  rows.append(above)
-              return rows
-
-
-          def quiet_patch_hash(rows, patch):
-              x0, y0, x1, y1 = patch
-              rgb = bytes(channel for y in range(y0, y1) for x in range(x0, x1)
-                          for channel in rows[y][4 * x:4 * x + 3])
-              return digest(rgb)
-
-
-          def same_quiet_placement(before, after):
-              return all(before.get(key) == after.get(key) for key in
-                         ("dpi", "coordinateContext", "clientRect", "clientOriginOnScreen", "dwmWindowRect"))
-
-
-          def require_quiet_layout(owned, geometry):
-              frame = geometry["dwmWindowRect"] or []
-              client = geometry["clientRect"] or []
-              origin = geometry["clientOriginOnScreen"] or []
-              focus = geometry["nativeFocus"] or {}
-              require(geometry["dpi"] == 96 and geometry["coordinateContext"] == "per-monitor-v2"
-                      and len(frame) == 4 and (frame[2] - frame[0], frame[3] - frame[1]) == QUIET_FRAME_SIZE
-                      and client == [0, 0, *QUIET_CLIENT_SIZE] and len(origin) == 2
-                      and (origin[0] - frame[0], origin[1] - frame[1]) == QUIET_CLIENT_IN_FRAME
-                      and focus.get("activeHwnd") == owned.hwnd and focus.get("focusHwnd") == owned.hwnd,
-                      "Quiet DPI, client/frame geometry, or native focus does not match the calibration")
-
-
-          def quiet_frame(owned, output, label, geometry):
-              owned.frame(output, label)
-              current = owned.desk.geometry(owned.hwnd)
-              require_quiet_layout(owned, current)
-              require(same_quiet_placement(geometry, current), "Quiet geometry changed during capture")
-              path = output / (label + ".png")
-              require(path.is_file(), "Quiet scoped frame unavailable")
-              return png_rgba_rows(path)
-
-
-          def caret_stripe(delta):
-              if not delta:
-                  return None
-              columns = sorted({x for x, _ in delta})
-              ys = [y for _, y in delta]
-              if (set(columns).issubset(range(393, 398)) and len(columns) <= 3
-                      and 208 <= min(ys) <= max(ys) <= 235
-                      and 14 <= len(set(ys)) <= 23 and len(delta) >= 16):
-                  return {"columns": columns, "yRange": [min(ys), max(ys)], "changedPixels": len(delta)}
-              return None
-
-
-          def caret_blink(first, second):
-              # In particular, the known wrong first-row caret must fail.
-              return caret_stripe([(x, y) for y in range(169, 307) for x in range(340, 574)
-                                  if first[y][x * 4:x * 4 + 3] != second[y][x * 4:x * 4 + 3]])
-
-
-          def quiet_steady_caret(baseline, first, second):
-              # The floating block controls are left of x345. In the document itself,
-              # require two matching frames and a newly darkened target stripe.
-              delta = []
-              for y in range(169, 307):
-                  for x in range(345, 574):
-                      pixel = slice(x * 4, x * 4 + 3)
-                      before, after = baseline[y][pixel], first[y][pixel]
-                      if after != second[y][pixel]:
-                          return None
-                      if before == after:
-                          continue
-                      if x in range(346, 349) and y in range(176, 201) and sum(after) > sum(before):
-                          # The initial first-row caret can disappear when focus moves.
-                          continue
-                      if sum(after) >= sum(before):
-                          return None
-                      delta.append((x, y))
-              return caret_stripe(delta)
-
-
-          def highlight_count(rows, rect):
-              x0, y0, x1, y1 = rect
-              def highlighted(pixel):
-                  r, g, b = pixel
-                  return 125 <= r <= 238 and b - r >= 12 and b - g >= 6
-              return sum(highlighted(rows[y][4 * x:4 * x + 3])
-                         for x in range(x0, x1) for y in range(y0, y1))
-
-
-          def quiet_position(owned, agent, output, mode):
-              record_quiet_position(owned, output, "quiet-initial")
-              geometry = owned.desk.geometry(owned.hwnd)
-              # Leave the original image even when the VM's layout drifts.
-              owned.frame(output, "quiet-initial")
-              current = owned.desk.geometry(owned.hwnd)
-              require_quiet_layout(owned, current)
-              require(same_quiet_placement(geometry, current), "Quiet geometry changed at calibration")
-              initial = output / "quiet-initial.png"
-              require(initial.is_file(), "Quiet calibration frame unavailable")
-              baseline = png_rgba_rows(initial)
-              matches = [quiet_patch_hash(baseline, area) == expected
-                         for area, expected in QUIET_CALIBRATION["patches"].items()]
-              owned.receipt["quietCalibration"] = {"referenceSha256": QUIET_CALIBRATION["frameSha256"],
-                                                   "patchMatches": matches, "geometry": geometry}
-              require(all(matches), "Quiet visible file/title or paragraph pixels differ from the reference")
-
-              owned.quiet_pointer(geometry, QUIET_FOLDED)
-              earlier = []
-              for i in range(7):
-                  if i:
-                      time.sleep(.23)
-                  name = f"quiet-caret-sample-{i + 1}"
-                  latest = quiet_frame(owned, output, name, geometry)
-                  blink = next(((other, proof) for other, row in earlier
-                                if (proof := caret_blink(row, latest))), None)
-                  if blink:
-                      owned.receipt["quietCaretProof"] = {"kind": "blink", "frames": [blink[0], name], **blink[1]}
-                      break
-                  if earlier:
-                      previous, previous_rows = earlier[-1]
-                      steady = quiet_steady_caret(baseline, previous_rows, latest)
-                      if steady:
-                          owned.receipt["quietCaretProof"] = {
-                              "kind": "steady", "frames": ["quiet-initial", previous, name], **steady,
-                          }
-                          break
-                  earlier.append((name, latest))
-              require("quietCaretProof" in owned.receipt, "Quiet caret is not proven at 第二段｜开始")
-              record_quiet_position(owned, output, "quiet-after-click")
-              if mode == "folded":
-                  return
-
-              owned.quiet_pointer(geometry, QUIET_FOLDED, QUIET_REVERSE_HEAD)
-              selected = quiet_frame(owned, output, "quiet-reverse-highlight", geometry)
-              target = {k: highlight_count(selected, box) for k, box in QUIET_DRAG_TARGETS.items()}
-              neighbors = {k: highlight_count(selected, box) for k, box in QUIET_DRAG_NEIGHBORS.items()}
-              owned.receipt["quietReverseHighlight"] = {"targets": target, "unselectedNeighbors": neighbors}
-              require(all(n >= 65 for n in target.values()) and all(n <= 8 for n in neighbors.values()),
-                      "Quiet did not visibly select exactly the five target glyphs")
-              sentinel = "QA95F copy-check sentinel"
-              agent.set_text(sentinel)
-              owned.press("ctrl+c", "quiet-verify-reverse-copy")
-              text = agent.clipboard_text()
-              if text == sentinel:
-                  try:
-                      text = wait_until(lambda: (t if (t := agent.clipboard_text()) != sentinel else None),
-                                        "Quiet did not provide selection clipboard text", 2)
-                  except Halt:
-                      pass
-              owned.receipt["quietReverseCopy"] = copy_diagnostic(text)
-              require(text in (REVERSE_TEXT, REVERSE_TEXT.replace("\n\n", "\n")),
-                      "Quiet selection copy differs from the five target glyphs and block break")
-
-
-          def qualify_html_selection(owned, output, label):
-              tree = owned.tree(label)
-              rich = any(n.get("name") == "富文本模式" and "selected" in (n.get("states") or []) for n in tree)
-              editors = [n for n in tree if n.get("role") == "textfield" and "focused" in (n.get("states") or [])]
-              position = editor_status(tree)
-              # Rich cursor feedback counts one rendered separator between the two blocks.
-              expected = (5, 3, 5)
-              owned.receipt.setdefault("sourceAnchor", {})[label] = {
-                  "expected": expected, "observed": position, "recoveryOffsets": HTML_SELECTION,
-                  "richSelected": rich, "focusedEditCount": len(editors),
-              }
-              if not (rich and len(editors) == 1 and position == expected):
-                  owned.frame(output, label + "-unqualified")
-              require(rich and len(editors) == 1 and position == expected,
-                      "Texzi rich editor focus or exact cross-paragraph selection not proven")
-
-
-          def seed_html_clipboard(owned, private, root, env, result):
-              html_path, plain_path = private / "cf-html.txt", private / "plain-fallback.txt"
-              html_path.write_bytes(cf_html(HTML_FRAGMENT))
-              plain_path.write_bytes(HTML_FALLBACK.encode())
-              executable = shutil.which("pwsh")
-              require(bool(executable), "PowerShell 7 unavailable")
-              owned.observe("html-seed-before")
-              owned.agent.clipboard_touched = True
-              seeded = subprocess.run(
-                  [executable, "-NoProfile", "-NonInteractive", "-Sta", "-File", str(root / "probe" / "probe.ps1"),
-                   "-HtmlPath", str(html_path), "-PlainPath", str(plain_path),
-                   "-TargetHwnd", str(owned.hwnd), "-TargetPid", str(owned.process.pid)],
-                  cwd=private, env=env, capture_output=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW,
-              )
-              value = seeded.stdout.strip()
-              require(seeded.returncode == 0 and re.fullmatch(rb"[0-9]{1,10}", value),
-                      "WinForms refused or could not verify the HTML and Unicode text payload")
-              sequence = int(value)
-              owned.observe("html-seed-readback")
-              require(0 < sequence <= 0xFFFFFFFF and owned.desk.clipboard_sequence() == sequence,
-                      "verified clipboard sequence is no longer current")
-              result["clipboard"] = {
-                  "sequence": sequence, "verifiedFormats": ["HTML Format", "UnicodeText"],
-                  "cfHtmlUtf8": file_id(html_path), "htmlFragmentSha256": digest(HTML_FRAGMENT.encode()),
-                  "plainFallbackUtf8": file_id(plain_path),
-              }
-              return sequence
-
-
-          def save_stage(owned, document, guard, out, name, condition):
-              owned.press("ctrl+s", name + "-save")
-
-              def current():
-                  try:
-                      data = document.read_bytes()
-                  except PermissionError:
-                      return None
-                  require(len(data) <= 16384, "synthetic document exceeded byte limit")
-                  data.decode("utf-8")
-                  return data if condition(data) else None
-
-              try:
-                  data = wait_until(current, "saved bytes did not reach expected stage", 8)
-              except Halt:
-                  try:
-                      actual = document.read_bytes()
-                      if len(actual) <= 16384:
-                          actual.decode("utf-8")
-                          (out / (name + "-observed.md")).write_bytes(actual)
-                  except (OSError, UnicodeError):
-                      pass
-                  raise
-              stage = out / (name + ".md")
-              stage.write_bytes(data)
-              owned.receipt.setdefault("disk", {})[name] = file_id(stage)
-              require(guard.read_bytes() == GUARD, "neighbor bytes changed")
-              return data
-
-
-          def quiet_content_form(text):
-              text = html.unescape(normalize(text))
-              text = re.sub(r"\\([\\\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])", r"\1", text)
-              text = re.sub(r"(?:__|\*\*|<strong>)bold(?:__|\*\*|</strong>)", "bold", text)
-              text = text.replace("'标题'", '"标题"')
-              return "".join(text.split())
-
-
-          def quiet_paste_effect(data, mode):
-              text = normalize(data.decode("utf-8-sig"))
-              left = SOURCE[:END if mode == "folded" else START].decode()
-              right = SOURCE[END:].decode()
-              counts = {word: text.count(word) for word in ("前项", "第二项", "尾项")}
-              break_between = r"(?:[ \t]*\n\s*|[ \t]*<br\s*/?>\s*)"
-              marker = r"(?:\\?[-*+][ \t]*)?"
-              match = re.search(f"{marker}前项{break_between}{marker}第二项{break_between}{marker}尾项(?=\\s*开始。)", text)
-              before, after = (text[:match.start()], text[match.end():]) if match else ("", "")
-              left_content = bool(match) and quiet_content_form(before) == quiet_content_form(left)
-              right_content = bool(match) and quiet_content_form(after) == quiet_content_form(right)
-              definition = next((line for line in text.splitlines() if re.match(r"^\s*\\?\[id\\?\]:", line)), None)
-              ampersand = "&amp;" if "&amp;" in after else "&" if "&" in after else None
-              bold = next((mark for mark in ("__bold__", "**bold**", "<strong>bold</strong>", "bold")
-                           if mark in before), None)
+          def pose(tree, geometry):
+              visible = [n for n in tree if "offscreen" not in (n.get("states") or [])
+                         and (n.get("bounds") or {}).get("height", 0) > 0]
+              all_names = [n.get("name") or "" for n in visible]
+              focus = [n["bounds"] for n in visible if n.get("role") == "textfield"
+                       and "focused" in (n.get("states") or [])]
+              midpoint = sum(geometry["dwmWindowRect"][i] for i in (0, 2)) / 2
               return {
-                  "insertedLineOccurrences": counts, "threeLinesBeforeStart": bool(match) and all(n == 1 for n in counts.values()),
-                  "leftKnownContentRetained": left_content, "rightKnownContentRetained": right_content,
-                  "exteriorBytesExact": data.startswith(left.encode()) and data.endswith(right.encode()),
-                  "spelling": {"bold": bold, "ampersand": ampersand,
-                               "definitionExact": definition == SOURCE.decode().splitlines()[-1],
-                               "definitionSha256": digest(definition.encode()) if definition else None},
+                  "left": any("QA110_LEFT_ANCHOR" in n for n in all_names),
+                  "right": any("QA110_RIGHT_BODY" in n for n in all_names),
+                  "divider": "左右编辑组分隔线" in all_names,
+                  "zen": "退出禅模式" in all_names,
+                  "focusedTextfields": focus,
+                  "focusedRight": len(focus) == 1 and focus[0]["x"] > midpoint,
+                  "anchors": [n for n in all_names if n.startswith("转到行/列")],
+                  "headers": [n for n in all_names if re.fullmatch(r"折叠正文 · QA110R-\d\d", n)],
+                  "overlay": any(n.get("role") in ("dialog", "menu", "menuitem", "listbox")
+                                 and n.get("name") not in ("系统", "系统菜单栏") for n in visible),
               }
 
 
-          def quiet_paste_landed(data, mode):
-              result = quiet_paste_effect(data, mode)
-              return all(result[key] for key in
-                         ("threeLinesBeforeStart", "leftKnownContentRetained", "rightKnownContentRetained"))
+          def is_pose(ui, zen):
+              state = ui["left"], ui["right"], ui["divider"], ui["zen"]
+              return state == (not zen, True, not zen, zen) and not ui["overlay"]
 
 
-          def byte_change(before, after):
-              prefix = 0
-              while prefix < min(len(before), len(after)) and before[prefix] == after[prefix]:
-                  prefix += 1
-              suffix = 0
-              limit = min(len(before), len(after)) - prefix
-              while suffix < limit and before[-1 - suffix] == after[-1 - suffix]:
-                  suffix += 1
-              return {"firstChangedOffset": prefix if before != after else None,
-                      "oldChangedSpan": [prefix, len(before) - suffix],
-                      "newChangedSpan": [prefix, len(after) - suffix],
-                      "oldBytes": len(before), "newBytes": len(after)}
+          def allow_first_focus(owned):
+              # Same right group tab as the established dual-group fixture.
+              def mounted():
+                  tree = owned.tree("right-focus-mount")
+                  geometry = qualified_geometry(owned, "right-focus-mount")
+                  ui = pose(tree, geometry)
+                  return (tree, ui) if is_pose(ui, False) else None
+
+              tree, ui = wait_until(mounted, "dual workbench did not mount", 10)
+              if ui["focusedRight"]:
+                  return
+              refs = [n.get("ref_id") for n in tree if n.get("role") == "button"
+                      and (n.get("name") or "").startswith("编辑组 2：") and "QA-right-zen.md" in n["name"]]
+              require(len(refs) == 1 and bool(refs[0]), "right group has no unique current ref")
+              owned.observe("right-focus-before")
+              response = owned.agent.call("click", refs[0], "--window-id", owned.ident, required=False)
+              owned.receipt["rightFocusRequest"] = {
+                  "ok": response.get("ok"), "code": (response.get("error") or {}).get("code"),
+              }
+              owned.observe("right-focus-after")
 
 
-          def run_html_arm(exe, root, evidence, base_env, desk, agent, result):
-              private, out = root / "texzi-html", evidence / "texzi-html"
+          def capture_pose(owned, out, label, zen):
+              def ready():
+                  tree = owned.tree(label + "-uia")
+                  geometry = qualified_geometry(owned, label)
+                  ui = pose(tree, geometry)
+                  focus_matches = len(ui["focusedTextfields"]) == 1 if zen else ui["focusedRight"]
+                  if is_pose(ui, zen) and focus_matches and ui["headers"] and (zen or len(ui["anchors"]) == 1):
+                      return {"geometry": geometry, "uia": ui}
+
+              value = wait_until(ready, "owned UIA pose or focused editor was not confirmed for " + label, 12)
+              owned.receipt.setdefault("stages", {})[label] = value
+              owned.frame(out, label)
+              require("sha256" in owned.receipt["windowFrames"][label], "owned screenshot unavailable")
+              return value
+
+
+          def sample_window(owned, armed, stop, records, errors):
+              d, window = owned.desk, owned.hwnd
+              current = d.dpi_context(-4)
+              try:
+                  require(current, "sampler could not enter per-monitor DPI context")
+                  d.observe(owned.process, window, owned.generation)
+                  pid = W.DWORD()
+                  thread = d.window_pid(window, C.byref(pid))
+                  require(thread and pid.value == owned.process.pid, "sample window PID or TID differs")
+                  r, info = W.RECT(), GuiThreadInfo()
+                  info.cbSize = C.sizeof(info)
+                  deadline = time.perf_counter_ns() + 5_000_000_000
+                  while not stop.is_set() and time.perf_counter_ns() < deadline:
+                      alive = d.window_pid(window, C.byref(pid)) == thread and pid.value == owned.process.pid
+                      require(alive and d.foreground() == window and owned.process.poll() is None,
+                              "timed sample lost its owned foreground window")
+                      begin = time.perf_counter_ns()
+                      measured = d.get_rect(window, C.byref(r))
+                      end = time.perf_counter_ns()
+                      require(measured and d.gui_info(thread, C.byref(info)), "timed window or focus read failed")
+                      require(d.foreground() == window, "timed sample lost foreground during the window query")
+                      records.append({"queryBeginNs": begin, "queryEndNs": end,
+                                      "rect": [r.left, r.top, r.right, r.bottom],
+                                      "activeOwned": info.hwndActive == window,
+                                      "focus": owned_focus(d, window, info.hwndFocus),
+                                      "caret": owned_focus(d, window, info.hwndCaret),
+                                      "menuMode": bool(info.flags & 0x1C)})
+                      armed.set()
+                      stop.wait(.005)
+              except (Halt, OSError, ValueError) as error:
+                  errors.append(public_error(error))
+              finally:
+                  if current:
+                      d.dpi_context(current)
+                  armed.set()
+
+
+          def timing_bounds(samples, clock, origin, target, handoff, normal):
+              require(origin != target and clock["start"] <= clock["return"], "invalid geometry or dispatch bounds")
+              require(all(s["queryBeginNs"] <= s["queryEndNs"] for s in samples) and all(
+                  a["queryEndNs"] <= b["queryBeginNs"] for a, b in zip(samples, samples[1:])), "invalid sample order")
+              require(all(s["activeOwned"] and s["focus"] in ("root", "owned-child") and not s["menuMode"]
+                          for s in samples), "timed input focus was not continuously owned")
+              pre = [s for s in samples if s["queryEndNs"] <= clock["start"]]
+              require(pre and all(s["rect"] == origin for s in pre)
+                      and clock["start"] - pre[-1]["queryEndNs"] <= 75_000_000, "stable pre-key rectangle not sampled")
+              i = next((i for i, s in enumerate(samples) if s["rect"] == target and s["queryEndNs"] >= clock["start"]), None)
+              require(i is not None and i > 0 and len(samples) - i >= 3
+                      and all(s["rect"] == target for s in samples[i:]), "exact target rectangle was not stable")
+              prior, first = samples[i - 1], samples[i]
+              lower = max(0, prior["queryBeginNs"] - clock["return"]) / 1_000_000
+              upper = (first["queryEndNs"] - clock["start"]) / 1_000_000
+              supports = lower >= handoff if normal else upper < handoff
+              return {"thresholdMs": handoff, "lowerAfterCommandReturnMs": lower, "upperFromCommandStartMs": upper,
+                      "commandWallMs": (clock["return"] - clock["start"]) / 1_000_000,
+                      "bracketSampleMs": (first["queryEndNs"] - prior["queryBeginNs"]) / 1_000_000,
+                      "result": ("normal-wait-observed" if normal else "under-handoff-budget") if supports
+                      else "timing-not-distinguished"}
+
+
+          def timed_press(owned, directory, label, key, origin, target, handoff, normal):
+              armed, stop = Event(), Event()
+              records, errors, clock = [], [], {}
+              worker = Thread(target=sample_window, args=(owned, armed, stop, records, errors), daemon=True)
+              worker.start()
+              try:
+                  require(armed.wait(2) and records and not errors and records[-1]["rect"] == origin
+                          and records[-1]["focus"] in ("root", "owned-child") and not records[-1]["menuMode"],
+                          "sampler did not establish the pre-key rectangle and focus")
+                  owned.press(key, label, clock)
+                  wait_until(lambda: errors or (len(records) >= 3 and all(s["rect"] == target for s in records[-3:])),
+                             "target rectangle was not observed in the timed lane", 4)
+              finally:
+                  stop.set()
+                  worker.join(2)
+                  raw = {"clock": clock, "samples": records.copy(), "errors": errors.copy(),
+                         "origin": origin, "target": target, "sampleWorkerStopped": not worker.is_alive()}
+                  report_file(directory / (label + "-qpc.json"), raw)
+              require(not worker.is_alive() and not errors, "sampling did not complete with qualified window identity")
+              return timing_bounds(records, clock, origin, target, handoff, normal)
+
+
+          def child_animation(env, result, label, expected, session):
+              # A fresh process in the same interactive session verifies the setting is visible beyond the controller.
+              child = subprocess.run([sys.executable, "-I", "-B", __file__, "--read-hosted-animation"],
+                                     env=env, capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+              require(child.returncode == 0, "fresh native animation read failed")
+              value = json.loads(child.stdout)
+              require(value["enabled"] is expected and value["desktop"]["session"] == session,
+                      "fresh native animation read disagreed with requested session")
+              result.setdefault("independentNativeReads", {})[label] = value
+
+
+          def run_arm(enabled, exe, root, evidence, base_env, desktop, agent, result):
+              name = "normal" if enabled else "reduced"
+              out, private = evidence / name, root / name
               out.mkdir()
               env = owned_env(base_env, private)
-              fixture = private / "library"
-              fixture.mkdir()
-              document, guard = fixture / "qa95f-article.md", fixture / "guard.md"
-              document.write_bytes(HTML_SOURCE)
-              guard.write_bytes(GUARD)
-              (out / "before.md").write_bytes(HTML_SOURCE)
-              result["before"] = file_id(document)
-              result["guardBefore"] = file_id(guard)
-              prepare_texzi_profile(env, document, HTML_SELECTION)
+              files = private / "fixture"
+              files.mkdir()
+              paths = []
+              for filename, content in DOCUMENTS.items():
+                  path = files / filename
+                  path.write_bytes(content)
+                  (out / filename).write_bytes(content)
+                  paths.append(path)
+              seed_profile(env, paths)
+              session = desktop.check()["session"]
+              result["phase"] = "setting"
+              if desktop.animation() is not enabled:
+                  desktop.set_animation(enabled)
+              child_animation(env, result, "before-launch", enabled, session)
               process = owned = None
               try:
                   result["phase"] = "launch"
                   process = subprocess.Popen([str(exe)], cwd=exe.parent, env=env,
-                                             creationflags=subprocess.CREATE_NO_WINDOW,
-                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                             creationflags=subprocess.CREATE_NO_WINDOW)
                   result["spawnPid"] = process.pid
-                  owned = Owned(desk, agent, process, exe.name, lambda title: document.name in title, result)
-                  result["phase"] = "caret-or-selection"
-                  qualify_html_selection(owned, out, "before-copy")
-                  qualify_html_selection_copy(owned, agent)
-                  qualify_html_selection(owned, out, "before-seed")
-                  require(document.read_bytes() == HTML_SOURCE, "Texzi changed source before paste")
-                  owned.frame(out, "qualified-before")
-                  result["phase"] = "payload"
-                  sequence = seed_html_clipboard(owned, private, root, env, result)
-                  qualify_html_selection(owned, out, "after-seed")
-                  result["phase"] = "paste"
-                  owned.press("ctrl+v", "paste-once", clipboard_sequence=sequence)
-                  result["phase"] = "save-paste"
-                  after = save_stage(owned, document, guard, out, "after-paste", lambda data: data == HTML_EXPECTED)
-                  start, end = HTML_SELECTION
-                  result["exteriorBytesExact"] = after.startswith(HTML_SOURCE[:start]) and after.endswith(HTML_SOURCE[end:])
-                  result["plainFallbackAbsent"] = HTML_FALLBACK.encode() not in after
-                  require(result["exteriorBytesExact"] and result["plainFallbackAbsent"], "HTML paste changed exterior bytes")
-                  result["pasteByteChange"] = byte_change(HTML_SOURCE, after)
-                  owned.frame(out, "saved-after-paste")
-                  result["phase"] = "undo-once"
-                  owned.press("ctrl+z", "undo-once")
-                  save_stage(owned, document, guard, out, "after-undo", lambda data: data == HTML_SOURCE)
-                  result["phase"] = "redo-once"
-                  owned.press("ctrl+y", "redo-once")
-                  save_stage(owned, document, guard, out, "after-redo", lambda data: data == HTML_EXPECTED)
+                  owned = Owned(desktop, agent, process, exe.name, lambda title: "QA-right-zen.md" in title, result)
+                  child_animation(env, result, "after-launch", enabled, session)
+                  result["phase"] = "before-enter"
+                  allow_first_focus(owned)
+                  before = capture_pose(owned, out, "ordinary", False)
+                  normal = before["geometry"]
+                  origin, target = normal["outer"], normal["monitor"]["rect"]
+                  require(origin != target and normal["frameStyle"] != 0x80000000 and not normal["maximized"],
+                          "initial window is already fullscreen or maximized")
+                  require(before["uia"]["anchors"] == ['转到行/列（当前：行 43，列 10）'], "right caret was not at the fixed 43:10 anchor")
+                  result["phase"] = "enter"
+                  result["enter"] = timed_press(owned, out, "enter", "f11", origin, target, 188, enabled)
+                  zen = capture_pose(owned, out, "zen", True)["geometry"]
+                  require(zen["outer"] == target and zen["monitor"] == normal["monitor"] and zen["frameStyle"] == 0x80000000
+                          and zen["clientOriginOnScreen"] == target[:2]
+                          and zen["clientRect"] == [0, 0, target[2] - target[0], target[3] - target[1]],
+                          "Zen did not exactly cover the initial output")
+                  require(desktop.animation() is enabled, "native animation setting changed during enter")
+                  result["phase"] = "exit"
+                  result["exit"] = timed_press(owned, out, "exit", "escape", target, origin, 140, enabled)
+                  restored = capture_pose(owned, out, "restored", False)
+                  keys = ("outer", "monitor", "dpi", "clientOriginOnScreen", "clientRect", "dwmWindowRect",
+                          "frameStyle", "maximized", "minimized", "focus")
+                  result["sameGeometryAndNativeFocus"] = all(restored["geometry"][k] == normal[k] for k in keys)
+                  result["sameRightCoordinatesAndHeadings"] = all(restored["uia"][k] == before["uia"][k]
+                                                                  for k in ("anchors", "headers", "focusedTextfields"))
+                  result["documentsUnchanged"] = all(p.read_bytes() == DOCUMENTS[p.name] for p in paths)
+                  require(result["sameGeometryAndNativeFocus"] and result["sameRightCoordinatesAndHeadings"]
+                          and result["documentsUnchanged"] and desktop.animation() is enabled,
+                          "restored geometry, right anchor, document, or preference differs")
               finally:
                   cleanup(process, owned, result)
-                  result["guardAfter"] = file_id(guard)
-              result.update(status="pass", phase="complete")
+              require(result.get("processExit") == 0 and not result.get("terminatedOwnedProcess"),
+                      "owned process did not close normally")
+              result.update(status="functional-pass", phase="complete")
 
 
           def self_test():
-              assert len(SOURCE) == 120 and digest(SOURCE) == "fdf0750a78bf974eaa2bdf4fab377ceee8f3226888d6ce99b3130a6dd6cb9b41"
-              assert len(PAYLOAD.encode()) == 29 and digest(PAYLOAD.encode()) == "8905069cbbd5defed7f7aa49b980dca7226f8b25c1cc114d777285ad05fe6984"
-              assert REVERSE_TEXT == "末尾\n\n第二段"
-              assert REVERSE_VISIBLE_COUNT == 6
-              actual = {"role": "button", "name": "转到行/列（当前：行 1，列 14，已选中 6 个字符）"}
-              assert editor_status([actual]) == (1, 14, 6)
-              assert editor_status([actual, actual]) is None
-              assert editor_status([actual | {"role": "statictext"}]) is None
-              assert copy_diagnostic("末尾\r\n第二段")["kind"] == "outside-known-synthetic-content"
-              assert copy_diagnostic(normalize("末尾\r\n第二段"))["equalsVisibleText"]
-              assert texzi_oracle("folded").startswith(SOURCE[:END])
-              assert texzi_oracle("reverse").startswith(SOURCE[:START] + b"\\- ")
-              assert all(quiet_paste_landed(texzi_oracle(mode), mode) for mode in ("folded", "reverse"))
-              assert not quiet_paste_landed(SOURCE, "folded")
-              assert not quiet_paste_landed(texzi_oracle("reverse"), "folded")
               valid = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=REF,
-                           GITHUB_REPOSITORY=REPO, RUNNER_ENVIRONMENT="github-hosted",
-                           RUNNER_OS="Windows", RUNNER_ARCH="X64")
+                           GITHUB_REPOSITORY=REPO, RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Windows", RUNNER_ARCH="X64")
               assert origin_guard(valid)
               for key in valid:
                   assert not origin_guard(valid | {key: ""}), key
-              assert safe_member("agent/bin/agent-desktop.exe")
-              assert not any(safe_member(p) for p in ("../x", "/x", "C:\\Windows", "agent/../escape"))
-              start, end = HTML_SELECTION
-              assert HTML_SOURCE[start:end].decode() == HTML_SELECTED_TEXT[1]
-              assert len(HTML_SELECTED_TEXT[0]) == 5
-              assert len(HTML_SOURCE) == 155 and digest(HTML_SOURCE) == "5dea034825bff29503597812016cc691d3aa245152c6e5d419cbafa9b7d3eac1"
-              assert len(HTML_EXPECTED) == 180 and digest(HTML_EXPECTED) == "d849ebf6be3433b25e8ed2f1cb1fb86406afb30ca767067b9a76d108cb1e8691"
-              assert HTML_EXPECTED.startswith(HTML_SOURCE[:start]) and HTML_EXPECTED.endswith(HTML_SOURCE[end:])
-              assert (HTML_SOURCE[:start] + HTML_FALLBACK.encode() + HTML_SOURCE[end:]) != HTML_EXPECTED
-              packet = cf_html(HTML_FRAGMENT)
-              offsets = [int(line.rsplit(b":", 1)[1]) for line in packet.split(b"\r\n")[1:5]]
-              html_start, html_end, fragment_start, fragment_end = offsets
-              assert packet[html_start:].startswith(b"<html>") and html_end == len(packet)
-              assert packet[fragment_start:fragment_end].decode() == HTML_FRAGMENT
-              assert packet[fragment_start:fragment_end - 1] != HTML_FRAGMENT.encode()
-              print("scope, pinned corpus, CF_HTML byte offsets, clipboard oracles, and archive gates passed")
+              assert not origin_guard(valid | {"GITHUB_REF": "refs/heads/main"})
+              assert [len(p) for p in DOCUMENTS.values()] == [67, 2148]
+              assert not safe_member("../outside")
+              origin, target = [10, 10, 500, 430], [0, 0, 1920, 1080]
+              def samples(times):
+                  return [{"queryBeginNs": t * 1_000_000, "queryEndNs": t * 1_000_000 + 40_000,
+                           "activeOwned": True, "focus": "root", "menuMode": False,
+                           "rect": origin if i < 2 else target} for i,t in enumerate(times)]
+              assert timing_bounds(samples([93, 108, 122, 127, 132]), {"start": 100_000_000, "return": 130_000_000},
+                                   origin, target, 140, False)["result"] == "under-handoff-budget"
+              assert timing_bounds(samples([93, 306, 310, 315, 320]), {"start": 100_000_000, "return": 110_000_000},
+                                   origin, target, 188, True)["result"] == "normal-wait-observed"
+              assert timing_bounds(samples([93, 181, 247, 252, 257]), {"start": 100_000_000, "return": 230_000_000},
+                                   origin, target, 140, False)["result"] == "timing-not-distinguished"
+              for invalid in [samples([1, 100, 184, 187, 192]), samples([93, 106, 113, 116])]:
+                  try:
+                      timing_bounds(invalid, {"start": 100_000_000, "return": 110_000_000}, origin, target, 140, False)
+                  except Halt:
+                      continue
+                  raise AssertionError("bad rectangle trace accepted")
+              print("hosted scope, pinned inputs, and conservative timing bounds passed")
 
 
           def main():
               if sys.argv[1:] == ["--self-test"]:
                   self_test()
                   return 0
-              require(not sys.argv[1:] and origin_guard(os.environ), "dispatch scope refused")
-              require(os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"),
-                      "expected Windows x64")
+              require(origin_guard(os.environ) and os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"),
+                      "outside the exact hosted Windows dispatch")
+              require(os.environ.get("QA_PROBE_ONLY") in ("true", "false"), "missing explicit hosted mode")
+              if sys.argv[1:] == ["--read-hosted-animation"]:
+                  desktop = Desktop()
+                  print(json.dumps({"desktop": desktop.check(), "enabled": desktop.animation()}))
+                  return 0
+              require(not sys.argv[1:], "unexpected hosted command")
               token = os.environ.pop("QA_ARTIFACT_TOKEN", None)
               base = Path(os.environ["RUNNER_TEMP"])
-              root, evidence = base / "texzi-95f-private", base / "texzi-95f-evidence"
+              root, evidence = base / "texzi-110-private", base / "texzi-110-evidence"
               root.mkdir()
               evidence.mkdir()
-              (evidence / "fragment.html").write_bytes(HTML_FRAGMENT.encode())
-              (evidence / "plain-fallback.txt").write_bytes(HTML_FALLBACK.encode())
-              arm = {"status": "blocked", "phase": "preflight"}
-              receipt = {"schema": 1, "run": os.environ.get("GITHUB_RUN_ID"),
-                         "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "workflowCommit": os.environ.get("GITHUB_SHA"),
-                         "case": HTML_CASE, "source": digest(HTML_SOURCE), "goldenAfterPaste": digest(HTML_EXPECTED),
-                         "clipboardFormat": "HTML Format", "clipboardPayload": digest(HTML_FRAGMENT.encode()),
-                         "arms": {"texzi-html": arm}, "probe": {"status": "blocked", "phase": "desktop-preflight"}}
-              env = dict(os.environ)
-              env["AGENT_DESKTOP_HOME"] = str(root / "agent-state")
-              agent = None
+              receipt = {"schema": 1, "run": os.environ.get("GITHUB_RUN_ID"), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
+                         "workflowCommit": os.environ.get("GITHUB_SHA"), "arms": {},
+                         "probeOnly": os.environ["QA_PROBE_ONLY"] == "true"}
+              env = dict(os.environ, AGENT_DESKTOP_HOME=str(root / "agent-state"))
+              original = None
               try:
-                  desktop = Desktop()
-                  receipt["desktop"] = desktop.check()
-                  receipt["probe"]["phase"] = "desktop-tool-identity"
+                  desk = Desktop()
+                  receipt["desktop"] = desk.check()
+                  original = desk.animation()
+                  receipt["originalClientAreaAnimation"] = original
                   agent = Agent(unpack_agent(root, receipt), env)
                   agent.configure(receipt)
-                  run_probe(root, evidence, desktop, agent, env, receipt["probe"])
-              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                  receipt["probe"]["reason"] = public_error(error)
-
-              try:
-                  if receipt["probe"]["status"] == "pass":
-                      try:
-                          arm["phase"] = "portable"
-                          exe = prepare_texzi(root, receipt, token)
-                          run_html_arm(exe, root, evidence, env, desktop, agent, arm)
-                      except (Halt, OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
-                          arm["reason"] = public_error(error)
-                          if arm["phase"] in ("paste", "save-paste", "undo-once", "redo-once"):
-                              arm["status"] = "failed"
-                  else:
-                      arm["reason"] = "probe gate failed"
+                  exe = prepare_texzi(root, receipt, token)
+                  if not receipt["probeOnly"]:
+                      for enabled in (True, False):
+                          arm = {"status": "blocked", "clientAreaAnimation": enabled}
+                          receipt["arms"]["normal" if enabled else "reduced"] = arm
+                          try:
+                              run_arm(enabled, exe, root, evidence, env, desk, agent, arm)
+                          except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                              arm["reason"] = public_error(error)
+                              # An unretired owned instance blocks the next mode.
+                              if "spawnPid" in arm and "processExit" not in arm:
+                                  break
+                      if all(receipt["arms"].get(k, {}).get("status") == "functional-pass" for k in ("normal", "reduced")):
+                          a, b = (receipt["arms"][k] for k in ("normal", "reduced"))
+                          receipt["distinctProcesses"] = a["spawnPid"] != b["spawnPid"]
+                          receipt["sameOutputAndInitialGeometry"] = all(
+                              a["stages"]["ordinary"]["geometry"][k] == b["stages"]["ordinary"]["geometry"][k]
+                              for k in ("outer", "monitor", "dpi", "clientRect"))
+                          receipt["timingDistinguished"] = receipt["distinctProcesses"] and receipt["sameOutputAndInitialGeometry"] and all(
+                              a[d]["result"] == "normal-wait-observed" and b[d]["result"] == "under-handoff-budget" for d in ("enter", "exit"))
+              except (Halt, OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
+                  receipt["preflightFailure"] = public_error(error)
               finally:
-                  if agent is not None and agent.clipboard_touched:
+                  if original is not None:
                       try:
-                          desktop.check()
-                          agent.call("clipboard-clear")
-                          receipt["syntheticClipboardCleared"] = True
-                      except (Halt, OSError, ValueError, subprocess.SubprocessError):
-                          receipt["syntheticClipboardCleared"] = False
+                          if not receipt["probeOnly"]:
+                              try:
+                                  current = desk.animation()
+                              except Halt:
+                                  current = None
+                              if current is not original:
+                                  desk.set_animation(original)
+                          receipt["restoredClientAreaAnimation"] = desk.animation()
+                          receipt["verifiedRestored"] = receipt["restoredClientAreaAnimation"] is original
+                      except (Halt, OSError) as error:
+                          receipt["restoreFailure"] = public_error(error)
+                          receipt["verifiedRestored"] = False
                   report_file(evidence / "receipt.json", receipt)
-              return 0 if (receipt["probe"]["status"] == "pass" and arm["status"] == "pass"
-                           and receipt.get("syntheticClipboardCleared") is True) else 1
+              passed = receipt["probeOnly"] or all(receipt["arms"].get(k, {}).get("status") == "functional-pass" for k in ("normal", "reduced"))
+              return 0 if passed and receipt.get("verifiedRestored") and "preflightFailure" not in receipt else 1
 
 
           if __name__ == "__main__":
               try:
                   sys.exit(main())
               except (Halt, OSError, ValueError) as error:
-                  print("QA95F:", public_error(error), file=sys.stderr)
+                  print("QA110:", public_error(error), file=sys.stderr)
                   sys.exit(2)
           '@ | Set-Content -LiteralPath $script -Encoding utf8
           python -I -B $script
@@ -1304,7 +890,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: texzi-95f-native-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/texzi-95f-evidence/
+          name: texzi-110-motion-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/texzi-110-evidence/
           if-no-files-found: warn
           retention-days: 7
