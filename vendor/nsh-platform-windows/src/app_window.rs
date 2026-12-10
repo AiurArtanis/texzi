@@ -1093,31 +1093,41 @@ fn report_position(
             }
             return;
         };
-        let before_move = before_deliberate_move.filter(|before| *before != current);
+        let before_move = before_deliberate_move.filter(|before| !before.same_position(current));
         if wait_for_layout(window, tracking, state, current, before_move) {
             report_unconfirmed_state(surface, window, state);
             return;
         }
         // A layout ACK can be dispatched inside another native drag;
         // keep the intent until this report reaches a safe boundary.
-        let deferred = tracking.layout.borrow_mut().take_ready();
-        let deliberate = before_move
-            .or_else(|| deferred.and_then(|report| report.before_move_if_current(Some(current))))
-            .is_some();
         let displays = crate::window_state::displays();
+        let current_display = displays
+            .iter()
+            .find(|display| display.id == current.display);
+        let at_display_scale =
+            current_display.is_none_or(|display| current.at_display_scale(display));
+        let Some(deliberate) =
+            tracking
+                .layout
+                .borrow_mut()
+                .position_intent(current, before_move, at_display_scale)
+        else {
+            report_unconfirmed_state(surface, window, state);
+            return;
+        };
         let decision =
             tracking
                 .location
                 .borrow_mut()
                 .observe(current, &displays, deliberate, |target| {
-                    let display = displays
-                        .iter()
-                        .find(|display| display.id == current.display)
-                        .unwrap_or(target);
+                    let display = current_display.unwrap_or(target);
                     controls_reachable(surface, window, tracking.close_control, state, display)
                 });
         match decision {
             work_area::Decision::Hold => {
+                if !at_display_scale {
+                    tracking.layout.borrow_mut().defer(current, None);
+                }
                 report_unconfirmed_state(surface, window, state);
                 return;
             }
@@ -1133,43 +1143,43 @@ fn report_position(
                 );
                 tracking.finish_move(window.hwnd);
                 let observed = crate::window_state::state(window.hwnd);
+                let actual = observed.and_then(work_area::Location::read);
                 if fitted == crate::window_state::LiveWindowFit::Rejected {
-                    tracking.location.borrow_mut().fit_rejected(
-                        destination,
-                        observed
-                            .and_then(work_area::Location::read)
-                            .unwrap_or(current),
-                    );
+                    tracking
+                        .location
+                        .borrow_mut()
+                        .fit_rejected(destination, actual.unwrap_or(current));
                 }
-                if let Some(result) = observed
-                    && let Some(actual) = work_area::Location::read(result)
-                    && wait_for_layout(window, tracking, result, actual, None)
-                {
-                    report_unconfirmed_state(surface, window, result);
-                    return;
-                }
-                let Some(result) =
-                    observed.filter(|_| fitted == crate::window_state::LiveWindowFit::Confirmed)
-                else {
+                let (Some(result), Some(actual)) = (observed, actual) else {
                     report_unconfirmed_state(surface, window, observed.unwrap_or(state));
                     return;
                 };
-                let Some(actual) = work_area::Location::read(result) else {
+                if wait_for_layout(window, tracking, result, actual, None) {
                     report_unconfirmed_state(surface, window, result);
                     return;
-                };
+                }
                 let displays = crate::window_state::displays();
                 let Some(display) = displays.iter().find(|display| display.id == actual.display)
                 else {
                     report_unconfirmed_state(surface, window, result);
                     return;
                 };
-                if !tracking
-                    .location
-                    .borrow_mut()
-                    .confirm_fit(actual, display, || {
-                        controls_reachable(surface, window, tracking.close_control, result, display)
-                    })
+                if !actual.at_display_scale(display) {
+                    tracking.layout.borrow_mut().defer(actual, None);
+                }
+                if fitted != crate::window_state::LiveWindowFit::Confirmed
+                    || !tracking
+                        .location
+                        .borrow_mut()
+                        .confirm_fit(actual, display, || {
+                            controls_reachable(
+                                surface,
+                                window,
+                                tracking.close_control,
+                                result,
+                                display,
+                            )
+                        })
                 {
                     report_unconfirmed_state(surface, window, result);
                     return;

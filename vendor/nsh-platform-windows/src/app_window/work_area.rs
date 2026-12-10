@@ -9,6 +9,8 @@ use nsh_core::{
 pub(super) struct Location {
     pub display: DisplayId,
     pub bounds: Bounds<Points>,
+    // The HWND's DPI can lag the monitor used to project the bounds.
+    scale: f32,
 }
 
 impl Location {
@@ -29,7 +31,16 @@ impl Location {
         Some(Self {
             display: state.display?,
             bounds,
+            scale: state.scale_factor,
         })
+    }
+
+    pub(super) fn same_position(self, other: Self) -> bool {
+        self.display == other.display && self.bounds == other.bounds
+    }
+
+    pub(super) fn at_display_scale(self, display: &Display) -> bool {
+        self.scale == display.scale_factor
     }
 }
 
@@ -41,7 +52,8 @@ pub(super) struct DeferredReport {
 
 impl DeferredReport {
     pub(super) fn before_move_if_current(self, current: Option<Location>) -> Option<Location> {
-        self.before_move.filter(|_| current == Some(self.current))
+        self.before_move
+            .filter(|_| current.is_some_and(|current| current.same_position(self.current)))
     }
 }
 
@@ -67,7 +79,11 @@ impl LayoutReadback {
     }
 
     pub(super) fn defer(&mut self, current: Location, before_move: Option<Location>) {
-        if before_move.is_some() || self.deferred.is_none_or(|report| report.current != current) {
+        if before_move.is_some()
+            || self
+                .deferred
+                .is_none_or(|report| !report.current.same_position(current))
+        {
             self.deferred = Some(DeferredReport {
                 current,
                 before_move,
@@ -88,6 +104,24 @@ impl LayoutReadback {
             return None;
         }
         self.deferred.take()
+    }
+
+    /// A native drag remains deliberate if only its destination DPI is late.
+    pub(super) fn position_intent(
+        &mut self,
+        current: Location,
+        before_move: Option<Location>,
+        at_display_scale: bool,
+    ) -> Option<bool> {
+        let deferred = self.take_ready();
+        let before_move = before_move
+            .or_else(|| deferred.and_then(|report| report.before_move_if_current(Some(current))));
+        let deliberate = before_move.is_some();
+        if deliberate && !at_display_scale {
+            self.defer(current, before_move);
+            return None;
+        }
+        Some(deliberate)
     }
 }
 
@@ -132,6 +166,7 @@ impl PendingFit {
         // A requested DIP edge is rounded in the native monitor's pixels.
         let pixel = 1.0 / self.area.scale;
         current.display == self.expected.display
+            && current.scale == self.expected.scale
             && (actual.origin.x.0 - expected.origin.x.0).abs() <= pixel
             && (actual.origin.y.0 - expected.origin.y.0).abs() <= pixel
             && (actual.size.width.0 - expected.size.width.0).abs() <= pixel
@@ -167,8 +202,10 @@ impl Tracker {
         let current_display = displays
             .iter()
             .find(|display| display.id == current.display);
+        let at_display_scale =
+            current_display.is_none_or(|display| current.at_display_scale(display));
         let Some((previous_area, previous)) = self.anchor else {
-            let Some(display) = current_display else {
+            let Some(display) = current_display.filter(|_| at_display_scale) else {
                 return Decision::Hold;
             };
             self.confirm(current, display.into());
@@ -191,6 +228,9 @@ impl Tracker {
             && deliberate_move
             && let Some(display) = current_display
         {
+            if !at_display_scale {
+                return Decision::Hold;
+            }
             if current.bounds.is_contained_within(&display.visible_bounds)
                 || controls_reachable(display) == Some(true)
             {
@@ -203,7 +243,12 @@ impl Tracker {
         if let Some(pending) = self.pending
             && pending.area == area
         {
-            let moved_after_rejection = pending.rejected_at.is_some_and(|at| at != current);
+            if !at_display_scale {
+                return Decision::Hold;
+            }
+            let moved_after_rejection = pending
+                .rejected_at
+                .is_some_and(|at| !at.same_position(current));
             let on_target = current.display == area.display;
             let exact = pending.matches(current);
             let reachable = if on_target && (exact || moved_after_rejection) {
@@ -235,6 +280,7 @@ impl Tracker {
             let expected = Location {
                 display: area.display,
                 bounds: fitted,
+                scale: area.scale,
             };
             if self.pending.is_none()
                 && current == expected
@@ -244,6 +290,11 @@ impl Tracker {
                 return Decision::Publish;
             }
             return self.fit(area, fitted, false);
+        }
+
+        // A live HWND can briefly report a new monitor and its old DPI.
+        if !at_display_scale {
+            return Decision::Hold;
         }
 
         if area != previous_area {
@@ -346,6 +397,7 @@ impl Tracker {
         let expected = Location {
             display: area.display,
             bounds,
+            scale: area.scale,
         };
         self.pending = Some(PendingFit {
             area,
@@ -457,7 +509,7 @@ mod tests {
     }
 
     fn at(display: DisplayId, bounds: Bounds<Points>) -> Location {
-        Location { display, bounds }
+        native_at(display, bounds, 1.0)
     }
 
     fn native_at(display: DisplayId, bounds: Bounds<Points>, scale: f32) -> Location {
@@ -633,6 +685,105 @@ mod tests {
         );
         assert_eq!(tracker.anchor.unwrap().1, ready);
         assert!(tracker.pending.is_none());
+    }
+
+    #[test]
+    fn layout_ack_replays_a_deliberate_move_only_after_target_dpi_is_ready() {
+        let mut screens = displays();
+        screens[2].scale_factor = 1.25;
+        let original = native_at(DETACHED, rect(880.0, 40.0, 560.0, 420.0), 1.0);
+        let bounds = rect(-704.0, 42.0, 560.0, 420.0);
+        let stale = native_at(SURVIVOR, bounds, 1.0);
+        let ready = native_at(SURVIVOR, bounds, 1.25);
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.observe(original, &screens, false, |_| panic!()),
+            Decision::Publish
+        );
+
+        let mut layout = LayoutReadback::default();
+        layout.begin(1);
+        layout.defer(stale, Some(original));
+        assert!(layout.committed(1));
+        assert_eq!(
+            layout.position_intent(stale, None, stale.at_display_scale(&screens[2])),
+            None
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+
+        layout.begin(2);
+        assert!(!layout.committed(1));
+        assert!(layout.committed(2));
+        let deliberate = layout.position_intent(ready, None, ready.at_display_scale(&screens[2]));
+        assert_eq!(deliberate, Some(true));
+        assert_eq!(
+            tracker.observe(ready, &screens, deliberate.unwrap(), |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(layout.position_intent(ready, None, true), Some(false));
+        let remaining = [screens[0].clone(), screens[2].clone()];
+        assert_eq!(
+            tracker.observe(ready, &remaining, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, ready);
+        assert!(tracker.pending.is_none());
+    }
+
+    #[test]
+    fn changing_work_area_on_the_same_display_waits_for_its_new_dpi() {
+        let mut screens = displays();
+        let bounds = rect(30.0, 45.0, 500.0, 400.0);
+        let original = native_at(PRIMARY, bounds, 1.0);
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.observe(original, &screens, false, |_| panic!()),
+            Decision::Publish
+        );
+        screens[0].visible_bounds = rect(0.0, 0.0, 700.0, 500.0);
+        screens[0].scale_factor = 1.5;
+        assert_eq!(
+            tracker.observe(original, &screens, false, |_| panic!()),
+            Decision::Hold
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert!(tracker.pending.is_none());
+        let ready = native_at(PRIMARY, bounds, 1.5);
+        assert_eq!(
+            tracker.observe(ready, &screens, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, ready);
+    }
+
+    #[test]
+    fn a_native_landing_shortcuts_the_fit_only_at_the_target_dpi() {
+        let mut before = displays();
+        before[0].scale_factor = 1.5;
+        let after = [before[0].clone(), before[2].clone()];
+        let original = native_at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0), 1.0);
+        let bounds = after[0].visible_bounds;
+        let ready = native_at(PRIMARY, bounds, 1.5);
+        for scale in [1.0, 1.5] {
+            let mut tracker = Tracker::default();
+            assert_eq!(
+                tracker.observe(original, &before, false, |_| panic!()),
+                Decision::Publish
+            );
+            let landing = native_at(PRIMARY, bounds, scale);
+            let observed = tracker.observe(landing, &after, false, |_| panic!());
+            if scale == 1.5 {
+                assert_eq!(observed, Decision::Publish);
+                assert_eq!(tracker.anchor.unwrap().1, ready);
+            } else {
+                assert_eq!(observed, Decision::Fit(ready));
+                assert_eq!(tracker.anchor.unwrap().1, original);
+                assert_eq!(
+                    tracker.observe(landing, &after, false, |_| panic!()),
+                    Decision::Hold
+                );
+            }
+        }
     }
 
     #[test]
