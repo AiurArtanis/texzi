@@ -1,77 +1,828 @@
-name: TX-00 Windows Release candidate
+name: TX-00 95-F disposable native clipboard
 on:
-  push:
-    branches: ['cindy/**']
   workflow_dispatch:
     inputs:
-      oracle_only:
-        description: 'Build only the reviewed fixed 5a14645 independent oracle'
+      include_quiet:
+        description: Also attempt the pinned Quiet 0.2.3 comparison
         type: boolean
-        default: false
+        default: true
+      include_reverse:
+        description: Also attempt the independently qualified reverse selection
+        type: boolean
+        default: true
 permissions:
   contents: read
+  actions: read
 jobs:
-  logging-contract:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.oracle_only }}
-    runs-on: windows-2022
+  native-clipboard:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/v060-95f-hosted-qa' && github.repository == 'AiurArtanis/texzi' }}
+    runs-on: windows-2025
+    timeout-minutes: 14
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Verify stdout stderr and failure propagation
+      - name: Probe the interactive session and replay fixed native paste arms
         shell: pwsh
-        run: ./scripts/test-native-logging.ps1
-      - name: Preserve injected failure evidence
+        env:
+          QA_INCLUDE_QUIET: ${{ inputs.include_quiet }}
+          QA_INCLUDE_REVERSE: ${{ inputs.include_reverse }}
+          QA_ARTIFACT_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = Join-Path $env:RUNNER_TEMP 'texzi-95f-hosted.py'
+          @'
+          """One disposable, opt-in Windows runner. All input uses Agent Desktop."""
+          import ctypes as C
+          from ctypes import wintypes as W
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import platform
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import time
+          from urllib.request import Request, urlopen
+          import zipfile
+
+          REF = "refs/heads/codex/v060-95f-hosted-qa"
+          REPO = "AiurArtanis/texzi"
+          COMMIT = "76736f89af1547dbfc6dd8654af9fad88cbd1d72"
+          RUN = 48473465673
+          ARTIFACT = 16367557456
+          OUTER = "503130e758fde9e3b4ca1d4c8dc52e8710a77d000d14c991063c7d4f3bdb7e3c"
+          PORTABLE = "e504eba087621ce201a2d7af8a082a72e22ad3a9a2f72883ee6635b0f11249fd"
+          TEXZI = "409f7eb5325616d17040eed1cac791e471ccd602cc782bfdef6594817a0ef3d3"
+          AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
+          AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
+          AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
+          QUIET_NAME = "quiet-md-0.2.3-windows-x64-setup.exe"
+          QUIET_SETUP_SHA = "66498865b63715f204d30af25c3a5edc719502133cd2a7ba99c442a500739e47"
+          QUIET = "cadacf76e2c2cdd1b10749a68d620efdb66152a44246c79eb921a5db422f8ad4"
+          QUIET_DLL = "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066"
+          EXTRACTOR_REF = "aa211ee002394ce74dcffa2c35aac22454deaf06"
+          EXTRACTOR_ZIP = "d987918fa192bd05c775492be3f49b73cba526d74102c6bf7d81839c6ca445fa"
+          EXTRACTOR_EXE = "7a648c331807b539af90f84862eec33bab01e149b6137a6deb1819e27a3d58c3"
+          SOURCE = (
+              '第一段 __bold__ 末尾\n\n第二段开始。\n\n'
+              '选外 [ref][id]、&amp;、\\* 保留。\n\n[id]: ./本地文件.md "标题"'
+          ).encode("utf-8")
+          PAYLOAD = "- 前项\n- 第二项\n- 尾项"
+          PREFIX = "QA95F|"
+          END = 36
+          START = 19
+          REVERSE_TEXT = SOURCE[START:END].decode("utf-8")
+          GUARD = b"QA95-F hosted guard. Keep these bytes.\n"
+          REDO = {"texzi": "ctrl+y", "quiet": "ctrl+shift+z"}
+
+          PROBE = r"""
+          param([string]$Output)
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.Windows.Forms
+          $form = [Windows.Forms.Form]::new()
+          $form.Text = 'QA95F clipboard probe'
+          $form.Width = 580
+          $form.Height = 300
+          $form.StartPosition = 'CenterScreen'
+          $edit = [Windows.Forms.TextBox]::new()
+          $edit.Multiline = $true
+          $edit.Dock = 'Fill'
+          $edit.AccessibleName = 'QA95F clipboard input'
+          $edit.Text = 'QA95F|'
+          $form.Controls.Add($edit)
+          $edit.Add_TextChanged({ [IO.File]::WriteAllText($Output, $edit.Text) })
+          $form.Add_Shown({ $edit.Focus() | Out-Null; $edit.Select($edit.Text.Length, 0) })
+          [Windows.Forms.Application]::Run($form)
+          """
+
+
+          class Halt(Exception):
+              pass
+
+
+          def require(condition, reason):
+              if not condition:
+                  raise Halt(reason)
+
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          def file_id(path):
+              return {"bytes": path.stat().st_size, "sha256": digest(path.read_bytes())}
+
+
+          def normalize(text):
+              return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+          def texzi_oracle(mode):
+              first, second, third = PAYLOAD.splitlines()
+              first = first if mode == "folded" else "\\" + first
+              body = (first + "\n\n\\" + second + "\n\n\\" + third).encode()
+              return SOURCE[:END if mode == "folded" else START] + body + SOURCE[END:]
+
+
+          def report_file(path, value):
+              path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+          def public_error(exc):
+              # Never copy command lines, unexpected clipboard data, or environment values.
+              return str(exc) if isinstance(exc, Halt) else type(exc).__name__
+
+
+          def wait_until(read, reason, timeout=12):
+              deadline = time.monotonic() + timeout
+              while time.monotonic() < deadline:
+                  value = read()
+                  if value:
+                      return value
+                  time.sleep(.25)
+              raise Halt(reason)
+
+
+          def origin_guard(environment):
+              return (
+                  environment.get("GITHUB_ACTIONS") == "true"
+                  and environment.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                  and environment.get("GITHUB_REF") == REF
+                  and environment.get("GITHUB_REPOSITORY", "").casefold() == REPO.casefold()
+                  and environment.get("RUNNER_ENVIRONMENT") == "github-hosted"
+                  and environment.get("RUNNER_OS") == "Windows"
+                  and environment.get("RUNNER_ARCH") == "X64"
+              )
+
+
+          def fetch(url, target=None, token=None, expected=None):
+              request = Request(url, headers={"User-Agent": "texzi-95f-hosted-qa"})
+              if token:
+                  # Do not forward the repository token on a signed artifact redirect.
+                  request.add_unredirected_header("Authorization", "Bearer " + token)
+                  request.add_unredirected_header("X-GitHub-Api-Version", "2022-11-28")
+              with urlopen(request, timeout=30) as source:
+                  data = source.read(72 * 1024 * 1024 + 1)
+              require(len(data) <= 72 * 1024 * 1024, "asset size limit")
+              if expected:
+                  require(digest(data) == expected, "unexpected asset SHA-256")
+              if target is not None:
+                  target.write_bytes(data)
+              return data
+
+
+          def safe_member(name):
+              parts = name.replace("\\", "/").rstrip("/").split("/")
+              return bool(parts) and all(p not in ("", ".", "..") and ":" not in p for p in parts)
+
+
+          def unpack_agent(root, receipt):
+              archive = root / AGENT_NAME
+              url = "https://github.com/vercel-labs/agent-desktop/releases/download/v1.3.1/" + AGENT_NAME
+              fetch(url, archive, expected=AGENT_SHA)
+              target = root / "agent"
+              target.mkdir()
+              with tarfile.open(archive, "r:gz") as bundle:
+                  entries = bundle.getmembers()
+                  require(all(safe_member(m.name) and (m.isfile() or m.isdir()) for m in entries),
+                          "unexpected Agent Desktop tar member")
+                  require(sum(m.size for m in entries) <= 32 * 1024 * 1024, "Agent Desktop expanded size")
+                  bundle.extractall(target, filter="data")
+              found = list(target.rglob("agent-desktop.exe"))
+              require(len(found) == 1, "Agent Desktop binary not unique")
+              require(file_id(found[0])["sha256"] == AGENT_EXE, "Agent Desktop CLI mismatch")
+              receipt["agent"] = {"archive": file_id(archive), "exe": file_id(found[0]),
+                                  "adjacentDlls": {p.name: file_id(p) for p in found[0].parent.glob("*.dll")}}
+              return found[0]
+
+
+          def prepare_texzi(root, receipt, token):
+              require(bool(token), "repository artifact token unavailable")
+              base = f"https://api.github.com/repos/{REPO}/actions/artifacts/{ARTIFACT}"
+              meta = json.loads(fetch(base, token=token))
+              require(meta.get("id") == ARTIFACT and meta.get("workflow_run", {}).get("id") == RUN
+                      and meta.get("expired") is False, "fixed CI artifact unavailable or mismatched")
+              archive = root / "texzi-portable.zip"
+              wrapped = fetch(base + "/zip", token=token, expected=OUTER)
+              package_name = "texzi-76736f8-win-x64.zip"
+              outer = root / "texzi-ci.zip"
+              outer.write_bytes(wrapped)
+              with zipfile.ZipFile(outer) as bundle:
+                  require(bundle.namelist() == [package_name, "SHA256SUMS.txt"], "outer members differ")
+                  require(PORTABLE in bundle.read("SHA256SUMS.txt").decode().casefold(),
+                          "outer checksum list mismatch")
+                  archive.write_bytes(bundle.read(package_name))
+              require(file_id(archive)["sha256"] == PORTABLE, "portable archive mismatch")
+              target = root / "texzi"
+              target.mkdir()
+              with zipfile.ZipFile(archive) as bundle:
+                  require(all(safe_member(m) for m in bundle.namelist()), "unexpected portable archive path")
+                  identity = dict(line.split("=", 1) for line in
+                                  bundle.read("build-identity.txt").decode().splitlines() if "=" in line)
+                  require(identity.get("commit") == COMMIT and identity.get("run") == str(RUN)
+                          and identity.get("attempt") == "1", "portable build identity mismatch")
+                  bundle.extractall(target)
+              exe = target / "texzi-app.exe"
+              require(file_id(exe)["sha256"] == TEXZI, "Texzi GUI mismatch")
+              receipt["texzi"] = {"artifact": ARTIFACT, "run": RUN, "commit": COMMIT,
+                                  "outer": file_id(outer), "portable": file_id(archive), "exe": file_id(exe)}
+              return exe
+
+
+          def prepare_quiet(root, receipt):
+              setup = root / QUIET_NAME
+              url = "https://github.com/s1dashu/quiet-md/releases/download/v0.2.3/" + QUIET_NAME
+              fetch(url, setup, expected=QUIET_SETUP_SHA)
+              receipt["quiet"] = {"setup": file_id(setup)}
+              unpack = root / "quiet-unpacked"
+              unpack.mkdir()
+              # Quiet 0.2.3 ships Inno 7.1.1 setup. Extract the two pinned portable
+              # files, without executing setup, an uninstaller, or its registry tasks.
+              archive = root / "innounp-2.zip"
+              fetch("https://raw.githubusercontent.com/jrathlev/InnoUnpacker-Windows-GUI/"
+                    + EXTRACTOR_REF + "/innounp-2/bin/innounp-2.zip", archive, expected=EXTRACTOR_ZIP)
+              extractor = root / "innounp.exe"
+              with zipfile.ZipFile(archive) as bundle:
+                  require(bundle.namelist().count("innounp.exe") == 1, "unpacker executable not unique")
+                  extractor.write_bytes(bundle.read("innounp.exe"))
+              require(file_id(extractor)["sha256"] == EXTRACTOR_EXE, "Quiet unpacker digest mismatch")
+              extracted = subprocess.run([str(extractor), "-x", "-y", "-d" + str(unpack), str(setup)],
+                                         capture_output=True, timeout=60)
+              require(extracted.returncode == 0, "Quiet setup extraction failed")
+              expected = [p for p in unpack.rglob("*.exe")
+                          if p.stat().st_size == 65959936 and file_id(p)["sha256"] == QUIET]
+              require(len(expected) == 1, "Quiet official setup did not yield the pinned portable GUI")
+              exe = expected[0]
+              dll = exe.with_name("vcruntime140.dll")
+              require(dll.is_file() and file_id(dll)["sha256"] == QUIET_DLL, "Quiet adjacent runtime mismatch")
+              receipt["quiet"].update({"exe": file_id(exe), "runtime": file_id(dll),
+                                       "unpacker": file_id(extractor), "unpackerSource": EXTRACTOR_REF})
+              return exe
+
+
+          def windows_call(dll, name, result, *args):
+              call = getattr(dll, name)
+              call.restype = result
+              call.argtypes = list(args)
+              return call
+
+
+          class Desktop:
+              """Read input-desktop and HWND identity. Mutating input is CLI-only."""
+
+              def __init__(self):
+                  user = C.WinDLL("user32", use_last_error=True)
+                  kernel = C.WinDLL("kernel32", use_last_error=True)
+                  self.station = windows_call(user, "GetProcessWindowStation", W.HANDLE)
+                  self.thread_desktop = windows_call(user, "GetThreadDesktop", W.HANDLE, W.DWORD)
+                  self.open_input = windows_call(user, "OpenInputDesktop", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+                  self.close_input = windows_call(user, "CloseDesktop", W.BOOL, W.HANDLE)
+                  self.name = windows_call(user, "GetUserObjectInformationW", W.BOOL, W.HANDLE, C.c_int,
+                                           W.LPVOID, W.DWORD, C.POINTER(W.DWORD))
+                  self.thread = windows_call(kernel, "GetCurrentThreadId", W.DWORD)
+                  self.session = windows_call(kernel, "ProcessIdToSessionId", W.BOOL, W.DWORD, C.POINTER(W.DWORD))
+                  self.foreground = windows_call(user, "GetForegroundWindow", W.HWND)
+                  self.window_pid = windows_call(user, "GetWindowThreadProcessId", W.DWORD, W.HWND,
+                                                 C.POINTER(W.DWORD))
+                  self.visible = windows_call(user, "IsWindowVisible", W.BOOL, W.HWND)
+                  self.creation = windows_call(kernel, "GetProcessTimes", W.BOOL, W.HANDLE,
+                                                *([C.POINTER(W.FILETIME)] * 4))
+
+              def name_of(self, handle):
+                  buf = C.create_unicode_buffer(128)
+                  size = W.DWORD()
+                  require(bool(handle) and self.name(handle, 2, buf, C.sizeof(buf), C.byref(size)),
+                          "desktop name unreadable")
+                  return buf.value
+
+              def session_of(self, pid):
+                  session = W.DWORD()
+                  require(self.session(pid, C.byref(session)), "process session unreadable")
+                  return session.value
+
+              def check(self):
+                  session = self.session_of(os.getpid())
+                  require(session > 0, "runner process is in Session 0")
+                  station = self.name_of(self.station())
+                  thread_desktop = self.name_of(self.thread_desktop(self.thread()))
+                  opened = self.open_input(0, False, 0x0001)
+                  require(bool(opened), "current input desktop is unavailable")
+                  try:
+                      current = self.name_of(opened)
+                  finally:
+                      self.close_input(opened)
+                  require(station.casefold() == "winsta0" and thread_desktop.casefold() == "default"
+                          and current.casefold() == "default", "runner does not own the Default input desktop")
+                  return {"session": session, "station": station, "thread": thread_desktop,
+                          "input": current, "osBuild": sys.getwindowsversion().build}
+
+              def generation(self, process):
+                  times = [W.FILETIME() for _ in range(4)]
+                  require(process.poll() is None and self.creation(int(process._handle),
+                          *(C.byref(x) for x in times)), "owned process generation is gone")
+                  return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
+              def observe(self, process, window, generation, foreground=True):
+                  info = self.check()
+                  require(self.session_of(process.pid) == info["session"], "owned process session changed")
+                  pid = W.DWORD()
+                  require(self.window_pid(window, C.byref(pid)) and pid.value == process.pid
+                          and self.generation(process) == generation and self.visible(window),
+                          "owned HWND/process generation changed")
+                  active = self.foreground() == window
+                  require(active or not foreground, "owned window is not foreground")
+                  return {"pid": process.pid, "creation": generation, "hwnd": window,
+                          "foreground": active, "session": info["session"]}
+
+
+          def nodes(value):
+              if isinstance(value, dict):
+                  if "role" in value:
+                      yield value
+                  yield from nodes(value.get("children", []))
+              elif isinstance(value, list):
+                  for child in value:
+                      yield from nodes(child)
+
+
+          class Agent:
+              def __init__(self, exe, env):
+                  self.exe = exe
+                  self.env = env
+                  self.clipboard_touched = False
+
+              def call(self, *args, data=None, required=True):
+                  result = subprocess.run([str(self.exe), *args], input=data, capture_output=True,
+                                          env=self.env, timeout=15)
+                  try:
+                      reply = json.loads(result.stdout)
+                  except ValueError:
+                      raise Halt("Agent Desktop returned no JSON for " + args[0]) from None
+                  if required:
+                      require(result.returncode == 0 and reply.get("ok") is True, "Agent Desktop refused " + args[0])
+                  return reply
+
+              def configure(self, receipt):
+                  statuses = {}
+                  for command in [("version",), ("status",), ("skills", "get", "desktop"),
+                                  ("skills", "get", "platform")]:
+                      result = self.call(*command)
+                      label = "-".join(command)
+                      statuses[label] = {"ok": result["ok"], "version": result.get("version"),
+                                         "dataDigest": digest(json.dumps(result.get("data")).encode())}
+                      if label == "version":
+                          require(re.search(r"\b1\.3\.1\b", json.dumps(result)) is not None,
+                                  "Agent Desktop version is not 1.3.1")
+                      if label == "skills-get-platform":
+                          require("windows" in json.dumps(result).casefold(), "Windows skill missing")
+                  receipt["skills"] = statuses
+
+              def set_text(self, value):
+                  self.clipboard_touched = True
+                  self.call("clipboard-set", "--stdin", data=value.encode("utf-8"))
+
+              def copy_matches(self, expected):
+                  # Inspect only internally. An unexpected value is neither emitted nor uploaded.
+                  value = self.call("clipboard-get", "--format", "text").get("data")
+                  if isinstance(value, dict):
+                      value = value.get("text")
+                  return isinstance(value, str) and normalize(value) == expected
+
+
+          class Owned:
+              def __init__(self, desk, agent, process, app_name, title, receipt):
+                  self.desk, self.agent, self.process = desk, agent, process
+                  self.receipt = receipt
+                  self.generation = desk.generation(process)
+                  self.ident = None
+                  self.hwnd = None
+
+                  def locate():
+                      reply = agent.call("list-windows", "--app", app_name)
+                      rows = reply.get("data")
+                      if isinstance(rows, dict):
+                          rows = rows.get("windows")
+                      require(isinstance(rows, list), "unrecognized scoped window inventory")
+                      matches = [row for row in rows if row.get("pid") == process.pid and row.get("visible")
+                                 and title(row.get("title", ""))]
+                      require(len(matches) < 2, "multiple owned target windows")
+                      return matches[0] if matches else None
+
+                  row = wait_until(locate, "no visible owned target window", 20)
+                  self.ident = row.get("id")
+                  require(isinstance(self.ident, str) and re.fullmatch(r"w-\d+", self.ident),
+                          "unrecognized Agent Desktop window identity")
+                  self.hwnd = int(self.ident[2:])
+                  self.desk.observe(process, self.hwnd, self.generation, foreground=False)
+                  self.agent.call("focus-window", "--window-id", self.ident, "--headed", required=False)
+                  wait_until(lambda: desk.foreground() == self.hwnd, "owned target did not gain foreground", 4)
+                  receipt["windowId"] = self.ident
+                  self.observe("activated")
+
+              def observe(self, label):
+                  result = self.desk.observe(self.process, self.hwnd, self.generation)
+                  self.receipt.setdefault("windowChecks", {})[label] = result
+
+              def tree(self, label):
+                  self.observe(label)
+                  value = self.agent.call("snapshot", "--window-id", self.ident, "--max-depth", "22")
+                  self.observe(label + "-readback")
+                  return list(nodes(value["data"]["tree"]))
+
+              def press(self, key, phase):
+                  self.observe(phase + "-before")
+                  response = self.agent.call("press", key, "--window-id", self.ident, "--headed", required=False)
+                  outcome = response.get("data") if response.get("ok") else response.get("error")
+                  disposition = (outcome or {}).get("disposition", {})
+                  self.receipt.setdefault("actions", []).append({
+                      "phase": phase, "key": key, "ok": response.get("ok"),
+                      "code": (response.get("error") or {}).get("code"),
+                      "delivery": disposition.get("delivery"), "retry": disposition.get("retry"),
+                  })
+                  require(response.get("ok") or disposition.get("delivery") in
+                          ("delivered", "delivered_unverified"), "Agent Desktop did not deliver " + phase)
+                  self.observe(phase + "-after")
+
+              def frame(self, directory, name):
+                  self.observe(name + "-frame")
+                  capture = directory / (name + ".png")
+                  response = self.agent.call("screenshot", str(capture), "--window-id", self.ident,
+                                             required=False)
+                  self.observe(name + "-frame-readback")
+                  if response.get("ok") and capture.is_file():
+                      frame = file_id(capture)
+                  else:
+                      capture.unlink(missing_ok=True)
+                      frame = {"unavailable": True, "code": (response.get("error") or {}).get("code")}
+                  self.receipt.setdefault("windowFrames", {})[name] = frame
+
+
+          def owned_env(base, root):
+              env = {k: v for k, v in base.items() if not k.upper().startswith(("QUIET_MD_", "TEXZI_"))}
+              for variable in ("APPDATA", "LOCALAPPDATA", "TEMP"):
+                  folder = root / variable.lower()
+                  folder.mkdir(parents=True)
+                  env[variable] = str(folder)
+              env["TMP"] = env["TEMP"]
+              env["DO_NOT_TRACK"] = "1"
+              return env
+
+
+          def cleanup(process, owned, receipt):
+              if not process:
+                  return
+              if process.poll() is None and owned is not None:
+                  try:
+                      owned.observe("cleanup-before")
+                      reply = owned.agent.call("press", "alt+f4", "--window-id", owned.ident,
+                                               "--headed", required=False)
+                      receipt["closeRequested"] = reply.get("ok") is True
+                  except (Halt, OSError, subprocess.SubprocessError):
+                      pass
+                  try:
+                      process.wait(timeout=4)
+                  except subprocess.TimeoutExpired:
+                      pass
+              if process.poll() is None:
+                  # Popen's original process handle refers only to this test instance.
+                  process.terminate()
+                  process.wait(timeout=7)
+                  receipt["terminatedOwnedProcess"] = True
+              receipt["processExit"] = process.returncode
+
+
+          def run_probe(root, evidence, desk, agent, env, result):
+              shot = evidence / "probe"
+              shot.mkdir()
+              private = root / "probe"
+              private.mkdir()
+              script, observed = private / "probe.ps1", private / "observed.txt"
+              script.write_text(PROBE, encoding="utf-8-sig")
+              executable = shutil.which("pwsh")
+              require(bool(executable), "PowerShell 7 unavailable")
+              process = owned = None
+              try:
+                  result["phase"] = "probe-launch"
+                  process = subprocess.Popen([executable, "-NoProfile", "-Sta", "-File", str(script),
+                                              str(observed)], cwd=private, env=env,
+                                             creationflags=subprocess.CREATE_NO_WINDOW,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  owned = Owned(desk, agent, process, "pwsh.exe", lambda t: t == "QA95F clipboard probe", result)
+                  result["phase"] = "probe-focus"
+                  tree = owned.tree("probe-focus")
+                  matches = [node for node in tree if node.get("name") == "QA95F clipboard input"
+                             and "focused" in (node.get("states") or [])]
+                  require(len(matches) == 1, "owned probe text box does not have focus")
+                  result["phase"] = "probe-clipboard"
+                  agent.set_text(PAYLOAD)
+                  require(agent.copy_matches(PAYLOAD), "clipboard does not contain the synthetic probe payload")
+                  owned.press("ctrl+v", "probe-paste")
+
+                  def read_probe():
+                      if observed.is_file():
+                          actual = normalize(observed.read_text(encoding="utf-8"))
+                          return actual == PREFIX + PAYLOAD
+
+                  wait_until(read_probe, "native probe did not receive exactly one payload", 8)
+                  result["observed"] = {"bytes": len((PREFIX + PAYLOAD).encode()),
+                                        "sha256": digest((PREFIX + PAYLOAD).encode())}
+                  owned.frame(shot, "probe-paste")
+              finally:
+                  cleanup(process, owned, result)
+              result.update(status="pass", phase="probe-complete")
+
+
+          def prepare_texzi_profile(env, document, mode):
+              prefs = Path(env["LOCALAPPDATA"]) / "texzi"
+              (prefs / "recovery").mkdir(parents=True)
+              report_file(prefs / "settings.json", {"version": 1, "user": {
+                  "updates.checkOnStartup": False, "files.autoSave": "off", "appearance.theme": "light"
+              }, "folders": {}})
+              raw = str(document).encode("utf-16-le")
+              path = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+              view = {"rich": True, "wrap": False, "tabs": None, "scroll": [0.0, 0.0],
+                      "selection": [[[END, END if mode == "folded" else START]], 0]}
+              report_file(prefs / "recovery" / "95711.json", {
+                  "version": 1, "folder": None, "sidebar": False, "sidebar_width": 228,
+                  "placement": None, "active": 21, "split": None,
+                  "tabs": [{"id": 21, "path": path, "blank": None, "draft": None, "view": view}],
+              })
+
+
+          def select_via_system_copy(owned, agent, expected, label):
+              agent.set_text("QA95F copy-check sentinel")
+              owned.press("ctrl+c", label)
+              try:
+                  wait_until(lambda: agent.copy_matches(expected), "selection copy did not match planned text", 4)
+              except Halt:
+                  return False
+              return True
+
+
+          def position_editor(owned, agent, app, mode):
+              tree = owned.tree("before-input")
+              if app == "texzi":
+                  rich = any(n.get("name") == "富文本模式" and "selected" in (n.get("states") or [])
+                             for n in tree)
+                  editor = any(n.get("role") == "textfield" and "focused" in (n.get("states") or [])
+                               for n in tree)
+                  offset = END if mode == "folded" else START
+                  before = SOURCE[:offset].decode()
+                  line, column = before.count("\n") + 1, len(before.rsplit("\n", 1)[-1]) + 1
+                  caret = any(re.search(rf"行\s*{line}[，,]\s*列\s*{column}(?:\D|$)", n.get("name") or "")
+                              for n in tree)
+                  selected = any(re.search(r"已选中\s*[1-9]", n.get("name") or "") for n in tree)
+                  owned.receipt["sourceAnchor"] = {"line": line, "column": column, "statusMatched": caret,
+                                                   "richSelected": rich, "editorFocused": editor,
+                                                   "selectionReported": selected}
+                  require(rich and editor and caret, "Texzi editor mode/focus/anchor not proven")
+                  if mode == "reverse":
+                      require(select_via_system_copy(owned, agent, REVERSE_TEXT, "verify-reverse-copy"),
+                              "Texzi reverse selection not proven")
+                  else:
+                      require(not selected, "Texzi reported a nonempty selection")
+                  return
+
+              # Quiet's GPUI accessibility may expose only a top-level window. Prove the
+              # target against the synthetic text copied by the actual editor, not a guess
+              # based on earlier coordinates or accessibility Value.
+              owned.press("ctrl+home", "quiet-document-start")
+              for i in range(len("第一段 bold 末尾") + 1 + len("第二段")):
+                  owned.press("right", f"quiet-navigate-{i + 1}")
+              for i in range(len("开始。")):
+                  owned.press("shift+right", f"quiet-caret-proof-{i + 1}")
+              require(select_via_system_copy(owned, agent, "开始。", "quiet-verify-anchor"),
+                      "Quiet target caret not proven")
+              owned.press("left", "quiet-collapse-left")
+              if mode == "reverse":
+                  for i in range(7):
+                      owned.press("shift+left", f"quiet-reverse-{i + 1}")
+                  require(select_via_system_copy(owned, agent, REVERSE_TEXT, "quiet-verify-reverse"),
+                          "Quiet reverse selection not proven")
+
+
+          def save_stage(owned, document, guard, out, name, condition):
+              owned.press("ctrl+s", name + "-save")
+
+              def current():
+                  try:
+                      data = document.read_bytes()
+                  except PermissionError:
+                      return None
+                  require(len(data) <= 16384, "synthetic document exceeded byte limit")
+                  data.decode("utf-8")
+                  return data if condition(data) else None
+
+              try:
+                  data = wait_until(current, "saved bytes did not reach expected stage", 8)
+              except Halt:
+                  try:
+                      actual = document.read_bytes()
+                      if len(actual) <= 16384:
+                          actual.decode("utf-8")
+                          (out / (name + "-observed.md")).write_bytes(actual)
+                  except (OSError, UnicodeError):
+                      pass
+                  raise
+              stage = out / (name + ".md")
+              stage.write_bytes(data)
+              owned.receipt.setdefault("disk", {})[name] = file_id(stage)
+              require(guard.read_bytes() == GUARD, "neighbor bytes changed")
+              return data
+
+
+          def quiet_paste_landed(data, mode):
+              text = normalize(data.decode("utf-8-sig"))
+              left = SOURCE[:END if mode == "folded" else START].decode()
+              left = left.replace("__bold__", "**bold**")
+              normalized = text.replace("__bold__", "**bold**")
+              if not normalized.startswith(left):
+                  return False
+              remainder, sep, _ = normalized[len(left):].partition("开始。")
+              if not sep:
+                  return False
+              if [re.sub(r"^\s*\\?[-*+]\s*", "", row).strip()
+                  for row in remainder.splitlines() if row.strip()] != ["前项", "第二项", "尾项"]:
+                  return False
+              return True
+
+
+          def run_arm(app, mode, exe, root, evidence, base_env, desk, agent, result):
+              label = app + "-" + mode
+              private = root / label
+              out = evidence / label
+              out.mkdir()
+              env = owned_env(base_env, private)
+              fixture = private / "library"
+              fixture.mkdir()
+              document, guard = fixture / "qa95f-article.md", fixture / "guard.md"
+              document.write_bytes(SOURCE)
+              guard.write_bytes(GUARD)
+              (out / "before.md").write_bytes(SOURCE)
+              result["before"] = file_id(document)
+              result["guardBefore"] = file_id(guard)
+              args = [] if app == "texzi" else [str(document)]
+              if app == "texzi":
+                  prepare_texzi_profile(env, document, mode)
+              else:
+                  env["QUIET_MD_HOME"] = str(fixture)
+                  env["QUIET_MD_LOG_DIR"] = str(private / "logs")
+              process = owned = None
+              try:
+                  result["phase"] = "launch"
+                  process = subprocess.Popen([str(exe), *args], cwd=exe.parent, env=env,
+                                             creationflags=subprocess.CREATE_NO_WINDOW,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  result["spawnPid"] = process.pid
+                  title = (lambda t: document.name in t) if app == "texzi" else (lambda t: t == "Quiet")
+                  owned = Owned(desk, agent, process, exe.name, title, result)
+                  result["phase"] = "caret-or-selection"
+                  position_editor(owned, agent, app, mode)
+                  require(document.read_bytes() == SOURCE, "the application changed source before paste")
+                  owned.frame(out, "qualified-before")
+                  result["phase"] = "payload"
+                  agent.set_text(PAYLOAD)
+                  require(agent.copy_matches(PAYLOAD), "synthetic editor payload not on clipboard")
+                  result["phase"] = "paste"
+                  owned.press("ctrl+v", "paste-once")
+                  result["phase"] = "save-paste"
+                  if app == "texzi":
+                      after = save_stage(owned, document, guard, out, "after-paste",
+                                         lambda data: data == texzi_oracle(mode))
+                  else:
+                      after = save_stage(owned, document, guard, out, "after-paste",
+                                         lambda data: quiet_paste_landed(data, mode))
+                  result["exactTexziPlainTextOracle"] = after == texzi_oracle(mode)
+                  result["exteriorBytesExact"] = (
+                      after.startswith(SOURCE[:END if mode == "folded" else START])
+                      and after.endswith(SOURCE[END:])
+                  )
+                  owned.frame(out, "saved-after-paste")
+                  result["phase"] = "undo-once"
+                  owned.press("ctrl+z", "undo-once")
+                  undone = save_stage(owned, document, guard, out, "after-undo", lambda data: data != after)
+                  result["undoExact"] = undone == SOURCE
+                  result["phase"] = "redo-once"
+                  owned.press(REDO[app], "redo-once")
+                  save_stage(owned, document, guard, out, "after-redo", lambda data: data == after)
+                  result["redoExact"] = True
+                  result["phase"] = "byte-compare"
+                  require(result["undoExact"], "one Undo changed the document but did not restore original bytes")
+                  require(result["exteriorBytesExact"], "paste changed bytes outside the qualified source range")
+              finally:
+                  cleanup(process, owned, result)
+                  result["guardAfter"] = file_id(guard)
+              result.update(status="pass", phase="complete")
+
+
+          def self_test():
+              assert len(SOURCE) == 120 and digest(SOURCE) == "fdf0750a78bf974eaa2bdf4fab377ceee8f3226888d6ce99b3130a6dd6cb9b41"
+              assert len(PAYLOAD.encode()) == 29 and digest(PAYLOAD.encode()) == "8905069cbbd5defed7f7aa49b980dca7226f8b25c1cc114d777285ad05fe6984"
+              assert REVERSE_TEXT == "末尾\n\n第二段"
+              assert texzi_oracle("folded").startswith(SOURCE[:END])
+              assert texzi_oracle("reverse").startswith(SOURCE[:START] + b"\\- ")
+              assert all(quiet_paste_landed(texzi_oracle(mode), mode) for mode in ("folded", "reverse"))
+              assert not quiet_paste_landed(SOURCE, "folded")
+              assert not quiet_paste_landed(texzi_oracle("reverse"), "folded")
+              valid = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=REF,
+                           GITHUB_REPOSITORY=REPO, RUNNER_ENVIRONMENT="github-hosted",
+                           RUNNER_OS="Windows", RUNNER_ARCH="X64")
+              assert origin_guard(valid)
+              for key in valid:
+                  assert not origin_guard(valid | {key: ""}), key
+              assert safe_member("agent/bin/agent-desktop.exe")
+              assert not any(safe_member(p) for p in ("../x", "/x", "C:\\Windows", "agent/../escape"))
+              print("scope, pinned corpus, clipboard oracle, and archive gates passed")
+
+
+          def main():
+              if sys.argv[1:] == ["--self-test"]:
+                  self_test()
+                  return 0
+              require(not sys.argv[1:] and origin_guard(os.environ), "dispatch scope refused")
+              require(os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"),
+                      "expected Windows x64")
+              token = os.environ.pop("QA_ARTIFACT_TOKEN", "")
+              base = Path(os.environ["RUNNER_TEMP"])
+              root, evidence = base / "texzi-95f-private", base / "texzi-95f-evidence"
+              root.mkdir()
+              evidence.mkdir()
+              (evidence / "payload.txt").write_bytes(PAYLOAD.encode("utf-8"))
+              receipt = {"schema": 1, "run": os.environ.get("GITHUB_RUN_ID"),
+                         "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "workflowCommit": os.environ.get("GITHUB_SHA"),
+                         "source": digest(SOURCE), "clipboardFormat": "text/plain", "clipboardPayload": digest(PAYLOAD.encode()),
+                         "arms": {}, "probe": {"status": "blocked", "phase": "desktop-preflight"}}
+              env = dict(os.environ)
+              env["AGENT_DESKTOP_HOME"] = str(root / "agent-state")
+              agent = None
+              try:
+                  desktop = Desktop()
+                  receipt["desktop"] = desktop.check()
+                  receipt["probe"]["phase"] = "desktop-tool-identity"
+                  agent = Agent(unpack_agent(root, receipt), env)
+                  agent.configure(receipt)
+                  run_probe(root, evidence, desktop, agent, env, receipt["probe"])
+              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                  receipt["probe"]["reason"] = public_error(error)
+
+              try:
+                  prior_cleanup_failed = False
+                  for app, enabled in [("texzi", True), ("quiet", os.environ.get("QA_INCLUDE_QUIET") == "true")]:
+                      modes = ["folded"]
+                      if os.environ.get("QA_INCLUDE_REVERSE") == "true":
+                          modes.append("reverse")
+                      prep_failure, exe = None, None
+                      if enabled and not prior_cleanup_failed and receipt["probe"]["status"] == "pass":
+                          try:
+                              exe = prepare_texzi(root, receipt, token) if app == "texzi" else prepare_quiet(root, receipt)
+                          except (Halt, OSError, ValueError, KeyError, zipfile.BadZipFile,
+                                  subprocess.SubprocessError) as error:
+                              prep_failure = public_error(error)
+                      for mode in modes:
+                          result = receipt["arms"][app + "-" + mode] = {"status": "blocked", "phase": "preflight"}
+                          if prior_cleanup_failed:
+                              result["reason"] = "earlier owned process cleanup did not finish"
+                          elif exe:
+                              try:
+                                  run_arm(app, mode, exe, root, evidence, env, desktop, agent, result)
+                              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                                  result["reason"] = public_error(error)
+                                  if result["phase"] in ("paste", "save-paste", "undo-once", "redo-once", "byte-compare"):
+                                      result["status"] = "failed"
+                                  prior_cleanup_failed = "spawnPid" in result and "processExit" not in result
+                          else:
+                              result["reason"] = prep_failure or ("probe gate failed" if enabled else "not requested")
+                          report_file(evidence / "receipt.json", receipt)
+              finally:
+                  if agent is not None and agent.clipboard_touched:
+                      try:
+                          desktop.check()
+                          agent.call("clipboard-clear")
+                          receipt["syntheticClipboardCleared"] = True
+                      except (Halt, OSError, ValueError, subprocess.SubprocessError):
+                          receipt["syntheticClipboardCleared"] = False
+                  report_file(evidence / "receipt.json", receipt)
+              desired = [arm for arm in receipt["arms"].values() if arm.get("reason") != "not requested"]
+              return 0 if (receipt["probe"]["status"] == "pass"
+                           and receipt.get("syntheticClipboardCleared") is True
+                           and all(arm["status"] == "pass" for arm in desired)) else 1
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except (Halt, OSError, ValueError) as error:
+                  print("QA95F:", public_error(error), file=sys.stderr)
+                  sys.exit(2)
+          '@ | Set-Content -LiteralPath $script -Encoding utf8
+          python -I -B $script
+          exit $LASTEXITCODE
+      - name: Preserve only synthetic evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tx00-logging-contract-${{ github.run_id }}
-          path: logging-test-evidence/*
-          if-no-files-found: error
-  release:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.oracle_only }}
-    needs: logging-contract
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Build locked private test candidate
-        shell: pwsh
-        run: ./scripts/build-candidate.ps1
-      - name: Upload complete candidate
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: texzi-tx00-${{ github.sha }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 14
-      - name: Preserve failure evidence
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: tx00-failure-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build-evidence/*
-          if-no-files-found: error
-  steamy-oracle-5a14645:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.oracle_only }}
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Build and execute reviewed oracle against isolated fixed product
-        shell: pwsh
-        run: ./scripts/build-fixed-oracle.ps1
-      - name: Preserve oracle executable and all outcomes
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: steamy-oracle-5a14645-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: oracle-artifact/*
-          if-no-files-found: error
-          retention-days: 14
+          name: texzi-95f-native-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/texzi-95f-evidence/
+          if-no-files-found: warn
+          retention-days: 7
