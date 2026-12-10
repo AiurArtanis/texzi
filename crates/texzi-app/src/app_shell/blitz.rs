@@ -1311,6 +1311,7 @@ mod tests {
         use super::*;
         use crate::app_shell::reading_column_tests::inspect;
         use nsh_core::keymap::{Keymap, Keystroke};
+        use std::collections::HashMap;
         use std::sync::Arc;
 
         const DRAFT: &str = "原应用草稿😀\n第二行 &amp;";
@@ -1345,11 +1346,6 @@ mod tests {
         #[component]
         fn WritebackHost() -> impl IntoElement {
             let blitz = Blitz::new();
-            let mode = TARGET.with(|target| {
-                target
-                    .take()
-                    .map_or(Invocation::Internal, Invocation::WritebackProbe)
-            });
             let snapshot = blitz.source.snapshot().unwrap();
             blitz
                 .source
@@ -1367,12 +1363,22 @@ mod tests {
             BLITZ.with(|state| state.replace(Some(blitz.clone())));
             button()
                 .accessibility_label("打开回写夹具")
-                .on_press(move |_: &()| blitz.open(mode.clone()))
+                .on_press(move |_: &()| {
+                    if let Some(target) = TARGET.with(|target| target.take()) {
+                        blitz.open(Invocation::WritebackProbe(target));
+                    } else {
+                        blitz.open_internal();
+                    }
+                })
         }
 
         struct MountedWriteback {
             core: Core<ApproxTextEngine>,
             blitz: Rc<Blitz>,
+            launcher: NodeId,
+            controls: HashMap<String, (NodeId, bool)>,
+            input: Option<NodeId>,
+            warning: Option<NodeId>,
             keys: Option<Arc<Keymap>>,
             window: Option<NodeId>,
             closed: usize,
@@ -1380,7 +1386,6 @@ mod tests {
 
         impl MountedWriteback {
             fn new(probe: Option<Rc<WritebackProbe>>) -> Self {
-                TARGET.with(|target| target.replace(probe));
                 let dimensions = size(px(800.0), px(600.0));
                 let mut core = Core::new(ApproxTextEngine, dimensions);
                 core.set_environment(Environment {
@@ -1397,17 +1402,46 @@ mod tests {
                     .find_map(|item| label(item, "打开回写夹具"))
                     .unwrap();
                 let blitz = BLITZ.with(|state| state.take().expect("host was committed"));
-                assert!(core.component_event(launcher, EventKind::Press, &EventPayload::None));
                 let mut mounted = Self {
                     core,
                     blitz,
+                    launcher,
+                    controls: HashMap::new(),
+                    input: None,
+                    warning: None,
                     keys: None,
                     window: None,
                     closed: 0,
                 };
-                mounted.pump();
-                assert!(mounted.window.is_some(), "the draft opens separately");
+                mounted.open(probe);
                 mounted
+            }
+
+            fn open(&mut self, probe: Option<Rc<WritebackProbe>>) -> NodeId {
+                TARGET.with(|target| target.replace(probe));
+                assert!(
+                    self.core
+                        .component_event(self.launcher, EventKind::Press, &EventPayload::None)
+                );
+                self.pump();
+                self.window.expect("the draft opens separately")
+            }
+
+            fn press(&mut self, label: &str) {
+                let (id, disabled) = self.controls[label];
+                assert!(!disabled, "{label} is enabled");
+                assert!(
+                    self.core
+                        .component_event(id, EventKind::Press, &EventPayload::None)
+                );
+                self.pump();
+            }
+
+            fn draft_and_warning(&mut self) -> (String, Option<&'static str>) {
+                let blitz = self.blitz.clone();
+                inspect(&mut self.core, move || {
+                    (blitz.draft().unwrap(), blitz.warning.get_untracked())
+                })
             }
 
             fn pump(&mut self) {
@@ -1417,6 +1451,24 @@ mod tests {
                         for item in batch.items {
                             match item {
                                 MountItem::Keymap(keys) => self.keys = Some(keys),
+                                MountItem::ViewProps { id, props } => {
+                                    if let Some(label) = props.accessibility.label.as_deref()
+                                        && matches!(
+                                            label,
+                                            "关闭闪写" | "纯文本" | "清空" | "复制" | "回写"
+                                        )
+                                    {
+                                        self.controls.insert(
+                                            label.to_owned(),
+                                            (id, props.accessibility.state.disabled),
+                                        );
+                                    }
+                                    match props.test_id.as_deref() {
+                                        Some(BLITZ_KEYBOARD_INPUT_ID) => self.input = Some(id),
+                                        Some("texzi.blitz.warning") => self.warning = Some(id),
+                                        _ => {}
+                                    }
+                                }
                                 MountItem::Command {
                                     id,
                                     command: Command::Desktop(command),
@@ -1424,11 +1476,22 @@ mod tests {
                                 {
                                     assert_eq!(self.window.replace(id), None);
                                 }
-                                MountItem::Remove { id } | MountItem::Delete { id }
-                                    if self.window == Some(id) =>
-                                {
-                                    self.window = None;
-                                    self.closed += 1;
+                                MountItem::Remove { id } | MountItem::Delete { id } => {
+                                    if self.window == Some(id) {
+                                        self.window = None;
+                                        self.closed += 1;
+                                        self.controls.clear();
+                                        self.input = None;
+                                        self.warning = None;
+                                    } else {
+                                        self.controls.retain(|_, (control, _)| *control != id);
+                                        if self.input == Some(id) {
+                                            self.input = None;
+                                        }
+                                        if self.warning == Some(id) {
+                                            self.warning = None;
+                                        }
+                                    }
                                 }
                                 _ => {}
                             }
@@ -1569,6 +1632,124 @@ mod tests {
             let window = mounted.window.unwrap();
             assert!(!mounted.ctrl_enter(window));
             assert_eq!(mounted.window, Some(window));
+        }
+
+        #[test]
+        fn closing_and_reopening_does_not_retry_an_unconfirmed_blitz_draft() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let first = probe(Err(InsertError::Unconfirmed), true);
+            let mut mounted = MountedWriteback::new(Some(first.clone()));
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*first.insertions.borrow(), &[DRAFT]);
+            let (draft, warning) = mounted.draft_and_warning();
+            assert_eq!(draft, DRAFT);
+            assert!(warning.is_some());
+
+            mounted.press("关闭闪写");
+            assert_eq!(mounted.window, None);
+            assert_eq!(mounted.closed, 1);
+            let reopened = probe(Ok(()), true);
+            let window = mounted.open(Some(reopened.clone()));
+            mounted.ctrl_enter(window);
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert!(
+                reopened.insertions.borrow().is_empty(),
+                "reopening the retained draft must not dispatch it again"
+            );
+            assert_eq!(reopened.focus_attempts.get(), 0);
+            assert_eq!(mounted.window, Some(window));
+            assert_eq!(mounted.closed, 1);
+            assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
+            assert!(
+                mounted.warning.is_some(),
+                "the reopened window shows the warning"
+            );
+            assert!(mounted.controls["回写"].1, "writeback is disabled");
+            assert!(!mounted.controls["复制"].1, "manual copy is available");
+
+            assert_eq!(
+                mounted.open(None),
+                window,
+                "internal entry keeps the same window"
+            );
+            assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
+            assert!(!mounted.controls.contains_key("回写"));
+            assert!(!mounted.controls["复制"].1);
+        }
+
+        #[test]
+        fn a_fresh_ticket_can_send_a_blitz_draft_that_was_never_dispatched() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let refused = probe(Ok(()), false);
+            let mut mounted = MountedWriteback::new(Some(refused.clone()));
+            let window = mounted.window.unwrap();
+            assert!(mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(refused.focus_attempts.get(), 1);
+            assert!(refused.insertions.borrow().is_empty());
+            assert_eq!(
+                mounted.draft_and_warning(),
+                (DRAFT.to_owned(), Some(TARGET_CHANGED))
+            );
+            mounted.ctrl_enter(window);
+            assert_eq!(
+                refused.focus_attempts.get(),
+                1,
+                "the original ticket stays blocked"
+            );
+
+            mounted.press("关闭闪写");
+            assert_eq!(mounted.closed, 1);
+            let next = probe(Ok(()), true);
+            let window = mounted.open(Some(next.clone()));
+            assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), None));
+            assert!(!mounted.controls["回写"].1);
+            assert!(mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*next.insertions.borrow(), &[DRAFT]);
+            assert_eq!(mounted.closed, 2);
+            assert_eq!(mounted.window, None);
+        }
+
+        #[test]
+        fn explicitly_clearing_an_unconfirmed_blitz_draft_allows_a_new_draft() {
+            const NEW_DRAFT: &str = "全新的草稿";
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let first = probe(Err(InsertError::Unconfirmed), true);
+            let mut mounted = MountedWriteback::new(Some(first.clone()));
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*first.insertions.borrow(), &[DRAFT]);
+
+            mounted.open(None);
+            mounted.press("纯文本");
+            mounted.press("清空");
+            assert_eq!(mounted.draft_and_warning(), (String::new(), None));
+            let input = mounted.input.expect("the source editor is mounted");
+            type_into_keyboard_input(&mut mounted.core, input, NEW_DRAFT);
+            mounted.pump();
+            assert_eq!(mounted.draft_and_warning(), (NEW_DRAFT.to_owned(), None));
+            mounted.press("关闭闪写");
+            assert_eq!(mounted.closed, 1);
+
+            let next = probe(Ok(()), true);
+            let window = mounted.open(Some(next.clone()));
+            assert!(!mounted.controls["回写"].1);
+            assert!(mounted.ctrl_enter(window));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*next.insertions.borrow(), &[NEW_DRAFT]);
+            assert_eq!(mounted.closed, 2);
+            assert_eq!(mounted.window, None);
         }
     }
 
