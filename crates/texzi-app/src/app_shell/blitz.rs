@@ -35,7 +35,7 @@ pub(super) const DEFAULT_SHORTCUT: &str = "meta+b";
 const WINDOW_ID: &str = "texzi-blitz";
 const CLOSE_CONTROL_ID: &str = "texzi.blitz.close";
 #[cfg(windows)]
-pub(crate) const SOURCE_KEYBOARD_INPUT_ID: &str = "texzi.blitz.source.keyboard-input";
+pub(crate) const BLITZ_KEYBOARD_INPUT_ID: &str = "texzi.blitz.keyboard-input";
 #[cfg(windows)]
 pub(crate) const WORK_AREA_WINDOW: nsh_platform_windows::WorkAreaWindow =
     nsh_platform_windows::WorkAreaWindow {
@@ -692,7 +692,11 @@ impl Blitz {
                 view().flex_1().min_h(px(0.0)).min_w(px(0.0)).child(dynamic(move || {
                     generation.get();
                     if rich_mode.get() {
-                        rich_editor()
+                        let editor = rich_editor();
+                        #[cfg(windows)]
+                        let editor =
+                            editor.keyboard_input_id(Some(SharedString::from(BLITZ_KEYBOARD_INPUT_ID)));
+                        editor
                             .editor(editor_ui.gate.session())
                             .classes(crate::app::rich_classes_with_inset(14.5, "px-4 pt-4 pb-4", false))
                             .placeholder("写下想法…")
@@ -712,7 +716,7 @@ impl Blitz {
                         let editor = editor();
                         #[cfg(windows)]
                         let editor =
-                            editor.keyboard_input_id(Some(SharedString::from(SOURCE_KEYBOARD_INPUT_ID)));
+                            editor.keyboard_input_id(Some(SharedString::from(BLITZ_KEYBOARD_INPUT_ID)));
                         editor
                             .language(Some(SharedString::from("markdown")))
                             .font_size(px(14.5))
@@ -1155,42 +1159,95 @@ mod tests {
             .unwrap();
         #[cfg(windows)]
         {
-            let input = opened
+            let source = keyboard_input(&opened.items);
+            type_into_keyboard_input(&mut core, source, "source🙂");
+            let typed = core.commit().expect("typing updates the source document");
+            assert_source_document(&typed.items, source, "source🙂");
+
+            let rich_mode = opened
                 .items
                 .iter()
-                .find_map(|item| match item {
-                    MountItem::ViewProps { id, props }
-                        if props.test_id.as_deref() == Some(SOURCE_KEYBOARD_INPUT_ID) =>
-                    {
-                        Some(*id)
-                    }
-                    _ => None,
-                })
-                .expect("the source keyboard input is identified");
-            assert!(core.component_event(
-                input,
-                EventKind::ChangeText,
-                &EventPayload::Text {
-                    text: "字🙂".into(),
-                    count: 1,
-                }
-            ));
-            let typed = core.commit().expect("typing updates the source document");
-            assert!(typed.items.iter().any(|item| {
-                matches!(
-                    item,
-                    MountItem::ViewProps { id, props }
-                        if *id == input
-                            && props.accessibility.value.as_ref().and_then(|v| v.text.as_deref())
-                                == Some("字🙂")
-                )
-            }));
+                .find_map(|item| label(item, "富文本"))
+                .unwrap();
+            assert!(core.component_event(rich_mode, EventKind::Press, &EventPayload::None));
+            let switched = core.commit().expect("rich editor mounts");
+            let rich = keyboard_input(&switched.items);
+            assert_ne!(source, rich, "rich text has its own native input");
+            assert_rendered_text(&switched.items, "source🙂");
+
+            type_into_keyboard_input(&mut core, rich, "rich🙂");
+            let typed = core.commit().expect("typing updates the rich document");
+            assert_rendered_text(&typed.items, "source🙂rich🙂");
+
+            let source_mode = opened
+                .items
+                .iter()
+                .find_map(|item| label(item, "纯文本"))
+                .unwrap();
+            assert!(core.component_event(source_mode, EventKind::Press, &EventPayload::None));
+            let switched = core.commit().expect("source editor mounts again");
+            let source = keyboard_input(&switched.items);
+            assert_ne!(source, rich);
+            assert_source_document(&switched.items, source, "source🙂rich🙂");
         }
         assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
         let closed = core.commit().expect("window closes");
         assert!(closed.items.iter().any(|item| {
             matches!(item, MountItem::Remove { id } | MountItem::Delete { id } if *id == new_window)
         }));
+    }
+
+    #[cfg(windows)]
+    fn keyboard_input(items: &[MountItem]) -> NodeId {
+        let mut ids = items.iter().filter_map(|item| match item {
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some(BLITZ_KEYBOARD_INPUT_ID) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        });
+        let id = ids.next().expect("the Blitz keyboard input is identified");
+        assert!(ids.next().is_none(), "only one input has this ID");
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MountItem::Create { id: node, kind: nsh_core::ViewKind::Input } if *node == id
+        )));
+        id
+    }
+
+    #[cfg(windows)]
+    fn type_into_keyboard_input(core: &mut Core<ApproxTextEngine>, input: NodeId, text: &str) {
+        assert!(core.component_event(
+            input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: text.into(),
+                count: 1,
+            }
+        ));
+    }
+
+    #[cfg(windows)]
+    fn assert_source_document(items: &[MountItem], input: NodeId, expected: &str) {
+        assert!(items.iter().any(|item| matches!(
+            item,
+            MountItem::ViewProps { id, props }
+                if *id == input
+                    && props.accessibility.value.as_ref().and_then(|v| v.text.as_deref())
+                        == Some(expected)
+        )));
+    }
+
+    #[cfg(windows)]
+    fn assert_rendered_text(items: &[MountItem], expected: &str) {
+        assert!(
+            items.iter().any(|item| matches!(
+                item,
+                MountItem::Text { text, .. } if text.visible_text() == expected
+            )),
+            "rendered editor text should be {expected:?}"
+        );
     }
 
     fn label(item: &MountItem, wanted: &str) -> Option<NodeId> {

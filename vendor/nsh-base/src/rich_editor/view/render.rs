@@ -2497,7 +2497,11 @@ fn sink(rv: Rv) -> impl IntoElement {
     let modifier_down = rv.clone();
     let modifier_up = rv.clone();
     let value = rv.sink_value;
-    input()
+    let mut keyboard_input = input();
+    if let Some(id) = props.keyboard_input_id.get_untracked() {
+        keyboard_input = keyboard_input.test_id(&id);
+    }
+    keyboard_input
         .element_ref(&rv.input)
         .absolute()
         .left(move || Length::from(at.get().x))

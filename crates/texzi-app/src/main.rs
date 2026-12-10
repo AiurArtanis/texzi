@@ -305,7 +305,7 @@ mod app {
                 size: (960, 640),
                 host_full_screen_shortcut: false,
                 work_area_window: Some(crate::app_shell::WORK_AREA_WINDOW),
-                uia_keyboard_sink_id: Some(crate::app_shell::SOURCE_KEYBOARD_INPUT_ID),
+                uia_keyboard_sink_id: Some(crate::app_shell::BLITZ_KEYBOARD_INPUT_ID),
                 ..Default::default()
             },
         )
