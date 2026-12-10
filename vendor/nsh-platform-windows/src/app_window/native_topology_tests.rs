@@ -157,14 +157,18 @@ impl Topology {
         let first = work.left + width / 3;
         let second = work.left + 2 * width / 3;
         let primary_work = rect(first, work.top + 160, second, work.bottom - 32);
-        let tile = |id: DisplayId, left, right, tile_work| Screen {
-            // MonitorFromWindow still returns the real physical monitor. Leave
-            // these entries unmapped so production uses native rectangle overlap.
-            monitor: HMONITOR::default(),
-            native: rect(left, work.top, right, work.bottom),
-            work: tile_work,
-            scale: physical.scale,
-            display: Display::new(id, Bounds::default(), Bounds::default(), id == PRIMARY),
+        let tile = |id: DisplayId, left, right, tile_work| {
+            let mut display = Display::new(id, Bounds::default(), Bounds::default(), id == PRIMARY);
+            display.scale_factor = physical.scale;
+            Screen {
+                // MonitorFromWindow still returns the real physical monitor. Leave
+                // these entries unmapped so production uses native rectangle overlap.
+                monitor: HMONITOR::default(),
+                native: rect(left, work.top, right, work.bottom),
+                work: tile_work,
+                scale: physical.scale,
+                display,
+            }
         };
         let primary = tile(PRIMARY, first, second, primary_work);
         let survivor = tile(
@@ -556,6 +560,27 @@ fn assert_same_edges(actual: RECT, expected: RECT) {
     );
 }
 
+fn client_rect_on_screen(hwnd: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    // SAFETY: this is the fixture's live HWND and the output is a local RECT.
+    unsafe { GetClientRect(hwnd, &mut client) }.ok()?;
+    let mut top_left = POINT {
+        x: client.left,
+        y: client.top,
+    };
+    let mut bottom_right = POINT {
+        x: client.right,
+        y: client.bottom,
+    };
+    // SAFETY: both writable points are client coordinates of this fixture HWND.
+    let mapped = unsafe {
+        ClientToScreen(hwnd, &mut top_left).as_bool()
+            && ClientToScreen(hwnd, &mut bottom_right).as_bool()
+    };
+    (mapped && bottom_right.x > top_left.x && bottom_right.y > top_left.y)
+        .then(|| rect(top_left.x, top_left.y, bottom_right.x, bottom_right.y))
+}
+
 fn controls_reachable_now(
     fixture: &Fixture,
     window: &AppWindow,
@@ -563,13 +588,19 @@ fn controls_reachable_now(
     phase: &str,
     visible: Option<&VisibleRun>,
 ) -> bool {
+    assert_eq!(screen.display.scale_factor, screen.scale);
     let state = window_state::state(window.hwnd).expect("real current window state");
     let surface = fixture.app.surface();
     let reachable = controls_reachable(surface, window, CLOSE, state, &screen.display);
     let close = control_with_id(&window.view, CLOSE)
         .and_then(|button| view_bounds(&button, state, &screen.display))
         .map(|bounds| screen.native_bounds(bounds));
-    let close_inside = close.is_some_and(|close| contained(close, screen.work));
+    let native_client = client_rect_on_screen(window.hwnd);
+    let close_inside_work = close.is_some_and(|close| contained(close, screen.work));
+    let close_inside_client = close.zip(native_client).is_some_and(|(close, client)| {
+        close.right > close.left && close.bottom > close.top && contained(close, client)
+    });
+    let close_inside = close_inside_work && close_inside_client;
     let scale = state.scale_factor;
     let mut cursor = POINT {
         x: (60.0 * scale).round() as i32,
@@ -591,7 +622,8 @@ fn controls_reachable_now(
     });
     let sample = format!(
         "controls phase={phase} hwnd={:?} work={:?} client={:?} close={close:?} \
-         close_inside={close_inside} caption_point={cursor:?} caption_hit={caption_hit:?} reachable={reachable:?}",
+         close_inside={close_inside} caption_point={cursor:?} caption_hit={caption_hit:?} reachable={reachable:?} \
+         native_client={native_client:?} close_inside_work={close_inside_work} close_inside_client={close_inside_client}",
         window.hwnd, screen.work, state.content_bounds,
     );
     if let Some(run) = visible {
