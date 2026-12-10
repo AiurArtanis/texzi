@@ -98,7 +98,13 @@ function Edit-AndWaitForSave([string]$Path) {
     $editor = Wait-For "the editable body of $Path" { Find-OnlyEditor }
     $editor.SetValue('~')
     Wait-For "the edit saved to $Path" {
-        (Get-Item -LiteralPath $Path).Length -eq ($length + 1) -and (Has-Text '已保存')
+        try {
+            $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+        } catch [System.Management.Automation.ItemNotFoundException] {
+            # The destination can be briefly absent while the save is in progress.
+            return $false
+        }
+        $item.Length -eq ($length + 1) -and (Has-Text '已保存')
     } | Out-Null
 }
 
