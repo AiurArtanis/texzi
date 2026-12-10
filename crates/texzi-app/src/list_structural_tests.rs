@@ -204,7 +204,10 @@ fn ordered_item_join_roundtrip(
             assert_eq!(edited.doc().child(i), initial.doc().child(i));
         }
         source_roundtrip(&source, &gate, &original, expected);
-        assert_eq!(gate.session().state().doc(), edited.doc());
+        assert_eq!(
+            gate.session().state().doc().to_json(),
+            edited.doc().to_json()
+        );
     });
 }
 
