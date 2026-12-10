@@ -581,9 +581,29 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
         format!("\n{}", continuation(&item, &projection.source)?)
     };
     let verify = |text| verified(projection, next, vec![(range.clone(), text)])?.pop();
+    if split_item {
+        if let Some(edit) = verify(insertion.clone()) {
+            return Some(edit);
+        }
+        // An authored mark cannot span the new item boundary. Only inspect a
+        // single source line whose paragraph and exact text caret are mapped.
+        if item.body.end != item.paragraph_source_end
+            || caret.text_offset() == 0
+            || !caret
+                .marks()
+                .iter()
+                .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
+        {
+            return None;
+        }
+        let raw = projection.source.get(item.body.clone())?;
+        let wrapped = super::paragraph_mark_separator(raw, range.start - item.body.start)?;
+        let (close, open) = wrapped.split_once("\n\n")?;
+        return verify(format!("{close}{insertion}{open}"));
+    }
     let at = range.end;
     let suffix = projection.source.get(at..)?;
-    if hard_break && (starts_atx_heading(suffix) || suffix.starts_with('>')) {
+    if starts_atx_heading(suffix) || suffix.starts_with('>') {
         if let Some(edit) = verify(insertion.clone()) {
             return Some(edit);
         }
