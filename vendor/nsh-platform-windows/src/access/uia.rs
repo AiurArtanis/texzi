@@ -144,6 +144,25 @@ struct Target {
     view: NshView,
 }
 
+impl Target {
+    fn is_keyboard_sink(&self) -> bool {
+        self.surface.uia_keyboard_sink_id.get().is_some_and(|id| {
+            let view = self.view.state();
+            view.kind == ViewKind::Input && view.props.test_id.as_deref() == Some(id)
+        })
+    }
+
+    fn require_document_value(&self) -> Result<()> {
+        if self.is_keyboard_sink() {
+            // The input's native value is only the keyboard and IME buffer.
+            // A previously acquired interface must not edit that buffer either.
+            Err(not_supported())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 fn surface_of(key: u64) -> Result<Rc<Surface>> {
     Surface::by_key(key).ok_or_else(not_available)
 }
@@ -910,7 +929,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                         )
                 }
                 UIA_RangeValuePatternId => super::range_of(a, control).is_some(),
-                UIA_ValuePatternId => s.kind == ViewKind::Input,
+                UIA_ValuePatternId => s.kind == ViewKind::Input && !t.is_keyboard_sink(),
                 UIA_ScrollPatternId => s.scroll.is_some(),
                 _ => false,
             }
@@ -1140,6 +1159,7 @@ impl IInvokeProvider_Impl for Element_Impl {
 impl IValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: &PCWSTR) -> Result<()> {
         let t = self.enabled()?;
+        t.require_document_value()?;
         // SAFETY: UIA passes a NUL-terminated string.
         let text = unsafe { value.to_string() }.map_err(|_| not_supported())?;
         if crate::text_input::set_accessible_value(&t.surface, &t.view, &text) {
@@ -1151,12 +1171,14 @@ impl IValueProvider_Impl for Element_Impl {
 
     fn Value(&self) -> Result<BSTR> {
         let t = self.target()?;
+        t.require_document_value()?;
         let v = crate::text_input::accessible_value(&t.view).unwrap_or_default();
         Ok(BSTR::from(v.text))
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
         let t = self.target()?;
+        t.require_document_value()?;
         let v = crate::text_input::accessible_value(&t.view);
         Ok(v.is_none_or(|v| v.read_only).into())
     }
