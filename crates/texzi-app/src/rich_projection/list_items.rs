@@ -1191,6 +1191,26 @@ mod tests {
         }
     }
 
+    fn run_selected_list_keys(key: &str) {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/selected_key_cases.json")).unwrap();
+        for case in cases.iter().filter(|case| case["steps"][0]["key"] == key) {
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(case, eol);
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_list_enter_splits_a_selection_without_rewriting_neighbors() {
+        run_selected_list_keys("enter");
+    }
+
+    #[test]
+    fn mounted_list_hard_break_keeps_authored_marks_across_the_break() {
+        run_selected_list_keys("shift+enter");
+    }
+
     #[test]
     fn mounted_delete_hoists_then_joins_without_rewriting_list_source() {
         let cases: Vec<serde_json::Value> =

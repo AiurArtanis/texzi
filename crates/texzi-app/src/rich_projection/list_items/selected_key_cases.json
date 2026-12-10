@@ -1,0 +1,247 @@
+[
+  {
+    "id": "list-enter-selection-plain",
+    "source": "- ab‹XY›cd\n- next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "- ab\n- cd\n- next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-enter-selection-bullet-padding",
+    "source": "*   ab‹XY›cd\n*   next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          7,
+          5
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "*   ab\n*   cd\n*   next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true,
+    "reverseSelection": true
+  },
+  {
+    "id": "list-enter-selection-ordered",
+    "source": "7)  ab‹XY›cd\n9)  next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          9,
+          9
+        ],
+        "save": true
+      }
+    ],
+    "final": "7)  ab\n8)  cd\n9)  next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-enter-selection-crosses-hard-break",
+    "source": "- ab‹XY\\\n  YX›cd\n- next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "enter",
+        "statusContains": "不能保真",
+        "preserveEditorState": true
+      }
+    ],
+    "final": "- abXY\\\n  YXcd\n- next\n\nTail __keep__ &amp;\n"
+  },
+  {
+    "id": "list-shift-enter-selection-bold",
+    "source": "- __ab‹XY›cd__\n- next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "- __ab__\\\n  __cd__\n- next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-shift-enter-selection-italic",
+    "source": "*   _ab‹XY›cd_\n*   next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          7,
+          5
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "*   _ab_\\\n    _cd_\n*   next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true,
+    "reverseSelection": true
+  },
+  {
+    "id": "list-shift-enter-selection-bold-italic",
+    "source": "- __*ab‹XY›cd*__\n- next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "- __*ab*__\\\n  __*cd*__\n- next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-shift-enter-caret-bold",
+    "source": "- __ab|cd__\n- next\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          5
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "- __ab__\\\n  __cd__\n- next\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true
+  }
+]
