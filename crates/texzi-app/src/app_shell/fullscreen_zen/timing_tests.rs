@@ -1,9 +1,10 @@
 use super::*;
 use crate::app_shell::reading_column_tests::inspect;
 use nsh_core::{
-    ApproxTextEngine, Command, Core, MountItem, NodeId, PressEvent,
+    ApproxTextEngine, Command, Core, MountItem, NodeId, PayloadValue, PressEvent, ROOT_ID,
     desktop::WindowState,
     element::{Environment, JsEvent, Root},
+    keymap::{Keymap, Keystroke},
     platform::Os,
     time::{Clock, Instant, now},
 };
@@ -84,6 +85,7 @@ struct Workbench {
     capsule: Option<NodeId>,
     folder_clear: Option<NodeId>,
     view_paint: HashMap<NodeId, (f32, bool)>,
+    keys: Option<Arc<Keymap>>,
 }
 
 impl Workbench {
@@ -101,12 +103,17 @@ impl Workbench {
         core.mount_root(root);
         // Opening search reuses an already mounted normal-layout sidebar.
         // Its paint may only be reported in this initial batch.
+        let mut keys = None;
         let view_paint = core
             .commit()
             .into_iter()
             .flat_map(|batch| batch.items)
             .filter_map(|item| match item {
                 MountItem::ViewStyle { id, style } => Some((id, (style.opacity, style.hidden))),
+                MountItem::Keymap(map) => {
+                    keys = Some(map);
+                    None
+                }
                 _ => None,
             })
             .collect();
@@ -132,6 +139,7 @@ impl Workbench {
             capsule: None,
             folder_clear: None,
             view_paint,
+            keys,
         };
         workbench.pump();
         workbench
@@ -162,6 +170,7 @@ impl Workbench {
             if let Some(batch) = self.core.commit() {
                 for item in batch.items {
                     match item {
+                        MountItem::Keymap(map) => self.keys = Some(map),
                         MountItem::Command {
                             id,
                             command: Command::Focus,
@@ -583,6 +592,89 @@ fn zen_folder_sidebar_retains_the_compact_drawer_and_restores_the_previous_focus
         workbench.pump();
         assert_eq!(has_sidebar_focus(&mut workbench), search_was_focused);
     }
+}
+
+#[test]
+fn zen_folder_sidebar_leaves_escape_bound_over_the_focused_source_editor() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let mut workbench = workbench_with_folder_search(clock);
+    let shell = workbench.shell.clone();
+    let doc = inspect(&mut workbench.core, move || {
+        shell.add_with_mode(
+            NativeView::fixture("cat cat"),
+            Some("scope.txt".into()),
+            Some(false),
+        )
+    });
+    workbench.pump();
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.focus_active_page());
+    workbench.pump();
+    let editor = *workbench.focus.last().expect("mounted source editor focus");
+    workbench
+        .core
+        .set_states(editor, nsh_core::tailwind::state::FOCUSED);
+    workbench.pump();
+    workbench.command(TOGGLE);
+    workbench.frames(28);
+    assert!(workbench.sample().zen && folder_search_frame(&mut workbench).concealed());
+
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    let has_zen_escape = |workbench: &Workbench| {
+        let keys = workbench.keys.as_ref().expect("mounted keymap");
+        keys.bindings()
+            .iter()
+            .any(|binding| binding.keystroke == escape && binding.over_focused)
+    };
+    let select = |workbench: &mut Workbench, end| {
+        let doc = doc.clone();
+        inspect(&mut workbench.core, move || {
+            let (snapshot, epoch) = doc.source.search_snapshot().unwrap();
+            doc.source
+                .select(
+                    snapshot.revision.0,
+                    epoch,
+                    nsh_base::editor::ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(0, end)],
+                    },
+                )
+                .unwrap();
+        });
+        workbench.pump();
+    };
+    assert!(
+        has_zen_escape(&workbench),
+        "a hidden sidebar must leave the source Escape binding active"
+    );
+    select(&mut workbench, 3);
+    assert!(
+        !has_zen_escape(&workbench),
+        "Escape must still be available to collapse a selection"
+    );
+    select(&mut workbench, 0);
+    let keys = workbench.keys.as_ref().unwrap();
+    let binding = keys
+        .find(escape, true, false)
+        .fired()
+        .expect("focused source Escape binding");
+    assert!(
+        keys.bindings()
+            .iter()
+            .any(|entry| entry.id == binding && entry.over_focused)
+    );
+    assert!(workbench.core.component_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(PayloadValue::Number(binding as f64)),
+    ));
+    workbench.pump();
+    workbench.frames(28);
+    assert!(!workbench.sample().zen);
+    assert!(folder_search_frame(&mut workbench).open());
 }
 
 #[test]

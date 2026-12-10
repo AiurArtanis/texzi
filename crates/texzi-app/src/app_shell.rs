@@ -3127,8 +3127,9 @@ impl Shell {
     }
 
     fn zen_source_escape(&self) -> bool {
+        let panel = self.panel.get();
         self.zen.get()
-            && self.panel.get().is_empty()
+            && (panel.is_empty() || (panel == "folder" && !self.folder_search_visible()))
             // A newer binding would mask the Editor's selection collapse.
             && self.current().is_some_and(|doc| {
                 !doc.gate.rich_mode.get() && doc.source.has_single_caret()
