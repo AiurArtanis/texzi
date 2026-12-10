@@ -58,37 +58,46 @@ pub(super) fn edit(
         return Err(REFUSED.into());
     }
 
-    // At a paragraph edge the selection owns the complete inline spelling on
-    // its side of the splice. Inside a paragraph retain the longest untouched
-    // prefix and suffix, including delimiters of neighboring marks.
-    let start = source_edge(left, from.parent_offset, true).ok_or(REFUSED)?;
-    let end = source_edge(right, to.parent_offset, false).ok_or(REFUSED)?;
-    let range = start..end;
-    let original = current.source.get(range.clone()).ok_or(REFUSED)?;
-    let mut replacement = MarkdownFormat::default().serialize_fragment(content);
-    if original.contains("\r\n") {
-        replacement = replacement.replace('\n', "\r\n");
+    // An inline delimiter can give one rich position two source edges. Try
+    // the smallest splice first. A wider candidate may include a delimiter of
+    // a fully selected run, but may never take any more visible text.
+    let starts = source_edges(left, from.parent_offset);
+    let ends = source_edges(right, to.parent_offset);
+    let mut ranges = Vec::new();
+    for start in starts {
+        ranges.extend(ends.iter().map(|&end| start..end));
     }
-    let mut raw = current.source.clone();
-    raw.replace_range(range.clone(), &replacement);
-    let projected = Projection::parse_live(next, raw).map_err(|_| REFUSED)?;
-    if &projected.doc != next {
-        return Err(REFUSED.into());
+    ranges.sort_by_key(|range| range.len());
+
+    let inserted = MarkdownFormat::default().serialize_fragment(content);
+    for range in ranges {
+        let Some(original) = current.source.get(range.clone()) else {
+            continue;
+        };
+        let replacement = if original.contains("\r\n") {
+            inserted.replace('\n', "\r\n")
+        } else {
+            inserted.clone()
+        };
+        let mut raw = current.source.clone();
+        raw.replace_range(range.clone(), &replacement);
+        if let Ok(projected) = Projection::parse_live(next, raw)
+            && &projected.doc == next
+        {
+            return Ok(Some(((range, replacement), projected)));
+        }
     }
-    Ok(Some(((range, replacement), projected)))
+    Err(REFUSED.into())
 }
 
-fn source_edge(block: &Block, offset: usize, start: bool) -> Option<usize> {
+fn source_edges(block: &Block, offset: usize) -> Vec<usize> {
+    // At a paragraph boundary the splice can own the complete markup on the
+    // selected side, including delimiters prior to or after its visible text.
     if offset == 0 {
-        return Some(block.source.start);
+        return vec![block.source.start];
     }
     if offset == block.node.content().size() {
-        return Some(block.source.end);
+        return vec![block.source.end];
     }
-    let positions = block.text_map.source_positions(offset + 1).into_iter();
-    if start {
-        positions.max()
-    } else {
-        positions.min()
-    }
+    block.text_map.source_positions(offset + 1)
 }

@@ -253,3 +253,35 @@ fn cross_paragraph_list_paste_preserves_bom_and_neighboring_line_endings() {
     });
     run_case(&case, "mixed");
 }
+
+#[test]
+fn cross_paragraph_list_paste_replaces_fully_selected_inline_marks() {
+    for (name, selected) in [
+        ("left", "**X** left\n\nY"),
+        ("right", "X\n\nright **Y**"),
+        ("both", "**X** left\n\nright **Y**"),
+    ] {
+        for reverse in [false, true] {
+            let case = json!({
+                "id": format!("95-F-selected-mark-{name}-{reverse}"),
+                "source": format!("A {selected} Z"),
+                "caretByte": "A ".len(),
+                "endByte": "A ".len() + selected.len(),
+                "reverseSelection": reverse,
+                "final": "A P\n\n- L\n\nQ Z",
+                "requiresEdit": true,
+                "steps": [{
+                    "matrixPaste": {
+                        "text": "P\n\n- L\n\nQ",
+                        "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
+                    },
+                    "ownUndo": true,
+                    "save": true,
+                }],
+            });
+            for eol in ["\n", "\r\n"] {
+                run_case(&case, eol);
+            }
+        }
+    }
+}
