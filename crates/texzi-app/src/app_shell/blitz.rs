@@ -1777,6 +1777,47 @@ mod tests {
             assert_eq!(mounted.closed, 2);
             assert_eq!(mounted.window, None);
         }
+
+        #[test]
+        fn undoing_clear_does_not_retry_the_original_uncertain_blitz_payload() {
+            let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+            let _clock = clock.enter();
+            let first = probe(Err(InsertError::Unconfirmed), true);
+            let mut mounted = MountedWriteback::new(Some(first.clone()));
+            assert!(mounted.ctrl_enter(mounted.window.unwrap()));
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert_eq!(&*first.insertions.borrow(), &[DRAFT]);
+            let (_, warning) = mounted.draft_and_warning();
+            assert!(warning.is_some());
+
+            mounted.open(None);
+            mounted.press("纯文本");
+            mounted.press("清空");
+            assert_eq!(mounted.draft_and_warning(), (String::new(), None));
+            let blitz = mounted.blitz.clone();
+            inspect(&mut mounted.core, move || {
+                blitz.gate.shell_history(true).unwrap();
+            });
+            mounted.pump();
+            assert_eq!(mounted.draft_and_warning().0, DRAFT, "clear remains undoable");
+
+            mounted.press("关闭闪写");
+            let next = probe(Ok(()), true);
+            let window = mounted.open(Some(next.clone()));
+            mounted.ctrl_enter(window);
+            clock.advance_to(now() + Duration::from_millis(1));
+            mounted.pump();
+            assert!(
+                next.insertions.borrow().is_empty(),
+                "undo restored the same unresolved payload, so a new ticket must not dispatch it"
+            );
+            assert_eq!(next.focus_attempts.get(), 0);
+            assert_eq!(mounted.draft_and_warning(), (DRAFT.to_owned(), warning));
+            assert!(mounted.controls["回写"].1);
+            assert!(!mounted.controls["复制"].1);
+            assert_eq!(mounted.window, Some(window));
+        }
     }
 
     #[cfg(windows)]
