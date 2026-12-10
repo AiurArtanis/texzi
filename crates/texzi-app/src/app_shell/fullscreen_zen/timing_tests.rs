@@ -1133,16 +1133,18 @@ fn reading_column_handoffs(rich: bool) {
     let original = doc.source.snapshot().unwrap();
     let normal = reading_frame(&mut workbench, &doc);
     let mut seams = Vec::new();
+    let mut trajectories = Vec::new();
 
     for (i, enter) in [true, false].into_iter().enumerate() {
         let start = workbench.sample().time;
+        let mut trajectory = vec![reading_frame(&mut workbench, &doc)];
         workbench.hold_native_task = true;
         workbench.f11();
-        let mut widths = vec![reading_frame(&mut workbench, &doc).width];
+        trajectory.push(reading_frame(&mut workbench, &doc));
         let before_state = (0..24)
             .find_map(|_| {
                 let sample = workbench.next();
-                widths.push(reading_frame(&mut workbench, &doc).width);
+                trajectory.push(reading_frame(&mut workbench, &doc));
                 (sample.motion == Some(FRAME_SWITCH)).then_some(sample)
             })
             .expect("the outgoing layout must reach the native handoff");
@@ -1165,11 +1167,12 @@ fn reading_column_handoffs(rich: bool) {
             after_state.time - start,
         );
         seams.push((before, after));
+        trajectory.push(after);
 
         let mut reached = None;
         for _ in 0..24 {
             let sample = workbench.next();
-            widths.push(reading_frame(&mut workbench, &doc).width);
+            trajectory.push(reading_frame(&mut workbench, &doc));
             if reached.is_none()
                 && (sample.motion.is_none() || sample.motion == Some(if enter { 1.0 } else { 0.0 }))
             {
@@ -1187,21 +1190,25 @@ fn reading_column_handoffs(rich: bool) {
             let current = doc.clone();
             let width = inspect(&mut workbench.core, move || {
                 shell.zen_reading_width(rich, current.page_zoom.scale()).0
-                    + if rich && shell.preference(settings::LINE_NUMBERS) == true {
-                        let (count, _) = current.gate.source_line_marks();
-                        nsh_base::rich_editor::view::source_gutter_width(count)
-                    } else {
-                        0.0
-                    }
+                    + nsh_base::rich_editor::view::source_gutter_width(
+                        if rich && shell.preference(settings::LINE_NUMBERS) == true {
+                            current.gate.source_line_marks().0
+                        } else {
+                            0
+                        },
+                    )
             });
             assert!((final_frame.width - width).abs() <= 1.0);
         } else {
             assert!((final_frame.width - normal.width).abs() <= 1.0);
             assert!((final_frame.body_top - normal.body_top).abs() <= 1.0);
         }
+        let widths: Vec<_> = trajectory.iter().map(|frame| frame.width).collect();
+        let title_gaps: Vec<_> = trajectory.iter().map(|frame| frame.header_space).collect();
         eprintln!(
-            "reading column rich={rich} enter={enter} terminal={final_frame:?} widths={widths:?}"
+            "reading column rich={rich} enter={enter} terminal={final_frame:?} widths={widths:?} title_gaps={title_gaps:?}"
         );
+        trajectories.push((widths, title_gaps));
     }
     let restored = doc.source.snapshot().unwrap();
     assert_eq!(restored.rope, original.rope);
@@ -1218,6 +1225,25 @@ fn reading_column_handoffs(rich: bool) {
                 && before.prose_transform == after.prose_transform
         }),
         "mounted reading geometry jumped within a native handoff frame: {seams:?}"
+    );
+    for (widths, title_gaps) in trajectories {
+        assert_progresses_across_frames("reading width", &widths);
+        assert_progresses_across_frames("title space", &title_gaps);
+    }
+}
+
+fn assert_progresses_across_frames(geometry: &str, values: &[f32]) {
+    let (first, last) = (values[0], values[values.len() - 1]);
+    let span = (last - first).abs();
+    assert!(span > 20.0, "{geometry} must meaningfully differ at rest");
+    assert!(
+        values.iter().any(|value| {
+            let portion = (value - first) / (last - first);
+            (0.2..=0.8).contains(&portion)
+        }) && values
+            .windows(2)
+            .all(|pair| (pair[1] - pair[0]).abs() <= 0.45 * span + 1.0),
+        "{geometry} must pass through an intermediate value without a single-frame jump: {values:?}"
     );
 }
 
@@ -1271,6 +1297,11 @@ fn zen_source_typewriter_does_not_scroll_again_after_entry_settles() {
     workbench
         .core
         .set_states(editor, nsh_core::tailwind::state::FOCUSED);
+    assert!(
+        workbench
+            .core
+            .component_event(editor, EventKind::Focus, &EventPayload::None)
+    );
     workbench.pump();
     let source = doc.clone();
     inspect(&mut workbench.core, move || {
