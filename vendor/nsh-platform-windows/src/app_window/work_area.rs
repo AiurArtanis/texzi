@@ -595,6 +595,7 @@ pub(super) fn accessible_drag_band(
 mod tests {
     use super::*;
     use nsh_core::desktop::WindowPlacement;
+    use windows::Win32::Foundation::RECT;
 
     const PRIMARY: DisplayId = DisplayId(1);
     const DETACHED: DisplayId = DisplayId(42);
@@ -1045,6 +1046,97 @@ mod tests {
         layout.defer(displaced, None);
         assert!(layout.committed(2));
         assert_eq!(layout.position_intent(displaced, None, true), Some(false));
+    }
+
+    const NATIVE_DRAG_LANDING: RECT = RECT {
+        left: -1125,
+        top: 60,
+        right: -525,
+        bottom: 585,
+    };
+    const NATIVE_DPI_PLACEMENT: RECT = RECT {
+        left: -1095,
+        top: 75,
+        right: -195,
+        bottom: 795,
+    };
+
+    fn start_test_dpi_resize(
+        layout: &LayoutReadback,
+        visible: Location,
+        _native: RECT,
+    ) -> Option<DpiResize> {
+        layout.start_dpi_resize(visible, 1.5)
+    }
+
+    fn bound_test_dpi_resize() -> (LayoutReadback, Location) {
+        let (_, mut layout, _, _, stale) = cross_dpi_drag_with_pending_layout();
+        let placed = native_at(SURVIVOR, rect(-730.0, 50.0, 600.0, 480.0), 1.5);
+        let resize = start_test_dpi_resize(&layout, stale, NATIVE_DRAG_LANDING).unwrap();
+        layout.begin(2);
+        layout.finish_dpi_resize(resize, Some(placed));
+        (layout, placed)
+    }
+
+    fn report_test_dpi_placement(layout: &mut LayoutReadback, visible: Location, _native: RECT) {
+        layout.defer(visible, None);
+    }
+
+    fn start_second_test_drag(layout: &mut LayoutReadback, _visible: Location, _native: RECT) {
+        layout.cancel_dpi_drag();
+    }
+
+    #[test]
+    fn dwm_only_bounds_change_before_dpi_message_keeps_the_drag() {
+        let (_, layout, _, _, _) = cross_dpi_drag_with_pending_layout();
+        let visible = native_at(SURVIVOR, rect(-746.0, 41.0, 394.0, 346.0), 1.5);
+        assert!(
+            start_test_dpi_resize(&layout, visible, NATIVE_DRAG_LANDING).is_some(),
+            "unchanged native drag bounds must admit the DPI resize despite changed DWM edges"
+        );
+    }
+
+    #[test]
+    fn dwm_only_bounds_change_at_layout_ack_keeps_the_drag() {
+        let (mut layout, _) = bound_test_dpi_resize();
+        let visible = native_at(SURVIVOR, rect(-726.0, 51.0, 594.0, 476.0), 1.5);
+        report_test_dpi_placement(&mut layout, visible, NATIVE_DPI_PLACEMENT);
+        assert!(layout.committed(2));
+        assert_eq!(
+            layout.position_intent(visible, None, true),
+            Some(true),
+            "unchanged native placement must keep the drag after DWM edges changed"
+        );
+    }
+
+    #[test]
+    fn moved_native_frame_at_layout_ack_drops_the_drag_even_if_visible_bounds_match() {
+        let (mut layout, placed) = bound_test_dpi_resize();
+        let displaced = RECT {
+            right: NATIVE_DPI_PLACEMENT.right + 1,
+            ..NATIVE_DPI_PLACEMENT
+        };
+        report_test_dpi_placement(&mut layout, placed, displaced);
+        assert!(layout.committed(2));
+        assert_eq!(
+            layout.position_intent(placed, None, true),
+            Some(false),
+            "a changed native frame must revoke the DPI drag despite matching visible bounds"
+        );
+    }
+
+    #[test]
+    fn layout_ack_during_a_second_noop_drag_preserves_the_bound_dpi_drag() {
+        let (mut layout, placed) = bound_test_dpi_resize();
+        start_second_test_drag(&mut layout, placed, NATIVE_DPI_PLACEMENT);
+        assert!(layout.committed(2));
+        // Sizing blocks the report at ACK time. The later sizing exit reads
+        // the same bounds as its start and supplies no new deliberate move.
+        assert_eq!(
+            layout.position_intent(placed, None, true),
+            Some(true),
+            "a second sizing loop with unchanged native bounds must keep the first drag"
+        );
     }
 
     #[test]
