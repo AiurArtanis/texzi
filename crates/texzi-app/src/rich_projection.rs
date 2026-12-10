@@ -148,7 +148,7 @@ fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
     let [mdast::Node::Paragraph(paragraph)] = ast.children()?.as_slice() else {
         return None;
     };
-    let mut children = &paragraph.children;
+    let mut children = paragraph.children.as_slice();
     let mut markers = Vec::new();
     loop {
         let child = children.iter().find(|child| {
