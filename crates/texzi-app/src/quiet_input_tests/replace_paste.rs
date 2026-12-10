@@ -513,6 +513,12 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
             "A ",
             "原文未变",
         ),
+        (
+            "table-overflow-cell",
+            "__b__ X\n\n| H |\n| --- |\n| V | KEEP |\n\nY",
+            "__b__ ",
+            "原文未变",
+        ),
     ] {
         let source = format!("{through} Z");
         let case = json!({

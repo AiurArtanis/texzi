@@ -104,6 +104,14 @@ fn splice(
         return Err(REFUSED.into());
     }
     if selected_blocks {
+        // The Markdown importer can pad or truncate rows in the projected
+        // table. Check all authored cells before trying another edit route.
+        for table in middle
+            .iter()
+            .filter(|block| block.node.ty().name() == "table")
+        {
+            super::table_structures::validate_whole_source_table(table, &current.source)?;
+        }
         if middle.iter().any(|block| {
             !is_paragraph(&block.node) && !is_replaceable_source_block(block, &current.source)
         }) {
@@ -324,7 +332,7 @@ mod tests {
             ("| H |\n| --- |\n| V |", "table", true),
             ("| H |\n| --- |\n| <span>KEEP</span> |", "table", false),
             (
-                "<!-- texzi:table-no-header -->\n\n| H |\n| --- |\n| V |",
+                "<!-- texzi:table-no-header -->\n| H |\n| --- |\n| V |",
                 "table",
                 false,
             ),
@@ -334,6 +342,10 @@ mod tests {
                 panic!("expected one projected block for {source:?}");
             };
             assert_eq!(block.node.ty().name(), node_type);
+            if source.starts_with("<!-- texzi:table-no-header -->") {
+                assert!(block.table_header_marker(&projection.source).is_some());
+                assert_eq!(block.node.child(0).child(0).ty().name(), "tableCell");
+            }
             assert_eq!(
                 is_replaceable_source_block(block, &projection.source),
                 eligible,
