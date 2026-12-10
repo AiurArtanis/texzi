@@ -112,6 +112,8 @@ pub(super) struct State {
     restored_layout: Signal<Option<(u64, u64, bool)>>,
     origin: RefCell<Option<LayoutOrigin>>,
     focus_anchor: Rc<RefCell<Option<(Rc<()>, ElementRef)>>>,
+    #[cfg(test)]
+    pub(super) native_focus_reply: RefCell<Option<tokio::sync::oneshot::Receiver<bool>>>,
 }
 
 struct LayoutOrigin {
@@ -133,6 +135,8 @@ impl State {
             restored_layout: signal(None),
             origin: RefCell::new(None),
             focus_anchor: Rc::new(RefCell::new(None)),
+            #[cfg(test)]
+            native_focus_reply: RefCell::new(None),
         }
     }
 }
@@ -283,13 +287,7 @@ impl Shell {
             && !self.modal.get()
             && self.window.state().is_none_or(|window| window.focused)
         {
-            let restored = if let Some(focus) = origin.focus {
-                run_on_main_thread(move || nsh_platform_windows::finish_text_menu(focus, None))
-                    .await
-                    .unwrap_or(false)
-            } else {
-                false
-            };
+            let restored = self.finish_writing_focus(origin.focus).await;
             if !restored
                 && self.writing_transition_is_current(epoch)
                 && self.goto_line.focus_epoch() == focus_epoch
@@ -308,6 +306,26 @@ impl Shell {
                 .flatten();
             restore_panes(self, origin.scrolls);
             self.writing_modes.restored_layout.set(restored);
+        }
+    }
+
+    async fn finish_writing_focus(
+        &self,
+        focus: Option<nsh_platform_windows::TextMenuTarget>,
+    ) -> bool {
+        #[cfg(test)]
+        {
+            let reply = self.writing_modes.native_focus_reply.take();
+            if let Some(reply) = reply {
+                return reply.await.expect("mounted workbench focus reply");
+            }
+        }
+        if let Some(focus) = focus {
+            run_on_main_thread(move || nsh_platform_windows::finish_text_menu(focus, None))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
         }
     }
 

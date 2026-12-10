@@ -1212,6 +1212,169 @@ fn zen_clock_live_reduce_motion_after_exit_handoff_restores_the_committed_split_
     capsule_exit_restores_the_committed_split_layout(true);
 }
 
+#[test]
+fn zen_exit_scroll_precedes_delayed_native_focus_reply() {
+    exit_scroll_with_native_focus_reply(false, false);
+}
+
+#[test]
+fn zen_exit_scroll_with_immediate_native_focus_reply() {
+    exit_scroll_with_native_focus_reply(true, false);
+}
+
+#[test]
+fn zen_exit_late_native_focus_reply_preserves_new_group_and_scroll() {
+    exit_scroll_with_native_focus_reply(false, true);
+}
+
+fn exit_scroll_with_native_focus_reply(immediate: bool, switch_group: bool) {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.handoff_widths = Some((1280.0, 1100.0));
+    workbench.set_client(1100.0, WindowMode::Normal);
+    let shell = workbench.shell.clone();
+    let docs = inspect(&mut workbench.core, move || {
+        shell.focus_group(2);
+        [shell.primary().unwrap(), shell.split.get().unwrap()]
+    });
+    if !switch_group {
+        workbench.command(crate::native_menu::TYPEWRITER_COMMAND);
+    }
+    workbench.frames(8);
+    let right_focus = *workbench.focus.last().expect("right editor focus");
+    let set_scrolls = |core: &mut Core<ApproxTextEngine>, scrolls: [f32; 2]| {
+        let docs = docs.clone();
+        inspect(core, move || {
+            for (doc, scroll) in docs.into_iter().zip(scrolls) {
+                doc.rich_reference
+                    .api::<RichEditorApi>()
+                    .unwrap()
+                    .set_scroll_top(scroll);
+            }
+        });
+    };
+    let panes = |core: &mut Core<ApproxTextEngine>| {
+        let docs = docs.clone();
+        let views = inspect(core, move || {
+            docs.map(|doc| {
+                let editor = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                let selection = editor.selection();
+                (
+                    doc.body.node().unwrap(),
+                    editor.scroll_top(),
+                    (selection.anchor, selection.head),
+                    doc.source.text().unwrap(),
+                )
+            })
+        });
+        views.map(|(node, scroll, selection, source)| {
+            (core.measure(node).unwrap(), scroll, selection, source)
+        })
+    };
+    let assert_active = |workbench: &mut Workbench, second: bool| {
+        let shell = workbench.shell.clone();
+        let expected = docs[usize::from(second)].clone();
+        inspect(&mut workbench.core, move || {
+            assert_eq!(shell.second_active.get(), second);
+            assert!(Rc::ptr_eq(&shell.current().unwrap(), &expected));
+        });
+    };
+
+    let normal_scrolls = [410.0, 670.0];
+    set_scrolls(&mut workbench.core, normal_scrolls);
+    workbench.pump();
+    let normal = panes(&mut workbench.core);
+    assert_eq!(normal.each_ref().map(|pane| pane.1), normal_scrolls);
+    assert_active(&mut workbench, true);
+    workbench.f11();
+    let entered = workbench.frames(28).pop().unwrap();
+    assert!(entered.zen && !entered.busy);
+    set_scrolls(&mut workbench.core, [410.0, 120.0]);
+    workbench.pump();
+    let zen = panes(&mut workbench.core);
+    assert_ne!(zen[1].0, normal[1].0);
+    assert_eq!(zen[1].1, 120.0);
+
+    let (send, reply) = tokio::sync::oneshot::channel();
+    workbench
+        .shell
+        .writing_modes
+        .native_focus_reply
+        .replace(Some(reply));
+    let delayed = if immediate {
+        send.send(true).unwrap();
+        None
+    } else {
+        Some(send)
+    };
+    let capsule = workbench.capsule.expect("mounted exit capsule");
+    assert!(
+        workbench
+            .core
+            .component_event(capsule, EventKind::Press, &EventPayload::None)
+    );
+    workbench.focus.clear();
+    let exit = workbench.frames(27).pop().unwrap();
+    assert!(!exit.zen && exit.motion.is_none());
+    assert_eq!(workbench.native.lock().unwrap().len(), 2);
+    assert!(
+        workbench
+            .shell
+            .writing_modes
+            .native_focus_reply
+            .borrow()
+            .is_none()
+    );
+    assert_eq!(exit.busy, !immediate);
+    assert!(workbench.focus.is_empty());
+    let returned = panes(&mut workbench.core);
+    assert_eq!(
+        returned.each_ref().map(|pane| pane.0),
+        normal.each_ref().map(|pane| pane.0)
+    );
+    assert_active(&mut workbench, true);
+
+    if switch_group {
+        let shell = workbench.shell.clone();
+        inspect(&mut workbench.core, move || shell.focus_group(1));
+        workbench.pump();
+        assert_active(&mut workbench, false);
+        assert!(!workbench.focus.is_empty());
+        workbench.focus.clear();
+        set_scrolls(&mut workbench.core, [510.0, 790.0]);
+        workbench.pump();
+    } else {
+        assert_eq!(
+            returned.each_ref().map(|pane| pane.1),
+            normal_scrolls,
+            "both scrolls must be restored as soon as the ordinary layout commits"
+        );
+        assert_eq!(returned, normal);
+    }
+    let before_reply = panes(&mut workbench.core);
+    if let Some(send) = delayed {
+        send.send(false).unwrap();
+    }
+    let finished = workbench.frames(5).pop().unwrap();
+    assert!(!finished.zen && !finished.busy);
+    assert_active(&mut workbench, !switch_group);
+    assert_eq!(
+        panes(&mut workbench.core).each_ref().map(|pane| pane.1),
+        before_reply.each_ref().map(|pane| pane.1),
+        "late focus reply overwrote the current scroll"
+    );
+    assert_eq!(panes(&mut workbench.core), before_reply);
+    if !immediate && !switch_group {
+        assert_eq!(workbench.focus, [right_focus]);
+    } else {
+        assert!(workbench.focus.is_empty());
+    }
+}
+
 fn capsule_exit_restores_the_committed_split_layout(reduce_in_flight: bool) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
