@@ -11,7 +11,7 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, POINT},
         Graphics::{
-            Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+            Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
             Gdi::{ClientToScreen, HMONITOR, MONITOR_DEFAULTTONEAREST},
         },
         System::Threading::GetCurrentThreadId,
@@ -20,9 +20,12 @@ use windows::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         },
     },
-    core::BOOL,
+    core::{BOOL, HRESULT},
 };
 
+mod visible;
+
+use self::visible::VisibleRun;
 use super::*;
 use crate::{
     app::{AppOptions, AppView, WorkAreaWindow},
@@ -72,17 +75,9 @@ fn object_name(object: HANDLE) -> Option<String> {
     String::from_utf16(&name[..name.iter().position(|&unit| unit == 0)?]).ok()
 }
 
-fn require_private_desktop() {
-    let name = std::env::var("TEXZI_QA_PROVISIONED_DESKTOP")
-        .expect("run only through the Texzi QA private-desktop runner");
-    assert!(
-        name.strip_prefix("TexziQA_").is_some_and(
-            |suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-        ),
-        "expected the runner's unique private-desktop name"
-    );
-    // SAFETY: station and thread desktop are borrowed handles. OpenInputDesktop
-    // uses DESKTOP_READOBJECTS only and the returned handle is closed below.
+fn checked_desktops() -> (String, String) {
+    // SAFETY: the station and thread desktop are borrowed. OpenInputDesktop
+    // requests DESKTOP_READOBJECTS only and its returned handle is closed.
     let (station, current, input) = unsafe {
         (
             GetProcessWindowStation(),
@@ -95,10 +90,25 @@ fn require_private_desktop() {
     // SAFETY: input is the owned handle returned by OpenInputDesktop.
     assert!(unsafe { CloseDesktop(input) }.as_bool());
     assert_eq!(object_name(station).as_deref(), Some("WinSta0"));
-    assert_eq!(object_name(current).as_deref(), Some(name.as_str()));
-    let input_name = input_name.expect("cannot identify the input desktop");
+    (
+        object_name(current).expect("cannot identify the thread desktop"),
+        input_name.expect("cannot identify the input desktop"),
+    )
+}
+
+fn require_private_desktop() {
+    let name = std::env::var("TEXZI_QA_PROVISIONED_DESKTOP")
+        .expect("run only through the Texzi QA private-desktop runner");
     assert!(
-        !input_name.eq_ignore_ascii_case(&name),
+        name.strip_prefix("TexziQA_").is_some_and(
+            |suffix| suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+        ),
+        "expected the runner's unique private-desktop name"
+    );
+    let (current, input) = checked_desktops();
+    assert_eq!(current, name);
+    assert!(
+        !input.eq_ignore_ascii_case(&name),
         "fixture desktop is the input desktop"
     );
 }
@@ -219,14 +229,21 @@ impl Fixture {
         Self { app }
     }
 
-    fn open(&self, id: NodeId, name: &str, placement: WindowPlacement) -> Rc<AppWindow> {
+    fn open(
+        &self,
+        id: NodeId,
+        name: &str,
+        placement: WindowPlacement,
+        title: Option<String>,
+    ) -> Rc<AppWindow> {
         let surface = self.app.surface();
         let root = NshView::new(id, ViewKind::Modal);
         let mut options = OpenWindow::default();
         options.options.id = name.into();
         options.options.kind = WindowKind::Normal;
         options.options.attributes.activate = Some(false);
-        options.options.attributes.title = Some(format!("Texzi #69 private fixture {name}"));
+        options.options.attributes.title =
+            Some(title.unwrap_or_else(|| format!("Texzi #69 private fixture {name}")));
         let mut title_bar = TitleBarOptions::default();
         title_bar.style = TitleBarStyle::Hidden;
         title_bar.height = Some(Points(38.0));
@@ -418,8 +435,8 @@ unsafe extern "system" fn trace_position(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
-fn wait_for(hwnd: HWND, label: &str, mut ready: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+fn wait_until(hwnd: HWND, timeout: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
     loop {
         // SAFETY: dispatch messages only for this test-owned HWND.
         unsafe {
@@ -429,39 +446,97 @@ fn wait_for(hwnd: HWND, label: &str, mut ready: impl FnMut() -> bool) {
             }
         }
         if ready() {
-            return;
+            return true;
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {label}, hwnd={hwnd:?}"
-        );
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
-fn dwm_bounds(hwnd: HWND) -> RECT {
+fn wait_for(hwnd: HWND, label: &str, ready: impl FnMut() -> bool) {
+    assert!(
+        wait_until(hwnd, Duration::from_secs(2), ready),
+        "timed out waiting for {label}, hwnd={hwnd:?}"
+    );
+}
+
+#[link(name = "dwmapi")]
+unsafe extern "system" {
+    // windows-rs maps successful HRESULT values to (). Keep the raw result for this diagnostic.
+    #[link_name = "DwmGetWindowAttribute"]
+    fn get_dwm_attribute(
+        hwnd: HWND,
+        attribute: u32,
+        output: *mut std::ffi::c_void,
+        bytes: u32,
+    ) -> HRESULT;
+}
+fn dwm_bounds(hwnd: HWND, phase: &str, visible_run: Option<&VisibleRun>) -> RECT {
+    let mut raw = None;
     let mut visible = RECT::default();
-    wait_for(hwnd, "current DWM frame for the fixture HWND", || {
-        let raw = window_state::window_rect(hwnd).unwrap();
-        // SAFETY: the exact live HWND and a writable RECT as the DWM output.
+    let mut hresult = 0;
+    let mut dpi = 0;
+    let mut deltas = [0; 4];
+    let mut calls = 0;
+    let mut successes = 0;
+    let mut raw_valid = false;
+    let mut frame_valid = false;
+    let mut frame_inside_raw = false;
+    let mut in_tolerance = false;
+    let ready = wait_until(hwnd, Duration::from_secs(2), || {
+        if let Some(run) = visible_run {
+            run.assert_foreground(hwnd);
+        }
+        raw = window_state::window_rect(hwnd);
+        visible = RECT::default();
+        // SAFETY: the exact live fixture HWND and a writable RECT as DWM output.
         let result = unsafe {
-            DwmGetWindowAttribute(
+            get_dwm_attribute(
                 hwnd,
-                DWMWA_EXTENDED_FRAME_BOUNDS,
+                DWMWA_EXTENDED_FRAME_BOUNDS.0 as u32,
                 (&mut visible as *mut RECT).cast(),
                 size_of::<RECT>() as u32,
             )
         };
-        let limit = 16 * crate::window::dpi(hwnd) as i32 / 96;
-        result.is_ok()
-            && contained(visible, raw)
-            && visible.right > visible.left
-            && visible.bottom > visible.top
-            && raw.right - visible.right <= limit
-            && raw.bottom - visible.bottom <= limit
-            && visible.left - raw.left <= limit
-            && visible.top - raw.top <= limit
+        calls += 1;
+        successes += usize::from(result.is_ok());
+        hresult = result.0;
+        dpi = crate::window::dpi(hwnd);
+        frame_valid = visible.right > visible.left && visible.bottom > visible.top;
+        raw_valid = raw.is_some_and(|rect| rect.right > rect.left && rect.bottom > rect.top);
+        frame_inside_raw = raw.is_some_and(|rect| contained(visible, rect));
+        deltas = [0; 4];
+        in_tolerance = raw.is_some_and(|rect| {
+            deltas = [
+                visible.left - rect.left,
+                visible.top - rect.top,
+                rect.right - visible.right,
+                rect.bottom - visible.bottom,
+            ];
+            let limit = 16 * dpi as i32 / 96;
+            deltas.iter().all(|&edge| edge <= limit)
+        });
+        result.is_ok() && raw_valid && frame_valid && frame_inside_raw && in_tolerance
     });
+    // SAFETY: query visibility only on this fixture's HWND.
+    let shown = unsafe { IsWindowVisible(hwnd) }.as_bool();
+    let sample = format!(
+        "dwm phase={phase} hwnd={hwnd:?} ready={ready} calls={calls} successes={successes} \
+         last_hresult=0x{:08X} raw={raw:?} frame={visible:?} dpi={dpi} \
+         native_positive={raw_valid} frame_positive={frame_valid} contained={frame_inside_raw} \
+         edge_delta={deltas:?} within_existing_tolerance={in_tolerance} shown={shown}",
+        hresult as u32
+    );
+    if let Some(run) = visible_run {
+        run.log(format_args!("{sample}"));
+    }
+    eprintln!("{sample}");
+    assert!(
+        ready,
+        "DWM frame prerequisite unresolved at {phase}; {sample}"
+    );
     visible
 }
 
@@ -475,61 +550,107 @@ fn assert_same_edges(actual: RECT, expected: RECT) {
     );
 }
 
-fn assert_reachable(fixture: &Fixture, window: &AppWindow, screen: &Screen) {
+fn controls_reachable_now(
+    fixture: &Fixture,
+    window: &AppWindow,
+    screen: &Screen,
+    phase: &str,
+    visible: Option<&VisibleRun>,
+) -> bool {
     let state = window_state::state(window.hwnd).expect("real current window state");
     let surface = fixture.app.surface();
-    assert_eq!(
-        controls_reachable(surface, window, CLOSE, state, &screen.display),
-        Some(true)
-    );
-    let button = control_with_id(&window.view, CLOSE).unwrap();
-    let close = view_bounds(&button, state, &screen.display).unwrap();
-    assert!(contained(screen.native_bounds(close), screen.work));
+    let reachable = controls_reachable(surface, window, CLOSE, state, &screen.display);
+    let close = control_with_id(&window.view, CLOSE)
+        .and_then(|button| view_bounds(&button, state, &screen.display))
+        .map(|bounds| screen.native_bounds(bounds));
+    let close_inside = close.is_some_and(|close| contained(close, screen.work));
     let scale = state.scale_factor;
     let mut cursor = POINT {
         x: (60.0 * scale).round() as i32,
         y: (19.0 * scale).round() as i32,
     };
-    // SAFETY: translate a client point of this test window without moving the cursor.
-    assert!(unsafe { ClientToScreen(window.hwnd, &mut cursor) }.as_bool());
-    assert!(i16::try_from(cursor.x).is_ok() && i16::try_from(cursor.y).is_ok());
-    let coordinates = ((cursor.y as u16 as u32) << 16) | cursor.x as u16 as u32;
-    assert_eq!(
+    // SAFETY: translate a client point of this fixture window without moving the cursor.
+    let client_point_valid = unsafe { ClientToScreen(window.hwnd, &mut cursor) }.as_bool()
+        && i16::try_from(cursor.x).is_ok()
+        && i16::try_from(cursor.y).is_ok();
+    let caption_hit = client_point_valid.then(|| {
+        let coordinates = ((cursor.y as u16 as u32) << 16) | cursor.x as u16 as u32;
         send(
             window.hwnd,
             WM_NCHITTEST,
             WPARAM(0),
-            LPARAM(coordinates as isize)
+            LPARAM(coordinates as isize),
         )
-        .0,
-        HTCAPTION as isize
+        .0
+    });
+    let sample = format!(
+        "controls phase={phase} hwnd={:?} work={:?} client={:?} close={close:?} \
+         close_inside={close_inside} caption_point={cursor:?} caption_hit={caption_hit:?} reachable={reachable:?}",
+        window.hwnd, screen.work, state.content_bounds,
     );
+    if let Some(run) = visible {
+        run.log(format_args!("{sample}"));
+    }
+    eprintln!("{sample}");
+    reachable == Some(true) && close_inside && caption_hit == Some(HTCAPTION as isize)
 }
 
-fn run_order(position_first: bool, late_move: bool) {
+fn run_order(position_first: bool, late_move: bool, visible: Option<&VisibleRun>) {
     let topology = Topology::read();
     let screen_read = TestScreenRead::install(topology.before.clone());
     let fixture = Fixture::new();
-    let opted = fixture.open(7010, BLITZ, topology.seed(SOURCE, topology.source_origin));
-    let peer = fixture.open(
-        7020,
-        "ordinary-window",
-        topology.seed(
-            SOURCE,
-            (topology.source_origin.0, topology.source_origin.1 + 270),
-        ),
+    let opted = fixture.open(
+        7010,
+        BLITZ,
+        topology.seed(SOURCE, topology.source_origin),
+        visible.map(VisibleRun::title),
     );
+    let ordinary_peer = visible.is_none().then(|| {
+        let peer = fixture.open(
+            7020,
+            "ordinary-window",
+            topology.seed(
+                SOURCE,
+                (topology.source_origin.0, topology.source_origin.1 + 270),
+            ),
+            None,
+        );
+        assert_eq!(peer.state.get().unwrap().display, Some(SOURCE));
+        let before = window_state::window_rect(peer.hwnd).unwrap();
+        (peer, before)
+    });
+    let check_peer = || {
+        if let Some((peer, before)) = &ordinary_peer {
+            assert_eq!(window_state::window_rect(peer.hwnd), Some(*before));
+        }
+    };
     let hwnd = opted.hwnd;
     // SAFETY: query the real monitor of the fixture's HWND. No synthetic handle reaches Win32.
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     assert_eq!(monitor, topology.physical.monitor);
     assert!(!monitor.is_invalid());
     assert_eq!(opted.state.get().unwrap().display, Some(SOURCE));
-    assert_eq!(peer.state.get().unwrap().display, Some(SOURCE));
-    let initial = dwm_bounds(hwnd);
-    let peer_before = window_state::window_rect(peer.hwnd).unwrap();
+    if let Some(run) = visible {
+        run.ready(hwnd, &topology);
+    }
+    let check_visible = |phase| {
+        if let Some(run) = visible {
+            run.checkpoint(phase, hwnd, &topology);
+        }
+    };
+    let initial_controls = controls_reachable_now(
+        &fixture,
+        &opted,
+        topology.before.by_id(SOURCE).unwrap(),
+        "initial",
+        visible,
+    );
+    let initial = dwm_bounds(hwnd, "initial", visible);
+    assert!(
+        initial_controls,
+        "initial close control and title drag must be reachable"
+    );
     let expected = topology.expected_center(initial);
-    assert_reachable(&fixture, &opted, topology.before.by_id(SOURCE).unwrap());
     assert!(
         fixture
             .reports(opted.id)
@@ -537,9 +658,13 @@ fn run_order(position_first: bool, late_move: bool) {
             .any(|state| state.display == Some(SOURCE))
     );
 
+    check_visible("before-native-motion");
     if position_first {
         move_native(hwnd, topology.survivor_origin.0, topology.survivor_origin.1);
         wait_for(hwnd, "the actual pre-broadcast SURVIVOR report", || {
+            if let Some(run) = visible {
+                run.assert_foreground(hwnd);
+            }
             opted.state.get().unwrap().display == Some(SURVIVOR)
         });
         assert!(
@@ -549,20 +674,29 @@ fn run_order(position_first: bool, late_move: bool) {
                 .any(|state| state.display == Some(SURVIVOR))
         );
     }
+    check_visible("before-display-broadcast");
     screen_read.set_next(topology.after.clone());
     // Keep both normal production dispatch lanes under test.
     println!(
         "position_first={position_first} late_move={late_move} initial={initial:?} expected={expected:?}"
     );
+    if let Some(run) = visible {
+        run.log(format_args!(
+            "scene position_first={position_first} late_move={late_move} initial={initial:?} expected={expected:?}"
+        ));
+    }
     topology.broadcast(if position_first {
         hwnd
     } else {
         fixture.app.hwnd()
     });
     wait_for(hwnd, "the native fitted PRIMARY report", || {
+        if let Some(run) = visible {
+            run.assert_foreground(hwnd);
+        }
         opted.state.get().unwrap().display == Some(PRIMARY)
     });
-    let fitted = dwm_bounds(hwnd);
+    let fitted = dwm_bounds(hwnd, "fit", visible);
     assert!(contained(fitted, topology.work));
     assert_same_edges(fitted, expected);
     let primary = topology.after.by_id(PRIMARY).unwrap();
@@ -571,19 +705,31 @@ fn run_order(position_first: bool, late_move: bool) {
         .last()
         .expect("native fit must publish through Surface::event");
     assert_eq!(published.display, Some(PRIMARY));
-    assert!(published.visible && !published.focused && !published.minimized);
+    assert!(published.visible && !published.minimized);
+    assert_eq!(
+        published.focused,
+        visible.is_some_and(VisibleRun::expects_own_foreground)
+    );
     assert_same_edges(primary.native_bounds(published.placement.bounds), fitted);
     let fitted_raw = window_state::window_rect(hwnd).unwrap();
-    assert_reachable(&fixture, &opted, primary);
-    assert_eq!(window_state::window_rect(peer.hwnd), Some(peer_before));
+    assert!(controls_reachable_now(
+        &fixture, &opted, primary, "fit", visible
+    ));
+    check_peer();
 
     let position_trace = PositionTrace::start(hwnd);
     notify_same_position(hwnd);
     assert_eq!(position_trace.read(), [fitted_raw]);
     assert_eq!(window_state::window_rect(hwnd), Some(fitted_raw));
-    assert_eq!(dwm_bounds(hwnd), fitted);
+    assert_eq!(dwm_bounds(hwnd, "duplicate-notification", visible), fitted);
     assert_eq!(opted.state.get(), Some(*published));
+    if let Some(run) = visible {
+        run.log(format_args!(
+            "published_state={published:?} duplicate_notification_kept_geometry=true"
+        ));
+    }
 
+    check_visible("after-duplicate-notification");
     if late_move {
         // A real second displacement, unlike notify_same_position. The whole
         // title now leaves the synthetic work area while HWND stays on P.
@@ -596,23 +742,47 @@ fn run_order(position_first: bool, late_move: bool) {
                 .any(|raw| raw.top == displaced_y && raw.left == fitted_raw.left),
             "fixture did not deliver the second native move: {received:?}"
         );
+        if let Some(run) = visible {
+            run.log(format_args!(
+                "actual_late_position={received:?} previously_published={published:?}"
+            ));
+        }
         println!("actual_late_position={received:?} previously_published={published:?}");
         wait_for(hwnd, "correction of an actual late displacement", || {
+            if let Some(run) = visible {
+                run.assert_foreground(hwnd);
+            }
             window_state::window_rect(hwnd).is_some_and(|raw| raw.top >= topology.work.top)
         });
-        let corrected = dwm_bounds(hwnd);
+        let corrected = dwm_bounds(hwnd, "late-recovery", visible);
         let current = opted.state.get().unwrap();
         assert!(contained(corrected, topology.work));
         assert_eq!(current.display, Some(PRIMARY));
         assert_same_edges(primary.native_bounds(current.placement.bounds), corrected);
-        assert_reachable(&fixture, &opted, primary);
-        assert_eq!(window_state::window_rect(peer.hwnd), Some(peer_before));
+        assert!(controls_reachable_now(
+            &fixture,
+            &opted,
+            primary,
+            "late-recovery",
+            visible
+        ));
+        check_peer();
     }
     drop(position_trace);
 
+    check_visible("before-close");
     fixture.close(&opted);
-    assert_eq!(window_state::window_rect(peer.hwnd), Some(peer_before));
-    fixture.close(&peer);
+    check_peer();
+    if let Some((peer, _)) = &ordinary_peer {
+        fixture.close(peer);
+    }
+    let host = fixture.app.hwnd();
+    drop(fixture);
+    // SAFETY: query only the exact hidden fixture host after cleanup.
+    assert!(!unsafe { IsWindow(Some(host)) }.as_bool());
+    if let Some(run) = visible {
+        run.finished(&topology);
+    }
     println!(
         "position_first={position_first} late_move={late_move} initial={initial:?} fitted={fitted:?} published={published:?}"
     );
@@ -622,13 +792,13 @@ fn run_order(position_first: bool, late_move: bool) {
 #[ignore = "requires the Texzi QA private non-input desktop and DWM"]
 fn native_topology_preserves_blitz_in_both_message_orders() {
     require_private_desktop();
-    run_order(true, false);
-    run_order(false, false);
+    run_order(true, false, None);
+    run_order(false, false, None);
 }
 
 #[test]
 #[ignore = "requires the Texzi QA private non-input desktop and DWM"]
 fn native_topology_recovers_an_actual_late_displacement() {
     require_private_desktop();
-    run_order(false, true);
+    run_order(false, true, None);
 }
