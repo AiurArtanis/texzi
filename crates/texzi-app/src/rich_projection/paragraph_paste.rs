@@ -556,6 +556,7 @@ mod tests {
 
     #[test]
     fn source_block_splices_require_the_authored_shape() {
+        assert!(!super::is_owned_source_quote("> __Middle__ <!-- KEEP -->"));
         let editor = manager();
         for (source, node_type, eligible) in [
             ("## Middle", "heading", true),
@@ -572,7 +573,6 @@ mod tests {
             ("> _before __Middle__ after_", "blockquote", true),
             ("> __A &amp; B__", "blockquote", false),
             ("> **A**B", "blockquote", true),
-            ("> __Middle__ <!-- KEEP -->", "blockquote", false),
             ("> [Middle](https://example.invalid)", "blockquote", false),
             ("> &amp;", "blockquote", false),
             ("| H |\n| --- |\n| V |", "table", true),
@@ -587,7 +587,7 @@ mod tests {
             let [block] = projection.blocks.as_slice() else {
                 panic!("expected one projected block for {source:?}");
             };
-            assert_eq!(block.node.ty().name(), node_type);
+            assert_eq!(block.node.ty().name(), node_type, "{source:?}");
             if node_type == "blockquote" {
                 assert_eq!(
                     is_plain_source_quote(&block.node, source),
