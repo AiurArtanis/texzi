@@ -2,6 +2,7 @@ use super::*;
 use crate::app_shell::reading_column_tests::inspect;
 use nsh_core::{
     ApproxTextEngine, Command, Core, MountItem, NodeId, PayloadValue, PressEvent, ROOT_ID,
+    Transform,
     desktop::{DesktopCommand, MenuItem, Shortcut, WindowState},
     element::{Environment, JsEvent, Root},
     keymap::{Keymap, Keystroke},
@@ -23,6 +24,7 @@ const OUTLINE_SURFACE: &str = "texzi.editor.accessory.surface";
 
 thread_local! {
     static ZEN_TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    static ZEN_SHORT_SOURCE: Cell<bool> = const { Cell::new(false) };
 }
 
 #[component]
@@ -43,7 +45,11 @@ fn ZenClockWorkbench() -> impl IntoElement {
 #[component]
 fn ZenLayoutWorkbench() -> impl IntoElement {
     let shell = Shell::new();
-    let source = "A line with enough words for the split reading column to wrap.\n\n".repeat(36);
+    let source = if ZEN_SHORT_SOURCE.replace(false) {
+        "Short writing line.\n".repeat(100)
+    } else {
+        "A line with enough words for the split reading column to wrap.\n\n".repeat(36)
+    };
     let left = shell.add_with_mode(
         NativeView::fixture(&source),
         Some("left.md".into()),
@@ -90,6 +96,45 @@ struct Workbench {
     f11_action: Option<u32>,
     outline_surfaces: HashSet<NodeId>,
     handoff_widths: Option<(f32, f32)>,
+    hold_native_task: bool,
+    column_layout: ColumnLayout,
+    acknowledge_scroll: bool,
+}
+
+#[derive(Default)]
+struct ColumnLayout {
+    columns: HashSet<NodeId>,
+    parents: HashMap<NodeId, NodeId>,
+    transforms: HashMap<NodeId, Transform>,
+    scroll_contents: HashMap<NodeId, Size<Points>>,
+}
+
+impl ColumnLayout {
+    fn observe(&mut self, item: &MountItem) {
+        match item {
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("texzi.editor.reading-column") =>
+            {
+                self.columns.insert(*id);
+            }
+            MountItem::Insert { child, parent, .. } => {
+                self.parents.insert(*child, *parent);
+            }
+            MountItem::ViewStyle { id, style } => {
+                self.transforms.insert(*id, style.transform);
+            }
+            MountItem::ScrollContent { id, size } => {
+                self.scroll_contents.insert(*id, *size);
+            }
+            MountItem::Delete { id } => {
+                self.columns.remove(id);
+                self.parents.remove(id);
+                self.transforms.remove(id);
+                self.scroll_contents.remove(id);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Workbench {
@@ -110,28 +155,32 @@ impl Workbench {
         let mut keys = None;
         let mut f11_action = None;
         let mut outline_surfaces = HashSet::new();
+        let mut column_layout = ColumnLayout::default();
         let view_paint = core
             .commit()
             .into_iter()
             .flat_map(|batch| batch.items)
-            .filter_map(|item| match item {
-                MountItem::ViewStyle { id, style } => Some((id, (style.opacity, style.hidden))),
-                MountItem::Keymap(map) => {
-                    keys = Some(map);
-                    None
+            .filter_map(|item| {
+                column_layout.observe(&item);
+                match item {
+                    MountItem::ViewStyle { id, style } => Some((id, (style.opacity, style.hidden))),
+                    MountItem::Keymap(map) => {
+                        keys = Some(map);
+                        None
+                    }
+                    MountItem::Command {
+                        id: ROOT_ID,
+                        command: Command::Desktop(command),
+                    } => {
+                        record_f11(&command, &mut f11_action);
+                        None
+                    }
+                    MountItem::ViewProps { id, props } if is_outline_surface(&props) => {
+                        outline_surfaces.insert(id);
+                        None
+                    }
+                    _ => None,
                 }
-                MountItem::Command {
-                    id: ROOT_ID,
-                    command: Command::Desktop(command),
-                } => {
-                    record_f11(&command, &mut f11_action);
-                    None
-                }
-                MountItem::ViewProps { id, props } if is_outline_surface(&props) => {
-                    outline_surfaces.insert(id);
-                    None
-                }
-                _ => None,
             })
             .collect();
         let shell = ZEN_TEST_SHELL.with(|slot| slot.take().expect("mounted Zen workbench"));
@@ -160,6 +209,9 @@ impl Workbench {
             f11_action,
             outline_surfaces,
             handoff_widths: None,
+            hold_native_task: false,
+            column_layout,
+            acknowledge_scroll: false,
         };
         workbench.pump();
         workbench
@@ -188,7 +240,9 @@ impl Workbench {
         for _ in 0..4 {
             self.core.run_component_tasks();
             if let Some(batch) = self.core.commit() {
+                let mut scrolls = Vec::new();
                 for item in batch.items {
+                    self.column_layout.observe(&item);
                     match item {
                         MountItem::Keymap(map) => self.keys = Some(map),
                         MountItem::Command {
@@ -202,6 +256,10 @@ impl Workbench {
                             id,
                             command: Command::Focus,
                         } => self.focus.push(id),
+                        MountItem::Command {
+                            id,
+                            command: Command::ScrollTo { x, y, .. },
+                        } if self.acknowledge_scroll => scrolls.push((id, point(x, y))),
                         MountItem::Input { id, config } if config.auto_focus => {
                             self.autofocus.push(id);
                         }
@@ -231,8 +289,42 @@ impl Workbench {
                         _ => {}
                     }
                 }
+                for (id, requested) in scrolls {
+                    let Some(&content) = self.column_layout.scroll_contents.get(&id) else {
+                        continue;
+                    };
+                    let Some(view) = self.core.measure(id) else {
+                        continue;
+                    };
+                    let size = view.frame.size;
+                    let offset = point(
+                        px(requested
+                            .x
+                            .0
+                            .clamp(0.0, (content.width - size.width).0.max(0.0))),
+                        px(requested
+                            .y
+                            .0
+                            .clamp(0.0, (content.height - size.height).0.max(0.0))),
+                    );
+                    self.core.set_scroll_offset(id, offset, u32::MAX);
+                    self.core.component_event(
+                        id,
+                        EventKind::Scroll,
+                        &EventPayload::Map(vec![
+                            ("offset", PayloadValue::Point(offset)),
+                            ("contentSize", PayloadValue::Size(content)),
+                            ("size", PayloadValue::Size(size)),
+                        ]),
+                    );
+                }
             }
-            for task in self.core.take_main_thread_tasks() {
+            let tasks = if self.hold_native_task {
+                Vec::new()
+            } else {
+                self.core.take_main_thread_tasks()
+            };
+            for task in tasks {
                 let before = self
                     .handoff_widths
                     .map(|_| self.native.lock().unwrap().len());
@@ -948,6 +1040,290 @@ fn zen_clock_reduced_motion_switches_with_no_animation_frame() {
     eprintln!(
         "reduced-motion enter=0ns exit_delta={:?}",
         exited.time - start
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ReadingFrame {
+    column: NodeId,
+    body: NodeId,
+    left: f32,
+    width: f32,
+    body_top: f32,
+    header_space: f32,
+    center_error: f32,
+    prose_transform: Transform,
+}
+
+fn reading_frame(workbench: &mut Workbench, doc: &Rc<Document>) -> ReadingFrame {
+    let mut columns = workbench.column_layout.columns.iter().copied();
+    let column = columns.next().expect("mounted reading column");
+    assert!(columns.next().is_none(), "one active reading column");
+    let prose = workbench.column_layout.parents[&column];
+    let body = inspect(&mut workbench.core, {
+        let doc = doc.clone();
+        move || doc.body.node().expect("mounted editor body")
+    });
+    let column_frame = workbench.core.measure(column).unwrap();
+    let prose_frame = workbench.core.measure(prose).unwrap();
+    let body_frame = workbench.core.measure(body).unwrap();
+    let width = column_frame.frame.size.width.0;
+    ReadingFrame {
+        column,
+        body,
+        left: column_frame.page.x.0,
+        width,
+        body_top: body_frame.page.y.0,
+        header_space: (body_frame.page.y - column_frame.page.y).0,
+        center_error: (column_frame.page.x - prose_frame.page.x).0
+            + (width - prose_frame.frame.size.width.0) * 0.5,
+        prose_transform: workbench
+            .column_layout
+            .transforms
+            .get(&prose)
+            .copied()
+            .unwrap_or_default(),
+    }
+}
+
+fn one_reading_column(workbench: &mut Workbench, rich: bool) -> Rc<Document> {
+    let shell = workbench.shell.clone();
+    let doc = inspect(&mut workbench.core, move || {
+        shell.leave_second_group();
+        let doc = shell.primary().unwrap();
+        if !rich {
+            doc.gate.to_source();
+        }
+        doc
+    });
+    workbench.frames(8);
+    let mounted = doc.clone();
+    assert!(inspect(&mut workbench.core, move || {
+        mounted.displayed_rich() == rich
+            && if rich {
+                mounted.rich_reference.api::<RichEditorApi>().is_some()
+            } else {
+                mounted.source_editor_laid_out.get()
+                    && mounted.reference.api::<EditorApi>().is_some()
+            }
+    }));
+    doc
+}
+
+#[test]
+fn zen_reading_column_source_is_continuous_at_both_native_handoffs() {
+    reading_column_handoffs(false);
+}
+
+#[test]
+fn zen_reading_column_rich_is_continuous_at_both_native_handoffs() {
+    reading_column_handoffs(true);
+}
+
+fn reading_column_handoffs(rich: bool) {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.handoff_widths = Some((1100.0, 1100.0));
+    workbench.set_client(1100.0, WindowMode::Normal);
+    let doc = one_reading_column(&mut workbench, rich);
+    let original = doc.source.snapshot().unwrap();
+    let normal = reading_frame(&mut workbench, &doc);
+    let mut seams = Vec::new();
+
+    for (i, enter) in [true, false].into_iter().enumerate() {
+        let start = workbench.sample().time;
+        workbench.hold_native_task = true;
+        workbench.f11();
+        let mut widths = vec![reading_frame(&mut workbench, &doc).width];
+        let before_state = (0..24)
+            .find_map(|_| {
+                let sample = workbench.next();
+                widths.push(reading_frame(&mut workbench, &doc).width);
+                (sample.motion == Some(FRAME_SWITCH)).then_some(sample)
+            })
+            .expect("the outgoing layout must reach the native handoff");
+        assert_ne!(before_state.zen, enter);
+        assert_eq!(workbench.native.lock().unwrap().len(), i);
+        let before = reading_frame(&mut workbench, &doc);
+        workbench.hold_native_task = false;
+        workbench.pump();
+        let after = reading_frame(&mut workbench, &doc);
+        let after_state = workbench.sample();
+        assert_eq!(before_state.time, after_state.time);
+        assert_eq!(before_state.motion, after_state.motion);
+        assert_eq!(after_state.zen, enter);
+        assert_eq!(
+            workbench.native.lock().unwrap()[i],
+            (enter, after_state.time)
+        );
+        eprintln!(
+            "reading column rich={rich} enter={enter} at {:?}: before={before:?} after={after:?}",
+            after_state.time - start,
+        );
+        seams.push((before, after));
+
+        let mut reached = None;
+        for _ in 0..24 {
+            let sample = workbench.next();
+            widths.push(reading_frame(&mut workbench, &doc).width);
+            if reached.is_none()
+                && (sample.motion.is_none() || sample.motion == Some(if enter { 1.0 } else { 0.0 }))
+            {
+                reached = Some(sample.time - start);
+            }
+        }
+        let reached = reached.expect("terminal geometry within the existing budget");
+        assert!((Duration::from_millis(260)..=Duration::from_millis(360)).contains(&reached));
+        let final_frame = reading_frame(&mut workbench, &doc);
+        assert_eq!(final_frame.column, normal.column);
+        assert_eq!(final_frame.body, normal.body);
+        assert!(final_frame.center_error.abs() <= 1.0);
+        if enter {
+            let shell = workbench.shell.clone();
+            let current = doc.clone();
+            let width = inspect(&mut workbench.core, move || {
+                shell.zen_reading_width(rich, current.page_zoom.scale()).0
+                    + if rich && shell.preference(settings::LINE_NUMBERS) == true {
+                        let (count, _) = current.gate.source_line_marks();
+                        nsh_base::rich_editor::view::source_gutter_width(count)
+                    } else {
+                        0.0
+                    }
+            });
+            assert!((final_frame.width - width).abs() <= 1.0);
+        } else {
+            assert!((final_frame.width - normal.width).abs() <= 1.0);
+            assert!((final_frame.body_top - normal.body_top).abs() <= 1.0);
+        }
+        eprintln!(
+            "reading column rich={rich} enter={enter} terminal={final_frame:?} widths={widths:?}"
+        );
+    }
+    let restored = doc.source.snapshot().unwrap();
+    assert_eq!(restored.rope, original.rope);
+    assert_eq!(restored.selections.ranges, original.selections.ranges);
+
+    assert!(
+        seams.iter().all(|(before, after)| {
+            before.column == after.column
+                && before.body == after.body
+                && (before.width - after.width).abs() <= 1.0
+                && (before.left - after.left).abs() <= 1.0
+                && (before.body_top - after.body_top).abs() <= 1.0
+                && (before.header_space - after.header_space).abs() <= 1.0
+                && before.prose_transform == after.prose_transform
+        }),
+        "mounted reading geometry jumped within a native handoff frame: {seams:?}"
+    );
+}
+
+#[test]
+fn zen_reading_column_reduced_motion_commits_instant_endpoints() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, true, &root);
+    let doc = one_reading_column(&mut workbench, false);
+    let normal = reading_frame(&mut workbench, &doc);
+    let now = workbench.sample().time;
+    workbench.f11();
+    let instant = workbench.sample();
+    let entered = reading_frame(&mut workbench, &doc);
+    assert!(instant.zen && instant.motion.is_none() && instant.time == now);
+    assert_eq!(entered.body, normal.body);
+    assert!(entered.prose_transform.is_identity());
+    assert!(entered.width < normal.width - 20.0);
+    assert!(entered.header_space > normal.header_space + 60.0);
+    workbench.frames(3);
+    let now = workbench.sample().time;
+    workbench.f11();
+    let instant = workbench.sample();
+    let normal_again = reading_frame(&mut workbench, &doc);
+    assert!(!instant.zen && instant.motion.is_none() && instant.time == now);
+    assert_eq!(normal_again.body, normal.body);
+    assert!((normal_again.width - normal.width).abs() <= 1.0);
+    assert!((normal_again.body_top - normal.body_top).abs() <= 1.0);
+}
+
+#[test]
+fn zen_source_typewriter_does_not_scroll_again_after_entry_settles() {
+    use nsh_base::editor::{EditorPosition, EditorSelection};
+
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    ZEN_SHORT_SOURCE.set(true);
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.acknowledge_scroll = true;
+    let doc = one_reading_column(&mut workbench, false);
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.focus_active_page());
+    workbench.pump();
+    let editor = *workbench.focus.last().expect("source focus request");
+    workbench
+        .core
+        .set_states(editor, nsh_core::tailwind::state::FOCUSED);
+    workbench.pump();
+    let source = doc.clone();
+    inspect(&mut workbench.core, move || {
+        assert_eq!(source.editing_focus.get(), Some(false));
+        source
+            .reference
+            .api::<EditorApi>()
+            .unwrap()
+            .set_selections(vec![EditorSelection::caret(EditorPosition::new(37, 2))]);
+    });
+    workbench.command(crate::native_menu::TYPEWRITER_COMMAND);
+    workbench.frames(6);
+    let source = doc.clone();
+    inspect(&mut workbench.core, move || {
+        let editor = source.reference.api::<EditorApi>().unwrap();
+        let current = editor.scroll_offset();
+        editor.set_scroll_offset(point(current.x, current.y + px(115.0)));
+    });
+    workbench.pump();
+    let read = |workbench: &mut Workbench| {
+        let source = doc.clone();
+        inspect(&mut workbench.core, move || {
+            let editor = source.reference.api::<EditorApi>().unwrap();
+            let snapshot = source.source.snapshot().unwrap();
+            (
+                editor.scroll_offset().y.0,
+                editor.viewport_caret_top(),
+                snapshot.selections.ranges.clone(),
+            )
+        })
+    };
+    let before = read(&mut workbench);
+    assert!(before.0 > 100.0 && before.1.is_some_and(|top| top > 24.0));
+    let start = now();
+    workbench.f11();
+    let frames: Vec<_> = (1..=13)
+        .map(|frame| {
+            let sample = zen_30hz_frame(&mut workbench, start, frame);
+            (sample, read(&mut workbench))
+        })
+        .collect();
+    for (frame, (sample, position)) in frames.iter().enumerate().skip(9).take(3) {
+        eprintln!(
+            "source typewriter entry frame {} {sample:?}: {position:?}",
+            frame + 1
+        );
+    }
+    assert!(frames[11].0.zen && !frames[11].0.busy);
+    assert!(
+        frames.iter().all(|(_, measured)| {
+            (measured.0 - before.0).abs() <= 1.0 && measured.2 == before.2
+        }),
+        "Zen entry caused a second typewriter scroll from {before:?}"
     );
 }
 
