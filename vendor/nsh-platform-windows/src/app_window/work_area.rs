@@ -460,6 +460,181 @@ mod tests {
         Location { display, bounds }
     }
 
+    fn native_at(display: DisplayId, bounds: Bounds<Points>, scale: f32) -> Location {
+        let mut state = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        state.display = Some(display);
+        state.scale_factor = scale;
+        Location::read(state).expect("a visible normal HWND")
+    }
+
+    fn cross_dpi_fit() -> (Tracker, [Display; 2], Location, Location) {
+        let mut before = displays();
+        before[0].scale_factor = 1.5;
+        let after = [before[0].clone(), before[2].clone()];
+        let original = native_at(DETACHED, rect(880.0, 40.0, 1000.0, 850.0), 1.0);
+        let provisional = native_at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0), 1.0);
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.observe(original, &before, false, |_| panic!()),
+            Decision::Publish
+        );
+        let Decision::Fit(request) = tracker.observe(provisional, &after, false, |_| panic!())
+        else {
+            panic!("detaching the 100% screen must request a fit on the 150% primary");
+        };
+        assert_eq!(request.display, PRIMARY);
+        assert_eq!(request.bounds, after[0].visible_bounds);
+        (tracker, after, original, request)
+    }
+
+    #[test]
+    fn immediate_fit_readback_waits_for_the_target_dpi() {
+        let (mut tracker, displays, original, request) = cross_dpi_fit();
+        let primary = &displays[0];
+        let stale = native_at(PRIMARY, request.bounds, 1.0);
+        let ready = native_at(PRIMARY, request.bounds, 1.5);
+
+        assert!(
+            !tracker.confirm_fit(stale, primary, || panic!()),
+            "immediate readback published the target geometry at the source DPI"
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert_eq!(tracker.pending.unwrap().expected, request);
+        assert!(tracker.confirm_fit(ready, primary, || panic!()));
+        assert_eq!(tracker.anchor.unwrap().1, ready);
+        assert!(tracker.pending.is_none());
+        assert_eq!(
+            tracker.observe(stale, &displays, false, |_| panic!()),
+            Decision::Hold
+        );
+    }
+
+    #[test]
+    fn deferred_fit_readback_waits_for_the_target_dpi_without_another_move() {
+        let (mut tracker, displays, original, request) = cross_dpi_fit();
+        let stale = native_at(PRIMARY, request.bounds, 1.0);
+        let ready = native_at(PRIMARY, request.bounds, 1.5);
+
+        for _ in 0..2 {
+            assert_eq!(
+                tracker.observe(stale, &displays, false, |_| panic!()),
+                Decision::Hold,
+                "deferred readback published the target geometry at the source DPI"
+            );
+            assert_eq!(tracker.anchor.unwrap().1, original);
+            assert_eq!(tracker.pending.unwrap().expected, request);
+        }
+        assert_eq!(
+            tracker.observe(ready, &displays, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, ready);
+        assert!(tracker.pending.is_none());
+    }
+
+    #[test]
+    fn a_rejected_fit_waits_for_target_dpi_even_if_a_different_landing_is_reachable() {
+        let (mut tracker, displays, original, request) = cross_dpi_fit();
+        let rejected = native_at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0), 1.0);
+        let landing = rect(10.0, 10.0, 750.0, 570.0);
+        let stale = native_at(PRIMARY, landing, 1.0);
+        let ready = native_at(PRIMARY, landing, 1.5);
+        tracker.fit_rejected(request, rejected);
+
+        assert_eq!(
+            tracker.observe(stale, &displays, false, |_| panic!()),
+            Decision::Hold,
+            "a post-rejection landing published before the target DPI arrived"
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert_eq!(tracker.pending.unwrap().rejected_at, Some(rejected));
+        assert_eq!(
+            tracker.observe(ready, &displays, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, ready);
+        assert!(tracker.pending.is_none());
+    }
+
+    #[test]
+    fn a_dpi_update_alone_does_not_retry_a_rejected_fit() {
+        let (mut tracker, displays, original, request) = cross_dpi_fit();
+        let same_bounds = rect(-780.0, 24.0, 720.0, 560.0);
+        let rejected = native_at(SURVIVOR, same_bounds, 1.5);
+        let dpi_updated = native_at(SURVIVOR, same_bounds, 1.0);
+        let moved = native_at(SURVIVOR, rect(-776.0, 24.0, 720.0, 560.0), 1.0);
+        tracker.fit_rejected(request, rejected);
+        assert_eq!(
+            tracker.observe(dpi_updated, &displays, false, |_| panic!()),
+            Decision::Hold
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert_eq!(
+            tracker.observe(moved, &displays, false, |_| panic!()),
+            Decision::Fit(request)
+        );
+    }
+
+    #[test]
+    fn a_latest_target_dpi_rejects_the_old_dpi_even_for_the_same_rectangle() {
+        let (mut tracker, mut displays, original, old_request) = cross_dpi_fit();
+        displays[0].scale_factor = 1.25;
+        let provisional = native_at(SURVIVOR, rect(-780.0, 24.0, 720.0, 560.0), 1.0);
+        let Decision::Fit(latest_request) =
+            tracker.observe(provisional, &displays, false, |_| panic!())
+        else {
+            panic!("the latest work area scale must replace the old fit");
+        };
+        assert_eq!(latest_request.bounds, old_request.bounds);
+
+        let previous_dpi = native_at(PRIMARY, latest_request.bounds, 1.5);
+        let latest_dpi = native_at(PRIMARY, latest_request.bounds, 1.25);
+        assert!(
+            !tracker.confirm_fit(previous_dpi, &displays[0], || panic!()),
+            "a former scale confirmed the replacement fit"
+        );
+        assert_eq!(
+            tracker.observe(previous_dpi, &displays, false, |_| panic!()),
+            Decision::Hold
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert_eq!(
+            tracker.observe(latest_dpi, &displays, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, latest_dpi);
+    }
+
+    #[test]
+    fn a_deferred_deliberate_move_survives_the_same_position_receiving_its_dpi() {
+        let (mut tracker, mut displays, original, request) = cross_dpi_fit();
+        displays[1].scale_factor = 1.25;
+        let bounds = rect(-700.0, 34.0, 500.0, 400.0);
+        let stale = native_at(SURVIVOR, bounds, 1.0);
+        let ready = native_at(SURVIVOR, bounds, 1.25);
+        let mut layout = LayoutReadback::default();
+        layout.begin(1);
+        layout.defer(stale, Some(original));
+        layout.defer(ready, None);
+        assert!(layout.committed(1));
+        let report = layout.take_ready().unwrap();
+        assert_eq!(report.before_move_if_current(Some(ready)), Some(original));
+
+        assert_eq!(
+            tracker.observe(stale, &displays, true, |_| panic!()),
+            Decision::Hold,
+            "a deliberate move still needs the destination's DPI"
+        );
+        assert_eq!(tracker.anchor.unwrap().1, original);
+        assert_eq!(tracker.pending.unwrap().expected, request);
+        assert_eq!(
+            tracker.observe(ready, &displays, true, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(tracker.anchor.unwrap().1, ready);
+        assert!(tracker.pending.is_none());
+    }
+
     #[test]
     fn pending_geometry_preserves_actual_focus_visibility_and_minimization() {
         let confirmed = rect(0.0, 0.0, 800.0, 600.0);
