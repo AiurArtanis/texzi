@@ -121,6 +121,73 @@ fn source_roundtrip(source: &NativeView, gate: &ModeGate, original: &Identity, e
     );
 }
 
+fn marked_item_split_roundtrip(
+    raw: &str,
+    at: usize,
+    expected: &str,
+    mark: &str,
+    halves: [&str; 2],
+) {
+    runtime(|| {
+        let (source, gate) = fixture(raw);
+        let original = identity(&source);
+        assert_eq!(original.bytes, raw.as_bytes());
+        assert_eq!(history(&source), (0, 0));
+
+        let initial = gate.session().state();
+        let list = initial.doc().child(0);
+        assert_eq!(list.ty().name(), "bulletList");
+        assert_eq!(list.child_count(), 1);
+        let text = list.child(0).child(0).child(0);
+        assert_eq!(text.text_content(), halves.concat());
+        assert_eq!(text.marks().len(), 1);
+        assert_eq!(text.marks()[0].ty.name(), mark);
+
+        select_byte(&source, &gate, at);
+        key(&gate, "Enter", false);
+        assert_eq!(identity(&source).bytes, expected.as_bytes());
+
+        let edited = gate.session().state();
+        let list = edited.doc().child(0);
+        assert_eq!(list.ty().name(), "bulletList");
+        assert_eq!(list.child_count(), 2);
+        for (i, half) in halves.into_iter().enumerate() {
+            let item = list.child(i);
+            assert_eq!(item.child_count(), 1);
+            let paragraph = item.child(0);
+            assert_eq!(paragraph.child_count(), 1);
+            let text = paragraph.child(0);
+            assert_eq!(text.text_content(), half);
+            assert_eq!(text.marks().len(), 1);
+            assert_eq!(text.marks()[0].ty.name(), mark);
+        }
+        assert_eq!(edited.doc().child(1), initial.doc().child(1));
+        source_roundtrip(&source, &gate, &original, expected);
+    });
+}
+
+#[test]
+fn list_structural_enter_inside_bold_preserves_underline_markers_and_tail_bytes() {
+    marked_item_split_roundtrip(
+        "- __bold__\n\nTail &amp;\n",
+        6,
+        "- __bo__\n- __ld__\n\nTail &amp;\n",
+        "bold",
+        ["bo", "ld"],
+    );
+}
+
+#[test]
+fn list_structural_enter_inside_italic_preserves_asterisk_and_marker_padding() {
+    marked_item_split_roundtrip(
+        "*   _pina_\n\nTail &amp;\n",
+        7,
+        "*   _pi_\n*   _na_\n\nTail &amp;\n",
+        "italic",
+        ["pi", "na"],
+    );
+}
+
 fn continuation_split_roundtrip(original: &str, expected: &str, neighbor_paragraphs: usize) {
     runtime(|| {
         use std::{
