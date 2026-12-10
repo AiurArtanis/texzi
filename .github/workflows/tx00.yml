@@ -3,11 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       include_quiet:
-        description: Also attempt the pinned Quiet 0.2.3 comparison
+        description: Collect Quiet 0.2.3 caret and selection diagnostics
         type: boolean
         default: true
       include_reverse:
-        description: Also attempt the independently qualified reverse selection
+        description: Attempt Texzi reverse and capture Quiet reverse diagnostics
         type: boolean
         default: true
 permissions:
@@ -73,8 +73,14 @@ jobs:
           END = 36
           START = 19
           REVERSE_TEXT = SOURCE[START:END].decode("utf-8")
+          REVERSE_VISIBLE_COUNT = len(REVERSE_TEXT.replace("\n\n", "\n"))
           GUARD = b"QA95-F hosted guard. Keep these bytes.\n"
           REDO = {"texzi": "ctrl+y", "quiet": "ctrl+shift+z"}
+          PRIOR_FOLDED = {
+              "run": 48481493060,
+              "attempt": 1,
+              "receiptSha256": "31aa8ad120fb968ac0edb19bf525a87796d51a0091ce461404df2db561f9a7d1",
+          }
 
           PROBE = r"""
           param([string]$Output)
@@ -268,6 +274,14 @@ jobs:
               return call
 
 
+          class GuiThreadInfo(C.Structure):
+              _fields_ = [
+                  ("cbSize", W.DWORD), ("flags", W.DWORD), ("hwndActive", W.HWND),
+                  ("hwndFocus", W.HWND), ("hwndCapture", W.HWND), ("hwndMenuOwner", W.HWND),
+                  ("hwndMoveSize", W.HWND), ("hwndCaret", W.HWND), ("rcCaret", W.RECT),
+              ]
+
+
           class Desktop:
               """Read input-desktop and HWND identity. Mutating input is CLI-only."""
 
@@ -288,6 +302,16 @@ jobs:
                   self.visible = windows_call(user, "IsWindowVisible", W.BOOL, W.HWND)
                   self.creation = windows_call(kernel, "GetProcessTimes", W.BOOL, W.HANDLE,
                                                 *([C.POINTER(W.FILETIME)] * 4))
+                  self.dpi = windows_call(user, "GetDpiForWindow", W.UINT, W.HWND)
+                  self.client = windows_call(user, "GetClientRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+                  self.client_to_screen = windows_call(user, "ClientToScreen", W.BOOL, W.HWND,
+                                                       C.POINTER(W.POINT))
+                  self.gui_info = windows_call(user, "GetGUIThreadInfo", W.BOOL, W.DWORD,
+                                               C.POINTER(GuiThreadInfo))
+                  self.dpi_context = windows_call(user, "SetThreadDpiAwarenessContext", C.c_void_p,
+                                                  C.c_void_p)
+                  self.frame_bounds = windows_call(C.WinDLL("dwmapi"), "DwmGetWindowAttribute",
+                                                   W.LONG, W.HWND, W.DWORD, W.LPVOID, W.DWORD)
 
               def name_of(self, handle):
                   buf = C.create_unicode_buffer(128)
@@ -334,6 +358,38 @@ jobs:
                   require(active or not foreground, "owned window is not foreground")
                   return {"pid": process.pid, "creation": generation, "hwnd": window,
                           "foreground": active, "session": info["session"]}
+
+              def geometry(self, window):
+                  def bounds(rect):
+                      return [rect.left, rect.top, rect.right, rect.bottom]
+
+                  client, screen, frame = W.RECT(), W.POINT(), W.RECT()
+                  dpi = self.dpi(window)
+                  previous = self.dpi_context(-4)
+                  try:
+                      client_ok = self.client(window, C.byref(client))
+                      screen_ok = self.client_to_screen(window, C.byref(screen))
+                      frame_ok = self.frame_bounds(window, 9, C.byref(frame), C.sizeof(frame)) == 0
+                      pid = W.DWORD()
+                      thread = self.window_pid(window, C.byref(pid))
+                      info = GuiThreadInfo()
+                      info.cbSize = C.sizeof(info)
+                      focus = None
+                      if thread and self.gui_info(thread, C.byref(info)):
+                          focus = {
+                              "activeHwnd": info.hwndActive,
+                              "focusHwnd": info.hwndFocus,
+                              "caretHwnd": info.hwndCaret,
+                              "caretClientRect": bounds(info.rcCaret) if info.hwndCaret else None,
+                          }
+                  finally:
+                      if previous:
+                          self.dpi_context(previous)
+                  return {"dpi": dpi or None, "clientRect": bounds(client) if client_ok else None,
+                          "coordinateContext": "per-monitor-v2" if previous else "unverified",
+                          "clientOriginOnScreen": [screen.x, screen.y] if screen_ok else None,
+                          "dwmWindowRect": bounds(frame) if frame_ok else None,
+                          "guiThread": thread or None, "nativeFocus": focus}
 
 
           def nodes(value):
@@ -382,12 +438,15 @@ jobs:
                   self.clipboard_touched = True
                   self.call("clipboard-set", "--stdin", data=value.encode("utf-8"))
 
-              def copy_matches(self, expected):
-                  # Inspect only internally. An unexpected value is neither emitted nor uploaded.
+              def clipboard_text(self):
                   value = self.call("clipboard-get", "--format", "text").get("data")
                   if isinstance(value, dict):
                       value = value.get("text")
-                  return isinstance(value, str) and normalize(value) == expected
+                  return normalize(value) if isinstance(value, str) else None
+
+              def copy_matches(self, expected):
+                  # Inspect only internally. An unexpected value is neither emitted nor uploaded.
+                  return self.clipboard_text() == expected
 
 
           class Owned:
@@ -452,6 +511,10 @@ jobs:
                   self.observe(name + "-frame-readback")
                   if response.get("ok") and capture.is_file():
                       frame = file_id(capture)
+                      with capture.open("rb") as stream:
+                          header = stream.read(24)
+                      if header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR" and len(header) == 24:
+                          frame["pixelSize"] = [int.from_bytes(header[i:i + 4], "big") for i in (16, 20)]
                   else:
                       capture.unlink(missing_ok=True)
                       frame = {"unavailable": True, "code": (response.get("error") or {}).get("code")}
@@ -550,19 +613,87 @@ jobs:
               })
 
 
-          def select_via_system_copy(owned, agent, expected, label):
-              agent.set_text("QA95F copy-check sentinel")
-              owned.press("ctrl+c", label)
+          def editor_status(tree):
+              pattern = re.compile(r"转到行/列（当前：行 (\d+)，列 (\d+)(?:，已选中 (\d+) 个字符)?）")
+              matches = [pattern.fullmatch(n.get("name") or "") for n in tree if n.get("role") == "button"]
+              positions = [(int(m[1]), int(m[2]), int(m[3] or 0)) for m in matches if m]
+              return positions[0] if len(positions) == 1 else None
+
+
+          def copy_diagnostic(text):
+              sentinel = "QA95F copy-check sentinel"
+              # Never retain unexpected clipboard content, even from the disposable VM.
+              if text is None:
+                  return {"kind": "non-text"}
+              if text == sentinel:
+                  return {"kind": "sentinel-unchanged"}
+              if len(text) > 128 or not set(text) <= set(REVERSE_TEXT + " \t"):
+                  return {"kind": "outside-known-synthetic-content"}
+              return {"kind": "synthetic", "scalarCount": len(text), "lfCount": text.count("\n"),
+                      "sha256": digest(text.encode()), "equalsSourceText": text == REVERSE_TEXT,
+                      "equalsVisibleText": text == REVERSE_TEXT.replace("\n\n", "\n")}
+
+
+          def diagnose_texzi_copy(owned, agent):
+              sentinel = "QA95F copy-check sentinel"
+              agent.set_text(sentinel)
+              owned.press("ctrl+c", "diagnose-reverse-copy")
+              text = agent.clipboard_text()
+              if text == sentinel:
+                  try:
+                      text = wait_until(lambda: (value if (value := agent.clipboard_text()) != sentinel else None),
+                                        "copy did not replace the sentinel", 2)
+                  except Halt:
+                      pass
+              return copy_diagnostic(text)
+
+
+          def quiet_tree_evidence(tree):
+              # Keep window-scoped structure and synthetic text indicators, not arbitrary UI labels.
+              cue = ("qa95f-article.md", "第一段", "第二段", "开始。")
+              return [{
+                  "role": node["role"], "bounds": node.get("bounds"), "states": node.get("states"),
+                  "sourceCues": [text for text in cue if text in (node.get("name") or "")
+                                 or text in str(node.get("value") or "")],
+              } for node in tree]
+
+
+          def record_quiet_position(owned, output, label):
+              owned.observe(label + "-geometry")
+              data = {"geometry": owned.desk.geometry(owned.hwnd)}
+              owned.observe(label + "-geometry-readback")
               try:
-                  wait_until(lambda: agent.copy_matches(expected), "selection copy did not match planned text", 4)
-              except Halt:
-                  return False
-              return True
+                  data["tree"] = quiet_tree_evidence(owned.tree(label + "-uia"))
+              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                  data["treeUnavailable"] = public_error(error)
+              target = output / (label + ".json")
+              report_file(target, data)
+              owned.receipt.setdefault("positionDiagnostics", {})[label] = {
+                  "geometry": data["geometry"], "nodes": len(data.get("tree", [])), "evidence": target.name,
+              }
 
 
-          def position_editor(owned, agent, app, mode):
-              tree = owned.tree("before-input")
+          def quiet_position(owned, output, mode):
+              record_quiet_position(owned, output, "quiet-initial")
+              owned.frame(output, "quiet-initial")
+              # Capture where the previous folded navigation actually lands. A visible
+              # caret without a verified document coordinate cannot authorize paste.
+              try:
+                  owned.press("ctrl+home", "quiet-document-start")
+                  for i in range(len("第一段 bold 末尾") + 1 + len("第二段")):
+                      owned.press("right", f"quiet-navigate-{i + 1}")
+              finally:
+                  record_quiet_position(owned, output, "quiet-after-navigation")
+                  for index in range(3):
+                      owned.frame(output, f"quiet-caret-sample-{index + 1}")
+                      if index < 2:
+                          time.sleep(.28)
+              raise Halt("Quiet " + mode + " location needs a qualified caret or selection from the captured window")
+
+
+          def position_editor(owned, agent, app, mode, output):
               if app == "texzi":
+                  tree = owned.tree("before-input")
                   rich = any(n.get("name") == "富文本模式" and "selected" in (n.get("states") or [])
                              for n in tree)
                   editor = any(n.get("role") == "textfield" and "focused" in (n.get("states") or [])
@@ -570,36 +701,23 @@ jobs:
                   offset = END if mode == "folded" else START
                   before = SOURCE[:offset].decode()
                   line, column = before.count("\n") + 1, len(before.rsplit("\n", 1)[-1]) + 1
-                  caret = any(re.search(rf"行\s*{line}[，,]\s*列\s*{column}(?:\D|$)", n.get("name") or "")
-                              for n in tree)
-                  selected = any(re.search(r"已选中\s*[1-9]", n.get("name") or "") for n in tree)
-                  owned.receipt["sourceAnchor"] = {"line": line, "column": column, "statusMatched": caret,
-                                                   "richSelected": rich, "editorFocused": editor,
-                                                   "selectionReported": selected}
-                  require(rich and editor and caret, "Texzi editor mode/focus/anchor not proven")
-                  if mode == "reverse":
-                      require(select_via_system_copy(owned, agent, REVERSE_TEXT, "verify-reverse-copy"),
-                              "Texzi reverse selection not proven")
-                  else:
-                      require(not selected, "Texzi reported a nonempty selection")
+                  count = REVERSE_VISIBLE_COUNT if mode == "reverse" else 0
+                  position = editor_status(tree)
+                  matched = position == (line, column, count)
+                  owned.receipt["sourceAnchor"] = {
+                      "expected": {"line": line, "column": column, "selectedCharacters": count},
+                      "observed": dict(zip(("line", "column", "selectedCharacters"), position)) if position else None,
+                      "recoveryOffsets": [END, offset], "statusMatched": matched,
+                      "richSelected": rich, "editorFocused": editor,
+                  }
+                  if not (rich and editor and matched):
+                      owned.frame(output, "texzi-unqualified-selection")
+                      if not matched and mode == "reverse" and rich and editor and position and position[2] > 0:
+                          owned.receipt["selectionCopyDiagnostic"] = diagnose_texzi_copy(owned, agent)
+                  require(rich and editor and matched, "Texzi editor mode, focus, or exact selection count not proven")
                   return
 
-              # Quiet's GPUI accessibility may expose only a top-level window. Prove the
-              # target against the synthetic text copied by the actual editor, not a guess
-              # based on earlier coordinates or accessibility Value.
-              owned.press("ctrl+home", "quiet-document-start")
-              for i in range(len("第一段 bold 末尾") + 1 + len("第二段")):
-                  owned.press("right", f"quiet-navigate-{i + 1}")
-              for i in range(len("开始。")):
-                  owned.press("shift+right", f"quiet-caret-proof-{i + 1}")
-              require(select_via_system_copy(owned, agent, "开始。", "quiet-verify-anchor"),
-                      "Quiet target caret not proven")
-              owned.press("left", "quiet-collapse-left")
-              if mode == "reverse":
-                  for i in range(7):
-                      owned.press("shift+left", f"quiet-reverse-{i + 1}")
-                  require(select_via_system_copy(owned, agent, REVERSE_TEXT, "quiet-verify-reverse"),
-                          "Quiet reverse selection not proven")
+              quiet_position(owned, output, mode)
 
 
           def save_stage(owned, document, guard, out, name, condition):
@@ -678,7 +796,7 @@ jobs:
                   title = (lambda t: document.name in t) if app == "texzi" else (lambda t: t == "Quiet")
                   owned = Owned(desk, agent, process, exe.name, title, result)
                   result["phase"] = "caret-or-selection"
-                  position_editor(owned, agent, app, mode)
+                  position_editor(owned, agent, app, mode, out)
                   require(document.read_bytes() == SOURCE, "the application changed source before paste")
                   owned.frame(out, "qualified-before")
                   result["phase"] = "payload"
@@ -720,6 +838,13 @@ jobs:
               assert len(SOURCE) == 120 and digest(SOURCE) == "fdf0750a78bf974eaa2bdf4fab377ceee8f3226888d6ce99b3130a6dd6cb9b41"
               assert len(PAYLOAD.encode()) == 29 and digest(PAYLOAD.encode()) == "8905069cbbd5defed7f7aa49b980dca7226f8b25c1cc114d777285ad05fe6984"
               assert REVERSE_TEXT == "末尾\n\n第二段"
+              assert REVERSE_VISIBLE_COUNT == 6
+              actual = {"role": "button", "name": "转到行/列（当前：行 1，列 14，已选中 6 个字符）"}
+              assert editor_status([actual]) == (1, 14, 6)
+              assert editor_status([actual, actual]) is None
+              assert editor_status([actual | {"role": "statictext"}]) is None
+              assert copy_diagnostic("末尾\r\n第二段")["kind"] == "outside-known-synthetic-content"
+              assert copy_diagnostic(normalize("末尾\r\n第二段"))["equalsVisibleText"]
               assert texzi_oracle("folded").startswith(SOURCE[:END])
               assert texzi_oracle("reverse").startswith(SOURCE[:START] + b"\\- ")
               assert all(quiet_paste_landed(texzi_oracle(mode), mode) for mode in ("folded", "reverse"))
@@ -752,7 +877,8 @@ jobs:
               receipt = {"schema": 1, "run": os.environ.get("GITHUB_RUN_ID"),
                          "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "workflowCommit": os.environ.get("GITHUB_SHA"),
                          "source": digest(SOURCE), "clipboardFormat": "text/plain", "clipboardPayload": digest(PAYLOAD.encode()),
-                         "arms": {}, "probe": {"status": "blocked", "phase": "desktop-preflight"}}
+                         "arms": {}, "priorResults": {"texzi-folded": PRIOR_FOLDED},
+                         "probe": {"status": "blocked", "phase": "desktop-preflight"}}
               env = dict(os.environ)
               env["AGENT_DESKTOP_HOME"] = str(root / "agent-state")
               agent = None
@@ -768,9 +894,11 @@ jobs:
 
               try:
                   prior_cleanup_failed = False
-                  for app, enabled in [("texzi", True), ("quiet", os.environ.get("QA_INCLUDE_QUIET") == "true")]:
-                      modes = ["folded"]
-                      if os.environ.get("QA_INCLUDE_REVERSE") == "true":
+                  reverse_requested = os.environ.get("QA_INCLUDE_REVERSE") == "true"
+                  for app, enabled in [("texzi", reverse_requested),
+                                       ("quiet", os.environ.get("QA_INCLUDE_QUIET") == "true")]:
+                      modes = ["folded"] if app == "quiet" else []
+                      if reverse_requested:
                           modes.append("reverse")
                       prep_failure, exe = None, None
                       if enabled and not prior_cleanup_failed and receipt["probe"]["status"] == "pass":
@@ -804,7 +932,7 @@ jobs:
                           receipt["syntheticClipboardCleared"] = False
                   report_file(evidence / "receipt.json", receipt)
               desired = [arm for arm in receipt["arms"].values() if arm.get("reason") != "not requested"]
-              return 0 if (receipt["probe"]["status"] == "pass"
+              return 0 if (desired and receipt["probe"]["status"] == "pass"
                            and receipt.get("syntheticClipboardCleared") is True
                            and all(arm["status"] == "pass" for arm in desired)) else 1
 
