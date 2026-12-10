@@ -169,7 +169,8 @@ fn is_pasted_list(node: &Node) -> bool {
 }
 
 fn is_interior_kind(node: &Node) -> bool {
-    matches!(node.ty().name(), "heading" | "table") || is_replaceable_source_list(node)
+    matches!(node.ty().name(), "heading" | "table" | "blockquote")
+        || is_replaceable_source_list(node)
 }
 
 fn is_replaceable_source_block(block: &Block, source: &str) -> bool {
@@ -188,6 +189,18 @@ fn is_replaceable_source_block(block: &Block, source: &str) -> bool {
                 && after.starts_with([' ', '\t'])
                 && node.child_count() > 0
                 && has_plain_inlines(node)
+        }
+        "blockquote" => {
+            if node.child_count() != 1 || raw.contains(['\r', '\n']) {
+                return false;
+            }
+            let paragraph = node.child(0);
+            is_paragraph(paragraph)
+                && paragraph.child_count() == 1
+                && has_plain_inlines(paragraph)
+                && raw
+                    .strip_prefix("> ")
+                    .is_some_and(|text| !text.is_empty() && paragraph.child(0).text() == Some(text))
         }
         "table" => {
             // Only an authored GFM table with its visible header and simple
@@ -331,11 +344,16 @@ mod tests {
     }
 
     #[test]
-    fn source_heading_and_table_splices_require_the_authored_shape() {
+    fn source_block_splices_require_the_authored_shape() {
         let editor = manager();
         for (source, node_type, eligible) in [
             ("## Middle", "heading", true),
             ("Middle\n------", "heading", false),
+            ("> Middle", "blockquote", true),
+            ("> > Middle", "blockquote", false),
+            ("> Middle\n> continued", "blockquote", false),
+            ("> __Middle__", "blockquote", false),
+            ("> &amp;", "blockquote", false),
             ("| H |\n| --- |\n| V |", "table", true),
             ("| H |\n| --- |\n| <span>KEEP</span> |", "table", false),
             (

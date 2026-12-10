@@ -443,6 +443,7 @@ fn cross_paragraph_list_paste_replaces_fully_selected_source_blocks() {
         ("three-runs", "- Plain\n- [x] Done\n- Other"),
         ("atx-heading", "## Middle"),
         ("gfm-table", "| H |\n| --- |\n| V |"),
+        ("single-line-quote", "> Middle"),
     ] {
         let through = format!("{prefix}X\n\n{middle}\n\nY");
         for reverse in [false, true] {
@@ -531,6 +532,18 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
             "__b__ ",
             "跨段粘贴暂不能保留原文写法",
         ),
+        (
+            "quote-raw-html",
+            "__b__ X\n\n> <span>KEEP</span>\n\nY",
+            "__b__ ",
+            "原样块",
+        ),
+        (
+            "quote-before-fence",
+            "A X\n\n> Middle\n\n~~~txt\nKEEP\n~~~\n\nY",
+            "A ",
+            "原文未变",
+        ),
     ] {
         let source = format!("{through} Z");
         let case = json!({
@@ -556,6 +569,27 @@ fn cross_paragraph_list_paste_retains_the_heading_endpoint_route() {
         "caretByte": "## Mi".len(),
         "endByte": through.len(),
         "final": "## MiP\n\n- L\n\nQ Z",
+        "requiresEdit": true,
+        "steps": [{
+            "matrixPaste": {"text": "QA95F-PLAIN-ONLY", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
+            "ownUndo": true,
+            "save": true,
+        }],
+    });
+    for eol in ["\n", "\r\n"] {
+        run_case(&case, eol);
+    }
+}
+
+#[test]
+fn cross_paragraph_list_paste_retains_the_quote_endpoint_route() {
+    let through = "> Middle\n\nY";
+    let case = json!({
+        "id": "95-F-quote-endpoint",
+        "source": format!("{through} Z"),
+        "caretByte": "> Mi".len(),
+        "endByte": through.len(),
+        "final": "> MiP\n>\n> - L\n>\n> Q Z",
         "requiresEdit": true,
         "steps": [{
             "matrixPaste": {"text": "QA95F-PLAIN-ONLY", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
