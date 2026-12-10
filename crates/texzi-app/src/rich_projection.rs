@@ -143,7 +143,7 @@ fn parse_import_gfm(input: &str) -> Result<mdast::Node, markdown::message::Messa
     import_format().parse_mdast(input, &ParseOptions::gfm())
 }
 
-fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
+fn paragraph_mark_edges(raw: &str, range: Range<usize>) -> Option<(String, String)> {
     let ast = import_format().parse_mdast(raw, &parse_options()).ok()?;
     let [mdast::Node::Paragraph(paragraph)] = ast.children()?.as_slice() else {
         return None;
@@ -154,7 +154,7 @@ fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
         let child = children.iter().find(|child| {
             child
                 .position()
-                .is_some_and(|span| span.start.offset < byte && byte < span.end.offset)
+                .is_some_and(|span| span.start.offset < range.start && range.end < span.end.offset)
         })?;
         if matches!(child, mdast::Node::Text(_)) {
             break;
@@ -165,7 +165,7 @@ fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
     }
     (!markers.is_empty()).then(|| {
         let close = markers.iter().rev().copied().collect::<String>();
-        format!("{close}\n\n{}", markers.concat())
+        (close, markers.concat())
     })
 }
 
@@ -766,7 +766,9 @@ impl Projection {
             return None;
         }
         let raw = self.source.get(block.source.clone())?;
-        verify(paragraph_mark_separator(raw, byte - block.source.start)?)
+        let at = byte - block.source.start;
+        let (close, open) = paragraph_mark_edges(raw, at..at)?;
+        verify(format!("{close}\n\n{open}"))
     }
 
     /// Only an exact, closed deletion of one parser-owned raw block enters

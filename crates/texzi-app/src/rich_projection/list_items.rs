@@ -517,7 +517,7 @@ fn selected_break_source(
     block: &Block,
     from: &ResolvedPos,
     to: usize,
-) -> Option<Range<usize>> {
+) -> Option<(Range<usize>, bool)> {
     let depth = from.depth;
     let end = projection.doc.resolve(to).ok()?;
     if from.parent().ty().name() != "paragraph"
@@ -528,10 +528,7 @@ fn selected_break_source(
     }
     let index = from.index(depth);
     let leaf = from.parent().maybe_child(index)?;
-    if !leaf.is_text()
-        || !leaf.marks().is_empty()
-        || to > from.pos_at_index(index, depth) + leaf.node_size()
-    {
+    if !leaf.is_text() || to > from.pos_at_index(index, depth) + leaf.node_size() {
         return None;
     }
 
@@ -551,10 +548,100 @@ fn selected_break_source(
         rich = unit.rich.end;
         byte = unit.source.end;
         if rich == end {
-            return (!projection.source.get(start..byte)?.contains('\n')).then_some(start..byte);
+            return (!projection.source.get(start..byte)?.contains('\n'))
+                .then_some((start..byte, !leaf.marks().is_empty()));
         }
     }
     None
+}
+
+fn paragraph_break(
+    projection: &Projection,
+    next: &Node,
+    positions: Range<usize>,
+    split_item: bool,
+) -> Option<Edit> {
+    let caret = projection.doc.resolve(positions.start).ok()?;
+    if caret.depth == 0 {
+        return None;
+    }
+    let block = projection.blocks.get(caret.index(0))?;
+    let base = caret.before(1);
+    let position = positions.start - base;
+    let end_position = positions.end - base;
+    let item = item_sources(block, &projection.source, LaterParagraphs::Allow)?
+        .into_iter()
+        .find(|item| item.paragraph.start <= position && end_position <= item.paragraph.end)?;
+    // A continued paragraph can span several source lines. Its end excludes
+    // nested lists and other children of the same item.
+    let (range, selected_marked) = if positions.is_empty() {
+        let at = projection.source_position(positions.start)?;
+        (at..at, false)
+    } else {
+        selected_break_source(projection, block, &caret, positions.end)?
+    };
+    if split_item && selected_marked {
+        return None;
+    }
+    if range.start < item.body.start || range.end > item.paragraph_source_end {
+        return None;
+    }
+    let mut insertion = if !split_item {
+        // A hard break stays in this item. Replace the ASCII list marker with
+        // its width in spaces; preserve its padding and omit any task checkbox.
+        let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
+        let padding = projection.source.get(item.marker.end..padding_end)?;
+        let spaces = " ".repeat(item.marker.end - item.prefix.start);
+        format!("\\\n{spaces}{padding}")
+    } else {
+        format!("\n{}", continuation(&item, &projection.source)?)
+    };
+    let verify = |text| verified(projection, next, vec![(range.clone(), text)])?.pop();
+    let with_mark_edges = |insertion: &str| {
+        // Both cuts must be inside one source text run and the same authored
+        // emphasis or strong delimiters. Keep those delimiters on both sides.
+        if item.body.end != item.paragraph_source_end
+            || caret.text_offset() == 0
+            || !caret
+                .marks()
+                .iter()
+                .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
+        {
+            return None;
+        }
+        let raw = projection.source.get(item.body.clone())?;
+        let local = range.start - item.body.start..range.end - item.body.start;
+        let (close, open) = super::paragraph_mark_edges(raw, local)?;
+        verify(format!("{close}{insertion}{open}"))
+    };
+    if split_item {
+        return verify(insertion.clone()).or_else(|| with_mark_edges(&insertion));
+    }
+    if let Some(edit) = with_mark_edges(&insertion) {
+        return Some(edit);
+    }
+    if selected_marked {
+        return None;
+    }
+    let at = range.end;
+    let suffix = projection.source.get(at..)?;
+    if starts_atx_heading(suffix) || suffix.starts_with('>') {
+        if let Some(edit) = verify(insertion.clone()) {
+            return Some(edit);
+        }
+        // Moving literal text to the next line can start a heading or quote.
+        // Only escape a single unmarked source character at the caret.
+        let unit = block.text_map.unit_at(end_position)?;
+        let before_suffix = projection.doc.resolve(positions.end).ok()?;
+        let right = before_suffix
+            .parent()
+            .maybe_child(before_suffix.index(before_suffix.depth))?;
+        if unit.source != (at..at + 1) || !right.is_text() || !right.marks().is_empty() {
+            return None;
+        }
+        insertion.push('\\');
+    }
+    verify(insertion)
 }
 
 fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> Option<Edit> {
@@ -567,78 +654,43 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
     if !(hard_break || split_item && step.from == step.to) {
         return None;
     }
-    let caret = projection.doc.resolve(step.from).ok()?;
-    if caret.depth == 0 {
+    paragraph_break(projection, next, step.from..step.to, split_item)
+}
+
+fn split_selected_item(projection: &Projection, next: &Node, tr: &Transaction) -> Option<Edit> {
+    let [deletion, split] = tr.steps.as_slice() else {
+        return None;
+    };
+    let deletion = deletion.as_any().downcast_ref::<ReplaceStep>()?;
+    let split = split.as_any().downcast_ref::<ReplaceStep>()?;
+    // Enter deletes the selected text, then splits the ordinary list item
+    // at the same position in the intermediate document.
+    if deletion.structure
+        || deletion.from >= deletion.to
+        || deletion.slice.open_start != 0
+        || deletion.slice.open_end != 0
+        || deletion.slice.content.size() != 0
+        || !split.structure
+        || split.from != deletion.from
+        || split.to != deletion.from
+        || split.slice.open_start != 2
+        || split.slice.open_end != 2
+    {
         return None;
     }
-    let block = projection.blocks.get(caret.index(0))?;
-    let base = caret.before(1);
-    let position = step.from - base;
-    let end_position = step.to - base;
-    let item = item_sources(block, &projection.source, LaterParagraphs::Allow)?
-        .into_iter()
-        .find(|item| item.paragraph.start <= position && end_position <= item.paragraph.end)?;
-    // A continued paragraph can span several source lines. Its end excludes
-    // nested lists and other children of the same item.
-    let range = if step.from == step.to {
-        let at = projection.source_position(step.from)?;
-        at..at
-    } else {
-        selected_break_source(projection, block, &caret, step.to)?
+    let [left, right] = split.slice.content.children() else {
+        return None;
     };
-    if range.start < item.body.start || range.end > item.paragraph_source_end {
+    let ordinary_item = |node: &Node| {
+        node.ty().name() == "listItem"
+            && node.child_count() == 1
+            && node.child(0).ty().name() == "paragraph"
+            && node.child(0).child_count() == 0
+    };
+    if !ordinary_item(left) || !ordinary_item(right) {
         return None;
     }
-    let mut insertion = if hard_break {
-        // A hard break stays in this item. Replace the ASCII list marker with
-        // its width in spaces; preserve its padding and omit any task checkbox.
-        let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
-        let padding = projection.source.get(item.marker.end..padding_end)?;
-        let spaces = " ".repeat(item.marker.end - item.prefix.start);
-        format!("\\\n{spaces}{padding}")
-    } else {
-        format!("\n{}", continuation(&item, &projection.source)?)
-    };
-    let verify = |text| verified(projection, next, vec![(range.clone(), text)])?.pop();
-    if split_item {
-        if let Some(edit) = verify(insertion.clone()) {
-            return Some(edit);
-        }
-        // An authored mark cannot span the new item boundary. Only inspect a
-        // single source line whose paragraph and exact text caret are mapped.
-        if item.body.end != item.paragraph_source_end
-            || caret.text_offset() == 0
-            || !caret
-                .marks()
-                .iter()
-                .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
-        {
-            return None;
-        }
-        let raw = projection.source.get(item.body.clone())?;
-        let wrapped = super::paragraph_mark_separator(raw, range.start - item.body.start)?;
-        let (close, open) = wrapped.split_once("\n\n")?;
-        return verify(format!("{close}{insertion}{open}"));
-    }
-    let at = range.end;
-    let suffix = projection.source.get(at..)?;
-    if starts_atx_heading(suffix) || suffix.starts_with('>') {
-        if let Some(edit) = verify(insertion.clone()) {
-            return Some(edit);
-        }
-        // Moving literal text to the next line can start a heading or quote.
-        // Only escape a single unmarked source character at the caret.
-        let unit = block.text_map.unit_at(end_position)?;
-        let before_suffix = projection.doc.resolve(step.to).ok()?;
-        let right = before_suffix
-            .parent()
-            .maybe_child(before_suffix.index(before_suffix.depth))?;
-        if unit.source != (at..at + 1) || !right.is_text() || !right.marks().is_empty() {
-            return None;
-        }
-        insertion.push('\\');
-    }
-    verify(insertion)
+    paragraph_break(projection, next, deletion.from..deletion.to, true)
 }
 
 // Compatibility with the older flat-list entry point; same full-tree check.
@@ -927,10 +979,13 @@ pub(super) fn transaction_edits(
     }
     let steps: Vec<_> = applied.iter().flat_map(|tr| tr.steps.iter()).collect();
     let [step] = steps.as_slice() else {
-        if let [tr] = applied
-            && let Some(edits) = hoist_branching_list(projection, next, tr)
-        {
-            return Ok(Some(edits));
+        if let [tr] = applied {
+            if let Some(edit) = split_selected_item(projection, next, tr) {
+                return Ok(Some(vec![edit]));
+            }
+            if let Some(edits) = hoist_branching_list(projection, next, tr) {
+                return Ok(Some(edits));
+            }
         }
         let structural = steps.iter().any(|step| {
             step.as_any().is::<ReplaceAroundStep>()
@@ -1177,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn mounted_list_hard_break_replaces_only_a_plain_selection_in_its_item() {
+    fn mounted_list_hard_break_respects_selection_and_source_boundaries() {
         let cases: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("list_items/selected_break_cases.json")).unwrap();
         for case in &cases {

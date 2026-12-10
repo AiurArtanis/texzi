@@ -239,10 +239,31 @@
     "steps": [
       {
         "key": "shift+enter",
-        "statusContains": "不能保真",
-        "preserveEditorState": true
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
       }
     ],
-    "final": "- __abXYcd__\n- next"
+    "final": "- __ab__\\\n  __cd__\n- next",
+    "requiresEdit": true
   }
 ]
