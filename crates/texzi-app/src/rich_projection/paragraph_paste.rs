@@ -85,7 +85,7 @@ fn splice(
     // The outer endpoints are in top-level text paragraphs, so each middle
     // block is covered in full. A list containing either endpoint stays with
     // the ordinary list handler, as does any unsupported list structure.
-    if selected_lists && !middle.iter().any(|block| is_simple_list(&block.node)) {
+    if selected_lists && !middle.iter().any(|block| is_ordinary_list(&block.node)) {
         return Ok(None);
     }
     if blocks
@@ -97,7 +97,7 @@ fn splice(
     // Existing handlers still own selections spanning other known structures.
     if blocks.iter().any(|block| {
         block.has_source_action()
-            || !(is_paragraph(&block.node) || selected_lists && is_simple_list(&block.node))
+            || !(is_paragraph(&block.node) || selected_lists && is_ordinary_list(&block.node))
     }) {
         return Ok(None);
     }
@@ -150,18 +150,20 @@ fn is_list(node: &Node) -> bool {
     matches!(node.ty().name(), "bulletList" | "orderedList")
 }
 
-fn is_simple_list(node: &Node) -> bool {
+fn is_ordinary_list(node: &Node) -> bool {
     is_list(node)
         && node.child_count() > 0
         && (0..node.child_count()).all(|i| {
             let item = node.child(i);
             item.ty().name() == "listItem"
-                && item.child_count() == 1
                 && item.first_child().is_some_and(|paragraph| {
                     is_paragraph(paragraph)
                         && paragraph.child_count() > 0
                         && (0..paragraph.child_count()).all(|i| paragraph.child(i).is_text())
                 })
+                // An item may have child lists after its leading paragraph.
+                // Every child must meet the same ordinary-list constraint.
+                && (1..item.child_count()).all(|i| is_ordinary_list(item.child(i)))
         })
 }
 

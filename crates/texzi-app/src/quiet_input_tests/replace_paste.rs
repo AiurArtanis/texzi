@@ -403,7 +403,12 @@ fn cross_paragraph_list_paste_replaces_a_fully_selected_top_level_list() {
     });
     let prefix = "__b__ ";
     let suffix = " __z__\n\nTail &amp;";
-    for (label, source_item) in [("bullet", "* Middle"), ("ordered", "7)  Middle")] {
+    for (label, source_item) in [
+        ("bullet", "* Middle"),
+        ("ordered", "7)  Middle"),
+        ("nested-bullet", "* Middle\n  * Child"),
+        ("nested-ordered", "* Middle\n  1. Child"),
+    ] {
         let through = format!("{prefix}X\n\n{source_item}\n\nY");
         for reverse in [false, true] {
             let case = json!({
@@ -440,6 +445,12 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_lists() {
         (
             "raw-html",
             "A X\n\n- <span>KEEP</span>\n\nY",
+            "A ",
+            "原样块",
+        ),
+        (
+            "nested-raw-html",
+            "A X\n\n- Outer\n  - <span>KEEP</span>\n\nY",
             "A ",
             "原样块",
         ),
