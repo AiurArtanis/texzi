@@ -156,7 +156,7 @@ pub(super) fn edit_from_quote(
     next: &Node,
     applied: &[Transaction],
     step: &ReplaceAroundStep,
-) -> Option<(SourceEdit, Projection)> {
+) -> Result<Option<(SourceEdit, Projection)>, String> {
     if step.structure
         || step.from >= step.gap_from
         || step.gap_from >= step.gap_to
@@ -164,13 +164,13 @@ pub(super) fn edit_from_quote(
         || step.slice.size().checked_sub(2) != Some(step.insert)
         || !is_paste(applied)
     {
-        return None;
+        return Ok(None);
     }
     let [inserted_quote] = step.slice.content.children() else {
-        return None;
+        return Ok(None);
     };
     let [first, list, last] = inserted_quote.content().children() else {
-        return None;
+        return Ok(None);
     };
     if inserted_quote.ty().name() != "blockquote"
         || !is_nonempty_plain_paragraph(first)
@@ -184,11 +184,15 @@ pub(super) fn edit_from_quote(
             item.ty().name() == "listItem" && is_nonempty_plain_paragraph(paragraph)
         })
     {
-        return None;
+        return Ok(None);
     }
 
-    let from = current.doc.resolve(step.from).ok()?;
-    let to = current.doc.resolve(step.gap_from).ok()?;
+    let (Ok(from), Ok(to)) = (
+        current.doc.resolve(step.from),
+        current.doc.resolve(step.gap_from),
+    ) else {
+        return Ok(None);
+    };
     if from.depth != 2
         || to.depth != 1
         || !is_paragraph(from.parent())
@@ -199,37 +203,40 @@ pub(super) fn edit_from_quote(
         || step.gap_to != to.end(1)
         || step.to != to.after(1)
     {
-        return None;
+        return Ok(None);
     }
-    let blocks = current.blocks.get(from.index(0)..=to.index(0))?;
-    let [left, right] = blocks else {
-        return None;
+    let Some(blocks @ [left, right]) = current.blocks.get(from.index(0)..=to.index(0)) else {
+        return Ok(None);
     };
     if blocks
         .iter()
         .any(|block| block.has_source_action() || block.frontmatter.is_some())
         || left.node.ty().name() != "blockquote"
         || !is_replaceable_source_block(left, &current.source)
-        || !has_only_paragraph_source(&current.source, blocks)
     {
-        return None;
+        return Ok(None);
+    }
+    if !has_only_paragraph_source(&current.source, blocks) {
+        return Err(REFUSED.into());
     }
     let starts = left.text_map.source_positions(from.pos - from.before(1));
     let [start] = starts.as_slice() else {
-        return None;
+        return Err(REFUSED.into());
     };
     let mut ends = source_edges(right, to.parent_offset);
     ends.sort_unstable();
     // Use the existing quote writer for subsequent lines. The authored
     // first-line prefix is already immediately before the splice.
     let quoted = MarkdownFormat::default().serialize_fragment(&step.slice.content);
-    let inserted = quoted.strip_prefix("> ")?;
+    let inserted = quoted.strip_prefix("> ").ok_or(REFUSED)?;
     verify_source_splice(
         current,
         next,
         ends.into_iter().map(|end| *start..end),
         inserted,
     )
+    .map(Some)
+    .ok_or_else(|| REFUSED.into())
 }
 
 fn verify_source_splice(

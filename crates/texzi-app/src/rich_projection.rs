@@ -5,7 +5,7 @@ use nsh_base::rich_editor::{
     formats::{DocFormat, MarkdownFormat},
     model::{Fragment, Node, Schema},
     state::{GapCursor, Selection, Transaction},
-    transform::ReplaceStep,
+    transform::{ReplaceAroundStep, ReplaceStep},
 };
 use serde_json::json;
 use std::{cell::OnceCell, ops::Range};
@@ -561,11 +561,9 @@ impl Projection {
             return Ok(edits);
         }
         if let [step] = steps.as_slice()
-            && let Some(step) = step
-                .as_any()
-                .downcast_ref::<nsh_base::rich_editor::transform::ReplaceAroundStep>()
+            && let Some(step) = step.as_any().downcast_ref::<ReplaceAroundStep>()
             && let Some((edit, verified)) =
-                paragraph_paste::edit_from_quote(self, next, applied, step)
+                paragraph_paste::edit_from_quote(self, next, applied, step)?
         {
             *projection = Some(verified);
             return Ok(vec![edit]);

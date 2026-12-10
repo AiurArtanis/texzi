@@ -609,6 +609,28 @@ fn cross_paragraph_list_paste_retains_the_quote_endpoint_route() {
 }
 
 #[test]
+fn cross_paragraph_list_paste_keeps_a_quote_when_the_retained_delimiter_cannot_join() {
+    let through = "> Middle\n\nY ";
+    let source = format!("{through}__z__\n\nTail &amp;");
+    let case = json!({
+        "id": "95-F-quote-endpoint-delimiter",
+        "source": source,
+        "caretByte": "> Mi".len(),
+        "endByte": through.len(),
+        "final": source,
+        "steps": [{
+            "matrixPaste": {"text": "QA95F-PLAIN-ONLY", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
+            "preserveEditorState": true,
+            "statusContains": "跨段粘贴暂不能保留原文写法",
+            "save": true,
+        }],
+    });
+    for eol in ["\n", "\r\n"] {
+        run_case(&case, eol);
+    }
+}
+
+#[test]
 fn cross_paragraph_list_paste_keeps_source_when_the_rich_tree_is_unchanged() {
     let source = "__b__ A\n\n* Middle\n\nB __z__";
     let case = json!({
