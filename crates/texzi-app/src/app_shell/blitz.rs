@@ -48,6 +48,9 @@ const FOCUS_SETTLE_INTERVAL: Duration = Duration::from_millis(24);
 const FOCUS_SETTLE_STEPS: u8 = 8;
 const TARGET_CHANGED: &str = "原输入焦点已变更，未自动插入；草稿已完整保留，可手动复制。";
 const TARGET_UNAVAILABLE: &str = "无法确认原光标可安全回写；草稿已完整保留，可手动复制。";
+#[cfg(windows)]
+const WRITEBACK_UNCONFIRMED: &str =
+    "回写结果未确认。请检查原输入框，可手动复制草稿。若要另起草稿，请从内部入口清空。";
 const COMPOSING: &str = "输入法组字中，提交后可按 Ctrl+Enter 回写。";
 const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，可在设置中更改。";
 
@@ -104,6 +107,8 @@ pub(super) struct Blitz {
     gate: Rc<ModeGate>,
     invocation: Signal<Option<Invocation>>,
     warning: Signal<Option<&'static str>>,
+    #[cfg(windows)]
+    writeback_unconfirmed: Signal<bool>,
     feedback: Signal<Option<&'static str>>,
     show_safety: Signal<bool>,
     sending: Signal<bool>,
@@ -130,6 +135,8 @@ impl Blitz {
             gate,
             invocation: signal_with(None, SignalEquals::Never),
             warning: signal(None),
+            #[cfg(windows)]
+            writeback_unconfirmed: signal(false),
             feedback: signal(None),
             show_safety: signal(false),
             sending: signal(false),
@@ -352,6 +359,14 @@ impl Blitz {
             .is_ok_and(|snapshot| snapshot.rope.len_bytes() != 0)
     }
 
+    fn has_clearable_draft(&self) -> bool {
+        #[cfg(windows)]
+        if self.writeback_unconfirmed.get() {
+            return true;
+        }
+        self.has_draft()
+    }
+
     pub(super) fn blocks_restart(&self) -> bool {
         self.source.track();
         self.invocation.with(Option::is_some)
@@ -396,8 +411,12 @@ impl Blitz {
             self.gate.to_rich();
             self.editor_generation.update(|generation| *generation += 1);
         }
-        if let Err(error) = result {
-            self.gate.status.set(error);
+        match result {
+            Ok(()) => {
+                #[cfg(windows)]
+                self.writeback_unconfirmed.set(false);
+            }
+            Err(error) => self.gate.status.set(error),
         }
     }
 
@@ -426,12 +445,20 @@ impl Blitz {
             .with(|mode| mode.as_ref().is_some_and(Invocation::external))
     }
 
+    fn draft_warning(&self) -> Option<&'static str> {
+        #[cfg(windows)]
+        if self.writeback_unconfirmed.get() {
+            return Some(WRITEBACK_UNCONFIRMED);
+        }
+        self.warning.get()
+    }
+
     fn can_send(&self) -> bool {
         #[cfg(windows)]
         {
             self.invocation
                 .with(|mode| mode.as_ref().is_some_and(Invocation::can_write_back))
-                && self.warning.get().is_none()
+                && self.draft_warning().is_none()
                 && !self.sending.get()
                 && !self.gate.busy()
                 && self.has_draft()
@@ -519,9 +546,8 @@ impl Blitz {
         match result {
             Ok(()) => self.close_draft(),
             Err(windows::InsertError::NotDelivered) => self.warning.set(Some(TARGET_CHANGED)),
-            Err(windows::InsertError::Unconfirmed) => self.warning.set(Some(
-                "无法确认目标是否接收了全部草稿。请先检查目标，草稿已保留。",
-            )),
+            // Reopening can change the target but does not replace the retained draft.
+            Err(windows::InsertError::Unconfirmed) => self.writeback_unconfirmed.set(true),
         }
     }
 
@@ -675,7 +701,7 @@ impl Blitz {
                     .flex_shrink_0(),
             ))
             .child(dynamic(move || {
-                let warning = blocked.warning.get().or_else(|| {
+                let warning = blocked.draft_warning().or_else(|| {
                     (blocked.external() && blocked.gate.busy()).then_some(COMPOSING)
                 });
                 warning.map(|message| {
@@ -765,7 +791,7 @@ impl Blitz {
                     .child(when(move || !external.external(), move || {
                         let clear = clear.clone();
                         let enabled = clear.clone();
-                        action_button("texzi.blitz.clear", "清空", move || !enabled.has_draft() || enabled.gate.busy(), false, move || clear.clear())
+                        action_button("texzi.blitz.clear", "清空", move || !enabled.has_clearable_draft() || enabled.gate.busy(), false, move || clear.clear())
                     }))
                     .child(action_button(
                         "texzi.blitz.copy",
@@ -1440,7 +1466,7 @@ mod tests {
             fn draft_and_warning(&mut self) -> (String, Option<&'static str>) {
                 let blitz = self.blitz.clone();
                 inspect(&mut self.core, move || {
-                    (blitz.draft().unwrap(), blitz.warning.get_untracked())
+                    (blitz.draft().unwrap(), blitz.draft_warning())
                 })
             }
 
@@ -1587,7 +1613,7 @@ mod tests {
 
                 let blitz = mounted.blitz.clone();
                 let (draft, warning) = inspect(&mut mounted.core, move || {
-                    (blitz.draft().unwrap(), blitz.warning.get_untracked())
+                    (blitz.draft().unwrap(), blitz.draft_warning())
                 });
                 assert_eq!(draft, DRAFT);
                 assert_eq!(warning, Some(TARGET_CHANGED));
@@ -1614,7 +1640,7 @@ mod tests {
 
                 let blitz = mounted.blitz.clone();
                 let (draft, warning) = inspect(&mut mounted.core, move || {
-                    (blitz.draft().unwrap(), blitz.warning.get_untracked())
+                    (blitz.draft().unwrap(), blitz.draft_warning())
                 });
                 assert_eq!(draft, DRAFT);
                 assert!(warning.is_some());
