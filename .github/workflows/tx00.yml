@@ -62,6 +62,7 @@ jobs:
           HTML_CASE = '95F-cross-list-forward'
           HTML_SOURCE = '# QA95-F 标题 ##\n\n首段 __保留__，截首\n\n截尾，第二段余文。\n\n* 邻项 &amp; 与 \\* 保留\n* [邻引用][keep]\n\n[keep]: ./邻档.md "定义"'.encode()
           HTML_SELECTION = (40, 54)
+          HTML_SELECTED_TEXT = ("截首\n截尾", "截首\n\n截尾")
           HTML_FRAGMENT = '<p>接入</p><ul><li>插项甲</li><li>插项乙</li></ul><p>收束</p>'
           HTML_EXPECTED = '# QA95-F 标题 ##\n\n首段 __保留__，接入\n\n- 插项甲\n- 插项乙\n\n收束，第二段余文。\n\n* 邻项 &amp; 与 \\* 保留\n* [邻引用][keep]\n\n[keep]: ./邻档.md "定义"'.encode()
           HTML_FALLBACK = "QA95F-PLAIN-FALLBACK-ONLY"
@@ -774,18 +775,17 @@ jobs:
                       "equalsVisibleText": text == REVERSE_TEXT.replace("\n\n", "\n")}
 
 
-          def diagnose_texzi_copy(owned, agent):
+          def qualify_html_selection_copy(owned, agent):
               sentinel = "QA95F copy-check sentinel"
+              owned.observe("selection-copy-sentinel-before")
               agent.set_text(sentinel)
-              owned.press("ctrl+c", "diagnose-reverse-copy")
-              text = agent.clipboard_text()
-              if text == sentinel:
-                  try:
-                      text = wait_until(lambda: (value if (value := agent.clipboard_text()) != sentinel else None),
-                                        "copy did not replace the sentinel", 2)
-                  except Halt:
-                      pass
-              return copy_diagnostic(text)
+              require(agent.copy_matches(sentinel), "selection copy sentinel not verified")
+              owned.press("ctrl+c", "selection-copy-once")
+              text = wait_until(lambda: (value if (value := agent.clipboard_text()) != sentinel else None),
+                                "selection copy did not replace the sentinel with text", 2)
+              owned.observe("selection-copy-readback")
+              require(text in HTML_SELECTED_TEXT, "copied text differs from the four selected glyphs and block break")
+              owned.receipt["selectionCopySha256"] = digest(text.encode("utf-8"))
 
 
           def quiet_tree_evidence(tree):
@@ -1017,7 +1017,8 @@ jobs:
               rich = any(n.get("name") == "富文本模式" and "selected" in (n.get("states") or []) for n in tree)
               editors = [n for n in tree if n.get("role") == "textfield" and "focused" in (n.get("states") or [])]
               position = editor_status(tree)
-              expected = (5, 3, 6)
+              # Rich cursor feedback counts one rendered separator between the two blocks.
+              expected = (5, 3, 5)
               owned.receipt.setdefault("sourceAnchor", {})[label] = {
                   "expected": expected, "observed": position, "recoveryOffsets": HTML_SELECTION,
                   "richSelected": rich, "focusedEditCount": len(editors),
@@ -1162,6 +1163,8 @@ jobs:
                   result["spawnPid"] = process.pid
                   owned = Owned(desk, agent, process, exe.name, lambda title: document.name in title, result)
                   result["phase"] = "caret-or-selection"
+                  qualify_html_selection(owned, out, "before-copy")
+                  qualify_html_selection_copy(owned, agent)
                   qualify_html_selection(owned, out, "before-seed")
                   require(document.read_bytes() == HTML_SOURCE, "Texzi changed source before paste")
                   owned.frame(out, "qualified-before")
@@ -1215,7 +1218,8 @@ jobs:
               assert safe_member("agent/bin/agent-desktop.exe")
               assert not any(safe_member(p) for p in ("../x", "/x", "C:\\Windows", "agent/../escape"))
               start, end = HTML_SELECTION
-              assert HTML_SOURCE[start:end].decode() == "截首\n\n截尾"
+              assert HTML_SOURCE[start:end].decode() == HTML_SELECTED_TEXT[1]
+              assert len(HTML_SELECTED_TEXT[0]) == 5
               assert len(HTML_SOURCE) == 155 and digest(HTML_SOURCE) == "5dea034825bff29503597812016cc691d3aa245152c6e5d419cbafa9b7d3eac1"
               assert len(HTML_EXPECTED) == 180 and digest(HTML_EXPECTED) == "d849ebf6be3433b25e8ed2f1cb1fb86406afb30ca767067b9a76d108cb1e8691"
               assert HTML_EXPECTED.startswith(HTML_SOURCE[:start]) and HTML_EXPECTED.endswith(HTML_SOURCE[end:])
