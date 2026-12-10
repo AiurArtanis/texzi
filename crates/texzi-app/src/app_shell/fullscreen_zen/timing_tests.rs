@@ -1555,6 +1555,101 @@ fn zen_nonsearch_restores_the_explorer_drawer_after_crossing_the_breakpoint() {
 }
 
 #[test]
+fn zen_nonsearch_outline_stays_hidden_for_escape_and_clears_on_group_change() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.set_client(420.0, WindowMode::Normal);
+    workbench.pump();
+    let (doc, _) = focus_drawer_test_editor(&mut workbench);
+    workbench.command(crate::native_menu::OUTLINE_COMMAND);
+    assert!(outline_drawer_frame(&mut workbench, doc.clone()).0);
+    workbench.f11();
+    workbench.frames(28);
+    assert!(
+        outline_drawer_frame(&mut workbench, doc.clone())
+            .1
+            .is_empty()
+    );
+
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.handle_escape());
+    workbench.pump();
+    workbench.frames(28);
+    assert!(!workbench.sample().zen);
+    assert!(outline_drawer_frame(&mut workbench, doc.clone()).0);
+
+    workbench.f11();
+    workbench.frames(28);
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.focus_group(1));
+    workbench.pump();
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || {
+        assert!(!shell.second_active.get());
+        shell.focus_group(2);
+    });
+    workbench.pump();
+    workbench.f11();
+    workbench.frames(28);
+    assert!(!workbench.sample().zen);
+    assert!(!outline_drawer_frame(&mut workbench, doc).0);
+}
+
+#[test]
+fn zen_nonsearch_explorer_keeps_normal_resize_and_explicit_search_behavior() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.set_client(560.0, WindowMode::Normal);
+    workbench.pump();
+    let (doc, _) = focus_drawer_test_editor(&mut workbench);
+    workbench.command("texzi.sidebar.toggle");
+    assert!(explorer_drawer_frame(&mut workbench, doc.clone()).1);
+
+    workbench.set_client(1100.0, WindowMode::Normal);
+    workbench.pump();
+    assert!(!explorer_drawer_frame(&mut workbench, doc.clone()).1);
+    workbench.set_client(560.0, WindowMode::Normal);
+    workbench.pump();
+    let initially_closed = explorer_drawer_frame(&mut workbench, doc.clone());
+    assert_eq!(initially_closed, (560.0, false, None));
+
+    workbench.handoff_widths = Some((1100.0, 560.0));
+    workbench.f11();
+    workbench.frames(28);
+    assert!(workbench.sample().zen);
+    workbench.command(FOLDER_SEARCH);
+    let shell = workbench.shell.clone();
+    let input = inspect(&mut workbench.core, move || {
+        assert!(shell.folder_search_visible());
+        shell.folder_search_input.node().unwrap()
+    });
+    assert!(workbench.core.measure(input).is_some());
+
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.handle_escape());
+    workbench.pump();
+    workbench.frames(28);
+    assert!(workbench.sample().zen);
+    assert_eq!(
+        explorer_drawer_frame(&mut workbench, doc.clone()),
+        (1100.0, false, None)
+    );
+
+    workbench.f11();
+    workbench.frames(28);
+    assert!(!workbench.sample().zen);
+    assert_eq!(explorer_drawer_frame(&mut workbench, doc), initially_closed);
+}
+
+#[test]
 fn short_bookshelf_activity_rail_stays_at_title_edge_on_zen_start() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

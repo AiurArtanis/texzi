@@ -1377,7 +1377,7 @@ impl Shell {
                     || ((escape.navigation_drawer_open()
                         || escape
                             .current()
-                            .is_some_and(|doc| outline_panel::drawer_open(&doc)))
+                            .is_some_and(|doc| outline_panel::visible_drawer(&escape, &doc)))
                         && escape.panel.get().is_empty())
             })
         };
@@ -3143,7 +3143,7 @@ impl Shell {
                     && doc.gate.rich_mode.get()
                     && (self.zen.get()
                         || self.navigation_drawer_open()
-                        || outline_panel::drawer_open(&doc))
+                        || outline_panel::visible_drawer(self, &doc))
             })
         {
             self.handle_escape();
@@ -6042,6 +6042,7 @@ fn restore_sidebar_after_resize(shell: Rc<Shell>) {
         spawn(async move {
             let _ = next_frame().await;
             if shell.modal.get()
+                || shell.keep_normal_navigation_drawer()
                 || shell.goto_line.focus_epoch() != epoch
                 || shell.panel.get_untracked() != panel
                 || shell.current().as_ref().map(Rc::as_ptr) != source.as_ref().map(Rc::as_ptr)
@@ -6059,7 +6060,10 @@ fn restore_sidebar_after_resize(shell: Rc<Shell>) {
             {
                 return;
             }
-            if shell.goto_line.focus_epoch() != epoch || shell.panel.get_untracked() != panel {
+            if shell.keep_normal_navigation_drawer()
+                || shell.goto_line.focus_epoch() != epoch
+                || shell.panel.get_untracked() != panel
+            {
                 return;
             }
             if panel == "folder" && shell.folder_search_input.node().is_some() {
@@ -6144,16 +6148,18 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         let width = layout.content_width();
         let compact = layout.compact_menu();
         let drawer = window_metrics::sidebar_is_drawer(width);
-        let old_drawer = was_drawer.replace(drawer);
-        if old_drawer != drawer {
-            let had_focus = layout.sidebar_focus.get_untracked();
-            if old_drawer {
-                layout.compact_drawer.set(false);
-            } else if had_focus && layout.sidebar.get_untracked() {
-                layout.compact_drawer.set(true);
-            }
-            if had_focus {
-                restore_sidebar_after_resize(layout.clone());
+        if !layout.keep_normal_navigation_drawer() {
+            let old_drawer = was_drawer.replace(drawer);
+            if old_drawer != drawer {
+                let had_focus = layout.sidebar_focus.get_untracked();
+                if old_drawer {
+                    layout.compact_drawer.set(false);
+                } else if had_focus && layout.sidebar.get_untracked() {
+                    layout.compact_drawer.set(true);
+                }
+                if had_focus {
+                    restore_sidebar_after_resize(layout.clone());
+                }
             }
         }
         if (compact_menus.replace(compact) != compact || layout.zen.get())

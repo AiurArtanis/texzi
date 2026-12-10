@@ -196,6 +196,10 @@ fn configured(shell: &Shell, doc: &Document) -> Option<(Side, Kind)> {
     if shell.zen.get() {
         return None;
     }
+    configured_accessory(shell, doc)
+}
+
+fn configured_accessory(shell: &Shell, doc: &Document) -> Option<(Side, Kind)> {
     let side = match shell.preference(settings::MINIMAP).as_str() {
         Some("left") => Side::Left,
         Some("right") => Side::Right,
@@ -217,7 +221,7 @@ pub(super) fn dismiss_drawer(shell: &Shell) -> bool {
     let Some(doc) = shell.current() else {
         return false;
     };
-    if !doc.auxiliary.drawer.get_untracked() {
+    if !visible_drawer(shell, &doc) {
         return false;
     }
     doc.auxiliary.drawer.set(false);
@@ -225,6 +229,12 @@ pub(super) fn dismiss_drawer(shell: &Shell) -> bool {
     true
 }
 
+pub(super) fn visible_drawer(shell: &Shell, doc: &Document) -> bool {
+    configured(shell, doc)
+        .is_some_and(|(_, kind)| doc.auxiliary.narrow(kind) && doc.auxiliary.drawer.get())
+}
+
+#[cfg(test)]
 pub(super) fn drawer_open(doc: &Document) -> bool {
     doc.auxiliary.drawer.get()
 }
@@ -322,13 +332,15 @@ pub(super) fn layout(
     let side = computed(move || config.get().map(|(side, _)| side));
     let narrow = computed(move || config.get().is_some_and(|(_, kind)| pane.narrow(kind)));
     let is_open = computed(move || config.get().is_some_and(|(_, kind)| pane.open(kind)));
-    let active_shell = scope.shell.clone();
+    let drawer_scope = scope.clone();
     effect(move || {
-        let usable = config.get().is_some() && narrow.get();
+        let shell = &drawer_scope.shell;
+        let usable = configured_accessory(shell, &drawer_scope.doc)
+            .is_some_and(|(_, kind)| shell.zen_layout_is_transient() || pane.narrow(kind));
         if !usable
-            || active_shell.second_active.get() != second
-            || active_shell.modal.get()
-            || active_shell.settings_active()
+            || shell.second_active.get() != second
+            || shell.modal.get()
+            || shell.settings_active()
         {
             pane.drawer.set(false);
         }
