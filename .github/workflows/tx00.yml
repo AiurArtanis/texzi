@@ -1,19 +1,5 @@
-name: TX-00 95-F disposable native clipboard
-on:
-  workflow_dispatch:
-    inputs:
-      include_quiet:
-        description: Run the selected Quiet 0.2.3 paste cases
-        type: boolean
-        default: true
-      include_folded:
-        description: Run the calibrated Quiet folded paste
-        type: boolean
-        default: true
-      include_reverse:
-        description: Attempt one qualified Quiet reverse selection
-        type: boolean
-        default: false
+name: TX-00 95-F disposable HTML clipboard
+on: workflow_dispatch
 permissions:
   contents: read
   actions: read
@@ -23,12 +9,10 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 14
     steps:
-      - name: Probe the interactive session and replay fixed native paste arms
+      - name: Probe the interactive session and replay one Texzi HTML paste
         shell: pwsh
         env:
-          QA_INCLUDE_QUIET: ${{ inputs.include_quiet }}
-          QA_INCLUDE_FOLDED: ${{ inputs.include_folded }}
-          QA_INCLUDE_REVERSE: ${{ inputs.include_reverse }}
+          QA_ARTIFACT_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $script = Join-Path $env:RUNNER_TEMP 'texzi-95f-hosted.py'
@@ -75,6 +59,12 @@ jobs:
               '选外 [ref][id]、&amp;、\\* 保留。\n\n[id]: ./本地文件.md "标题"'
           ).encode("utf-8")
           PAYLOAD = "- 前项\n- 第二项\n- 尾项"
+          HTML_CASE = '95F-cross-list-forward'
+          HTML_SOURCE = '# QA95-F 标题 ##\n\n首段 __保留__，截首\n\n截尾，第二段余文。\n\n* 邻项 &amp; 与 \\* 保留\n* [邻引用][keep]\n\n[keep]: ./邻档.md "定义"'.encode()
+          HTML_SELECTION = (40, 54)
+          HTML_FRAGMENT = '<p>接入</p><ul><li>插项甲</li><li>插项乙</li></ul><p>收束</p>'
+          HTML_EXPECTED = '# QA95-F 标题 ##\n\n首段 __保留__，接入\n\n- 插项甲\n- 插项乙\n\n收束，第二段余文。\n\n* 邻项 &amp; 与 \\* 保留\n* [邻引用][keep]\n\n[keep]: ./邻档.md "定义"'.encode()
+          HTML_FALLBACK = "QA95F-PLAIN-FALLBACK-ONLY"
           PREFIX = "QA95F|"
           END = 36
           START = 19
@@ -115,9 +105,57 @@ jobs:
           }
 
           PROBE = r"""
-          param([string]$Output)
+          param([string]$Output, [string]$HtmlPath, [string]$PlainPath, [long]$TargetHwnd, [uint32]$TargetPid)
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.Windows.Forms
+          if ($HtmlPath) {
+              if ($env:GITHUB_ACTIONS -cne 'true' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+                  $env:GITHUB_REF -cne 'refs/heads/codex/v060-95f-hosted-qa' -or
+                  $env:GITHUB_REPOSITORY -ne 'AiurArtanis/texzi' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
+                  $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64' -or
+                  (Get-Process -Id $PID).SessionId -ne (Get-Process -Id $TargetPid).SessionId) {
+                  throw 'HTML seed is restricted to the owned hosted session'
+              }
+              Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class SeedClipboardScope {
+              [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+              [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+              [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+          }
+          "@
+              function Assert-OwnedForeground {
+                  $active = [SeedClipboardScope]::GetForegroundWindow()
+                  [uint32]$owner = 0
+                  if ($active.ToInt64() -ne $TargetHwnd -or
+                      [SeedClipboardScope]::GetWindowThreadProcessId($active, [ref]$owner) -eq 0 -or
+                      $owner -ne $TargetPid) {
+                      throw 'Owned HTML target is no longer foreground'
+                  }
+              }
+              $htmlText = [IO.File]::ReadAllText($HtmlPath, [Text.UTF8Encoding]::new($false, $true))
+              $plainText = [IO.File]::ReadAllText($PlainPath, [Text.UTF8Encoding]::new($false, $true))
+              $htmlFormat = [Windows.Forms.DataFormats]::Html
+              $plainFormat = [Windows.Forms.DataFormats]::UnicodeText
+              $seed = [Windows.Forms.DataObject]::new()
+              $seed.SetData($htmlFormat, $false, $htmlText)
+              $seed.SetData($plainFormat, $false, $plainText)
+              Assert-OwnedForeground
+              [Windows.Forms.Clipboard]::SetDataObject($seed, $true)
+              $sequence = [SeedClipboardScope]::GetClipboardSequenceNumber()
+              $actual = [Windows.Forms.Clipboard]::GetDataObject()
+              if ($sequence -eq 0 -or $null -eq $actual -or
+                  -not $actual.GetDataPresent($htmlFormat, $false) -or -not $actual.GetDataPresent($plainFormat, $false) -or
+                  -not [string]::Equals($htmlText, $actual.GetData($htmlFormat, $false), [StringComparison]::Ordinal) -or
+                  -not [string]::Equals($plainText, $actual.GetData($plainFormat, $false), [StringComparison]::Ordinal) -or
+                  $sequence -ne [SeedClipboardScope]::GetClipboardSequenceNumber()) {
+                  throw 'HTML and Unicode text readback did not match one clipboard sequence'
+              }
+              Assert-OwnedForeground
+              [Console]::WriteLine($sequence)
+              return
+          }
           $form = [Windows.Forms.Form]::new()
           $form.Text = 'QA95F clipboard probe'
           $form.Width = 580
@@ -161,6 +199,19 @@ jobs:
               first = first if mode == "folded" else "\\" + first
               body = (first + "\n\n\\" + second + "\n\n\\" + third).encode()
               return SOURCE[:END if mode == "folded" else START] + body + SOURCE[END:]
+
+
+          def cf_html(fragment):
+              before = b"<html><body><!--StartFragment-->"
+              after = b"<!--EndFragment--></body></html>"
+              content = fragment.encode("utf-8")
+              template = ("Version:1.0\r\nStartHTML:{:010}\r\nEndHTML:{:010}\r\n"
+                          "StartFragment:{:010}\r\nEndFragment:{:010}\r\n")
+              start_html = len(template.format(0, 0, 0, 0))
+              start_fragment = start_html + len(before)
+              end_fragment = start_fragment + len(content)
+              end_html = end_fragment + len(after)
+              return template.format(start_html, end_html, start_fragment, end_fragment).encode("ascii") + before + content + after
 
 
           def report_file(path, value):
@@ -329,6 +380,7 @@ jobs:
                   self.thread = windows_call(kernel, "GetCurrentThreadId", W.DWORD)
                   self.session = windows_call(kernel, "ProcessIdToSessionId", W.BOOL, W.DWORD, C.POINTER(W.DWORD))
                   self.foreground = windows_call(user, "GetForegroundWindow", W.HWND)
+                  self.clipboard_sequence = windows_call(user, "GetClipboardSequenceNumber", W.DWORD)
                   self.window_pid = windows_call(user, "GetWindowThreadProcessId", W.DWORD, W.HWND,
                                                  C.POINTER(W.DWORD))
                   self.visible = windows_call(user, "IsWindowVisible", W.BOOL, W.HWND)
@@ -542,8 +594,11 @@ jobs:
                   self.observe(label + "-readback")
                   return list(nodes(value["data"]["tree"]))
 
-              def press(self, key, phase):
+              def press(self, key, phase, clipboard_sequence=None):
                   self.observe(phase + "-before")
+                  if clipboard_sequence is not None:
+                      require(self.desk.clipboard_sequence() == clipboard_sequence,
+                              "verified clipboard sequence changed before native paste")
                   response = self.agent.call("press", key, "--window-id", self.ident, "--headed", required=False)
                   outcome = response.get("data") if response.get("ok") else response.get("error")
                   disposition = (outcome or {}).get("disposition", {})
@@ -681,7 +736,7 @@ jobs:
               result.update(status="pass", phase="probe-complete")
 
 
-          def prepare_texzi_profile(env, document, mode):
+          def prepare_texzi_profile(env, document, selection):
               prefs = Path(env["LOCALAPPDATA"]) / "texzi"
               (prefs / "recovery").mkdir(parents=True)
               report_file(prefs / "settings.json", {"version": 1, "user": {
@@ -690,7 +745,7 @@ jobs:
               raw = str(document).encode("utf-16-le")
               path = [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
               view = {"rich": True, "wrap": False, "tabs": None, "scroll": [0.0, 0.0],
-                      "selection": [[[END, END if mode == "folded" else START]], 0]}
+                      "selection": [[list(selection)], 0]}
               report_file(prefs / "recovery" / "95711.json", {
                   "version": 1, "folder": None, "sidebar": False, "sidebar_width": 228,
                   "placement": None, "active": 21, "split": None,
@@ -957,33 +1012,49 @@ jobs:
                       "Quiet selection copy differs from the five target glyphs and block break")
 
 
-          def position_editor(owned, agent, app, mode, output):
-              if app == "texzi":
-                  tree = owned.tree("before-input")
-                  rich = any(n.get("name") == "富文本模式" and "selected" in (n.get("states") or [])
-                             for n in tree)
-                  editor = any(n.get("role") == "textfield" and "focused" in (n.get("states") or [])
-                               for n in tree)
-                  offset = END if mode == "folded" else START
-                  before = SOURCE[:offset].decode()
-                  line, column = before.count("\n") + 1, len(before.rsplit("\n", 1)[-1]) + 1
-                  count = REVERSE_VISIBLE_COUNT if mode == "reverse" else 0
-                  position = editor_status(tree)
-                  matched = position == (line, column, count)
-                  owned.receipt["sourceAnchor"] = {
-                      "expected": {"line": line, "column": column, "selectedCharacters": count},
-                      "observed": dict(zip(("line", "column", "selectedCharacters"), position)) if position else None,
-                      "recoveryOffsets": [END, offset], "statusMatched": matched,
-                      "richSelected": rich, "editorFocused": editor,
-                  }
-                  if not (rich and editor and matched):
-                      owned.frame(output, "texzi-unqualified-selection")
-                      if not matched and mode == "reverse" and rich and editor and position and position[2] > 0:
-                          owned.receipt["selectionCopyDiagnostic"] = diagnose_texzi_copy(owned, agent)
-                  require(rich and editor and matched, "Texzi editor mode, focus, or exact selection count not proven")
-                  return
+          def qualify_html_selection(owned, output, label):
+              tree = owned.tree(label)
+              rich = any(n.get("name") == "富文本模式" and "selected" in (n.get("states") or []) for n in tree)
+              editors = [n for n in tree if n.get("role") == "textfield" and "focused" in (n.get("states") or [])]
+              position = editor_status(tree)
+              expected = (5, 3, 6)
+              owned.receipt.setdefault("sourceAnchor", {})[label] = {
+                  "expected": expected, "observed": position, "recoveryOffsets": HTML_SELECTION,
+                  "richSelected": rich, "focusedEditCount": len(editors),
+              }
+              if not (rich and len(editors) == 1 and position == expected):
+                  owned.frame(output, label + "-unqualified")
+              require(rich and len(editors) == 1 and position == expected,
+                      "Texzi rich editor focus or exact cross-paragraph selection not proven")
 
-              quiet_position(owned, agent, output, mode)
+
+          def seed_html_clipboard(owned, private, root, env, result):
+              html_path, plain_path = private / "cf-html.txt", private / "plain-fallback.txt"
+              html_path.write_bytes(cf_html(HTML_FRAGMENT))
+              plain_path.write_bytes(HTML_FALLBACK.encode())
+              executable = shutil.which("pwsh")
+              require(bool(executable), "PowerShell 7 unavailable")
+              owned.observe("html-seed-before")
+              owned.agent.clipboard_touched = True
+              seeded = subprocess.run(
+                  [executable, "-NoProfile", "-NonInteractive", "-Sta", "-File", str(root / "probe" / "probe.ps1"),
+                   "-HtmlPath", str(html_path), "-PlainPath", str(plain_path),
+                   "-TargetHwnd", str(owned.hwnd), "-TargetPid", str(owned.process.pid)],
+                  cwd=private, env=env, capture_output=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW,
+              )
+              value = seeded.stdout.strip()
+              require(seeded.returncode == 0 and re.fullmatch(rb"[0-9]{1,10}", value),
+                      "WinForms refused or could not verify the HTML and Unicode text payload")
+              sequence = int(value)
+              owned.observe("html-seed-readback")
+              require(0 < sequence <= 0xFFFFFFFF and owned.desk.clipboard_sequence() == sequence,
+                      "verified clipboard sequence is no longer current")
+              result["clipboard"] = {
+                  "sequence": sequence, "verifiedFormats": ["HTML Format", "UnicodeText"],
+                  "cfHtmlUtf8": file_id(html_path), "htmlFragmentSha256": digest(HTML_FRAGMENT.encode()),
+                  "plainFallbackUtf8": file_id(plain_path),
+              }
+              return sequence
 
 
           def save_stage(owned, document, guard, out, name, condition):
@@ -1069,77 +1140,50 @@ jobs:
                       "oldBytes": len(before), "newBytes": len(after)}
 
 
-          def run_arm(app, mode, exe, root, evidence, base_env, desk, agent, result):
-              label = app + "-" + mode
-              private = root / label
-              out = evidence / label
+          def run_html_arm(exe, root, evidence, base_env, desk, agent, result):
+              private, out = root / "texzi-html", evidence / "texzi-html"
               out.mkdir()
               env = owned_env(base_env, private)
               fixture = private / "library"
               fixture.mkdir()
               document, guard = fixture / "qa95f-article.md", fixture / "guard.md"
-              document.write_bytes(SOURCE)
+              document.write_bytes(HTML_SOURCE)
               guard.write_bytes(GUARD)
-              (out / "before.md").write_bytes(SOURCE)
+              (out / "before.md").write_bytes(HTML_SOURCE)
               result["before"] = file_id(document)
               result["guardBefore"] = file_id(guard)
-              args = [] if app == "texzi" else [str(document)]
-              if app == "texzi":
-                  prepare_texzi_profile(env, document, mode)
-              else:
-                  env["QUIET_MD_HOME"] = str(fixture)
-                  env["QUIET_MD_LOG_DIR"] = str(private / "logs")
+              prepare_texzi_profile(env, document, HTML_SELECTION)
               process = owned = None
               try:
                   result["phase"] = "launch"
-                  process = subprocess.Popen([str(exe), *args], cwd=exe.parent, env=env,
+                  process = subprocess.Popen([str(exe)], cwd=exe.parent, env=env,
                                              creationflags=subprocess.CREATE_NO_WINDOW,
                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                   result["spawnPid"] = process.pid
-                  title = (lambda t: document.name in t) if app == "texzi" else (lambda t: t == "Quiet")
-                  owned = Owned(desk, agent, process, exe.name, title, result)
+                  owned = Owned(desk, agent, process, exe.name, lambda title: document.name in title, result)
                   result["phase"] = "caret-or-selection"
-                  position_editor(owned, agent, app, mode, out)
-                  require(document.read_bytes() == SOURCE, "the application changed source before paste")
+                  qualify_html_selection(owned, out, "before-seed")
+                  require(document.read_bytes() == HTML_SOURCE, "Texzi changed source before paste")
                   owned.frame(out, "qualified-before")
                   result["phase"] = "payload"
-                  agent.set_text(PAYLOAD)
-                  require(agent.copy_matches(PAYLOAD), "synthetic editor payload not on clipboard")
+                  sequence = seed_html_clipboard(owned, private, root, env, result)
+                  qualify_html_selection(owned, out, "after-seed")
                   result["phase"] = "paste"
-                  owned.press("ctrl+v", "paste-once")
+                  owned.press("ctrl+v", "paste-once", clipboard_sequence=sequence)
                   result["phase"] = "save-paste"
-                  if app == "texzi":
-                      after = save_stage(owned, document, guard, out, "after-paste",
-                                         lambda data: data == texzi_oracle(mode))
-                  else:
-                      after = save_stage(owned, document, guard, out, "after-paste",
-                                         lambda data: data != SOURCE)
-                      result["quietPasteEffect"] = quiet_paste_effect(after, mode)
-                  result["exactTexziPlainTextOracle"] = after == texzi_oracle(mode)
-                  left = SOURCE[:END if mode == "folded" else START]
-                  result["exteriorBytesExact"] = after.startswith(left) and after.endswith(SOURCE[END:])
-                  result["pasteByteChange"] = byte_change(SOURCE, after)
+                  after = save_stage(owned, document, guard, out, "after-paste", lambda data: data == HTML_EXPECTED)
+                  start, end = HTML_SELECTION
+                  result["exteriorBytesExact"] = after.startswith(HTML_SOURCE[:start]) and after.endswith(HTML_SOURCE[end:])
+                  result["plainFallbackAbsent"] = HTML_FALLBACK.encode() not in after
+                  require(result["exteriorBytesExact"] and result["plainFallbackAbsent"], "HTML paste changed exterior bytes")
+                  result["pasteByteChange"] = byte_change(HTML_SOURCE, after)
                   owned.frame(out, "saved-after-paste")
                   result["phase"] = "undo-once"
                   owned.press("ctrl+z", "undo-once")
-                  undone = save_stage(owned, document, guard, out, "after-undo", lambda data: data != after)
-                  result["undoExact"] = undone == SOURCE
-                  result["undoByteChangeFromOriginal"] = byte_change(SOURCE, undone)
+                  save_stage(owned, document, guard, out, "after-undo", lambda data: data == HTML_SOURCE)
                   result["phase"] = "redo-once"
-                  owned.press(REDO[app], "redo-once")
-                  redone = save_stage(owned, document, guard, out, "after-redo",
-                                      lambda data: data != undone if app == "quiet" else data == after)
-                  result["redoExact"] = redone == after
-                  result["redoByteChangeFromFirstSave"] = byte_change(after, redone)
-                  if app == "quiet":
-                      result["quietRedoEffect"] = quiet_paste_effect(redone, mode)
-                  result["phase"] = "byte-compare"
-                  if app == "quiet":
-                      require(quiet_paste_landed(after, mode), "Quiet paste position, occurrences or exterior content differ")
-                  require(result["undoExact"], "one Undo changed the document but did not restore original bytes")
-                  require(result["redoExact"], "one Redo did not reproduce the first saved paste bytes")
-                  if app == "texzi":
-                      require(result["exteriorBytesExact"], "paste changed bytes outside the qualified source range")
+                  owned.press("ctrl+y", "redo-once")
+                  save_stage(owned, document, guard, out, "after-redo", lambda data: data == HTML_EXPECTED)
               finally:
                   cleanup(process, owned, result)
                   result["guardAfter"] = file_id(guard)
@@ -1170,7 +1214,19 @@ jobs:
                   assert not origin_guard(valid | {key: ""}), key
               assert safe_member("agent/bin/agent-desktop.exe")
               assert not any(safe_member(p) for p in ("../x", "/x", "C:\\Windows", "agent/../escape"))
-              print("scope, pinned corpus, clipboard oracle, and archive gates passed")
+              start, end = HTML_SELECTION
+              assert HTML_SOURCE[start:end].decode() == "截首\n\n截尾"
+              assert len(HTML_SOURCE) == 155 and digest(HTML_SOURCE) == "5dea034825bff29503597812016cc691d3aa245152c6e5d419cbafa9b7d3eac1"
+              assert len(HTML_EXPECTED) == 180 and digest(HTML_EXPECTED) == "d849ebf6be3433b25e8ed2f1cb1fb86406afb30ca767067b9a76d108cb1e8691"
+              assert HTML_EXPECTED.startswith(HTML_SOURCE[:start]) and HTML_EXPECTED.endswith(HTML_SOURCE[end:])
+              assert (HTML_SOURCE[:start] + HTML_FALLBACK.encode() + HTML_SOURCE[end:]) != HTML_EXPECTED
+              packet = cf_html(HTML_FRAGMENT)
+              offsets = [int(line.rsplit(b":", 1)[1]) for line in packet.split(b"\r\n")[1:5]]
+              html_start, html_end, fragment_start, fragment_end = offsets
+              assert packet[html_start:].startswith(b"<html>") and html_end == len(packet)
+              assert packet[fragment_start:fragment_end].decode() == HTML_FRAGMENT
+              assert packet[fragment_start:fragment_end - 1] != HTML_FRAGMENT.encode()
+              print("scope, pinned corpus, CF_HTML byte offsets, clipboard oracles, and archive gates passed")
 
 
           def main():
@@ -1180,17 +1236,19 @@ jobs:
               require(not sys.argv[1:] and origin_guard(os.environ), "dispatch scope refused")
               require(os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"),
                       "expected Windows x64")
-              os.environ.pop("QA_ARTIFACT_TOKEN", None)
+              token = os.environ.pop("QA_ARTIFACT_TOKEN", None)
               base = Path(os.environ["RUNNER_TEMP"])
               root, evidence = base / "texzi-95f-private", base / "texzi-95f-evidence"
               root.mkdir()
               evidence.mkdir()
-              (evidence / "payload.txt").write_bytes(PAYLOAD.encode("utf-8"))
+              (evidence / "fragment.html").write_bytes(HTML_FRAGMENT.encode())
+              (evidence / "plain-fallback.txt").write_bytes(HTML_FALLBACK.encode())
+              arm = {"status": "blocked", "phase": "preflight"}
               receipt = {"schema": 1, "run": os.environ.get("GITHUB_RUN_ID"),
                          "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "workflowCommit": os.environ.get("GITHUB_SHA"),
-                         "source": digest(SOURCE), "clipboardFormat": "text/plain", "clipboardPayload": digest(PAYLOAD.encode()),
-                         "arms": {}, "priorResults": {"texzi-folded": PRIOR_FOLDED, "texzi-reverse": PRIOR_REVERSE},
-                         "probe": {"status": "blocked", "phase": "desktop-preflight"}}
+                         "case": HTML_CASE, "source": digest(HTML_SOURCE), "goldenAfterPaste": digest(HTML_EXPECTED),
+                         "clipboardFormat": "HTML Format", "clipboardPayload": digest(HTML_FRAGMENT.encode()),
+                         "arms": {"texzi-html": arm}, "probe": {"status": "blocked", "phase": "desktop-preflight"}}
               env = dict(os.environ)
               env["AGENT_DESKTOP_HOME"] = str(root / "agent-state")
               agent = None
@@ -1205,34 +1263,17 @@ jobs:
                   receipt["probe"]["reason"] = public_error(error)
 
               try:
-                  prior_cleanup_failed = False
-                  folded_requested = os.environ.get("QA_INCLUDE_FOLDED") == "true"
-                  reverse_requested = os.environ.get("QA_INCLUDE_REVERSE") == "true"
-                  modes = [mode for mode, requested in (("folded", folded_requested), ("reverse", reverse_requested))
-                           if requested]
-                  for app, enabled in [("quiet", os.environ.get("QA_INCLUDE_QUIET") == "true")]:
-                      prep_failure, exe = None, None
-                      if modes and enabled and not prior_cleanup_failed and receipt["probe"]["status"] == "pass":
-                          try:
-                                  exe = prepare_quiet(root, receipt)
-                          except (Halt, OSError, ValueError, KeyError, zipfile.BadZipFile,
-                                  subprocess.SubprocessError) as error:
-                              prep_failure = public_error(error)
-                      for mode in modes:
-                          result = receipt["arms"][app + "-" + mode] = {"status": "blocked", "phase": "preflight"}
-                          if prior_cleanup_failed:
-                              result["reason"] = "earlier owned process cleanup did not finish"
-                          elif exe:
-                              try:
-                                  run_arm(app, mode, exe, root, evidence, env, desktop, agent, result)
-                              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-                                  result["reason"] = public_error(error)
-                                  if result["phase"] in ("paste", "save-paste", "undo-once", "redo-once", "byte-compare"):
-                                      result["status"] = "failed"
-                                  prior_cleanup_failed = "spawnPid" in result and "processExit" not in result
-                          else:
-                              result["reason"] = prep_failure or ("probe gate failed" if enabled else "not requested")
-                          report_file(evidence / "receipt.json", receipt)
+                  if receipt["probe"]["status"] == "pass":
+                      try:
+                          arm["phase"] = "portable"
+                          exe = prepare_texzi(root, receipt, token)
+                          run_html_arm(exe, root, evidence, env, desktop, agent, arm)
+                      except (Halt, OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
+                          arm["reason"] = public_error(error)
+                          if arm["phase"] in ("paste", "save-paste", "undo-once", "redo-once"):
+                              arm["status"] = "failed"
+                  else:
+                      arm["reason"] = "probe gate failed"
               finally:
                   if agent is not None and agent.clipboard_touched:
                       try:
@@ -1242,10 +1283,8 @@ jobs:
                       except (Halt, OSError, ValueError, subprocess.SubprocessError):
                           receipt["syntheticClipboardCleared"] = False
                   report_file(evidence / "receipt.json", receipt)
-              desired = [arm for arm in receipt["arms"].values() if arm.get("reason") != "not requested"]
-              return 0 if (desired and receipt["probe"]["status"] == "pass"
-                           and receipt.get("syntheticClipboardCleared") is True
-                           and all(arm["status"] == "pass" for arm in desired)) else 1
+              return 0 if (receipt["probe"]["status"] == "pass" and arm["status"] == "pass"
+                           and receipt.get("syntheticClipboardCleared") is True) else 1
 
 
           if __name__ == "__main__":
