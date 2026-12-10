@@ -617,15 +617,12 @@ fn paragraph_break(
     if split_item {
         return verify(insertion.clone()).or_else(|| with_mark_edges(&insertion));
     }
-    if let Some(edit) = with_mark_edges(&insertion) {
-        return Some(edit);
-    }
-    if selected_marked {
-        return None;
-    }
     let at = range.end;
     let suffix = projection.source.get(at..)?;
     if starts_atx_heading(suffix) || suffix.starts_with('>') {
+        if selected_marked {
+            return None;
+        }
         if let Some(edit) = verify(insertion.clone()) {
             return Some(edit);
         }
@@ -640,6 +637,10 @@ fn paragraph_break(
             return None;
         }
         insertion.push('\\');
+    } else if let Some(edit) = with_mark_edges(&insertion) {
+        return Some(edit);
+    } else if selected_marked {
+        return None;
     }
     verify(insertion)
 }
