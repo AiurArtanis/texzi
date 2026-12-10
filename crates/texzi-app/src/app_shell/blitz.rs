@@ -460,7 +460,8 @@ impl Blitz {
         match result {
             Ok(()) => {
                 #[cfg(windows)]
-                self.unconfirmed_drafts.update(|drafts| drafts.retained = false);
+                self.unconfirmed_drafts
+                    .update(|drafts| drafts.retained = false);
             }
             Err(error) => self.gate.status.set(error),
         }
@@ -522,7 +523,9 @@ impl Blitz {
             let Some(invocation) = self.invocation.get_untracked() else {
                 return;
             };
-            let Ok(snapshot) = self.source.snapshot() else { return };
+            let Ok(snapshot) = self.source.snapshot() else {
+                return;
+            };
             let fingerprint = draft_fingerprint(&snapshot);
             let text = snapshot.rope.to_string();
             #[cfg(test)]
@@ -1503,10 +1506,11 @@ mod tests {
 
             fn open(&mut self, probe: Option<Rc<WritebackProbe>>) -> NodeId {
                 TARGET.with(|target| target.replace(probe));
-                assert!(
-                    self.core
-                        .component_event(self.launcher, EventKind::Press, &EventPayload::None)
-                );
+                assert!(self.core.component_event(
+                    self.launcher,
+                    EventKind::Press,
+                    &EventPayload::None
+                ));
                 self.pump();
                 self.window.expect("the draft opens separately")
             }
@@ -1534,10 +1538,7 @@ mod tests {
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::ViewProps { id, props } => {
                             if let Some(label) = props.accessibility.label.as_deref()
-                                && matches!(
-                                    label,
-                                    "关闭闪写" | "纯文本" | "清空" | "复制" | "回写"
-                                )
+                                && matches!(label, "关闭闪写" | "纯文本" | "清空" | "复制" | "回写")
                             {
                                 self.controls.insert(
                                     label.to_owned(),
@@ -1853,7 +1854,11 @@ mod tests {
                 blitz.gate.shell_history(true).unwrap();
             });
             mounted.pump();
-            assert_eq!(mounted.draft_and_warning().0, DRAFT, "clear remains undoable");
+            assert_eq!(
+                mounted.draft_and_warning().0,
+                DRAFT,
+                "clear remains undoable"
+            );
 
             mounted.press("关闭闪写");
             let next = probe(Ok(()), true);
