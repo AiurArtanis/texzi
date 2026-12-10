@@ -1106,6 +1106,13 @@ mod tests {
 
     #[test]
     fn internal_blitz_opens_one_native_window_and_closes_via_its_button() {
+        #[cfg(windows)]
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        #[cfg(windows)]
+        let _runtime = runtime.enter();
         let dimensions = size(px(800.0), px(600.0));
         let mut core = Core::new(ApproxTextEngine, dimensions);
         core.set_environment(Environment {
@@ -1168,22 +1175,22 @@ mod tests {
         {
             let draft = INTERNAL_TEST_DRAFT.with(|draft| draft.take().unwrap());
             assert_blitz_document(&mut core, &draft, true, "");
-            let initial_rich = keyboard_input(&opened.items);
+            let initial_rich = keyboard_input(&opened.items, "open in default rich mode");
             let source_mode = opened
                 .items
                 .iter()
                 .find_map(|item| label(item, "纯文本"))
                 .unwrap();
             assert!(core.component_event(source_mode, EventKind::Press, &EventPayload::None));
-            let switched = core.commit().expect("source editor mounts");
-            let source = keyboard_input(&switched.items);
+            let switched = settle_blitz_layout(&mut core);
+            let source = keyboard_input(&switched, "switch to source");
             assert_ne!(source, initial_rich);
             assert_blitz_document(&mut core, &draft, false, "");
 
             type_into_keyboard_input(&mut core, source, "source🙂");
-            let typed = core.commit().expect("typing updates the source document");
+            let typed = settle_blitz_layout(&mut core);
             assert_blitz_document(&mut core, &draft, false, "source🙂");
-            assert_rendered_text(&typed.items, "source🙂");
+            assert_rendered_text(&typed, "source🙂");
 
             let rich_mode = opened
                 .items
@@ -1191,23 +1198,23 @@ mod tests {
                 .find_map(|item| label(item, "富文本"))
                 .unwrap();
             assert!(core.component_event(rich_mode, EventKind::Press, &EventPayload::None));
-            let switched = core.commit().expect("rich editor mounts");
-            let rich = keyboard_input(&switched.items);
+            let switched = settle_blitz_layout(&mut core);
+            let rich = keyboard_input(&switched, "switch to rich");
             assert_ne!(source, rich, "rich text has its own native input");
             assert_blitz_document(&mut core, &draft, true, "source🙂");
-            assert_rendered_text(&switched.items, "source🙂");
+            assert_rendered_text(&switched, "source🙂");
 
             type_into_keyboard_input(&mut core, rich, "rich🙂");
-            let typed = core.commit().expect("typing updates the rich document");
+            let typed = settle_blitz_layout(&mut core);
             assert_blitz_document(&mut core, &draft, true, "source🙂rich🙂");
-            assert_rendered_text(&typed.items, "source🙂rich🙂");
+            assert_rendered_text(&typed, "source🙂rich🙂");
 
             assert!(core.component_event(source_mode, EventKind::Press, &EventPayload::None));
-            let switched = core.commit().expect("source editor mounts again");
-            let source = keyboard_input(&switched.items);
+            let switched = settle_blitz_layout(&mut core);
+            let source = keyboard_input(&switched, "return to source");
             assert_ne!(source, rich);
             assert_blitz_document(&mut core, &draft, false, "source🙂rich🙂");
-            assert_rendered_text(&switched.items, "source🙂rich🙂");
+            assert_rendered_text(&switched, "source🙂rich🙂");
         }
         assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
         let closed = core.commit().expect("window closes");
@@ -1217,7 +1224,14 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn keyboard_input(items: &[MountItem]) -> NodeId {
+    fn settle_blitz_layout(core: &mut Core<ApproxTextEngine>) -> Vec<MountItem> {
+        let mut items = Vec::new();
+        crate::app_shell::reading_column_tests::settle_layout(core, |item| items.push(item));
+        items
+    }
+
+    #[cfg(windows)]
+    fn keyboard_input(items: &[MountItem], stage: &str) -> NodeId {
         let mut ids = items.iter().filter_map(|item| match item {
             MountItem::ViewProps { id, props }
                 if props.test_id.as_deref() == Some(BLITZ_KEYBOARD_INPUT_ID) =>
@@ -1226,8 +1240,13 @@ mod tests {
             }
             _ => None,
         });
-        let id = ids.next().expect("the Blitz keyboard input is identified");
-        assert!(ids.next().is_none(), "only one input has this ID");
+        let id = ids
+            .next()
+            .unwrap_or_else(|| panic!("{stage}: missing keyboard input"));
+        assert!(
+            ids.all(|found| found == id),
+            "{stage}: multiple keyboard inputs"
+        );
         assert!(items.iter().any(|item| matches!(
             item,
             MountItem::Create { id: node, kind: nsh_core::ViewKind::Input } if *node == id
