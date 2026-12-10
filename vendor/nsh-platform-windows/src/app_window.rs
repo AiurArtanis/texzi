@@ -1093,12 +1093,18 @@ fn report_position(
             }
             return;
         };
-        if wait_for_layout(window, tracking, state, current, before_deliberate_move) {
+        let before_move = before_deliberate_move.filter(|before| *before != current);
+        if wait_for_layout(window, tracking, state, current, before_move) {
             report_unconfirmed_state(surface, window, state);
             return;
         }
+        // A layout ACK can be dispatched inside another native drag;
+        // keep the intent until this report reaches a safe boundary.
+        let deferred = tracking.layout.borrow_mut().take_ready();
+        let deliberate = before_move
+            .or_else(|| deferred.and_then(|report| report.before_move_if_current(Some(current))))
+            .is_some();
         let displays = crate::window_state::displays();
-        let deliberate = before_deliberate_move.is_some_and(|before| before != current);
         let decision =
             tracking
                 .location
@@ -1381,12 +1387,9 @@ pub(crate) fn handle(
                     // Apply the committed frames first, even if the wake-up
                     // for the engine's queue is still pending on the host.
                     surface.drain();
-                    let deferred = tracking.layout.borrow_mut().committed(wparam.0);
-                    if let Some(report) = deferred
-                        && !window.closed.get()
-                    {
-                        let before = report.before_move_if_current(native_location(window.hwnd));
-                        report_position(surface, window, before);
+                    let recheck = tracking.layout.borrow_mut().committed(wparam.0);
+                    if recheck {
+                        report_now(surface, window);
                     }
                 }
             }

@@ -75,11 +75,18 @@ impl LayoutReadback {
         }
     }
 
-    pub(super) fn committed(&mut self, ticket: usize) -> Option<DeferredReport> {
+    pub(super) fn committed(&mut self, ticket: usize) -> bool {
         if !self.awaits(ticket) {
-            return None;
+            return false;
         }
         self.ticket = None;
+        self.deferred.is_some()
+    }
+
+    pub(super) fn take_ready(&mut self) -> Option<DeferredReport> {
+        if self.pending() {
+            return None;
+        }
         self.deferred.take()
     }
 }
@@ -551,15 +558,62 @@ mod tests {
         layout.defer(resized, None);
 
         assert!(layout.pending());
-        assert!(layout.committed(1).is_none());
+        assert!(!layout.committed(1));
         assert!(layout.pending());
+        assert!(layout.take_ready().is_none());
+        assert!(layout.committed(2));
         let report = layout
-            .committed(2)
+            .take_ready()
             .expect("latest layout commits the deferred report");
         assert_eq!(report.before_move_if_current(Some(resized)), Some(before));
         assert_eq!(report.before_move_if_current(Some(before)), None);
-        assert!(layout.committed(2).is_none());
+        assert!(!layout.committed(2));
+        assert!(layout.take_ready().is_none());
         assert!(!layout.pending());
+    }
+
+    #[test]
+    fn layout_ack_during_a_second_drag_preserves_the_first_move_intent() {
+        let before = at(DETACHED, rect(880.0, 80.0, 550.0, 290.0));
+        let moved = at(SURVIVOR, rect(-740.0, 80.0, 400.0, 290.0));
+        let mut layout = LayoutReadback::default();
+        layout.begin(1);
+        layout.defer(moved, Some(before));
+
+        // The ACK arrives inside the next native move loop. The visible
+        // HWND is still at the previous drag's final position.
+        let _ = layout.committed(1);
+        let second_move_start = moved;
+        let second_move_end = moved;
+        let second_move = Some(second_move_start).filter(|start| *start != second_move_end);
+        let deferred = layout.take_ready();
+        let deliberate = second_move
+            .or_else(|| {
+                deferred.and_then(|report| report.before_move_if_current(Some(second_move_end)))
+            })
+            .is_some();
+
+        let initial_displays = displays();
+        let mut tracker = Tracker::default();
+        assert_eq!(
+            tracker.observe(before, &initial_displays, false, |_| panic!()),
+            Decision::Publish
+        );
+        assert_eq!(
+            tracker.observe(second_move_end, &initial_displays, deliberate, |_| panic!()),
+            Decision::Publish
+        );
+        let surviving_displays = [initial_displays[0].clone(), initial_displays[2].clone()];
+        assert_eq!(
+            tracker.observe(second_move_end, &surviving_displays, false, |_| panic!()),
+            Decision::Publish,
+            "detaching the old display must preserve the first drag's target"
+        );
+        assert_eq!(tracker.anchor.unwrap().1, moved);
+        assert!(
+            layout.take_ready().is_none(),
+            "move intent is consumed once"
+        );
     }
 
     #[test]
@@ -571,8 +625,9 @@ mod tests {
         layout.begin(1);
         layout.defer(resized, Some(before));
         layout.defer(passive, None);
+        assert!(layout.committed(1));
         let report = layout
-            .committed(1)
+            .take_ready()
             .expect("layout commits the latest location");
         assert_eq!(report.before_move_if_current(Some(passive)), None);
         assert!(!layout.pending());
@@ -583,7 +638,8 @@ mod tests {
         let mut layout = LayoutReadback::default();
         layout.begin(1);
 
-        assert!(layout.committed(1).is_none());
+        assert!(!layout.committed(1));
+        assert!(layout.take_ready().is_none());
         assert!(!layout.pending());
     }
 
