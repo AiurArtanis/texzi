@@ -4553,7 +4553,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     .flex_shrink_0()
                     .h(move || px(workbench_chrome::OMNIBAR_HEIGHT * document_chrome()))
                     .overflow_hidden()
-                    .style_when(move || document_chrome() == 0.0, |style| style.hidden())
+                    .style_when(move || document_chrome() == 0.0, |style| style.invisible())
                     .child(document_path_row(
                         breadcrumb_shell.clone(),
                         breadcrumb_doc.clone(),
@@ -4594,7 +4594,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                 move || document_chrome() < 1.0,
                                 |style| style.h(move || toolbar_inset.get()).overflow_hidden(),
                             )
-                            .style_when(move || document_chrome() == 0.0, |style| style.hidden())
+                            .style_when(move || document_chrome() == 0.0, |style| style.invisible())
                             .z_index(4)
                             .child(rich_toolbar::toolbar(
                                 toolbar_shell.clone(),
