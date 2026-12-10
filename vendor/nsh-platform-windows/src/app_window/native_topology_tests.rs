@@ -14,8 +14,14 @@ use windows::{
             Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
             Gdi::{ClientToScreen, HMONITOR, MONITOR_DEFAULTTONEAREST},
         },
-        System::Threading::GetCurrentThreadId,
+        System::Threading::{GetCurrentProcess, GetCurrentThreadId},
         UI::{
+            HiDpi::{
+                AreDpiAwarenessContextsEqual, DPI_AWARENESS_CONTEXT,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiAwarenessContextForProcess,
+                GetDpiForWindow, GetThreadDpiAwarenessContext, GetWindowDpiAwarenessContext,
+                SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
+            },
             Input::KeyboardAndMouse::{GetActiveWindow, GetFocus},
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         },
@@ -595,7 +601,101 @@ fn controls_reachable_now(
     reachable == Some(true) && close_inside && caption_hit == Some(HTCAPTION as isize)
 }
 
+fn is_per_monitor_v2(context: DPI_AWARENESS_CONTEXT) -> bool {
+    // SAFETY: compare Windows DPI awareness tokens without dereferencing them.
+    unsafe { AreDpiAwarenessContextsEqual(context, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+        .as_bool()
+}
+
+struct FixtureDpi(DPI_AWARENESS_CONTEXT);
+
+impl FixtureDpi {
+    fn enter(visible: Option<&VisibleRun>) -> Self {
+        // SAFETY: the exact ignored test runs in its own process. Do the same
+        // setup as the desktop entry point before creating any HWND or reading screens.
+        let (process_before, thread_before) = unsafe {
+            (
+                GetDpiAwarenessContextForProcess(GetCurrentProcess()),
+                GetThreadDpiAwarenessContext(),
+            )
+        };
+        if !is_per_monitor_v2(process_before) {
+            // SAFETY: only this fixture's default DPI context is changed.
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+                .expect("set fixture process to PerMonitorV2 before USER geometry");
+        }
+        // The libtest worker can have its own context, distinct from the process default.
+        // SAFETY: scope the worker override until after all fixture HWNDs are destroyed.
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        assert!(
+            !previous.0.is_null(),
+            "cannot set fixture thread DPI context"
+        );
+        let dpi = Self(previous);
+        // SAFETY: read back the current process and current fixture thread.
+        let (process_after, thread_after) = unsafe {
+            (
+                GetDpiAwarenessContextForProcess(GetCurrentProcess()),
+                GetThreadDpiAwarenessContext(),
+            )
+        };
+        let process_pmv2 = is_per_monitor_v2(process_after);
+        let thread_pmv2 = is_per_monitor_v2(thread_after);
+        let sample = format!(
+            "dpi stage=before-screens process_before={process_before:?} thread_before={thread_before:?} \
+             process_after={process_after:?} thread_after={thread_after:?} \
+             process_pmv2={process_pmv2} thread_pmv2={thread_pmv2}"
+        );
+        if let Some(run) = visible {
+            run.log(format_args!("{sample}"));
+        }
+        eprintln!("{sample}");
+        assert!(process_pmv2 && thread_pmv2, "fixture DPI preflight failed");
+        dpi
+    }
+
+    fn check_window(hwnd: HWND, screen: &Screen, visible: Option<&VisibleRun>) {
+        // SAFETY: query the fixture's own window and the current owning thread.
+        let (context, dpi, thread_context) = unsafe {
+            (
+                GetWindowDpiAwarenessContext(hwnd),
+                GetDpiForWindow(hwnd),
+                GetThreadDpiAwarenessContext(),
+            )
+        };
+        let hwnd_pmv2 = is_per_monitor_v2(context);
+        let thread_pmv2 = is_per_monitor_v2(thread_context);
+        let screen_dpi = (screen.scale * 96.0).round() as u32;
+        let sample = format!(
+            "dpi stage=hwnd hwnd={hwnd:?} hwnd_context={context:?} \
+             hwnd_pmv2={hwnd_pmv2} thread_pmv2={thread_pmv2} hwnd_dpi={dpi} \
+             screen_dpi={screen_dpi} screen_px={:?} work_px={:?}",
+            screen.native, screen.work
+        );
+        if let Some(run) = visible {
+            run.log(format_args!("{sample}"));
+        }
+        eprintln!("{sample}");
+        assert!(
+            hwnd_pmv2 && thread_pmv2 && dpi > 0 && dpi == screen_dpi,
+            "fixture HWND and screen DPI disagree"
+        );
+    }
+}
+
+impl Drop for FixtureDpi {
+    fn drop(&mut self) {
+        // SAFETY: restore the context returned by Windows on this same thread.
+        let restored = unsafe { SetThreadDpiAwarenessContext(self.0) };
+        if !std::thread::panicking() {
+            debug_assert!(!restored.0.is_null());
+        }
+    }
+}
+
 fn run_order(position_first: bool, late_move: bool, visible: Option<&VisibleRun>) {
+    let _dpi = FixtureDpi::enter(visible);
     let topology = Topology::read();
     let screen_read = TestScreenRead::install(topology.before.clone());
     let fixture = Fixture::new();
@@ -615,6 +715,7 @@ fn run_order(position_first: bool, late_move: bool, visible: Option<&VisibleRun>
             ),
             None,
         );
+        FixtureDpi::check_window(peer.hwnd, &topology.physical, None);
         assert_eq!(peer.state.get().unwrap().display, Some(SOURCE));
         let before = window_state::window_rect(peer.hwnd).unwrap();
         (peer, before)
@@ -629,6 +730,7 @@ fn run_order(position_first: bool, late_move: bool, visible: Option<&VisibleRun>
     let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     assert_eq!(monitor, topology.physical.monitor);
     assert!(!monitor.is_invalid());
+    FixtureDpi::check_window(hwnd, &topology.physical, visible);
     assert_eq!(opted.state.get().unwrap().display, Some(SOURCE));
     if let Some(run) = visible {
         run.ready(hwnd, &topology);
