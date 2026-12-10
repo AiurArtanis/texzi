@@ -525,7 +525,7 @@ impl Projection {
             return Ok(edits);
         }
         if let Some((edit, verified)) =
-            paragraph_paste::edit_with_selected_list(self, next, applied)?
+            paragraph_paste::edit_with_selected_blocks(self, next, applied)?
         {
             *projection = Some(verified);
             return Ok(vec![edit]);

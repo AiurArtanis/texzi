@@ -430,7 +430,42 @@ fn cross_paragraph_list_paste_replaces_a_fully_selected_top_level_list() {
 }
 
 #[test]
-fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_lists() {
+fn cross_paragraph_list_paste_replaces_fully_selected_source_blocks() {
+    let payload = json!({
+        "text": "QA95F-PLAIN-ONLY",
+        "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
+    });
+    let prefix = "__b__ ";
+    let suffix = " __z__\n\nTail &amp;";
+    for (label, middle) in [
+        ("task", "- [ ] Task\n- [x] Done"),
+        ("mixed", "- Plain\n- [x] Done"),
+        ("three-runs", "- Plain\n- [x] Done\n- Other"),
+        ("atx-heading", "## Middle"),
+        ("gfm-table", "| H |\n| --- |\n| V |"),
+    ] {
+        let through = format!("{prefix}X\n\n{middle}\n\nY");
+        for reverse in [false, true] {
+            let case = json!({
+                "id": format!("95-F-fully-selected-source-block-{label}-{reverse}"),
+                "source": format!("{through}{suffix}"),
+                "caretByte": prefix.len(),
+                "endByte": through.len(),
+                "reverseSelection": reverse,
+                "untouchedSuffix": suffix,
+                "final": format!("{prefix}P\n\n- L\n\nQ{suffix}"),
+                "requiresEdit": true,
+                "steps": [{"matrixPaste": payload, "ownUndo": true, "save": true}],
+            });
+            for eol in ["\n", "\r\n"] {
+                run_case(&case, eol);
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
     let payload = json!({
         "text": "P\n\n- L\n\nQ",
         "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
@@ -454,10 +489,34 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_lists() {
             "A ",
             "原样块",
         ),
+        (
+            "task-endpoint",
+            "- [ ] Task\n- [x] Done\n\nY",
+            "- [ ] Ta",
+            "原文未变",
+        ),
+        (
+            "task-raw-html",
+            "A X\n\n- [ ] Task\n- [x] <span>KEEP</span>\n\nY",
+            "A ",
+            "原样块",
+        ),
+        (
+            "table-endpoint",
+            "| Header |\n| --- |\n| Value |\n\nY",
+            "| Header |\n| --- |\n| Va",
+            "原文未变",
+        ),
+        (
+            "table-raw-html",
+            "A X\n\n| H |\n| --- |\n| <span>KEEP</span> |\n\nY",
+            "A ",
+            "原文未变",
+        ),
     ] {
         let source = format!("{through} Z");
         let case = json!({
-            "id": format!("95-F-list-splice-protected-{label}"),
+            "id": format!("95-F-block-splice-protected-{label}"),
             "source": source,
             "caretByte": start.len(),
             "endByte": through.len(),
@@ -467,6 +526,27 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_lists() {
         for eol in ["\n", "\r\n"] {
             run_case(&case, eol);
         }
+    }
+}
+
+#[test]
+fn cross_paragraph_list_paste_retains_the_heading_endpoint_route() {
+    let through = "## Middle\n\nY";
+    let case = json!({
+        "id": "95-F-heading-endpoint",
+        "source": format!("{through} Z"),
+        "caretByte": "## Mi".len(),
+        "endByte": through.len(),
+        "final": "## MiP\n\n- L\n\nQ Z",
+        "requiresEdit": true,
+        "steps": [{
+            "matrixPaste": {"text": "QA95F-PLAIN-ONLY", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
+            "ownUndo": true,
+            "save": true,
+        }],
+    });
+    for eol in ["\n", "\r\n"] {
+        run_case(&case, eol);
     }
 }
 

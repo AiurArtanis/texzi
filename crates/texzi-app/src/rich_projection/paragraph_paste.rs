@@ -3,7 +3,7 @@ use nsh_base::rich_editor::state::TransactionOrigin;
 
 const REFUSED: &str = "跨段粘贴暂不能保留原文写法，原文未变";
 
-pub(super) fn edit_with_selected_list(
+pub(super) fn edit_with_selected_blocks(
     current: &Projection,
     next: &Node,
     applied: &[Transaction],
@@ -38,7 +38,7 @@ fn splice(
     next: &Node,
     applied: &[Transaction],
     step: &ReplaceStep,
-    selected_lists: bool,
+    selected_blocks: bool,
 ) -> Result<Option<(SourceEdit, Projection)>, String> {
     let content = &step.slice.content;
     if step.structure
@@ -49,10 +49,8 @@ fn splice(
         || !content.first_child().is_some_and(is_paragraph)
         || !content.last_child().is_some_and(is_paragraph)
         || (0..content.child_count()).any(|i| {
-            !matches!(
-                content.child(i).ty().name(),
-                "paragraph" | "bulletList" | "orderedList"
-            )
+            let block = content.child(i);
+            !is_paragraph(block) && !is_pasted_list(block)
         })
         || !applied.iter().any(|tr| {
             tr.origin() == Some(&TransactionOrigin::Paste)
@@ -62,7 +60,7 @@ fn splice(
     {
         return Ok(None);
     }
-    if selected_lists && !(0..content.child_count()).any(|i| is_list(content.child(i))) {
+    if selected_blocks && !(0..content.child_count()).any(|i| is_pasted_list(content.child(i))) {
         return Ok(None);
     }
 
@@ -83,9 +81,9 @@ fn splice(
         return Err(REFUSED.into());
     };
     // The outer endpoints are in top-level text paragraphs, so each middle
-    // block is covered in full. A list containing either endpoint stays with
-    // the ordinary list handler, as does any unsupported list structure.
-    if selected_lists && !middle.iter().any(|block| is_ordinary_list(&block.node)) {
+    // block is covered in full. An endpoint inside another block stays with
+    // its existing editing route.
+    if selected_blocks && !middle.iter().any(|block| is_interior_kind(&block.node)) {
         return Ok(None);
     }
     if blocks
@@ -97,7 +95,7 @@ fn splice(
     // Existing handlers still own selections spanning other known structures.
     if blocks.iter().any(|block| {
         block.has_source_action()
-            || !(is_paragraph(&block.node) || selected_lists && is_ordinary_list(&block.node))
+            || !(is_paragraph(&block.node) || selected_blocks && is_interior_kind(&block.node))
     }) {
         return Ok(None);
     }
@@ -105,7 +103,12 @@ fn splice(
     if !has_only_paragraph_source(&current.source, blocks) {
         return Err(REFUSED.into());
     }
-    if selected_lists {
+    if selected_blocks {
+        if middle.iter().any(|block| {
+            !is_paragraph(&block.node) && !is_replaceable_source_block(block, &current.source)
+        }) {
+            return Ok(None);
+        }
         // This path runs before the general projection's inline HTML guard.
         super::table_inline::protect_html_pairs(&current.doc, step)?;
     }
@@ -146,24 +149,97 @@ fn is_paragraph(node: &Node) -> bool {
     node.ty().name() == "paragraph"
 }
 
-fn is_list(node: &Node) -> bool {
+fn is_pasted_list(node: &Node) -> bool {
     matches!(node.ty().name(), "bulletList" | "orderedList")
 }
 
-fn is_ordinary_list(node: &Node) -> bool {
-    is_list(node)
-        && node.child_count() > 0
+fn is_interior_kind(node: &Node) -> bool {
+    matches!(node.ty().name(), "heading" | "table") || is_replaceable_source_list(node)
+}
+
+fn is_replaceable_source_block(block: &Block, source: &str) -> bool {
+    let node = &block.node;
+    if is_replaceable_source_list(node) {
+        return true;
+    }
+    let Some(raw) = source.get(block.source.clone()) else {
+        return false;
+    };
+    match node.ty().name() {
+        "heading" => {
+            let raw = raw.trim_start_matches(' ');
+            let after = raw.trim_start_matches('#');
+            (1..=6).contains(&(raw.len() - after.len()))
+                && after.starts_with([' ', '\t'])
+                && node.child_count() > 0
+                && has_plain_inlines(node)
+        }
+        "table" => {
+            // Only an authored GFM table with its visible header and simple
+            // text cells may be consumed. A cell can hide source atoms even
+            // when the overall table is not opaque.
+            raw.trim_start().starts_with('|')
+                && block.table_header_marker(source).is_none()
+                && is_plain_table(node)
+        }
+        _ => false,
+    }
+}
+
+fn is_plain_table(table: &Node) -> bool {
+    table.child_count() >= 2
+        && table.first_child().is_some_and(|header| {
+            let columns = header.child_count();
+            columns > 0
+                && (0..table.child_count()).all(|index| {
+                    let row = table.child(index);
+                    let cell_type = if index == 0 {
+                        "tableHeader"
+                    } else {
+                        "tableCell"
+                    };
+                    row.ty().name() == "tableRow"
+                        && row.child_count() == columns
+                        && (0..columns).all(|column| {
+                            let cell = row.child(column);
+                            cell.ty().name() == cell_type
+                                && cell.child_count() == 1
+                                && cell.first_child().is_some_and(|paragraph| {
+                                    is_paragraph(paragraph) && has_plain_inlines(paragraph)
+                                })
+                        })
+                })
+        })
+}
+
+fn has_plain_inlines(block: &Node) -> bool {
+    (0..block.child_count()).all(|index| {
+        let inline = block.child(index);
+        inline.is_text() && inline.marks().is_empty()
+    })
+}
+
+// This checks fully covered original source blocks, not the inserted slice.
+// Mixed GFM runs reach here as separate blocks with their own source spans.
+fn is_replaceable_source_list(node: &Node) -> bool {
+    let (item_type, task) = match node.ty().name() {
+        "bulletList" | "orderedList" => ("listItem", false),
+        "taskList" => ("taskItem", true),
+        _ => return false,
+    };
+    node.child_count() > 0
         && (0..node.child_count()).all(|i| {
             let item = node.child(i);
-            item.ty().name() == "listItem"
+            item.ty().name() == item_type
+                && (!task || item.attrs().get("checked").is_some_and(serde_json::Value::is_boolean))
                 && item.first_child().is_some_and(|paragraph| {
                     is_paragraph(paragraph)
                         && paragraph.child_count() > 0
                         && (0..paragraph.child_count()).all(|i| paragraph.child(i).is_text())
                 })
                 // An item may have child lists after its leading paragraph.
-                // Every child must meet the same ordinary-list constraint.
-                && (1..item.child_count()).all(|i| is_ordinary_list(item.child(i)))
+                // Every child must meet the same original-list constraint.
+                && (1..item.child_count()).all(|i| is_replaceable_source_list(item.child(i)))
         })
 }
 
@@ -195,8 +271,13 @@ fn source_edges(block: &Block, offset: usize) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
+    use nsh_base::rich_editor::model::Fragment;
+
     use super::super::manager;
-    use super::{Projection, has_only_paragraph_source};
+    use super::{
+        Projection, has_only_paragraph_source, is_replaceable_source_block,
+        is_replaceable_source_list,
+    };
 
     #[test]
     fn paragraph_chain_rejects_unmapped_bytes_in_each_gap() {
@@ -211,6 +292,53 @@ mod tests {
             let mut source = projection.source.clone();
             source.replace_range(gap, "!");
             assert!(!has_only_paragraph_source(&source, &projection.blocks));
+        }
+    }
+
+    #[test]
+    fn replaceable_source_tasks_require_a_boolean_checkbox() {
+        let editor = manager();
+        let schema = editor.schema();
+        let projection = Projection::parse(schema, "- [ ] Task\n- [x] Done".into()).unwrap();
+        let list = &projection.blocks[0].node;
+        assert!(is_replaceable_source_list(list));
+
+        let task = list.child(0);
+        let mut attrs = task.attrs().clone();
+        attrs.insert("checked".into(), serde_json::Value::String("false".into()));
+        let malformed = schema
+            .node("taskItem", Some(attrs), task.content().clone(), vec![])
+            .unwrap();
+        let list = schema
+            .node("taskList", None, Fragment::from(vec![malformed]), vec![])
+            .unwrap();
+        assert!(!is_replaceable_source_list(&list));
+    }
+
+    #[test]
+    fn source_heading_and_table_splices_require_the_authored_shape() {
+        let editor = manager();
+        for (source, node_type, eligible) in [
+            ("## Middle", "heading", true),
+            ("Middle\n------", "heading", false),
+            ("| H |\n| --- |\n| V |", "table", true),
+            ("| H |\n| --- |\n| <span>KEEP</span> |", "table", false),
+            (
+                "<!-- texzi:table-no-header -->\n\n| H |\n| --- |\n| V |",
+                "table",
+                false,
+            ),
+        ] {
+            let projection = Projection::parse(editor.schema(), source.into()).unwrap();
+            let [block] = projection.blocks.as_slice() else {
+                panic!("expected one projected block for {source:?}");
+            };
+            assert_eq!(block.node.ty().name(), node_type);
+            assert_eq!(
+                is_replaceable_source_block(block, &projection.source),
+                eligible,
+                "{source:?}"
+            );
         }
     }
 }
