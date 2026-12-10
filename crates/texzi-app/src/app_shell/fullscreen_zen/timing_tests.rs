@@ -1,19 +1,23 @@
 use super::*;
 use crate::app_shell::reading_column_tests::inspect;
 use nsh_core::{
-    ApproxTextEngine, Command, Core, MountItem, NodeId,
+    ApproxTextEngine, Command, Core, MountItem, NodeId, PressEvent,
     desktop::WindowState,
     element::{Environment, JsEvent, Root},
     platform::Os,
     time::{Clock, Instant, now},
 };
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
 const TOGGLE: &str = "texzi.view.toggleZen";
 const EXIT: &str = "texzi.view.exitZen";
+const FOLDER_SEARCH: &str = "texzi.find.inFolder";
+const FOLDER_QUERY: &str = "enough words";
+const CLEAR_FOLDER_QUERY: &str = "清空搜索文字";
 
 thread_local! {
     static ZEN_TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
@@ -77,6 +81,8 @@ struct Workbench {
     native: Arc<Mutex<Vec<(bool, Duration)>>>,
     focus: Vec<NodeId>,
     capsule: Option<NodeId>,
+    folder_clear: Option<NodeId>,
+    view_paint: HashMap<NodeId, (f32, bool)>,
 }
 
 impl Workbench {
@@ -112,6 +118,8 @@ impl Workbench {
             native,
             focus: Vec::new(),
             capsule: None,
+            folder_clear: None,
+            view_paint: HashMap::new(),
         };
         workbench.pump();
         workbench
@@ -151,7 +159,23 @@ impl Workbench {
                         {
                             self.capsule = Some(id);
                         }
-                        MountItem::Delete { id } if self.capsule == Some(id) => self.capsule = None,
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.label.as_deref() == Some(CLEAR_FOLDER_QUERY) =>
+                        {
+                            self.folder_clear = Some(id);
+                        }
+                        MountItem::ViewStyle { id, style } => {
+                            self.view_paint.insert(id, (style.opacity, style.hidden));
+                        }
+                        MountItem::Delete { id } => {
+                            if self.capsule == Some(id) {
+                                self.capsule = None;
+                            }
+                            if self.folder_clear == Some(id) {
+                                self.folder_clear = None;
+                            }
+                            self.view_paint.remove(&id);
+                        }
                         _ => {}
                     }
                 }
@@ -236,6 +260,214 @@ impl Workbench {
     fn frames(&mut self, count: usize) -> Vec<Sample> {
         (0..count).map(|_| self.next()).collect()
     }
+}
+
+#[derive(Debug)]
+struct FolderSearchFrame {
+    sidebar: Option<NodeId>,
+    input: Option<NodeId>,
+    width: f32,
+    opacity: f32,
+    hidden: bool,
+    hits_clear: bool,
+    editor_width: f32,
+    workspace_width: f32,
+}
+
+impl FolderSearchFrame {
+    fn concealed(&self) -> bool {
+        self.width <= 2.0 && (self.hidden || self.opacity == 0.0) && !self.hits_clear
+    }
+
+    fn open(&self) -> bool {
+        self.width > 2.0 && !self.hidden && self.opacity == 1.0 && self.hits_clear
+    }
+}
+
+fn folder_search_frame(workbench: &mut Workbench) -> FolderSearchFrame {
+    let shell = workbench.shell.clone();
+    let (sidebar, input, editor, workspace, root) = inspect(&mut workbench.core, move || {
+        assert_eq!(shell.search_query.get(), FOLDER_QUERY);
+        assert!(!find_panel::owns_open_panel(&shell));
+        (
+            shell.sidebar_host.node(),
+            shell.folder_search_input.node(),
+            shell
+                .current()
+                .unwrap()
+                .body
+                .node()
+                .expect("mounted active editor"),
+            shell.tab_drag.body.node().expect("mounted editor area"),
+            shell.draft_dialog_host,
+        )
+    });
+    let core = &mut workbench.core;
+    let width = sidebar
+        .and_then(|id| core.measure(id))
+        .map_or(0.0, |bounds| bounds.frame.size.width.0);
+    let (opacity, hidden) = sidebar.map_or((0.0, true), |id| workbench.view_paint[&id]);
+    let editor_width = core.measure(editor).unwrap().frame.size.width.0;
+    let workspace_width = core.measure(workspace).unwrap().frame.size.width.0;
+    let hits_clear = workbench.folder_clear.is_some_and(|clear| {
+        let Some(bounds) = core.measure(clear) else {
+            return false;
+        };
+        let page_position = point(
+            bounds.page.x + bounds.frame.size.width * 0.5,
+            bounds.page.y + bounds.frame.size.height * 0.5,
+        );
+        inspect(core, move || {
+            drop(root.press_at(PressEvent {
+                page_position,
+                clicks: 1,
+                ..Default::default()
+            }));
+        });
+        let _ = core.commit();
+        let mut events = Vec::new();
+        core.take_events(&mut events);
+        // The Core resolved a real coordinate hit in the mounted tree. Observing
+        // the event without dispatching it keeps the query and focus intact.
+        events
+            .into_iter()
+            .any(|event| matches!(event, JsEvent::Event(id, EventKind::Press, _) if id == clear))
+    });
+    FolderSearchFrame {
+        sidebar,
+        input,
+        width,
+        opacity,
+        hidden,
+        hits_clear,
+        editor_width,
+        workspace_width,
+    }
+}
+
+fn workbench_with_folder_search(clock: Clock) -> Workbench {
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.command(FOLDER_SEARCH);
+    let shell = workbench.shell.clone();
+    let input = inspect(&mut workbench.core, move || {
+        assert_eq!(shell.panel.get(), "folder");
+        shell
+            .folder_search_input
+            .node()
+            .expect("mounted search field")
+    });
+    workbench.core.input_changed(input, FOLDER_QUERY, 1);
+    assert!(workbench.core.component_event(
+        input,
+        EventKind::ChangeText,
+        &EventPayload::Text {
+            text: FOLDER_QUERY.into(),
+            count: 1
+        }
+    ));
+    workbench.pump();
+    workbench
+}
+
+fn zen_30hz_frame(workbench: &mut Workbench, start: Instant, frame: u64) -> Sample {
+    workbench.tick(
+        start + Duration::from_nanos(frame * 1_000_000_000 / 30),
+        true,
+    )
+}
+
+#[test]
+fn zen_folder_sidebar_stays_concealed_after_the_entry_terminal_frame() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let mut workbench = workbench_with_folder_search(clock);
+    let normal = folder_search_frame(&mut workbench);
+    assert!(
+        normal.open() && (normal.width - 232.0).abs() <= 1.0,
+        "{normal:?}"
+    );
+    let start = now();
+    workbench.command(TOGGLE);
+
+    for frame in 1..10 {
+        zen_30hz_frame(&mut workbench, start, frame);
+    }
+    let sample = zen_30hz_frame(&mut workbench, start, 10);
+    assert!(
+        sample.zen && sample.busy && sample.motion == Some(1.0),
+        "{sample:?}"
+    );
+    let terminal = folder_search_frame(&mut workbench);
+    let sample = zen_30hz_frame(&mut workbench, start, 11);
+    assert!(
+        sample.zen && !sample.busy && sample.motion.is_none(),
+        "{sample:?}"
+    );
+    let steady = folder_search_frame(&mut workbench);
+
+    for frame in [&terminal, &steady] {
+        if frame.sidebar.is_some() {
+            assert_eq!((frame.sidebar, frame.input), (normal.sidebar, normal.input));
+        }
+    }
+    eprintln!("folder search normal={normal:?} terminal={terminal:?} steady={steady:?}");
+    assert!(terminal.concealed() && terminal.workspace_width > normal.workspace_width + 100.0);
+    assert!(terminal.editor_width > normal.editor_width);
+    assert!(
+        steady.concealed()
+            && (steady.workspace_width - terminal.workspace_width).abs() <= 1.0
+            && (steady.editor_width - terminal.editor_width).abs() <= 1.0,
+        "the pre-entry sidebar reappeared during Zen: {steady:?}"
+    );
+}
+
+#[test]
+fn zen_folder_sidebar_escape_exits_and_restores_the_pre_entry_search() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let mut workbench = workbench_with_folder_search(clock);
+    let normal = folder_search_frame(&mut workbench);
+    assert!(normal.open());
+    workbench.command(TOGGLE);
+    workbench.frames(28);
+    let steady = workbench.sample();
+    assert!(steady.zen && !steady.busy && steady.motion.is_none());
+
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.handle_escape());
+    workbench.pump();
+    workbench.frames(28);
+    assert!(
+        !workbench.sample().zen,
+        "the concealed search consumed Escape"
+    );
+    let restored = folder_search_frame(&mut workbench);
+    assert!(restored.open() && (restored.width - normal.width).abs() <= 1.0);
+}
+
+#[test]
+fn zen_folder_sidebar_explicit_open_keeps_escape_with_the_visible_panel() {
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let mut workbench = workbench_with_folder_search(clock);
+    // No pre-entry sidebar to restore in this arm. The explicit open below
+    // must still reach the same search surface and keep the normal Esc order.
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.close_panel());
+    workbench.pump();
+    workbench.command(TOGGLE);
+    workbench.frames(28);
+    assert!(workbench.sample().zen);
+    workbench.command(FOLDER_SEARCH);
+    assert!(folder_search_frame(&mut workbench).open());
+
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.handle_escape());
+    workbench.pump();
+    workbench.frames(28);
+    assert!(workbench.sample().zen);
+    assert!(folder_search_frame(&mut workbench).concealed());
 }
 
 #[test]
