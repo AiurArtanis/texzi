@@ -258,6 +258,7 @@ pub(crate) struct Surface {
     /// scheme is the system's resolved with it ([`crate::system`]).
     pub(crate) appearance: Cell<nsh_core::platform::Appearance>,
     pub(crate) work_area_window: Cell<Option<crate::app::WorkAreaWindow>>,
+    pub(crate) uia_keyboard_sink_id: Cell<Option<&'static str>>,
     /// The embedding app's locale and text size, standing in for the
     /// system's ([`crate::AppView::set_locale`], `set_font_scale`).
     pub(crate) host_environment: Cell<nsh_core::platform::HostEnvironment>,
@@ -378,6 +379,7 @@ impl Surface {
             environment: Cell::new(environment),
             appearance: Cell::default(),
             work_area_window: Cell::new(None),
+            uia_keyboard_sink_id: Cell::new(None),
             host_environment: Cell::default(),
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),

@@ -156,6 +156,9 @@ pub struct AppOptions {
     pub host_full_screen_shortcut: bool,
     /// The independent app window to keep reachable across display changes.
     pub work_area_window: Option<WorkAreaWindow>,
+    /// Automation ID of an input that handles keys and IME for a separate
+    /// document. The native input buffer has no UI Automation Value pattern.
+    pub uia_keyboard_sink_id: Option<&'static str>,
     /// A see-through window (Electron's, Tauri's and winit's
     /// `transparent`): where the app draws nothing (no root background),
     /// the desktop shows, and translucent colors blend with it. The
@@ -252,6 +255,7 @@ impl Default for AppOptions {
             size: (1200, 800),
             host_full_screen_shortcut: true,
             work_area_window: None,
+            uia_keyboard_sink_id: None,
             transparent: false,
             skip_taskbar: false,
             components: Default::default(),
@@ -328,6 +332,9 @@ impl AppView {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
         surface.work_area_window.set(options.work_area_window);
+        surface
+            .uia_keyboard_sink_id
+            .set(options.uia_keyboard_sink_id);
         if options.notifications {
             crate::notifications::start_app(
                 &options.app_id,

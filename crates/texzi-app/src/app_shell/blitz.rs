@@ -35,6 +35,8 @@ pub(super) const DEFAULT_SHORTCUT: &str = "meta+b";
 const WINDOW_ID: &str = "texzi-blitz";
 const CLOSE_CONTROL_ID: &str = "texzi.blitz.close";
 #[cfg(windows)]
+pub(crate) const SOURCE_KEYBOARD_INPUT_ID: &str = "texzi.blitz.source.keyboard-input";
+#[cfg(windows)]
 pub(crate) const WORK_AREA_WINDOW: nsh_platform_windows::WorkAreaWindow =
     nsh_platform_windows::WorkAreaWindow {
         window_id: WINDOW_ID,
@@ -707,7 +709,11 @@ impl Blitz {
                     } else {
                         editor_ui.gate.source_mounted();
                         let sending = editor_ui.sending;
-                        editor()
+                        let editor = editor();
+                        #[cfg(windows)]
+                        let editor =
+                            editor.keyboard_input_id(Some(SharedString::from(SOURCE_KEYBOARD_INPUT_ID)));
+                        editor
                             .language(Some(SharedString::from("markdown")))
                             .font_size(px(14.5))
                             .line_height(px(24.0))
@@ -1147,6 +1153,39 @@ mod tests {
             .iter()
             .find_map(|item| label(item, "关闭闪写"))
             .unwrap();
+        #[cfg(windows)]
+        {
+            let input = opened
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::ViewProps { id, props }
+                        if props.test_id.as_deref() == Some(SOURCE_KEYBOARD_INPUT_ID) =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .expect("the source keyboard input is identified");
+            assert!(core.component_event(
+                input,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: "字🙂".into(),
+                    count: 1,
+                }
+            ));
+            let typed = core.commit().expect("typing updates the source document");
+            assert!(typed.items.iter().any(|item| {
+                matches!(
+                    item,
+                    MountItem::ViewProps { id, props }
+                        if *id == input
+                            && props.accessibility.value.as_ref().and_then(|v| v.text.as_deref())
+                                == Some("字🙂")
+                )
+            }));
+        }
         assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
         let closed = core.commit().expect("window closes");
         assert!(closed.items.iter().any(|item| {

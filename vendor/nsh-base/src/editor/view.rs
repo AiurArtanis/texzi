@@ -1603,7 +1603,11 @@ fn sink(ed: Ed, lh: impl Fn() -> Points + Clone + 'static) -> impl IntoElement {
     let content = ed.clone();
     let moved = ed.clone();
     let width_ed = ed.clone();
-    input()
+    let mut keyboard_input = input();
+    if let Some(id) = props.keyboard_input_id.get_untracked() {
+        keyboard_input = keyboard_input.test_id(&id);
+    }
+    keyboard_input
         .element_ref(&ed.input)
         .absolute()
         .left(move || Length::from(at.get().x))

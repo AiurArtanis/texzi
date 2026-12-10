@@ -1662,6 +1662,66 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_sink_has_no_value_pattern_and_remains_an_edit() {
+        const SINK_ID: &str = "fixture.document.keyboard-input";
+        let surface = Surface::new(Default::default());
+        let mount_input = |id, test_id: &str| {
+            let view = mount_control(
+                &surface,
+                id,
+                ROOT_ID,
+                ViewKind::Input,
+                Accessibility {
+                    label: Some("Markdown editor".into()),
+                    ..Default::default()
+                },
+            );
+            view.state_mut().props.test_id = Some(test_id.into());
+            simple(surface.key(), Some(&view))
+        };
+        let sink = mount_input(2, SINK_ID);
+        let ordinary = mount_input(3, "fixture.ordinary_input");
+
+        // SAFETY: both providers belong to this in-process, windowless fixture.
+        unsafe {
+            let value = sink
+                .GetPatternProvider(UIA_ValuePatternId)
+                .unwrap()
+                .cast::<IValueProvider>()
+                .unwrap();
+            surface.uia_keyboard_sink_id.set(Some(SINK_ID));
+            surface.record_events();
+
+            assert!(sink.GetPatternProvider(UIA_ValuePatternId).is_err());
+            assert!(ordinary.GetPatternProvider(UIA_ValuePatternId).is_ok());
+            assert_eq!(
+                value
+                    .SetValue(windows::core::w!("first\n  second"))
+                    .unwrap_err()
+                    .code(),
+                HRESULT(UIA_E_NOTSUPPORTED as i32)
+            );
+            assert_eq!(
+                value.Value().unwrap_err().code(),
+                HRESULT(UIA_E_NOTSUPPORTED as i32)
+            );
+            assert_eq!(
+                value.IsReadOnly().unwrap_err().code(),
+                HRESULT(UIA_E_NOTSUPPORTED as i32)
+            );
+            let kind = Var(sink.GetPropertyValue(UIA_ControlTypePropertyId).unwrap());
+            let kind = &*kind.0.Anonymous.Anonymous;
+            assert_eq!(kind.vt, VT_I4);
+            assert_eq!(kind.Anonymous.lVal, UIA_EditControlTypeId.0);
+            let name = Var(sink.GetPropertyValue(UIA_NamePropertyId).unwrap());
+            let name = &*name.0.Anonymous.Anonymous;
+            assert_eq!(name.vt, VT_BSTR);
+            assert_eq!(name.Anonymous.bstrVal.to_string(), "Markdown editor");
+        }
+        assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
     fn radio_menu_providers_expose_both_choices_and_keep_invoke_separate() {
         let surface = Surface::new(Default::default());
         surface.record_events();
