@@ -3,7 +3,11 @@ on:
   workflow_dispatch:
     inputs:
       probe_only:
-        description: Read-only runner preflight (false runs both owned-window arms)
+        description: Check runner and fixed package without starting Texzi
+        type: boolean
+        default: true
+      qualification_only:
+        description: Observe one reduced-at-start workbench without keys or SPI writes
         type: boolean
         default: true
 permissions:
@@ -19,6 +23,7 @@ jobs:
         shell: pwsh
         env:
           QA_PROBE_ONLY: ${{ inputs.probe_only }}
+          QA_QUALIFICATION_ONLY: ${{ inputs.qualification_only }}
           QA_ARTIFACT_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -220,6 +225,7 @@ jobs:
                   self.session = windows_call(kernel, "ProcessIdToSessionId", W.BOOL, W.DWORD, C.POINTER(W.DWORD))
                   self.foreground = windows_call(user, "GetForegroundWindow", W.HWND)
                   self.get_rect = windows_call(user, "GetWindowRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
+                  self.get_window = windows_call(user, "GetWindow", W.HWND, W.HWND, W.UINT)
                   self.is_zoomed = windows_call(user, "IsZoomed", W.BOOL, W.HWND)
                   self.is_iconic = windows_call(user, "IsIconic", W.BOOL, W.HWND)
                   self.window_style = windows_call(user, "GetWindowLongPtrW", C.c_ssize_t, W.HWND, C.c_int)
@@ -300,13 +306,17 @@ jobs:
                   return bool(result.value)
 
               def set_animation(self, enabled):
-                  require(origin_guard(os.environ) and os.environ.get("QA_PROBE_ONLY") == "false",
-                          "session animation write refused")
+                  require(origin_guard(os.environ) and os.environ.get("QA_PROBE_ONLY") == "false"
+                          and os.environ.get("QA_QUALIFICATION_ONLY") == "false", "session animation write refused")
                   self.check()
                   # SET takes the BOOL value in pvParam. No profile update and no broadcast.
                   require(type(enabled) is bool and self.spi(0x1043, 0, C.c_void_p(int(enabled)), 0),
                           "SPI_SETCLIENTAREAANIMATION failed")
                   require(self.animation() is enabled, "animation preference readback differs")
+
+              def visible_popup(self, window):
+                  popup = self.get_window(window, 6)  # GW_ENABLEDPOPUP
+                  return bool(popup and popup != window and self.visible(popup))
 
               def geometry(self, window):
                   def bounds(rect):
@@ -334,6 +344,7 @@ jobs:
                           focus = {
                               "activeHwnd": info.hwndActive,
                               "focusHwnd": info.hwndFocus,
+                              "menuMode": bool(info.flags & 0x1C),
                               "caretHwnd": info.hwndCaret,
                               "caretClientRect": bounds(info.rcCaret) if info.hwndCaret else None,
                           }
@@ -353,14 +364,28 @@ jobs:
                           "guiThread": thread or None, "nativeFocus": focus}
 
 
-          def nodes(value):
+          def automation_id(node):
+              native = node.get("native_id") or {}
+              return native.get("value") if native.get("kind") == "automation_id" else None
+
+
+          def nodes(value, ancestors=()):
               if isinstance(value, dict):
                   if "role" in value:
-                      yield value
-                  yield from nodes(value.get("children", []))
+                      menu = value if value["role"] == "menu" else (ancestors[-1] if ancestors else {})
+                      parents = ancestors if menu is value else ancestors[:-1]
+                      title_path = (len(parents) == 2 and parents[0].get("role") == "window"
+                                    and parents[1].get("role") == "group" and automation_id(parents[1]) == "TitleBar")
+                      collapsed = all("expanded" not in (node.get("states") or []) for node in (menu, value))
+                      system_chrome = (title_path and collapsed and menu.get("role") == "menu"
+                                       and automation_id(menu) == "SystemMenuBar"
+                                       and (menu is value or (value["role"] == "menuitem"
+                                            and not value.get("children") and "haspopup" in (value.get("states") or []))))
+                      yield value | {"staticSystemMenu": system_chrome}
+                  yield from nodes(value.get("children", []), (*ancestors, value))
               elif isinstance(value, list):
                   for child in value:
-                      yield from nodes(child)
+                      yield from nodes(child, ancestors)
 
 
           class Agent:
@@ -396,7 +421,7 @@ jobs:
 
 
           class Owned:
-              def __init__(self, desk, agent, process, app_name, title, receipt):
+              def __init__(self, desk, agent, process, app_name, title, receipt, *, request_focus=True):
                   self.desk, self.agent, self.process = desk, agent, process
                   self.receipt = receipt
                   self.generation = desk.generation(process)
@@ -422,7 +447,8 @@ jobs:
                   expected = f"windows-proc-v1:{self.generation // 10_000_000}:{self.generation % 10_000_000}"
                   require(row.get("process_instance") == expected, "Agent Desktop process generation mismatch")
                   self.desk.observe(process, self.hwnd, self.generation, foreground=False)
-                  self.agent.call("focus-window", "--window-id", self.ident, "--headed", required=False)
+                  if request_focus:
+                      self.agent.call("focus-window", "--window-id", self.ident, "--headed", required=False)
                   wait_until(lambda: desk.foreground() == self.hwnd, "owned target did not gain foreground", 4)
                   receipt["windowId"] = self.ident
                   self.observe("activated")
@@ -434,13 +460,19 @@ jobs:
               def tree(self, label):
                   self.observe(label)
                   value = self.agent.call("snapshot", "--window-id", self.ident, "--include-bounds", "--max-depth", "22")
-                  require(value["data"].get("complete") and value["data"].get("window", {}).get("id") == self.ident,
+                  snapshot = value["data"]
+                  self.receipt["snapshotQualification"] = {
+                      "phase": label, "complete": snapshot.get("complete") is True,
+                      "sameWindow": snapshot.get("window", {}).get("id") == self.ident,
+                  }
+                  require(snapshot.get("complete") and snapshot.get("window", {}).get("id") == self.ident,
                           "snapshot is incomplete or belongs to a different window")
                   self.observe(label + "-readback")
                   return list(nodes(value["data"]["tree"]))
 
               def press(self, key, phase, clock):
-                  self.observe(phase + "-before")
+                  geometry = qualified_geometry(self, phase + "-before-key")
+                  require(not geometry["menuMode"] and not geometry["ownedPopup"], "an owned native menu or popup is active")
                   clock["start"] = time.perf_counter_ns()
                   response = self.agent.call("press", key, "--window-id", self.ident, "--headed", required=False)
                   clock["return"] = time.perf_counter_ns()
@@ -484,10 +516,10 @@ jobs:
               return env
 
 
-          def cleanup(process, owned, receipt):
+          def cleanup(process, owned, receipt, *, keys=True):
               if not process:
                   return
-              if process.poll() is None and owned is not None:
+              if process.poll() is None and owned is not None and keys:
                   try:
                       owned.observe("cleanup-before")
                       reply = owned.agent.call("press", "alt+f4", "--window-id", owned.ident,
@@ -553,6 +585,8 @@ jobs:
                       "owned window geometry is incomplete")
               g["focus"] = owned_focus(d, owned.hwnd, native["focusHwnd"])
               g["caret"] = owned_focus(d, owned.hwnd, native["caretHwnd"])
+              g["menuMode"] = native["menuMode"]
+              g["ownedPopup"] = d.visible_popup(owned.hwnd)
               require(native["activeHwnd"] == owned.hwnd and g["focus"] in ("root", "owned-child"),
                       "owned native focus is not qualified")
               return g
@@ -565,6 +599,9 @@ jobs:
               focus = [n["bounds"] for n in visible if n.get("role") == "textfield"
                        and "focused" in (n.get("states") or [])]
               midpoint = sum(geometry["dwmWindowRect"][i] for i in (0, 2)) / 2
+              overlay_roles = ("dialog", "menu", "menuitem", "listbox")
+              menu_nodes = [n for n in visible if n.get("role") in overlay_roles]
+              overlays = [n for n in menu_nodes if not n.get("staticSystemMenu")]
               return {
                   "left": any("QA110_LEFT_ANCHOR" in n for n in all_names),
                   "right": any("QA110_RIGHT_BODY" in n for n in all_names),
@@ -574,8 +611,14 @@ jobs:
                   "focusedRight": len(focus) == 1 and focus[0]["x"] > midpoint,
                   "anchors": [n for n in all_names if n.startswith("转到行/列")],
                   "headers": [n for n in all_names if re.fullmatch(r"折叠正文 · QA110R-\d\d", n)],
-                  "overlay": any(n.get("role") in ("dialog", "menu", "menuitem", "listbox")
-                                 and n.get("name") not in ("系统", "系统菜单栏") for n in visible),
+                  "overlay": bool(overlays or geometry["menuMode"] or geometry["ownedPopup"]),
+                  "nativeMenuMode": geometry["menuMode"],
+                  "ownedPopup": geometry["ownedPopup"],
+                  "menuNodes": [{"role": n["role"], "staticSystemMenu": bool(n.get("staticSystemMenu")),
+                                 "expanded": "expanded" in (n.get("states") or []), "bounds": n["bounds"]}
+                                for n in menu_nodes[:20]],
+                  "knownRoles": {role: sum(n.get("role") == role for n in visible) for role in
+                                 ("button", "textfield", "group", "slider", *overlay_roles)},
               }
 
 
@@ -584,15 +627,36 @@ jobs:
               return state == (not zen, True, not zen, zen) and not ui["overlay"]
 
 
-          def allow_first_focus(owned):
+          def save_qualification(owned, out, label, last):
+              # Keep fixture predicates and role categories, plus one same-window image.
+              owned.receipt.setdefault("qualifications", {})[label] = last
+              try:
+                  owned.frame(out, label)
+              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                  last["frameFailure"] = public_error(error)
+
+
+          def allow_first_focus(owned, out, qualification_only):
               # Same right group tab as the established dual-group fixture.
+              last = {}
               def mounted():
                   tree = owned.tree("right-focus-mount")
                   geometry = qualified_geometry(owned, "right-focus-mount")
                   ui = pose(tree, geometry)
-                  return (tree, ui) if is_pose(ui, False) else None
+                  last.update(geometry=geometry, uia=ui, ordinaryPose=is_pose(ui, False))
+                  return (tree, ui) if last["ordinaryPose"] else None
 
-              tree, ui = wait_until(mounted, "dual workbench did not mount", 10)
+              try:
+                  tree, ui = wait_until(mounted, "dual workbench did not mount", 10)
+              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                  last["reason"] = public_error(error)
+                  save_qualification(owned, out, "right-focus-unqualified", last)
+                  if qualification_only:
+                      return
+                  raise
+              if qualification_only:
+                  save_qualification(owned, out, "reduced-qualification", last)
+                  return
               if ui["focusedRight"]:
                   return
               refs = [n.get("ref_id") for n in tree if n.get("role") == "button"
@@ -607,15 +671,24 @@ jobs:
 
 
           def capture_pose(owned, out, label, zen):
+              last = {}
+
               def ready():
                   tree = owned.tree(label + "-uia")
                   geometry = qualified_geometry(owned, label)
                   ui = pose(tree, geometry)
                   focus_matches = len(ui["focusedTextfields"]) == 1 if zen else ui["focusedRight"]
-                  if is_pose(ui, zen) and focus_matches and ui["headers"] and (zen or len(ui["anchors"]) == 1):
+                  last.update(geometry=geometry, uia=ui, poseMatches=is_pose(ui, zen), focusMatches=focus_matches,
+                              headingsPresent=bool(ui["headers"]), anchorCount=len(ui["anchors"]))
+                  if last["poseMatches"] and focus_matches and ui["headers"] and (zen or len(ui["anchors"]) == 1):
                       return {"geometry": geometry, "uia": ui}
 
-              value = wait_until(ready, "owned UIA pose or focused editor was not confirmed for " + label, 12)
+              try:
+                  value = wait_until(ready, "owned UIA pose or focused editor was not confirmed for " + label, 12)
+              except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                  last["reason"] = public_error(error)
+                  save_qualification(owned, out, label + "-unqualified", last)
+                  raise
               owned.receipt.setdefault("stages", {})[label] = value
               owned.frame(out, label)
               require("sha256" in owned.receipt["windowFrames"][label], "owned screenshot unavailable")
@@ -715,7 +788,7 @@ jobs:
               result.setdefault("independentNativeReads", {})[label] = value
 
 
-          def run_arm(enabled, exe, root, evidence, base_env, desktop, agent, result):
+          def run_arm(enabled, exe, root, evidence, base_env, desktop, agent, result, *, qualification_only=False):
               name = "normal" if enabled else "reduced"
               out, private = evidence / name, root / name
               out.mkdir()
@@ -731,7 +804,9 @@ jobs:
               seed_profile(env, paths)
               session = desktop.check()["session"]
               result["phase"] = "setting"
-              if desktop.animation() is not enabled:
+              if qualification_only:
+                  require(not enabled and desktop.animation() is False, "runner was not reduced at start")
+              elif desktop.animation() is not enabled:
                   desktop.set_animation(enabled)
               child_animation(env, result, "before-launch", enabled, session)
               process = owned = None
@@ -741,10 +816,16 @@ jobs:
                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                              creationflags=subprocess.CREATE_NO_WINDOW)
                   result["spawnPid"] = process.pid
-                  owned = Owned(desktop, agent, process, exe.name, lambda title: "QA-right-zen.md" in title, result)
+                  owned = Owned(desktop, agent, process, exe.name, lambda title: "QA-right-zen.md" in title, result,
+                                request_focus=not qualification_only)
                   child_animation(env, result, "after-launch", enabled, session)
                   result["phase"] = "before-enter"
-                  allow_first_focus(owned)
+                  allow_first_focus(owned, out, qualification_only)
+                  if qualification_only:
+                      require(any("sha256" in frame for frame in result.get("windowFrames", {}).values()),
+                              "qualification did not capture an owned frame")
+                      result.update(status="qualification-observed", phase="complete")
+                      return
                   before = capture_pose(owned, out, "ordinary", False)
                   normal = before["geometry"]
                   origin, target = normal["outer"], normal["monitor"]["rect"]
@@ -772,7 +853,7 @@ jobs:
                           and result["documentsUnchanged"] and desktop.animation() is enabled,
                           "restored geometry, right anchor, document, or preference differs")
               finally:
-                  cleanup(process, owned, result)
+                  cleanup(process, owned, result, keys=not qualification_only)
               require(result.get("processExit") == 0 and not result.get("terminatedOwnedProcess"),
                       "owned process did not close normally")
               result.update(status="functional-pass", phase="complete")
@@ -861,7 +942,8 @@ jobs:
                   return 0
               require(origin_guard(os.environ) and os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"),
                       "outside the exact hosted Windows dispatch")
-              require(os.environ.get("QA_PROBE_ONLY") in ("true", "false"), "missing explicit hosted mode")
+              require(all(os.environ.get(k) in ("true", "false") for k in ("QA_PROBE_ONLY", "QA_QUALIFICATION_ONLY")),
+                      "missing explicit hosted mode")
               if sys.argv[1:] == ["--read-hosted-animation"]:
                   desktop = Desktop()
                   print(json.dumps({"desktop": desktop.check(), "enabled": desktop.animation()}))
@@ -874,7 +956,8 @@ jobs:
               evidence.mkdir()
               receipt = {"schema": 1, "run": os.environ.get("GITHUB_RUN_ID"), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
                          "workflowCommit": os.environ.get("GITHUB_SHA"), "arms": {},
-                         "probeOnly": os.environ["QA_PROBE_ONLY"] == "true"}
+                         "probeOnly": os.environ["QA_PROBE_ONLY"] == "true",
+                         "qualificationOnly": os.environ["QA_QUALIFICATION_ONLY"] == "true"}
               env = dict(os.environ, AGENT_DESKTOP_HOME=str(root / "agent-state"))
               original = None
               try:
@@ -886,11 +969,13 @@ jobs:
                   agent.configure(receipt)
                   exe = prepare_texzi(root, receipt, token)
                   if not receipt["probeOnly"]:
-                      for enabled in (True, False):
+                      modes = (False,) if receipt["qualificationOnly"] else (True, False)
+                      for enabled in modes:
                           arm = {"status": "blocked", "clientAreaAnimation": enabled}
                           receipt["arms"]["normal" if enabled else "reduced"] = arm
                           try:
-                              run_arm(enabled, exe, root, evidence, env, desk, agent, arm)
+                              run_arm(enabled, exe, root, evidence, env, desk, agent, arm,
+                                      qualification_only=receipt["qualificationOnly"])
                           except (Halt, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                               arm["reason"] = public_error(error)
                               # An unretired owned instance blocks the next mode.
@@ -909,7 +994,7 @@ jobs:
               finally:
                   if original is not None:
                       try:
-                          if not receipt["probeOnly"]:
+                          if not receipt["probeOnly"] and not receipt["qualificationOnly"]:
                               try:
                                   current = desk.animation()
                               except Halt:
@@ -922,7 +1007,11 @@ jobs:
                           receipt["restoreFailure"] = public_error(error)
                           receipt["verifiedRestored"] = False
                   report_file(evidence / "receipt.json", receipt)
-              passed = receipt["probeOnly"] or all(receipt["arms"].get(k, {}).get("status") == "functional-pass" for k in ("normal", "reduced"))
+              if receipt["qualificationOnly"]:
+                  passed = receipt["arms"].get("reduced", {}).get("status") == "qualification-observed"
+              else:
+                  passed = all(receipt["arms"].get(k, {}).get("status") == "functional-pass" for k in ("normal", "reduced"))
+              passed = receipt["probeOnly"] or passed
               return 0 if passed and receipt.get("verifiedRestored") and "preflightFailure" not in receipt else 1
 
 
