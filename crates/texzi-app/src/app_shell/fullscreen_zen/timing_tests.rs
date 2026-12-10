@@ -1214,20 +1214,35 @@ fn zen_clock_live_reduce_motion_after_exit_handoff_restores_the_committed_split_
 
 #[test]
 fn zen_exit_scroll_precedes_delayed_native_focus_reply() {
-    exit_scroll_with_native_focus_reply(false, false);
+    exit_scroll_with_native_focus_reply(ExitFocusReply::Delayed);
 }
 
 #[test]
 fn zen_exit_scroll_with_immediate_native_focus_reply() {
-    exit_scroll_with_native_focus_reply(true, false);
+    exit_scroll_with_native_focus_reply(ExitFocusReply::Immediate);
 }
 
 #[test]
 fn zen_exit_late_native_focus_reply_preserves_new_group_and_scroll() {
-    exit_scroll_with_native_focus_reply(false, true);
+    exit_scroll_with_native_focus_reply(ExitFocusReply::AfterGroupChange);
 }
 
-fn exit_scroll_with_native_focus_reply(immediate: bool, switch_group: bool) {
+#[test]
+fn zen_exit_late_native_focus_reply_does_not_refocus_an_inactive_window() {
+    exit_scroll_with_native_focus_reply(ExitFocusReply::AfterDeactivation);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitFocusReply {
+    Delayed,
+    Immediate,
+    AfterGroupChange,
+    AfterDeactivation,
+}
+
+fn exit_scroll_with_native_focus_reply(focus_case: ExitFocusReply) {
+    let immediate = focus_case == ExitFocusReply::Immediate;
+    let switch_group = focus_case == ExitFocusReply::AfterGroupChange;
     let runtime = folder_search_runtime();
     let _runtime = runtime.enter();
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
@@ -1355,6 +1370,33 @@ fn exit_scroll_with_native_focus_reply(immediate: bool, switch_group: bool) {
         );
         assert_eq!(returned, normal);
     }
+    if focus_case == ExitFocusReply::AfterDeactivation {
+        let shell = workbench.shell.clone();
+        let (mut state, focus_epoch) = inspect(&mut workbench.core, move || {
+            (
+                shell.window.state().expect("mounted window state"),
+                shell.goto_line.focus_epoch(),
+            )
+        });
+        assert!(state.focused);
+        state.focused = false;
+        workbench.set_environment(Environment {
+            window_state: Some(state),
+            ..Workbench::environment(false)
+        });
+        workbench.pump();
+        assert!(
+            workbench.sample().busy,
+            "the native reply must still be pending"
+        );
+        assert_active(&mut workbench, true);
+        let shell = workbench.shell.clone();
+        inspect(&mut workbench.core, move || {
+            assert!(!shell.window.state().expect("mounted window state").focused);
+            assert_eq!(shell.goto_line.focus_epoch(), focus_epoch);
+        });
+        assert!(workbench.focus.is_empty());
+    }
     let before_reply = panes(&mut workbench.core);
     if let Some(send) = delayed {
         send.send(false).unwrap();
@@ -1368,10 +1410,14 @@ fn exit_scroll_with_native_focus_reply(immediate: bool, switch_group: bool) {
         "late focus reply overwrote the current scroll"
     );
     assert_eq!(panes(&mut workbench.core), before_reply);
-    if !immediate && !switch_group {
+    if focus_case == ExitFocusReply::Delayed {
         assert_eq!(workbench.focus, [right_focus]);
     } else {
-        assert!(workbench.focus.is_empty());
+        assert!(
+            workbench.focus.is_empty(),
+            "the late reply unexpectedly requested focus: {:?}",
+            workbench.focus
+        );
     }
 }
 
