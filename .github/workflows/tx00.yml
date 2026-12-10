@@ -3,13 +3,13 @@ on:
   workflow_dispatch:
     inputs:
       include_quiet:
-        description: Collect Quiet 0.2.3 caret and selection diagnostics
+        description: Run the calibrated Quiet 0.2.3 folded paste
         type: boolean
         default: true
       include_reverse:
-        description: Attempt Texzi reverse and capture Quiet reverse diagnostics
+        description: Also attempt one qualified Quiet reverse selection
         type: boolean
-        default: true
+        default: false
 permissions:
   contents: read
   actions: read
@@ -24,7 +24,6 @@ jobs:
         env:
           QA_INCLUDE_QUIET: ${{ inputs.include_quiet }}
           QA_INCLUDE_REVERSE: ${{ inputs.include_reverse }}
-          QA_ARTIFACT_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $script = Join-Path $env:RUNNER_TEMP 'texzi-95f-hosted.py'
@@ -33,6 +32,7 @@ jobs:
           import ctypes as C
           from ctypes import wintypes as W
           import hashlib
+          import html
           import json
           import os
           from pathlib import Path
@@ -45,6 +45,7 @@ jobs:
           import time
           from urllib.request import Request, urlopen
           import zipfile
+          import zlib
 
           REF = "refs/heads/codex/v060-95f-hosted-qa"
           REPO = "AiurArtanis/texzi"
@@ -80,6 +81,32 @@ jobs:
               "run": 48481493060,
               "attempt": 1,
               "receiptSha256": "31aa8ad120fb968ac0edb19bf525a87796d51a0091ce461404df2db561f9a7d1",
+          }
+          PRIOR_REVERSE = {
+              "run": 48482935122,
+              "attempt": 1,
+              "receiptSha256": "119b0b19caa16bd919158b0afab4e3a549a361d67019abb2627fc33164f6bccc",
+          }
+          QUIET_FRAME_SIZE = (986, 616)
+          QUIET_CLIENT_SIZE = (984, 615)
+          QUIET_CLIENT_IN_FRAME = (1, 0)
+          QUIET_FOLDED = (395, 222)
+          QUIET_REVERSE_HEAD = (437, 188)
+          QUIET_CALIBRATION = {
+              "frameSha256": "6f436bf5ba337a6dd7e8fc3fc72112b2e8d2d258fc8eb5e2082ce4e33d2721e5",
+              "patches": {
+                  (342, 105, 542, 144): "19ba0a784ac368edc109a1e3d5748d25c4425bf715473c6f3a2a77e1466fca89",
+                  (357, 176, 473, 200): "76b004d924d5ad529df2bbb9cfd6b87c7e99a1a50dbcf7e94116cdbe7433d875",
+                  (346, 208, 436, 236): "d72349391b6208b29bd814599adbee817b14e67fcedb28723e2af3d875984dc2",
+                  (346, 245, 565, 271): "56cf12af030faee139d3cc692c57e9e804da90d6b926a2edd285c97797c63508",
+              },
+          }
+          QUIET_DRAG_TARGETS = {
+              "末": (439, 180, 452, 198), "尾": (455, 180, 468, 198),
+              "第": (349, 214, 361, 232), "二": (365, 214, 377, 232), "段": (381, 214, 393, 232),
+          }
+          QUIET_DRAG_NEIGHBORS = {
+              "bold-end": (421, 180, 431, 198), "开": (397, 214, 408, 232), "始": (413, 214, 423, 232),
           }
 
           PROBE = r"""
@@ -306,6 +333,8 @@ jobs:
                   self.client = windows_call(user, "GetClientRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
                   self.client_to_screen = windows_call(user, "ClientToScreen", W.BOOL, W.HWND,
                                                        C.POINTER(W.POINT))
+                  self.window_from_point = windows_call(user, "WindowFromPoint", W.HWND, W.POINT)
+                  self.root_window = windows_call(user, "GetAncestor", W.HWND, W.HWND, W.UINT)
                   self.gui_info = windows_call(user, "GetGUIThreadInfo", W.BOOL, W.DWORD,
                                                C.POINTER(GuiThreadInfo))
                   self.dpi_context = windows_call(user, "SetThreadDpiAwarenessContext", C.c_void_p,
@@ -390,6 +419,25 @@ jobs:
                           "clientOriginOnScreen": [screen.x, screen.y] if screen_ok else None,
                           "dwmWindowRect": bounds(frame) if frame_ok else None,
                           "guiThread": thread or None, "nativeFocus": focus}
+
+              def qualified_pointer_path(self, window, geometry, points):
+                  previous = self.dpi_context(-4)
+                  require(bool(previous), "per-monitor-v2 pointer coordinates unavailable")
+                  try:
+                      origin_x, origin_y = geometry["dwmWindowRect"][:2]
+                      for x, y in points:
+                          point = W.POINT(x - QUIET_CLIENT_IN_FRAME[0], y - QUIET_CLIENT_IN_FRAME[1])
+                          require(0 <= point.x < QUIET_CLIENT_SIZE[0] and 0 <= point.y < QUIET_CLIENT_SIZE[1],
+                                  "Quiet pointer sample is outside its client")
+                          require(self.client_to_screen(window, C.byref(point))
+                                  and (point.x, point.y) == (origin_x + x, origin_y + y),
+                                  "ClientToScreen disagrees with the calibrated capture")
+                          target = self.window_from_point(point)
+                          require(bool(target) and self.root_window(target, 2) == window,
+                                  "WindowFromPoint left the owned Quiet window")
+                      return [(origin_x + x, origin_y + y) for x, y in points]
+                  finally:
+                      self.dpi_context(previous)
 
 
           def nodes(value):
@@ -502,6 +550,38 @@ jobs:
                   require(response.get("ok") or disposition.get("delivery") in
                           ("delivered", "delivered_unverified"), "Agent Desktop did not deliver " + phase)
                   self.observe(phase + "-after")
+
+              def quiet_pointer(self, geometry, start, end=None):
+                  label = "quiet-click" if end is None else "quiet-reverse-drag"
+                  self.observe(label + "-before")
+                  require(same_quiet_placement(geometry, self.desk.geometry(self.hwnd)),
+                          "Quiet placement changed before pointer input")
+                  if end is None:
+                      local = [start]
+                  else:
+                      n = max(abs(a - b) for a, b in zip(start, end))
+                      local = [tuple(round(a + (b - a) * step / n) for a, b in zip(start, end))
+                               for step in range(n + 1)]
+                  screen = self.desk.qualified_pointer_path(self.hwnd, geometry, local)
+                  self.observe(label + "-hit-qualified")
+                  point = lambda loc: f"{loc[0]},{loc[1]}"
+                  if end is None:
+                      args = ("mouse-click", "--xy", point(screen[0]), "--count", "1", "--headed")
+                  else:
+                      args = ("drag", "--from-xy", point(screen[0]), "--to-xy", point(screen[-1]),
+                              "--duration", "380", "--drop-delay", "0", "--headed")
+                  response = self.agent.call(*args, required=False)
+                  outcome = response.get("data") if response.get("ok") else response.get("error")
+                  disposition = (outcome or {}).get("disposition", {})
+                  self.receipt.setdefault("actions", []).append({
+                      "phase": label, "command": args[0], "clientFramePoints": [local[0], local[-1]],
+                      "screenEndpoints": [screen[0], screen[-1]], "hitTestedSamples": len(screen),
+                      "ok": response.get("ok"), "code": (response.get("error") or {}).get("code"),
+                      "delivery": disposition.get("delivery"), "retry": disposition.get("retry"),
+                  })
+                  require(response.get("ok") or disposition.get("delivery") in
+                          ("delivered", "delivered_unverified"), "Agent Desktop did not deliver " + label)
+                  self.observe(label + "-after")
 
               def frame(self, directory, name):
                   self.observe(name + "-frame")
@@ -673,22 +753,172 @@ jobs:
               }
 
 
-          def quiet_position(owned, output, mode):
-              record_quiet_position(owned, output, "quiet-initial")
-              owned.frame(output, "quiet-initial")
-              # Capture where the previous folded navigation actually lands. A visible
-              # caret without a verified document coordinate cannot authorize paste.
+          def png_rgba_rows(path):
+              """Decode the fixed Agent Desktop PNG shape, without external screen capture."""
+              width, height = QUIET_FRAME_SIZE
+              data = path.read_bytes()
+              require(len(data) <= 4_000_000 and data[:8] == b"\x89PNG\r\n\x1a\n"
+                      and data[12:16] == b"IHDR" and data[24:29] == b"\x08\x06\x00\x00\x00"
+                      and (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")) == (width, height),
+                      "Quiet frame is not the calibrated 986x616 RGBA capture")
+              pos, chunks = 8, []
+              while pos + 12 <= len(data):
+                  size = int.from_bytes(data[pos:pos + 4], "big")
+                  require(pos + 12 + size <= len(data), "truncated Quiet PNG")
+                  kind = data[pos + 4:pos + 8]
+                  if kind == b"IDAT":
+                      chunks.append(data[pos + 8:pos + 8 + size])
+                  if kind == b"IEND":
+                      break
+                  pos += 12 + size
+              require(kind == b"IEND" and chunks, "Quiet PNG has no complete image data")
+              stride = width * 4
+              expected = (stride + 1) * height
               try:
-                  owned.press("ctrl+home", "quiet-document-start")
-                  for i in range(len("第一段 bold 末尾") + 1 + len("第二段")):
-                      owned.press("right", f"quiet-navigate-{i + 1}")
-              finally:
-                  record_quiet_position(owned, output, "quiet-after-navigation")
-                  for index in range(3):
-                      owned.frame(output, f"quiet-caret-sample-{index + 1}")
-                      if index < 2:
-                          time.sleep(.28)
-              raise Halt("Quiet " + mode + " location needs a qualified caret or selection from the captured window")
+                  decoder = zlib.decompressobj()
+                  raw = decoder.decompress(b"".join(chunks), expected + 1)
+              except zlib.error:
+                  raise Halt("invalid Quiet PNG image data") from None
+              require(decoder.eof and len(raw) == expected, "unexpected Quiet PNG row length")
+              rows, above = [], bytes(stride)
+              for at in range(0, expected, stride + 1):
+                  kind, row = raw[at], bytearray(raw[at + 1:at + stride + 1])
+                  require(kind <= 4, "unexpected Quiet PNG filter")
+                  if kind:
+                      for i in range(stride):
+                          left = row[i - 4] if i >= 4 else 0
+                          up = above[i]
+                          if kind == 1:
+                              value = left
+                          elif kind == 2:
+                              value = up
+                          elif kind == 3:
+                              value = (left + up) // 2
+                          else:
+                              upper_left = above[i - 4] if i >= 4 else 0
+                              a, b, c = abs(up - upper_left), abs(left - upper_left), abs(left + up - 2 * upper_left)
+                              value = left if a <= min(b, c) else up if b <= c else upper_left
+                          row[i] = (row[i] + value) & 255
+                  above = bytes(row)
+                  rows.append(above)
+              return rows
+
+
+          def quiet_patch_hash(rows, patch):
+              x0, y0, x1, y1 = patch
+              rgb = bytes(channel for y in range(y0, y1) for x in range(x0, x1)
+                          for channel in rows[y][4 * x:4 * x + 3])
+              return digest(rgb)
+
+
+          def same_quiet_placement(before, after):
+              return all(before.get(key) == after.get(key) for key in
+                         ("dpi", "coordinateContext", "clientRect", "clientOriginOnScreen", "dwmWindowRect"))
+
+
+          def require_quiet_layout(owned, geometry):
+              frame = geometry["dwmWindowRect"] or []
+              client = geometry["clientRect"] or []
+              origin = geometry["clientOriginOnScreen"] or []
+              focus = geometry["nativeFocus"] or {}
+              require(geometry["dpi"] == 96 and geometry["coordinateContext"] == "per-monitor-v2"
+                      and len(frame) == 4 and (frame[2] - frame[0], frame[3] - frame[1]) == QUIET_FRAME_SIZE
+                      and client == [0, 0, *QUIET_CLIENT_SIZE] and len(origin) == 2
+                      and (origin[0] - frame[0], origin[1] - frame[1]) == QUIET_CLIENT_IN_FRAME
+                      and focus.get("activeHwnd") == owned.hwnd and focus.get("focusHwnd") == owned.hwnd,
+                      "Quiet DPI, client/frame geometry, or native focus does not match the calibration")
+
+
+          def quiet_frame(owned, output, label, geometry):
+              owned.frame(output, label)
+              current = owned.desk.geometry(owned.hwnd)
+              require_quiet_layout(owned, current)
+              require(same_quiet_placement(geometry, current), "Quiet geometry changed during capture")
+              path = output / (label + ".png")
+              require(path.is_file(), "Quiet scoped frame unavailable")
+              return png_rgba_rows(path)
+
+
+          def caret_blink(first, second):
+              # A qualified pair differs in only a narrow vertical stripe in the
+              # document. In particular, the known wrong first-row caret must fail.
+              delta = [(x, y) for y in range(169, 307) for x in range(340, 574)
+                       if first[y][x * 4:x * 4 + 3] != second[y][x * 4:x * 4 + 3]]
+              if not delta:
+                  return None
+              columns = sorted({x for x, _ in delta})
+              ys = [y for _, y in delta]
+              if (set(columns).issubset(range(393, 398)) and len(columns) <= 3
+                      and 208 <= min(ys) <= max(ys) <= 235
+                      and 14 <= len(set(ys)) <= 23 and len(delta) >= 16):
+                  return {"columns": columns, "yRange": [min(ys), max(ys)], "changedPixels": len(delta)}
+              return None
+
+
+          def highlight_count(rows, rect):
+              x0, y0, x1, y1 = rect
+              def highlighted(pixel):
+                  r, g, b = pixel
+                  return 125 <= r <= 238 and b - r >= 12 and b - g >= 6
+              return sum(highlighted(rows[y][4 * x:4 * x + 3])
+                         for x in range(x0, x1) for y in range(y0, y1))
+
+
+          def quiet_position(owned, agent, output, mode):
+              record_quiet_position(owned, output, "quiet-initial")
+              geometry = owned.desk.geometry(owned.hwnd)
+              # Leave the original image even when the VM's layout drifts.
+              owned.frame(output, "quiet-initial")
+              current = owned.desk.geometry(owned.hwnd)
+              require_quiet_layout(owned, current)
+              require(same_quiet_placement(geometry, current), "Quiet geometry changed at calibration")
+              initial = output / "quiet-initial.png"
+              require(initial.is_file(), "Quiet calibration frame unavailable")
+              baseline = png_rgba_rows(initial)
+              matches = [quiet_patch_hash(baseline, area) == expected
+                         for area, expected in QUIET_CALIBRATION["patches"].items()]
+              owned.receipt["quietCalibration"] = {"referenceSha256": QUIET_CALIBRATION["frameSha256"],
+                                                   "patchMatches": matches, "geometry": geometry}
+              require(all(matches), "Quiet visible file/title or paragraph pixels differ from the reference")
+
+              owned.quiet_pointer(geometry, QUIET_FOLDED)
+              earlier = []
+              for i in range(7):
+                  if i:
+                      time.sleep(.23)
+                  name = f"quiet-caret-sample-{i + 1}"
+                  latest = quiet_frame(owned, output, name, geometry)
+                  blink = next(((other, proof) for other, row in earlier
+                                if (proof := caret_blink(row, latest))), None)
+                  if blink:
+                      owned.receipt["quietCaretProof"] = {"frames": [blink[0], name], **blink[1]}
+                      break
+                  earlier.append((name, latest))
+              require("quietCaretProof" in owned.receipt, "Quiet caret did not blink at 第二段｜开始")
+              record_quiet_position(owned, output, "quiet-after-click")
+              if mode == "folded":
+                  return
+
+              owned.quiet_pointer(geometry, QUIET_FOLDED, QUIET_REVERSE_HEAD)
+              selected = quiet_frame(owned, output, "quiet-reverse-highlight", geometry)
+              target = {k: highlight_count(selected, box) for k, box in QUIET_DRAG_TARGETS.items()}
+              neighbors = {k: highlight_count(selected, box) for k, box in QUIET_DRAG_NEIGHBORS.items()}
+              owned.receipt["quietReverseHighlight"] = {"targets": target, "unselectedNeighbors": neighbors}
+              require(all(n >= 65 for n in target.values()) and all(n <= 8 for n in neighbors.values()),
+                      "Quiet did not visibly select exactly the five target glyphs")
+              sentinel = "QA95F copy-check sentinel"
+              agent.set_text(sentinel)
+              owned.press("ctrl+c", "quiet-verify-reverse-copy")
+              text = agent.clipboard_text()
+              if text == sentinel:
+                  try:
+                      text = wait_until(lambda: (t if (t := agent.clipboard_text()) != sentinel else None),
+                                        "Quiet did not provide selection clipboard text", 2)
+                  except Halt:
+                      pass
+              owned.receipt["quietReverseCopy"] = copy_diagnostic(text)
+              require(text in (REVERSE_TEXT, REVERSE_TEXT.replace("\n\n", "\n")),
+                      "Quiet selection copy differs from the five target glyphs and block break")
 
 
           def position_editor(owned, agent, app, mode, output):
@@ -717,7 +947,7 @@ jobs:
                   require(rich and editor and matched, "Texzi editor mode, focus, or exact selection count not proven")
                   return
 
-              quiet_position(owned, output, mode)
+              quiet_position(owned, agent, output, mode)
 
 
           def save_stage(owned, document, guard, out, name, condition):
@@ -750,20 +980,57 @@ jobs:
               return data
 
 
-          def quiet_paste_landed(data, mode):
+          def quiet_content_form(text):
+              text = html.unescape(normalize(text))
+              text = re.sub(r"\\([\\\x21-\x2f\x3a-\x40\x5b-\x60\x7b-\x7e])", r"\1", text)
+              text = re.sub(r"(?:__|\*\*|<strong>)bold(?:__|\*\*|</strong>)", "bold", text)
+              text = text.replace("'标题'", '"标题"')
+              return "".join(text.split())
+
+
+          def quiet_paste_effect(data, mode):
               text = normalize(data.decode("utf-8-sig"))
               left = SOURCE[:END if mode == "folded" else START].decode()
-              left = left.replace("__bold__", "**bold**")
-              normalized = text.replace("__bold__", "**bold**")
-              if not normalized.startswith(left):
-                  return False
-              remainder, sep, _ = normalized[len(left):].partition("开始。")
-              if not sep:
-                  return False
-              if [re.sub(r"^\s*\\?[-*+]\s*", "", row).strip()
-                  for row in remainder.splitlines() if row.strip()] != ["前项", "第二项", "尾项"]:
-                  return False
-              return True
+              right = SOURCE[END:].decode()
+              counts = {word: text.count(word) for word in ("前项", "第二项", "尾项")}
+              break_between = r"(?:[ \t]*\n\s*|[ \t]*<br\s*/?>\s*)"
+              marker = r"(?:\\?[-*+][ \t]*)?"
+              match = re.search(f"{marker}前项{break_between}{marker}第二项{break_between}{marker}尾项(?=\\s*开始。)", text)
+              before, after = (text[:match.start()], text[match.end():]) if match else ("", "")
+              left_content = bool(match) and quiet_content_form(before) == quiet_content_form(left)
+              right_content = bool(match) and quiet_content_form(after) == quiet_content_form(right)
+              definition = next((line for line in text.splitlines() if re.match(r"^\s*\\?\[id\\?\]:", line)), None)
+              ampersand = "&amp;" if "&amp;" in after else "&" if "&" in after else None
+              bold = next((mark for mark in ("__bold__", "**bold**", "<strong>bold</strong>", "bold")
+                           if mark in before), None)
+              return {
+                  "insertedLineOccurrences": counts, "threeLinesBeforeStart": bool(match) and all(n == 1 for n in counts.values()),
+                  "leftKnownContentRetained": left_content, "rightKnownContentRetained": right_content,
+                  "exteriorBytesExact": data.startswith(left.encode()) and data.endswith(right.encode()),
+                  "spelling": {"bold": bold, "ampersand": ampersand,
+                               "definitionExact": definition == SOURCE.decode().splitlines()[-1],
+                               "definitionSha256": digest(definition.encode()) if definition else None},
+              }
+
+
+          def quiet_paste_landed(data, mode):
+              result = quiet_paste_effect(data, mode)
+              return all(result[key] for key in
+                         ("threeLinesBeforeStart", "leftKnownContentRetained", "rightKnownContentRetained"))
+
+
+          def byte_change(before, after):
+              prefix = 0
+              while prefix < min(len(before), len(after)) and before[prefix] == after[prefix]:
+                  prefix += 1
+              suffix = 0
+              limit = min(len(before), len(after)) - prefix
+              while suffix < limit and before[-1 - suffix] == after[-1 - suffix]:
+                  suffix += 1
+              return {"firstChangedOffset": prefix if before != after else None,
+                      "oldChangedSpan": [prefix, len(before) - suffix],
+                      "newChangedSpan": [prefix, len(after) - suffix],
+                      "oldBytes": len(before), "newBytes": len(after)}
 
 
           def run_arm(app, mode, exe, root, evidence, base_env, desk, agent, result):
@@ -810,24 +1077,33 @@ jobs:
                                          lambda data: data == texzi_oracle(mode))
                   else:
                       after = save_stage(owned, document, guard, out, "after-paste",
-                                         lambda data: quiet_paste_landed(data, mode))
+                                         lambda data: data != SOURCE)
+                      result["quietPasteEffect"] = quiet_paste_effect(after, mode)
                   result["exactTexziPlainTextOracle"] = after == texzi_oracle(mode)
-                  result["exteriorBytesExact"] = (
-                      after.startswith(SOURCE[:END if mode == "folded" else START])
-                      and after.endswith(SOURCE[END:])
-                  )
+                  left = SOURCE[:END if mode == "folded" else START]
+                  result["exteriorBytesExact"] = after.startswith(left) and after.endswith(SOURCE[END:])
+                  result["pasteByteChange"] = byte_change(SOURCE, after)
                   owned.frame(out, "saved-after-paste")
                   result["phase"] = "undo-once"
                   owned.press("ctrl+z", "undo-once")
                   undone = save_stage(owned, document, guard, out, "after-undo", lambda data: data != after)
                   result["undoExact"] = undone == SOURCE
+                  result["undoByteChangeFromOriginal"] = byte_change(SOURCE, undone)
                   result["phase"] = "redo-once"
                   owned.press(REDO[app], "redo-once")
-                  save_stage(owned, document, guard, out, "after-redo", lambda data: data == after)
-                  result["redoExact"] = True
+                  redone = save_stage(owned, document, guard, out, "after-redo",
+                                      lambda data: data != undone if app == "quiet" else data == after)
+                  result["redoExact"] = redone == after
+                  result["redoByteChangeFromFirstSave"] = byte_change(after, redone)
+                  if app == "quiet":
+                      result["quietRedoEffect"] = quiet_paste_effect(redone, mode)
                   result["phase"] = "byte-compare"
+                  if app == "quiet":
+                      require(quiet_paste_landed(after, mode), "Quiet paste position, occurrences or exterior content differ")
                   require(result["undoExact"], "one Undo changed the document but did not restore original bytes")
-                  require(result["exteriorBytesExact"], "paste changed bytes outside the qualified source range")
+                  require(result["redoExact"], "one Redo did not reproduce the first saved paste bytes")
+                  if app == "texzi":
+                      require(result["exteriorBytesExact"], "paste changed bytes outside the qualified source range")
               finally:
                   cleanup(process, owned, result)
                   result["guardAfter"] = file_id(guard)
@@ -868,7 +1144,7 @@ jobs:
               require(not sys.argv[1:] and origin_guard(os.environ), "dispatch scope refused")
               require(os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64"),
                       "expected Windows x64")
-              token = os.environ.pop("QA_ARTIFACT_TOKEN", "")
+              os.environ.pop("QA_ARTIFACT_TOKEN", None)
               base = Path(os.environ["RUNNER_TEMP"])
               root, evidence = base / "texzi-95f-private", base / "texzi-95f-evidence"
               root.mkdir()
@@ -877,7 +1153,7 @@ jobs:
               receipt = {"schema": 1, "run": os.environ.get("GITHUB_RUN_ID"),
                          "attempt": os.environ.get("GITHUB_RUN_ATTEMPT"), "workflowCommit": os.environ.get("GITHUB_SHA"),
                          "source": digest(SOURCE), "clipboardFormat": "text/plain", "clipboardPayload": digest(PAYLOAD.encode()),
-                         "arms": {}, "priorResults": {"texzi-folded": PRIOR_FOLDED},
+                         "arms": {}, "priorResults": {"texzi-folded": PRIOR_FOLDED, "texzi-reverse": PRIOR_REVERSE},
                          "probe": {"status": "blocked", "phase": "desktop-preflight"}}
               env = dict(os.environ)
               env["AGENT_DESKTOP_HOME"] = str(root / "agent-state")
@@ -895,15 +1171,14 @@ jobs:
               try:
                   prior_cleanup_failed = False
                   reverse_requested = os.environ.get("QA_INCLUDE_REVERSE") == "true"
-                  for app, enabled in [("texzi", reverse_requested),
-                                       ("quiet", os.environ.get("QA_INCLUDE_QUIET") == "true")]:
-                      modes = ["folded"] if app == "quiet" else []
+                  for app, enabled in [("quiet", os.environ.get("QA_INCLUDE_QUIET") == "true")]:
+                      modes = ["folded"]
                       if reverse_requested:
                           modes.append("reverse")
                       prep_failure, exe = None, None
                       if enabled and not prior_cleanup_failed and receipt["probe"]["status"] == "pass":
                           try:
-                              exe = prepare_texzi(root, receipt, token) if app == "texzi" else prepare_quiet(root, receipt)
+                                  exe = prepare_quiet(root, receipt)
                           except (Halt, OSError, ValueError, KeyError, zipfile.BadZipFile,
                                   subprocess.SubprocessError) as error:
                               prep_failure = public_error(error)
