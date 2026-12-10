@@ -312,18 +312,18 @@ jobs:
                   def bounds(rect):
                       return [rect.left, rect.top, rect.right, rect.bottom]
 
-                  client, screen, frame = W.RECT(), W.POINT(), W.RECT()
+                  client, client_origin, frame = W.RECT(), W.POINT(), W.RECT()
                   dpi = self.dpi(window)
                   previous = self.dpi_context(-4)
                   try:
                       client_ok = self.client(window, C.byref(client))
-                      screen_ok = self.client_to_screen(window, C.byref(screen))
+                      client_origin_ok = self.client_to_screen(window, C.byref(client_origin))
                       outer = W.RECT()
                       outer_ok = self.get_rect(window, C.byref(outer))
                       monitor = self.monitor_from(window, 2)
-                      screen = MonitorInfo()
-                      screen.cbSize = C.sizeof(screen)
-                      monitor_ok = bool(monitor and self.monitor_info(monitor, C.byref(screen)))
+                      monitor_info = MonitorInfo()
+                      monitor_info.cbSize = C.sizeof(monitor_info)
+                      monitor_ok = bool(monitor and self.monitor_info(monitor, C.byref(monitor_info)))
                       frame_ok = self.frame_bounds(window, 9, C.byref(frame), C.sizeof(frame)) == 0
                       pid = W.DWORD()
                       thread = self.window_pid(window, C.byref(pid))
@@ -342,10 +342,11 @@ jobs:
                           self.dpi_context(previous)
                   return {"dpi": dpi or None, "clientRect": bounds(client) if client_ok else None,
                           "coordinateContext": "per-monitor-v2" if previous else "unverified",
-                          "clientOriginOnScreen": [screen.x, screen.y] if screen_ok else None,
+                          "clientOriginOnScreen": [client_origin.x, client_origin.y] if client_origin_ok else None,
                           "dwmWindowRect": bounds(frame) if frame_ok else None,
                           "outer": bounds(outer) if outer_ok and previous else None,
-                          "monitor": {"handle": monitor, "rect": bounds(screen.rcMonitor), "work": bounds(screen.rcWork)}
+                          "monitor": {"handle": monitor, "rect": bounds(monitor_info.rcMonitor),
+                                      "work": bounds(monitor_info.rcWork)}
                           if monitor_ok and previous else None,
                           "frameStyle": self.window_style(window, -16) & 0x80C40000,
                           "maximized": bool(self.is_zoomed(window)), "minimized": bool(self.is_iconic(window)),
@@ -777,7 +778,55 @@ jobs:
               result.update(status="functional-pass", phase="complete")
 
 
+          def self_test_geometry():
+              # Exercise the ctypes output shapes without constructing Desktop or calling user32.
+              import types
+
+              def fill(out, value):
+                  C.memmove(out, C.byref(value), C.sizeof(value))
+                  return True
+
+              def monitor_reply(handle, out):
+                  value = C.cast(out, C.POINTER(MonitorInfo)).contents
+                  assert handle == 9 and value.cbSize == C.sizeof(MonitorInfo)
+                  value.rcMonitor = W.RECT(0, 0, 1920, 1080)
+                  value.rcWork = W.RECT(0, 0, 1920, 1032)
+                  return True
+
+              def frame_reply(window, kind, out, size):
+                  assert kind == 9 and size == C.sizeof(W.RECT)
+                  fill(out, W.RECT(80, 76, 1042, 718))
+                  return 0
+
+              contexts = []
+              probe = types.SimpleNamespace(
+                  dpi=lambda window: 120,
+                  dpi_context=lambda context: contexts.append(context) or -2,
+                  client=lambda window, out: fill(out, W.RECT(0, 0, 960, 640)),
+                  client_to_screen=lambda window, out: fill(out, W.POINT(81, 77)),
+                  get_rect=lambda window, out: fill(out, W.RECT(73, 76, 1049, 725)),
+                  monitor_from=lambda window, flags: 9,
+                  monitor_info=monitor_reply,
+                  frame_bounds=frame_reply,
+                  window_pid=lambda window, pid: 0,
+                  window_style=lambda window, index: 0x00C40000,
+                  is_zoomed=lambda window: False,
+                  is_iconic=lambda window: False,
+              )
+              actual = Desktop.geometry(probe, 7)
+              assert contexts == [-4, -2]
+              assert actual == {
+                  "dpi": 120, "coordinateContext": "per-monitor-v2", "clientRect": [0, 0, 960, 640],
+                  "clientOriginOnScreen": [81, 77], "dwmWindowRect": [80, 76, 1042, 718],
+                  "outer": [73, 76, 1049, 725],
+                  "monitor": {"handle": 9, "rect": [0, 0, 1920, 1080], "work": [0, 0, 1920, 1032]},
+                  "frameStyle": 0x00C40000, "maximized": False, "minimized": False,
+                  "guiThread": None, "nativeFocus": None,
+              }
+
+
           def self_test():
+              self_test_geometry()
               valid = dict(GITHUB_ACTIONS="true", GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF=REF,
                            GITHUB_REPOSITORY=REPO, RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Windows", RUNNER_ARCH="X64")
               assert origin_guard(valid)
