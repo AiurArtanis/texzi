@@ -4048,11 +4048,13 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let zen_doc = doc.clone();
     let status_doc = doc.clone();
     let zen = s.zen;
-    let toolbar_visible =
-        computed(move || !zen.get() && can_show_mode_button(&toolbar_visible_doc));
+    let reading_progress = fullscreen_zen::reading_progress(&s);
+    let document_chrome = fullscreen_zen::document_chrome_fraction(&s);
+    let has_toolbar = computed(move || can_show_mode_button(&toolbar_visible_doc));
+    let toolbar_visible = computed(move || !zen.get() && has_toolbar.get());
     let toolbar_inset = computed(move || {
-        px(if toolbar_visible.get() {
-            rich_toolbar::HEIGHT
+        px(if has_toolbar.get() {
+            rich_toolbar::HEIGHT * document_chrome()
         } else {
             0.0
         })
@@ -4086,19 +4088,35 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         }
     });
     let column_doc = doc.clone();
+    let target_width = computed(move || {
+        column_shell.zen_reading_width(rich_mode.get(), column_doc.page_zoom.scale())
+            + px(gutter_width())
+    });
+    let column_shell = s.clone();
     let reading_width = computed(move || {
-        if column_shell.zen.get() {
-            let width =
-                column_shell.zen_reading_width(rich_mode.get(), column_doc.page_zoom.scale());
-            return Some(width + px(gutter_width()));
+        let progress = reading_progress();
+        let normal = || {
+            rich_mode.get().then(|| {
+                let body = column_shell
+                    .preference(settings::MARKDOWN_CONTENT_WIDTH)
+                    .as_u64()
+                    .unwrap_or(720) as f32;
+                px(body + horizontal_inset.get() * 2.0 + gutter_width())
+            })
+        };
+        if progress == 0.0 {
+            return normal();
         }
-        rich_mode.get().then(|| {
-            let body = column_shell
-                .preference(settings::MARKDOWN_CONTENT_WIDTH)
-                .as_u64()
-                .unwrap_or(720) as f32;
-            px(body + horizontal_inset.get() * 2.0 + gutter_width())
-        })
+        let target = target_width.get();
+        if progress == 1.0 {
+            return Some(target);
+        }
+        let viewport = available.get().width.0;
+        if viewport <= 0.0 {
+            return normal();
+        }
+        let start = normal().map_or(viewport, |width| width.0.min(viewport));
+        Some(px(start + (target.0.min(viewport) - start) * progress))
     });
     let paper_size = signal(Size {
         width: px(0.0),
@@ -4110,12 +4128,9 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         (width > 0.0 && !zen.get()).then(|| px(width))
     });
 
+    let rich_padding = move || horizontal_inset.get() * (1.0 - reading_progress());
     let rich_spotlight_insets = move || {
-        let padding = if zen.get() {
-            0.0
-        } else {
-            horizontal_inset.get()
-        };
+        let padding = rich_padding();
         (padding + gutter_width(), padding)
     };
     let content = view()
@@ -4145,13 +4160,18 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     saved.source.track();
                     saved.needs_close_confirmation()
                 });
-                view()
+                let row_height = signal(0.0);
+                let title = view()
                     .flex_shrink_0()
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .mt(px(64.0))
-                    .mb(px(12.0))
+                    .on_layout(move |bounds: &Bounds<Points>| {
+                        let height = bounds.size.height.0;
+                        if row_height.get_untracked() != height {
+                            row_height.set(height);
+                        }
+                    })
                     .child(
                         text(move || {
                             path.get()
@@ -4183,6 +4203,19 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         })
                         .text_size(px(font_size("meta")))
                         .flex_shrink_0(),
+                    );
+                let moving_title = move || reading_progress() < 1.0;
+                view()
+                    .flex_shrink_0()
+                    .style_when(moving_title, |style| {
+                        style
+                            .h(move || px((64.0 + 12.0 + row_height.get()) * reading_progress()))
+                            .overflow_hidden()
+                    })
+                    .child(
+                        title
+                            .mt(move || px(64.0 * reading_progress()))
+                            .mb(move || px(12.0 * reading_progress())),
                     )
             },
         ))
@@ -4301,19 +4334,19 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                         strokes.push("mod+e".into());
                                         strokes
                                     })
+                                    .content_padding(move || {
+                                        let progress = reading_progress();
+                                        let inset = px(rich_padding());
+                                        Some(nsh_core::EdgeInsets {
+                                            left: inset,
+                                            right: inset,
+                                            top: px(16.0 + 8.0 * progress) + toolbar_inset.get(),
+                                            bottom: px(32.0 * (1.0 - progress)),
+                                        })
+                                    })
                                     .classes(move || {
                                         let size = typography.rich_body_font_size() * zoomed.page_zoom.scale();
-                                        if zen.get() {
-                                            crate::app::rich_classes_with_inset(size, "pt-[24px]", true)
-                                        } else {
-                                            let inset = horizontal_inset.get();
-                                            let top = 16.0 + toolbar_inset.get().0;
-                                            crate::app::rich_classes_with_inset(
-                                                size,
-                                                &format!("px-[{inset}px] pt-[{top}px] pb-8"),
-                                                false,
-                                            )
-                                        }
+                                        crate::app::rich_classes_with_inset(size, "", zen.get())
                                     })
                                     .table_display_width(move || table_display_width.get())
                                     .auto_focus(move || {
@@ -4515,7 +4548,16 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let shell = breadcrumb_shell.clone();
                 move || !zen.get() && !shell.is_bookshelf()
             },
-            move || document_path_row(breadcrumb_shell.clone(), breadcrumb_doc.clone()),
+            move || {
+                view()
+                    .flex_shrink_0()
+                    .h(move || px(workbench_chrome::OMNIBAR_HEIGHT * document_chrome()))
+                    .overflow_hidden()
+                    .child(document_path_row(
+                        breadcrumb_shell.clone(),
+                        breadcrumb_doc.clone(),
+                    ))
+            },
         ))
         .child(
             view()
@@ -4547,6 +4589,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             .top(px(0.0))
                             .left(px(0.0))
                             .right(px(0.0))
+                            .style_when(
+                                move || document_chrome() < 1.0,
+                                |style| style.h(move || toolbar_inset.get()).overflow_hidden(),
+                            )
                             .z_index(4)
                             .child(rich_toolbar::toolbar(
                                 toolbar_shell.clone(),
@@ -4824,13 +4870,15 @@ fn document_paper(
     active: impl Fn() -> bool + 'static,
     zen: Signal<bool>,
 ) -> impl IntoElement {
+    let reading_progress = fullscreen_zen::reading_progress(&shell);
+    let document_chrome = fullscreen_zen::document_chrome_fraction(&shell);
     view()
         .relative()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .mt(move || px(if zen.get() { 0.0 } else { 4.0 }))
-        .pb(move || px(if zen.get() { 46.0 } else { 0.0 }))
+        .mt(move || px(4.0 * document_chrome()))
+        .pb(move || px(46.0 * reading_progress()))
         .rounded(move || {
             px(if zen.get() {
                 0.0
@@ -4838,7 +4886,7 @@ fn document_paper(
                 metric("paperRadius")
             })
         })
-        .border(move || if zen.get() { px(0.0) } else { shell_border() })
+        .border(move || px(shell_border().0 * document_chrome()))
         .border_color(move || {
             color(if !zen.get() && active() {
                 "shell-active-edge"

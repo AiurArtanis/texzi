@@ -1236,13 +1236,17 @@ fn assert_progresses_across_frames(geometry: &str, values: &[f32]) {
     let (first, last) = (values[0], values[values.len() - 1]);
     let span = (last - first).abs();
     assert!(span > 20.0, "{geometry} must meaningfully differ at rest");
+    // Chrome can enlarge the usable width before the reading column narrows in Zen.
+    let (min, max) = values.iter().fold((first, first), |(min, max), &value| {
+        (min.min(value), max.max(value))
+    });
     assert!(
         values.iter().any(|value| {
             let portion = (value - first) / (last - first);
             (0.2..=0.8).contains(&portion)
         }) && values
             .windows(2)
-            .all(|pair| (pair[1] - pair[0]).abs() <= 0.45 * span + 1.0),
+            .all(|pair| (pair[1] - pair[0]).abs() <= 0.45 * (max - min) + 1.0),
         "{geometry} must pass through an intermediate value without a single-frame jump: {values:?}"
     );
 }
@@ -1355,6 +1359,23 @@ fn zen_source_typewriter_does_not_scroll_again_after_entry_settles() {
             (measured.0 - before.0).abs() <= 1.0 && measured.2 == before.2
         }),
         "Zen entry caused a second typewriter scroll from {before:?}"
+    );
+    let source = doc.clone();
+    inspect(&mut workbench.core, move || {
+        source
+            .reference
+            .api::<EditorApi>()
+            .unwrap()
+            .set_selections(vec![EditorSelection::caret(EditorPosition::new(58, 2))]);
+    });
+    for frame in 14..=18 {
+        zen_30hz_frame(&mut workbench, start, frame);
+    }
+    let after_move = read(&mut workbench);
+    assert_ne!(after_move.2, before.2);
+    assert!(
+        after_move.0 > before.0 + 40.0,
+        "a caret move must still engage the typewriter: {after_move:?}"
     );
 }
 

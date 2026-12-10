@@ -190,6 +190,7 @@ fn content(rv: Rv) -> impl IntoElement {
     let claim = rv.clone();
     let placed = rv.clone();
     let height = rv.content_height;
+    let padding = rv.props.content_padding;
     let tail = {
         let rv = rv.clone();
         computed(move || {
@@ -226,6 +227,16 @@ fn content(rv: Rv) -> impl IntoElement {
             .focusable(false),
         &rv,
         Part::Content,
+    )
+    .style_when(
+        move || padding.with(Option::is_some),
+        |style| {
+            style
+                .pl(move || padding.get().unwrap_or_default().left)
+                .pr(move || padding.get().unwrap_or_default().right)
+                .pt(move || padding.get().unwrap_or_default().top)
+                .pb(move || padding.get().unwrap_or_default().bottom)
+        },
     )
     .on(EventKind::PressDown, move |p: &EventPayload| {
         match (desktop, p) {

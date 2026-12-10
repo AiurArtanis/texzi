@@ -192,6 +192,8 @@ pub struct RichEditorProps {
     /// unobstructed area below it.
     #[prop(default = px(0.0))]
     pub viewport_top_inset: Prop<Points>,
+    /// Optional padding of the scrolling document, inside the scrollbars and overlays.
+    pub content_padding: Prop<Option<EdgeInsets>>,
     /// Let a long document scroll past its last block far enough to center
     /// the caret. The extra space is outside the intrinsic document flow.
     #[prop(default = false)]

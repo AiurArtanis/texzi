@@ -137,6 +137,29 @@ pub(super) fn visible_fraction(shell: &Shell, chrome: Chrome) -> impl Fn() -> f3
     }
 }
 
+pub(super) fn reading_progress(shell: &Shell) -> impl Fn() -> f32 + Copy + 'static {
+    let motion = shell.zen_window.motion;
+    let zen = shell.zen;
+    move || {
+        motion.get().map_or_else(
+            || if zen.get() { 1.0 } else { 0.0 },
+            |progress| Chrome::Prose.hidden(progress),
+        )
+    }
+}
+
+pub(super) fn document_chrome_fraction(shell: &Shell) -> impl Fn() -> f32 + Copy + 'static {
+    let motion = shell.zen_window.motion;
+    let zen = shell.zen;
+    // The breadcrumb and toolbar switch at the native handoff, where their height is zero.
+    move || {
+        motion.get().map_or_else(
+            || if zen.get() { 0.0 } else { 1.0 },
+            |progress| 1.0 - damped(progress, 0.32, FRAME_SWITCH),
+        )
+    }
+}
+
 pub(super) fn animate_chrome<S: Styled>(style: S, shell: &Shell, chrome: Chrome) -> S {
     let motion = shell.zen_window.motion;
     let open = visible_fraction(shell, chrome);
@@ -552,6 +575,7 @@ impl Shell {
                     shell.focus_active_page();
                 }
                 if enter {
+                    shell.preserve_typewriter_on_zen_entry(epoch);
                     shell.finish_writing_transition(epoch);
                 } else {
                     if deadline.is_some() {

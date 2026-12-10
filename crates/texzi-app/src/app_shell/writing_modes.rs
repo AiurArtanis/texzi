@@ -123,6 +123,7 @@ struct LayoutOrigin {
     document: Option<std::rc::Weak<Document>>,
     second: bool,
     rich: Option<bool>,
+    caret_generation: Option<(u64, u64)>,
 }
 
 impl State {
@@ -223,8 +224,35 @@ impl Shell {
             second: self.second_active.get(),
             rich: document.as_ref().map(|doc| doc.displayed_rich()),
             document: document.as_ref().map(Rc::downgrade),
+            caret_generation: document.as_ref().and_then(|doc| {
+                let caret = doc.gate.selection_view().snapshot().ok()?;
+                Some((caret.revision, caret.view_epoch))
+            }),
         });
         true
+    }
+
+    pub(super) fn preserve_typewriter_on_zen_entry(&self, epoch: u64) {
+        if !self.writing_transition_is_current(epoch) {
+            return;
+        }
+        let origin = self.writing_modes.origin.borrow();
+        let (Some(origin), Some(doc)) = (origin.as_ref(), self.current()) else {
+            return;
+        };
+        if origin.second == self.second_active.get()
+            && origin.document.as_ref().map(std::rc::Weak::as_ptr) == Some(Rc::as_ptr(&doc))
+            && origin.rich == Some(doc.displayed_rich())
+            && doc.gate.selection_view().snapshot().is_ok_and(|caret| {
+                origin.caret_generation == Some((caret.revision, caret.view_epoch))
+            })
+        {
+            // The existing caret did not move. Leave the newly laid-out viewport
+            // where it is until the user moves the caret or the document changes.
+            self.writing_modes
+                .restored_layout
+                .set(Some((epoch, doc.id, origin.second)));
+        }
     }
 
     pub(super) fn bind_writing_focus_anchor(&self, anchor: ElementRef) {

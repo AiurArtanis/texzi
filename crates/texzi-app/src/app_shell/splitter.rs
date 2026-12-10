@@ -408,7 +408,7 @@ pub(super) fn groups<E: IntoElement>(
         move || shell.zen_inactive_pane_concealment()
     });
     let active_second = shell.second_active;
-    let zen = shell.zen;
+    let document_chrome = super::fullscreen_zen::document_chrome_fraction(&shell);
     let direction = if !down && layout_rtl() { -1.0 } else { 1.0 };
     let separator = Rc::new(Separator {
         shell,
@@ -473,8 +473,8 @@ pub(super) fn groups<E: IntoElement>(
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .px(move || px(if zen.get() { 0.0 } else { 4.0 }))
-        .pb(move || px(if zen.get() { 0.0 } else { gap }))
+        .px(move || px(4.0 * document_chrome()))
+        .pb(move || px(gap * document_chrome()))
         .child(
             view()
                 .when(!down, |v| v.flex_row())

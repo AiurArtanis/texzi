@@ -482,7 +482,11 @@ impl Rv {
     /// Subscribes to the session and binds the keys while focused.
     fn connect(&self) {
         let viewport = self.viewport;
-        let width = computed(move || viewport.get().width);
+        let padding = self.props.content_padding;
+        let width = computed(move || {
+            let padding = padding.get().unwrap_or_default();
+            viewport.get().width - padding.left - padding.right
+        });
         let rv = self.clone();
         effect(move || {
             width.get();
