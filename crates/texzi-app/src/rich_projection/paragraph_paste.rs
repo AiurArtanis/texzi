@@ -349,10 +349,15 @@ fn is_plain_source_quote(node: &Node, raw: &str) -> bool {
     })
 }
 
-// Every byte in a fully covered single-line quote must be an explicit quote
-// prefix, ordinary text, or a delimiter owned by the Markdown parser.
+// Every byte in a fully covered quote must belong to explicit quote
+// syntax, a verified text unit, or a delimiter owned by the Markdown parser.
 fn is_owned_source_quote(raw: &str) -> bool {
-    if raw.contains(['\r', '\n']) {
+    if raw
+        .as_bytes()
+        .iter()
+        .enumerate()
+        .any(|(i, &byte)| byte == b'\r' && raw.as_bytes().get(i + 1) != Some(&b'\n'))
+    {
         return false;
     }
     let Ok(ast) = import_format().parse_mdast(raw, &parse_options()) else {
@@ -366,6 +371,7 @@ fn is_owned_source_quote(raw: &str) -> bool {
     };
     let mut node = node;
     let mut start = 0;
+    let mut depth = 0;
     loop {
         if !node
             .position()
@@ -385,17 +391,29 @@ fn is_owned_source_quote(raw: &str) -> bool {
                     return false;
                 }
                 start = child_span.start.offset;
+                depth += 1;
                 node = child;
             }
             mdast::Node::Paragraph(paragraph) => {
-                return owns_inline_source(raw, &paragraph.children, start..raw.len());
+                let continuation = "> ".repeat(depth);
+                return owns_inline_source(
+                    raw,
+                    &paragraph.children,
+                    start..raw.len(),
+                    &continuation,
+                );
             }
             _ => return false,
         }
     }
 }
 
-fn owns_inline_source(raw: &str, children: &[mdast::Node], range: Range<usize>) -> bool {
+fn owns_inline_source(
+    raw: &str,
+    children: &[mdast::Node],
+    range: Range<usize>,
+    continuation: &str,
+) -> bool {
     let mut cursor = range.start;
     for child in children {
         let Some(span) = child.position() else {
@@ -406,10 +424,10 @@ fn owns_inline_source(raw: &str, children: &[mdast::Node], range: Range<usize>) 
             return false;
         }
         let owned = match child {
-            mdast::Node::Text(text) => raw.get(cursor..end) == Some(text.value.as_str()),
+            mdast::Node::Text(text) => owns_quote_text(raw, text, cursor..end, continuation),
             mdast::Node::Emphasis(_) | mdast::Node::Strong(_) => source_mark_content(raw, child)
                 .is_some_and(|(_, content_range, children)| {
-                    owns_inline_source(raw, children, content_range)
+                    owns_inline_source(raw, children, content_range, continuation)
                 }),
             _ => false,
         };
@@ -419,6 +437,44 @@ fn owns_inline_source(raw: &str, children: &[mdast::Node], range: Range<usize>) 
         cursor = end;
     }
     cursor == range.end && cursor > range.start
+}
+
+fn owns_quote_text(raw: &str, text: &mdast::Text, span: Range<usize>, continuation: &str) -> bool {
+    let Some(source) = raw.get(span.clone()) else {
+        return false;
+    };
+    if !source.contains('\n') && source == text.value {
+        return true;
+    }
+    let Some(units) = super::text_map::text_units(text, raw) else {
+        return false;
+    };
+    // Gaps in the text map are structural bytes, not part of its decoded
+    // text. Claim exactly one explicit prefix at the AST depth after each LF.
+    let mut prefixes = source.match_indices('\n').map(|(offset, _)| {
+        let start = span.start + offset + 1;
+        start..start + continuation.len()
+    });
+    let (mut rendered_at, mut source_at) = (0, span.start);
+    for (rendered, authored) in units {
+        if rendered.start != rendered_at
+            || rendered.is_empty()
+            || authored.is_empty()
+            || authored.start < source_at
+            || authored.end > span.end
+        {
+            return false;
+        }
+        if source_at != authored.start {
+            let gap = source_at..authored.start;
+            if prefixes.next().as_ref() != Some(&gap) || raw.get(gap) != Some(continuation) {
+                return false;
+            }
+        }
+        rendered_at = rendered.end;
+        source_at = authored.end;
+    }
+    rendered_at == text.value.len() && source_at == span.end && prefixes.next().is_none()
 }
 
 fn is_plain_table(table: &Node) -> bool {
@@ -557,6 +613,9 @@ mod tests {
     #[test]
     fn source_block_splices_require_the_authored_shape() {
         assert!(!super::is_owned_source_quote("> __Middle__ <!-- KEEP -->"));
+        assert!(!super::is_owned_source_quote(
+            "> First\n> <!-- KEEP -->\n> second"
+        ));
         let editor = manager();
         for (source, node_type, eligible) in [
             ("## Middle", "heading", true),
@@ -564,17 +623,24 @@ mod tests {
             ("> Middle", "blockquote", true),
             ("> > Middle", "blockquote", true),
             ("> > __Middle__", "blockquote", true),
-            ("> Middle\n> continued", "blockquote", false),
+            ("> Middle\n> continued", "blockquote", true),
+            ("> Middle\r\n> continued", "blockquote", true),
+            ("> > First\n> > second", "blockquote", true),
+            ("> First\nsecond", "blockquote", false),
+            ("> > First\n> second", "blockquote", false),
+            ("> paragraph\n>\n> separate", "blockquote", false),
             ("> __Middle__", "blockquote", true),
             ("> **Middle**", "blockquote", true),
             ("> _Middle_", "blockquote", true),
             ("> *Middle*", "blockquote", true),
             ("> before __Middle__ after", "blockquote", true),
             ("> _before __Middle__ after_", "blockquote", true),
-            ("> __A &amp; B__", "blockquote", false),
+            ("> __A &amp; B__", "blockquote", true),
+            (r"> A \* B", "blockquote", true),
+            ("> &NotEqualTilde;", "blockquote", true),
             ("> **A**B", "blockquote", true),
             ("> [Middle](https://example.invalid)", "blockquote", false),
-            ("> &amp;", "blockquote", false),
+            ("> &amp;", "blockquote", true),
             ("| H |\n| --- |\n| V |", "table", true),
             ("| H |\n| --- |\n| <span>KEEP</span> |", "table", false),
             (

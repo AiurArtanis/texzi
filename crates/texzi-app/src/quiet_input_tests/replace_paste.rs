@@ -451,6 +451,14 @@ fn cross_paragraph_list_paste_replaces_fully_selected_marked_and_nested_quotes()
     ]);
 }
 
+#[test]
+fn cross_paragraph_list_paste_replaces_fully_selected_quotes_with_entities_and_continuations() {
+    replay_fully_selected_source_blocks(&[
+        ("quote-entity", "> __A &amp; B__"),
+        ("quote-continuation", "> First\n> second"),
+    ]);
+}
+
 fn replay_fully_selected_source_blocks(cases: &[(&str, &str)]) {
     let payload = json!({
         "text": "QA95F-PLAIN-ONLY",
