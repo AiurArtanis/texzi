@@ -250,6 +250,8 @@ struct ItemSource {
     prefix: Range<usize>,
     body: Range<usize>,
     paragraph_source_end: usize,
+    first_code: Option<Range<usize>>,
+    last_code: Option<Range<usize>>,
     span: Range<usize>,
     rich: Range<usize>,
     paragraph: Range<usize>,
@@ -259,6 +261,14 @@ struct ItemSource {
     parent: Option<usize>,
     previous: Option<usize>,
     movable: bool,
+}
+
+fn inline_code_span(node: &mdast::Node) -> Option<Range<usize>> {
+    let mdast::Node::InlineCode(code) = node else {
+        return None;
+    };
+    let span = code.position.as_ref()?;
+    Some(span.start.offset..span.end.offset)
 }
 
 fn list_name(node: &Node) -> bool {
@@ -361,10 +371,19 @@ fn collect(
             .first()
             .and_then(mdast::Node::position)
             .map_or(end, |position| end.max(position.end.offset));
+        let (first_code, last_code) = match item.children.first() {
+            Some(mdast::Node::Paragraph(paragraph)) => (
+                paragraph.children.first().and_then(inline_code_span),
+                paragraph.children.last().and_then(inline_code_span),
+            ),
+            _ => (None, None),
+        };
         out.push(ItemSource {
             prefix: start..start + body,
             body: start + body..end,
             paragraph_source_end,
+            first_code,
+            last_code,
             span: start..position.end.offset,
             rich: before..before + node.node_size(),
             paragraph: before + 2..before + 2 + p.content().size(),
@@ -829,6 +848,11 @@ fn join_adjacent_items(
     if let Some(edits) = verified(projection, next, edits.clone()) {
         return Some(edits);
     }
+    if let Some(seam) = code_join_seam(projection, left, right, step)
+        && let Some(edits) = verified(projection, next, vec![(seam, String::new())])
+    {
+        return Some(edits);
+    }
 
     // Reparenting the remainder of the right item can change the Markdown
     // column its explicitly indented lines are relative to. Leave lazy
@@ -848,6 +872,49 @@ fn join_adjacent_items(
         &" ".repeat(right_column),
     )?);
     verified(projection, next, edits)
+}
+
+/// Two adjacent code runs coalesce after a structural join. For exact
+/// same-width source fences, use the two interior boundaries and keep both
+/// outer fences and both payloads as the author wrote them.
+fn code_join_seam(
+    projection: &Projection,
+    left: &ItemSource,
+    right: &ItemSource,
+    step: &ReplaceStep,
+) -> Option<Range<usize>> {
+    let left_span = left.last_code.as_ref()?;
+    let right_span = right.first_code.as_ref()?;
+    if left_span.end != left.paragraph_source_end
+        || left_span.start < left.body.start
+        || left_span.end != left.body.end
+        || right_span.start != right.body.start
+        || right_span.end > right.body.end
+    {
+        return None;
+    }
+    let before = projection.doc.resolve(step.from).ok()?;
+    let after = projection.doc.resolve(step.to).ok()?;
+    let left_text = before.parent().last_child()?;
+    let right_text = after.parent().first_child()?;
+    if !matches!(left_text.marks(), [mark] if mark.ty.name() == "code")
+        || !left_text.same_markup(right_text)
+    {
+        return None;
+    }
+
+    let exact_fence_len = |span: &Range<usize>, text: &str| {
+        let raw = projection.source.get(span.clone())?;
+        let open = raw.bytes().take_while(|&byte| byte == b'`').count();
+        let close = raw.len().checked_sub(open)?;
+        (open != 0
+            && raw.get(open..close)? == text
+            && raw.get(close..)?.bytes().all(|byte| byte == b'`'))
+        .then_some(open)
+    };
+    let width = exact_fence_len(left_span, left_text.text()?)?;
+    (width == exact_fence_len(right_span, right_text.text()?)?)
+        .then_some(left_span.end - width..right_span.start + width)
 }
 
 pub(super) fn transaction_edits(
