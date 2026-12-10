@@ -303,6 +303,16 @@ impl Shell {
         });
     }
 
+    pub(super) fn zen_layout_is_transient(&self) -> bool {
+        self.zen.get() || self.writing_modes.changing_layout.get()
+    }
+
+    pub(super) fn keep_normal_navigation_drawer(&self) -> bool {
+        // The search sidebar already restores its drawer after the normal
+        // layout commits. In other cases keep the last normal breakpoint.
+        self.zen_layout_is_transient() && self.zen_window.folder_before_zen.get().is_none()
+    }
+
     pub(super) fn set_zen(self: &Rc<Self>, enter: bool) {
         if let Some(target) = self.zen_window.transition_target.get() {
             self.zen_window

@@ -2,14 +2,14 @@ use super::*;
 use crate::app_shell::reading_column_tests::inspect;
 use nsh_core::{
     ApproxTextEngine, Command, Core, MountItem, NodeId, PayloadValue, PressEvent, ROOT_ID,
-    desktop::WindowState,
+    desktop::{DesktopCommand, MenuItem, Shortcut, WindowState},
     element::{Environment, JsEvent, Root},
     keymap::{Keymap, Keystroke},
     platform::Os,
     time::{Clock, Instant, now},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -19,6 +19,7 @@ const EXIT: &str = "texzi.view.exitZen";
 const FOLDER_SEARCH: &str = "texzi.find.inFolder";
 const FOLDER_QUERY: &str = "enough words";
 const CLEAR_FOLDER_QUERY: &str = "清空搜索文字";
+const OUTLINE_SURFACE: &str = "texzi.editor.accessory.surface";
 
 thread_local! {
     static ZEN_TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
@@ -86,6 +87,9 @@ struct Workbench {
     folder_clear: Option<NodeId>,
     view_paint: HashMap<NodeId, (f32, bool)>,
     keys: Option<Arc<Keymap>>,
+    f11_action: Option<u32>,
+    outline_surfaces: HashSet<NodeId>,
+    handoff_widths: Option<(f32, f32)>,
 }
 
 impl Workbench {
@@ -104,6 +108,8 @@ impl Workbench {
         // Opening search reuses an already mounted normal-layout sidebar.
         // Its paint may only be reported in this initial batch.
         let mut keys = None;
+        let mut f11_action = None;
+        let mut outline_surfaces = HashSet::new();
         let view_paint = core
             .commit()
             .into_iter()
@@ -112,6 +118,17 @@ impl Workbench {
                 MountItem::ViewStyle { id, style } => Some((id, (style.opacity, style.hidden))),
                 MountItem::Keymap(map) => {
                     keys = Some(map);
+                    None
+                }
+                MountItem::Command {
+                    id: ROOT_ID,
+                    command: Command::Desktop(command),
+                } => {
+                    record_f11(&command, &mut f11_action);
+                    None
+                }
+                MountItem::ViewProps { id, props } if is_outline_surface(&props) => {
+                    outline_surfaces.insert(id);
                     None
                 }
                 _ => None,
@@ -140,6 +157,9 @@ impl Workbench {
             folder_clear: None,
             view_paint,
             keys,
+            f11_action,
+            outline_surfaces,
+            handoff_widths: None,
         };
         workbench.pump();
         workbench
@@ -172,6 +192,13 @@ impl Workbench {
                     match item {
                         MountItem::Keymap(map) => self.keys = Some(map),
                         MountItem::Command {
+                            id: ROOT_ID,
+                            command: Command::Desktop(command),
+                        } => record_f11(&command, &mut self.f11_action),
+                        MountItem::ViewProps { id, props } if is_outline_surface(&props) => {
+                            self.outline_surfaces.insert(id);
+                        }
+                        MountItem::Command {
                             id,
                             command: Command::Focus,
                         } => self.focus.push(id),
@@ -198,6 +225,7 @@ impl Workbench {
                             if self.folder_clear == Some(id) {
                                 self.folder_clear = None;
                             }
+                            self.outline_surfaces.remove(&id);
                             self.view_paint.remove(&id);
                         }
                         _ => {}
@@ -205,7 +233,25 @@ impl Workbench {
                 }
             }
             for task in self.core.take_main_thread_tasks() {
+                let before = self
+                    .handoff_widths
+                    .map(|_| self.native.lock().unwrap().len());
                 task.run();
+                if let (Some((enter_width, exit_width)), Some(before)) =
+                    (self.handoff_widths, before)
+                {
+                    let enter = self.native.lock().unwrap().get(before).map(|call| call.0);
+                    if let Some(enter) = enter {
+                        // Model WM_SIZE during the native transition, before the
+                        // component task can consume the handoff's reply.
+                        let (width, mode) = if enter {
+                            (enter_width, WindowMode::FullScreen)
+                        } else {
+                            (exit_width, WindowMode::Normal)
+                        };
+                        self.set_client(width, mode);
+                    }
+                }
             }
             let mut events = Vec::new();
             self.core.take_events(&mut events);
@@ -238,6 +284,32 @@ impl Workbench {
     fn command(&mut self, command: &'static str) {
         let shell = self.shell.clone();
         inspect(&mut self.core, move || shell.run(command));
+        self.pump();
+    }
+
+    fn set_client(&mut self, width: f32, mode: WindowMode) {
+        let window = size(px(width), px(720.0));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), window);
+        let normal_bounds = self.handoff_widths.map_or(bounds, |(_, normal_width)| {
+            Bounds::new(bounds.origin, size(px(normal_width), window.height))
+        });
+        let mut state = WindowState::new(bounds, WindowPlacement::new(mode, normal_bounds));
+        state.focused = true;
+        self.core.set_viewport(window);
+        self.core.set_environment(Environment {
+            window,
+            window_state: Some(state),
+            ..Self::environment(false)
+        });
+    }
+
+    fn f11(&mut self) {
+        let action = self.f11_action.expect("mounted native F11 accelerator");
+        assert!(self.core.component_event(
+            ROOT_ID,
+            EventKind::Menu,
+            &EventPayload::Map(vec![("id", PayloadValue::Number(action as f64))]),
+        ));
         self.pump();
     }
 
@@ -1287,6 +1359,294 @@ fn capsule_exit_restores_the_committed_split_layout(reduce_in_flight: bool) {
             workbench.focus,
         );
     }
+}
+
+fn record_f11(command: &DesktopCommand, action: &mut Option<u32>) {
+    if let DesktopCommand::SetMenu(items) = command {
+        let f11 = Shortcut::parse("f11", false).unwrap();
+        *action = items
+            .as_deref()
+            .and_then(|items| MenuItem::find_shortcut(items, &f11))
+            .map(|entry| entry.id);
+    }
+}
+
+fn is_outline_surface(props: &nsh_core::ViewProps) -> bool {
+    props.test_id.as_deref() == Some(OUTLINE_SURFACE)
+        && props.accessibility.label.as_deref() == Some("文档大纲")
+}
+
+fn focus_drawer_test_editor(workbench: &mut Workbench) -> (Rc<Document>, NodeId) {
+    workbench.focus.clear();
+    let shell = workbench.shell.clone();
+    let doc = inspect(&mut workbench.core, move || {
+        shell.focus_group(2);
+        let doc = shell.current().expect("active right document");
+        assert_eq!(doc.path.get().as_deref(), Some(Path::new("right.md")));
+        assert!(doc.displayed_rich());
+        doc
+    });
+    workbench.pump();
+    let editor = *workbench.focus.last().expect("right editor focus request");
+    assert!(workbench.core.measure(editor).is_some());
+    workbench
+        .core
+        .set_states(editor, nsh_core::tailwind::state::FOCUSED);
+    workbench.pump();
+    assert!(inspect(&mut workbench.core, {
+        let doc = doc.clone();
+        move || doc.editing_focus.get() == Some(true)
+    }));
+    (doc, editor)
+}
+
+fn outline_drawer_frame(
+    workbench: &mut Workbench,
+    doc: Rc<Document>,
+) -> (bool, Vec<(f32, f32)>, f32) {
+    let shell = workbench.shell.clone();
+    let (open, width) = inspect(&mut workbench.core, move || {
+        assert!(shell.second_active.get());
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc));
+        (outline_panel::drawer_open(&doc), shell.content_width())
+    });
+    let outlines = workbench
+        .outline_surfaces
+        .iter()
+        .filter_map(|&id| workbench.core.measure(id))
+        .map(|bounds| (bounds.page.x.0, bounds.frame.size.width.0))
+        .collect();
+    (open, outlines, width)
+}
+
+#[test]
+fn zen_nonsearch_restores_the_right_outline_at_the_same_compact_width() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.set_client(420.0, WindowMode::Normal);
+    workbench.pump();
+    let (doc, _) = focus_drawer_test_editor(&mut workbench);
+
+    assert_eq!(
+        outline_drawer_frame(&mut workbench, doc.clone()),
+        (false, vec![], 420.0)
+    );
+    workbench.command(crate::native_menu::OUTLINE_COMMAND);
+    let normal = outline_drawer_frame(&mut workbench, doc.clone());
+    let [surface] = normal.1.as_slice() else {
+        panic!("expected one mounted right Outline surface: {normal:?}");
+    };
+    assert!(normal.0 && normal.2 == 420.0 && surface.0 > 210.0 && surface.1 > 100.0);
+
+    workbench.f11();
+    workbench.frames(28);
+    let sample = workbench.sample();
+    assert!(sample.zen && !sample.busy);
+    let entered = outline_drawer_frame(&mut workbench, doc.clone());
+    assert!(entered.1.is_empty() && entered.2 == 420.0);
+
+    workbench.f11();
+    workbench.frames(28);
+    let sample = workbench.sample();
+    assert!(!sample.zen && !sample.busy);
+    let restored = outline_drawer_frame(&mut workbench, doc);
+    eprintln!("Outline same width: normal={normal:?} Zen={entered:?} restored={restored:?}");
+    assert_eq!(restored, normal, "the right Outline drawer must return");
+}
+
+fn explorer_drawer_frame(workbench: &mut Workbench, doc: Rc<Document>) -> (f32, bool, Option<f32>) {
+    let shell = workbench.shell.clone();
+    let (width, open, host) = inspect(&mut workbench.core, move || {
+        assert!(shell.panel.get().is_empty() && !shell.toolbox_visible());
+        assert!(shell.second_active.get());
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc));
+        assert!(
+            !shell.sidebar_focus.get(),
+            "the editor owns the focus route"
+        );
+        (
+            shell.content_width(),
+            shell.compact_drawer.get(),
+            shell.sidebar_host.node(),
+        )
+    });
+    let width_of_host = host
+        .and_then(|id| workbench.core.measure(id))
+        .map(|bounds| bounds.frame.size.width.0);
+    (width, open, width_of_host)
+}
+
+#[test]
+fn zen_nonsearch_restores_the_explorer_drawer_after_crossing_the_breakpoint() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.set_client(560.0, WindowMode::Normal);
+    workbench.handoff_widths = Some((1100.0, 560.0));
+    workbench.pump();
+    let (doc, editor) = focus_drawer_test_editor(&mut workbench);
+
+    assert_eq!(
+        explorer_drawer_frame(&mut workbench, doc.clone()),
+        (560.0, false, None)
+    );
+    workbench.command("texzi.sidebar.toggle");
+    let normal = explorer_drawer_frame(&mut workbench, doc.clone());
+    assert!(normal.0 == 560.0 && normal.1 && normal.2.is_some_and(|width| width > 0.0));
+    assert!(inspect(&mut workbench.core, {
+        let doc = doc.clone();
+        move || doc.editing_focus.get() == Some(true)
+    }));
+
+    workbench.f11();
+    workbench.frames(28);
+    let sample = workbench.sample();
+    assert!(sample.zen && !sample.busy);
+    let entered = explorer_drawer_frame(&mut workbench, doc.clone());
+    assert!(entered.0 == 1100.0 && entered.2.is_none());
+    assert_eq!(workbench.native.lock().unwrap().len(), 1);
+
+    // Report a transient focused→unfocused change through the same Core focus
+    // pump, so return must request the editor rather than pass on stale state.
+    workbench.core.set_states(editor, 0);
+    workbench.next();
+    assert!(inspect(&mut workbench.core, {
+        let doc = doc.clone();
+        move || doc.editing_focus.get().is_none()
+    }));
+    workbench.focus.clear();
+    workbench.f11();
+    workbench.frames(28);
+    let sample = workbench.sample();
+    assert!(!sample.zen && !sample.busy);
+    let restored = explorer_drawer_frame(&mut workbench, doc.clone());
+    let calls: Vec<_> = workbench
+        .native
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.0)
+        .collect();
+    assert_eq!(calls, [true, false]);
+    eprintln!(
+        "Explorer resize: normal={normal:?} Zen={entered:?} restored={restored:?} focus={:?}",
+        workbench.focus
+    );
+    assert_eq!(
+        restored, normal,
+        "the compact Explorer must return at 560 DIP"
+    );
+    assert_eq!(workbench.focus.last().copied(), Some(editor));
+    workbench
+        .core
+        .set_states(editor, nsh_core::tailwind::state::FOCUSED);
+    workbench.pump();
+    assert!(inspect(&mut workbench.core, move || doc
+        .editing_focus
+        .get()
+        == Some(true)));
+}
+
+#[test]
+fn zen_nonsearch_outline_stays_hidden_for_escape_and_clears_on_group_change() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.set_client(420.0, WindowMode::Normal);
+    workbench.pump();
+    let (doc, _) = focus_drawer_test_editor(&mut workbench);
+    workbench.command(crate::native_menu::OUTLINE_COMMAND);
+    assert!(outline_drawer_frame(&mut workbench, doc.clone()).0);
+    workbench.f11();
+    workbench.frames(28);
+    assert!(
+        outline_drawer_frame(&mut workbench, doc.clone())
+            .1
+            .is_empty()
+    );
+
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.handle_escape());
+    workbench.pump();
+    workbench.frames(28);
+    assert!(!workbench.sample().zen);
+    assert!(outline_drawer_frame(&mut workbench, doc.clone()).0);
+
+    workbench.f11();
+    workbench.frames(28);
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.focus_group(1));
+    workbench.pump();
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || {
+        assert!(!shell.second_active.get());
+        shell.focus_group(2);
+    });
+    workbench.pump();
+    workbench.f11();
+    workbench.frames(28);
+    assert!(!workbench.sample().zen);
+    assert!(!outline_drawer_frame(&mut workbench, doc).0);
+}
+
+#[test]
+fn zen_nonsearch_explorer_keeps_normal_resize_and_explicit_search_behavior() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+    let mut workbench = Workbench::mount(clock, false, &root);
+    workbench.set_client(560.0, WindowMode::Normal);
+    workbench.pump();
+    let (doc, _) = focus_drawer_test_editor(&mut workbench);
+    workbench.command("texzi.sidebar.toggle");
+    assert!(explorer_drawer_frame(&mut workbench, doc.clone()).1);
+
+    workbench.set_client(1100.0, WindowMode::Normal);
+    workbench.pump();
+    assert!(!explorer_drawer_frame(&mut workbench, doc.clone()).1);
+    workbench.set_client(560.0, WindowMode::Normal);
+    workbench.pump();
+    let initially_closed = explorer_drawer_frame(&mut workbench, doc.clone());
+    assert_eq!(initially_closed, (560.0, false, None));
+
+    workbench.handoff_widths = Some((1100.0, 560.0));
+    workbench.f11();
+    workbench.frames(28);
+    assert!(workbench.sample().zen);
+    workbench.command(FOLDER_SEARCH);
+    let shell = workbench.shell.clone();
+    let input = inspect(&mut workbench.core, move || {
+        assert!(shell.folder_search_visible());
+        shell.folder_search_input.node().unwrap()
+    });
+    assert!(workbench.core.measure(input).is_some());
+
+    let shell = workbench.shell.clone();
+    inspect(&mut workbench.core, move || shell.handle_escape());
+    workbench.pump();
+    workbench.frames(28);
+    assert!(workbench.sample().zen);
+    assert_eq!(
+        explorer_drawer_frame(&mut workbench, doc.clone()),
+        (1100.0, false, None)
+    );
+
+    workbench.f11();
+    workbench.frames(28);
+    assert!(!workbench.sample().zen);
+    assert_eq!(explorer_drawer_frame(&mut workbench, doc), initially_closed);
 }
 
 #[test]
