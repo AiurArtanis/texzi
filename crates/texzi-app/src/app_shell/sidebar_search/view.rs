@@ -374,6 +374,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
             let preedit = input_shell.clone();
             let submit = input_shell.clone();
             let in_folder = folder.get();
+            let auto_focus = !input_shell.zen_window.restoring_folder_search();
             input()
                 .element_ref(&search_input)
                 .h(px(28.0))
@@ -403,7 +404,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
                 .on_composition_change(move |event: &Composition| {
                     find_panel::sidebar_composition(&preedit, event.composing)
                 })
-                .auto_focus(true)
+                .auto_focus(auto_focus)
                 .on_submit(move |_: &str| {
                     if available.get() && !composing.get() {
                         submit.search_folder();

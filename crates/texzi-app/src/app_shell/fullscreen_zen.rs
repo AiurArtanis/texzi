@@ -53,6 +53,8 @@ pub(super) struct WindowSession {
     transition_target: Cell<Option<bool>>,
     queued_target: Cell<Option<bool>>,
     motion: Signal<Option<f32>>,
+    folder_before_zen: Cell<Option<bool>>,
+    restoring_folder: Cell<bool>,
     native: Cell<Option<nsh_platform_windows::ZenFullScreen>>,
     #[cfg(test)]
     native_probe: RefCell<Option<NativeProbe>>,
@@ -103,10 +105,16 @@ impl WindowSession {
             transition_target: Cell::new(None),
             queued_target: Cell::new(None),
             motion: signal(None),
+            folder_before_zen: Cell::new(None),
+            restoring_folder: Cell::new(false),
             native: Cell::new(None),
             #[cfg(test)]
             native_probe: RefCell::new(None),
         }
+    }
+
+    pub(super) fn restoring_folder_search(&self) -> bool {
+        self.restoring_folder.get()
     }
 }
 
@@ -299,6 +307,12 @@ impl Shell {
             return;
         };
         let created = enter && self.capture_writing_origin();
+        if enter {
+            self.zen_window.folder_before_zen.set(
+                (self.panel.get_untracked() == "folder")
+                    .then(|| self.compact_drawer.get_untracked()),
+            );
+        }
 
         // Core tests exercise the product's shortcut routing without an AppWindow.
         #[cfg(test)]
@@ -313,6 +327,9 @@ impl Shell {
         #[cfg(not(test))]
         {
             let Some(host) = self.draft_dialog_host.node() else {
+                if enter {
+                    self.zen_window.folder_before_zen.set(None);
+                }
                 self.abort_writing_origin(created);
                 self.finish_writing_transition(epoch);
                 self.notice.set("当前窗口尚未就绪，无法切换禅模式。".into());
@@ -415,6 +432,7 @@ impl Shell {
         self.finish_writing_transition(epoch);
         if enter {
             self.zen_window.previous.set(None);
+            self.zen_window.folder_before_zen.set(None);
         }
         self.zen_window.changing.set(false);
     }
@@ -435,9 +453,32 @@ impl Shell {
         // Zen layout change. Leave focus with its current owner.
         let keep_find = find_panel::owns_open_panel(self);
         let panel = self.panel.get_untracked();
-        if enter && !keep_find && !matches!(panel.as_str(), "" | "folder" | "outline") {
-            self.close_panel();
-        }
+        let restore_drawer = if enter {
+            if panel == "folder" {
+                // At handoff the sidebar has finished folding. Suspend its
+                // active panel without closing the shared search state.
+                let drawer = self
+                    .zen_window
+                    .folder_before_zen
+                    .get()
+                    .unwrap_or_else(|| self.compact_drawer.get_untracked());
+                self.zen_window.folder_before_zen.set(Some(drawer));
+                self.panel.set(String::new());
+            } else {
+                self.zen_window.folder_before_zen.set(None);
+                if !keep_find && !matches!(panel.as_str(), "" | "outline") {
+                    self.close_panel();
+                }
+            }
+            None
+        } else {
+            let drawer = self.zen_window.folder_before_zen.take();
+            if drawer.is_some() && panel.is_empty() {
+                self.zen_window.restoring_folder.set(true);
+                self.panel.set("folder".into());
+            }
+            drawer
+        };
         self.zen.set(enter);
         if deadline.is_none() {
             self.zen_window.motion.set(None);
@@ -498,7 +539,13 @@ impl Shell {
                         // waits for its commit without requesting another display frame.
                         let _ = shell.draft_dialog_host.measure().await;
                     }
+                    if let Some(drawer) = restore_drawer
+                        && shell.panel.get_untracked() == "folder"
+                    {
+                        shell.compact_drawer.set(drawer);
+                    }
                     shell.complete_writing_transition(epoch, focus_epoch).await;
+                    shell.zen_window.restoring_folder.set(false);
                 }
                 shell.zen_window.transition_target.set(None);
                 if shell

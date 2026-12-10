@@ -80,6 +80,7 @@ struct Workbench {
     frame: u64,
     native: Arc<Mutex<Vec<(bool, Duration)>>>,
     focus: Vec<NodeId>,
+    autofocus: Vec<NodeId>,
     capsule: Option<NodeId>,
     folder_clear: Option<NodeId>,
     view_paint: HashMap<NodeId, (f32, bool)>,
@@ -127,6 +128,7 @@ impl Workbench {
             frame: 0,
             native,
             focus: Vec::new(),
+            autofocus: Vec::new(),
             capsule: None,
             folder_clear: None,
             view_paint,
@@ -164,6 +166,9 @@ impl Workbench {
                             id,
                             command: Command::Focus,
                         } => self.focus.push(id),
+                        MountItem::Input { id, config } if config.auto_focus => {
+                            self.autofocus.push(id);
+                        }
                         MountItem::ViewProps { id, props }
                             if props.accessibility.label.as_deref() == Some("退出禅模式") =>
                         {
@@ -199,7 +204,10 @@ impl Workbench {
                 match event {
                     JsEvent::Event(
                         id,
-                        kind @ (EventKind::Layout | EventKind::TextLayout),
+                        kind @ (EventKind::Layout
+                        | EventKind::TextLayout
+                        | EventKind::FocusIn
+                        | EventKind::FocusOut),
                         payload,
                     ) => {
                         self.core.component_event(id, kind, &payload);
@@ -387,8 +395,17 @@ fn zen_30hz_frame(workbench: &mut Workbench, start: Instant, frame: u64) -> Samp
     )
 }
 
+fn folder_search_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 #[test]
 fn zen_folder_sidebar_stays_concealed_after_the_entry_terminal_frame() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _entered = clock.enter();
     let mut workbench = workbench_with_folder_search(clock);
@@ -434,6 +451,8 @@ fn zen_folder_sidebar_stays_concealed_after_the_entry_terminal_frame() {
 
 #[test]
 fn zen_folder_sidebar_escape_exits_and_restores_the_pre_entry_search() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _entered = clock.enter();
     let mut workbench = workbench_with_folder_search(clock);
@@ -458,6 +477,8 @@ fn zen_folder_sidebar_escape_exits_and_restores_the_pre_entry_search() {
 
 #[test]
 fn zen_folder_sidebar_explicit_open_keeps_escape_with_the_visible_panel() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _entered = clock.enter();
     let mut workbench = workbench_with_folder_search(clock);
@@ -478,6 +499,82 @@ fn zen_folder_sidebar_explicit_open_keeps_escape_with_the_visible_panel() {
     workbench.frames(28);
     assert!(workbench.sample().zen);
     assert!(folder_search_frame(&mut workbench).concealed());
+}
+
+#[test]
+fn zen_folder_sidebar_retains_the_compact_drawer_and_restores_the_previous_focus() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let resize = |workbench: &mut Workbench, width| {
+        let window = size(px(width), px(720.0));
+        workbench.core.set_viewport(window);
+        workbench.set_environment(Environment {
+            window,
+            ..Workbench::environment(false)
+        });
+        workbench.pump();
+    };
+    for search_was_focused in [false, true] {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _entered = clock.enter();
+        let mut workbench = workbench_with_folder_search(clock);
+        resize(&mut workbench, 560.0);
+        workbench.command(FOLDER_SEARCH);
+        let original = folder_search_frame(&mut workbench);
+        assert!(original.open() && workbench.shell.compact_drawer.get_untracked());
+        let original_input = original.input.expect("compact search input");
+        let shell = workbench.shell.clone();
+        inspect(&mut workbench.core, move || shell.focus_group(2));
+        workbench.pump();
+        let editor_focus = *workbench.focus.last().expect("right editor focus");
+        let focused = if search_was_focused {
+            original_input
+        } else {
+            editor_focus
+        };
+        workbench
+            .core
+            .set_states(focused, nsh_core::tailwind::state::FOCUSED);
+        workbench.pump();
+        assert_eq!(
+            workbench.shell.sidebar_focus.get_untracked(),
+            search_was_focused
+        );
+
+        workbench.command(TOGGLE);
+        workbench.frames(28);
+        assert!(workbench.sample().zen && folder_search_frame(&mut workbench).concealed());
+        resize(&mut workbench, 1100.0);
+        assert!(!workbench.shell.compact_drawer.get_untracked());
+        workbench.focus.clear();
+        workbench.autofocus.clear();
+
+        let shell = workbench.shell.clone();
+        inspect(&mut workbench.core, move || shell.handle_escape());
+        workbench.pump();
+        resize(&mut workbench, 560.0);
+        workbench.frames(28);
+        assert!(!workbench.sample().zen, "the first Escape must exit Zen");
+        let restored = folder_search_frame(&mut workbench);
+        assert!(restored.open() && workbench.shell.compact_drawer.get_untracked());
+        let restored_input = restored.input.expect("remounted compact search input");
+        assert_ne!(restored_input, original_input);
+        assert!(!workbench.autofocus.contains(&restored_input));
+        let restored_focus = if search_was_focused {
+            restored_input
+        } else {
+            editor_focus
+        };
+        assert_eq!(workbench.focus.last(), Some(&restored_focus));
+        workbench
+            .core
+            .set_states(restored_focus, nsh_core::tailwind::state::FOCUSED);
+        workbench.pump();
+        assert_eq!(
+            workbench.shell.sidebar_focus.get_untracked(),
+            search_was_focused
+        );
+    }
 }
 
 #[test]

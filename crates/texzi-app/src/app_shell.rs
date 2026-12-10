@@ -1474,7 +1474,9 @@ impl Shell {
     }
 
     fn navigation_drawer_open(&self) -> bool {
-        window_metrics::sidebar_is_drawer(self.content_width()) && self.drawer().get()
+        !self.zen.get()
+            && window_metrics::sidebar_is_drawer(self.content_width())
+            && self.drawer().get()
     }
 
     fn close_navigation_drawer(&self) {
@@ -3429,7 +3431,13 @@ impl Shell {
             return;
         }
         match id {
-            "texzi.find.inFolder"=>{self.toolbox_open.set(false); self.drawer().set(true); self.panel.set("folder".into());},
+            "texzi.find.inFolder" => {
+                self.toolbox_open.set(false);
+                if !self.zen.get() {
+                    self.drawer().set(true);
+                }
+                self.panel.set("folder".into());
+            }
             "texzi.file.new"=>self.add_blank(),"texzi.file.open"=>self.pick(false),"texzi.folder.open"=>self.pick(true),
             "texzi.file.save" => self.save(false,false),
             "texzi.file.saveAs" => self.save(false,true),
