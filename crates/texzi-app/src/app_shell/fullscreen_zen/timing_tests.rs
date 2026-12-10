@@ -25,6 +25,7 @@ const OUTLINE_SURFACE: &str = "texzi.editor.accessory.surface";
 thread_local! {
     static ZEN_TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
     static ZEN_SHORT_SOURCE: Cell<bool> = const { Cell::new(false) };
+    static ZEN_WRAPPED_BLOCKS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 #[component]
@@ -45,7 +46,18 @@ fn ZenClockWorkbench() -> impl IntoElement {
 #[component]
 fn ZenLayoutWorkbench() -> impl IntoElement {
     let shell = Shell::new();
-    let source = if ZEN_SHORT_SOURCE.replace(false) {
+    let source = if let Some(blocks) = ZEN_WRAPPED_BLOCKS.take() {
+        (0..blocks)
+            .map(|index| {
+                format!(
+                    "Paragraph {index:03}. {}",
+                    "This line wraps at the reading width using ordinary words and spaces. "
+                        .repeat(3)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else if ZEN_SHORT_SOURCE.replace(false) {
         "Short writing line.\n".repeat(100)
     } else {
         "A line with enough words for the split reading column to wrap.\n\n".repeat(36)
@@ -104,6 +116,7 @@ struct Workbench {
 #[derive(Default)]
 struct ColumnLayout {
     columns: HashSet<NodeId>,
+    editor_chrome: HashMap<NodeId, &'static str>,
     parents: HashMap<NodeId, NodeId>,
     transforms: HashMap<NodeId, Transform>,
     scroll_contents: HashMap<NodeId, Size<Points>>,
@@ -117,6 +130,13 @@ impl ColumnLayout {
             {
                 self.columns.insert(*id);
             }
+            MountItem::ViewProps { id, props } => {
+                for name in [workbench_chrome::OMNIBAR_ID, "texzi.rich.sticky-toolbar"] {
+                    if props.test_id.as_deref() == Some(name) {
+                        self.editor_chrome.insert(*id, name);
+                    }
+                }
+            }
             MountItem::Insert { child, parent, .. } => {
                 self.parents.insert(*child, *parent);
             }
@@ -128,6 +148,7 @@ impl ColumnLayout {
             }
             MountItem::Delete { id } => {
                 self.columns.remove(id);
+                self.editor_chrome.remove(id);
                 self.parents.remove(id);
                 self.transforms.remove(id);
                 self.scroll_contents.remove(id);
@@ -1132,6 +1153,7 @@ fn reading_column_handoffs(rich: bool) {
     let doc = one_reading_column(&mut workbench, rich);
     let original = doc.source.snapshot().unwrap();
     let normal = reading_frame(&mut workbench, &doc);
+    assert_document_chrome_visibility(&workbench, false);
     let mut seams = Vec::new();
     let mut trajectories = Vec::new();
 
@@ -1151,6 +1173,9 @@ fn reading_column_handoffs(rich: bool) {
         assert_ne!(before_state.zen, enter);
         assert_eq!(workbench.native.lock().unwrap().len(), i);
         let before = reading_frame(&mut workbench, &doc);
+        if enter {
+            assert_document_chrome_visibility(&workbench, true);
+        }
         workbench.hold_native_task = false;
         workbench.pump();
         let after = reading_frame(&mut workbench, &doc);
@@ -1169,6 +1194,9 @@ fn reading_column_handoffs(rich: bool) {
         seams.push((before, after));
         trajectory.push(after);
 
+        if !enter {
+            assert_document_chrome_visibility(&workbench, true);
+        }
         let mut reached = None;
         for _ in 0..24 {
             let sample = workbench.next();
@@ -1210,6 +1238,7 @@ fn reading_column_handoffs(rich: bool) {
         );
         trajectories.push((widths, title_gaps));
     }
+    assert_document_chrome_visibility(&workbench, false);
     let restored = doc.source.snapshot().unwrap();
     assert_eq!(restored.rope, original.rope);
     assert_eq!(restored.selections.ranges, original.selections.ranges);
@@ -1232,6 +1261,29 @@ fn reading_column_handoffs(rich: bool) {
     }
 }
 
+fn assert_document_chrome_visibility(workbench: &Workbench, hidden: bool) {
+    for name in [workbench_chrome::OMNIBAR_ID, "texzi.rich.sticky-toolbar"] {
+        let mut nodes = workbench
+            .column_layout
+            .editor_chrome
+            .iter()
+            .filter(|(_, current)| **current == name);
+        let (node, _) = nodes
+            .next()
+            .expect("one mounted normal editor control subtree");
+        assert!(nodes.next().is_none());
+        let wrapper = workbench.column_layout.parents[node];
+        assert_eq!(
+            workbench
+                .view_paint
+                .get(&wrapper)
+                .is_some_and(|paint| paint.1),
+            hidden,
+            "{name} must be hidden from the native focus and accessibility trees when collapsed"
+        );
+    }
+}
+
 fn assert_progresses_across_frames(geometry: &str, values: &[f32]) {
     let (first, last) = (values[0], values[values.len() - 1]);
     let span = (last - first).abs();
@@ -1249,6 +1301,90 @@ fn assert_progresses_across_frames(geometry: &str, values: &[f32]) {
             .all(|pair| (pair[1] - pair[0]).abs() <= 0.45 * (max - min) + 1.0),
         "{geometry} must pass through an intermediate value without a single-frame jump: {values:?}"
     );
+}
+
+#[test]
+fn zen_reading_column_reflows_wrapped_documents_around_the_virtualization_threshold() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    // The rich editor switches to a viewport-sized block window above 300 blocks.
+    for blocks in [300, 301] {
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _entered = clock.enter();
+        ZEN_WRAPPED_BLOCKS.set(Some(blocks));
+        let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
+        let mut workbench = Workbench::mount(clock, false, &root);
+        workbench.handoff_widths = Some((1100.0, 1100.0));
+        workbench.set_client(1100.0, WindowMode::Normal);
+        workbench.acknowledge_scroll = true;
+        let doc = one_reading_column(&mut workbench, true);
+        let caret = doc.source.snapshot().unwrap();
+        let history = || {
+            doc.source
+                .inspect(|store, view| store.history_depth(store.view(view).unwrap().doc).unwrap())
+        };
+        let initial_history = history();
+        let reading = |workbench: &mut Workbench| {
+            let doc = doc.clone();
+            inspect(&mut workbench.core, move || {
+                let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                (
+                    api.scroll_top(),
+                    api.reading_anchor()
+                        .map(|anchor| (anchor.position(), anchor.viewport_offset())),
+                    api.paragraph_viewport()
+                        .map(|(top, bottom, _)| bottom - top),
+                )
+            })
+        };
+        let source = doc.clone();
+        inspect(&mut workbench.core, move || {
+            source
+                .rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .set_scroll_top(720.0);
+        });
+        workbench.frames(6);
+        let normal = reading(&mut workbench);
+        assert!(
+            normal.0 > 700.0 && normal.1.is_some() && normal.2.is_some(),
+            "{normal:?}"
+        );
+        for enter in [true, false] {
+            workbench.f11();
+            let mut frames = Vec::new();
+            for _ in 0..24 {
+                workbench.next();
+                let before_pump = reading(&mut workbench);
+                workbench.pump();
+                let after_pump = reading(&mut workbench);
+                frames.push((after_pump.0, after_pump.1, before_pump != after_pump));
+            }
+            let settled = reading(&mut workbench);
+            eprintln!(
+                "wrapped rich blocks={blocks} enter={enter}: before={normal:?} after={settled:?} frames={frames:?}"
+            );
+            assert_eq!(workbench.sample().zen, enter);
+            assert!(!workbench.sample().busy && workbench.sample().motion.is_none());
+            assert!(settled.1.is_some());
+            assert_eq!(frames.last().map(|frame| frame.2), Some(false));
+            if enter {
+                assert!(
+                    settled.2.unwrap() > normal.2.unwrap(),
+                    "the same paragraph must wrap further at 68ch"
+                );
+            } else {
+                assert!((settled.0 - normal.0).abs() <= 1.0);
+                assert_eq!(settled.1, normal.1);
+                assert_eq!(settled.2, normal.2);
+            }
+        }
+        let restored = doc.source.snapshot().unwrap();
+        assert_eq!(restored.rope, caret.rope);
+        assert_eq!(restored.selections, caret.selections);
+        assert_eq!(history(), initial_history);
+    }
 }
 
 #[test]
@@ -1281,14 +1417,9 @@ fn zen_reading_column_reduced_motion_commits_instant_endpoints() {
     assert!((normal_again.body_top - normal.body_top).abs() <= 1.0);
 }
 
-#[test]
-fn zen_source_typewriter_does_not_scroll_again_after_entry_settles() {
+fn source_typewriter_workbench(clock: Clock) -> (Workbench, Rc<Document>) {
     use nsh_base::editor::{EditorPosition, EditorSelection};
 
-    let runtime = folder_search_runtime();
-    let _runtime = runtime.enter();
-    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
-    let _entered = clock.enter();
     ZEN_SHORT_SOURCE.set(true);
     let root = Root::of::<ZenLayoutWorkbench>().tokens(crate::origami::initial_tokens());
     let mut workbench = Workbench::mount(clock, false, &root);
@@ -1316,6 +1447,70 @@ fn zen_source_typewriter_does_not_scroll_again_after_entry_settles() {
             .unwrap()
             .set_selections(vec![EditorSelection::caret(EditorPosition::new(37, 2))]);
     });
+    (workbench, doc)
+}
+
+#[test]
+fn zen_source_typewriter_enabled_during_entry_centers_the_existing_caret() {
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let (mut workbench, doc) = source_typewriter_workbench(clock);
+    let source = doc.clone();
+    inspect(&mut workbench.core, move || {
+        source
+            .reference
+            .api::<EditorApi>()
+            .unwrap()
+            .set_scroll_offset(point(px(0.0), px(729.0)));
+    });
+    workbench.pump();
+    let scroll = |workbench: &mut Workbench| {
+        let source = doc.clone();
+        inspect(&mut workbench.core, move || {
+            source
+                .reference
+                .api::<EditorApi>()
+                .unwrap()
+                .scroll_offset()
+                .y
+                .0
+        })
+    };
+    let before = scroll(&mut workbench);
+    assert!((before - 729.0).abs() <= 1.0);
+    let caret = doc.source.snapshot().unwrap().selections.ranges.clone();
+    workbench.hold_native_task = true;
+    workbench.f11();
+    let _ = (0..24)
+        .find(|_| workbench.next().motion == Some(FRAME_SWITCH))
+        .expect("the real F11 route reached the native handoff");
+    assert!(workbench.native.lock().unwrap().is_empty());
+    workbench.command(crate::native_menu::TYPEWRITER_COMMAND);
+    assert!((scroll(&mut workbench) - before).abs() <= 1.0);
+    workbench.hold_native_task = false;
+    workbench.pump();
+    workbench.frames(20);
+    assert!(workbench.sample().zen && !workbench.sample().busy);
+    let centered = scroll(&mut workbench);
+    assert_eq!(doc.source.snapshot().unwrap().selections.ranges, caret);
+    eprintln!("typewriter enabled at the handoff: {before} -> {centered} DIP");
+    assert!(
+        centered < before - 40.0,
+        "enabling the typewriter during Zen entry must still center the original caret"
+    );
+}
+
+#[test]
+fn zen_source_typewriter_does_not_scroll_again_after_entry_settles() {
+    use nsh_base::editor::{EditorPosition, EditorSelection};
+
+    let runtime = folder_search_runtime();
+    let _runtime = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _entered = clock.enter();
+    let (mut workbench, doc) = source_typewriter_workbench(clock);
     workbench.command(crate::native_menu::TYPEWRITER_COMMAND);
     workbench.frames(6);
     let source = doc.clone();

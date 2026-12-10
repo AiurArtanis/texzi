@@ -105,15 +105,36 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
 }
 
 pub(super) struct State {
-    typewriter: Signal<bool>,
+    typewriter: Signal<TypewriterState>,
     spotlight: Signal<bool>,
     pub(super) changing_layout: Signal<bool>,
     transition_epoch: Cell<u64>,
-    restored_layout: Signal<Option<(u64, u64, bool)>>,
+    restored_layout: Signal<Option<LayoutRestore>>,
     origin: RefCell<Option<LayoutOrigin>>,
     focus_anchor: Rc<RefCell<Option<(Rc<()>, ElementRef)>>>,
     #[cfg(test)]
     pub(super) native_focus_reply: RefCell<Option<tokio::sync::oneshot::Receiver<bool>>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct TypewriterState {
+    enabled: bool,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TypewriterOrigin {
+    generation: u64,
+    revision: u64,
+    view_epoch: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayoutRestore {
+    epoch: u64,
+    document: u64,
+    second: bool,
+    caret: Option<TypewriterOrigin>,
 }
 
 struct LayoutOrigin {
@@ -123,13 +144,13 @@ struct LayoutOrigin {
     document: Option<std::rc::Weak<Document>>,
     second: bool,
     rich: Option<bool>,
-    caret_generation: Option<(u64, u64)>,
+    typewriter: Option<TypewriterOrigin>,
 }
 
 impl State {
     pub(super) fn new() -> Self {
         Self {
-            typewriter: signal(false),
+            typewriter: signal(TypewriterState::default()),
             spotlight: signal(false),
             changing_layout: signal(false),
             transition_epoch: Cell::new(0),
@@ -149,7 +170,7 @@ impl Shell {
 
     pub(super) fn writing_mode_active(&self, mode: Mode) -> bool {
         match mode {
-            Mode::Typewriter => self.writing_modes.typewriter.get(),
+            Mode::Typewriter => self.writing_modes.typewriter.get().enabled,
             Mode::Spotlight => self.writing_modes.spotlight.get(),
             Mode::Zen => self.zen.get(),
         }
@@ -166,7 +187,10 @@ impl Shell {
         }
         let modes = &self.writing_modes;
         match mode {
-            Mode::Typewriter => modes.typewriter.update(|enabled| *enabled = !*enabled),
+            Mode::Typewriter => modes.typewriter.update(|state| {
+                state.enabled = !state.enabled;
+                state.generation = state.generation.wrapping_add(1);
+            }),
             Mode::Spotlight => {
                 if !nsh_core::element::reduce_motion() {
                     let fade =
@@ -212,6 +236,7 @@ impl Shell {
             return false;
         }
         let document = self.current();
+        let typewriter = self.writing_modes.typewriter.get_untracked();
         *origin = Some(LayoutOrigin {
             scrolls: capture_panes(self),
             focus: self.title_menu_target.get_untracked(),
@@ -224,10 +249,17 @@ impl Shell {
             second: self.second_active.get(),
             rich: document.as_ref().map(|doc| doc.displayed_rich()),
             document: document.as_ref().map(Rc::downgrade),
-            caret_generation: document.as_ref().and_then(|doc| {
-                let caret = doc.gate.selection_view().snapshot().ok()?;
-                Some((caret.revision, caret.view_epoch))
-            }),
+            typewriter: document
+                .as_ref()
+                .filter(|_| typewriter.enabled)
+                .and_then(|doc| {
+                    let caret = doc.gate.selection_view().snapshot().ok()?;
+                    Some(TypewriterOrigin {
+                        generation: typewriter.generation,
+                        revision: caret.revision,
+                        view_epoch: caret.view_epoch,
+                    })
+                }),
         });
         true
     }
@@ -240,18 +272,20 @@ impl Shell {
         let (Some(origin), Some(doc)) = (origin.as_ref(), self.current()) else {
             return;
         };
-        if origin.second == self.second_active.get()
+        if let Some(caret) = origin.typewriter
+            && self.writing_modes.typewriter.get_untracked().generation == caret.generation
+            && origin.second == self.second_active.get()
             && origin.document.as_ref().map(std::rc::Weak::as_ptr) == Some(Rc::as_ptr(&doc))
             && origin.rich == Some(doc.displayed_rich())
-            && doc.gate.selection_view().snapshot().is_ok_and(|caret| {
-                origin.caret_generation == Some((caret.revision, caret.view_epoch))
-            })
         {
             // The existing caret did not move. Leave the newly laid-out viewport
             // where it is until the user moves the caret or the document changes.
-            self.writing_modes
-                .restored_layout
-                .set(Some((epoch, doc.id, origin.second)));
+            self.writing_modes.restored_layout.set(Some(LayoutRestore {
+                epoch,
+                document: doc.id,
+                second: origin.second,
+                caret: Some(caret),
+            }));
         }
     }
 
@@ -331,8 +365,14 @@ impl Shell {
         }
         if self.writing_transition_is_current(epoch) {
             let restored = same_view()
-                .then(|| self.current().map(|doc| (epoch, doc.id, origin.second)))
-                .flatten();
+                .then(|| self.current())
+                .flatten()
+                .map(|doc| LayoutRestore {
+                    epoch,
+                    document: doc.id,
+                    second: origin.second,
+                    caret: None,
+                });
             self.writing_modes.restored_layout.set(restored);
         }
     }
@@ -385,7 +425,7 @@ pub(super) fn editor_layer(
     let target = doc.clone();
     let typing_shell = shell.clone();
     let typewriter_target = computed(move || {
-        if !typing_shell.writing_modes.typewriter.get()
+        if !typing_shell.writing_modes.typewriter.get().enabled
             || typing_shell.writing_modes.changing_layout.get()
             || typing_shell.zen_window.changing.get()
             || !active_pane(&typing_shell, &target, second)
@@ -406,13 +446,14 @@ pub(super) fn editor_layer(
         ))
     });
     let target = doc.clone();
-    let enabled = shell.writing_modes.typewriter;
+    let typewriter = shell.writing_modes.typewriter;
     let restored_layout = shell.writing_modes.restored_layout;
     let id = doc.id;
     let ignored_restore = Rc::new(Cell::new(restored_layout.get_untracked()));
     let centered = Rc::new(Cell::new(None));
     effect(move || {
-        if !enabled.get() {
+        let state = typewriter.get();
+        if !state.enabled {
             ignored_restore.set(restored_layout.get());
             centered.set(None);
             return;
@@ -423,7 +464,14 @@ pub(super) fn editor_layer(
         };
         let restored = restored_layout.get();
         if restored != ignored_restore.replace(restored)
-            && restored.is_some_and(|(_, target, group)| target == id && group == second)
+            && restored.is_some_and(|restore| {
+                restore.document == id
+                    && restore.second == second
+                    && restore.caret.is_none_or(|caret| {
+                        (caret.generation, caret.revision, caret.view_epoch)
+                            == (state.generation, request.0, request.1)
+                    })
+            })
         {
             centered.set(Some(request));
             return;
