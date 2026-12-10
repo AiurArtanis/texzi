@@ -1,11 +1,15 @@
 //! A separate writing window with its own Markdown document and history.
 
+#[cfg(windows)]
+use std::collections::HashSet;
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
     time::Duration,
 };
 
+#[cfg(windows)]
+use nsh_base::editor::ExternalSnapshot;
 use nsh_base::{
     button,
     editor::{ExternalDocument, ExternalSelections, editor},
@@ -25,6 +29,8 @@ use nsh_core::{
     prelude::*,
     storage::Storage,
 };
+#[cfg(windows)]
+use sha2::{Digest, Sha256};
 
 use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
 
@@ -102,13 +108,31 @@ impl Invocation {
     }
 }
 
+#[cfg(windows)]
+#[derive(Clone, Default, PartialEq, Eq)]
+struct UnconfirmedDrafts {
+    retained: bool,
+    fingerprints: HashSet<[u8; 32]>,
+}
+
+#[cfg(windows)]
+fn draft_fingerprint(snapshot: &ExternalSnapshot) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for chunk in snapshot.rope.chunks() {
+        hash.update(chunk.as_bytes());
+    }
+    hash.finalize().into()
+}
+
 pub(super) struct Blitz {
     source: Rc<NativeView>,
     gate: Rc<ModeGate>,
     invocation: Signal<Option<Invocation>>,
     warning: Signal<Option<&'static str>>,
     #[cfg(windows)]
-    writeback_unconfirmed: Signal<bool>,
+    unconfirmed_drafts: Signal<UnconfirmedDrafts>,
+    #[cfg(windows)]
+    blocked_draft: Memo<bool>,
     feedback: Signal<Option<&'static str>>,
     show_safety: Signal<bool>,
     sending: Signal<bool>,
@@ -130,13 +154,35 @@ impl Blitz {
                 .sibling()
                 .expect("scratch document has a sibling view"),
         );
+        #[cfg(windows)]
+        let unconfirmed_drafts = signal(UnconfirmedDrafts::default());
+        #[cfg(windows)]
+        let blocked_draft = {
+            let source = source.clone();
+            computed(move || {
+                unconfirmed_drafts.with(|drafts| {
+                    if drafts.retained {
+                        return true;
+                    }
+                    if drafts.fingerprints.is_empty() {
+                        return false;
+                    }
+                    source.track();
+                    source.snapshot().map_or(true, |snapshot| {
+                        drafts.fingerprints.contains(&draft_fingerprint(&snapshot))
+                    })
+                })
+            })
+        };
         Rc::new(Self {
             source,
             gate,
             invocation: signal_with(None, SignalEquals::Never),
             warning: signal(None),
             #[cfg(windows)]
-            writeback_unconfirmed: signal(false),
+            unconfirmed_drafts,
+            #[cfg(windows)]
+            blocked_draft,
             feedback: signal(None),
             show_safety: signal(false),
             sending: signal(false),
@@ -361,7 +407,7 @@ impl Blitz {
 
     fn has_clearable_draft(&self) -> bool {
         #[cfg(windows)]
-        if self.writeback_unconfirmed.get() {
+        if self.blocked_draft.get() {
             return true;
         }
         self.has_draft()
@@ -414,7 +460,7 @@ impl Blitz {
         match result {
             Ok(()) => {
                 #[cfg(windows)]
-                self.writeback_unconfirmed.set(false);
+                self.unconfirmed_drafts.update(|drafts| drafts.retained = false);
             }
             Err(error) => self.gate.status.set(error),
         }
@@ -447,7 +493,7 @@ impl Blitz {
 
     fn draft_warning(&self) -> Option<&'static str> {
         #[cfg(windows)]
-        if self.writeback_unconfirmed.get() {
+        if self.blocked_draft.get() {
             return Some(WRITEBACK_UNCONFIRMED);
         }
         self.warning.get()
@@ -476,7 +522,9 @@ impl Blitz {
             let Some(invocation) = self.invocation.get_untracked() else {
                 return;
             };
-            let Ok(text) = self.draft() else { return };
+            let Ok(snapshot) = self.source.snapshot() else { return };
+            let fingerprint = draft_fingerprint(&snapshot);
+            let text = snapshot.rope.to_string();
             #[cfg(test)]
             if let Invocation::WritebackProbe(probe) = invocation {
                 self.sending.set(true);
@@ -500,7 +548,7 @@ impl Blitz {
                         },
                     )
                     .await;
-                    blitz.finish_writeback(result);
+                    blitz.finish_writeback(result, fingerprint);
                 });
                 return;
             }
@@ -533,21 +581,24 @@ impl Blitz {
                     },
                 )
                 .await;
-                blitz.finish_writeback(result);
+                blitz.finish_writeback(result, fingerprint);
             });
         }
     }
 
     #[cfg(windows)]
-    fn finish_writeback(&self, result: Result<(), windows::InsertError>) {
+    fn finish_writeback(&self, result: Result<(), windows::InsertError>, fingerprint: [u8; 32]) {
         if !self.sending.try_set(false) {
             return;
         }
         match result {
             Ok(()) => self.close_draft(),
             Err(windows::InsertError::NotDelivered) => self.warning.set(Some(TARGET_CHANGED)),
-            // Reopening can change the target but does not replace the retained draft.
-            Err(windows::InsertError::Unconfirmed) => self.writeback_unconfirmed.set(true),
+            Err(windows::InsertError::Unconfirmed) => self.unconfirmed_drafts.update(|drafts| {
+                drafts.retained = true;
+                // Clear starts a different draft; Undo can still restore these exact bytes.
+                drafts.fingerprints.insert(fingerprint);
+            }),
         }
     }
 
