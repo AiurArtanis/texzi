@@ -1459,12 +1459,18 @@ mod tests {
             keys: Option<Arc<Keymap>>,
             window: Option<NodeId>,
             closed: usize,
+            _runtime: tokio::runtime::Runtime,
         }
 
         impl MountedWriteback {
             fn new(probe: Option<Rc<WritebackProbe>>) -> Self {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
                 let dimensions = size(px(800.0), px(600.0));
                 let mut core = Core::new(ApproxTextEngine, dimensions);
+                core.set_task_runtime(runtime.handle().clone());
                 core.set_environment(Environment {
                     os: Os::Windows,
                     window: dimensions,
@@ -1489,6 +1495,7 @@ mod tests {
                     keys: None,
                     window: None,
                     closed: 0,
+                    _runtime: runtime,
                 };
                 mounted.open(probe);
                 mounted
@@ -1522,57 +1529,52 @@ mod tests {
             }
 
             fn pump(&mut self) {
-                for _ in 0..4 {
-                    self.core.run_component_tasks();
-                    if let Some(batch) = self.core.commit() {
-                        for item in batch.items {
-                            match item {
-                                MountItem::Keymap(keys) => self.keys = Some(keys),
-                                MountItem::ViewProps { id, props } => {
-                                    if let Some(label) = props.accessibility.label.as_deref()
-                                        && matches!(
-                                            label,
-                                            "关闭闪写" | "纯文本" | "清空" | "复制" | "回写"
-                                        )
-                                    {
-                                        self.controls.insert(
-                                            label.to_owned(),
-                                            (id, props.accessibility.state.disabled),
-                                        );
-                                    }
-                                    match props.test_id.as_deref() {
-                                        Some(BLITZ_KEYBOARD_INPUT_ID) => self.input = Some(id),
-                                        Some("texzi.blitz.warning") => self.warning = Some(id),
-                                        _ => {}
-                                    }
-                                }
-                                MountItem::Command {
-                                    id,
-                                    command: Command::Desktop(command),
-                                } if matches!(command.as_ref(), DesktopCommand::OpenWindow(open) if open.options.id == WINDOW_ID) =>
-                                {
-                                    assert_eq!(self.window.replace(id), None);
-                                }
-                                MountItem::Remove { id } | MountItem::Delete { id } => {
-                                    if self.window == Some(id) {
-                                        self.window = None;
-                                        self.closed += 1;
-                                        self.controls.clear();
-                                        self.input = None;
-                                        self.warning = None;
-                                    } else {
-                                        self.controls.retain(|_, (control, _)| *control != id);
-                                        if self.input == Some(id) {
-                                            self.input = None;
-                                        }
-                                        if self.warning == Some(id) {
-                                            self.warning = None;
-                                        }
-                                    }
-                                }
+                for item in settle_blitz_layout(&mut self.core) {
+                    match item {
+                        MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::ViewProps { id, props } => {
+                            if let Some(label) = props.accessibility.label.as_deref()
+                                && matches!(
+                                    label,
+                                    "关闭闪写" | "纯文本" | "清空" | "复制" | "回写"
+                                )
+                            {
+                                self.controls.insert(
+                                    label.to_owned(),
+                                    (id, props.accessibility.state.disabled),
+                                );
+                            }
+                            match props.test_id.as_deref() {
+                                Some(BLITZ_KEYBOARD_INPUT_ID) => self.input = Some(id),
+                                Some("texzi.blitz.warning") => self.warning = Some(id),
                                 _ => {}
                             }
                         }
+                        MountItem::Command {
+                            id,
+                            command: Command::Desktop(command),
+                        } if matches!(command.as_ref(), DesktopCommand::OpenWindow(open) if open.options.id == WINDOW_ID) =>
+                        {
+                            assert_eq!(self.window.replace(id), None);
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            if self.window == Some(id) {
+                                self.window = None;
+                                self.closed += 1;
+                                self.controls.clear();
+                                self.input = None;
+                                self.warning = None;
+                            } else {
+                                self.controls.retain(|_, (control, _)| *control != id);
+                                if self.input == Some(id) {
+                                    self.input = None;
+                                }
+                                if self.warning == Some(id) {
+                                    self.warning = None;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
