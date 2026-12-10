@@ -446,6 +446,8 @@ fn cross_paragraph_list_paste_replaces_fully_selected_marked_and_nested_quotes()
     replay_fully_selected_source_blocks(&[
         ("marked-quote", "> __Middle__"),
         ("nested-quote", "> > Middle"),
+        ("italic-quote", "> _Middle_"),
+        ("mixed-quote", "> before __Middle__ after"),
     ]);
 }
 

@@ -1,5 +1,10 @@
-use super::{Block, MarkdownFormat, Node, Projection, ReplaceStep, SourceEdit, Transaction};
+use super::{
+    Block, MarkdownFormat, Node, Projection, ReplaceStep, SourceEdit, Transaction, import_format,
+    parse_options, source_mark_content,
+};
+use markdown::mdast;
 use nsh_base::rich_editor::{state::TransactionOrigin, transform::ReplaceAroundStep};
+use std::ops::Range;
 
 const REFUSED: &str = "跨段粘贴暂不能保留原文写法，原文未变";
 
@@ -245,7 +250,7 @@ pub(super) fn edit_from_quote(
 fn verify_source_splice(
     current: &Projection,
     next: &Node,
-    ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+    ranges: impl IntoIterator<Item = Range<usize>>,
     inserted: &str,
 ) -> Option<(SourceEdit, Projection)> {
     for range in ranges {
@@ -298,7 +303,7 @@ fn is_replaceable_source_block(block: &Block, source: &str) -> bool {
                 && node.child_count() > 0
                 && has_plain_inlines(node)
         }
-        "blockquote" => is_owned_source_quote(node, raw),
+        "blockquote" => is_owned_source_quote(raw),
         "table" => {
             // Only an authored GFM table with its visible header and simple
             // text cells may be consumed. A cell can hide source atoms even
@@ -344,35 +349,76 @@ fn is_plain_source_quote(node: &Node, raw: &str) -> bool {
     })
 }
 
-// A fully selected quote can also own explicit nested prefixes and the
-// delimiters of one bold run. Its visible text must explain all other bytes.
-fn is_owned_source_quote(mut node: &Node, mut raw: &str) -> bool {
+// Every byte in a fully covered single-line quote must be an explicit quote
+// prefix, ordinary text, or a delimiter owned by the Markdown parser.
+fn is_owned_source_quote(raw: &str) -> bool {
     if raw.contains(['\r', '\n']) {
         return false;
     }
-    while node.ty().name() == "blockquote" {
-        let Some((child, source)) = source_quote_child(node, raw) else {
+    let Ok(ast) = import_format().parse_mdast(raw, &parse_options()) else {
+        return false;
+    };
+    let mdast::Node::Root(root) = ast else {
+        return false;
+    };
+    let [node @ mdast::Node::Blockquote(_)] = root.children.as_slice() else {
+        return false;
+    };
+    let mut node = node;
+    let mut start = 0;
+    loop {
+        if !node
+            .position()
+            .is_some_and(|p| p.start.offset == start && p.end.offset == raw.len())
+        {
+            return false;
+        }
+        match node {
+            mdast::Node::Blockquote(quote) => {
+                let [child] = quote.children.as_slice() else {
+                    return false;
+                };
+                let Some(child_span) = child.position() else {
+                    return false;
+                };
+                if raw.get(start..child_span.start.offset) != Some("> ") {
+                    return false;
+                }
+                start = child_span.start.offset;
+                node = child;
+            }
+            mdast::Node::Paragraph(paragraph) => {
+                return owns_inline_source(raw, &paragraph.children, start..raw.len());
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn owns_inline_source(raw: &str, children: &[mdast::Node], range: Range<usize>) -> bool {
+    let mut cursor = range.start;
+    for child in children {
+        let Some(span) = child.position() else {
             return false;
         };
-        (node, raw) = (child, source);
-    }
-    let Some(text) = quote_paragraph_text(node) else {
-        return false;
-    };
-    let Some(visible) = text.text().filter(|text| !text.is_empty()) else {
-        return false;
-    };
-    match text.marks() {
-        [] => raw == visible,
-        [mark] if mark.ty.name() == "bold" && mark.attrs.is_empty() => {
-            ["__", "**"].iter().any(|delimiter| {
-                raw.strip_prefix(delimiter)
-                    .and_then(|text| text.strip_suffix(delimiter))
-                    == Some(visible)
-            })
+        let end = span.end.offset;
+        if span.start.offset != cursor || end <= cursor || end > range.end {
+            return false;
         }
-        _ => false,
+        let owned = match child {
+            mdast::Node::Text(text) => raw.get(cursor..end) == Some(text.value.as_str()),
+            mdast::Node::Emphasis(_) | mdast::Node::Strong(_) => source_mark_content(raw, child)
+                .is_some_and(|(_, content_range, children)| {
+                    owns_inline_source(raw, children, content_range)
+                }),
+            _ => false,
+        };
+        if !owned {
+            return false;
+        }
+        cursor = end;
     }
+    cursor == range.end && cursor > range.start
 }
 
 fn is_plain_table(table: &Node) -> bool {
@@ -520,9 +566,13 @@ mod tests {
             ("> Middle\n> continued", "blockquote", false),
             ("> __Middle__", "blockquote", true),
             ("> **Middle**", "blockquote", true),
-            ("> _Middle_", "blockquote", false),
+            ("> _Middle_", "blockquote", true),
+            ("> *Middle*", "blockquote", true),
+            ("> before __Middle__ after", "blockquote", true),
+            ("> _before __Middle__ after_", "blockquote", true),
             ("> __A &amp; B__", "blockquote", false),
-            ("> **A**B", "blockquote", false),
+            ("> **A**B", "blockquote", true),
+            ("> __Middle__ <!-- KEEP -->", "blockquote", false),
             ("> [Middle](https://example.invalid)", "blockquote", false),
             ("> &amp;", "blockquote", false),
             ("| H |\n| --- |\n| V |", "table", true),

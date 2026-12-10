@@ -156,26 +156,37 @@ fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
                 .position()
                 .is_some_and(|span| span.start.offset < byte && byte < span.end.offset)
         })?;
-        let allowed = match child {
-            mdast::Node::Text(_) => break,
-            mdast::Node::Emphasis(_) => ["*", "_"],
-            mdast::Node::Strong(_) => ["**", "__"],
-            _ => return None,
-        };
-        let span = child.position()?;
-        children = child.children()?;
-        let first = children.first()?.position()?;
-        let last = children.last()?.position()?;
-        let marker = raw.get(span.start.offset..first.start.offset)?;
-        if !allowed.contains(&marker) || raw.get(last.end.offset..span.end.offset)? != marker {
-            return None;
+        if matches!(child, mdast::Node::Text(_)) {
+            break;
         }
+        let (marker, _, marked_children) = source_mark_content(raw, child)?;
+        children = marked_children;
         markers.push(marker);
     }
     (!markers.is_empty()).then(|| {
         let close = markers.iter().rev().copied().collect::<String>();
         format!("{close}\n\n{}", markers.concat())
     })
+}
+
+fn source_mark_content<'source, 'ast>(
+    raw: &'source str,
+    node: &'ast mdast::Node,
+) -> Option<(&'source str, Range<usize>, &'ast [mdast::Node])> {
+    let allowed = match node {
+        mdast::Node::Emphasis(_) => ["*", "_"],
+        mdast::Node::Strong(_) => ["**", "__"],
+        _ => return None,
+    };
+    let span = node.position()?;
+    let children = node.children()?;
+    let first = children.first()?.position()?;
+    let last = children.last()?.position()?;
+    let marker = raw.get(span.start.offset..first.start.offset)?;
+    if !allowed.contains(&marker) || raw.get(last.end.offset..span.end.offset)? != marker {
+        return None;
+    }
+    Some((marker, first.start.offset..last.end.offset, children))
 }
 
 fn list_content_end(node: &mdast::Node, source: &str) -> Option<usize> {
