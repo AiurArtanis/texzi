@@ -212,7 +212,10 @@ pub(super) fn edit_from_quote(
         .iter()
         .any(|block| block.has_source_action() || block.frontmatter.is_some())
         || left.node.ty().name() != "blockquote"
-        || !is_replaceable_source_block(left, &current.source)
+        || !current
+            .source
+            .get(left.source.clone())
+            .is_some_and(|raw| is_plain_source_quote(&left.node, raw))
     {
         return Ok(None);
     }
@@ -295,18 +298,7 @@ fn is_replaceable_source_block(block: &Block, source: &str) -> bool {
                 && node.child_count() > 0
                 && has_plain_inlines(node)
         }
-        "blockquote" => {
-            if node.child_count() != 1 || raw.contains(['\r', '\n']) {
-                return false;
-            }
-            let paragraph = node.child(0);
-            is_paragraph(paragraph)
-                && paragraph.child_count() == 1
-                && has_plain_inlines(paragraph)
-                && raw
-                    .strip_prefix("> ")
-                    .is_some_and(|text| !text.is_empty() && paragraph.child(0).text() == Some(text))
-        }
+        "blockquote" => is_owned_source_quote(node, raw),
         "table" => {
             // Only an authored GFM table with its visible header and simple
             // text cells may be consumed. A cell can hide source atoms even
@@ -314,6 +306,70 @@ fn is_replaceable_source_block(block: &Block, source: &str) -> bool {
             raw.trim_start().starts_with('|')
                 && block.table_header_marker(source).is_none()
                 && is_plain_table(node)
+        }
+        _ => false,
+    }
+}
+
+fn source_quote_child<'node, 'source>(
+    node: &'node Node,
+    raw: &'source str,
+) -> Option<(&'node Node, &'source str)> {
+    let [child] = node.content().children() else {
+        return None;
+    };
+    if node.ty().name() != "blockquote" {
+        return None;
+    }
+    Some((child, raw.strip_prefix("> ")?))
+}
+
+fn quote_paragraph_text(paragraph: &Node) -> Option<&Node> {
+    let [text] = paragraph.content().children() else {
+        return None;
+    };
+    (is_paragraph(paragraph) && text.is_text()).then_some(text)
+}
+
+// A splice starting inside a quote can leave its prefix behind. This path
+// therefore accepts only the original single plain paragraph shape.
+fn is_plain_source_quote(node: &Node, raw: &str) -> bool {
+    if raw.contains(['\r', '\n']) {
+        return false;
+    }
+    source_quote_child(node, raw).is_some_and(|(paragraph, source)| {
+        quote_paragraph_text(paragraph).is_some_and(|text| {
+            text.marks().is_empty() && !source.is_empty() && text.text() == Some(source)
+        })
+    })
+}
+
+// A fully selected quote can also own explicit nested prefixes and the
+// delimiters of one bold run. Its visible text must explain all other bytes.
+fn is_owned_source_quote(mut node: &Node, mut raw: &str) -> bool {
+    if raw.contains(['\r', '\n']) {
+        return false;
+    }
+    while node.ty().name() == "blockquote" {
+        let Some((child, source)) = source_quote_child(node, raw) else {
+            return false;
+        };
+        (node, raw) = (child, source);
+    }
+    let Some(text) = quote_paragraph_text(node) else {
+        return false;
+    };
+    let Some(visible) = text.text().filter(|text| !text.is_empty()) else {
+        return false;
+    };
+    match text.marks() {
+        [] => raw == visible,
+        [mark] if mark.ty.name() == "bold" && mark.attrs.is_empty() => {
+            ["__", "**"].iter().any(|delimiter| {
+                raw.strip_prefix(delimiter)
+                    .and_then(|text| text.strip_suffix(delimiter))
+                    == Some(visible)
+            })
         }
         _ => false,
     }
@@ -412,7 +468,7 @@ mod tests {
 
     use super::super::manager;
     use super::{
-        Projection, has_only_paragraph_source, is_replaceable_source_block,
+        Projection, has_only_paragraph_source, is_plain_source_quote, is_replaceable_source_block,
         is_replaceable_source_list,
     };
 
@@ -459,9 +515,15 @@ mod tests {
             ("## Middle", "heading", true),
             ("Middle\n------", "heading", false),
             ("> Middle", "blockquote", true),
-            ("> > Middle", "blockquote", false),
+            ("> > Middle", "blockquote", true),
+            ("> > __Middle__", "blockquote", true),
             ("> Middle\n> continued", "blockquote", false),
-            ("> __Middle__", "blockquote", false),
+            ("> __Middle__", "blockquote", true),
+            ("> **Middle**", "blockquote", true),
+            ("> _Middle_", "blockquote", false),
+            ("> __A &amp; B__", "blockquote", false),
+            ("> **A**B", "blockquote", false),
+            ("> [Middle](https://example.invalid)", "blockquote", false),
             ("> &amp;", "blockquote", false),
             ("| H |\n| --- |\n| V |", "table", true),
             ("| H |\n| --- |\n| <span>KEEP</span> |", "table", false),
@@ -476,6 +538,12 @@ mod tests {
                 panic!("expected one projected block for {source:?}");
             };
             assert_eq!(block.node.ty().name(), node_type);
+            if node_type == "blockquote" {
+                assert_eq!(
+                    is_plain_source_quote(&block.node, source),
+                    source == "> Middle"
+                );
+            }
             if source.starts_with("<!-- texzi:table-no-header -->") {
                 assert!(block.table_header_marker(&projection.source).is_some());
                 assert_eq!(block.node.child(0).child(0).ty().name(), "tableCell");

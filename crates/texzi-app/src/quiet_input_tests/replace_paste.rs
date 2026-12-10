@@ -431,20 +431,32 @@ fn cross_paragraph_list_paste_replaces_a_fully_selected_top_level_list() {
 
 #[test]
 fn cross_paragraph_list_paste_replaces_fully_selected_source_blocks() {
-    let payload = json!({
-        "text": "QA95F-PLAIN-ONLY",
-        "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
-    });
-    let prefix = "__b__ ";
-    let suffix = " __z__\n\nTail &amp;";
-    for (label, middle) in [
+    replay_fully_selected_source_blocks(&[
         ("task", "- [ ] Task\n- [x] Done"),
         ("mixed", "- Plain\n- [x] Done"),
         ("three-runs", "- Plain\n- [x] Done\n- Other"),
         ("atx-heading", "## Middle"),
         ("gfm-table", "| H |\n| --- |\n| V |"),
         ("single-line-quote", "> Middle"),
-    ] {
+    ]);
+}
+
+#[test]
+fn cross_paragraph_list_paste_replaces_fully_selected_marked_and_nested_quotes() {
+    replay_fully_selected_source_blocks(&[
+        ("marked-quote", "> __Middle__"),
+        ("nested-quote", "> > Middle"),
+    ]);
+}
+
+fn replay_fully_selected_source_blocks(cases: &[(&str, &str)]) {
+    let payload = json!({
+        "text": "QA95F-PLAIN-ONLY",
+        "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>",
+    });
+    let prefix = "__b__ ";
+    let suffix = " __z__\n\nTail &amp;";
+    for (label, middle) in cases {
         let through = format!("{prefix}X\n\n{middle}\n\nY");
         for reverse in [false, true] {
             let case = json!({
@@ -553,6 +565,38 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
             "endByte": through.len(),
             "final": source,
             "steps": [{"matrixPaste": payload, "preserveEditorState": true, "statusContains": status, "save": true}],
+        });
+        for eol in ["\n", "\r\n"] {
+            run_case(&case, eol);
+        }
+    }
+}
+
+#[test]
+fn cross_paragraph_list_paste_preserves_source_only_content_with_covered_quotes() {
+    let prefix = "__b__ ";
+    let suffix = " __z__\n\nTail &amp;";
+    for (label, middle) in [
+        ("nested-quote-html", "> > <span>KEEP</span>"),
+        (
+            "marked-quote-with-definition",
+            "> __Middle__\n\n[keep]: <https://example.invalid/keep>",
+        ),
+    ] {
+        let through = format!("{prefix}X\n\n{middle}\n\nY");
+        let source = format!("{through}{suffix}");
+        let case = json!({
+            "id": format!("95-F-covered-quote-protected-{label}"),
+            "source": source,
+            "caretByte": prefix.len(),
+            "endByte": through.len(),
+            "final": source,
+            "steps": [{
+                "matrixPaste": {"text": "QA95F-PLAIN-ONLY", "html": "<p>P</p><ul><li>L</li></ul><p>Q</p>"},
+                "preserveEditorState": true,
+                "statusContains": "原样块",
+                "save": true,
+            }],
         });
         for eol in ["\n", "\r\n"] {
             run_case(&case, eol);
