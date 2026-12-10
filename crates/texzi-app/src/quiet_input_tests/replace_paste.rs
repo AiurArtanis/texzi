@@ -511,13 +511,25 @@ fn cross_paragraph_list_paste_does_not_claim_partial_or_opaque_blocks() {
             "table-raw-html",
             "A X\n\n| H |\n| --- |\n| <span>KEEP</span> |\n\nY",
             "A ",
-            "原文未变",
+            "跨段粘贴暂不能保留原文写法",
         ),
         (
             "table-overflow-cell",
             "__b__ X\n\n| H |\n| --- |\n| V | KEEP |\n\nY",
             "__b__ ",
             "原文未变",
+        ),
+        (
+            "table-overflow-before-quote",
+            "__b__ X\n\n| H |\n| --- |\n| V | KEEP |\n\n> Nearby\n\nY",
+            "__b__ ",
+            "该表格含省略单元格",
+        ),
+        (
+            "table-no-header",
+            "__b__ X\n\n<!-- texzi:table-no-header -->\n| H |\n| --- |\n| V |\n\nY",
+            "__b__ ",
+            "跨段粘贴暂不能保留原文写法",
         ),
     ] {
         let source = format!("{through} Z");

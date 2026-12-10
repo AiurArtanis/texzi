@@ -83,8 +83,21 @@ fn splice(
     // The outer endpoints are in top-level text paragraphs, so each middle
     // block is covered in full. An endpoint inside another block stays with
     // its existing editing route.
-    if selected_blocks && !middle.iter().any(|block| is_interior_kind(&block.node)) {
-        return Ok(None);
+    if selected_blocks {
+        // A neighboring unsupported block must not let an unverified table
+        // fall through to a rewrite of the whole selection.
+        for table in middle
+            .iter()
+            .filter(|block| block.node.ty().name() == "table")
+        {
+            super::table_structures::validate_whole_source_table(table, &current.source)?;
+            if !is_replaceable_source_block(table, &current.source) {
+                return Err(REFUSED.into());
+            }
+        }
+        if !middle.iter().any(|block| is_interior_kind(&block.node)) {
+            return Ok(None);
+        }
     }
     if blocks
         .iter()
@@ -104,16 +117,10 @@ fn splice(
         return Err(REFUSED.into());
     }
     if selected_blocks {
-        // The Markdown importer can pad or truncate rows in the projected
-        // table. Check all authored cells before trying another edit route.
-        for table in middle
-            .iter()
-            .filter(|block| block.node.ty().name() == "table")
-        {
-            super::table_structures::validate_whole_source_table(table, &current.source)?;
-        }
         if middle.iter().any(|block| {
-            !is_paragraph(&block.node) && !is_replaceable_source_block(block, &current.source)
+            !is_paragraph(&block.node)
+                && block.node.ty().name() != "table"
+                && !is_replaceable_source_block(block, &current.source)
         }) {
             return Ok(None);
         }
