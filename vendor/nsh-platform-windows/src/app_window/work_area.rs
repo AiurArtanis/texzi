@@ -48,13 +48,35 @@ impl Location {
 pub(super) struct DeferredReport {
     current: Location,
     before_move: Option<Location>,
+    dpi_resize_ticket: Option<usize>,
 }
 
 impl DeferredReport {
     pub(super) fn before_move_if_current(self, current: Option<Location>) -> Option<Location> {
-        self.before_move
-            .filter(|_| current.is_some_and(|current| current.same_position(self.current)))
+        self.before_move.filter(|_| {
+            current.is_some_and(|current| {
+                if self.dpi_resize_ticket.is_some() {
+                    current == self.current
+                } else {
+                    current.same_position(self.current)
+                }
+            })
+        })
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct DpiDrag {
+    generation: u64,
+    before: Location,
+    landing: Location,
+    target_scale: f32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DpiResize {
+    drag: DpiDrag,
+    previous_ticket: Option<usize>,
 }
 
 /// The size reported to the engine may already be native while its child
@@ -63,6 +85,8 @@ impl DeferredReport {
 pub(super) struct LayoutReadback {
     ticket: Option<usize>,
     deferred: Option<DeferredReport>,
+    dpi_drag: Option<DpiDrag>,
+    drag_generation: u64,
 }
 
 impl LayoutReadback {
@@ -71,6 +95,14 @@ impl LayoutReadback {
     }
 
     pub(super) fn begin(&mut self, ticket: usize) {
+        if let Some(report) = &mut self.deferred
+            && report
+                .dpi_resize_ticket
+                .is_some_and(|bound| bound != ticket)
+        {
+            report.before_move = None;
+            report.dpi_resize_ticket = None;
+        }
         self.ticket = Some(ticket);
     }
 
@@ -84,11 +116,85 @@ impl LayoutReadback {
                 .deferred
                 .is_none_or(|report| !report.current.same_position(current))
         {
+            if self.dpi_drag.is_some_and(|drag| {
+                !current.same_position(drag.landing)
+                    || before_move.is_some_and(|before| before != drag.before)
+            }) {
+                self.dpi_drag = None;
+            }
             self.deferred = Some(DeferredReport {
                 current,
                 before_move,
+                dpi_resize_ticket: None,
             });
         }
+    }
+
+    pub(super) fn cancel_dpi_drag(&mut self) {
+        self.dpi_drag = None;
+        if let Some(report) = &mut self.deferred
+            && report.dpi_resize_ticket.take().is_some()
+        {
+            report.before_move = None;
+        }
+    }
+
+    pub(super) fn note_dpi_drag(&mut self, before: Location, landing: Location, target: &Display) {
+        if before.display != landing.display
+            && landing.display == target.id
+            && !landing.at_display_scale(target)
+        {
+            self.drag_generation = self.drag_generation.wrapping_add(1);
+            self.dpi_drag = Some(DpiDrag {
+                generation: self.drag_generation,
+                before,
+                landing,
+                target_scale: target.scale_factor,
+            });
+        }
+    }
+
+    pub(super) fn start_dpi_resize(&self, current: Location, scale: f32) -> Option<DpiResize> {
+        let drag = self.dpi_drag?;
+        (current.same_position(drag.landing)
+            && scale == drag.target_scale
+            && self.has_deferred_drag(drag))
+        .then_some(DpiResize {
+            drag,
+            previous_ticket: self.ticket,
+        })
+    }
+
+    pub(super) fn finish_dpi_resize(&mut self, resize: DpiResize, actual: Option<Location>) {
+        let drag = resize.drag;
+        if self.dpi_drag != Some(drag) {
+            return;
+        }
+        self.dpi_drag = None;
+        let Some(ticket) = self
+            .ticket
+            .filter(|&ticket| Some(ticket) != resize.previous_ticket)
+        else {
+            return;
+        };
+        let Some(actual) = actual.filter(|actual| {
+            actual.display == drag.landing.display && actual.scale == drag.target_scale
+        }) else {
+            return;
+        };
+        if self.has_deferred_drag(drag) {
+            self.deferred = Some(DeferredReport {
+                current: actual,
+                before_move: Some(drag.before),
+                dpi_resize_ticket: Some(ticket),
+            });
+        }
+    }
+
+    fn has_deferred_drag(&self, drag: DpiDrag) -> bool {
+        self.deferred.is_some_and(|report| {
+            report.current.same_position(drag.landing) && report.before_move == Some(drag.before)
+        })
     }
 
     pub(super) fn committed(&mut self, ticket: usize) -> bool {
@@ -114,13 +220,17 @@ impl LayoutReadback {
         at_display_scale: bool,
     ) -> Option<bool> {
         let deferred = self.take_ready();
-        let before_move = before_move
-            .or_else(|| deferred.and_then(|report| report.before_move_if_current(Some(current))));
+        let before_move = before_move.or_else(|| {
+            deferred
+                .filter(|report| report.dpi_resize_ticket.is_none() || at_display_scale)
+                .and_then(|report| report.before_move_if_current(Some(current)))
+        });
         let deliberate = before_move.is_some();
         if deliberate && !at_display_scale {
             self.defer(current, before_move);
             return None;
         }
+        self.dpi_drag = None;
         Some(deliberate)
     }
 }
@@ -798,6 +908,7 @@ mod tests {
             Decision::Publish
         );
         let mut layout = LayoutReadback::default();
+        layout.note_dpi_drag(original, stale, &screens[2]);
         layout.begin(1);
         layout.defer(stale, Some(original));
         (tracker, layout, screens, original, stale)
@@ -817,8 +928,10 @@ mod tests {
         // The suggested outer resize was applied to the same HWND on T.
         // Its resulting visible DIP bounds differ from the exit-drag read.
         let placed = native_at(SURVIVOR, rect(-730.0, 50.0, 600.0, 480.0), 1.5);
+        let before_native_resize = native_at(SURVIVOR, stale.bounds, 1.5);
+        let resize = layout.start_dpi_resize(before_native_resize, 1.5).unwrap();
         layout.begin(2);
-        layout.defer(placed, None);
+        layout.finish_dpi_resize(resize, Some(placed));
         assert!(
             !layout.committed(1),
             "the old layout cannot acknowledge the resize"
@@ -859,9 +972,12 @@ mod tests {
 
     #[test]
     fn a_different_landing_display_must_not_inherit_the_cross_monitor_drag() {
-        let (mut tracker, mut layout, screens, original, _) = cross_dpi_drag_with_pending_layout();
+        let (mut tracker, mut layout, screens, original, stale) =
+            cross_dpi_drag_with_pending_layout();
         let displaced = native_at(PRIMARY, rect(14.0, 60.0, 600.0, 480.0), 1.0);
+        let resize = layout.start_dpi_resize(stale, 1.5).unwrap();
         layout.begin(2);
+        layout.finish_dpi_resize(resize, Some(displaced));
         layout.defer(displaced, None);
         assert!(!layout.committed(1));
         assert!(layout.committed(2));
@@ -872,6 +988,63 @@ mod tests {
             Decision::Publish
         );
         assert_eq!(tracker.anchor.unwrap().1, original);
+    }
+
+    #[test]
+    fn dpi_suggested_resize_requires_its_own_layout_ticket_and_native_readback() {
+        let placed = native_at(SURVIVOR, rect(-730.0, 50.0, 600.0, 480.0), 1.5);
+        for (new_ticket, actual) in [
+            (false, Some(placed)),
+            (true, None),
+            (true, Some(native_at(SURVIVOR, placed.bounds, 1.0))),
+        ] {
+            let (_, mut layout, _, _, stale) = cross_dpi_drag_with_pending_layout();
+            assert!(layout.start_dpi_resize(stale, 1.25).is_none());
+            let resize = layout.start_dpi_resize(stale, 1.5).unwrap();
+            if new_ticket {
+                layout.begin(2);
+            }
+            layout.finish_dpi_resize(resize, actual);
+            assert!(layout.committed(if new_ticket { 2 } else { 1 }));
+            assert_eq!(layout.position_intent(placed, None, true), Some(false));
+        }
+    }
+
+    #[test]
+    fn newer_layout_or_new_drag_cannot_consume_a_previous_dpi_resize() {
+        let placed = native_at(SURVIVOR, rect(-730.0, 50.0, 600.0, 480.0), 1.5);
+        for new_drag in [false, true] {
+            let (_, mut layout, screens, original, stale) = cross_dpi_drag_with_pending_layout();
+            let resize = layout.start_dpi_resize(stale, 1.5).unwrap();
+            layout.begin(2);
+            if new_drag {
+                layout.cancel_dpi_drag();
+                layout.note_dpi_drag(original, stale, &screens[2]);
+                layout.defer(stale, Some(original));
+            }
+            layout.finish_dpi_resize(resize, Some(placed));
+            if new_drag {
+                assert!(layout.committed(2));
+            } else {
+                layout.begin(3);
+                assert!(!layout.committed(2));
+                assert!(layout.committed(3));
+            }
+            assert_eq!(layout.position_intent(placed, None, true), Some(false));
+        }
+    }
+
+    #[test]
+    fn a_passive_move_after_the_dpi_resize_cannot_use_its_layout_ticket() {
+        let (_, mut layout, _, _, stale) = cross_dpi_drag_with_pending_layout();
+        let placed = native_at(SURVIVOR, rect(-730.0, 50.0, 600.0, 480.0), 1.5);
+        let displaced = native_at(SURVIVOR, rect(-718.0, 50.0, 600.0, 480.0), 1.5);
+        let resize = layout.start_dpi_resize(stale, 1.5).unwrap();
+        layout.begin(2);
+        layout.finish_dpi_resize(resize, Some(placed));
+        layout.defer(displaced, None);
+        assert!(layout.committed(2));
+        assert_eq!(layout.position_intent(displaced, None, true), Some(false));
     }
 
     #[test]

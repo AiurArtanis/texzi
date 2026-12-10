@@ -418,6 +418,9 @@ pub(crate) fn command(
             WindowRequest::Hide => {
                 // Asked before its first show: it opens hidden.
                 window.hidden.set(true);
+                if let Some(tracking) = &window.work_area {
+                    tracking.layout.borrow_mut().cancel_dpi_drag();
+                }
                 crate::file_drop::window_closing(surface, id);
                 release_owner(&window);
                 // SAFETY: a plain call on the window, alive while listed.
@@ -437,6 +440,7 @@ pub(crate) fn command(
                 if window.opened.get() && window.work_area.is_some() =>
             {
                 let tracking = window.work_area.as_ref().unwrap();
+                tracking.layout.borrow_mut().cancel_dpi_drag();
                 if let Some(before) = native_location(hwnd) {
                     tracking.moving.set(true);
                     crate::shell::request(hwnd, request);
@@ -867,6 +871,9 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     if window.closed.replace(true) {
         return;
     }
+    if let Some(tracking) = &window.work_area {
+        tracking.layout.borrow_mut().cancel_dpi_drag();
+    }
     crate::file_drop::window_closing(surface, id);
     release_children(surface, window.hwnd, true);
     release_owner(&window);
@@ -987,6 +994,7 @@ pub(crate) fn move_started(surface: &Surface, id: NodeId) {
     if let Some(window) = get(surface, id)
         && let Some(tracking) = &window.work_area
     {
+        tracking.layout.borrow_mut().cancel_dpi_drag();
         tracking.drag_start.set(native_location(window.hwnd));
     }
 }
@@ -1002,6 +1010,17 @@ pub(crate) fn move_ended(surface: &Surface, id: NodeId) {
     };
     let before = tracking.drag_start.take();
     crate::window_state::refresh_displays(surface);
+    if let Some(before) = before
+        && let Some(landing) = native_location(window.hwnd)
+        && let Some(target) = crate::window_state::displays()
+            .into_iter()
+            .find(|display| display.id == landing.display)
+    {
+        tracking
+            .layout
+            .borrow_mut()
+            .note_dpi_drag(before, landing, &target);
+    }
     report_position(surface, &window, before);
 }
 
@@ -1082,6 +1101,7 @@ fn report_position(
     };
     if let Some(tracking) = &window.work_area {
         let Some(current) = work_area::Location::read(state) else {
+            tracking.layout.borrow_mut().cancel_dpi_drag();
             if tracking
                 .location
                 .borrow()
@@ -1189,6 +1209,74 @@ fn report_position(
         }
     }
     report_state(surface, window, state);
+}
+
+/// Apply the system's suggested outer rectangle once. Only a recognized drag
+/// can carry its position intent across this native resize and its layout.
+fn apply_dpi_rect(
+    surface: &Surface,
+    window: Option<&AppWindow>,
+    hwnd: HWND,
+    rect: RECT,
+    scale: f32,
+) {
+    let resize = window.and_then(|window| {
+        let tracking = window.work_area.as_ref()?;
+        if window.hwnd != hwnd
+            || !window.opened.get()
+            || window.closed.get()
+            || window.state.get().is_none()
+            || tracking.moving.get()
+        {
+            return None;
+        }
+        let current = native_location(hwnd)?;
+        if !crate::window_state::displays()
+            .iter()
+            .any(|display| display.id == current.display && display.scale_factor == scale)
+        {
+            return None;
+        }
+        let resize = tracking.layout.borrow().start_dpi_resize(current, scale)?;
+        Some((window, tracking, resize))
+    });
+    if let Some((_, tracking, _)) = resize {
+        // Suppress reentrant position reports, while WM_SIZE still lays out.
+        tracking.moving.set(true);
+    }
+    // SAFETY: a plain call on this window with the system's suggested rectangle.
+    let placed = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if let Some(window) = window {
+        resized(surface, window);
+    }
+    if let Some((window, tracking, resize)) = resize {
+        let still_live = !window.closed.get()
+            && get(surface, window.id).is_some_and(|live| std::ptr::eq(live.as_ref(), window));
+        let state = still_live
+            .then(|| crate::window_state::state(hwnd))
+            .flatten();
+        let actual = state
+            .filter(|_| placed.is_ok() && crate::window_state::window_rect(hwnd) == Some(rect))
+            .and_then(work_area::Location::read);
+        tracking
+            .layout
+            .borrow_mut()
+            .finish_dpi_resize(resize, actual);
+        tracking.finish_move(hwnd);
+        if let Some(state) = state {
+            report_unconfirmed_state(surface, window, state);
+        }
+    }
 }
 
 fn report_unconfirmed_state(surface: &Surface, window: &AppWindow, observed: WindowState) {
@@ -1342,20 +1430,9 @@ pub(crate) fn handle(
             if !crate::window::is_full_screen(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
                 let r = unsafe { &*(lparam.0 as *const RECT) };
-                // SAFETY: plain call on this window.
-                let _ = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                };
-            }
-            if let Some(window) = &window {
+                let scale = (wparam.0 & 0xffff) as f32 / 96.0;
+                apply_dpi_rect(surface, window.as_deref(), hwnd, *r, scale);
+            } else if let Some(window) = &window {
                 resized(surface, window);
             }
             Some(Some(LRESULT(0)))
