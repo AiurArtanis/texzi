@@ -1089,9 +1089,16 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    thread_local! {
+        static INTERNAL_TEST_DRAFT: RefCell<Option<Rc<Blitz>>> = const { RefCell::new(None) };
+    }
+
     #[component]
     fn BlitzHost() -> impl IntoElement {
         let blitz = Blitz::new();
+        #[cfg(windows)]
+        INTERNAL_TEST_DRAFT.with(|draft| draft.replace(Some(blitz.clone())));
         button()
             .accessibility_label("打开测试闪写")
             .on_press(move |_: &()| blitz.open_internal())
@@ -1159,10 +1166,24 @@ mod tests {
             .unwrap();
         #[cfg(windows)]
         {
-            let source = keyboard_input(&opened.items);
+            let draft = INTERNAL_TEST_DRAFT.with(|draft| draft.take().unwrap());
+            assert_blitz_document(&mut core, &draft, true, "");
+            let initial_rich = keyboard_input(&opened.items);
+            let source_mode = opened
+                .items
+                .iter()
+                .find_map(|item| label(item, "纯文本"))
+                .unwrap();
+            assert!(core.component_event(source_mode, EventKind::Press, &EventPayload::None));
+            let switched = core.commit().expect("source editor mounts");
+            let source = keyboard_input(&switched.items);
+            assert_ne!(source, initial_rich);
+            assert_blitz_document(&mut core, &draft, false, "");
+
             type_into_keyboard_input(&mut core, source, "source🙂");
             let typed = core.commit().expect("typing updates the source document");
-            assert_source_document(&typed.items, source, "source🙂");
+            assert_blitz_document(&mut core, &draft, false, "source🙂");
+            assert_rendered_text(&typed.items, "source🙂");
 
             let rich_mode = opened
                 .items
@@ -1173,22 +1194,20 @@ mod tests {
             let switched = core.commit().expect("rich editor mounts");
             let rich = keyboard_input(&switched.items);
             assert_ne!(source, rich, "rich text has its own native input");
+            assert_blitz_document(&mut core, &draft, true, "source🙂");
             assert_rendered_text(&switched.items, "source🙂");
 
             type_into_keyboard_input(&mut core, rich, "rich🙂");
             let typed = core.commit().expect("typing updates the rich document");
+            assert_blitz_document(&mut core, &draft, true, "source🙂rich🙂");
             assert_rendered_text(&typed.items, "source🙂rich🙂");
 
-            let source_mode = opened
-                .items
-                .iter()
-                .find_map(|item| label(item, "纯文本"))
-                .unwrap();
             assert!(core.component_event(source_mode, EventKind::Press, &EventPayload::None));
             let switched = core.commit().expect("source editor mounts again");
             let source = keyboard_input(&switched.items);
             assert_ne!(source, rich);
-            assert_source_document(&switched.items, source, "source🙂rich🙂");
+            assert_blitz_document(&mut core, &draft, false, "source🙂rich🙂");
+            assert_rendered_text(&switched.items, "source🙂rich🙂");
         }
         assert!(core.component_event(close, EventKind::Press, &EventPayload::None));
         let closed = core.commit().expect("window closes");
@@ -1218,6 +1237,7 @@ mod tests {
 
     #[cfg(windows)]
     fn type_into_keyboard_input(core: &mut Core<ApproxTextEngine>, input: NodeId, text: &str) {
+        core.input_changed(input, text, 1);
         assert!(core.component_event(
             input,
             EventKind::ChangeText,
@@ -1229,14 +1249,19 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn assert_source_document(items: &[MountItem], input: NodeId, expected: &str) {
-        assert!(items.iter().any(|item| matches!(
-            item,
-            MountItem::ViewProps { id, props }
-                if *id == input
-                    && props.accessibility.value.as_ref().and_then(|v| v.text.as_deref())
-                        == Some(expected)
-        )));
+    fn assert_blitz_document(
+        core: &mut Core<ApproxTextEngine>,
+        blitz: &Rc<Blitz>,
+        rich: bool,
+        expected: &str,
+    ) {
+        let blitz = blitz.clone();
+        let (actual_mode, actual) =
+            crate::app_shell::reading_column_tests::inspect(core, move || {
+                (blitz.gate.rich_mode.get_untracked(), blitz.draft().unwrap())
+            });
+        assert_eq!(actual_mode, rich, "mode for {expected:?}");
+        assert_eq!(actual, expected, "draft in rich={rich}");
     }
 
     #[cfg(windows)]
