@@ -98,7 +98,17 @@ impl Workbench {
             core.set_task_runtime(runtime);
         }
         core.mount_root(root);
-        core.commit();
+        // Opening search reuses an already mounted normal-layout sidebar.
+        // Its paint may only be reported in this initial batch.
+        let view_paint = core
+            .commit()
+            .into_iter()
+            .flat_map(|batch| batch.items)
+            .filter_map(|item| match item {
+                MountItem::ViewStyle { id, style } => Some((id, (style.opacity, style.hidden))),
+                _ => None,
+            })
+            .collect();
         let shell = ZEN_TEST_SHELL.with(|slot| slot.take().expect("mounted Zen workbench"));
         let start = now();
         let native = Arc::new(Mutex::new(Vec::new()));
@@ -119,7 +129,7 @@ impl Workbench {
             focus: Vec::new(),
             capsule: None,
             folder_clear: None,
-            view_paint: HashMap::new(),
+            view_paint,
         };
         workbench.pump();
         workbench
