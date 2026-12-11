@@ -407,7 +407,7 @@ fn narrow_cursor_feedback_follows_the_selected_editor_group() {
 
     mounted.click(SELECT_SECOND);
     assert!(mounted.node(first).is_none());
-    let second = "转到行/列（当前：行 4，列 2，已选中 3 个字符），快捷键 Ctrl+G";
+    let second = "转到行与列，当前第 4 行第 2 列，已选中 3 个字符，快捷键 Ctrl+G";
     assert!(mounted.node(second).is_some());
     assert!(mounted.node("4:2 · 选3").is_some());
 
@@ -550,7 +550,7 @@ fn delayed_panel_focus_does_not_override_a_control_focused_in_the_same_editor_gr
 #[test]
 fn go_to_line_status_and_confirm_use_graphemes_and_keep_ime_and_errors_inline() {
     let mut mounted = Mounted::new();
-    let label = "转到行/列（当前：行 1，列 1），快捷键 Ctrl+G";
+    let label = "转到行与列，当前第 1 行第 1 列，快捷键 Ctrl+G";
     let button = mounted.core.measure(mounted.node(label).unwrap()).unwrap();
     assert!(button.page.x.0 >= 0.0);
     assert!(button.page.x.0 + button.frame.size.width.0 <= 335.0);
@@ -576,7 +576,7 @@ fn go_to_line_status_and_confirm_use_graphemes_and_keep_ime_and_errors_inline() 
     assert_eq!(mounted.carets(), [BODY.find('b').unwrap(), unchanged[1]]);
     assert!(
         mounted
-            .node("转到行/列（当前：行 1，列 3），快捷键 Ctrl+G")
+            .node("转到行与列，当前第 1 行第 3 列，快捷键 Ctrl+G")
             .is_some()
     );
 
@@ -590,7 +590,7 @@ fn go_to_line_status_and_confirm_use_graphemes_and_keep_ime_and_errors_inline() 
     );
     assert!(
         mounted
-            .node("转到行/列（当前：行 4，列 9），快捷键 Ctrl+G")
+            .node("转到行与列，当前第 4 行第 9 列，快捷键 Ctrl+G")
             .is_some()
     );
     mounted.key("ctrl+g");
@@ -606,10 +606,16 @@ fn go_to_line_status_and_confirm_use_graphemes_and_keep_ime_and_errors_inline() 
 fn go_to_line_old_callbacks_do_not_refocus_a_returned_group_or_close_a_new_form() {
     let mut mounted = Mounted::new();
     mounted.key("ctrl+g");
+    let card = mounted.node(CARD_TITLE).unwrap();
+    let height = mounted.core.measure(card).unwrap().frame.size.height;
     mounted.click(REMEMBER_FORM);
     mounted.click(SELECT_SECOND);
     mounted.click(SELECT_FIRST);
     assert!(mounted.node(STALE_TARGET).is_some());
+    assert_eq!(
+        mounted.core.measure(card).unwrap().frame.size.height,
+        height
+    );
     let before = mounted.carets();
     mounted.focus.clear();
     mounted.click(STALE_SUBMIT);

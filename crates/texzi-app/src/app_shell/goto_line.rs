@@ -98,11 +98,13 @@ pub(super) fn install(shell: &Rc<Shell>) {
         if shell.panel.get() != PANEL {
             form.composing.set(false);
         } else if let Some(target) = form.target.get()
+            && !form.invalidated.get_untracked()
             && target.document(&shell).is_none()
         {
             // A form opened for an earlier active view stays invalid even if
             // the user returns to that view before activating an old control.
             form.invalidated.set(true);
+            shell.notice.set(STALE_TARGET.into());
         }
     });
 }
@@ -273,13 +275,7 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
         let target = target.clone();
         computed(move || !invalidated.get() && target.document(&shell).is_some())
     };
-    let message = computed(move || {
-        if active.get() {
-            error.get()
-        } else {
-            Some(STALE_TARGET.into())
-        }
-    });
+    let message = computed(move || if active.get() { error.get() } else { None });
 
     let change = shell.clone();
     let change_target = target.clone();

@@ -141,7 +141,8 @@ const TITLE_MIN_INLINE_WORKSPACE: f32 = 150.0;
 const TITLE_MENU_WIDTH: f32 = 50.0;
 const TITLE_SEARCH_GAP: f32 = 10.0;
 const TITLE_DRAG_MIN: f32 = 18.0;
-const SPOTLIGHT_LABEL: &str = "搜索文件、命令或设置";
+const SPOTLIGHT_PANEL: &str = "spotlight";
+const SPOTLIGHT_LABEL: &str = "命令面板（Spotlight）";
 const NO_PAGED_PREVIEW: &str = "当前文档没有可用的只读分页入口。";
 
 struct QuickFocusOrigin {
@@ -3396,7 +3397,7 @@ impl Shell {
         self.owner.run(|| action(self));
     }
     fn open_spotlight(self: &Rc<Self>, scope: QuickScope) {
-        if self.panel.with(|panel| panel == "spotlight") {
+        if self.panel.with(|panel| panel == SPOTLIGHT_PANEL) {
             self.quick_scope.set(scope);
             if let Some(api) = self.quick_command.api::<nsh_base::CommandApi>() {
                 api.focus();
@@ -3417,7 +3418,7 @@ impl Shell {
         self.quick_composing.set(false);
         self.quick_files.set(vec![]);
         self.quick_notice.set("正在准备文件候选".into());
-        self.panel.set("spotlight".into());
+        self.panel.set(SPOTLIGHT_PANEL.into());
     }
     fn routes_rich_command(&self, id: &str) -> bool {
         crate::rich_commands::handles(id)
@@ -3545,7 +3546,7 @@ impl Shell {
             "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get())=>find_panel::select_all(self),
             "texzi.find.selectAllMatches"=>find_panel::select_all(self),
             "texzi.appearance.light"=>self.set_theme("light"),"texzi.appearance.dark"=>self.set_theme("dark"),
-            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开统一搜索。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出禅模式。Esc 先处理当前编辑操作或浮层，空闲时退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
+            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开命令面板（Spotlight）。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出禅模式。Esc 先处理当前编辑操作或浮层，空闲时退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
             "texzi.help.about"=>self.explain("关于 texzi","texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。"),
             _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
         }
@@ -4652,13 +4653,15 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
         .pr(px(8.0))
         .gap(px(6.0))
         .flex_shrink_0()
+        .border_b(px(workbench_chrome::OMNIBAR_DIVIDER))
+        .border_b_color(|| color("seam"))
         .child(
             view()
                 .flex_1()
                 .min_w(px(0.0))
                 .child(breadcrumbs::render_document(shell.clone(), doc)),
         )
-        .child(workbench_chrome::split_control(shell).test_id(workbench_chrome::OMNIBAR_SPLIT_ID))
+        .child(workbench_chrome::omnibar_split_control(shell))
 }
 
 fn breadcrumb_text(path: &Path, workspace: Option<&Path>) -> String {
@@ -6583,7 +6586,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             let width = quick.clone();
             let position = quick.clone();
             let outside = quick.clone();
-            let spotlight = mode == "spotlight";
+            let spotlight = mode == SPOTLIGHT_PANEL;
             let card = overlay()
                 .absolute()
                 .top(px(metric("spotTop")))
@@ -6847,7 +6850,7 @@ fn is_quick_panel(mode: &str) -> bool {
 }
 
 fn quick_lists_files(mode: &str) -> bool {
-    matches!(mode, "files" | "spotlight")
+    matches!(mode, "files" | SPOTLIGHT_PANEL)
 }
 
 #[derive(Clone, Copy)]

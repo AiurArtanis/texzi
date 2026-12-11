@@ -429,7 +429,12 @@ enum Avoidance {
 }
 
 fn avoidance(shell: &Shell, width: f32) -> Avoidance {
-    if shell.panel.with(|panel| panel == language_picker::PANEL) {
+    // Spotlight's full-window scrim covers this lane. Suspend the queue
+    // until its cards can be seen and used again.
+    if shell
+        .panel
+        .with(|panel| matches!(panel.as_str(), language_picker::PANEL | SPOTLIGHT_PANEL))
+    {
         return Avoidance::Required;
     }
     let Some(doc) = shell.current() else {
@@ -1312,6 +1317,115 @@ mod tests {
                 .values()
                 .any(|text| text == "已达到目录扫描上限，部分结果未列出。")
         );
+    }
+
+    #[test]
+    fn mounted_spotlight_defers_scan_warning_until_the_scrim_closes() {
+        use crate::quick_open::{ScanLimits, ScanReport};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let viewport = size(px(960.0), px(640.0));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let mut core = Core::new(ApproxTextEngine, viewport);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window: viewport,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<NotificationWorkbench>(|| ()));
+        let mut mounted = Mounted::default();
+        settle(&mut core, &mut mounted);
+        let shell = MOUNTED.with(|slot| slot.take().unwrap());
+        let center = shell.notifications.clone();
+        let info_id = inspect(&mut core, {
+            let center = center.clone();
+            move || {
+                center.post("unrelated-info", Severity::Info, "已有提示", "", None);
+                center.queue.borrow().entries[0].id
+            }
+        });
+        settle(&mut core, &mut mounted);
+        assert!(mounted.label("信息：已有提示").is_some());
+        clock.advance_to(now() + Duration::from_secs(1));
+
+        inspect(&mut core, {
+            let shell = shell.clone();
+            move || shell.run("texzi.navigation.spotlight")
+        });
+        settle(&mut core, &mut mounted);
+        assert!(mounted.cards.is_empty());
+        let (warning_id, summary) = inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                let root = PathBuf::from("notification-scan-fixture");
+                shell.root.set(Some(root.clone()));
+                for _ in 0..2 {
+                    let job = Arc::new(AtomicBool::new(false));
+                    shell.quick_cancel.replace(Some(job.clone()));
+                    shell.finish_quick_scan(
+                        root.clone(),
+                        &job,
+                        ScanLimits::default(),
+                        Ok(ScanReport {
+                            limited: true,
+                            ..Default::default()
+                        }),
+                    );
+                }
+                // This fixture supplies the reports and leaves no directory
+                // for Spotlight's background scanner.
+                shell.root.set(None);
+                let queue = shell.notifications.queue.borrow();
+                (queue.entries[1].id, shell.quick_notice.get().summary)
+            }
+        });
+        assert_eq!(summary, "扫描结束 · 结果不完整");
+        settle(&mut core, &mut mounted);
+        clock.advance_to(now() + Duration::from_secs(10));
+        settle(&mut core, &mut mounted);
+        let paused = inspect(&mut core, {
+            let center = center.clone();
+            move || (center.display.get(), center.queue.borrow().next_deadline())
+        });
+        assert!(paused.0.collapsed && paused.0.visible.is_empty());
+        assert_eq!(paused.0.all, 2);
+        assert_eq!(paused.1, None);
+        assert!(mounted.cards.is_empty());
+
+        inspect(&mut core, move || shell.close_panel());
+        settle(&mut core, &mut mounted);
+        let visible = inspect(&mut core, {
+            let center = center.clone();
+            move || center.display.get()
+        });
+        assert_eq!(visible.visible, [info_id, warning_id]);
+        assert_eq!(
+            visible.detail,
+            [(info_id, 1, false), (warning_id, 2, false)]
+        );
+        assert!(mounted.label("警告：目录扫描已达上限").is_some());
+        assert!(mounted.texts.values().any(|text| text == "×2"));
+
+        clock.advance_to(now() + Duration::from_millis(3499));
+        settle(&mut core, &mut mounted);
+        assert_eq!(mounted.cards.len(), 2);
+        clock.advance_to(now() + Duration::from_millis(1));
+        settle(&mut core, &mut mounted);
+        assert_eq!(mounted.cards.len(), 1);
+        assert!(mounted.label("信息：已有提示").is_none());
+        assert!(mounted.label("警告：目录扫描已达上限").is_some());
+        clock.advance_to(now() + Duration::from_millis(3499));
+        settle(&mut core, &mut mounted);
+        assert_eq!(mounted.cards.len(), 1);
+        clock.advance_to(now() + Duration::from_millis(1));
+        settle(&mut core, &mut mounted);
+        assert!(mounted.cards.is_empty());
     }
 
     #[derive(Default)]

@@ -151,13 +151,14 @@ fn absolute_segments(document: &Path) -> Option<(PathBuf, Vec<Segment>)> {
 fn first_draft_line(source: &Rope) -> Option<String> {
     let line = source.lines().find_map(|line| {
         let start = line.chars().position(|ch| !ch.is_whitespace())?;
+        let line = line.slice(start..);
+        let hashes = line.chars().take_while(|ch| *ch == '#').count();
+        let line = line.slice(hashes..);
+        let start = line.chars().position(|ch| !ch.is_whitespace())?;
         Some(line.slice(start..))
     })?;
-    let hashes = line.chars().take_while(|ch| *ch == '#').count();
-    let line = line.slice(hashes..);
-    let start = line.chars().position(|ch| !ch.is_whitespace())?;
     let mut prefix = String::new();
-    for chunk in line.slice(start..).chunks() {
+    for chunk in line.chunks() {
         prefix.push_str(chunk);
         let mut graphemes = prefix.trim_end().grapheme_indices(true);
         if let Some((end, _)) = graphemes.nth(DRAFT_TITLE_LEN - 1)
@@ -761,13 +762,23 @@ mod tests {
                         (row_pixels - (width * pixel_ratio).round()).abs() < 0.01,
                         "{case} {row:?}"
                     );
+                    let row_height_pixels = row.frame.size.height.0 * pixel_ratio;
+                    let expected_height = (29.0 + 1.0) * pixel_ratio;
                     assert!(
-                        (row.frame.size.height.0 - 32.0).abs() < 0.25,
+                        (row_height_pixels - expected_height.floor()).abs() < 0.01
+                            || (row_height_pixels - expected_height.ceil()).abs() < 0.01,
                         "{case} {row:?}"
                     );
                     assert!(
-                        (split.frame.size.width.0 - 48.0).abs() < 0.25,
+                        (split.frame.size.width.0 - 24.0).abs() < 0.25
+                            && (split.frame.size.height.0 - 24.0).abs() < 0.25,
                         "{case} {split:?}"
+                    );
+                    let split_center = split.page.y.0 + split.frame.size.height.0 / 2.0;
+                    let inner_center = row.page.y.0 + (row.frame.size.height.0 - 1.0) / 2.0;
+                    assert!(
+                        (split_center - inner_center).abs() * pixel_ratio <= 1.0,
+                        "{case} {row:?} {split:?}"
                     );
                     assert!(
                         (row_right - split_right - 8.0).abs() < 0.25,
@@ -903,6 +914,11 @@ mod tests {
             Some("标题".into())
         );
         assert_eq!(first_draft_line(&Rope::from_str("\n \t\n")), None);
+        assert_eq!(
+            first_draft_line(&Rope::from_str("###\n\n正文名称\n后续")),
+            Some("正文名称".into())
+        );
+        assert_eq!(first_draft_line(&Rope::from_str("###\n#  \n")), None);
         let grapheme = "a\u{0301}";
         for count in [28, 29] {
             let source = Rope::from_str(&grapheme.repeat(count));

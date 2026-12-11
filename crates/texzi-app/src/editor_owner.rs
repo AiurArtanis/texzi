@@ -73,10 +73,10 @@ impl CursorFeedback {
         let selected = self.selected;
         match self.position {
             CursorPosition::LineColumn { line, column } if selected == 0 => {
-                format!("转到行/列（当前：行 {line}，列 {column}）")
+                format!("转到行与列，当前第 {line} 行第 {column} 列")
             }
             CursorPosition::LineColumn { line, column } => {
-                format!("转到行/列（当前：行 {line}，列 {column}，已选中 {selected} 个字符）")
+                format!("转到行与列，当前第 {line} 行第 {column} 列，已选中 {selected} 个字符")
             }
             CursorPosition::Multiple(count) if selected == 0 => {
                 format!("{count} 个光标（无选中字符）")

@@ -173,7 +173,7 @@ pub fn commands() -> Vec<Command> {
         ("texzi.appearance.light", "浅色主题"),
         ("texzi.appearance.dark", "深色主题"),
         ("texzi.multicursor.clear", "清除额外选区"),
-        ("texzi.navigation.spotlight", "打开统一搜索"),
+        ("texzi.navigation.spotlight", "打开命令面板（Spotlight）"),
         ("texzi.view.openPagedPreview", "只读分页查看"),
     ] {
         commands.push(Command {
