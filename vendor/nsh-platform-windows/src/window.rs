@@ -122,8 +122,8 @@ struct WindowData {
     tracking: Cell<crate::chrome::Tracking>,
     /// Buttons held (capture is released when none is).
     buttons: Cell<u8>,
-    /// The last press, for double-click counting: time (ms), point, count.
-    last_press: Cell<(u32, (i32, i32), u32)>,
+    /// The last client mouse press, for consecutive click counting.
+    last_press: Cell<Option<MousePress>>,
     /// A high surrogate waiting for its low half (`WM_CHAR`).
     surrogate: Cell<u16>,
     /// The Alt key combination just handled: its `WM_SYSCHAR` (Alt+Return
@@ -255,7 +255,7 @@ pub(crate) fn create(
         top_level: parent.is_none(),
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
-        last_press: Cell::new((0, (0, 0), 0)),
+        last_press: Cell::new(None),
         surrogate: Cell::new(0),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
@@ -365,7 +365,7 @@ pub(crate) fn create_app_window(
         top_level: false,
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
-        last_press: Cell::new((0, (0, 0), 0)),
+        last_press: Cell::new(None),
         surrogate: Cell::new(0),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
@@ -1619,7 +1619,7 @@ fn handle(
                 unsafe { SetCapture(hwnd) };
             }
             data.buttons.set(data.buttons.get() | (1 << button));
-            let clicks = count_clicks(data, lparam);
+            let clicks = count_clicks(data, button, lparam);
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
@@ -2151,7 +2151,15 @@ fn button_of(msg: u32, wparam: WPARAM) -> u8 {
     }
 }
 
-fn count_clicks(data: &WindowData, lparam: LPARAM) -> u32 {
+#[derive(Clone, Copy)]
+struct MousePress {
+    button: u8,
+    time: u32,
+    point: (i32, i32),
+    count: u32,
+}
+
+fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
     // SAFETY: plain system queries.
     let (time, max_ms, max_x, max_y) = unsafe {
         (
@@ -2161,16 +2169,42 @@ fn count_clicks(data: &WindowData, lparam: LPARAM) -> u32 {
             GetSystemMetrics(SM_CYDOUBLECLK),
         )
     };
-    let p = (lo(lparam.0), hi(lparam.0));
-    let (last, lp, count) = data.last_press.get();
-    let near = (p.0 - lp.0).abs() <= max_x / 2 && (p.1 - lp.1).abs() <= max_y / 2;
-    let clicks = if near && time.wrapping_sub(last) <= max_ms {
-        count + 1
-    } else {
-        1
-    };
-    data.last_press.set((time, p, clicks));
-    clicks
+    record_click(
+        &data.last_press,
+        button,
+        time,
+        (lo(lparam.0), hi(lparam.0)),
+        max_ms,
+        (max_x, max_y),
+    )
+}
+
+fn record_click(
+    last_press: &Cell<Option<MousePress>>,
+    button: u8,
+    time: u32,
+    point: (i32, i32),
+    max_ms: u32,
+    extent: (i32, i32),
+) -> u32 {
+    // Only consecutive presses of the same logical button can form a
+    // double or triple click. Switching buttons starts a fresh sequence.
+    let count = last_press
+        .get()
+        .filter(|last| {
+            last.button == button
+                && time.wrapping_sub(last.time) <= max_ms
+                && (point.0 - last.point.0).abs() <= extent.0 / 2
+                && (point.1 - last.point.1).abs() <= extent.1 / 2
+        })
+        .map_or(1, |last| last.count + 1);
+    last_press.set(Some(MousePress {
+        button,
+        time,
+        point,
+        count,
+    }));
+    count
 }
 
 /// The mouse buttons a mouse message's `wparam` holds (`MK_LBUTTON`,
@@ -3256,6 +3290,40 @@ mod tests {
         assert_eq!(mouse_keys(|_| true, true), 0x73);
         // Keys that are no mouse buttons are never asked about.
         assert_eq!(mouse_keys(only(VK_SHIFT), false), 0);
+    }
+
+    #[test]
+    fn changing_logical_mouse_buttons_starts_a_new_click_sequence() {
+        let last_press = Cell::new(None);
+        let press = |message, time| {
+            record_click(
+                &last_press,
+                button_of(message, WPARAM(0)),
+                time,
+                (42, 55),
+                500,
+                (4, 6),
+            )
+        };
+        assert_eq!(press(WM_MBUTTONDOWN, 100), 1);
+        assert_eq!(press(WM_LBUTTONDOWN, 130), 1);
+        assert_eq!(press(WM_LBUTTONDBLCLK, 200), 2);
+        assert_eq!(press(WM_LBUTTONDOWN, 240), 3);
+        assert_eq!(press(WM_MBUTTONDOWN, 270), 1);
+        assert_eq!(press(WM_MBUTTONDBLCLK, 330), 2);
+        assert_eq!(press(WM_MBUTTONDOWN, 400), 3);
+        assert_eq!(press(WM_LBUTTONDOWN, 470), 1);
+    }
+
+    #[test]
+    fn consecutive_clicks_keep_the_system_time_and_distance_limits() {
+        let last_press = Cell::new(None);
+        let left = button_of(WM_LBUTTONDOWN, WPARAM(0));
+        let press = |time, point| record_click(&last_press, left, time, point, 500, (4, 6));
+        assert_eq!(press(u32::MAX - 99, (42, 55)), 1);
+        assert_eq!(press(400, (44, 58)), 2);
+        assert_eq!(press(900, (47, 58)), 1);
+        assert_eq!(press(1401, (47, 58)), 1);
     }
 
     #[test]
