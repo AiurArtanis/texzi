@@ -1340,6 +1340,7 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_shell::reading_column_tests::inspect;
     use nsh_core::{
         ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
         PointerType, PressEvent, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
@@ -1350,6 +1351,7 @@ mod tests {
     thread_local! {
         static VIEWPORTS: Cell<Option<(u32, usize)>> = const { Cell::new(None) };
         static LONG_OUTLINE: Cell<bool> = const { Cell::new(false) };
+        static LONG_OUTLINE_DOC: Cell<Option<Rc<Document>>> = const { Cell::new(None) };
     }
 
     const LONG_HEADING: &str = "超长中英文混合标题 configure_origami_glass_backdrop_transparency_fallback 再检查显示边界和完整标题";
@@ -1431,11 +1433,14 @@ mod tests {
                 ));
             }
         }
-        shell.add_with_mode(
+        let doc = shell.add_with_mode(
             NativeView::fixture(&source),
             Some("大纲.md".into()),
             Some(true),
         );
+        if LONG_OUTLINE.get() {
+            LONG_OUTLINE_DOC.set(Some(doc));
+        }
         let prefs = shell.settings.clone();
         view()
             .size_full()
@@ -1846,6 +1851,8 @@ mod tests {
         core.mount_root(&Root::new::<OutlineLayoutFixture>(|| ()));
         let mut mounted = Mounted::default();
         mounted.wait_for_label(&mut core, "H1 第一章");
+        let doc = LONG_OUTLINE_DOC.take().unwrap();
+        LONG_OUTLINE.set(false);
         assert!(mounted.selected.iter().any(|id| {
             mounted
                 .labels
@@ -1859,9 +1866,9 @@ mod tests {
         let viewport = core.measure(scroller).unwrap();
         let content = mounted.scrolls[&scroller];
         assert!(content.height.0 > viewport.frame.size.height.0 + 100.0);
-        let offset = content.height - viewport.frame.size.height;
+        let outline_max = content.height - viewport.frame.size.height;
         // The platform only mounts rows near the outline's viewport.
-        core.set_scroll_offset(scroller, point(px(0.0), offset), 0);
+        core.set_scroll_offset(scroller, point(px(0.0), outline_max), 0);
         mounted.wait_for_label(&mut core, "H1 Chapter 36");
         let last = mounted
             .labels
@@ -1875,12 +1882,21 @@ mod tests {
                 <= viewport.page.y.0 + viewport.frame.size.height.0 + 1.0
         );
         let nudge = px(56.0);
-        core.set_scroll_offset(scroller, point(px(0.0), offset - nudge), 0);
+        core.set_scroll_offset(scroller, point(px(0.0), outline_max - nudge), 0);
         mounted.settle(&mut core);
         assert!((core.measure(last).unwrap().page.y.0 - tail.page.y.0 - nudge.0).abs() <= 1.0);
 
         core.set_scroll_offset(scroller, point(px(0.0), px(0.0)), 0);
         mounted.settle(&mut core);
+        let (original, selection) = inspect(&mut core, {
+            let doc = doc.clone();
+            move || {
+                (
+                    doc.source.snapshot().unwrap(),
+                    doc.gate.selection_view().snapshot().unwrap().selections,
+                )
+            }
+        });
         let editor = mounted.anchor("rich-editor-document-scroll");
         let size = core.measure(editor).unwrap().frame.size;
         let content = mounted.scrolls[&editor];
@@ -1897,12 +1913,74 @@ mod tests {
             ]),
         ));
         mounted.settle(&mut core);
-        assert!(mounted.selected.iter().any(|id| {
+        let (rich_position, source_byte) = inspect(&mut core, {
+            let doc = doc.clone();
+            move || {
+                let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                assert_eq!(api.scroll_top(), offset.y.0, "rich scroll feedback");
+                assert!(
+                    api.viewport_caret_top().is_none(),
+                    "caret should be offscreen"
+                );
+                let anchor = api.reading_anchor().expect("visible prose reading anchor");
+                let position = anchor.position();
+                let byte = doc
+                    .gate
+                    .with_visible_projection(original.revision, |projection| {
+                        projection.source_position(position)
+                    })
+                    .flatten()
+                    .unwrap_or_else(|| panic!("no visible projection at rich position {position}"));
+                (position, byte)
+            }
+        });
+        let (entries, _) = extract(&original.rope.to_string()).unwrap();
+        let entry = &entries[active_entry(&entries, source_byte).expect("outline heading")];
+        assert_eq!(entry.level, 1);
+        assert!(entry.title.starts_with("Chapter "));
+        let label = format!("H1 {}", entry.title);
+
+        // The outline scrolls independently. Its current heading might not
+        // have a native row until that part of the outline enters view.
+        let mut outline_y = px(0.0);
+        let row = loop {
+            if let Some(row) = mounted.labels.iter().find_map(|(&id, name)| {
+                (name == &label).then_some(id).filter(|&id| {
+                    core.measure(id).is_some_and(|row| {
+                        row.page.y >= viewport.page.y
+                            && row.page.y + row.frame.size.height
+                                <= viewport.page.y + viewport.frame.size.height
+                    })
+                })
+            }) {
+                break row;
+            }
+            assert!(outline_y < outline_max, "missing visible row {label}");
+            outline_y = (outline_y + viewport.frame.size.height * 0.75).min(outline_max);
+            core.set_scroll_offset(scroller, point(px(0.0), outline_y), 0);
+            mounted.settle(&mut core);
+        };
+        assert!(
+            mounted.selected.contains(&row),
+            "{label} at source byte {source_byte} was not selected, selected labels: {:?}",
             mounted
-                .labels
-                .get(id)
-                .is_some_and(|label| label.starts_with("H1 Chapter "))
-        }));
+                .selected
+                .iter()
+                .filter_map(|id| mounted.labels.get(id))
+                .collect::<Vec<_>>()
+        );
+        inspect(&mut core, move || {
+            let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+            assert_eq!(api.scroll_top(), offset.y.0);
+            assert_eq!(api.reading_anchor().unwrap().position(), rich_position);
+            assert_eq!(
+                doc.gate.selection_view().snapshot().unwrap().selections,
+                selection
+            );
+            let after = doc.source.snapshot().unwrap();
+            assert_eq!(after.revision, original.revision);
+            assert_eq!(after.rope.to_string(), original.rope.to_string());
+        });
     }
 
     #[test]
