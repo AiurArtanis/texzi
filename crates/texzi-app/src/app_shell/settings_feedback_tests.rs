@@ -28,6 +28,20 @@ struct Carets {
 thread_local! {
     static CARETS: RefCell<Option<Carets>> = const { RefCell::new(None) };
     static TEXT_ENGINE: DWriteTextEngine = DWriteTextEngine::default();
+    static BOOKSHELF: Cell<bool> = const { Cell::new(false) };
+}
+
+#[component]
+fn EmptyWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    if BOOKSHELF.get() {
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+    }
+    render_shell(shell)
 }
 
 #[component]
@@ -144,6 +158,8 @@ struct Mounted {
     keys: Option<Arc<Keymap>>,
     change_count: u32,
     settings_scroll: Option<NodeId>,
+    settings_categories_title: Option<NodeId>,
+    tagged: HashMap<NodeId, String>,
     scroll_content: HashMap<NodeId, Size<Points>>,
     focus_commands: Vec<NodeId>,
     rich: Option<RichLayout>,
@@ -152,6 +168,10 @@ struct Mounted {
 
 impl Mounted {
     fn new(width: f32, dpi: f32) -> Self {
+        Self::with_root(width, dpi, Root::new::<FeedbackFixture>(|| ()))
+    }
+
+    fn with_root(width: f32, dpi: f32, root: Root) -> Self {
         let window = size(px(width), px(620.0));
         let mut core = Core::new(DWriteTextEngine::default(), window);
         let dark = dpi > 1.0;
@@ -167,13 +187,15 @@ impl Mounted {
             dark,
             ..Default::default()
         });
-        core.mount_root(&Root::new::<FeedbackFixture>(|| ()));
+        core.mount_root(&root);
         let mut mounted = Self {
             core,
             labels: HashMap::new(),
             keys: None,
             change_count: 0,
             settings_scroll: None,
+            settings_categories_title: None,
+            tagged: HashMap::new(),
             scroll_content: HashMap::new(),
             focus_commands: Vec::new(),
             rich: None,
@@ -203,16 +225,26 @@ impl Mounted {
                             if props.test_id.as_deref() == Some("texzi.settings.scroll") {
                                 self.settings_scroll = Some(id);
                             }
+                            if let Some(tag) = props.test_id.as_ref() {
+                                self.tagged.insert(id, tag.to_string());
+                            }
                             if let Some(label) = props.accessibility.label.as_ref() {
                                 self.labels.insert(id, label.to_string());
                             }
                         }
                         MountItem::Delete { id } => {
                             self.labels.remove(&id);
+                            self.tagged.remove(&id);
                             self.scroll_content.remove(&id);
                             if self.settings_scroll == Some(id) {
                                 self.settings_scroll = None;
                             }
+                            if self.settings_categories_title == Some(id) {
+                                self.settings_categories_title = None;
+                            }
+                        }
+                        MountItem::Text { id, text, .. } if text.text == "设置分类" => {
+                            self.settings_categories_title = Some(id);
                         }
                         MountItem::Text { text, .. } if text.text == PLAIN_BODY => {
                             self.plain_font = text.spans.first().map(|span| span.style.font_size.0);
@@ -261,6 +293,12 @@ impl Mounted {
             .iter()
             .find_map(|(&id, name)| (name == label).then_some(id))
             .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    fn tagged(&self, tag: &str) -> Option<NodeId> {
+        self.tagged
+            .iter()
+            .find_map(|(&id, name)| (name == tag).then_some(id))
     }
 
     fn next_display_frame(&mut self) {
@@ -418,6 +456,108 @@ fn applying_font_size_reflows_the_live_rich_and_source_split() {
         mounted.press(&mounted.plain_tab());
         assert_eq!(mounted.plain_font, Some(22.0));
     }
+}
+
+#[test]
+fn settings_keeps_the_workspace_sidebar_and_places_categories_inside_the_paper() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    for bookshelf in [false, true] {
+        BOOKSHELF.set(bookshelf);
+        let mut mounted = Mounted::with_root(1100.0, 1.0, Root::new::<EmptyWorkbench>(|| ()));
+        let sidebar = mounted.tagged("texzi.workspace.sidebar").unwrap();
+        let rail = mounted.labeled("资源管理器");
+        mounted.press("设置");
+        let paper = mounted.tagged("texzi.settings.paper").unwrap();
+        let settings_scroll = mounted.settings_scroll.unwrap();
+        mounted.press("设置");
+        assert_eq!(mounted.tagged("texzi.settings.paper"), Some(paper));
+        assert_eq!(mounted.settings_scroll, Some(settings_scroll));
+        let category_title = mounted.settings_categories_title.unwrap();
+        let sidebar_bounds = mounted.core.measure(sidebar).unwrap();
+        let paper_bounds = mounted.core.measure(paper).unwrap();
+        let title_bounds = mounted.core.measure(category_title).unwrap();
+        let scroll_bounds = mounted.core.measure(settings_scroll).unwrap();
+        assert!(
+            paper_bounds.page.x.0 >= sidebar_bounds.page.x.0 + sidebar_bounds.frame.size.width.0
+        );
+        assert!(title_bounds.page.x.0 >= paper_bounds.page.x.0);
+        assert!(title_bounds.page.x.0 + title_bounds.frame.size.width.0 <= scroll_bounds.page.x.0);
+        assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(sidebar));
+        assert_eq!(mounted.labeled("资源管理器"), rail);
+
+        // The window is wide enough for a dock, but the settings paper is not
+        // wide enough for two columns while that dock is open.
+        mounted.core.set_viewport(size(px(760.0), px(620.0)));
+        mounted.pump();
+        let paper_bounds = mounted.core.measure(paper).unwrap();
+        assert!(paper_bounds.frame.size.width.0 < metric("settingsStackBelow"));
+        assert!(mounted.settings_categories_title.is_none());
+        assert_eq!(mounted.settings_scroll, Some(settings_scroll));
+        assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(sidebar));
+
+        mounted.press("关闭设置标签");
+        assert!(mounted.settings_scroll.is_none());
+        assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(sidebar));
+    }
+}
+
+#[test]
+fn the_compact_explorer_drawer_stays_open_when_settings_becomes_active() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    BOOKSHELF.set(false);
+    let mut mounted = Mounted::with_root(470.0, 1.0, Root::new::<EmptyWorkbench>(|| ()));
+    mounted.press("资源管理器");
+    let drawer = mounted.tagged("texzi.workspace.sidebar").unwrap();
+    mounted.press("设置");
+    let settings_scroll = mounted.settings_scroll.unwrap();
+    assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(drawer));
+    mounted.press("关闭资源管理器");
+    assert!(mounted.tagged("texzi.workspace.sidebar").is_none());
+    assert_eq!(mounted.settings_scroll, Some(settings_scroll));
+    mounted.press("资源管理器");
+    assert!(mounted.tagged("texzi.workspace.sidebar").is_some());
+    assert_eq!(mounted.settings_scroll, Some(settings_scroll));
+    mounted.press("关闭设置标签");
+    assert!(mounted.settings_scroll.is_none());
+    assert!(mounted.tagged("texzi.workspace.sidebar").is_some());
+}
+
+#[test]
+fn settings_and_ordinary_tab_actions_keep_the_folder_search_input_mounted() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let mut mounted = Mounted::new(1100.0, 1.0);
+    mounted.key("ctrl+shift+f");
+    let search = mounted.labeled("文件夹搜索文字");
+    mounted.press("设置");
+    let scroll = mounted.settings_scroll.unwrap();
+    let settings_search = mounted.labeled("搜索设置");
+    assert_eq!(mounted.labeled("文件夹搜索文字"), search);
+
+    mounted.next_display_frame();
+    mounted.focus_commands.clear();
+    mounted.key("ctrl+pageup");
+    assert!(
+        mounted
+            .focus_commands
+            .last()
+            .is_some_and(|id| *id != settings_search)
+    );
+    mounted.key("ctrl+pagedown");
+    assert_eq!(mounted.focus_commands.last(), Some(&settings_search));
+    assert_eq!(mounted.settings_scroll, Some(scroll));
+    assert_eq!(mounted.labeled("文件夹搜索文字"), search);
+    mounted.press("关闭设置标签");
+    assert!(mounted.settings_scroll.is_none());
+    assert_eq!(mounted.labeled("文件夹搜索文字"), search);
 }
 
 #[test]

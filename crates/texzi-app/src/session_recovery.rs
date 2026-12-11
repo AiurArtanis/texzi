@@ -162,13 +162,27 @@ fn recovery_scroll_position(doc: &Document) -> Option<(f32, f32)> {
     if doc.displayed_rich() {
         doc.rich_reference
             .api::<RichEditorApi>()
+            .filter(|editor| !editor.initial_scroll_pending())
             .map(|editor| (0.0, editor.scroll_top_without_tail()))
     } else {
-        scroll_position(doc)
+        doc.reference
+            .api::<EditorApi>()
+            .filter(|editor| !editor.initial_scroll_pending())
+            .map(|editor| {
+                let offset = editor.scroll_offset();
+                (offset.x.0, offset.y.0)
+            })
     }
 }
 
+pub(super) fn initial_scroll(doc: &Document, rich: bool) -> Option<Point<Points>> {
+    let (mode, x, y) = doc.retained_scroll.get_untracked()?;
+    (mode == rich).then_some(point(px(x), px(y)))
+}
+
 pub(super) fn keep_scroll(doc: &Document) {
+    // A newly mounted editor's seeded offset is provisional until layout and
+    // scroll feedback. A rapid second switch keeps the last detached position.
     if let Some((x, y)) = recovery_scroll_position(doc) {
         doc.retained_scroll.set(Some((doc.displayed_rich(), x, y)));
     }

@@ -23,7 +23,10 @@ use super::{
     state::{Font, State},
     types::{Selection, Selections},
 };
-use crate::sink_text::{sink_edit, utf16_to_byte};
+use crate::{
+    initial_scroll::InitialScroll,
+    sink_text::{sink_edit, utf16_to_byte},
+};
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
@@ -99,6 +102,8 @@ pub(crate) struct Ed {
     pub(crate) scroll_y: Signal<Points>,
     /// The horizontal scroll view's offset.
     pub(crate) scroll_x: Signal<Points>,
+    pub(crate) initial_x: Signal<InitialScroll>,
+    pub(crate) initial_y: Signal<InitialScroll>,
     /// The vertical scroll view's size.
     pub(crate) viewport: Signal<Size<Points>>,
     /// The width the text area shows (wrapping and horizontal scrolling).
@@ -188,6 +193,16 @@ impl Ed {
         state.set_language(language, syntax);
         state.reported = Some((state.buffer.version(), text));
         let sel_history = SelectionHistory::new(&state.selections);
+        let initial_scroll = props
+            .initial_scroll_offset
+            .get_untracked()
+            .unwrap_or_default();
+        let initial_x = if props.soft_wrap.get_untracked() {
+            InitialScroll::Settled
+        } else {
+            InitialScroll::new(initial_scroll.x)
+        };
+        let initial_y = InitialScroll::new(initial_scroll.y);
         let ed = Ed {
             st: Rc::new(RefCell::new(state)),
             props,
@@ -196,8 +211,10 @@ impl Ed {
             hl_rev: signal(0),
             sel_rev: signal(0),
             marks_rev: signal(0),
-            scroll_y: signal(px(0.0)),
-            scroll_x: signal(px(0.0)),
+            scroll_y: signal(initial_y.offset().unwrap_or_default()),
+            scroll_x: signal(initial_x.offset().unwrap_or_default()),
+            initial_x: signal(initial_x),
+            initial_y: signal(initial_y),
             viewport: signal(Size::default()),
             text_width: signal(px(0.0)),
             text_viewport_span: signal((0.0, 0.0)),

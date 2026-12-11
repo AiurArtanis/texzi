@@ -61,6 +61,8 @@ pub struct RichEditorProps {
     /// (its state, commands, node views). Taken when the view is made: a
     /// new session needs a new view (a `key`).
     pub editor: Prop<Option<EditorSession>>,
+    /// Sets the initial vertical scroll offset when this view mounts.
+    pub initial_scroll_offset: Prop<Option<Point<Points>>>,
     /// Enable per-view Markdown heading and nested list disclosures.
     /// Set when the view mounts. Fold state never enters the document.
     #[prop(default)]
@@ -357,6 +359,14 @@ impl RichEditorApi {
         self.reading_anchor_at_scroll_top(self.rv.scroll_y.get_untracked())
     }
 
+    /// The first visible reading position, subscribing to scroll, layout and viewport changes.
+    pub fn visible_reading_anchor(&self) -> Option<RichReadingAnchor> {
+        self.rv.layout_rev.get();
+        let top = self.rv.scroll_y.get();
+        let (inset, size) = self.rv.visible_viewport();
+        self.rv.geo.borrow().reading_anchor(top + inset, size)
+    }
+
     /// Captures a reading position that can be restored without the temporary scroll tail.
     pub fn reading_anchor_without_tail(&self) -> Option<RichReadingAnchor> {
         self.reading_anchor_at_scroll_top(px(self.scroll_top_without_tail()))
@@ -593,6 +603,11 @@ impl RichEditorApi {
             - self.rv.viewport.get_untracked().height)
             .max(px(0.0));
         self.scroll_top().min(max.0)
+    }
+
+    /// True until the laid-out scroll view reports its startup offset.
+    pub fn initial_scroll_pending(&self) -> bool {
+        self.rv.initial_y.get_untracked().offset().is_some()
     }
 
     /// Restores a saved vertical position in the current rich layout.

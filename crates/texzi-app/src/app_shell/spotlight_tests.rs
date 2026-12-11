@@ -35,6 +35,7 @@ thread_local! {
     static OBSERVER: RefCell<Option<Observation>> = const { RefCell::new(None) };
     static TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
     static PAIR: Cell<bool> = const { Cell::new(false) };
+    static CARD_VISUALS: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
 }
 
 #[derive(Clone)]
@@ -53,6 +54,13 @@ type Observation = Rc<RefCell<Option<State>>>;
 
 #[component]
 fn SpotlightKeyboardFixture() -> impl IntoElement {
+    if let Some((transparency, mica)) = CARD_VISUALS.with(Cell::take) {
+        crate::origami::VisualPreferences::install_spotlight_fixture()(
+            Some(transparency),
+            mica,
+            None,
+        );
+    }
     let shell = Shell::new();
     TEST_SHELL.with(|slot| slot.replace(Some(shell.clone())));
     let paired = PAIR.with(|paired| paired.replace(false));
@@ -117,6 +125,7 @@ struct Harness {
     texts: BTreeMap<NodeId, String>,
     list_scroll: Option<Point<Points>>,
     frame_regions: HashMap<String, NodeId>,
+    styles: HashMap<NodeId, nsh_core::ViewStyle>,
     menu_nodes: HashMap<NodeId, nsh_core::Accessibility>,
     format_buttons: HashSet<NodeId>,
     installed_menu: Option<Arc<[MenuItem]>>,
@@ -164,6 +173,7 @@ impl Harness {
             texts: BTreeMap::new(),
             list_scroll: None,
             frame_regions: HashMap::new(),
+            styles: HashMap::new(),
             menu_nodes: HashMap::new(),
             format_buttons: HashSet::new(),
             installed_menu: None,
@@ -210,11 +220,9 @@ impl Harness {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
-                        if let Some(area) = props
-                            .test_id
-                            .as_deref()
-                            .filter(|id| id.starts_with("texzi.frame."))
-                        {
+                        if let Some(area) = props.test_id.as_deref().filter(|id| {
+                            id.starts_with("texzi.frame.") || id.starts_with("texzi.spotlight.")
+                        }) {
                             self.frame_regions.insert(area.to_owned(), *id);
                         }
                         if matches!(
@@ -259,6 +267,9 @@ impl Harness {
                             }
                         }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::ViewStyle { id, style } => {
+                            self.styles.insert(id, style);
+                        }
                         MountItem::Command {
                             id,
                             command: Command::Focus,
@@ -362,6 +373,7 @@ impl Harness {
                             self.hidden.remove(&id);
                             self.active_descendants.remove(&id);
                             self.texts.remove(&id);
+                            self.styles.remove(&id);
                             self.frame_regions.retain(|_, node| *node != id);
                             self.menu_nodes.remove(&id);
                         }
@@ -592,6 +604,94 @@ impl Harness {
         ));
         self.settle();
         self.focus_query();
+    }
+}
+
+#[test]
+fn spotlight_scrim_covers_the_workbench_and_dismisses_to_the_editor() {
+    use super::spotlight::{CARD_ID, SCRIM_ID};
+
+    let mut harness = Harness::new();
+    assert!(harness.press("escape").consumed());
+    let editor = harness.focus_request.expect("origin editor receives focus");
+    assert!(!harness.frame_regions.contains_key(SCRIM_ID));
+
+    harness.reopen();
+    let scrim = harness.frame_regions[SCRIM_ID];
+    let card = harness.frame_regions[CARD_ID];
+    let mask_box = harness.core.measure(scrim).unwrap();
+    let card_box = harness.core.measure(card).unwrap();
+    assert_eq!(mask_box.page, Point::new(px(0.0), px(0.0)));
+    assert_eq!(mask_box.frame.size, Size::new(px(800.0), px(640.0)));
+    assert_eq!(card_box.page.y.0, 44.0);
+    assert_eq!(card_box.frame.size.width.0, 540.0);
+    harness.focus_request = None;
+    assert!(
+        harness
+            .core
+            .component_event(scrim, EventKind::Press, &EventPayload::None)
+    );
+    harness.settle();
+    assert_eq!(harness.focus_request, Some(editor));
+    assert!(harness.state().panel.is_empty());
+    assert!(harness.input.is_none());
+    assert!(!harness.frame_regions.contains_key(SCRIM_ID));
+    assert!(!harness.frame_regions.contains_key(CARD_ID));
+
+    for legacy in ["files", "commands"] {
+        harness.with_shell(move |shell| shell.panel.set(legacy.into()));
+        assert!(!harness.frame_regions.contains_key(SCRIM_ID));
+        assert!(!harness.frame_regions.contains_key(CARD_ID));
+    }
+}
+
+#[test]
+fn spotlight_material_tracks_native_backdrop_and_transparency_preferences() {
+    use super::spotlight::{CARD_ID, SCRIM_ID};
+    use nsh_core::{Filter, platform::Appearance};
+
+    for (transparency, mica, dark, mask_alpha, paper_alpha) in [
+        (true, true, false, 112, 219),
+        (true, true, true, 122, 224),
+        (true, false, false, 51, 219),
+        (false, true, false, 51, 255),
+    ] {
+        CARD_VISUALS.with(|fixture| fixture.set(Some((transparency, mica))));
+        let mut harness = Harness::new();
+        harness.core.set_appearance(if dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        });
+        harness.settle();
+        let mask = &harness.styles[&harness.frame_regions[SCRIM_ID]];
+        let card = &harness.styles[&harness.frame_regions[CARD_ID]];
+        for (style, alpha) in [(mask, mask_alpha), (card, paper_alpha)] {
+            assert!(((style.background_color.0 & 0xff) as i32 - alpha).abs() <= 1);
+        }
+        assert_eq!(card.border_radius.0, 13.0);
+        assert_eq!(
+            card.borders.widths.top.0,
+            if transparency { 1.0 } else { 1.5 }
+        );
+        let mask_filters = mask
+            .effects
+            .as_ref()
+            .map_or(&[][..], |effects| effects.backdrop_filters.as_slice());
+        let card_filters = card
+            .effects
+            .as_ref()
+            .map_or(&[][..], |effects| effects.backdrop_filters.as_slice());
+        if transparency && mica {
+            assert_eq!(
+                mask_filters,
+                &[Filter::Blur(px(1.2)), Filter::Saturate(1.06)]
+            );
+            assert_eq!(card_filters, &[Filter::Blur(px(14.0))]);
+        } else {
+            assert!(mask_filters.is_empty());
+            assert!(card_filters.is_empty());
+        }
     }
 }
 

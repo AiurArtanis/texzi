@@ -40,7 +40,87 @@ fn spotlight_commands() -> Vec<crate::native_menu::Command> {
 
 const RESULT_ROW_HEIGHT: f32 = 38.0;
 const SPOTLIGHT_FOOTER_HEIGHT: f32 = 28.0;
+const CARD_RADIUS: f32 = 13.0;
+pub(super) const SCRIM_ID: &str = "texzi.spotlight.scrim";
+pub(super) const CARD_ID: &str = "texzi.spotlight.card";
 const SCOPE_HELP: &str = "Tab / Shift+Tab 切换范围";
+
+fn frosted_backdrop() -> bool {
+    nsh_core::element::tokens().number("workbench-mica") == Some(1.0)
+}
+
+fn opaque_card() -> bool {
+    nsh_core::element::tokens().number("shell-wash") != Some(1.0)
+}
+
+fn card_border() -> Points {
+    px(if opaque_card() {
+        metric("highContrastBorder")
+    } else {
+        1.0
+    })
+}
+
+fn card_paper() -> AdaptiveColor {
+    let paper = color("paper");
+    if opaque_card() {
+        paper
+    } else {
+        AdaptiveColor::new(paper.light.alpha(0.86), paper.dark.alpha(0.88))
+    }
+}
+
+fn card_surface() -> View {
+    view()
+        .test_id(CARD_ID)
+        .absolute()
+        .inset(px(0.0))
+        .pointer_events(PointerEvents::None)
+        .accessible(false)
+        .rounded(px(CARD_RADIUS))
+        .border(card_border)
+        .border_color(|| {
+            color(if opaque_card() {
+                "ink-2"
+            } else {
+                "seam-strong"
+            })
+        })
+        .bg(card_paper)
+        .style_when(frosted_backdrop, |style| style.backdrop_blur(px(14.0)))
+        .style_when(
+            || !opaque_card(),
+            |style| {
+                style.shadow([nsh_core::BoxShadow {
+                    offset_y: px(16.0),
+                    blur: px(40.0),
+                    spread: px(-8.0),
+                    color: nsh_core::Color(0x00000040),
+                    ..Default::default()
+                }])
+            },
+        )
+}
+
+pub(super) fn scrim(shell: Rc<Shell>) -> View {
+    view()
+        .test_id(SCRIM_ID)
+        .absolute()
+        .inset(px(0.0))
+        .window_drag(false)
+        .accessible(false)
+        .bg(|| {
+            if frosted_backdrop() {
+                AdaptiveColor::new(rgba(0xf8f9fd70), rgba(0x0e111a7a))
+            } else {
+                AdaptiveColor::new(rgba(0x181c2a33), rgba(0x06080e70))
+            }
+        })
+        .style_when(frosted_backdrop, |style| {
+            style.backdrop_blur(px(1.2)).backdrop_saturate(1.06)
+        })
+        .on_press(move || shell.close_panel())
+}
 
 fn results_height(height: f32, short: bool) -> f32 {
     let search = if short { 38.0 } else { 44.0 };
@@ -311,11 +391,19 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         }
     };
     let stop = s.clone();
-    let description = local_glass_description("muted-readable");
+    let glass_description = local_glass_description("muted-readable");
+    let description = move || {
+        if spotlight {
+            color("muted-readable")
+        } else {
+            glass_description()
+        }
+    };
+    let radius = px(if spotlight { CARD_RADIUS } else { 15.0 });
     let content = view()
-        .rounded(px(15.0))
+        .rounded(radius)
         .overflow_hidden()
-        .p(border_width)
+        .p(move || if spotlight { card_border() } else { border_width() })
         .child(
             nsh_base::command()
                 .component_ref(&command)
@@ -621,6 +709,10 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
     // Clip the controls after the glass has sampled the surrounding workbench.
     view()
         .relative()
-        .child(local_glass_surface(px(15.0)))
+        .child(if spotlight {
+            card_surface()
+        } else {
+            local_glass_surface(radius)
+        })
         .child(content)
 }

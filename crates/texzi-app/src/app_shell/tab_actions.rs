@@ -217,7 +217,9 @@ pub(super) fn interactions_blocked(shell: &Shell) -> bool {
     shell.modal.get()
         || shell.handoff_pending.get()
         || shell.zen.get()
-        || shell.panel.get() != ""
+        || shell
+            .panel
+            .with(|panel| !matches!(panel.as_str(), "" | "folder"))
         || shell.panel_composing()
         || shell.current().is_some_and(|doc| doc.gate.busy())
 }
@@ -225,7 +227,9 @@ pub(super) fn interactions_blocked(shell: &Shell) -> bool {
 pub(super) fn step(shell: &Rc<Shell>, forward: bool) -> bool {
     if shell.modal.get()
         || shell.handoff_pending.get()
-        || !shell.panel.with(String::is_empty)
+        || shell
+            .panel
+            .with(|panel| !matches!(panel.as_str(), "" | "folder"))
         || shell.panel_composing()
         || shell.current().is_some_and(|doc| doc.gate.busy())
     {
