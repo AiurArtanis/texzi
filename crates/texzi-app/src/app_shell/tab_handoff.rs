@@ -3,12 +3,20 @@ use crate::tab_transfer::{Claim, Decision, FLAG, Offer, Token};
 use nsh_base::editor::ExternalDocument;
 use serde::{Deserialize, Serialize};
 use std::{
+    fs::File,
     io,
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     process::{Child, Command},
     time::{Duration, Instant},
 };
 use texzi_document::files::paged::FileSource;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 const HANDOFF_DEADLINE: Duration = Duration::from_secs(18);
 
@@ -42,17 +50,77 @@ impl NamedFile {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+struct Workspace {
+    path: Vec<u16>,
+    identity: FileIdentity,
+}
+
+impl Workspace {
+    fn capture(path: &Path) -> io::Result<(Self, File)> {
+        let pin = Self::pin(path)?;
+        let identity = FileIdentity::of(&pin)?;
+        Ok((
+            Self {
+                path: path.as_os_str().encode_wide().collect(),
+                identity,
+            },
+            pin,
+        ))
+    }
+
+    fn path(&self) -> PathBuf {
+        PathBuf::from(std::ffi::OsString::from_wide(&self.path))
+    }
+
+    fn open(&self) -> io::Result<(PathBuf, File)> {
+        let path = self.path();
+        let pin = Self::pin(&path)?;
+        if FileIdentity::of(&pin)? != self.identity {
+            return Err(io::Error::other("设置原工作区已被替换"));
+        }
+        Ok((path, pin))
+    }
+
+    fn pin(path: &Path) -> io::Result<File> {
+        if !path.is_absolute() {
+            return Err(io::Error::other("设置原工作区路径无效"));
+        }
+        let canonical = resolve_workspace_root(path).map_err(io::Error::other)?;
+        // The folder preference key uses the exact stored path spelling.
+        if canonical.as_os_str() != path.as_os_str() {
+            return Err(io::Error::other("设置原工作区路径已改变"));
+        }
+        // Both participants can read attributes while the directory entry is
+        // held against deletion or rename during the handoff.
+        let pin = File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = pin.metadata()?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("设置原工作区目录已改变"));
+        }
+        Ok(pin)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 enum Payload {
     Document {
         file: Option<NamedFile>,
         state: EditorHandoff,
     },
-    Settings(settings_view::Handoff),
+    Settings {
+        state: settings_view::Handoff,
+        workspace: Option<Workspace>,
+    },
 }
 
 struct DocumentStamp {
     revision: u64,
     view_epoch: u64,
+    dirty: bool,
     path: Option<PathBuf>,
     language: source_highlight::LanguageMode,
     view: session_recovery::EditorView,
@@ -79,6 +147,14 @@ fn has_other_view(shell: &Shell, target: Target) -> bool {
                     .shelf_pair
                     .get()
                     .is_some_and(|pair| pair.primary == id)
+                || shell.split.with(|split| {
+                    split.as_ref().is_some_and(|secondary| {
+                        shell.docs.with(|docs| {
+                            docs.iter()
+                                .any(|doc| doc.id == id && !Rc::ptr_eq(doc, secondary))
+                        })
+                    })
+                })
         }
         Target::Settings => false,
     }
@@ -218,19 +294,30 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                 let stamp = DocumentStamp {
                     revision: snapshot.revision,
                     view_epoch: snapshot.view_epoch,
+                    dirty: state.dirty,
                     path: doc.path.get(),
                     language: doc.language_mode.get(),
                     view: state.view.clone(),
                 };
-                Ok((Payload::Document { file: disk, state }, Some(stamp)))
+                Ok((Payload::Document { file: disk, state }, Some(stamp), None))
             }
             None if target == Target::Settings => {
-                Ok((Payload::Settings(shell.settings_view.handoff()?), None))
+                let (state, scope) = shell.settings_view.handoff(shell.root.get().as_deref())?;
+                let captured = scope
+                    .as_deref()
+                    .map(Workspace::capture)
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+                let (workspace, pin) = match captured {
+                    Some((workspace, pin)) => (Some(workspace), Some(pin)),
+                    None => (None, None),
+                };
+                Ok((Payload::Settings { state, workspace }, None, pin))
             }
             _ => Err("请先载入全文并完成当前编辑。".into()),
         }
     };
-    let (payload, stamp) = match capture() {
+    let (payload, stamp, workspace_pin) = match capture() {
         Ok(capture) => capture,
         Err(error) => {
             failure(shell, error);
@@ -238,7 +325,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
         }
     };
     let expected_settings = match &payload {
-        Payload::Settings(settings) => Some(settings.clone()),
+        Payload::Settings { state, workspace } => Some((state.clone(), workspace.clone())),
         _ => None,
     };
     shell.handoff_pending.set(true);
@@ -250,17 +337,25 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
     shell.owner.run(|| {
         let shell = shell.clone();
         spawn(async move {
+            let _workspace_pin = workspace_pin;
             let is_unchanged = || {
                 if let Some(origin) = &document {
                     document_in_shell(&shell, target, origin, stamp.as_ref())
                 } else {
                     tab_actions::exists(&shell, target)
-                        && expected_settings.as_ref().is_some_and(|settings| {
-                            shell
-                                .settings_view
-                                .handoff()
-                                .is_ok_and(|now| &now == settings)
-                        })
+                        && expected_settings
+                            .as_ref()
+                            .is_some_and(|(state, workspace)| {
+                                shell
+                                    .settings_view
+                                    .handoff(shell.root.get().as_deref())
+                                    .is_ok_and(|(current, scope)| {
+                                        let expected = workspace.as_ref().map(Workspace::path);
+                                        &current == state
+                                            && scope.as_deref().map(Path::as_os_str)
+                                                == expected.as_deref().map(Path::as_os_str)
+                                    })
+                            })
                 }
             };
             let started = blocking(move || {
@@ -281,6 +376,9 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                         wait_for(deadline, &mut child, is_unchanged, || offer.accepted()).await?;
                         offer.release()?;
                         wait_for(deadline, &mut child, is_unchanged, || offer.completed()).await?;
+                        if let Some((_, Some(workspace))) = &expected_settings {
+                            workspace.open()?;
+                        }
                         offer.acknowledge_completion()
                     }
                     .await;
@@ -334,6 +432,10 @@ fn document_in_shell(
         && stamp.path == origin.path.get()
         && stamp.language == origin.language_mode.get()
         && stamp.view == session_recovery::EditorView::capture(origin)
+        && origin
+            .source
+            .is_dirty()
+            .is_ok_and(|dirty| dirty == stamp.dirty)
         && origin.gate.selection_view().snapshot().is_ok_and(|state| {
             (stamp.revision, stamp.view_epoch) == (state.revision, state.view_epoch)
         })
@@ -379,6 +481,115 @@ mod tests {
     use super::*;
 
     thread_local! {
+        static WORKSPACE_SCOPE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    fn handoff_test_directory() -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "texzi-settings-handoff-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    #[component]
+    fn WorkspaceSettingsAttachFixture() -> impl IntoElement {
+        let root = WORKSPACE_SCOPE.with(|stored| stored.take().unwrap());
+        let (binding, _source_pin) = Workspace::capture(&root).unwrap();
+        let settings = serde_json::from_value::<settings_view::Handoff>(serde_json::json!({
+            "folder_scope": true,
+            "category": "常用",
+            "query": "",
+            "target": null,
+            "drafts": {(settings::FONT_SIZE): "23"},
+            "focus": settings::FONT_SIZE,
+            "selection": [1, 2],
+            "scroll_y": 92.0
+        }))
+        .unwrap();
+        let payload = Payload::Settings {
+            state: settings,
+            workspace: Some(binding),
+        };
+        let wire = serde_json::to_vec(&payload).unwrap();
+        let payload = serde_json::from_slice::<Payload>(&wire).unwrap();
+        let Payload::Settings { state, workspace } = &payload else {
+            unreachable!()
+        };
+
+        let child = Shell::new();
+        assert!(attach_settings(&child, state, None).is_err());
+        assert!(child.root.get().is_none());
+        assert!(!child.settings_active());
+
+        let other = root.join("different");
+        child.root.set(Some(other.clone()));
+        assert!(attach_settings(&child, state, workspace.as_ref()).is_err());
+        assert_eq!(child.root.get(), Some(other));
+        assert!(!child.settings_active());
+
+        child.root.set(None);
+        let _receiver_pin = attach_settings(&child, state, workspace.as_ref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(child.root.get(), Some(root.clone()));
+        assert!(child.settings_active());
+        let (restored, scope) = child.settings_view.handoff(Some(&root)).unwrap();
+        assert!(&restored == state);
+        assert_eq!(scope, Some(root));
+        assert_eq!(
+            child.settings.effective(settings::FONT_SIZE, None).0,
+            serde_json::json!(16)
+        );
+        verify_settings_workspace(&child, &payload).unwrap();
+        child.root.set(None);
+        assert!(verify_settings_workspace(&child, &payload).is_err());
+        view()
+    }
+
+    #[test]
+    fn a_scoped_settings_offer_attaches_only_to_the_verified_workspace() {
+        let root = handoff_test_directory();
+        WORKSPACE_SCOPE.set(Some(root.clone()));
+        let window = size(px(800.0), px(600.0));
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, window);
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&nsh_core::element::Root::of::<WorkspaceSettingsAttachFixture>());
+        let _ = core.commit();
+        assert!(WORKSPACE_SCOPE.with(|stored| stored.borrow().is_none()));
+        drop(core);
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn a_scoped_settings_offer_rejects_a_replacement_at_the_same_canonical_path() {
+        let test_root = handoff_test_directory();
+        let named = test_root.join("workspace");
+        let displaced = test_root.join("displaced");
+        std::fs::create_dir(&named).unwrap();
+        let (binding, pin) = Workspace::capture(&named.canonicalize().unwrap()).unwrap();
+        assert!(binding.open().is_ok());
+        drop(pin);
+        std::fs::rename(&named, &displaced).unwrap();
+        std::fs::create_dir(&named).unwrap();
+        let error = binding.open().unwrap_err();
+        assert_eq!(error.to_string(), "设置原工作区已被替换");
+        assert!(named.is_dir() && displaced.is_dir());
+        std::fs::remove_dir(named).unwrap();
+        std::fs::remove_dir(displaced).unwrap();
+        std::fs::remove_dir(test_root).unwrap();
+    }
+
+    thread_local! {
         static DOCUMENT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static ATTACHED: Cell<bool> = const { Cell::new(false) };
         static MOUNT_RICH: Cell<bool> = const { Cell::new(false) };
@@ -389,9 +600,16 @@ mod tests {
     fn HandoffMountFixture() -> impl IntoElement {
         let rich = MOUNT_RICH.get();
         let shell = Shell::new();
-        let source = "# mount proof\n\n收稿\n\n".repeat(60);
+        let source = NativeView::recover_file(
+            "# mount proof\n\n收稿\n\n".repeat(60).into(),
+            settings::new_document_format("utf-8", "LF").0,
+            texzi_document::Eol::Lf,
+            None,
+            None,
+        )
+        .unwrap();
         let doc = shell.add_with_mode(
-            NativeView::fixture(&source),
+            source,
             Some(r"C:\texzi-test\receiving.md".into()),
             Some(rich),
         );
@@ -479,6 +697,7 @@ mod tests {
                     let wire = serde_json::to_vec(&moved).unwrap();
                     let moved = serde_json::from_slice::<EditorHandoff>(&wire).unwrap();
                     let attached = moved.attach(&Shell::new(), None, None).unwrap();
+                    assert!(attached.needs_close_confirmation());
                     assert_eq!(attached.retained_scroll.get(), Some((rich, 0.0, 96.0)));
                     assert_eq!(attached.gate.recovery_selection().unwrap(), selection);
                     assert_eq!(
@@ -520,6 +739,33 @@ mod tests {
                 "# 保持原样\n"
             );
         }
+
+        let other = shell.add_with_mode(NativeView::fixture("# 另一个标签\n"), None, Some(false));
+        shell.activate_primary(other.id);
+        assert!(
+            shell
+                .primary()
+                .is_some_and(|active| Rc::ptr_eq(&active, &other))
+        );
+        assert_eq!(shell.shelf_pair.get().unwrap().primary, other.id);
+        let before = paired.gate.recovery_selection().unwrap();
+        let target = Target::Secondary(doc.id);
+        assert!(has_other_view(&shell, target));
+        send(&shell, target);
+        assert!(!shell.handoff_pending.get());
+        assert!(shell.notice.get().contains("先合并为单组"));
+        assert!(
+            shell
+                .docs
+                .with(|docs| docs.iter().any(|entry| Rc::ptr_eq(entry, &doc)))
+        );
+        assert!(
+            shell
+                .split
+                .get()
+                .is_some_and(|entry| Rc::ptr_eq(&entry, &paired))
+        );
+        assert_eq!(paired.gate.recovery_selection().unwrap(), before);
         ATTACHED.set(true);
         view()
     }
@@ -547,6 +793,40 @@ mod tests {
             .open_canonical_with_view(path.clone(), None)
             .unwrap();
         doc.gate.to_source();
+        let destination = Shell::new();
+        let alias = path.canonicalize().unwrap();
+        let clean = EditorHandoff::capture(&doc).unwrap();
+        let clean: EditorHandoff =
+            serde_json::from_slice(&serde_json::to_vec(&clean).unwrap()).unwrap();
+        let clean = clean
+            .attach(
+                &destination,
+                Some(alias.clone()),
+                Some(FileSource::open(&alias).unwrap()),
+            )
+            .unwrap();
+        assert!(!clean.needs_close_confirmation());
+        assert_eq!(clean.source.recovery_format(), doc.source.recovery_format());
+        assert_eq!(
+            clean.source.current_body().unwrap().to_utf8(),
+            doc.source.current_body().unwrap().to_utf8()
+        );
+
+        let blank = source_shell.unlisted_document(
+            NativeView::new_file(
+                settings::new_document_format("utf-8", "LF").0,
+                texzi_document::Eol::Lf,
+            ),
+            None,
+            Some(false),
+        );
+        let blank = EditorHandoff::capture(&blank).unwrap();
+        let blank = blank.attach(&destination, None, None).unwrap();
+        assert!(!blank.needs_close_confirmation());
+        assert_eq!(
+            blank.source.current_body().unwrap().default_eol(),
+            texzi_document::Eol::Lf
+        );
         let before = doc.source.snapshot().unwrap();
         let edit = doc
             .source
@@ -568,12 +848,10 @@ mod tests {
         let state = EditorHandoff::capture(&doc).unwrap();
         let moved =
             serde_json::from_slice::<EditorHandoff>(&serde_json::to_vec(&state).unwrap()).unwrap();
-        let alias = path.canonicalize().unwrap();
         let reopened = source_shell
             .open_canonical_with_view(alias.clone(), None)
             .unwrap();
         assert!(Rc::ptr_eq(&reopened, &doc));
-        let destination = Shell::new();
         let child = moved
             .attach(
                 &destination,
@@ -657,7 +935,7 @@ mod tests {
 
 async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
     let claim = Claim::<Payload>::open(token).map_err(|error| error.to_string())?;
-    let expected = match claim.payload() {
+    let (expected, _workspace_pin) = match claim.payload() {
         Payload::Document { file, state } => {
             let (path, pinned) = match file {
                 Some(file) => {
@@ -669,15 +947,10 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
             let doc = state.attach(shell, path, pinned)?;
             shell.docs.set(vec![doc.clone()]);
             shell.active.set(doc.id);
-            Some(doc)
+            (Some(doc), None)
         }
-        Payload::Settings(state) => {
-            shell.settings_view.set_transfer_pending(true);
-            if !shell.settings_view.receive_handoff(state) {
-                return Err("设置标签状态无效".into());
-            }
-            shell.settings_tab.set(SettingsTab::Active);
-            None
+        Payload::Settings { state, workspace } => {
+            (None, attach_settings(shell, state, workspace.as_ref())?)
         }
     };
     let deadline = Instant::now() + HANDOFF_DEADLINE;
@@ -690,6 +963,7 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
     if let (Some(doc), Payload::Document { state, .. }) = (&expected, claim.payload()) {
         state.view.restore_reading_anchor(doc);
     }
+    verify_settings_workspace(shell, claim.payload())?;
     claim.acknowledge().map_err(|error| error.to_string())?;
     let mut accepted = false;
     let mut completed = false;
@@ -706,12 +980,14 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
                 if !mounted(shell, expected.as_ref()) {
                     return Err("接收标签已失效".into());
                 }
+                verify_settings_workspace(shell, claim.payload())?;
                 claim.accept().map_err(|error| error.to_string())?;
                 accepted = true;
             }
             Decision::Commit
                 if !completed && claim.released().map_err(|error| error.to_string())? =>
             {
+                verify_settings_workspace(shell, claim.payload())?;
                 if expected
                     .as_ref()
                     .is_some_and(|doc| doc.needs_close_confirmation())
@@ -740,4 +1016,52 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
         }
         let _ = next_frame().await;
     }
+}
+
+fn attach_settings(
+    shell: &Shell,
+    state: &settings_view::Handoff,
+    workspace: Option<&Workspace>,
+) -> Result<Option<File>, String> {
+    let pinned = workspace
+        .map(Workspace::open)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let scope = pinned.as_ref().map(|(root, _)| root.as_path());
+    if let (Some(expected), Some(current)) = (scope, shell.root.get_untracked())
+        && current.as_os_str() != expected.as_os_str()
+    {
+        return Err("接收窗口已打开其他工作区。".into());
+    }
+    // Scope and the imported drafts become observable together; no setting
+    // action runs while the receiver is waiting for the final receipt.
+    batch(|| -> Result<(), String> {
+        if !shell.settings_view.receive_handoff(state, scope) {
+            return Err("设置标签状态无效。".into());
+        }
+        shell.settings_view.set_transfer_pending(true);
+        if let Some(scope) = scope {
+            shell.root.set(Some(scope.to_owned()));
+        }
+        shell.settings_tab.set(SettingsTab::Active);
+        Ok(())
+    })?;
+    Ok(pinned.map(|(_, pin)| pin))
+}
+
+fn verify_settings_workspace(shell: &Shell, payload: &Payload) -> Result<(), String> {
+    if let Payload::Settings {
+        workspace: Some(workspace),
+        ..
+    } = payload
+    {
+        let (expected, _pin) = workspace.open().map_err(|error| error.to_string())?;
+        if !shell.root.with(|root| {
+            root.as_ref()
+                .is_some_and(|root| root.as_os_str() == expected.as_os_str())
+        }) {
+            return Err("设置原工作区已从接收窗口移除。".into());
+        }
+    }
+    Ok(())
 }

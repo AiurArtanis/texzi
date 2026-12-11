@@ -91,6 +91,39 @@ impl NativeView {
         .attach()
     }
 
+    pub(crate) fn receive_clean_file(
+        text: &str,
+        format: Format,
+        eol: doc::Eol,
+        original: Option<Arc<[u8]>>,
+    ) -> Result<Rc<Self>, String> {
+        let Some(bytes) = original else {
+            return if text.is_empty() {
+                Ok(Self::new_file(format, eol))
+            } else {
+                Err("交接的未命名文档缺少未保存状态".into())
+            };
+        };
+        let loaded = LoadedBytes::decode_exact(bytes.clone(), format)
+            .map_err(|error| format!("无法读取交接文档：{error:?}"))?;
+        if loaded.text() != text {
+            return Err("交接内容与原文件不一致".into());
+        }
+        let mut store = doc::Store::new(doc::HistoryBudget::default());
+        let snapshot = store
+            .open_loaded_with_default_eol(loaded, MAX_EDIT_LINES, Some(eol), || false)
+            .map_err(err)?;
+        let files = FileState {
+            format,
+            disk: Some(DiskContents {
+                bytes,
+                token: Some(snapshot.token),
+            }),
+            ..FileState::default()
+        };
+        Self::from_store(store, snapshot, files)
+    }
+
     pub(crate) fn disk_len(&self) -> u64 {
         self.owner
             .files

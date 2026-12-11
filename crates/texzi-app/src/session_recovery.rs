@@ -275,6 +275,7 @@ pub(super) struct EditorHandoff {
     pub(super) view: EditorView,
     body: Draft,
     language: String,
+    pub(super) dirty: bool,
 }
 
 impl EditorHandoff {
@@ -291,6 +292,7 @@ impl EditorHandoff {
             }
             .materialize(),
             language: doc.language_mode.get().id().to_owned(),
+            dirty: doc.source.is_dirty()?,
         })
     }
 
@@ -311,13 +313,17 @@ impl EditorHandoff {
         };
         let (format, eol) = self.body.format.restore();
         let source = shell.owner.run(|| {
-            NativeView::recover_file(
-                self.body.text.clone(),
-                format,
-                eol,
-                original,
-                self.body.legacy_wire_sha256,
-            )
+            if self.dirty {
+                NativeView::recover_file(
+                    self.body.text.clone(),
+                    format,
+                    eol,
+                    original,
+                    self.body.legacy_wire_sha256,
+                )
+            } else {
+                NativeView::receive_clean_file(&self.body.text, format, eol, original)
+            }
         })?;
         self.view.restore_source(&source);
         let language = super::source_highlight::LanguageMode::choices()

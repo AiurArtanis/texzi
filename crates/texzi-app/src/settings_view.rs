@@ -13,7 +13,11 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 #[path = "settings_view/explorer_card.rs"]
 mod explorer_card;
@@ -208,7 +212,7 @@ impl SettingsView {
         settings: &settings::Settings,
         root: Signal<Option<PathBuf>>,
     ) {
-        if self.transfer_pending.get_untracked() {
+        if !self.can_apply(root) {
             return;
         }
         commit_field(
@@ -225,6 +229,10 @@ impl SettingsView {
 
     pub(super) fn set_tab_focused(&self, focused: bool) {
         self.tab_focused.set(focused);
+    }
+
+    fn can_apply(&self, root: Signal<Option<PathBuf>>) -> bool {
+        !self.transfer_pending.get() && (!self.folder_scope.get() || root.with(Option::is_some))
     }
 }
 
@@ -412,7 +420,7 @@ fn palette_choices(
             let apply = settings.clone();
             let scope = state.clone();
             palette_choice(palette, move || selected.get() == palette).on_change(move |_: &bool| {
-                if !scope.transfer_pending.get_untracked() {
+                if scope.can_apply(root) {
                     apply.apply(
                         settings::PALETTE,
                         selected_root(&scope, root).as_deref(),
@@ -540,7 +548,7 @@ fn selected_root(state: &SettingsView, root: Signal<Option<PathBuf>>) -> Option<
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct FieldDraft {
     root: Option<PathBuf>,
     text: String,
@@ -562,6 +570,7 @@ fn is_draft_input(id: &str) -> bool {
 
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Handoff {
+    folder_scope: bool,
     category: String,
     query: String,
     target: Option<String>,
@@ -572,22 +581,33 @@ pub(super) struct Handoff {
 }
 
 impl SettingsView {
-    pub(super) fn handoff(&self) -> Result<Handoff, &'static str> {
+    pub(super) fn handoff(
+        &self,
+        workspace: Option<&Path>,
+    ) -> Result<(Handoff, Option<PathBuf>), &'static str> {
+        let scope = if self.folder_scope.get_untracked() {
+            Some(workspace.ok_or("设置原工作区已不再打开。请重新打开原工作区后重试。")?)
+        } else {
+            None
+        };
         let mut drafts = BTreeMap::new();
         for (&id, field) in &self.drafts {
             if let Some(draft) = field.draft.get_untracked() {
-                if draft.root.is_some() {
-                    return Err("请先应用或取消当前文件夹范围的设置草稿，再拖出设置标签。");
+                if draft.root.as_deref().map(Path::as_os_str) != scope.map(Path::as_os_str)
+                    || (scope.is_some() && !settings::folder_supported(id))
+                {
+                    return Err("请先在各自原范围处理未提交的设置，再拖出设置标签。");
                 }
                 drafts.insert(id.to_owned(), draft.text);
             }
         }
-        if self.folder_scope.get_untracked() {
-            return Err("请先切回用户范围，再拖出设置标签。");
-        }
-        let focus = self.draft_focus.get_untracked();
+        let focus = self
+            .draft_focus
+            .get_untracked()
+            .filter(|id| scope.is_none() || settings::folder_supported(id));
         let selection = focus.map_or(self.search_selection, |id| self.drafts[id].selection);
-        Ok(Handoff {
+        let state = Handoff {
+            folder_scope: scope.is_some(),
             category: self.section.get_untracked().to_owned(),
             query: self.query.get_untracked(),
             target: self.target.get_untracked().map(str::to_owned),
@@ -595,10 +615,11 @@ impl SettingsView {
             focus: focus.map(str::to_owned),
             selection: selection.get_untracked(),
             scroll_y: self.scroll_y.get_untracked(),
-        })
+        };
+        Ok((state, scope.map(Path::to_owned)))
     }
 
-    pub(super) fn receive_handoff(&self, handoff: &Handoff) -> bool {
+    pub(super) fn receive_handoff(&self, handoff: &Handoff, workspace: Option<&Path>) -> bool {
         let Some(category) = CATEGORIES
             .iter()
             .copied()
@@ -614,13 +635,15 @@ impl SettingsView {
             .focus
             .as_deref()
             .and_then(|id| self.drafts.get_key_value(id).map(|(&key, _)| key));
-        if !handoff.scroll_y.is_finite()
+        if handoff.folder_scope != workspace.is_some()
+            || !handoff.scroll_y.is_finite()
             || handoff.scroll_y < 0.0
-            || handoff
-                .drafts
-                .keys()
-                .any(|id| !self.drafts.contains_key(id.as_str()))
+            || handoff.drafts.keys().any(|id| {
+                !self.drafts.contains_key(id.as_str())
+                    || (workspace.is_some() && !settings::folder_supported(id))
+            })
             || (handoff.focus.is_some() && focus.is_none())
+            || (workspace.is_some() && focus.is_some_and(|id| !settings::folder_supported(id)))
             || (handoff.target.is_some() && target.is_none())
         {
             return false;
@@ -628,19 +651,19 @@ impl SettingsView {
         self.section.set(category);
         self.query.set(handoff.query.clone());
         self.target.set(target);
+        self.folder_scope.set(handoff.folder_scope);
         self.draft_focus.set(focus);
         focus
             .map_or(self.search_selection, |id| self.drafts[id].selection)
             .set(handoff.selection);
         self.scroll_y.set(handoff.scroll_y);
         for (&id, field) in &self.drafts {
-            field.draft.set(
-                handoff
-                    .drafts
-                    .get(id)
-                    .cloned()
-                    .map(|text| FieldDraft { root: None, text }),
-            );
+            field
+                .draft
+                .set(handoff.drafts.get(id).cloned().map(|text| FieldDraft {
+                    root: workspace.map(Path::to_owned),
+                    text,
+                }));
         }
         true
     }
@@ -758,25 +781,27 @@ fn control(
         let show_scope = state.clone();
         let edit_scope = state.clone();
         let watch_scope = state.clone();
+        let enabled = state.clone();
         effect(move || {
             let active_root = selected_root(&watch_scope, root);
-            if draft
-                .get_untracked()
-                .is_some_and(|pending| pending.root != active_root)
+            if !transfer_pending.get_untracked()
+                && draft
+                    .get_untracked()
+                    .is_some_and(|pending| pending.root != active_root)
             {
                 draft.set(None);
             }
         });
         let tab_focused = state.tab_focused;
         let commit = Rc::new(move || {
-            if !transfer_pending.get_untracked() {
+            if state.can_apply(root) {
                 commit_field(&settings, id, selected_root(&state, root).as_deref(), draft);
             }
         });
         let blur = commit.clone();
         return input()
             .element_ref(&input_ref)
-            .disabled(transfer_pending)
+            .disabled(move || !enabled.can_apply(root))
             .readonly(transfer_pending)
             .h(px(metric("field")))
             .w(px(if spec["type"] == "integer" {
@@ -806,7 +831,7 @@ fn control(
                     })
             })
             .on_change(move |value: &str| {
-                if transfer_pending.get_untracked() {
+                if !edit_scope.can_apply(root) {
                     return;
                 }
                 draft.update(|pending| {
@@ -881,7 +906,7 @@ fn control(
                         .accessibility_label(label)
                         .disabled(apply_scope.transfer_pending)
                         .on_press(move |_: &()| {
-                            if !apply_scope.transfer_pending.get_untracked() {
+                            if apply_scope.can_apply(root) {
                                 apply.apply(
                                     id,
                                     selected_root(&apply_scope, root).as_deref(),
@@ -911,7 +936,7 @@ fn encoding_picker(
         SharedString::from(value.as_str().unwrap_or("utf-8").to_owned())
     });
     let choose = Rc::new(move |encoding: &str| {
-        if state.transfer_pending.get_untracked() {
+        if !state.can_apply(root) {
             return;
         }
         if selected_root(&state, root) != scope {
@@ -1043,7 +1068,7 @@ fn reset_action(
         .accessibility_label(format!("重置{name}"))
         .disabled(state.transfer_pending)
         .on_press(move |_: &()| {
-            if !state.transfer_pending.get_untracked()
+            if state.can_apply(root)
                 && settings.apply(id, selected_root(&state, root).as_deref(), None)
                 && let Some(field) = state.drafts.get(id)
             {
@@ -1071,7 +1096,7 @@ fn reset_appearance_action(
         .accessibility_label(APPEARANCE_RESET_LABEL)
         .disabled(state.transfer_pending)
         .on_press(move |_: &()| {
-            if !state.transfer_pending.get_untracked() && selected_root(&state, root).is_none() {
+            if state.can_apply(root) && selected_root(&state, root).is_none() {
                 settings.reset_appearance();
             }
         })
@@ -1408,7 +1433,7 @@ pub(super) fn content(
                             center_action(nsh_base::button())
                                 .child(text(label))
                                 .on_press(move |_: &()| {
-                                    if !state.transfer_pending.get_untracked() {
+                                    if state.can_apply(root) {
                                         settings.retry(&entry, selected_root(&state, root).as_deref());
                                     }
                                 })
@@ -1650,53 +1675,80 @@ mod tests {
         static TRANSFERRED_SETTINGS: std::cell::RefCell<Option<(Rc<settings::Settings>, Rc<SettingsView>)>> = const { std::cell::RefCell::new(None) };
     }
 
+    #[derive(Clone, PartialEq, Props)]
+    struct SettingsHandoffProps {
+        workspace: Option<PathBuf>,
+    }
+
     #[component]
-    fn SettingsHandoffFixture() -> impl IntoElement {
+    fn SettingsHandoffFixture(props: SettingsHandoffProps) -> impl IntoElement {
+        let workspace = props.workspace;
         let from = SettingsView::new();
+        from.folder_scope.set(workspace.is_some());
         from.scroll_y.set(92.0);
         from.draft_focus.set(Some(settings::FONT_SIZE));
         from.drafts[settings::FONT_SIZE].selection.set(Some((1, 2)));
-        for (id, text) in [
-            (settings::FONT_SIZE, "23"),
-            (settings::BLITZ_SHORTCUT, "Ctrl+Alt+F9"),
-        ] {
-            from.drafts[id].draft.set(Some(FieldDraft {
-                root: None,
-                text: text.into(),
-            }));
+        from.drafts[settings::FONT_SIZE].draft.set(Some(FieldDraft {
+            root: workspace.clone(),
+            text: "23".into(),
+        }));
+        if workspace.is_none() {
+            from.drafts[settings::BLITZ_SHORTCUT]
+                .draft
+                .set(Some(FieldDraft {
+                    root: None,
+                    text: "Ctrl+Alt+F9".into(),
+                }));
         }
-        let before = from.handoff().unwrap();
+        let (before, scope) = from.handoff(workspace.as_deref()).unwrap();
+        assert_eq!(scope, workspace);
         let wire = serde_json::to_vec(&before).unwrap();
         let received: Handoff = serde_json::from_slice(&wire).unwrap();
         let to = Rc::new(SettingsView::new());
         to.set_transfer_pending(true);
-        assert!(to.receive_handoff(&received));
-        assert!(to.handoff().is_ok_and(|state| state == before));
+        if workspace.is_some() {
+            assert!(!to.receive_handoff(&received, None));
+        }
+        assert!(to.receive_handoff(&received, workspace.as_deref()));
+        assert!(
+            to.handoff(workspace.as_deref())
+                .is_ok_and(|state| state == (before.clone(), workspace.clone()))
+        );
         assert!(!to.handoff_mounted());
 
         let mut invalid = received;
+        let unsupported = if workspace.is_some() {
+            settings::BLITZ_SHORTCUT
+        } else {
+            settings::DEFAULT_ENCODING
+        };
         invalid
             .drafts
-            .insert(settings::DEFAULT_ENCODING.into(), "UTF-8".into());
-        assert!(!to.receive_handoff(&invalid));
-        assert!(to.handoff().is_ok_and(|state| state == before));
+            .insert(unsupported.into(), "invalid scope".into());
+        assert!(!to.receive_handoff(&invalid, workspace.as_deref()));
+        assert!(
+            to.handoff(workspace.as_deref())
+                .is_ok_and(|state| state == (before, workspace.clone()))
+        );
         from.drafts[settings::FONT_SIZE].draft.set(Some(FieldDraft {
-            root: Some(PathBuf::from(r"C:\texzi-test\workspace")),
+            root: Some(PathBuf::from(r"C:\texzi-test\different-workspace")),
             text: "24".into(),
         }));
-        assert!(from.handoff().is_err());
+        assert!(from.handoff(workspace.as_deref()).is_err());
         assert_eq!(
             from.drafts[settings::FONT_SIZE].draft.get().unwrap().text,
             "24"
         );
 
         let preferences = Rc::new(settings::Settings::new());
+        if let Some(scope) = workspace.as_deref() {
+            assert!(preferences.apply(settings::FONT_SIZE, Some(scope), Some(20.into())));
+        }
         TRANSFERRED_SETTINGS.set(Some((preferences.clone(), to.clone())));
-        content(preferences, to, signal(None), signal(false), None)
+        content(preferences, to, signal(workspace), signal(false), None)
     }
 
-    #[test]
-    fn a_settings_handoff_mounts_its_drafts_scroll_and_caret_without_applying_them() {
+    fn check_settings_handoff_mount(workspace: Option<PathBuf>) {
         use crate::app_shell::reading_column_tests::{inspect, settle_layout};
         use nsh_core::{
             ApproxTextEngine, Command, Core, MountItem,
@@ -1714,7 +1766,12 @@ mod tests {
             os: nsh_core::platform::Os::Windows,
             ..Default::default()
         });
-        core.mount_root(&Root::new::<SettingsHandoffFixture>(|| ()));
+        let fixture_scope = workspace.clone();
+        core.mount_root(&Root::new::<SettingsHandoffFixture>(move || {
+            SettingsHandoffProps {
+                workspace: fixture_scope.clone(),
+            }
+        }));
         let mut items = Vec::new();
         settle_layout(&mut core, |item| items.push(item));
         let (preferences, view) = TRANSFERRED_SETTINGS.with(|value| value.take().unwrap());
@@ -1743,15 +1800,24 @@ mod tests {
         );
 
         let state = view.clone();
+        let scope = workspace.clone();
+        let prefs = preferences.clone();
         inspect(&mut core, move || {
-            state.commit_font_size(&preferences, signal(None));
+            state.commit_font_size(&prefs, signal(scope.clone()));
             assert_eq!(
-                preferences.effective(settings::FONT_SIZE, None).0,
+                prefs.effective(settings::FONT_SIZE, None).0,
                 Value::from(16)
             );
             assert_eq!(
-                state.drafts[settings::FONT_SIZE].draft.get().unwrap().text,
-                "23"
+                prefs.effective(settings::FONT_SIZE, scope.as_deref()).0,
+                Value::from(if scope.is_some() { 20 } else { 16 })
+            );
+            assert_eq!(
+                state.drafts[settings::FONT_SIZE].draft.get().unwrap(),
+                FieldDraft {
+                    root: scope,
+                    text: "23".into()
+                }
             );
             state.set_transfer_pending(false);
             state.focus_after_handoff();
@@ -1762,6 +1828,37 @@ mod tests {
         assert!(items.iter().any(|item| matches!(item, MountItem::Command {
             id, command: Command::SetSelection { start: 1, end: 2 }
         } if *id == field)));
+        if let Some(scope) = workspace {
+            inspect(&mut core, move || {
+                // Losing the workspace never turns its draft into a user write.
+                view.commit_font_size(&preferences, signal(None));
+                assert_eq!(
+                    preferences.effective(settings::FONT_SIZE, None).0,
+                    Value::from(16)
+                );
+                assert!(view.drafts[settings::FONT_SIZE].draft.get().is_some());
+                view.commit_font_size(&preferences, signal(Some(scope.clone())));
+                assert_eq!(
+                    preferences.effective(settings::FONT_SIZE, Some(&scope)).0,
+                    Value::from(23)
+                );
+                assert_eq!(
+                    preferences.effective(settings::FONT_SIZE, None).0,
+                    Value::from(16)
+                );
+                assert!(view.drafts[settings::FONT_SIZE].draft.get().is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn a_settings_handoff_mounts_its_drafts_scroll_and_caret_without_applying_them() {
+        check_settings_handoff_mount(None);
+    }
+
+    #[test]
+    fn a_workspace_settings_handoff_restores_the_draft_and_commits_only_to_its_folder() {
+        check_settings_handoff_mount(Some(PathBuf::from(r"C:\texzi-test\workspace-draft")));
     }
 
     #[derive(Clone, PartialEq, Props)]
