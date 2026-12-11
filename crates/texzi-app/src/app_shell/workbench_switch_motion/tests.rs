@@ -22,6 +22,7 @@ const CONTENT: &str = "texzi.document.settle";
 #[component]
 fn SwitchWorkbench() -> impl IntoElement {
     let shell = Shell::new();
+    let startup = shell.primary().expect("the starter tab").id;
     let layout = if BOOKSHELF.get() {
         "bookshelf"
     } else {
@@ -42,6 +43,7 @@ fn SwitchWorkbench() -> impl IntoElement {
         Some(SECOND.into()),
         Some(false),
     );
+    shell.remove_tab(startup, CloseHistory::Forget);
     shell.activate_primary(first.id);
     SHELL.set(Some(shell.clone()));
     render_shell(shell)

@@ -1477,6 +1477,7 @@ mod tests {
         fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
             for _ in 0..12 {
                 core.run_component_tasks();
+                core.run_frame(std::time::Instant::now());
                 if let Some(batch) = core.commit() {
                     for item in batch.items {
                         match item {
@@ -1531,8 +1532,12 @@ mod tests {
                             listener,
                             frame,
                         } => core.component_layout(host, id, &listener, frame),
-                        JsEvent::Event(id, EventKind::Layout, payload) => {
-                            core.component_event(id, EventKind::Layout, &payload);
+                        JsEvent::Event(
+                            id,
+                            kind @ (EventKind::Layout | EventKind::TextLayout),
+                            payload,
+                        ) => {
+                            core.component_event(id, kind, &payload);
                         }
                         _ => {}
                     }
@@ -1697,6 +1702,13 @@ mod tests {
         let (new_top, new_outline_head) = VIEWPORTS.take().unwrap();
         assert!(new_top > old_top + 60, "代码实际滚动 {old_top}→{new_top}");
         assert_eq!(outline_head, new_outline_head);
+        assert_eq!(
+            mounted.count(SURFACE),
+            1,
+            "the code pane closed the outline drawer"
+        );
+        mounted.press(&mut core, "文档大纲");
+        assert_eq!(mounted.count(SURFACE), 2);
         mounted.wait_for_label(&mut core, "H2 第二段");
         mounted.press(&mut core, "H2 第二段");
         mounted.press(&mut core, "测试读取两组位置");
@@ -1846,7 +1858,7 @@ mod tests {
         });
         core.mount_root(&Root::new::<OutlineLayoutFixture>(|| ()));
         let mut mounted = Mounted::default();
-        mounted.wait_for_label(&mut core, "H1 Chapter 36");
+        mounted.wait_for_label(&mut core, "H1 第一章");
         let group = core.measure(mounted.anchor(GROUP)).unwrap();
         let outline = core.measure(mounted.anchor(SURFACE)).unwrap();
         assert!((group.frame.size.height.0 - outline.frame.size.height.0 - 28.0).abs() <= 1.0);
@@ -1854,17 +1866,28 @@ mod tests {
         let viewport = core.measure(scroller).unwrap();
         let content = mounted.scrolls[&scroller];
         assert!(content.height.0 > viewport.frame.size.height.0 + 100.0);
+        let offset = content.height - viewport.frame.size.height;
+        // The platform only mounts rows near the outline's viewport.
+        core.set_scroll_offset(scroller, point(px(0.0), offset), 0);
+        mounted.wait_for_label(&mut core, "H1 Chapter 36");
         let last = mounted
             .labels
             .iter()
             .find_map(|(&id, label)| (label == "H1 Chapter 36").then_some(id))
             .unwrap();
-        let offset = content.height - viewport.frame.size.height;
-        let y = core.measure(last).unwrap().page.y;
-        core.set_scroll_offset(scroller, point(px(0.0), offset), 0);
+        let tail = core.measure(last).unwrap();
+        assert!(tail.page.y >= viewport.page.y);
+        assert!(
+            tail.page.y.0 + tail.frame.size.height.0
+                <= viewport.page.y.0 + viewport.frame.size.height.0 + 1.0
+        );
+        let nudge = px(56.0);
+        core.set_scroll_offset(scroller, point(px(0.0), offset - nudge), 0);
         mounted.settle(&mut core);
-        assert!((y.0 - core.measure(last).unwrap().page.y.0 - offset.0).abs() <= 1.0);
+        assert!((core.measure(last).unwrap().page.y.0 - tail.page.y.0 - nudge.0).abs() <= 1.0);
 
+        core.set_scroll_offset(scroller, point(px(0.0), px(0.0)), 0);
+        mounted.settle(&mut core);
         mounted.press(&mut core, "测试只滚动正文");
         assert!(mounted.selected.iter().any(|id| {
             mounted
