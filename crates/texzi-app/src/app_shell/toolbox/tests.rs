@@ -15,6 +15,11 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(target_os = "windows")]
+mod header_dwrite;
+mod hover;
+mod real_drag;
+
 const LEFT: &str = concat!(
     "First paragraph.\r\n\r\n",
     "| A | B | C |\r\n| :--- | ---: | --- |\r\n",
@@ -27,6 +32,7 @@ const RIGHT: &str = "Only the right pane's paragraph.\n";
 thread_local! {
     static PANES: RefCell<Option<(Rc<Shell>, Rc<Document>, Rc<Document>)>> =
         const { RefCell::new(None) };
+    static TOOLBOX_WIDTH: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
 }
 
 #[component]
@@ -45,11 +51,18 @@ fn ToolWorkbench() -> impl IntoElement {
     let right = shell.mount_split(&right, false).unwrap();
     right.gate.to_rich();
     shell.toolbox_open.set(true);
+    let width = signal(226.0);
+    TOOLBOX_WIDTH.set(Some(width));
     PANES.with(|panes| panes.replace(Some((shell.clone(), left, right))));
     view()
         .size_full()
         .flex_row()
-        .child(view().w(px(226.0)).child(panel(shell.clone())))
+        .child(
+            view()
+                .w(move || px(width.get()))
+                .flex_shrink_0()
+                .child(panel(shell.clone())),
+        )
         .child(
             view()
                 .min_w(px(0.0))
@@ -69,6 +82,8 @@ struct ButtonState {
 struct Labels {
     names: BTreeMap<NodeId, String>,
     buttons: BTreeMap<NodeId, ButtonState>,
+    visible_text: BTreeMap<NodeId, String>,
+    parents: BTreeMap<NodeId, NodeId>,
 }
 
 impl Labels {
@@ -89,12 +104,25 @@ impl Labels {
     fn button_state(&self, id: NodeId) -> &ButtonState {
         self.buttons.get(&id).expect("mounted button ViewProps")
     }
+
+    fn renders(&self, value: &str) -> bool {
+        self.visible_text.values().any(|text| text == value)
+    }
 }
 
 fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut Labels) {
+    settle_events(core, labels, Instant::now, |_, _| {});
+}
+
+fn settle_events(
+    core: &mut Core<ApproxTextEngine>,
+    labels: &mut Labels,
+    at: impl Fn() -> Instant,
+    mut observe: impl FnMut(NodeId, EventKind),
+) {
     for _ in 0..12 {
         core.run_component_tasks();
-        core.run_frame(Instant::now());
+        core.run_frame(at());
         if let Some(batch) = core.commit() {
             for item in batch.items {
                 match item {
@@ -129,6 +157,17 @@ fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut Labels) {
                     MountItem::Delete { id } => {
                         labels.names.remove(&id);
                         labels.buttons.remove(&id);
+                        labels.visible_text.remove(&id);
+                        labels.parents.remove(&id);
+                    }
+                    MountItem::Insert { parent, child, .. } => {
+                        labels.parents.insert(child, parent);
+                    }
+                    MountItem::Remove { id } => {
+                        labels.parents.remove(&id);
+                    }
+                    MountItem::Text { id, text, .. } => {
+                        labels.visible_text.insert(id, text.text.clone());
                     }
                     _ => {}
                 }
@@ -138,7 +177,17 @@ fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut Labels) {
         core.take_events(&mut events);
         for event in events {
             match event {
-                JsEvent::Event(id, kind @ (EventKind::Layout | EventKind::TextLayout), payload) => {
+                JsEvent::Event(
+                    id,
+                    kind @ (EventKind::Layout
+                    | EventKind::TextLayout
+                    | EventKind::MouseEnter
+                    | EventKind::MouseLeave
+                    | EventKind::Show
+                    | EventKind::Dismiss),
+                    payload,
+                ) => {
+                    observe(id, kind);
                     core.component_event(id, kind, &payload);
                 }
                 JsEvent::LayoutListener {
@@ -153,6 +202,178 @@ fn settle(core: &mut Core<ApproxTextEngine>, labels: &mut Labels) {
             }
         }
     }
+}
+
+thread_local! {
+    static ACCELERATOR_TIER: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+}
+
+#[component]
+fn ToolboxAcceleratorFixture() -> impl IntoElement {
+    let width = signal(226.0);
+    let tier = signal(ToolboxTier::Full);
+    let measured = Cell::new(None::<ToolboxTier>);
+    ACCELERATOR_TIER.set(Some(width));
+    let registry = crate::native_menu::commands();
+    let cut = registry
+        .iter()
+        .find(|command| command.id == "texzi.edit.cut")
+        .and_then(displayed_key)
+        .unwrap();
+    let with_key = element_ref();
+    let no_key = element_ref();
+    view()
+        .w(move || px(width.get()))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            let mode = ToolboxTier::measure(bounds.size.width.0, measured.get());
+            measured.set(Some(mode));
+            tier.set(mode);
+        })
+        .child(
+            toolbox_grid(tier, true)
+                .child(
+                    toolbox_button("剪切", "cut", Some(cut), tier, computed(|| None))
+                        .element_ref(&with_key)
+                        .on_layout(toolbox_accelerator(with_key, Some(Arc::from(cut)))),
+                )
+                .child(
+                    toolbox_button("删除当前行", "row-delete", None, tier, computed(|| None))
+                        .element_ref(&no_key)
+                        .on_layout(toolbox_accelerator(no_key, None)),
+                ),
+        )
+}
+
+#[test]
+fn mounted_toolbox_keeps_pending_accelerators_across_all_three_tiers() {
+    let size = Size::new(px(640.0), px(480.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<ToolboxAcceleratorFixture>(|| ()));
+    let mut labels = Labels::default();
+    settle(&mut core, &mut labels);
+    let pending = core.take_main_thread_tasks();
+    assert_eq!(pending.len(), 2);
+    let keyed = labels.one("剪切");
+    let unkeyed = labels.one("删除当前行");
+    assert!(labels.renders("Ctrl+X"));
+    assert_eq!(labels.button_state(keyed).hint.as_deref(), Some("Ctrl+X"));
+    assert_eq!(labels.button_state(unkeyed).hint, None);
+
+    let width = ACCELERATOR_TIER.take().unwrap();
+    for (w, keycap, caption) in [
+        (196.0, false, true),
+        (112.0, false, false),
+        (226.0, true, true),
+    ] {
+        run(&mut core, move || width.set(w));
+        settle(&mut core, &mut labels);
+        assert!(core.take_main_thread_tasks().is_empty(), "{w} DIP");
+        assert_eq!(labels.one("剪切"), keyed);
+        assert_eq!(labels.one("删除当前行"), unkeyed);
+        assert_eq!(labels.renders("Ctrl+X"), keycap, "{w} DIP");
+        assert_eq!(labels.renders("剪切"), caption, "{w} DIP");
+        assert_eq!(labels.button_state(keyed).hint.as_deref(), Some("Ctrl+X"));
+        assert_eq!(labels.button_state(unkeyed).hint, None);
+    }
+
+    // An unrun engine task reports Dropped. Keep both requests alive for
+    // the width changes above, then exercise the retry on the next layout.
+    drop(pending);
+    core.run_component_tasks();
+    run(&mut core, move || width.set(196.0));
+    settle(&mut core, &mut labels);
+    assert_eq!(core.take_main_thread_tasks().len(), 2);
+}
+
+#[test]
+fn mounted_toolbox_follows_the_sidebar_width_and_preserves_command_identity() {
+    let size = Size::new(px(1280.0), px(720.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<ToolWorkbench>(|| ()));
+    let mut labels = Labels::default();
+    settle(&mut core, &mut labels);
+    let width = TOOLBOX_WIDTH.take().unwrap();
+    let cut = labels.one("剪切");
+    let copy = labels.one("复制");
+    let cut_key = crate::native_menu::commands()
+        .iter()
+        .find(|command| command.id == "texzi.edit.cut")
+        .and_then(displayed_key)
+        .unwrap()
+        .to_owned();
+
+    for (sidebar, shortcut, name) in [
+        (226.0, true, true),
+        (219.0, false, true),
+        (223.0, false, true),
+        (224.0, true, true),
+        (163.0, false, false),
+        (167.0, false, false),
+        (168.0, false, true),
+    ] {
+        run(&mut core, move || width.set(sidebar));
+        settle(&mut core, &mut labels);
+        assert_eq!(labels.renders(&cut_key), shortcut, "{sidebar} DIP");
+        assert_eq!(labels.renders("剪切"), name, "{sidebar} DIP");
+        assert_eq!(labels.one("剪切"), cut, "{sidebar} DIP");
+        assert_eq!(labels.one("复制"), copy, "{sidebar} DIP");
+        assert!(
+            labels
+                .button_state(cut)
+                .hint
+                .as_deref()
+                .is_some_and(|hint| hint.contains(&cut_key))
+        );
+        if !name {
+            let a = core.measure(cut).unwrap();
+            let b = core.measure(copy).unwrap();
+            assert_eq!(a.frame.size, Size::new(px(32.0), px(32.0)));
+            assert_eq!(b.frame.size, a.frame.size);
+            assert_eq!(a.page.y, b.page.y);
+            assert_eq!(b.page.x - a.page.x, px(38.0));
+            assert!(labels.renders("剪贴"));
+        }
+    }
+    let (_, left, _) = PANES.with(|panes| panes.take().unwrap());
+    run(&mut core, move || width.set(164.0));
+    set_cell(&mut core, &left, 1, 1, 1);
+    settle(&mut core, &mut labels);
+    let before = core.measure(labels.one("前插一行")).unwrap();
+    let after = core.measure(labels.one("后插一行")).unwrap();
+    let delete = core.measure(labels.one("删除当前行")).unwrap();
+    assert_eq!(before.page.y, after.page.y);
+    assert!(delete.page.y > before.page.y);
+    assert_eq!(
+        delete.frame.size.width,
+        before.frame.size.width + after.frame.size.width + px(6.0)
+    );
+    let caption_width = |labels: &Labels, core: &Core<ApproxTextEngine>| {
+        let (id, _) = labels
+            .visible_text
+            .iter()
+            .find(|(_, text)| text.as_str() == "前插一行")
+            .unwrap();
+        core.measure(*id).unwrap().frame.size.width
+    };
+    let medium_caption = caption_width(&labels, &core);
+    run(&mut core, move || width.set(226.0));
+    settle(&mut core, &mut labels);
+    assert_eq!(medium_caption, caption_width(&labels, &core));
 }
 
 fn run(core: &mut Core<ApproxTextEngine>, action: impl FnOnce() + 'static) {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::origami_icons::state_glyph;
 use find_panel::Toggle;
 
 #[cfg(test)]
@@ -23,6 +24,7 @@ fn option(
     };
     let disabled = s.clone();
     let tint = selected.clone();
+    let icon_selected = selected.clone();
     let run = s.clone();
     let explain = s.clone();
     center_action(nsh_base::button())
@@ -75,7 +77,11 @@ fn option(
             let (on, available, _) = find_panel::sidebar_scope(&disabled);
             !on && !available
         })
-        .child(text(label).text_size(px(10.5)))
+        .child(if which == Toggle::Selection {
+            text(label).text_size(px(10.5)).into_element()
+        } else {
+            state_glyph(label, 15.0, icon_selected).into_element()
+        })
         .on_press(move |_: &()| find_panel::sidebar_toggle(&run, which))
 }
 
@@ -368,6 +374,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
             let preedit = input_shell.clone();
             let submit = input_shell.clone();
             let in_folder = folder.get();
+            let auto_focus = !input_shell.zen_window.restoring_folder_search();
             input()
                 .element_ref(&search_input)
                 .h(px(28.0))
@@ -397,7 +404,7 @@ fn query_field(s: &Rc<Shell>, available: Memo<bool>, invalid: Memo<bool>) -> imp
                 .on_composition_change(move |event: &Composition| {
                     find_panel::sidebar_composition(&preedit, event.composing)
                 })
-                .auto_focus(true)
+                .auto_focus(auto_focus)
                 .on_submit(move |_: &str| {
                     if available.get() && !composing.get() {
                         submit.search_folder();
@@ -451,9 +458,9 @@ fn operations(s: &Rc<Shell>, busy: Memo<bool>, available: Memo<bool>) -> impl In
                 .min_w(px(0.0))
                 .max_w(relative(1.0))
                 .gap(px(4.0))
-                .child(option(s, Toggle::Case, "Aa", "区分大小写"))
-                .child(option(s, Toggle::Word, "ab", "整词"))
-                .child(option(s, Toggle::Regex, ".*", "正则表达式"))
+                .child(option(s, Toggle::Case, "match-case", "区分大小写"))
+                .child(option(s, Toggle::Word, "whole-word", "整词"))
+                .child(option(s, Toggle::Regex, "regex", "正则表达式"))
                 .child(when(
                     move || !folder.get(),
                     move || {

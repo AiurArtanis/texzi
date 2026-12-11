@@ -14,6 +14,7 @@ use std::sync::Arc;
 mod caret;
 mod inline;
 mod list;
+pub(crate) use list::list_indentation;
 #[cfg(all(test, windows))]
 mod outline_fold_tests;
 mod select_all;

@@ -345,6 +345,8 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
             .is_some_and(|pos| cells.contains_cell(pos))
     };
     let overlay_rv = rv.clone();
+    let hover_rv = rv.clone();
+    let table_id = first.parent;
     let cell_id = item.get_untracked().id;
     let hover = rv.hovered_table_cell;
     wrapper
@@ -384,20 +386,35 @@ pub(crate) fn cell(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
             move || markdown.get(),
             |style| {
                 style.text_center().bg(move || {
-                    let name = if header {
-                        "surface-recessed"
-                    } else if markdown_body_stripe(at.get().2, has_header.get()) {
-                        "paper-subtle"
+                    let paper = tokens()
+                        .color("paper")
+                        .unwrap_or_else(|| theme().background);
+                    let recessed = tokens()
+                        .color("surface-recessed")
+                        .unwrap_or_else(|| theme().muted);
+                    if header {
+                        return recessed;
+                    }
+                    let row = at.get().2;
+                    if hover.get().is_some()
+                        && hover_rv.active_grips().is_some_and(|grip| {
+                            grip.table == table_id && i16::try_from(grip.row + 1).ok() == Some(row)
+                        })
+                        && let Some(fill) = tokens().color("pill-hover")
+                    {
+                        return AdaptiveColor::new(
+                            paper.light.blend(fill.light),
+                            paper.dark.blend(fill.dark),
+                        );
+                    }
+                    if markdown_body_stripe(row, has_header.get()) {
+                        AdaptiveColor::new(
+                            paper.light.blend(recessed.light.alpha(0.62)),
+                            paper.dark.blend(recessed.dark.alpha(0.62)),
+                        )
                     } else {
-                        "paper"
-                    };
-                    tokens().color(name).unwrap_or_else(|| {
-                        if header {
-                            theme().muted
-                        } else {
-                            theme().background
-                        }
-                    })
+                        paper
+                    }
                 })
             },
         )

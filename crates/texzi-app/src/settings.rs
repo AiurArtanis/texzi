@@ -27,6 +27,7 @@ pub const DEFAULT_EOL: &str = "files.defaultEol";
 pub const MARKDOWN_VIEW: &str = "markdown.defaultView";
 pub const MARKDOWN_AUTO_CJK_SPACING: &str = "markdown.autoCjkSpacing";
 pub const MARKDOWN_COMMAND_TRIGGER: &str = "markdown.commandTrigger";
+pub(crate) const DOT_OR_BACKTICK: &str = "dot-or-backtick";
 pub const MARKDOWN_CONTENT_WIDTH: &str = "markdown.contentWidth";
 pub const WORKBENCH_LAYOUT: &str = "workbench.layout";
 pub const SPLIT_DIRECTION: &str = "workbench.splitDirection";
@@ -34,6 +35,8 @@ pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
 pub const MINIMAP: &str = "editor.minimap";
 pub const RESTORE: &str = "session.restoreOnStartup";
+pub const BLITZ_SHORTCUT: &str = "blitz.globalShortcut";
+pub const UPDATE_CHECK_ON_STARTUP: &str = "updates.checkOnStartup";
 pub const HUGE_FILE_THRESHOLD: &str = "performance.hugeFileThresholdMiB";
 pub const PAGED_PREVIEW_LINES: &str = "performance.pagedPreviewLines";
 
@@ -59,11 +62,45 @@ pub const ENABLED: &[&str] = &[
     AUTO_SAVE,
     MINIMAP,
     RESTORE,
+    BLITZ_SHORTCUT,
+    UPDATE_CHECK_ON_STARTUP,
     HUGE_FILE_THRESHOLD,
     PAGED_PREVIEW_LINES,
 ];
 
 pub fn definition(id: &str) -> &'static Value {
+    static DESKTOP_FEATURES: OnceLock<Value> = OnceLock::new();
+    if matches!(id, BLITZ_SHORTCUT | UPDATE_CHECK_ON_STARTUP) {
+        let definitions = DESKTOP_FEATURES.get_or_init(|| {
+            json!({
+                BLITZ_SHORTCUT: {
+                    "id": BLITZ_SHORTCUT,
+                    "category": "快捷键",
+                    "name": "闪写全局快捷键",
+                    "description": "使用 Win、Ctrl、Alt 或 Shift 加一个键呼出闪写，例如 Win+B。",
+                    "type": "string",
+                    "default": "Win+B",
+                    "apply": "立即生效",
+                    "scope": ["user"]
+                },
+                UPDATE_CHECK_ON_STARTUP: {
+                    "id": UPDATE_CHECK_ON_STARTUP,
+                    "category": "关于与更新",
+                    "name": "启动时检查更新",
+                    "description": "发现新版本时提醒，下载由你发起。",
+                    "type": "boolean",
+                    "options": [
+                        {"label": "on", "value": true},
+                        {"label": "off", "value": false}
+                    ],
+                    "default": true,
+                    "apply": "下次启动",
+                    "scope": ["user"]
+                },
+            })
+        });
+        return &definitions[id];
+    }
     if id == PALETTE {
         static PALETTE_DEFINITION: OnceLock<Value> = OnceLock::new();
         return PALETTE_DEFINITION.get_or_init(|| {
@@ -109,6 +146,14 @@ pub fn folder_supported(id: &str) -> bool {
 }
 
 fn validate(id: &str, value: &Value) -> bool {
+    if id == BLITZ_SHORTCUT {
+        return value.as_str().is_some_and(|shortcut| {
+            let shortcut = shortcut.trim();
+            shortcut.contains('+')
+                && nsh_core::keymap::Keystroke::parse(shortcut, nsh_core::platform::Os::Windows)
+                    .is_ok()
+        });
+    }
     let spec = definition(id);
     match spec["type"].as_str() {
         Some("integer") => value.as_i64().is_some_and(|n| {
@@ -217,7 +262,14 @@ fn stored_value(id: &str, value: &Value) -> Option<Value> {
     {
         return Some(json!(if enabled { "right" } else { "off" }));
     }
+    if id == MARKDOWN_COMMAND_TRIGGER && legacy_command_trigger(value) {
+        return Some(json!(DOT_OR_BACKTICK));
+    }
     (!value.is_null() && validate(id, value)).then(|| value.clone())
+}
+
+fn legacy_command_trigger(value: &Value) -> bool {
+    matches!(value.as_str(), Some("middle-dot" | "backtick"))
 }
 
 fn change(data: &mut Value, id: &str, root: Option<&Path>, value: Option<Value>) -> io::Result<()> {
@@ -251,6 +303,14 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
         .open(directory.join("settings.lock"))?;
     lock.lock()?;
     let mut data = read(path)?;
+    if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER]) {
+        change(
+            &mut data,
+            MARKDOWN_COMMAND_TRIGGER,
+            None,
+            Some(json!(DOT_OR_BACKTICK)),
+        )?;
+    }
     edit(&mut data)?;
     let temporary = directory.join(format!(
         "settings-{}-{}.tmp",
@@ -278,6 +338,31 @@ fn write(path: &Path, edit: impl FnOnce(&mut Value) -> io::Result<()>) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_quiet_layout_falls_back_without_changing_existing_settings() {
+        let legacy = json!({
+            "version": 1,
+            "user": {(WORKBENCH_LAYOUT): "quiet", (SPLIT_DIRECTION): "down"},
+            "folders": {}
+        });
+        assert_eq!(
+            effective(&legacy, WORKBENCH_LAYOUT, None),
+            (json!("modern"), "默认")
+        );
+        assert_eq!(
+            effective(&legacy, SPLIT_DIRECTION, None),
+            (json!("down"), "用户")
+        );
+        assert_eq!(legacy["user"][WORKBENCH_LAYOUT], "quiet");
+        for mode in ["modern", "bookshelf"] {
+            let known = json!({"user": {(WORKBENCH_LAYOUT): mode}});
+            assert_eq!(
+                effective(&known, WORKBENCH_LAYOUT, None),
+                (json!(mode), "用户")
+            );
+        }
+    }
 
     #[test]
     fn editor_accessory_keeps_explicit_sides_and_upgrades_legacy_minimap_settings() {
@@ -452,16 +537,15 @@ mod tests {
         assert!(!prefs.apply(
             MARKDOWN_COMMAND_TRIGGER,
             Some(folder),
-            Some(json!("middle-dot"))
+            Some(json!(DOT_OR_BACKTICK))
         ));
-        assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("backtick"))));
-        assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("middle-dot"))));
+        assert!(prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!(DOT_OR_BACKTICK))));
         assert!(!prefs.apply(MARKDOWN_COMMAND_TRIGGER, None, Some(json!("other"))));
         assert!(prefs.apply(MARKDOWN_CONTENT_WIDTH, Some(folder), Some(json!(640))));
         let reopened = Settings::with_path(Some(path.clone()));
         assert_eq!(
             reopened.effective(MARKDOWN_COMMAND_TRIGGER, None),
-            (json!("middle-dot"), "用户")
+            (json!(DOT_OR_BACKTICK), "用户")
         );
         assert_eq!(
             reopened.effective(MARKDOWN_CONTENT_WIDTH, Some(folder)),
@@ -473,6 +557,51 @@ mod tests {
         );
         fs::remove_file(path).unwrap();
         fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn command_trigger_upgrades_both_legacy_values_without_losing_other_settings() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-trigger-upgrade-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let lock = directory.join("settings.lock");
+        let id = MARKDOWN_COMMAND_TRIGGER;
+        let expected = json!({
+            "version": 1,
+            "user": {(id): DOT_OR_BACKTICK, "future.setting": true},
+            "folders": {"test-folder": {(MARKDOWN_CONTENT_WIDTH): 640}}
+        });
+        for legacy in ["middle-dot", "backtick"] {
+            let mut data = expected.clone();
+            data["user"][id] = json!(legacy);
+            fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+            fs::create_dir(&lock).unwrap();
+            let prefs = Settings::with_path(Some(path.clone()));
+            assert_eq!(prefs.effective(id, None), (json!(DOT_OR_BACKTICK), "用户"));
+            assert_eq!(read(&path).unwrap(), data);
+            fs::remove_dir(&lock).unwrap();
+
+            prefs.refresh();
+            assert_eq!(read(&path).unwrap(), expected);
+            let reopened = Settings::with_path(Some(path.clone()));
+            assert_eq!(
+                reopened.effective(id, None),
+                (json!(DOT_OR_BACKTICK), "用户")
+            );
+            assert!(reopened.apply(id, None, Some(json!("slash"))));
+            assert_eq!(read(&path).unwrap()["user"][id], json!("slash"));
+
+            fs::remove_file(&lock).unwrap();
+        }
+        let options = definition(id)["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2);
+        assert_eq!(options[0]["value"], "slash");
+        assert_eq!(options[1]["value"], DOT_OR_BACKTICK);
+        fs::remove_file(path).unwrap();
         fs::remove_dir(directory).unwrap();
     }
 
@@ -586,6 +715,35 @@ pub struct Settings {
     pub error: Signal<Option<String>>,
 }
 
+#[derive(Default, serde::Deserialize, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct UpdatePreferences {
+    pub last_check: Option<u64>,
+    pub skipped_version: Option<String>,
+    pub reminder: Option<UpdateReminder>,
+    pub awaiting_result: Option<UpdateAttempt>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct UpdateReminder {
+    pub version: String,
+    pub after: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct UpdateAttempt {
+    pub staging_directory: String,
+    pub version: [u16; 4],
+    pub started: u64,
+    pub family: String,
+    pub window: String,
+    pub worker_pid: u32,
+    pub worker_created: u64,
+    pub helper: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_written: Option<bool>,
+}
+
 #[derive(Clone, PartialEq)]
 pub struct PendingWrite {
     id: String,
@@ -635,10 +793,20 @@ impl Settings {
         settings
     }
 
+    #[cfg(test)]
+    pub(crate) fn update_fixture(path: PathBuf) -> Self {
+        Self::with_path(Some(path))
+    }
+
     pub fn refresh(&self) {
         if let Some(path) = &self.path {
             match read(path) {
-                Ok(data) => {
+                Ok(mut data) => {
+                    if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER])
+                        && let Ok(migrated) = write(path, |_| Ok(()))
+                    {
+                        data = migrated;
+                    }
                     if self.data.get_untracked() != data {
                         self.data.set(data);
                     }
@@ -678,6 +846,24 @@ impl Settings {
 
     pub fn effective(&self, id: &str, root: Option<&Path>) -> (Value, &'static str) {
         self.data.with(|data| effective(data, id, root))
+    }
+
+    pub(crate) fn update_preferences(&self) -> UpdatePreferences {
+        self.data.with(read_update_preferences)
+    }
+
+    pub(crate) fn write_update_preferences(
+        &self,
+        edit: impl FnOnce(&mut UpdatePreferences),
+    ) -> io::Result<()> {
+        let data = self.write_settings(|data| {
+            let mut preferences = read_update_preferences(data);
+            edit(&mut preferences);
+            data["updateState"] = serde_json::to_value(preferences)?;
+            Ok(())
+        })?;
+        self.data.set(data);
+        Ok(())
     }
 
     pub(super) fn palette(&self) -> PaletteId {
@@ -787,4 +973,8 @@ impl Settings {
             )),
         }
     }
+}
+
+fn read_update_preferences(data: &Value) -> UpdatePreferences {
+    serde_json::from_value(data["updateState"].clone()).unwrap_or_default()
 }

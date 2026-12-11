@@ -1,0 +1,269 @@
+[
+  {
+    "id": "list-hard-break-selected-forward",
+    "source": "- ab‹XY›cd\n- next\n\nTail __keep__\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "- ab\\\n  cd\n- next\n\nTail __keep__\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-hard-break-selected-reverse",
+    "source": "- ab‹XY›cd\n- next\n\nTail __keep__\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          7,
+          5
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "- ab\\\n  cd\n- next\n\nTail __keep__\n",
+    "requiresEdit": true,
+    "reverseSelection": true
+  },
+  {
+    "id": "list-hard-break-selected-before-quote",
+    "source": "- ab‹XY›> ordinary\n- next\n\nTail __keep__\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "- ab\\\n  \\> ordinary\n- next\n\nTail __keep__\n",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-hard-break-selected-before-atx",
+    "source": "- ab‹XY›# heading\n- next\n\nTail __keep__\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          7,
+          5
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "- ab\\\n  \\# heading\n- next\n\nTail __keep__\n",
+    "requiresEdit": true,
+    "reverseSelection": true
+  },
+  {
+    "id": "list-hard-break-selected-bom-mixed",
+    "source": "09) α‹你𠮷›bc\n10) 副项\n\nTail &amp; __keep__",
+    "originalDisk": "﻿09) α你𠮷bc\r\n10) 副项\r\n\nTail &amp; __keep__",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          5,
+          5
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          4,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          5,
+          5
+        ],
+        "save": true
+      }
+    ],
+    "finalDisk": "﻿09) α\\\r\n    bc\r\n10) 副项\r\n\nTail &amp; __keep__",
+    "requiresEdit": true,
+    "stageDisks": {
+      "step-1-save": "﻿09) α\\\r\n    bc\r\n10) 副项\r\n\nTail &amp; __keep__",
+      "step-2-save": "﻿09) α你𠮷bc\r\n10) 副项\r\n\nTail &amp; __keep__",
+      "step-3-save": "﻿09) α\\\r\n    bc\r\n10) 副项\r\n\nTail &amp; __keep__",
+      "save-final": "﻿09) α\\\r\n    bc\r\n10) 副项\r\n\nTail &amp; __keep__",
+      "undo-0": "﻿09) α你𠮷bc\r\n10) 副项\r\n\nTail &amp; __keep__",
+      "redo-1": "﻿09) α\\\r\n    bc\r\n10) 副项\r\n\nTail &amp; __keep__"
+    }
+  },
+  {
+    "id": "list-hard-break-selected-after-hard-break",
+    "source": "- one\\\n  ab‹XY›cd\n- next",
+    "bom": true,
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          10,
+          10
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          9,
+          11
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          10,
+          10
+        ],
+        "save": true
+      }
+    ],
+    "final": "- one\\\n  ab\\\n  cd\n- next",
+    "requiresEdit": true
+  },
+  {
+    "id": "list-hard-break-selected-cross-item",
+    "source": "- ab‹XY\n- XY›cd\n\nTail __keep__\n",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "statusContains": "不能保真",
+        "preserveEditorState": true
+      }
+    ],
+    "final": "- abXY\n- XYcd\n\nTail __keep__\n"
+  },
+  {
+    "id": "list-hard-break-selected-across-existing",
+    "source": "- ab‹XY\\\n  XY›cd\n- next",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "statusContains": "不能保真",
+        "preserveEditorState": true
+      }
+    ],
+    "final": "- abXY\\\n  XYcd\n- next"
+  },
+  {
+    "id": "list-hard-break-selected-marked",
+    "source": "- __ab‹XY›cd__\n- next",
+    "steps": [
+      {
+        "key": "shift+enter",
+        "selection": [
+          6,
+          6
+        ],
+        "ownUndo": true,
+        "save": true
+      },
+      {
+        "undo": true,
+        "selection": [
+          5,
+          7
+        ],
+        "save": true
+      },
+      {
+        "undo": false,
+        "selection": [
+          6,
+          6
+        ],
+        "save": true
+      }
+    ],
+    "final": "- __ab__\\\n  __cd__\n- next",
+    "requiresEdit": true
+  }
+]

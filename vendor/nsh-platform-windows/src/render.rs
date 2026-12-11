@@ -2232,6 +2232,20 @@ pub(crate) fn snapshot(
 }
 
 #[cfg(test)]
+pub(crate) struct ReleaseTestGraphics;
+
+#[cfg(test)]
+impl Drop for ReleaseTestGraphics {
+    fn drop(&mut self) {
+        // Release COM objects before the harness thread reaches Windows TLS teardown.
+        crate::decor::probe::release_test_resources();
+        crate::image::release_test_bitmaps();
+        crate::text::release_test_resources();
+        gfx::lost();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use nsh_core::{BoxShadow, Edges, Effects, NodeId, TransformKind};
 
@@ -2239,16 +2253,6 @@ mod tests {
     use crate::geom::rect;
 
     mod capture;
-
-    struct ReleaseTestGraphics;
-
-    impl Drop for ReleaseTestGraphics {
-        fn drop(&mut self) {
-            // Release COM objects before the harness thread reaches Windows TLS teardown.
-            crate::decor::probe::release_test_resources();
-            gfx::lost();
-        }
-    }
 
     thread_local! {
         /// How many views the passes on this thread drew ([`draw_content`]).

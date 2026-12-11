@@ -103,6 +103,8 @@ pub(crate) const WM_NSH_PAINT: u32 = WM_APP + 11;
 pub(crate) const WM_NSH_KEYDOWN: u32 = WM_APP + 12;
 /// A captured `WM_SYSKEYDOWN`, as [`WM_NSH_KEYDOWN`].
 pub(crate) const WM_NSH_SYSKEYDOWN: u32 = WM_APP + 13;
+/// Recheck a secondary window after a topology change during SetWindowPos.
+pub(crate) const WM_NSH_WORK_AREA: u32 = WM_APP + 14;
 
 /// How often the ticker asks for the compositor again while nothing
 /// composes ([`Ticker`]): frames resume within this once it does.
@@ -1492,7 +1494,7 @@ fn handle(
             return Some(LRESULT(0));
         }
         WM_HOTKEY => {
-            crate::global_shortcut::pressed(hwnd, wparam);
+            crate::global_shortcut::pressed(hwnd, wparam, lparam);
             return Some(LRESULT(0));
         }
         WM_NCCALCSIZE if data.top_level || data.window.is_some() => {
@@ -1500,6 +1502,11 @@ fn handle(
         }
         WM_NCHITTEST if data.top_level || data.window.is_some() => {
             return crate::chrome::nc_hit_test(surface, hwnd, lparam);
+        }
+        WM_NCRBUTTONUP if wparam.0 as u32 == HTCAPTION => {
+            if crate::chrome::nc_caption_context(surface, hwnd, lparam) {
+                return Some(LRESULT(0));
+            }
         }
         WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP
         | WM_NCLBUTTONDBLCLK => {
@@ -1965,13 +1972,16 @@ fn window_api(
         WM_MOUSEACTIVATE if !shell.attrs().focusable => Some(Some(LRESULT(MA_NOACTIVATE as isize))),
         WM_ENTERSIZEMOVE => {
             shell.sizing.set(true);
+            if let Some(id) = data.window {
+                crate::app_window::move_started(surface, id);
+            }
             None
         }
         WM_EXITSIZEMOVE => {
             shell.sizing.set(false);
             crate::chrome::hold_ended(hwnd);
             match data.window {
-                Some(id) => crate::app_window::state_changed(surface, id),
+                Some(id) => crate::app_window::move_ended(surface, id),
                 None => crate::window_state::report_main(surface),
             }
             None

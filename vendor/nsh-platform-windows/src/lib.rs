@@ -75,7 +75,12 @@ mod window;
 mod window_close;
 mod window_state;
 
+pub use crate::access::set_node_accelerator_key;
 pub use crate::app_window::node_has_mica_alt;
+pub use crate::chrome::caption::{
+    CaptionArtwork, CaptionButton, CaptionContrast, CaptionMotion, CaptionProvider, CaptionRequest,
+    set_caption_provider,
+};
 pub use crate::chrome::{
     TextMenuTarget, finish_text_menu, focused_text_menu_target, focused_text_menu_target_in,
 };
@@ -87,17 +92,22 @@ pub use crate::file_requests::{
     pick_recovered_draft_save_path, pick_workbench_save_path, recycle_workspace_folder,
     with_document_save_types,
 };
+pub use crate::global_shortcut::{
+    NativeShortcutOwner, NativeShortcutRegistration, register_native_shortcut,
+    unregister_native_shortcut,
+};
 pub use crate::image::pasted_raster_mime;
 pub use crate::surface::node_presentation;
 pub use crate::system::{
-    RecoveredDraftChoice, RecoveredDraftDetails, show_file_overwrite_confirmation,
-    show_recovered_draft_dialog, show_recovered_draft_dialog_with_details,
-    show_workspace_recycle_confirmation,
+    RecoveredDraftChoice, RecoveredDraftDetails, WorkspaceRecycleIcon,
+    show_file_overwrite_confirmation, show_recovered_draft_dialog,
+    show_recovered_draft_dialog_with_details, show_workspace_recycle_confirmation,
 };
 pub use crate::window::{
     ZenFullScreen, app_window_has_transparent_composition, enter_zen_full_screen,
     exit_zen_full_screen,
 };
+pub use crate::window_state::display_for_window;
 pub use nsh_core::{
     Cursor, file_type,
     platform::{Appearance, Locale},
@@ -111,8 +121,8 @@ pub use windows;
 pub use crate::app::set_root;
 pub use crate::{
     app::{
-        AppOptions, AppSource, AppView, debug_output, fatal_error, run_app, set_components,
-        set_ui_sets,
+        AppOptions, AppSource, AppView, WorkAreaWindow, debug_output, fatal_error, run_app,
+        set_components, set_ui_sets,
     },
     compose::Placement,
     image::AssetBase,

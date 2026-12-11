@@ -403,7 +403,12 @@ pub(super) fn groups<E: IntoElement>(
         let shell = shell.clone();
         move || shell.visible_split().is_some()
     });
-    let zen = shell.zen;
+    let concealment = computed({
+        let shell = shell.clone();
+        move || shell.zen_inactive_pane_concealment()
+    });
+    let active_second = shell.second_active;
+    let document_chrome = super::fullscreen_zen::document_chrome_fraction(&shell);
     let direction = if !down && layout_rtl() { -1.0 } else { 1.0 };
     let separator = Rc::new(Separator {
         shell,
@@ -421,20 +426,55 @@ pub(super) fn groups<E: IntoElement>(
         computed(move || {
             if visible.get() {
                 let layout = separator.layout();
-                layout.share(layout.first)
+                let normal = layout.share(layout.first);
+                let focused = if active_second.get() { 0.0 } else { 1.0 };
+                normal + (focused - normal) * concealment.get()
             } else {
                 1.0
             }
         })
     };
     let measured = separator.clone();
-    let pane = || view().flex_1().min_w(px(0.0)).min_h(px(0.0));
+    let pane = move |second| {
+        let hidden = move || {
+            if active_second.get() == second {
+                0.0
+            } else {
+                concealment.get()
+            }
+        };
+        let shift = move || {
+            let shift = 24.0 * hidden() * direction;
+            if second { shift } else { -shift }
+        };
+        view()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .style_when(
+                move || hidden() > 0.0,
+                |style| {
+                    let style = style
+                        .overflow_hidden()
+                        .pointer_events(PointerEvents::None)
+                        .opacity(move || 1.0 - hidden());
+                    if down {
+                        style.translate_y(move || DefiniteLength::from(px(shift())))
+                    } else {
+                        style.translate_x(move || DefiniteLength::from(px(shift())))
+                    }
+                },
+            )
+            // Preserve the inactive editor and its model in the component
+            // tree while removing it from the active focus and layout tree.
+            .style_when(move || hidden() == 1.0, |style| style.hidden())
+    };
     view()
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
-        .px(move || px(if zen.get() { 0.0 } else { 4.0 }))
-        .pb(move || px(if zen.get() { 0.0 } else { gap }))
+        .px(move || px(4.0 * document_chrome()))
+        .pb(move || px(gap * document_chrome()))
         .child(
             view()
                 .when(!down, |v| v.flex_row())
@@ -442,10 +482,17 @@ pub(super) fn groups<E: IntoElement>(
                 .min_w(px(0.0))
                 .min_h(px(0.0))
                 .on_layout(move |bounds: &Bounds<Points>| measured.set_extent(bounds))
-                .child(pane().flex_grow(move || first_share.get()).child(primary))
-                .child(when(visible, move || handle(separator.clone())))
+                .child(
+                    pane(false)
+                        .flex_grow(move || first_share.get())
+                        .child(primary),
+                )
+                .child(when(
+                    move || visible.get() && concealment.get() == 0.0,
+                    move || handle(separator.clone()),
+                ))
                 .child(when(visible, move || {
-                    pane()
+                    pane(true)
                         .flex_grow(move || 1.0 - first_share.get())
                         .child(second())
                 })),
@@ -456,6 +503,7 @@ pub(super) fn groups<E: IntoElement>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_shell::reading_column_tests::{inspect, settle_layout};
     use nsh_core::{
         ApproxTextEngine, Core, MountItem, NodeId, PayloadValue, PointerType, ROOT_ID, TouchEvent,
         TouchPhase, TouchPoint,
@@ -465,6 +513,95 @@ mod tests {
         platform::Os,
     };
     use std::sync::Arc;
+
+    thread_local! {
+        static ZEN_DOWN: Cell<bool> = const { Cell::new(false) };
+        static ZEN_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn ZenPanes() -> impl IntoElement {
+        let shell = Shell::new();
+        let down = ZEN_DOWN.get();
+        shell.split_editor(down);
+        shell.split_share.set(0.36);
+        ZEN_SHELL.with(|slot| slot.replace(Some(shell.clone())));
+        view().size_full().child(groups(
+            shell,
+            down,
+            view().flex_1().label("primary Zen fixture pane"),
+            || view().flex_1().label("secondary Zen fixture pane"),
+        ))
+    }
+
+    #[test]
+    fn zen_fills_either_split_axis_with_the_chosen_view_and_restores_both() {
+        for down in [false, true] {
+            ZEN_DOWN.set(down);
+            let size = Size::new(px(940.0), px(620.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(nsh_core::element::Environment {
+                os: Os::Windows,
+                window: size,
+                reduce_motion: true,
+                ..Default::default()
+            });
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            core.set_task_runtime(runtime.handle().clone());
+            core.mount_root(&Root::new::<ZenPanes>(|| ()));
+            let mut pane_ids: [Option<NodeId>; 2] = [None, None];
+            settle_layout(&mut core, |item| {
+                if let MountItem::ViewProps { id, props } = item {
+                    match props.accessibility.label.as_deref() {
+                        Some("primary Zen fixture pane") => pane_ids[0] = Some(id),
+                        Some("secondary Zen fixture pane") => pane_ids[1] = Some(id),
+                        _ => {}
+                    }
+                }
+            });
+            let shell = ZEN_SHELL.with(|slot| slot.take().unwrap());
+            let axis = if down {
+                Axis::Vertical
+            } else {
+                Axis::Horizontal
+            };
+            let extents = |core: &Core<ApproxTextEngine>| {
+                pane_ids.map(|id| {
+                    core.measure(id.unwrap())
+                        .map_or(0.0, |view| view.frame.size.along(axis).0)
+                })
+            };
+            let normal = extents(&core);
+            assert!(normal[0] > 100.0 && normal[1] > normal[0]);
+            for second in [false, true] {
+                inspect(&mut core, {
+                    let shell = shell.clone();
+                    move || {
+                        shell.focus_group(if second { 2 } else { 1 });
+                        shell.set_zen(true);
+                    }
+                });
+                settle_layout(&mut core, |_| {});
+                let focused = extents(&core);
+                assert!(
+                    focused[usize::from(second)] >= size.along(axis).0 - 1.0,
+                    "{focused:?}"
+                );
+                assert_eq!(focused[usize::from(!second)], 0.0);
+                inspect(&mut core, {
+                    let shell = shell.clone();
+                    move || shell.set_zen(false)
+                });
+                settle_layout(&mut core, |_| {});
+                let restored = extents(&core);
+                assert!((restored[0] - normal[0]).abs() <= 1.0, "{restored:?}");
+                assert!((restored[1] - normal[1]).abs() <= 1.0, "{restored:?}");
+            }
+        }
+    }
 
     fn fixture(down: bool) -> impl IntoElement {
         let shell = Shell::new();

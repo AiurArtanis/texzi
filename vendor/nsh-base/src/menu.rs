@@ -2231,6 +2231,8 @@ pub struct ContextMenuProps {
     /// The inline style of the popup or sheet, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// A decorative layer behind the draw-only popup's menu surface.
+    pub popup_decoration: Prop<Option<Renderer<u32>>>,
     /// As a popup: classes the popup has in its first frame, which its
     /// `transition` classes animate from: its entrance (as `Menu`'s).
     pub popup_starting_class: Prop<Option<SharedString>>,
@@ -2372,7 +2374,7 @@ pub fn ContextMenu(props: ContextMenuProps, cx: Scope<ContextMenuEvents>) -> imp
         margin: props.margin,
         popup_class: props.popup_class,
         popup_style: props.popup_style,
-        popup_decoration: Prop::new(None),
+        popup_decoration: props.popup_decoration,
         popup_starting_class: props.popup_starting_class,
         popup_starting_style: props.popup_starting_style,
         popup_ending_class: props.popup_ending_class,

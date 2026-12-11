@@ -65,8 +65,8 @@ fn check(case: Value) {
 fn trigger_membership_focus_and_keyboard_request() {
     for (id, trigger, prefix) in [
         ("slash-opened", "slash", "/"),
-        ("backtick-opened", "backtick", "`"),
-        ("middle-dot-opened", "middle-dot", "·"),
+        ("backtick-opened", DOT_OR_BACKTICK, "`"),
+        ("middle-dot-opened", DOT_OR_BACKTICK, "·"),
     ] {
         check(
             json!({"id":id,"source":"|\n\nEND","slashTrigger":trigger,"steps":[{"text":prefix},{"text":"h1"},{"key":"enter"},{"slash":{"kind":"h1","query":"h1","request":false}},{"text":"章","path":"doc/heading"}],"final":"# 章\n\nEND"}),
@@ -91,7 +91,7 @@ fn switching_trigger_does_not_consume_existing_text() {
         "steps": [
             {"text": "/"},
             {"slash": {"opened": true}},
-            {"slash": {"trigger": "middle-dot", "closed": true}},
+            {"slash": {"trigger": DOT_OR_BACKTICK, "closed": true}},
             {"text": " /"},
             {"slash": {"closed": true}},
             {"text": " 张·三 、"},
@@ -106,22 +106,242 @@ fn switching_trigger_does_not_consume_existing_text() {
 }
 
 #[test]
-fn middle_dot_ime_commit_opens_after_preedit() {
+fn combined_trigger_waits_for_ime_commit() {
+    for (id, prefix) in [("middle-dot-ime", "·"), ("backtick-ime", "`")] {
+        check(json!({
+            "id": id,
+            "source": "A |tail",
+            "slashTrigger": DOT_OR_BACKTICK,
+            "steps": [
+                {"composing": true, "value": prefix, "unpublished": true},
+                {"sink": prefix, "unpublished": true},
+                {"slash": {"closed": true}},
+                {"composing": false, "value": ""},
+                {"slash": {"opened": true}},
+                {"key": "escape"},
+                {"slash": {"closed": true}}
+            ],
+            "final": format!("A {prefix}tail")
+        }));
+    }
+}
+
+fn windows_ime_trigger_undo(prefix: &str, trigger: &str, eol: &str) {
+    crate::quiet_input_tests::run_case(
+        &json!({
+            "id": format!("windows-ime-trigger-undo-{prefix}"),
+            "source": "A |tail\n\nKEEP",
+            "bom": true,
+            "slashTrigger": trigger,
+            "steps": [
+                {"text": "Q"},
+                {"text": " "},
+                {"composing": true, "value": prefix, "preserveEditorState": true},
+                {"slash": {"closed": true}},
+                {"sink": format!("Q {prefix}"), "preserveEditorState": true},
+                {"slash": {"closed": true}},
+                {"composing": false, "value": "", "textContent": format!("A Q {prefix}tail"), "ownUndo": true},
+                {"slash": {"opened": true}},
+                {"key": "escape", "preserveEditorState": true},
+                {"slash": {"closed": true}}
+            ],
+            "final": format!("A Q {prefix}tail\n\nKEEP")
+        }),
+        eol,
+    );
+}
+
+macro_rules! windows_ime_trigger_undo_for {
+    ($tests:ident, $prefix:literal, $setting:expr) => {
+        mod $tests {
+            #[test]
+            fn lf() {
+                super::windows_ime_trigger_undo($prefix, $setting, "\n");
+            }
+
+            #[test]
+            fn crlf() {
+                super::windows_ime_trigger_undo($prefix, $setting, "\r\n");
+            }
+        }
+    };
+}
+
+windows_ime_trigger_undo_for!(windows_ime_slash_undo, "/", "slash");
+windows_ime_trigger_undo_for!(windows_ime_middle_dot_undo, "·", super::DOT_OR_BACKTICK);
+windows_ime_trigger_undo_for!(windows_ime_backtick_undo, "`", super::DOT_OR_BACKTICK);
+
+#[test]
+fn windows_ime_cancel_without_sink_change_leaves_later_typing_in_its_ordinary_undo_group() {
+    for (id, typed, opens) in [("plain-letter", "x", false), ("direct-slash", "/", true)] {
+        let mut steps = vec![
+            json!({"text": "Q"}),
+            json!({"text": " "}),
+            json!({"composing": true, "value": "/", "preserveEditorState": true}),
+            json!({"slash": {"closed": true}}),
+            json!({"composing": false, "value": "", "preserveEditorState": true}),
+            json!({"slash": {"closed": true}}),
+            json!({"text": typed, "textContent": format!("A Q {typed}tail")}),
+        ];
+        if opens {
+            steps.extend([
+                json!({"slash": {"opened": true}}),
+                json!({"key": "escape", "preserveEditorState": true}),
+            ]);
+        }
+        steps.extend([
+            json!({"slash": {"closed": true}}),
+            json!({"undo": true, "textContent": "A tail"}),
+            json!({"undo": false, "textContent": format!("A Q {typed}tail")}),
+        ]);
+        check(json!({
+            "id": format!("windows-ime-cancel-{id}"),
+            "source": "A |tail\n\nKEEP",
+            "bom": true,
+            "steps": steps,
+            "final": format!("A Q {typed}tail\n\nKEEP")
+        }));
+    }
+}
+
+#[test]
+fn windows_ime_cancel_without_sink_change_keeps_ordinary_trigger_rules_for_batched_text() {
     check(json!({
-        "id": "middle-dot-ime",
-        "source": "A |tail",
-        "slashTrigger": "middle-dot",
+        "id": "windows-ime-cancel-batched-typing",
+        "source": "A |tail\n\nKEEP",
+        "bom": true,
         "steps": [
-            {"composing": true, "value": "·", "unpublished": true},
-            {"sink": "·", "unpublished": true},
+            {"composing": true, "value": "/", "preserveEditorState": true},
             {"slash": {"closed": true}},
-            {"composing": false, "value": ""},
+            {"composing": false, "value": "", "preserveEditorState": true},
+            {"text": "Q /", "textContent": "A Q /tail"},
             {"slash": {"opened": true}},
-            {"key": "escape"},
+            {"key": "escape", "preserveEditorState": true},
             {"slash": {"closed": true}}
         ],
-        "final": "A ·tail"
+        "final": "A Q /tail\n\nKEEP"
     }));
+}
+
+#[test]
+fn non_windows_ime_trigger_keeps_its_undo_group_when_commit_follows_end() {
+    use nsh_core::platform::Os;
+
+    for (os, label) in [(Os::MacOs, "macos"), (Os::Android, "android")] {
+        crate::quiet_input_tests::run_case_on_platform(
+            &json!({
+                "id": format!("{label}-ime-late-commit"),
+                "source": "A |tail\n\nKEEP",
+                "steps": [
+                    {"text": "Q"},
+                    {"text": " "},
+                    {"composing": true, "value": "/", "preserveEditorState": true},
+                    {"composing": false, "value": "", "preserveEditorState": true},
+                    {"slash": {"closed": true}},
+                    {"sink": "Q /", "textContent": "A Q /tail", "ownUndo": true},
+                    {"slash": {"opened": true}},
+                    {"key": "escape", "preserveEditorState": true}
+                ],
+                "final": "A Q /tail\n\nKEEP"
+            }),
+            "\n",
+            os,
+        );
+    }
+}
+
+#[test]
+fn combined_trigger_keeps_double_prefixes_and_code_as_editor_input() {
+    for (id, first, second) in [
+        ("mixed-trigger-dot-backtick", "·", "`"),
+        ("mixed-trigger-backtick-dot", "`", "·"),
+        ("repeat-middle-dot", "·", "·"),
+        ("repeat-backtick", "`", "`"),
+    ] {
+        check(json!({
+            "id": id,
+            "source": "A |tail",
+            "slashTrigger": DOT_OR_BACKTICK,
+            "steps": [
+                {"text": first},
+                {"slash": {"opened": true}},
+                {"text": " "},
+                {"text": second},
+                {"slash": {"closed": true}}
+            ],
+            "final": format!("A {first} {second}tail")
+        }));
+    }
+    for (id, dismiss) in [
+        ("backtick-inline-code-with-menu", false),
+        ("backtick-inline-code-after-escape", true),
+    ] {
+        let mut steps = vec![
+            json!({"text": "`"}),
+            json!({"slash": {"opened": true}}),
+            json!({"text": "fmt "}),
+            json!({"slash": {"count": 0}}),
+        ];
+        if dismiss {
+            steps.push(json!({"key": "escape"}));
+        }
+        steps.extend([
+            json!({"text": "`"}),
+            json!({"slash": {"closed": true}, "textContent": "A fmt tail"}),
+        ]);
+        check(json!({
+            "id": id,
+            "source": "A |tail\n\nKEEP",
+            "bom": true,
+            "slashTrigger": DOT_OR_BACKTICK,
+            "steps": steps,
+            "final": "A `fmt `tail\n\nKEEP"
+        }));
+    }
+    check(json!({
+        "id": "combined-in-existing-inline-code",
+        "source": "A `red |blue`",
+        "slashTrigger": DOT_OR_BACKTICK,
+        "steps": [
+            {"text": "·"},
+            {"slash": {"closed": true}}
+        ],
+        "final": "A `red ·blue`"
+    }));
+    check(json!({
+        "id": "combined-in-existing-fenced-code",
+        "source": "~~~\nx |\n~~~",
+        "slashTrigger": DOT_OR_BACKTICK,
+        "steps": [
+            {"text": "·"},
+            {"slash": {"closed": true}},
+            {"text": " "},
+            {"text": "`"},
+            {"slash": {"closed": true}}
+        ],
+        "final": "~~~\nx · `\n~~~"
+    }));
+}
+
+#[test]
+fn combined_and_slash_modes_leave_other_characters_literally_typed() {
+    for (id, trigger, prefix) in [
+        ("slash-excluded-in-combined", DOT_OR_BACKTICK, "/"),
+        ("period-excluded-in-combined", DOT_OR_BACKTICK, "."),
+        ("backtick-excluded-in-slash", "slash", "`"),
+        ("middle-dot-excluded-in-slash", "slash", "·"),
+    ] {
+        check(json!({
+            "id": id,
+            "source": "A |tail",
+            "slashTrigger": trigger,
+            "steps": [
+                {"text": prefix},
+                {"slash": {"closed": true}}
+            ],
+            "final": format!("A {prefix}tail")
+        }));
+    }
 }
 #[test]
 fn preserve_unselected_author_source_when_inserting_a_block() {

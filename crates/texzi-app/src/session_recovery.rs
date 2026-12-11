@@ -67,9 +67,11 @@ impl EditorView {
             tabs: doc.tab_size.get(),
             selection: doc.gate.recovery_selection().map(|s| (s.ranges, s.primary)),
             zoom_percent: (doc.page_zoom.percent() != 100).then(|| doc.page_zoom.percent()),
-            reading_anchor: super::workspace_motion::PortableReadingAnchor::capture(doc),
+            reading_anchor: super::workspace_motion::PortableReadingAnchor::capture_for_recovery(
+                doc,
+            ),
             scroll: (displayed == rich)
-                .then(|| scroll_position(doc))
+                .then(|| recovery_scroll_position(doc))
                 .flatten()
                 .or_else(|| {
                     doc.retained_scroll
@@ -156,8 +158,18 @@ pub(super) fn scroll_position(doc: &Document) -> Option<(f32, f32)> {
     }
 }
 
+fn recovery_scroll_position(doc: &Document) -> Option<(f32, f32)> {
+    if doc.displayed_rich() {
+        doc.rich_reference
+            .api::<RichEditorApi>()
+            .map(|editor| (0.0, editor.scroll_top_without_tail()))
+    } else {
+        scroll_position(doc)
+    }
+}
+
 pub(super) fn keep_scroll(doc: &Document) {
-    if let Some((x, y)) = scroll_position(doc) {
+    if let Some((x, y)) = recovery_scroll_position(doc) {
         doc.retained_scroll.set(Some((doc.displayed_rich(), x, y)));
     }
 }
@@ -390,6 +402,8 @@ struct WindowRecord {
     folder: Option<LocalPath>,
     sidebar: bool,
     sidebar_width: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    toolbox_width: Option<f32>,
     placement: Option<WindowPlacement>,
     tabs: Vec<Tab>,
     active: u64,
@@ -726,20 +740,26 @@ pub(super) fn spawn_blank_window() -> io::Result<()> {
         .map(|_| ())
 }
 
-pub(super) fn start(shell: &Rc<Shell>, startup: &StartupMode) -> io::Result<()> {
+pub(super) fn start(
+    shell: &Rc<Shell>,
+    startup: &StartupMode,
+    update_window: Option<&str>,
+) -> io::Result<bool> {
     if cfg!(test) {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else {
-        return Ok(());
+    let Some(directory) = recovery_directory() else {
+        return Ok(false);
     };
-    let directory = PathBuf::from(base).join("texzi").join("recovery");
     fs::create_dir_all(&directory)?;
-    let RecoveryStartup {
-        disk,
-        record,
-        other_windows,
-    } = select_startup(&directory, startup, enabled(shell))?;
+    let (
+        RecoveryStartup {
+            disk,
+            record,
+            other_windows,
+        },
+        claimed_update_window,
+    ) = select_application_startup(&directory, startup, enabled(shell), update_window)?;
     *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
     if let Some(record) = record {
         restore(shell, record);
@@ -753,13 +773,79 @@ pub(super) fn start(shell: &Rc<Shell>, startup: &StartupMode) -> io::Result<()> 
         }
     }
     periodic(shell);
-    Ok(())
+    Ok(claimed_update_window)
 }
 
 struct RecoveryStartup {
     disk: Arc<Disk>,
     record: Option<WindowRecord>,
     other_windows: Vec<String>,
+}
+
+fn recovery_directory() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("texzi").join("recovery"))
+}
+
+pub(super) fn update_checkpoint_absent(id: &str) -> bool {
+    recovery_directory().is_some_and(|directory| checkpoint_absent(&directory, id))
+}
+
+fn checkpoint_absent(directory: &Path, id: &str) -> bool {
+    let not_found = |path: &Path| {
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    if !valid_id(id) || !not_found(&directory.join(format!("{id}.json"))) {
+        return false;
+    }
+    // An active window can publish its first checkpoint after an initial NotFound.
+    Disk::claim(directory, id)
+        .ok()
+        .flatten()
+        .is_some_and(|disk| not_found(&disk.path))
+}
+
+fn select_application_startup(
+    directory: &Path,
+    startup: &StartupMode,
+    recovery_enabled: bool,
+    update_window: Option<&str>,
+) -> io::Result<(RecoveryStartup, bool)> {
+    if matches!(startup, StartupMode::RestoreAll)
+        && let Some(id) = update_window.filter(|id| valid_id(id))
+    {
+        match claim_recovery_window(directory, id) {
+            Ok(Some((disk, record))) => {
+                return Ok((
+                    RecoveryStartup {
+                        disk,
+                        record: Some(record),
+                        other_windows: Vec::new(),
+                    },
+                    true,
+                ));
+            }
+            Err(error) => log::warn!("无法领取更新前的恢复窗口 {id}：{error}"),
+            Ok(None) => {}
+        }
+    }
+    select_startup(directory, startup, recovery_enabled).map(|selected| (selected, false))
+}
+
+fn claim_recovery_window(
+    directory: &Path,
+    id: &str,
+) -> io::Result<Option<(Arc<Disk>, WindowRecord)>> {
+    let Some(disk) = Disk::claim(directory, id)? else {
+        return Ok(None);
+    };
+    match disk.read() {
+        Ok(record) if record_is_recoverable(&record) => return Ok(Some((disk, record))),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            log::warn!("无法读取恢复记录 {id}：{error}");
+        }
+        _ => {}
+    }
+    Ok(None)
 }
 
 fn select_startup(
@@ -810,22 +896,13 @@ fn select_startup(
     let mut chosen = None;
     let mut other_windows = Vec::new();
     for id in queues {
-        let Some(disk) = Disk::claim(directory, &id)? else {
+        let Some((disk, record)) = claim_recovery_window(directory, &id)? else {
             continue;
         };
-        match disk.read() {
-            Ok(record) if record_is_recoverable(&record) => {
-                if chosen.is_none() {
-                    chosen = Some((disk, record));
-                } else {
-                    other_windows.push(id);
-                }
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                log::warn!("无法读取恢复记录 {id}：{error}");
-            }
-            Err(_) => {}
+        if chosen.is_none() {
+            chosen = Some((disk, record));
+        } else {
+            other_windows.push(id);
         }
     }
     let (disk, record) = match chosen {
@@ -935,6 +1012,7 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
             .map(LocalPath::from_path),
         sidebar: shell.sidebar.get(),
         sidebar_width: shell.sidebar_width.get(),
+        toolbox_width: shell.toolbox_width.get(),
         placement: shell.window_placement_for_recovery(),
         tabs,
         active: shell.active.get(),
@@ -1109,6 +1187,44 @@ pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
         .clone()
         .filter(|_| enabled(shell))
         .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
+    finish_with_snapshot(shell, &session, true)
+        .await
+        .map(|_| ())
+}
+
+pub(super) fn update_window(shell: &Shell) -> io::Result<String> {
+    shell
+        .session
+        .borrow()
+        .as_ref()
+        .and_then(|session| session.disk.path.file_stem()?.to_str())
+        .filter(|id| valid_id(id))
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("本窗口无法保留更新前的工作区"))
+}
+
+#[cfg(test)]
+pub(super) fn claim_update_fixture(shell: &Shell, directory: &Path) -> io::Result<PathBuf> {
+    let disk = claim_new_window(directory)?;
+    let record = disk.path.clone();
+    *shell.session.borrow_mut() = Some(Rc::new(Session::new(disk)));
+    Ok(record)
+}
+
+pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<bool> {
+    let session = shell
+        .session
+        .borrow()
+        .clone()
+        .ok_or_else(|| io::Error::other("本窗口无法保留更新前的工作区"))?;
+    finish_with_snapshot(shell, &session, false).await
+}
+
+async fn finish_with_snapshot(
+    shell: &Shell,
+    session: &Session,
+    closing_dirty: bool,
+) -> io::Result<bool> {
     let (signature, bodies) = collect(shell, true);
     if shell.docs.with(|docs| {
         docs.iter().any(|doc| {
@@ -1124,29 +1240,35 @@ pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
         return Err(io::Error::other("有未保存的文档尚未进入恢复快照"));
     }
     let record = signature.0.clone();
+    let recoverable = record_is_recoverable(&record);
     let disk = session.disk.clone();
     let sequence = session.sequence.get() + 1;
+    let require_drafts = closing_dirty
+        || shell
+            .docs
+            .with(|docs| docs.iter().any(|doc| doc.needs_close_confirmation()));
     session.sequence.set(sequence);
     session.closing_with_drafts.set(true);
-    let result = blocking(move || write_snapshot(&disk, sequence, record, bodies, true)).await;
+    let result =
+        blocking(move || write_snapshot(&disk, sequence, record, bodies, require_drafts)).await;
     session.closing_with_drafts.set(false);
     session.writing.set(false);
     let result = result.map_err(io::Error::other)?;
     result?;
     let (current, _) = collect(shell, true);
-    if current.1 != signature.1
+    let changed_drafts = current.1 != signature.1
         || !current
             .0
             .tabs
             .iter()
             .filter(|tab| tab.draft.is_some())
-            .eq(signature.0.tabs.iter().filter(|tab| tab.draft.is_some()))
-    {
+            .eq(signature.0.tabs.iter().filter(|tab| tab.draft.is_some()));
+    if changed_drafts || !closing_dirty && current != signature {
         return Err(io::Error::other("快照写入期间窗口内容发生变化，请重试"));
     }
     session.archive_checkpoint(&signature.0, ArchiveState::Written);
     *session.last.borrow_mut() = Some(signature);
-    Ok(())
+    Ok(recoverable)
 }
 
 pub(super) fn saved(shell: &Rc<Shell>, doc: &Document) {
@@ -1256,6 +1378,17 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
     shell
         .sidebar_width
         .set(record.sidebar_width.clamp(120.0, 520.0));
+    shell.toolbox_width.set(
+        record
+            .toolbox_width
+            .filter(|width| width.is_finite())
+            .map(|width| {
+                width.clamp(
+                    super::window_metrics::MIN_TOOLBOX_WIDTH,
+                    super::window_metrics::MAX_SIDEBAR_WIDTH,
+                )
+            }),
+    );
     if let Some(placement) = record.placement {
         shell.window.set_placement(placement);
     }
@@ -1675,6 +1808,7 @@ mod tests {
             folder: None,
             sidebar: true,
             sidebar_width: 240.0,
+            toolbox_width: None,
             placement: None,
             active: tab.id,
             tabs: vec![tab],

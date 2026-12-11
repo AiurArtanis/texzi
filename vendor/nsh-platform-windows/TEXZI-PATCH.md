@@ -4,6 +4,8 @@ The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23
 
 ## Text drawing
 
+- In mixed-family text, DirectWrite resolves each span’s ordered font fallback using its UTF-16 range. Plain text, inline code and other marks still share a paragraph layout for wrapping, hit testing and baseline snapping.
+
 - Opted-in editor row foregrounds draw Han clusters of the actual regular
   Microsoft YaHei face with grid fitting disabled at a rounded 16 device
   pixels per em. The painter uses the current axis-aligned uniform transform
@@ -23,6 +25,8 @@ The baseline is [NSH v0.7.1](https://github.com/longbridge/nsh/tree/f78eace7af23
 - Set `TEXZI_TRACE_CHORD=1` for key dispatch stages, modifier and composition flags and handled status in this app's window. The trace omits key values, characters, document data and paths. `TEXZI_TRACE_IME=1` enables host-update and composition-length diagnostics. Both are opt-in.
 
 ## Presentation and fonts
+
+- A mounted workbench can supply prepared, premultiplied BGRA artwork for its own native caption buttons. The renderer centers the artwork inside the existing caption hit rectangles and uses the window's maximize and pointer states. If the window has no provider or a frame is unavailable, the system glyph renderer paints the button. The provider owns no input or accessibility controls.
 
 - The workbench queries the owning AppWindow of its mounted root for transparent composition and the actual DWM tabbed-window backdrop, including before display. An unsupported backdrop or a node without an AppWindow uses the opaque workbench. The compact application menu captures that window's focused receiver before opening. Dismissal restores the still-mounted receiver, and stock text actions dispatch through the native role for that receiver.
 
@@ -66,3 +70,5 @@ The window-bound confirmation exposes the target path, its initially focused Can
 ## Texzi: confirmed file overwrite
 
 The document Save As picker is owned by the declared AppWindow, so dismissing the picker returns to that workbench. For an existing destination, its P3 confirmation presents the complete file path and owns keyboard focus while the user reviews it. Cancel receives initial focus and has a distinct UI Automation action. Only the explicit Overwrite reply authorizes replacing the already verified destination. Generic and recovery copy pickers retain native overwrite confirmation.
+
+Hidden-title-bar caption hit testing uses the same 46-DIP slot starts as painting. Each left edge belongs to its button, and the right client edge is outside. Native resize routing still runs before caption-button hit testing.

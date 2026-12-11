@@ -321,7 +321,7 @@ pub fn handle_delete(state: &EditorState, mut dispatch: Dispatch<'_>, item: &Nod
         next_list_depth(state, item),
         find_list_item_pos(state, item),
     ) else {
-        return join_item_forward(state, dispatch);
+        return join_item_forward(state, dispatch, item);
     };
     if next > depth {
         let to = state.selection().from() + 4;
@@ -346,7 +346,7 @@ pub fn handle_delete(state: &EditorState, mut dispatch: Dispatch<'_>, item: &Nod
     if next < depth {
         return join_textblock_forward(state, dispatch);
     }
-    join_item_forward(state, dispatch)
+    join_item_forward(state, dispatch, item)
 }
 
 /// Tiptap's list Tab: at the start of a textblock right after a list (and

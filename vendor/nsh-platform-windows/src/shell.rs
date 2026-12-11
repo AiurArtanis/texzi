@@ -439,6 +439,8 @@ pub(crate) struct Shell {
     /// The hidden title bar's caption buttons: the one under the mouse
     /// (`HT*`, 0 for none), the one pressed.
     pub(crate) hover: Cell<u32>,
+    /// Only this node may provide artwork for this window's native buttons.
+    pub(crate) caption_owner: std::cell::RefCell<Option<crate::view::WeakView>>,
     pub(crate) pressed: Cell<u32>,
     /// The window is inactive (its caption buttons dim).
     pub(crate) inactive: Cell<bool>,
@@ -471,6 +473,7 @@ impl Shell {
             attrs: Cell::new(Attrs::of_kind(kind)),
             disabled_owner: Cell::new(None),
             hover: Cell::new(0),
+            caption_owner: Default::default(),
             pressed: Cell::new(0),
             inactive: Cell::new(false),
             sizing: Cell::new(false),

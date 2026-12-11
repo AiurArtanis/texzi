@@ -144,6 +144,10 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 .pointer_events(PointerEvents::None),
         )
         .child(side(shell, second, true, shelf, primary))
+        .child(when(
+            move || !shelf && settings_tab.get() != SettingsTab::Active,
+            tab_ribbon,
+        ))
 }
 
 fn side(
@@ -190,7 +194,8 @@ fn side(
             .unwrap_or_else(|| format!("未命名-{id}"))
     })
     .min_w(px(0.0))
-    .when(shelf, |label| label.flex_shrink(1.0).whitespace_nowrap())
+    .flex_shrink(1.0)
+    .whitespace_nowrap()
     .text_size(px(font_size("label")))
     .number_of_lines(1)
     .text_overflow(EllipsizeMode::Tail);
@@ -217,13 +222,31 @@ fn side(
         .rounded(px(metric("tabRadius") - 2.0))
         .app_class(CONTROL_STATES)
         .bg(move || {
-            if selected() {
+            if shelf && selected() {
                 color("selected-bg")
             } else {
                 rgba(0).into()
             }
         })
-        .text_color(move || color(if selected() { "selected-text" } else { "ink-1" }))
+        .text_color(move || {
+            let foreground = if shelf {
+                if selected() { "selected-text" } else { "ink-1" }
+            } else if settings_tab.get() != SettingsTab::Active
+                && tokens().number("workbench-high-contrast") == Some(1.0)
+            {
+                // Both titles sit on the shared system Highlight background.
+                "selected-text"
+            } else if selected() {
+                "ink-1"
+            } else {
+                "ink-2"
+            };
+            color(foreground)
+        })
+        .style_when(
+            move || !shelf && selected(),
+            |part| part.font_weight(FontWeight::MEDIUM),
+        )
         .accessibility_label(move || {
             Some(SharedString::from(
                 save_status::split_tab_accessibility_label(&naming_doc, group),
@@ -315,6 +338,7 @@ mod tests {
     const NEXT: &str = "测试轮换到下一纸面";
     const LONG_STEM: &str = "有一段需要截断但可访问名称仍完整保留的编辑资料";
     const SHORT_STEM: &str = "右半";
+    const MODERN_LONG_STEM: &str = "QA109 reverse and wrap";
 
     #[derive(Clone, Copy)]
     struct ShownTabs {
@@ -426,6 +450,29 @@ mod tests {
     }
 
     #[component]
+    fn ModernPairGeometryFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("modern".into()))
+        );
+        shell.add_with_mode(
+            NativeView::fixture("right"),
+            Some(Path::new(r"C:\fixture").join(format!("{MODERN_LONG_STEM}.md"))),
+            Some(false),
+        );
+        shell.split_editor(false);
+        shell.add_with_mode(
+            NativeView::fixture("left"),
+            Some(Path::new(r"C:\fixture").join(format!("{SHORT_STEM}.md"))),
+            Some(false),
+        );
+        shell.focus_group(2);
+        view().size_full().child(tab_bar(shell))
+    }
+
+    #[component]
     fn PairedTabFixture() -> impl IntoElement {
         let shell = Shell::new();
         shell.add_with_mode(
@@ -480,6 +527,7 @@ mod tests {
         parents: BTreeMap<NodeId, NodeId>,
         stems: BTreeMap<NodeId, &'static str>,
         scrolls: BTreeSet<NodeId>,
+        selected: BTreeSet<NodeId>,
     }
 
     impl ShelfGeometry {
@@ -501,9 +549,17 @@ mod tests {
                     self.parents.remove(id);
                     self.stems.remove(id);
                     self.scrolls.remove(id);
+                    self.selected.remove(id);
+                }
+                MountItem::ViewProps { id, props } => {
+                    if props.accessibility.state.selected {
+                        self.selected.insert(*id);
+                    } else {
+                        self.selected.remove(id);
+                    }
                 }
                 MountItem::Text { id, text, .. } => {
-                    if let Some(stem) = [LONG_STEM, SHORT_STEM]
+                    if let Some(stem) = [LONG_STEM, SHORT_STEM, MODERN_LONG_STEM, "MD"]
                         .into_iter()
                         .find(|stem| text.text.as_str() == *stem)
                     {
@@ -755,6 +811,86 @@ mod tests {
             assert!((widths[0] - widths[3]).abs() <= 1.0);
             assert!(list_starts[2] > list_starts[0] + 20.0);
         }
+    }
+
+    #[test]
+    fn modern_pair_ellipsizes_inside_each_half_and_keeps_both_close_controls() {
+        fn left(item: nsh_core::Measurement) -> f32 {
+            item.page.x.0
+        }
+        fn right(item: nsh_core::Measurement) -> f32 {
+            item.page.x.0 + item.frame.size.width.0
+        }
+        let mut widths = Vec::new();
+        for client_width in [960.0, 420.0] {
+            let size = Size::new(px(client_width), px(640.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(nsh_core::element::Environment {
+                os: Os::Windows,
+                window: size,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<ModernPairGeometryFixture>(|| ()));
+            let mut labels = BTreeMap::new();
+            let mut geometry = ShelfGeometry::default();
+            settle_geometry(&mut core, &mut labels, Some(&mut geometry));
+            let mut text_widths = [0.0; 2];
+            for (i, (stem, close_name)) in [
+                (SHORT_STEM, "关闭编辑组 1 的标签"),
+                (MODERN_LONG_STEM, "关闭编辑组 2"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let full_name = format!("{stem}.md");
+                let group = format!("编辑组 {}：", i + 1);
+                let button_id = labels
+                    .iter()
+                    .find(|(label, _)| label.starts_with(&group) && label.contains(&full_name))
+                    .map(|(_, id)| *id)
+                    .expect("full file name remains in the accessible label");
+                assert_eq!(geometry.selected.contains(&button_id), i == 1);
+                let close_id = labels[close_name];
+                let half_id = geometry.parents[&button_id];
+                assert!(geometry.ancestors(close_id).any(|id| id == half_id));
+                let half = core.measure(half_id).unwrap();
+                let button = core.measure(button_id).unwrap();
+                let close = core.measure(close_id).unwrap();
+                let text = core
+                    .measure(geometry.text_in_button(button_id, stem))
+                    .unwrap();
+                let md = geometry.text_in_button(button_id, "MD");
+                let chip = core.measure(geometry.parents[&md]).unwrap();
+                let chip_text = core.measure(md).unwrap();
+                eprintln!(
+                    "client={client_width} group={} half={half:?} button={button:?} text={text:?} chip={chip:?} close={close:?}",
+                    i + 1
+                );
+                for child in [button, text, chip, close] {
+                    assert!(child.frame.size.width.0 > 0.0);
+                    assert!(left(child) >= left(half) - 0.5);
+                    assert!(right(child) <= right(half) + 0.5);
+                }
+                for content in [text, chip] {
+                    assert!(left(content) >= left(button) - 0.5);
+                    assert!(right(content) <= right(button) + 0.5);
+                }
+                assert!(left(chip_text) >= left(chip) - 0.5);
+                assert!(right(chip_text) <= right(chip) + 0.5);
+                assert!((close.frame.size.width.0 - 24.0).abs() <= 0.5);
+                if i == 0 {
+                    assert!(right(close) <= left(chip) + 0.5);
+                    assert!(right(chip) <= left(text) + 0.5);
+                } else {
+                    assert!(right(text) <= left(chip) + 0.5);
+                    assert!(right(chip) <= left(close) + 0.5);
+                }
+                text_widths[i] = text.frame.size.width.0;
+            }
+            widths.push(text_widths);
+        }
+        assert!((widths[0][0] - widths[1][0]).abs() <= 0.5);
+        assert!(widths[0][1] > widths[1][1] + 12.0);
     }
 
     #[test]

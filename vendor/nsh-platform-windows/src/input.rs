@@ -871,6 +871,39 @@ pub(crate) fn drag_view(surface: &Surface, x: f32, y: f32) -> Option<NshView> {
     (part == WindowPart::Drag).then_some(view)
 }
 
+/// Give an application-owned caption drag area its explicitly configured
+/// secondary action. A normal drag region still gets the Windows menu.
+pub(crate) fn drag_context_menu(surface: &Rc<Surface>, x: f32, y: f32) -> bool {
+    let mut at = drag_view(surface, x, y);
+    while let Some(view) = at {
+        let (id, handles_menu, drag_boundary) = {
+            let state = view.state();
+            (
+                state.id,
+                state.events.contains(EventKind::ContextMenu),
+                state.props.window_drag.is_some(),
+            )
+        };
+        if handles_menu {
+            surface.chrome.context_area.take();
+            let (local_x, local_y) = local(&view, x, y);
+            let event = nsh_core::ContextMenuEvent::new(
+                point(Points(local_x), Points(local_y)),
+                point(Points(x), Points(y)),
+                Default::default(),
+                Some(nsh_core::PointerType::Mouse),
+            );
+            surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+            return true;
+        }
+        if drag_boundary {
+            break;
+        }
+        at = view.parent_view();
+    }
+    false
+}
+
 fn window_part_at(surface: &Surface, x: f32, y: f32) -> Option<(NshView, WindowPart)> {
     let hit = pick(&surface.input_root(), x, y, true)?;
     if hit.item.is_some() {

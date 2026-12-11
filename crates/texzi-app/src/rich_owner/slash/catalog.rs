@@ -1,5 +1,24 @@
 //! Quiet 0.2.1 Markdown menu names and match terms (src/editor/menus.rs, MIT).
 use super::{SlashItem, SlashKind, SlashKind::*};
+
+impl SlashKind {
+    pub(crate) fn origami_icon(self) -> &'static str {
+        match self {
+            Text => "markdown-doc",
+            Heading(_) => "heading",
+            Ordered => "list-ordered",
+            Bullet => "list-unordered",
+            Todo => "task-checkbox",
+            Code => "code-block",
+            Quote => "quote",
+            Divider => "divider-hr",
+            Link => "link",
+            Image => "image",
+            Table => "table-grid",
+        }
+    }
+}
+
 pub(super) fn items(query: &str, empty: bool) -> Vec<SlashItem> {
     let q = query.trim().to_lowercase();
     let catalog: &[(SlashKind, &str, &[&str])] = &[

@@ -8,7 +8,7 @@ use crate::origami::{
 };
 use crate::{native_menu, settings};
 use nsh_core::{
-    AccessibilityRole,
+    AccessibilityRole, PointerEvents,
     element::{input, scroll},
     prelude::*,
 };
@@ -17,6 +17,9 @@ use std::{path::PathBuf, rc::Rc};
 
 #[path = "settings_view/explorer_card.rs"]
 mod explorer_card;
+#[cfg(windows)]
+#[path = "settings_view/win_b_card.rs"]
+mod win_b_card;
 
 const PALETTE_CARD_WIDTH: f32 = 100.0;
 const PALETTE_CARD_GAP: f32 = 10.0;
@@ -31,6 +34,7 @@ const CATEGORIES: &[&str] = &[
     "Markdown",
     "窗口与标签",
     "快捷键",
+    "关于与更新",
 ];
 const COMMON: &[&str] = &[
     settings::THEME,
@@ -66,6 +70,12 @@ pub(super) struct SettingsView {
 }
 
 impl SettingsView {
+    pub(super) fn open_updates(&self) {
+        self.section.set("关于与更新");
+        self.target.set(None);
+        self.query.set(String::new());
+    }
+
     pub fn new() -> Self {
         let names = native_menu::commands();
         let rows = native_menu::SHELL_SHORTCUTS
@@ -214,8 +224,6 @@ fn segment_panel() -> View {
         .gap(px(2.0))
         .p(px(3.0))
         .rounded(px(9.0))
-        .border(border_width)
-        .border_color(quiet_control_edge)
         .bg(recessed_surface)
 }
 
@@ -226,10 +234,10 @@ fn choice_control(selected: impl Fn() -> bool + Clone + 'static) -> nsh_base::Bu
     center_action(nsh_base::button())
         .h(px(25.0))
         .px(px(11.0))
-        .app_class(CONTROL_STATES)
+        .app_class(
+            "hover:bg-(--pill-hover) disabled:text-(--control-disabled) focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        )
         .rounded(px(6.5))
-        .border(border_width)
-        .border_color(quiet_control_edge)
         .style_when(
             move || shadow() && border_width().0 <= 1.0,
             |style| {
@@ -241,13 +249,7 @@ fn choice_control(selected: impl Fn() -> bool + Clone + 'static) -> nsh_base::Bu
                 }])
             },
         )
-        .bg(move || {
-            color(if fill() {
-                "tab-active-bg"
-            } else {
-                "control-face"
-            })
-        })
+        .style_when(fill, |style| style.bg(|| color("tab-active-bg")))
         .text_color(move || color(if ink() { "selected-text" } else { "ink-2" }))
         .selected(selected)
 }
@@ -269,30 +271,41 @@ fn palette_choice(
     selected: impl Fn() -> bool + Clone + 'static,
 ) -> nsh_base::RadioElement {
     let chosen = selected.clone();
-    let width = selected.clone();
+    let stroke = selected.clone();
     let checked = selected.clone();
     let paper = palette_sample(palette, "paper");
     let midpoint = nsh_core::geometry::percentage(0.5);
+    let radius = px(10.0);
     center_action(nsh_base::radio())
         .checked(selected)
         .app_class(CONTROL_STATES)
-        .rounded(px(10.0))
+        .relative()
+        .rounded(radius)
         .bg(recessed_surface)
         .text_color(|| color("ink-1"))
         .w(px(PALETTE_CARD_WIDTH))
         .max_w(relative(1.0))
         .h(px(86.0))
-        .p(px(7.0))
+        .p(|| px(7.0) + border_width())
         .gap(px(6.0))
-        .border(move || if width() { px(2.0) } else { border_width() })
-        .border_color(move || {
-            if chosen() {
-                color("iris")
-            } else {
-                quiet_control_edge()
-            }
-        })
         .accessibility_label(palette.label())
+        // Paint the selection stroke without changing the preview's content box.
+        .child(
+            view()
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None)
+                .accessible(false)
+                .rounded(radius)
+                .border(move || if stroke() { px(2.0) } else { border_width() })
+                .border_color(move || {
+                    if chosen() {
+                        color("iris")
+                    } else {
+                        quiet_control_edge()
+                    }
+                }),
+        )
         .child(
             view()
                 .bg_linear(deg(110.0))
@@ -390,12 +403,27 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
         .pr(px(8.0))
         .gap(px(2.0))
         .children(CATEGORIES.iter().copied().map(move |category| {
+            let icon = match category {
+                "外观" => Some("theme-palette"),
+                "Markdown" => Some("markdown-doc"),
+                "窗口与标签" => Some("layout-switch"),
+                "快捷键" => Some("keyboard"),
+                "关于与更新" => Some("update-download"),
+                _ => None,
+            };
             nsh_base::button()
                 .h(px(if compact { 28.0 } else { 27.0 }))
                 .flex_shrink_0()
                 .px(px(12.0))
                 .justify_center()
                 .items_start()
+                .when(icon.is_some(), |button| {
+                    button
+                        .flex_row()
+                        .items_center()
+                        .justify_start()
+                        .gap(px(6.0))
+                })
                 .when(compact, center_action)
                 .rounded(px(7.0))
                 .app_class(CONTROL_STATES)
@@ -414,6 +442,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                     })
                 })
                 .selected(move || section.get() == category)
+                .child(icon.map(|icon| crate::origami_icons::glyph(icon, 15.0)))
                 .child(text(category).text_size(px(font_size("label"))).style_when(
                     move || section.get() == category,
                     |style| style.font_weight(FontWeight::SEMIBOLD),
@@ -855,6 +884,8 @@ fn reset_appearance_action(
     center_action(nsh_base::button())
         .min_h(px(25.0))
         .px(px(7.0))
+        .flex_row()
+        .gap(px(4.0))
         .rounded(px(5.0))
         .app_class(CONTROL_STATES)
         .text_color(secondary_foreground)
@@ -864,6 +895,7 @@ fn reset_appearance_action(
                 settings.reset_appearance();
             }
         })
+        .child(crate::origami_icons::glyph("restore-draft", 14.0))
         .child(text(APPEARANCE_RESET_LABEL).text_size(px(11.0)))
 }
 
@@ -905,12 +937,9 @@ fn row(
         .w_full()
         .px(move || px(if narrow.get() { 12.0 } else { 18.0 }))
         .py(move || px(if narrow.get() { 14.0 } else { 20.0 }))
-        .border(border_width)
-        .border_color(quiet_control_edge)
-        .border_b_color(quiet_divider_color)
-        .style_when(|| border_width().0 > 1.0, |style| {
-            style.rounded(px(CARD_RADIUS)).bg(recessed_surface)
-        })
+        .border(px(1.0))
+        .border_color(quiet_divider_color)
+        .rounded(px(CARD_RADIUS))
         .flex_row()
         .gap(move || px(if narrow.get() { 10.0 } else { 24.0 }))
         .items_start()
@@ -939,6 +968,7 @@ fn row(
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
+                        .child((id == settings::THEME).then(|| crate::origami_icons::theme_switch_glyph(16.0)))
                         .child(
                             text(if id == settings::THEME { "外观模式" } else { spec["name"].as_str().unwrap() })
                                 .text_size(px(14.0))
@@ -1023,6 +1053,7 @@ pub(super) fn content(
     state: Rc<SettingsView>,
     root: Signal<Option<PathBuf>>,
     narrow: Signal<bool>,
+    shell: Option<Rc<super::Shell>>,
 ) -> impl IntoElement {
     let query = state.query;
     let target = state.target;
@@ -1086,8 +1117,6 @@ pub(super) fn content(
                             .px(px(10.0))
                             .rounded(px(9.0))
                             .bg(recessed_surface)
-                            .border(border_width)
-                            .border_color(quiet_control_edge)
                             .style_when(move || narrow.get(), |style| style.w_full())
                             .focus_within(input_focus)
                             .child(shell_glyph(SEARCH_ICON, 14.0))
@@ -1170,7 +1199,27 @@ pub(super) fn content(
             .child(page.flex_1().min_h(px(0.0)).child(dynamic(move || {
                 let term = term.get();
                 let results = results.get();
-                if results.len() == 0 && !show_explorer.get() {
+                let category = section.get();
+                let writing = shell.is_some()
+                    && if term.is_empty() {
+                        category == "窗口与标签"
+                    } else {
+                        ["写作模式", "打字机模式", "聚光灯模式", "禅模式"]
+                            .iter()
+                            .any(|label| label.contains(&term))
+                    };
+                let updates = shell.is_some()
+                    && if term.is_empty() {
+                        category == "关于与更新"
+                    } else {
+                        "关于与更新".contains(&term) || "检查更新".contains(&term)
+                    };
+                let blitz = matches!(results, SettingsRows::Bindings(_))
+                    && (term.is_empty()
+                        || ["闪写全局快捷键", settings::BLITZ_SHORTCUT, "win+b"]
+                            .iter()
+                            .any(|label| label.to_lowercase().contains(&term)));
+                if results.len() == 0 && !show_explorer.get() && !writing && !updates && !blitz {
                     return if term.is_empty() {
                         text("此分类暂未接入可调设置")
                             .text_color(secondary_foreground)
@@ -1181,6 +1230,56 @@ pub(super) fn content(
                 }
                 if let SettingsRows::Bindings(indices) = results {
                     let mut items = view().gap(px(6.0));
+                    if blitz {
+                        items = items.child(row(
+                            settings.clone(),
+                            settings::BLITZ_SHORTCUT,
+                            rows.clone(),
+                            root,
+                            narrow,
+                            !term.is_empty(),
+                        ));
+                        if let Some(shell) = &shell {
+                            let blitz = shell.blitz.clone();
+                            #[cfg(windows)]
+                            {
+                                use nsh_core::desktop::Shortcut;
+                                let (chosen, _) =
+                                    settings.effective(settings::BLITZ_SHORTCUT, None);
+                                let configured = chosen
+                                    .as_str()
+                                    .and_then(|key| Shortcut::parse(key, false).ok());
+                                let win_b = Shortcut::parse(
+                                    crate::app_shell::blitz::DEFAULT_SHORTCUT,
+                                    false,
+                                )
+                                .ok();
+                                items = items.child(win_b_card::WinBOverrideCard::element(
+                                    win_b_card::WinBOverrideProps {
+                                        exact_chord: configured.is_some() && configured == win_b,
+                                    },
+                                ));
+                                items = items.child(dynamic(move || {
+                                    let (label, tone) = match blitz.shortcut_available() {
+                                        Some(true) => ("Texzi 已注册当前快捷键。", "success-fg"),
+                                        Some(false) => ("Texzi 尚未注册当前快捷键。", "warning-fg"),
+                                        None => ("等待 Texzi 注册当前快捷键。", "muted-readable"),
+                                    };
+                                    text(label).text_color(move || color(tone))
+                                }));
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                items = items.child(when(
+                                    move || blitz.shortcut_available() == Some(false),
+                                    || {
+                                        text("系统未注册此快捷键，请更改组合。")
+                                            .text_color(|| color("warning-fg"))
+                                    },
+                                ));
+                            }
+                        }
+                    }
                     for index in indices {
                         let binding = &rows.bindings[index];
                         items = items.child(
@@ -1222,6 +1321,14 @@ pub(super) fn content(
                         narrow,
                         !term.is_empty(),
                     ));
+                }
+                if let Some(shell) = &shell {
+                    if writing {
+                        list = list.child(super::writing_modes::settings_card(shell.clone()));
+                    }
+                    if updates {
+                        list = list.child(super::updates::card(shell.clone()));
+                    }
                 }
                 list.child(
                     show_explorer
@@ -1347,7 +1454,7 @@ mod tests {
                     .min_w(px(0.0))
                     .flex_1()
                     .px(px(metric("splitGap") + 1.5))
-                    .child(content(settings, state, root, signal(props.narrow))),
+                    .child(content(settings, state, root, signal(props.narrow), None)),
             )
     }
 
@@ -1449,6 +1556,216 @@ mod tests {
     }
 
     #[component]
+    fn PaletteSelectionFixture() -> impl IntoElement {
+        let settings = Rc::new(settings::Settings::new());
+        let state = Rc::new(SettingsView::new());
+        view()
+            .size_full()
+            .p(px(11.0))
+            .child(palette_choices(settings, state, signal(None)))
+    }
+
+    #[test]
+    fn selecting_each_palette_preserves_its_mounted_badge_geometry_and_image() {
+        use nsh_core::{
+            ApproxTextEngine, Checked, Core, EventKind, EventPayload, ImageOptions, ImageSource,
+            MountItem, NodeId, ResizeMode, Size,
+            element::{Environment, Root},
+            platform::Os,
+        };
+        use std::collections::{BTreeMap, BTreeSet};
+
+        #[derive(Default)]
+        struct MountedPalettes {
+            radios: BTreeMap<NodeId, (String, Option<Checked>, bool)>,
+            parents: BTreeMap<NodeId, NodeId>,
+            images: BTreeMap<NodeId, (ImageSource, ResizeMode, ImageOptions)>,
+            marks: BTreeSet<NodeId>,
+        }
+
+        impl MountedPalettes {
+            fn settle(&mut self, core: &mut Core<ApproxTextEngine>) {
+                for _ in 0..6 {
+                    core.run_component_tasks();
+                    if let Some(batch) = core.commit() {
+                        for item in batch.items {
+                            match item {
+                                MountItem::ViewProps { id, props }
+                                    if props.accessibility.role == AccessibilityRole::Radio =>
+                                {
+                                    let a11y = props.accessibility;
+                                    if let Some(label) = a11y.label {
+                                        self.radios.insert(
+                                            id,
+                                            (
+                                                label.to_string(),
+                                                a11y.state.checked,
+                                                a11y.state.selected,
+                                            ),
+                                        );
+                                    }
+                                }
+                                MountItem::Insert { parent, child, .. } => {
+                                    self.parents.insert(child, parent);
+                                }
+                                MountItem::Image {
+                                    id,
+                                    source,
+                                    resize_mode,
+                                    options,
+                                } => {
+                                    self.images.remove(&id);
+                                    if let Some(source) = source {
+                                        self.images.insert(id, (source, resize_mode, options));
+                                    }
+                                }
+                                MountItem::Text { id, text, .. } => {
+                                    self.marks.remove(&id);
+                                    if text.visible_text() == "✓" {
+                                        self.marks.insert(id);
+                                    }
+                                }
+                                MountItem::Delete { id } => {
+                                    self.radios.remove(&id);
+                                    self.parents.remove(&id);
+                                    self.images.remove(&id);
+                                    self.marks.remove(&id);
+                                }
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+            }
+
+            fn is_in(&self, child: NodeId, card: NodeId) -> bool {
+                let mut node = child;
+                while let Some(&parent) = self.parents.get(&node) {
+                    if parent == card {
+                        return true;
+                    }
+                    node = parent;
+                }
+                false
+            }
+
+            fn card(&self, palette: PaletteId) -> NodeId {
+                self.radios
+                    .iter()
+                    .find_map(|(&id, (label, _, _))| (label == palette.label()).then_some(id))
+                    .unwrap()
+            }
+
+            fn snapshot(
+                &self,
+                core: &Core<ApproxTextEngine>,
+                palette: PaletteId,
+            ) -> ([f32; 4], [f32; 4], ImageSource, ResizeMode, ImageOptions) {
+                let card = self.card(palette);
+                let frame = |id| {
+                    let m = core.measure(id).expect("mounted palette frame");
+                    [
+                        m.page.x.0,
+                        m.page.y.0,
+                        m.frame.size.width.0,
+                        m.frame.size.height.0,
+                    ]
+                };
+                let mut images = self.images.iter().filter(|&(&id, _)| self.is_in(id, card));
+                let (&id, (source, mode, options)) =
+                    images.next().expect("the card's real badge image");
+                assert!(images.next().is_none(), "one badge per card");
+                (
+                    frame(card),
+                    frame(id),
+                    source.clone(),
+                    *mode,
+                    options.clone(),
+                )
+            }
+        }
+
+        for pixel_ratio in [1.0, 1.25, 1.5] {
+            let window = Size::new(px(640.0), px(240.0));
+            let mut core = Core::new(ApproxTextEngine, window);
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window,
+                pixel_ratio,
+                ..Default::default()
+            });
+            core.mount_root(&Root::new::<PaletteSelectionFixture>(|| ()));
+            let mut mounted = MountedPalettes::default();
+            mounted.settle(&mut core);
+            let original = PaletteId::ALL.map(|palette| mounted.snapshot(&core, palette));
+            for (_, frame, _, _, _) in &original {
+                for size in [frame[2], frame[3]] {
+                    assert!(
+                        (size - 31.0).abs() * pixel_ratio < 1.0,
+                        "badge drawing size {frame:?} at {pixel_ratio}"
+                    );
+                }
+            }
+
+            // Every card is selected and deselected on the same mounted settings row.
+            for chosen in PaletteId::ALL
+                .into_iter()
+                .skip(1)
+                .chain([PaletteId::default()])
+            {
+                assert!(core.component_event(
+                    mounted.card(chosen),
+                    EventKind::Press,
+                    &EventPayload::None
+                ));
+                mounted.settle(&mut core);
+                for (
+                    palette,
+                    (before_card, before_badge, before_source, before_mode, before_options),
+                ) in PaletteId::ALL.into_iter().zip(&original)
+                {
+                    let card = mounted.card(palette);
+                    let (_, checked, selected) = mounted.radios[&card];
+                    let active = chosen == palette;
+                    assert_eq!(selected, active);
+                    assert_eq!(
+                        checked,
+                        Some(if active {
+                            Checked::True
+                        } else {
+                            Checked::False
+                        })
+                    );
+                    assert_eq!(
+                        mounted
+                            .marks
+                            .iter()
+                            .filter(|&&id| core.measure(id).is_some() && mounted.is_in(id, card))
+                            .count(),
+                        usize::from(active)
+                    );
+                    let (after_card, after_badge, source, mode, options) =
+                        mounted.snapshot(&core, palette);
+                    assert_eq!(
+                        after_card, *before_card,
+                        "card {palette:?} at {pixel_ratio} after {chosen:?}"
+                    );
+                    assert_eq!(
+                        after_badge, *before_badge,
+                        "badge {palette:?} at {pixel_ratio} after {chosen:?}"
+                    );
+                    assert!(
+                        source == *before_source
+                            && mode == *before_mode
+                            && options == *before_options,
+                        "badge asset and drawing options changed for {palette:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[component]
     fn DraftScopeFixture() -> impl IntoElement {
         let preferences = settings::Settings::new();
         let old_root = PathBuf::from(r"C:\texzi-test\original-folder");
@@ -1510,7 +1827,7 @@ mod tests {
         let settings = Rc::new(settings::Settings::new());
         let view = Rc::new(SettingsView::new());
         view.locate(settings::DEFAULT_ENCODING);
-        content(settings, view, signal(None), signal(props.narrow))
+        content(settings, view, signal(None), signal(props.narrow), None)
     }
 
     #[test]

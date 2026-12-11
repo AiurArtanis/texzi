@@ -58,7 +58,6 @@ pub(super) const ZEN_STROKE: &str = "f11";
 pub(super) const ZEN_COMMAND: &str = "texzi.view.toggleZen";
 pub(super) const TYPEWRITER_COMMAND: &str = "texzi.view.toggleTypewriter";
 pub(super) const WRITING_SPOTLIGHT_COMMAND: &str = "texzi.view.toggleWritingSpotlight";
-pub(super) const QUIET_WRITING_COMMAND: &str = "texzi.view.toggleQuietWriting";
 pub(super) const OUTLINE_COMMAND: &str = "texzi.navigation.toggleOutline";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,12 +109,7 @@ impl MenuGroup {
                 "texzi.appearance.light",
                 "texzi.appearance.dark",
             ],
-            Self::Mode => &[
-                TYPEWRITER_COMMAND,
-                WRITING_SPOTLIGHT_COMMAND,
-                ZEN_COMMAND,
-                QUIET_WRITING_COMMAND,
-            ],
+            Self::Mode => &[TYPEWRITER_COMMAND, WRITING_SPOTLIGHT_COMMAND, ZEN_COMMAND],
         }
     }
 }
@@ -208,7 +202,6 @@ pub fn commands() -> Vec<Command> {
     ]);
     for command in &mut commands {
         match command.id.as_str() {
-            ZEN_COMMAND => command.name = "专注模式".into(),
             "texzi.sidebar.toggle" => command.name = "显示／隐藏侧边栏".into(),
             "texzi.markdown.toggleSource" => command.name = "切换富文本／纯文本".into(),
             "texzi.settings.open" => command.name = "外观主题设置".into(),
@@ -296,18 +289,22 @@ pub fn application_shortcuts() -> Vec<nsh_core::prelude::SharedString> {
     shortcuts.into_iter().map(Into::into).collect()
 }
 
-pub fn install(run: Rc<dyn Fn(&str)>, blocked: impl Fn(&str) -> Option<String>, zen_active: bool) {
-    set_application_menu(groups(&run, &blocked, zen_active));
+pub fn install(
+    run: Rc<dyn Fn(&str)>,
+    blocked: impl Fn(&str) -> Option<String>,
+    checks: &[(&str, bool)],
+) {
+    set_application_menu(groups(&run, &blocked, checks));
 }
 
 pub(super) fn groups(
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
-    zen_active: bool,
+    checks: &[(&str, bool)],
 ) -> Vec<MenuItem> {
     MenuGroup::ALL
         .into_iter()
-        .map(|group| MenuItem::submenu(group.label(), entries(group, run, blocked, zen_active)))
+        .map(|group| MenuItem::submenu(group.label(), entries(group, run, blocked, checks)))
         .collect()
 }
 
@@ -315,7 +312,7 @@ pub(super) fn entries(
     group: MenuGroup,
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
-    zen_active: bool,
+    checks: &[(&str, bool)],
 ) -> Vec<MenuItem> {
     let commands = commands();
     let mut entries = Vec::new();
@@ -350,8 +347,8 @@ pub(super) fn entries(
         } else if let Some(label) = displayed_key {
             item = item.label(format!("{}\t{label}", command.name));
         }
-        if id == ZEN_COMMAND {
-            item = item.checked(zen_active).disabled(unavailable);
+        if let Some((_, checked)) = checks.iter().copied().find(|(command, _)| *command == id) {
+            item = item.checked(checked).disabled(unavailable);
         }
         entries.push(item);
     }
@@ -386,7 +383,7 @@ mod tests {
             .iter()
             .find(|command| command.id == ZEN_COMMAND)
             .unwrap();
-        assert_eq!(zen.name, "专注模式");
+        assert_eq!(zen.name, "切换禅模式");
         assert_eq!(displayed_key(zen), Some("F11"));
         assert!(role(ZEN_COMMAND).is_none());
         for obsolete in ["f11", "f1", "mod+shift+p", "mod+p", "mod+e"] {
@@ -456,7 +453,7 @@ mod tests {
     #[test]
     fn every_native_menu_entry_resolves_and_its_accelerator_parses() {
         let commands = commands();
-        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 5, 4]) {
+        for (group, expected_count) in MenuGroup::ALL.into_iter().zip([6, 5, 3]) {
             let items = group.commands().iter().filter(|id| !id.is_empty());
             assert_eq!(items.clone().count(), expected_count, "{}", group.label());
             for id in items {

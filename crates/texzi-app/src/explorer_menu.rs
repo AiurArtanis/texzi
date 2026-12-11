@@ -1,5 +1,7 @@
 //! Per-user registration of the two Explorer folder verbs.
 
+pub mod win_b;
+
 use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString, c_void},

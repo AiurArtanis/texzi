@@ -976,7 +976,8 @@ mod syntect_lines {
     use syntect::parsing::{ScopeStack, SyntaxReference, SyntaxSet};
 
     use super::{EditorHighlighter, EditorText, EditorTextEdit, EditorTokens, Tokens, splice};
-    use crate::syntax::{Parse, find_syntax, loaded, plain, scope_token, syntaxes};
+    use crate::syntax::markdown_headings::{HeadingLine, without_atx};
+    use crate::syntax::{Parse, Token, find_syntax, loaded, plain, scope_token, syntaxes};
 
     /// The parser and the scopes open at a line's start.
     type State = Parse;
@@ -1272,11 +1273,25 @@ mod syntect_lines {
         set: &SyntaxSet,
         capture: bool,
     ) -> Tokens {
+        parse_with_headings(state, line, content, set, capture, None)
+    }
+
+    pub(super) fn parse_with_headings(
+        state: &mut State,
+        line: &str,
+        content: usize,
+        set: &SyntaxSet,
+        capture: bool,
+        mut heading: Option<HeadingLine>,
+    ) -> Tokens {
         let mut tokens = Vec::new();
         let Parse {
             state: parser,
             scopes,
         } = state;
+        if let Some(heading) = heading.as_mut() {
+            heading.start_line(scopes);
+        }
         // A line syntect cannot parse keeps the scopes it started with;
         // the next line starts over from them.
         let Ok(operations) = parser.parse_line(line, set) else {
@@ -1285,26 +1300,65 @@ mod syntect_lines {
         let mut cursor = 0;
         for (index, operation) in operations {
             if capture {
-                push(&mut tokens, cursor..index.min(content), line, scopes);
+                push(
+                    &mut tokens,
+                    cursor..index.min(content),
+                    line,
+                    scopes,
+                    heading.as_mut(),
+                );
             }
             let _ = scopes.apply(&operation);
             cursor = index;
         }
         if capture {
-            push(&mut tokens, cursor..content, line, scopes);
+            push(&mut tokens, cursor..content, line, scopes, heading.as_mut());
         }
         tokens
     }
 
-    /// Adds `range` with the token of its innermost scope that has one,
-    /// merged with the token before when they touch and are alike.
-    fn push(tokens: &mut Tokens, range: std::ops::Range<usize>, line: &str, scopes: &ScopeStack) {
+    fn push(
+        tokens: &mut Tokens,
+        mut range: std::ops::Range<usize>,
+        line: &str,
+        scopes: &ScopeStack,
+        heading: Option<&mut HeadingLine>,
+    ) {
         if range.start >= range.end {
             return;
         }
-        let Some(token) = scope_token(scopes, &line[range.clone()]) else {
-            return;
-        };
+        if let Some(heading) = heading.filter(|heading| range.end > heading.marker.start) {
+            if range.start < heading.marker.start {
+                let prefix = range.start..heading.marker.start;
+                if let Some(token) = scope_token(scopes, &line[prefix.clone()]) {
+                    append(tokens, prefix, token);
+                }
+                range.start = heading.marker.start;
+            }
+            let atx = heading.is_heading(scopes);
+            if atx && range.start < heading.marker.end {
+                let end = range.end.min(heading.marker.end);
+                append(tokens, range.start..end, Token::Keyword);
+                range.start = end;
+            }
+            if range.start < range.end {
+                let text = &line[range.clone()];
+                let token = if atx {
+                    Some(heading.text_token(scopes, text))
+                } else {
+                    without_atx(scopes, text)
+                };
+                if let Some(token) = token {
+                    append(tokens, range, token);
+                }
+            }
+        } else if let Some(token) = scope_token(scopes, &line[range.clone()]) {
+            append(tokens, range, token);
+        }
+    }
+
+    /// Merge touching spans when they use the same semantic token.
+    fn append(tokens: &mut Tokens, range: std::ops::Range<usize>, token: Token) {
         match tokens.last_mut() {
             Some((last, last_token)) if last.end == range.start && *last_token == token => {
                 last.end = range.end;
@@ -1313,6 +1367,9 @@ mod syntect_lines {
         }
     }
 }
+
+#[cfg(all(test, feature = "highlight"))]
+mod markdown_source_tests;
 
 #[cfg(test)]
 mod tests {

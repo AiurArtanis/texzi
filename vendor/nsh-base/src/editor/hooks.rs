@@ -14,7 +14,12 @@
 //! scrolling, which it knows; so a box of the text is placed with what was
 //! last seen and the scrolling since.
 
-use std::{cell::RefCell, ops::Range, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+};
 
 use nsh_core::{
     keymap::Modifiers,
@@ -149,6 +154,7 @@ pub(crate) struct Hooks {
     /// Changes when `place` is measured again.
     placed: Signal<u64>,
     hover: Rc<RefCell<Hover>>,
+    paragraph: Rc<Cell<Option<ParagraphLines>>>,
 }
 
 impl Hooks {
@@ -159,6 +165,50 @@ impl Hooks {
             place: Rc::default(),
             placed: signal(0),
             hover: Rc::default(),
+            paragraph: Rc::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParagraphLines {
+    version: u64,
+    epoch: u64,
+    first: usize,
+    last: usize,
+    start_found: bool,
+    end_found: bool,
+}
+
+impl ParagraphLines {
+    fn at(buffer: &Buffer, line: usize) -> Self {
+        let blank = buffer.first_blank_line(line..line + 1, false).is_some();
+        Self {
+            version: buffer.version(),
+            epoch: buffer.external_epoch,
+            first: line,
+            last: line,
+            start_found: blank,
+            end_found: blank,
+        }
+    }
+
+    fn extend_to(&mut self, buffer: &Buffer, first: usize, last: usize) {
+        if !self.start_found && self.first > first {
+            if let Some(separator) = buffer.first_blank_line(first..self.first, true) {
+                self.first = separator + 1;
+                self.start_found = true;
+            } else {
+                self.first = first;
+            }
+        }
+        if !self.end_found && self.last < last {
+            if let Some(separator) = buffer.first_blank_line(self.last + 1..last + 1, false) {
+                self.last = separator - 1;
+                self.end_found = true;
+            } else {
+                self.last = last;
+            }
         }
     }
 }
@@ -573,6 +623,20 @@ impl Ed {
         self.place_bounds(local)
     }
 
+    pub(crate) fn caret_viewport_bounds(&self) -> Option<(EditorBounds, f32)> {
+        self.text_rev.get();
+        self.sel_rev.get();
+        self.hooks.placed.get();
+        self.rows_top.get();
+        self.scroll_x.get();
+        self.scroll_y.get();
+        let height = self.viewport.get().height.0;
+        if height <= 0.0 {
+            return None;
+        }
+        Some((self.caret_bounds()?, height))
+    }
+
     pub(crate) fn range_bounds(&self, range: EditorRange) -> Vec<EditorBounds> {
         let boxes = {
             let st = self.st.borrow();
@@ -657,46 +721,45 @@ impl Ed {
         (offset >= 0.0 && offset + state.line_height().0 <= height).then_some(offset)
     }
 
-    // Visible band of the editable paragraph, in viewport coordinates.
+    // The anchor paragraph can extend outside the viewport coordinates.
     pub(crate) fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.text_rev.get();
         self.sel_rev.get();
-        let viewport = self.viewport.get();
-        let height = viewport.height.0;
-        let y = (self.rows_top.get() - self.scroll_y.get()).0;
-        let state = self.st.borrow();
-        let line = state.buffer.line_of(state.primary_head());
-        // The layout of a viewport-sized neighborhood is sufficient: when
-        // the paragraph continues past it, its band reaches that view edge.
-        let line_height = state.line_height().0.max(1.0);
-        let visible = ((height / line_height).ceil() as usize + 2).min(1024);
-        let blank = |line: usize| {
-            state.buffer.line_len(line) <= 256 && state.buffer.line_text(line).trim().is_empty()
-        };
-        let line_band = |line: usize, end: bool| {
-            let byte = if end {
-                state.buffer.line_end(line)
-            } else {
-                state.buffer.line_start(line)
-            };
-            state.caret_point(byte).y.0 + y
-        };
-        let mut first = line;
-        let mut last = line;
-        if !blank(line) {
-            while first > line.saturating_sub(visible) && !blank(first - 1) {
-                first -= 1;
-            }
-            let bottom = line
-                .saturating_add(visible)
-                .min(state.buffer.line_count() - 1);
-            while last < bottom && !blank(last + 1) {
-                last += 1;
-            }
+        let height = self.viewport.get().height;
+        if height.0 <= 0.0 {
+            return None;
         }
-        let top = line_band(first, false).clamp(0.0, height);
-        let bottom = (line_band(last, true) + line_height).clamp(0.0, height);
-        (top < bottom && height > 0.0).then_some((top, bottom, height))
+        let rows_top = self.rows_top.get();
+        let scroll = self.scroll_y.get();
+        let y = (rows_top - scroll).0;
+        let state = self.st.borrow();
+        // The active paragraph remains at the selection's origin while
+        // its head moves through the document during an extended selection.
+        let buffer = &state.buffer;
+        let line = buffer.line_of(state.selections.primary().anchor);
+        let mut paragraph = self
+            .hooks
+            .paragraph
+            .get()
+            .filter(|cached| {
+                cached.version == buffer.version()
+                    && cached.epoch == buffer.external_epoch
+                    && (cached.first..=cached.last).contains(&line)
+            })
+            .unwrap_or_else(|| ParagraphLines::at(buffer, line));
+        let rows = rows_in_view(&state, scroll, rows_top, height);
+        // Check only the logical lines needed to reach this viewport. A
+        // later scroll resumes from the already proven paragraph edges.
+        paragraph.extend_to(
+            buffer,
+            state.display.row(rows.start).line,
+            state.display.row(rows.end - 1).line,
+        );
+        self.hooks.paragraph.set(Some(paragraph));
+        let line_height = state.line_height().0.max(1.0);
+        let top = state.caret_point(buffer.line_start(paragraph.first)).y.0 + y;
+        let bottom = state.caret_point(buffer.line_end(paragraph.last)).y.0 + y + line_height;
+        (top < bottom).then_some((top, bottom, height.0))
     }
 
     pub(crate) fn reveal_primary_caret(&self, viewport_top: Option<f32>) {

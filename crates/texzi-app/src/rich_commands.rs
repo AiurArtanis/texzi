@@ -39,6 +39,8 @@ pub(crate) enum Outcome {
 
 const COMMAND_IDS: &[&str] = &[
     crate::rich_owner::COPY_MARKDOWN,
+    INDENT_LIST,
+    OUTDENT_LIST,
     "texzi.markdown.spaceCjk",
     "texzi.markdown.moveBlockUp",
     "texzi.markdown.moveBlockDown",
@@ -58,6 +60,17 @@ const COMMAND_IDS: &[&str] = &[
 ];
 pub(crate) fn handles(id: &str) -> bool {
     COMMAND_IDS.contains(&id)
+}
+
+pub(crate) const INDENT_LIST: &str = "texzi.edit.indent";
+pub(crate) const OUTDENT_LIST: &str = "texzi.edit.outdent";
+
+pub(crate) fn list_indent_direction(id: &str) -> Option<bool> {
+    match id {
+        INDENT_LIST => Some(false),
+        OUTDENT_LIST => Some(true),
+        _ => None,
+    }
 }
 
 fn mark_name(id: &str) -> Option<&'static str> {
@@ -153,6 +166,13 @@ fn check_context(
     projection: &Projection,
     id: &str,
 ) -> Result<(), String> {
+    if let Some(outdent) = list_indent_direction(id) {
+        gate.selection_view().track_selection();
+        if !gate.session().is_editable() {
+            return Err("当前文档为只读，不能调整列表缩进".into());
+        }
+        return crate::rich_owner::list_indentation(state, outdent, None);
+    }
     if let Some(down) = move_direction(id)
         && !gate.can_move_quiet_blocks(down)
     {
@@ -277,6 +297,11 @@ fn build(
         )
     {
         return Err("此命令不接受直接参数，请使用普通入口或现有属性面板".into());
+    }
+    if let Some(outdent) = list_indent_direction(id) {
+        let mut made = None;
+        crate::rich_owner::list_indentation(state, outdent, Some(&mut |tr| made = Some(tr)))?;
+        return Ok(Ok(made.ok_or("列表缩进命令未生成事务")?));
     }
     if let Some(name) = mark_name(id) {
         if !state.selection().empty() {

@@ -78,7 +78,8 @@ use std::{
     cell::{Cell, RefCell},
     future::Future,
     rc::Rc,
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
+    time::Duration,
 };
 
 use nsh_base::{AlertDialogOptions, AlertDialogPresentation};
@@ -104,8 +105,8 @@ use windows::{
         },
         Graphics::{
             Direct2D::{
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
-                ID2D1Brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, ID2D1Brush,
             },
             DirectWrite::{
                 DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
@@ -973,6 +974,7 @@ struct RecoveredDraftRequest {
     dialog: Dialog,
     details: RecoveredDraftDetails,
     workspace_path: Option<String>,
+    recycle_icon: Option<WorkspaceRecycleIcon>,
     actions: Vec<RecoveredDraftChoice>,
     keep: usize,
     save_as: Option<usize>,
@@ -1058,6 +1060,7 @@ impl RecoveredDraftRequest {
             },
             details: RecoveredDraftDetails::default(),
             workspace_path: None,
+            recycle_icon: None,
             actions,
             keep: 0,
             save_as: save_as.map(|_| 2),
@@ -1069,6 +1072,7 @@ impl RecoveredDraftRequest {
         options: AlertDialogOptions,
         name: String,
         directory: String,
+        icon: Option<WorkspaceRecycleIcon>,
     ) -> Option<Self> {
         let mut request = Self::new(options, false)?;
         if !request.actions.contains(&RecoveredDraftChoice::Recycle) {
@@ -1076,6 +1080,7 @@ impl RecoveredDraftRequest {
         }
         request.details.document = Some(name);
         request.workspace_path = Some(directory);
+        request.recycle_icon = icon;
         Some(request)
     }
 
@@ -1134,6 +1139,26 @@ pub fn show_recovered_draft_dialog_with_details(
     show_recovered_request(host, request)
 }
 
+/// Artwork for the native workspace recycle action, tinted by its own button.
+#[derive(Clone, Copy)]
+pub struct WorkspaceRecycleIcon {
+    pub resting_svg: &'static str,
+    /// One complete SVG per line, from resting pose back to resting pose.
+    pub hover_frames: &'static str,
+    pub hover_duration: Duration,
+}
+
+impl WorkspaceRecycleIcon {
+    fn frame(self, elapsed: Duration) -> Option<&'static str> {
+        if elapsed >= self.hover_duration {
+            return None;
+        }
+        let last = self.hover_frames.lines().count().checked_sub(1)?;
+        let index = (elapsed.as_nanos() * last as u128 / self.hover_duration.as_nanos()) as usize;
+        self.hover_frames.lines().nth(index)
+    }
+}
+
 /// Shows the window-bound P3 workspace confirmation. Only a live, explicit
 /// Recycle action returns true. Closing the card or cancelling returns false.
 pub fn show_workspace_recycle_confirmation(
@@ -1141,8 +1166,10 @@ pub fn show_workspace_recycle_confirmation(
     options: AlertDialogOptions,
     name: String,
     directory: String,
+    recycle_icon: WorkspaceRecycleIcon,
 ) -> impl Future<Output = Result<bool, String>> + use<> {
-    let request = RecoveredDraftRequest::workspace_recycle(options, name, directory);
+    let request =
+        RecoveredDraftRequest::workspace_recycle(options, name, directory, Some(recycle_icon));
     let answer = show_recovered_request(host, request);
     async move { Ok(answer.await? == Some(RecoveredDraftChoice::Recycle)) }
 }
@@ -2753,6 +2780,85 @@ struct DialogTexts {
     buttons: Vec<Label>,
 }
 
+const RECYCLE_ICON_SIDE: f32 = 14.0;
+const RECYCLE_ICON_GAP: f32 = 4.0;
+const RECYCLE_ICON_RESERVE: f32 = RECYCLE_ICON_SIDE + RECYCLE_ICON_GAP;
+
+struct RecycleIcon {
+    index: usize,
+    artwork: WorkspaceRecycleIcon,
+    label_width: f32,
+    hover_svg: Cell<Option<&'static str>>,
+    hover_serial: Cell<u64>,
+    bitmap: RefCell<Option<(u32, Color, Arc<crate::image::Frame>, &'static str)>>,
+}
+
+impl RecycleIcon {
+    #[cfg(test)]
+    fn painted_glyph(&self) -> Vec<u8> {
+        self.bitmap.borrow().as_ref().unwrap().2.data().to_vec()
+    }
+
+    fn bounds(&self, button: Bounds<Points>, padding: f32) -> Bounds<Points> {
+        let available = button.size.width.0 - 2.0 * padding - RECYCLE_ICON_RESERVE;
+        rect(
+            button.origin.x.0 + padding + (available - self.label_width).max(0.0) / 2.0,
+            button.origin.y.0 + (button.size.height.0 - RECYCLE_ICON_SIDE) / 2.0,
+            RECYCLE_ICON_SIDE,
+            RECYCLE_ICON_SIDE,
+        )
+    }
+
+    fn frame(
+        &self,
+        scale: f32,
+        ink: Color,
+        reduce_motion: bool,
+    ) -> Option<Arc<crate::image::Frame>> {
+        let svg = if reduce_motion {
+            self.artwork.resting_svg
+        } else {
+            self.hover_svg.get().unwrap_or(self.artwork.resting_svg)
+        };
+        let pixels = (RECYCLE_ICON_SIDE * scale).round().max(1.0) as u32;
+        let mut cache = self.bitmap.borrow_mut();
+        if let Some((size, color, frame, cached_svg)) = cache.as_ref()
+            && (*size, *color, *cached_svg) == (pixels, ink, svg)
+        {
+            return Some(frame.clone());
+        }
+        let frame = crate::image::svg_template_frame(svg, pixels, ink)?;
+        *cache = Some((pixels, ink, frame.clone(), svg));
+        Some(frame)
+    }
+
+    fn draw(&self, cx: &DrawCx<'_>, bounds: Bounds<Points>, ink: Color, reduce_motion: bool) {
+        let Some(bitmap) = self
+            .frame(cx.scale, ink, reduce_motion)
+            .and_then(|frame| frame.bitmap(cx.dc))
+        else {
+            return;
+        };
+        let dest = rect_f(
+            bounds.origin.x.0,
+            bounds.origin.y.0,
+            RECYCLE_ICON_SIDE,
+            RECYCLE_ICON_SIDE,
+        );
+        // SAFETY: the bitmap belongs to the drawing context's current D2D device.
+        unsafe {
+            cx.dc.DrawBitmap(
+                &bitmap,
+                Some(&dest),
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+        }
+    }
+}
+
 /// A dialog's laid-out state, made again when the surface's size or text
 /// scale changes.
 struct DialogLayout {
@@ -2787,6 +2893,7 @@ struct DialogItem {
     default: Option<usize>,
     styles: Vec<DialogButtonStyle>,
     texts: DialogTexts,
+    recycle_icon: Option<RecycleIcon>,
     layout: RefCell<Option<DialogLayout>>,
     hover: Cell<Option<usize>>,
     pressed: Cell<Option<Target>>,
@@ -2801,6 +2908,54 @@ struct DialogItem {
 }
 
 impl DialogItem {
+    fn button_icon(&self, index: usize) -> Option<&RecycleIcon> {
+        self.recycle_icon
+            .as_ref()
+            .filter(|icon| icon.index == index)
+    }
+
+    fn recycle_hover(&self, over: Option<usize>, animate: bool) {
+        let Some(icon) = &self.recycle_icon else {
+            return;
+        };
+        let generation = icon.hover_serial.get().wrapping_add(1);
+        icon.hover_serial.set(generation);
+        icon.hover_svg.set(None);
+        if !animate || over != Some(icon.index) {
+            return;
+        }
+        let Some(surface) = Surface::by_key(self.key) else {
+            return;
+        };
+        if surface.environment.get().reduce_motion {
+            return;
+        }
+        let serial = self.serial;
+        let index = icon.index;
+        let mut started = None;
+        surface.on_draw_frame(move |surface, now| {
+            let Some(card) = find_dialog(surface, serial) else {
+                return false;
+            };
+            let Some(icon) = card.button_icon(index) else {
+                return false;
+            };
+            if icon.hover_serial.get() != generation || card.closing.get() {
+                return false;
+            }
+            let elapsed = Duration::from_secs_f64((now - *started.get_or_insert(now)).max(0.0));
+            let frame = if surface.environment.get().reduce_motion {
+                None
+            } else {
+                icon.artwork.frame(elapsed)
+            };
+            if icon.hover_svg.replace(frame) != frame {
+                card.invalidate();
+            }
+            frame.is_some()
+        });
+    }
+
     fn button_pad(&self) -> f32 {
         if self.sheet {
             metrics::SHEET_TEXT_PAD
@@ -2836,7 +2991,12 @@ impl DialogItem {
                 Part::SummaryStats => t.summary_stats.as_ref(),
                 Part::Button(i) => t.buttons.get(i),
             };
-            label.map_or((0.0, 0.0), |l| l.measure(width))
+            let (width, height) = label.map_or((0.0, 0.0), |l| l.measure(width));
+            let icon_width = match part {
+                Part::Button(index) if self.button_icon(index).is_some() => RECYCLE_ICON_RESERVE,
+                _ => 0.0,
+            };
+            (width + icon_width, height)
         };
         let geometry = if self.sheet {
             layout_sheet(
@@ -2892,8 +3052,14 @@ impl DialogItem {
         if let (Some(l), Some(r)) = (&t.summary_stats, geometry.summary_stats) {
             l.fit(r.size.width.0, r.size.height.0);
         }
-        for (l, r) in t.buttons.iter().zip(&geometry.buttons) {
-            l.fit(r.size.width.0 - 2.0 * self.button_pad(), r.size.height.0);
+        for (index, (l, r)) in t.buttons.iter().zip(&geometry.buttons).enumerate() {
+            let icon_width = self
+                .button_icon(index)
+                .map_or(0.0, |_| RECYCLE_ICON_RESERVE);
+            l.fit(
+                r.size.width.0 - 2.0 * self.button_pad() - icon_width,
+                r.size.height.0,
+            );
         }
         *layout = Some(DialogLayout {
             size,
@@ -3458,7 +3624,15 @@ impl Hosted for DialogItem {
                     text
                 }
             };
-            label.draw(cx, r.origin.x.0 + self.button_pad(), r.origin.y.0, text);
+            let pad = self.button_pad();
+            let mut text_x = r.origin.x.0 + pad;
+            if let Some(icon) = self.button_icon(i) {
+                let reduce_motion = Surface::by_key(self.key)
+                    .is_none_or(|surface| surface.environment.get().reduce_motion);
+                icon.draw(cx, icon.bounds(*r, pad), text, reduce_motion);
+                text_x += RECYCLE_ICON_RESERVE;
+            }
+            label.draw(cx, text_x, r.origin.y.0, text);
             if self.keyboard.get() && self.focus.get() == Some(i) {
                 let ring = rect(
                     r.origin.x.0 - 3.0,
@@ -3490,11 +3664,15 @@ impl Hosted for DialogItem {
             return true;
         }
         let target = self.target(event.x, event.y);
-        let over = match target {
-            Target::Button(i) => Some(i),
+        let over = match (target, event.kind) {
+            (Target::Button(i), PointerKind::Move | PointerKind::Down | PointerKind::Up) => Some(i),
             _ => None,
         };
         if self.hover.replace(over) != over {
+            self.recycle_hover(
+                over,
+                event.kind == PointerKind::Move && !event.touch && !event.pen,
+            );
             self.invalidate();
         }
         match event.kind {
@@ -3656,6 +3834,21 @@ fn show_dialog_item(
     };
     let serial = next_serial();
     let keyboard = recovery.is_some();
+    let recycle_icon = recovery.as_ref().and_then(|(request, _, _)| {
+        let artwork = request.recycle_icon?;
+        let index = request
+            .actions
+            .iter()
+            .position(|action| *action == RecoveredDraftChoice::Recycle)?;
+        Some(RecycleIcon {
+            index,
+            artwork,
+            label_width: texts.buttons[index].measure(f32::INFINITY).0,
+            hover_svg: Cell::new(None),
+            hover_serial: Cell::new(0),
+            bitmap: RefCell::new(None),
+        })
+    });
     let (recovered, reply) = match recovery {
         Some((request, sender, capture)) => (
             Some(RecoveredDraftStyle::new(serial, capture, request)),
@@ -3679,6 +3872,7 @@ fn show_dialog_item(
         default: if sheet { None } else { default },
         styles,
         texts,
+        recycle_icon,
         layout: RefCell::new(None),
         hover: Cell::new(None),
         pressed: Cell::new(None),
@@ -3832,9 +4026,13 @@ pub(crate) fn show_recycle_for_access_test(
         .destructive("recycle", "Recycle")
         .close_on_escape(true)
         .close_on_backdrop_press(true);
-    let request =
-        RecoveredDraftRequest::workspace_recycle(options, name.to_owned(), directory.to_owned())
-            .unwrap();
+    let request = RecoveredDraftRequest::workspace_recycle(
+        options,
+        name.to_owned(),
+        directory.to_owned(),
+        Some(test_recycle_icon()),
+    )
+    .unwrap();
     let (sender, reply) = oneshot::channel();
     show_dialog_item(
         surface,
@@ -3844,6 +4042,238 @@ pub(crate) fn show_recycle_for_access_test(
     )
     .expect("workspace recycle dialog");
     reply
+}
+
+#[cfg(test)]
+fn test_recycle_icon() -> WorkspaceRecycleIcon {
+    let track =
+        include_str!("../../../crates/texzi-app/assets/origami-icons/motion/trash-outline.frames");
+    let (duration, frames) = track
+        .split("\n\n")
+        .next()
+        .unwrap()
+        .split_once('\n')
+        .unwrap();
+    WorkspaceRecycleIcon {
+        resting_svg: frames.lines().last().unwrap(),
+        hover_frames: frames,
+        hover_duration: Duration::from_millis(duration.parse().unwrap()),
+    }
+}
+
+#[cfg(test)]
+fn draw_recycle_dialog_for_test(
+    gfx: &crate::gfx::Gfx,
+    card: &DialogItem,
+    size: (f32, f32),
+    scale: f32,
+) -> crate::render::Pixels {
+    use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U;
+    let pixels = (
+        (size.0 * scale).round() as u32,
+        (size.1 * scale).round() as u32,
+    );
+    let target = crate::render::target_bitmap(&gfx.dc, pixels, scale).unwrap();
+    // SAFETY: the software context draws only to this owned target. The target is
+    // detached before readback or the context's destruction.
+    unsafe {
+        gfx.dc.SetDpi(96.0 * scale, 96.0 * scale);
+        gfx.dc.SetTarget(&target);
+        gfx.dc.BeginDraw();
+        gfx.dc.Clear(None);
+        let mut cx = DrawCx::new(gfx, scale, false, 0.0).unwrap();
+        cx.offscreen = true;
+        card.draw(&mut cx, size);
+        drop(cx);
+        gfx.dc.EndDraw(None, None).unwrap();
+        gfx.dc.SetTarget(None);
+    }
+    crate::render::read_back(
+        &gfx.dc,
+        &target,
+        D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: pixels.0,
+            bottom: pixels.1,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn native_workspace_recycle_paints_the_icon_inside_only_the_destructive_button() {
+    let _graphics = crate::render::ReleaseTestGraphics;
+    let gfx = crate::gfx::Gfx::warp_for_test().expect("offline WARP device");
+    let high_contrast = DialogContrast {
+        window: Color(0x1620_33ff),
+        text: Color(0xfff6_e0ff),
+        button: Color(0x3731_45ff),
+        button_text: Color(0xfebd_e1ff),
+        highlight: Color(0x4c60_00ff),
+        highlight_text: Color(0xdfff_afff),
+    };
+    for (width, scale, contrast) in [(960, 1.0, None), (335, 1.25, Some(high_contrast))] {
+        let surface = Surface::new(Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        let size = (width as f32, 480.0);
+        surface.resized(
+            (
+                (size.0 * scale).round() as u32,
+                (size.1 * scale).round() as u32,
+            ),
+            scale,
+        );
+        let mut answer = show_recycle_for_access_test(&surface, "Synthetic", r"C:\Synthetic");
+        let dialog = recovery_accessibility(&surface, ROOT_ID).unwrap();
+        let card = &dialog.0;
+        card.recovered
+            .as_ref()
+            .unwrap()
+            .appearance
+            .set(RecoveredAppearance {
+                capture: false,
+                contrast,
+            });
+        let geometry = card.geometry(size);
+        assert_eq!(card.focus.get(), Some(0));
+        assert!(card.button_icon(0).is_none());
+        let icon = card
+            .button_icon(1)
+            .expect("icon belongs to the Recycle action");
+        let bounds = icon.bounds(geometry.buttons[1], card.button_pad());
+        assert_eq!(bounds.size.width.0, 14.0);
+        assert_eq!(bounds.size.height.0, 14.0);
+        assert!(bounds.origin.x.0 >= geometry.buttons[1].origin.x.0 + card.button_pad());
+        assert_eq!(
+            bounds.origin.y.0,
+            geometry.buttons[1].origin.y.0 + (geometry.buttons[1].size.height.0 - 14.0) / 2.0
+        );
+        let with_icon = draw_recycle_dialog_for_test(&gfx, card, size, scale);
+        let ink = icon.bitmap.borrow();
+        let (pixels, color, bitmap, _) = ink
+            .as_ref()
+            .expect("the actual native dialog drew the icon");
+        assert_eq!(bitmap.size(), (*pixels, *pixels));
+        assert!(bitmap.data().chunks_exact(4).any(|sample| sample[3] > 200));
+        if let Some(contrast) = contrast {
+            assert_eq!(*color, contrast.button_text);
+        } else {
+            assert!([Color(0xa32c_3aff), Color(0xff9c_a6ff)].contains(color));
+        }
+        drop(ink);
+        let mut colors = std::collections::HashSet::new();
+        let x0 = (bounds.origin.x.0 * scale).ceil() as usize;
+        let y0 = (bounds.origin.y.0 * scale).ceil() as usize;
+        let x1 = ((bounds.origin.x.0 + 14.0) * scale).floor() as usize;
+        let y1 = ((bounds.origin.y.0 + 14.0) * scale).floor() as usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let from = (y * with_icon.width as usize + x) * 4;
+                colors.insert(&with_icon.data[from..from + 4]);
+            }
+        }
+        assert!(colors.len() > 4, "the 14 DIP slot contains rendered ink");
+        if let Some(contrast) = contrast {
+            card.hover.set(Some(1));
+            draw_recycle_dialog_for_test(&gfx, card, size, scale);
+            assert_eq!(
+                icon.bitmap.borrow().as_ref().unwrap().1,
+                contrast.highlight_text
+            );
+        }
+        assert!(dialog.invoke(0));
+        surface.ui_thread().dispatch_pending_calls();
+        assert_eq!(answer.try_recv().unwrap(), RecoveredDraftChoice::Continue);
+        drop(dialog);
+        surface.ui_thread().dispatch_pending_calls();
+    }
+}
+
+#[test]
+fn native_workspace_recycle_hover_plays_once_and_reduces_to_its_resting_ink() {
+    let _graphics = crate::render::ReleaseTestGraphics;
+    let gfx = crate::gfx::Gfx::warp_for_test().expect("offline WARP device");
+    let surface = Surface::new(Environment {
+        reduce_motion: true,
+        ..Environment::default()
+    });
+    let size = (335.0, 480.0);
+    surface.resized((335, 480), 1.0);
+    let mut answer = show_recycle_for_access_test(&surface, "Synthetic", r"C:\Synthetic");
+    let dialog = recovery_accessibility(&surface, ROOT_ID).unwrap();
+    let button = dialog.0.geometry(size).buttons[1];
+    let card = &dialog.0;
+    let icon = card.button_icon(1).unwrap();
+    let paint = || {
+        draw_recycle_dialog_for_test(&gfx, card, size, 1.0);
+        icon.painted_glyph()
+    };
+    let pointer = |kind| ItemPointer {
+        kind,
+        x: button.origin.x.0 + button.size.width.0 / 2.0,
+        y: button.origin.y.0 + button.size.height.0 / 2.0,
+        clicks: 0,
+        button: 0,
+        modifiers: Default::default(),
+        pointer: 1,
+        touch: false,
+        pen: false,
+    };
+    let set_reduction = |reduce_motion| {
+        let mut environment = surface.environment.get();
+        environment.reduce_motion = reduce_motion;
+        surface.environment.set(environment);
+    };
+    let rest = paint();
+    set_reduction(false);
+    assert!(card.pointer(&pointer(PointerKind::Move)));
+    surface.test_draw_clients_at(1.0);
+    let beginning = paint();
+    surface.test_draw_clients_at(1.252);
+    let middle = paint();
+    surface.test_draw_clients_at(1.561);
+    let end = paint();
+    surface.test_draw_clients_at(2.0);
+    let still = paint();
+    assert!(card.pointer(&pointer(PointerKind::Leave)));
+    assert!(card.pointer(&pointer(PointerKind::Move)));
+    surface.test_draw_clients_at(3.0);
+    surface.test_draw_clients_at(3.252);
+    let reentered = paint();
+    assert!(card.pointer(&pointer(PointerKind::Leave)));
+    let after_leave = paint();
+    assert!(card.pointer(&pointer(PointerKind::Move)));
+    surface.test_draw_clients_at(4.0);
+    surface.test_draw_clients_at(4.252);
+    let before_reduced = paint();
+    set_reduction(true);
+    let reduced = paint();
+    surface.test_draw_clients_at(4.640);
+    assert_eq!(paint(), rest);
+    assert_eq!(card.focus.get(), Some(0));
+    assert!(dialog.invoke(0));
+    surface.ui_thread().dispatch_pending_calls();
+    assert_eq!(answer.try_recv().unwrap(), RecoveredDraftChoice::Continue);
+    drop(dialog);
+    surface.ui_thread().dispatch_pending_calls();
+
+    assert!(
+        rest == beginning && rest == end && rest == still && rest == after_leave && rest == reduced
+    );
+    assert!(middle == reentered && middle == before_reduced);
+    let delta = rest
+        .chunks_exact(4)
+        .zip(middle.chunks_exact(4))
+        .filter(|(first, later)| first != later)
+        .count();
+    eprintln!("recycle slot at 252ms changed {delta} native raster pixels");
+    assert!(
+        delta > 0,
+        "the actual native button's glyph does not animate"
+    );
 }
 
 #[cfg(test)]

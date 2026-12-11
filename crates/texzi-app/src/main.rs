@@ -36,6 +36,8 @@ mod native_menu;
 #[cfg(windows)]
 mod origami;
 #[cfg(windows)]
+mod origami_icons;
+#[cfg(windows)]
 mod palette_icons;
 #[cfg(windows)]
 mod rich_links;
@@ -46,8 +48,8 @@ mod syntax_matrix_tests;
 #[cfg(windows)]
 mod tab_transfer;
 #[cfg(windows)]
-mod zen_state;
-
+mod update_deploy;
+#[cfg(windows)]
 #[cfg(windows)]
 use texzi_app::{explorer_menu, quick_open, workspace};
 
@@ -124,15 +126,16 @@ mod app {
         rich_classes_for_editor(false, false, crate::origami::font_size("richBody"))
     }
 
+    #[cfg(test)]
     pub(crate) fn rich_classes_for_editor(
         wide: bool,
         zen: bool,
         body_size: f32,
     ) -> nsh_base::rich_editor::view::RichEditorClasses {
         let inset = if zen {
-            "p-0"
+            "pt-[24px]"
         } else if wide {
-            "px-[44px] pt-[24px] pb-8"
+            "px-[44px] pt-[16px] pb-8"
         } else {
             "p-4"
         };
@@ -148,63 +151,59 @@ mod app {
         let mut classes = nsh_base::rich_editor::view::RichEditorClasses::default();
         let default_body_size = crate::origami::font_size("richBody");
         let scale = body_size / default_body_size;
-        let typography = |size, leading, style| {
+        let typography = |size, leading, style: &str| {
             format!(
                 "text-[{:.2}px] leading-[{:.2}px] {style}",
                 size * scale,
                 leading * scale
             )
         };
-        let size_only = |size, style| format!("text-[{:.2}px] {style}", size * scale);
-        classes.content = Some(typography(default_body_size, 26.0, inset).into());
+        let size_only = |size, style: &str| format!("text-[{:.2}px] {style}", size * scale);
+        let space = |axis, value| format!("{axis}-[{:.2}px]", value * scale);
+        let margins = |top, bottom| format!("{} {}", space("mt", top), space("mb", bottom));
+        classes.content = Some(typography(default_body_size, 24.0, inset).into());
         classes.image_paragraph = Some(size_only(
             12.0,
-            "max-w-[340px] min-h-[59px] justify-center rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] mt-[23px] text-(--ink-2)",
+            &format!("max-w-[340px] min-h-[59px] justify-center rounded-[9px] bg-muted border border-(--chrome-edge) px-[12px] py-[8px] text-(--ink-2) {}", margins(12.0, 10.0)),
         ).into());
-        classes.nodes = Some(BTreeMap::from([
-            ("paragraph".into(), "mb-[10px]".into()),
+        let outer_list = format!("{} {}", space("pl", 22.0), margins(4.0, 10.0));
+        let quote_edge = if zen {
+            "border-(--iris)"
+        } else {
+            "border-(--active-paper-edge)"
+        };
+        let mut nodes = BTreeMap::from([
+            ("paragraph".into(), space("mb", 10.0)),
             ("heading".into(), "font-semibold".into()),
             (
-                "heading[level=1]".into(),
-                typography(26.0, 40.0, "mt-[10px] mb-[12px] text-(--syn-h1)"),
-            ),
-            (
-                "heading[level=2]".into(),
-                typography(21.0, 32.0, "mt-[14px] mb-[10px] text-(--syn-h2)"),
-            ),
-            (
-                "heading[level=3]".into(),
-                typography(18.0, 28.0, "mt-[12px] mb-[8px] text-(--syn-h3)"),
-            ),
-            (
-                "heading[level=4]".into(),
-                typography(16.0, 26.0, "mt-[10px] mb-[6px] text-(--syn-h4)"),
-            ),
-            (
-                "heading[level=5]".into(),
-                typography(15.0, 26.0, "mt-[8px] mb-[4px] text-(--syn-h5)"),
-            ),
-            (
-                "heading[level=6]".into(),
-                typography(14.0, 24.0, "mt-[8px] mb-[4px] tracking-[0.02em] text-(--syn-h6)"),
-            ),
-            (
                 "codeBlock".into(),
-                typography(13.0, 21.0, "font-mono max-w-[732px] rounded-lg bg-muted border border-(--chrome-edge) px-[14px] py-[10px] my-[6px]"),
+                typography(
+                    13.0,
+                    21.0,
+                    &format!(
+                        "font-mono max-w-[732px] rounded-lg bg-muted border border-(--chrome-edge) px-[14px] py-[10px] {}",
+                        margins(12.0, 12.0)
+                    ),
+                ),
             ),
             (
                 "blockquote".into(),
-                if zen {
-                    "border-l-[3px] border-(--iris) rounded-r-lg bg-muted text-(--ink-2) px-4 py-[6px] mt-[21px] mb-[10px]"
-                } else {
-                    "border-l-[3px] border-(--active-paper-edge) rounded-r-lg bg-muted text-(--ink-2) px-4 py-[6px] my-[10px]"
-                }.into(),
+                format!(
+                    "border-l-[3px] {quote_edge} rounded-r-lg bg-muted text-(--ink-2) px-[14px] py-[8px] {}",
+                    margins(12.0, 12.0)
+                ),
             ),
-            ("bulletList".into(), "pl-5 my-1".into()),
-            ("orderedList".into(), "pl-5 my-1".into()),
+            ("bulletList".into(), outer_list.clone()),
+            ("orderedList".into(), outer_list.clone()),
+            ("taskList".into(), outer_list),
+            ("listItem".into(), space("mb", 3.0)),
+            ("taskItem".into(), space("mb", 3.0)),
             (
                 "table".into(),
-                "mt-[42px] mb-[10px] rounded-[10px] overflow-hidden border-(--active-paper-edge)".into(),
+                format!(
+                    "rounded-[10px] overflow-hidden border-(--active-paper-edge) {}",
+                    margins(14.0, 12.0)
+                ),
             ),
             (
                 "tableCell".into(),
@@ -212,8 +211,39 @@ mod app {
             ),
             (
                 "tableHeader".into(),
-                size_only(14.0, "font-semibold bg-muted border-border px-[14px] py-1"),
+                size_only(14.0, "font-semibold border-border px-[14px] py-1"),
             ),
+        ]);
+        for (level, size, leading, top, bottom) in [
+            (1, 26.0, 36.0, 24.0, 12.0),
+            (2, 21.0, 30.0, 22.0, 8.0),
+            (3, 18.0, 26.0, 18.0, 6.0),
+            (4, 16.0, 24.0, 14.0, 4.0),
+            (5, 15.0, 23.0, 12.0, 4.0),
+            (6, 14.0, 22.0, 10.0, 4.0),
+        ] {
+            nodes.insert(
+                format!("heading[level={level}]"),
+                typography(
+                    size,
+                    leading,
+                    &format!("text-(--syn-h{level}) {}", margins(top, bottom)),
+                ),
+            );
+        }
+        classes.nodes = Some(nodes);
+        classes.block_contexts = Some(BTreeMap::from([
+            ("imageParagraph".into(), margins(12.0, 10.0)),
+            (
+                "nestedList".into(),
+                format!("{} {}", space("pl", 20.0), margins(3.0, 2.0)),
+            ),
+            ("listParagraph".into(), "mb-0".into()),
+            ("subsequentListParagraph".into(), space("mt", 6.0)),
+            ("lastListItem".into(), "mb-0".into()),
+            ("headingTwoAfterOne".into(), space("mt", 12.0)),
+            ("firstDocumentBlock".into(), "mt-0".into()),
+            ("lastDocumentParagraph".into(), "mb-0".into()),
         ]));
         classes.marks = Some(BTreeMap::from([
             ("bold".into(), "font-bold".into()),
@@ -274,6 +304,8 @@ mod app {
                 app_id: "dev.texzi.tx00".to_owned(),
                 size: (960, 640),
                 host_full_screen_shortcut: false,
+                work_area_window: Some(crate::app_shell::WORK_AREA_WINDOW),
+                uia_keyboard_sink_id: Some(crate::app_shell::BLITZ_KEYBOARD_INPUT_ID),
                 ..Default::default()
             },
         )

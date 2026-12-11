@@ -1,7 +1,7 @@
 use super::*;
 use nsh_core::{ContextMenuEvent, overlay::Align};
 
-const SPLIT_DOWN_ICON: &str = "M3 5h18v14H3zM3 12h18";
+const SPLIT_DOWN_ICON: &str = "split-vertical";
 const SPLIT_RIGHT: &str = "texzi.group.splitRight";
 const SPLIT_DOWN: &str = "texzi.group.splitDown";
 pub(super) const OMNIBAR_HEIGHT: f32 = 32.0;
@@ -30,6 +30,7 @@ pub(super) fn split_control(shell: Rc<Shell>) -> View {
         }
     });
     let preferred = shell.preferred_split;
+    let second_active = shell.second_active;
     let split = shell.split;
     let settings_pane = shell.settings_pane;
     let handoff = shell.handoff_pending;
@@ -63,7 +64,10 @@ pub(super) fn split_control(shell: Rc<Shell>) -> View {
             }
         })
         .child(dynamic(move || {
-            shell_glyph(direction(preferred.get()).1, 16.0).into_element()
+            crate::origami_icons::state_glyph(direction(preferred.get()).1, 16.0, move || {
+                second_active.get()
+            })
+            .into_element()
         }));
     let menu = nsh_base::menu()
         .open(move || Some(open.get()))
@@ -84,7 +88,11 @@ pub(super) fn split_control(shell: Rc<Shell>) -> View {
                 .role(AccessibilityRole::Button)
                 .label("选择拆分方向")
                 .disabled(disabled)
-                .child(shell_glyph(CHEVRON_DOWN_ICON, 10.0)),
+                .child(crate::origami_icons::state_glyph(
+                    CHEVRON_DOWN_ICON,
+                    10.0,
+                    move || open.get(),
+                )),
         )
         .on_open_change(move |event: &nsh_base::MenuEvent| {
             if let nsh_base::MenuEvent::OpenChange(shown, _) = event {

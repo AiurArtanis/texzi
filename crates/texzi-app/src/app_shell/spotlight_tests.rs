@@ -1,4 +1,8 @@
 //! The rendered workbench's real Command keymap and controlled query.
+mod frame_menu;
+mod list_indent;
+mod live_material;
+mod native_mode_checks;
 mod rich_origin;
 mod wiki_link;
 
@@ -7,6 +11,7 @@ use crate::editor_owner::NativeView;
 use nsh_core::{
     AccessibilityRole, ApproxTextEngine, Command, Core, EventKind, EventPayload, Measurement,
     MountItem, NodeId, Op, PayloadValue, ROOT_ID, Size,
+    desktop::{DesktopCommand, MenuItem},
     element::{Environment, JsEvent, Root, RustCall, RustOp, ToJs},
     keymap::{KeyMatch, Keymap, Keystroke},
     platform::Os,
@@ -99,6 +104,7 @@ struct Harness {
     focus_request: Option<NodeId>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
+    find_input: Option<NodeId>,
     scope_buttons: HashMap<String, NodeId>,
     results: Option<(NodeId, u32)>,
     list: Option<NodeId>,
@@ -110,6 +116,11 @@ struct Harness {
     active_descendants: HashMap<NodeId, NodeId>,
     texts: BTreeMap<NodeId, String>,
     list_scroll: Option<Point<Points>>,
+    frame_regions: HashMap<String, NodeId>,
+    menu_nodes: HashMap<NodeId, nsh_core::Accessibility>,
+    format_buttons: HashSet<NodeId>,
+    installed_menu: Option<Arc<[MenuItem]>>,
+    popup_items: Arc<[MenuItem]>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -140,6 +151,7 @@ impl Harness {
             focus_request: None,
             trigger: None,
             input: None,
+            find_input: None,
             scope_buttons: HashMap::new(),
             results: None,
             list: None,
@@ -151,6 +163,11 @@ impl Harness {
             active_descendants: HashMap::new(),
             texts: BTreeMap::new(),
             list_scroll: None,
+            frame_regions: HashMap::new(),
+            menu_nodes: HashMap::new(),
+            format_buttons: HashSet::new(),
+            installed_menu: None,
+            popup_items: Arc::default(),
             _runtime: runtime,
         };
         harness.settle();
@@ -193,6 +210,22 @@ impl Harness {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
+                        if let Some(area) = props
+                            .test_id
+                            .as_deref()
+                            .filter(|id| id.starts_with("texzi.frame."))
+                        {
+                            self.frame_regions.insert(area.to_owned(), *id);
+                        }
+                        if matches!(
+                            a11y.role,
+                            AccessibilityRole::Menu
+                                | AccessibilityRole::Menuitem
+                                | AccessibilityRole::MenuItemCheckbox
+                                | AccessibilityRole::MenuItemRadio
+                        ) {
+                            self.menu_nodes.insert(*id, a11y.clone());
+                        }
                         if a11y.role == AccessibilityRole::Option {
                             self.option_nodes.insert(*id);
                             if let Some(label) = a11y.label.as_deref() {
@@ -232,6 +265,20 @@ impl Harness {
                         } => {
                             self.focus_request = Some(id);
                         }
+                        MountItem::Command {
+                            command: Command::Desktop(command),
+                            ..
+                        } => match *command {
+                            DesktopCommand::SetMenu(items) => self.installed_menu = items,
+                            DesktopCommand::PopupMenu { items, .. } => self.popup_items = items,
+                            _ => {}
+                        },
+                        MountItem::ViewProps { id, props }
+                            if props.accessibility.role == AccessibilityRole::Button
+                                && props.accessibility.label.as_deref() == Some("格式命令") =>
+                        {
+                            self.format_buttons.insert(id);
+                        }
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Button
                                 && props.accessibility.label.as_deref()
@@ -248,6 +295,11 @@ impl Harness {
                         {
                             self.scope_buttons
                                 .insert(props.accessibility.label.unwrap().to_string(), id);
+                        }
+                        MountItem::Input { id, config }
+                            if config.placeholder == "查找文字" && config.auto_focus =>
+                        {
+                            self.find_input = Some(id);
                         }
                         MountItem::Input { id, config }
                             if config.placeholder == "搜索文件、命令或设置…" =>
@@ -288,6 +340,7 @@ impl Harness {
                             self.parents.remove(&id);
                         }
                         MountItem::Delete { id } => {
+                            self.format_buttons.remove(&id);
                             if self.list == Some(id) {
                                 self.list = None;
                                 self.list_layout = None;
@@ -295,6 +348,9 @@ impl Harness {
                             }
                             if self.input == Some(id) {
                                 self.input = None;
+                            }
+                            if self.find_input == Some(id) {
+                                self.find_input = None;
                             }
                             if self.results.is_some_and(|(label, _)| id == label) {
                                 self.results = None;
@@ -306,6 +362,8 @@ impl Harness {
                             self.hidden.remove(&id);
                             self.active_descendants.remove(&id);
                             self.texts.remove(&id);
+                            self.frame_regions.retain(|_, node| *node != id);
+                            self.menu_nodes.remove(&id);
                         }
                         _ => {}
                     }

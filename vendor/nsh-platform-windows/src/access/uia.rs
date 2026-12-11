@@ -144,6 +144,25 @@ struct Target {
     view: NshView,
 }
 
+impl Target {
+    fn is_keyboard_sink(&self) -> bool {
+        self.surface.uia_keyboard_sink_id.get().is_some_and(|id| {
+            let view = self.view.state();
+            view.kind == ViewKind::Input && view.props.test_id.as_deref() == Some(id)
+        })
+    }
+
+    fn require_document_value(&self) -> Result<()> {
+        if self.is_keyboard_sink() {
+            // The input's native value is only the keyboard and IME buffer.
+            // A previously acquired interface must not edit that buffer either.
+            Err(not_supported())
+        } else {
+            Ok(())
+        }
+    }
+}
+
 fn surface_of(key: u64) -> Result<Rc<Surface>> {
     Surface::by_key(key).ok_or_else(not_available)
 }
@@ -387,6 +406,24 @@ pub(super) fn recovery_focus_changed(surface: &Surface, window_id: NodeId) {
 fn property_changed(provider: &IRawElementProviderSimple, id: UIA_PROPERTY_ID, old: Var, new: Var) {
     // SAFETY: the values live through the call.
     let _ = unsafe { UiaRaiseAutomationPropertyChangedEvent(provider, id, &old.0, &new.0) };
+}
+
+pub(super) fn accelerator_key_changed(
+    surface: &Rc<Surface>,
+    view: &NshView,
+    old: Option<&str>,
+    new: Option<&str>,
+) {
+    if target(surface.key(), view.id()).is_err() {
+        return;
+    }
+    let provider = simple(surface.key(), Some(view));
+    property_changed(
+        &provider,
+        UIA_AcceleratorKeyPropertyId,
+        Var::opt_str(old),
+        Var::opt_str(new),
+    );
 }
 
 fn toggle_state(c: Option<Checked>) -> ToggleState {
@@ -892,7 +929,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                         )
                 }
                 UIA_RangeValuePatternId => super::range_of(a, control).is_some(),
-                UIA_ValuePatternId => s.kind == ViewKind::Input,
+                UIA_ValuePatternId => s.kind == ViewKind::Input && !t.is_keyboard_sink(),
                 UIA_ScrollPatternId => s.scroll.is_some(),
                 _ => false,
             }
@@ -925,6 +962,9 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
                 })
             }
             UIA_AutomationIdPropertyId => Var::opt_str(view.state().props.test_id.as_deref()),
+            UIA_AcceleratorKeyPropertyId if control == Control::Button => {
+                Var::opt_str(view.state().accelerator_key.as_deref())
+            }
             UIA_HelpTextPropertyId => {
                 let s = view.state();
                 Var::opt_str(super::help_of(&s.props.accessibility, Some(control)).as_deref())
@@ -1119,6 +1159,7 @@ impl IInvokeProvider_Impl for Element_Impl {
 impl IValueProvider_Impl for Element_Impl {
     fn SetValue(&self, value: &PCWSTR) -> Result<()> {
         let t = self.enabled()?;
+        t.require_document_value()?;
         // SAFETY: UIA passes a NUL-terminated string.
         let text = unsafe { value.to_string() }.map_err(|_| not_supported())?;
         if crate::text_input::set_accessible_value(&t.surface, &t.view, &text) {
@@ -1130,12 +1171,14 @@ impl IValueProvider_Impl for Element_Impl {
 
     fn Value(&self) -> Result<BSTR> {
         let t = self.target()?;
+        t.require_document_value()?;
         let v = crate::text_input::accessible_value(&t.view).unwrap_or_default();
         Ok(BSTR::from(v.text))
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
         let t = self.target()?;
+        t.require_document_value()?;
         let v = crate::text_input::accessible_value(&t.view);
         Ok(v.is_none_or(|v| v.read_only).into())
     }
@@ -1452,6 +1495,252 @@ mod tests {
                     && matches!(args.as_slice(),
                         [("actionName", PayloadValue::Str(action))] if action == "activate")
         ));
+    }
+
+    thread_local! {
+        static ACCELERATOR_REQUEST: std::cell::RefCell<Option<(NodeId, Option<std::sync::Arc<str>>)>> =
+            const { std::cell::RefCell::new(None) };
+        static ACCELERATOR_RESULT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[nsh_core::element::component]
+    fn AcceleratorTaskFixture() -> impl nsh_core::element::IntoElement {
+        use nsh_core::prelude::*;
+        view().on_press(|_: &()| {
+            let (id, value) = ACCELERATOR_REQUEST.take().expect("registration request");
+            spawn(async move {
+                let result =
+                    run_on_main_thread(move || super::super::set_node_accelerator_key(id, value))
+                        .await
+                        .expect("live engine task");
+                ACCELERATOR_RESULT.set(Some(result));
+            });
+        })
+    }
+
+    #[test]
+    fn accelerator_key_uses_its_live_surface_and_com_property() {
+        use nsh_core::{ApproxTextEngine, Core, Size, element::Root, prelude::px};
+
+        let surface = Surface::new(Default::default());
+        let other = Surface::new(Default::default());
+        let make = |surface: &Rc<Surface>, id, parent| {
+            mount_control(
+                surface,
+                id,
+                parent,
+                ViewKind::View,
+                Accessibility {
+                    role: AccessibilityRole::Button,
+                    label: Some("Cut text".into()),
+                    hint: Some("Choose text first".into()),
+                    ..Default::default()
+                },
+            )
+        };
+        let button = make(&surface, 2, ROOT_ID);
+        let decoy = make(&other, button.id(), ROOT_ID);
+        let provider = simple(surface.key(), Some(&button));
+        let other_provider = simple(other.key(), Some(&decoy));
+        let read = |raw: &IRawElementProviderSimple, property| -> Option<String> {
+            // SAFETY: the fixture keeps its surface and provider on this thread.
+            let value = Var(unsafe { raw.GetPropertyValue(property) }.expect("COM property"));
+            // SAFETY: Var owns the value, and its discriminant identifies the member.
+            unsafe {
+                let inner = &*value.0.Anonymous.Anonymous;
+                match inner.vt {
+                    VT_BSTR => Some(inner.Anonymous.bstrVal.to_string()),
+                    windows::Win32::System::Variant::VT_EMPTY => None,
+                    other => panic!("text property returned variant {}", other.0),
+                }
+            }
+        };
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(60.0), px(30.0)));
+        core.mount_root(&Root::new::<AcceleratorTaskFixture>(|| ()));
+        let trigger = core
+            .commit()
+            .expect("trigger mounted")
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Create { id, .. } if core.listens(id, EventKind::Press) => Some(id),
+                _ => None,
+            })
+            .expect("trigger node");
+
+        let mut register = |id, value: Option<&str>, target: &Rc<Surface>| {
+            ACCELERATOR_REQUEST.set(Some((id, value.map(std::sync::Arc::from))));
+            assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
+            core.run_component_tasks();
+            let _ = core.commit();
+            let mut tasks = core.take_main_thread_tasks().into_iter();
+            target.run_engine_task(tasks.next().expect("engine-to-UI task"));
+            assert!(tasks.next().is_none());
+            core.run_component_tasks();
+            ACCELERATOR_RESULT.take().expect("task completed")
+        };
+
+        assert_eq!(read(&provider, UIA_AcceleratorKeyPropertyId), None);
+        assert!(!super::super::set_node_accelerator_key(
+            button.id(),
+            Some("Alt+X".into())
+        ));
+        for key in [Some("Ctrl+X"), Some("Shift+Delete"), None, Some("Ctrl+X")] {
+            assert!(register(button.id(), key, &surface));
+            assert_eq!(
+                read(&provider, UIA_AcceleratorKeyPropertyId).as_deref(),
+                key
+            );
+            assert_eq!(
+                read(&provider, UIA_NamePropertyId).as_deref(),
+                Some("Cut text")
+            );
+            assert_eq!(
+                read(&provider, UIA_HelpTextPropertyId).as_deref(),
+                Some("Choose text first")
+            );
+            assert_eq!(read(&provider, UIA_AccessKeyPropertyId), None);
+            assert_eq!(read(&other_provider, UIA_AcceleratorKeyPropertyId), None);
+        }
+
+        surface
+            .mounter
+            .borrow_mut()
+            .apply(&surface, &MountItem::Delete { id: button.id() });
+        assert!(!register(button.id(), Some("Alt+X"), &surface));
+        // SAFETY: this provider previously belonged to the fixture's deleted control.
+        assert_eq!(
+            unsafe { provider.GetPropertyValue(UIA_AcceleratorKeyPropertyId) }
+                .err()
+                .expect("a deleted button has no property provider")
+                .code(),
+            HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32),
+        );
+        let next = make(&surface, 3, ROOT_ID);
+        let new_provider = simple(surface.key(), Some(&next));
+        assert_eq!(read(&new_provider, UIA_AcceleratorKeyPropertyId), None);
+        assert!(register(next.id(), Some("Ctrl+X"), &surface));
+        assert_eq!(
+            read(&new_provider, UIA_AcceleratorKeyPropertyId).as_deref(),
+            Some("Ctrl+X")
+        );
+        assert_eq!(read(&other_provider, UIA_AcceleratorKeyPropertyId), None);
+
+        for role in [AccessibilityRole::Link, AccessibilityRole::Button] {
+            surface.mounter.borrow_mut().apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: next.id(),
+                    props: Box::new(ViewProps {
+                        accessibility: Accessibility {
+                            role,
+                            label: Some("Reused control".into()),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                },
+            );
+            assert_eq!(read(&new_provider, UIA_AcceleratorKeyPropertyId), None);
+        }
+        assert!(register(next.id(), Some("Ctrl+Z"), &surface));
+        assert_eq!(
+            read(&new_provider, UIA_AcceleratorKeyPropertyId).as_deref(),
+            Some("Ctrl+Z")
+        );
+
+        let hidden = mount_control(
+            &surface,
+            4,
+            ROOT_ID,
+            ViewKind::View,
+            Accessibility {
+                hidden: true,
+                ..Default::default()
+            },
+        );
+        let child = make(&surface, 5, hidden.id());
+        let hidden_provider = simple(surface.key(), Some(&child));
+        assert!(register(child.id(), Some("Ctrl+A"), &surface));
+        // SAFETY: the provider is held by this fixture but its ancestor is hidden.
+        assert!(unsafe { hidden_provider.GetPropertyValue(UIA_AcceleratorKeyPropertyId) }.is_err());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::ViewProps {
+                id: hidden.id(),
+                props: Box::new(ViewProps::default()),
+            },
+        );
+        assert_eq!(
+            read(&hidden_provider, UIA_AcceleratorKeyPropertyId).as_deref(),
+            Some("Ctrl+A"),
+            "revealing the ancestor requires no new layout or registration",
+        );
+        surface
+            .mounter
+            .borrow_mut()
+            .apply(&surface, &MountItem::Remove { id: child.id() });
+        assert!(!register(child.id(), Some("Alt+A"), &surface));
+    }
+
+    #[test]
+    fn keyboard_sink_has_no_value_pattern_and_remains_an_edit() {
+        const SINK_ID: &str = "fixture.document.keyboard-input";
+        let surface = Surface::new(Default::default());
+        let mount_input = |id, test_id: &str| {
+            let view = mount_control(
+                &surface,
+                id,
+                ROOT_ID,
+                ViewKind::Input,
+                Accessibility {
+                    label: Some("Markdown editor".into()),
+                    ..Default::default()
+                },
+            );
+            view.state_mut().props.test_id = Some(test_id.into());
+            simple(surface.key(), Some(&view))
+        };
+        let sink = mount_input(2, SINK_ID);
+        let ordinary = mount_input(3, "fixture.ordinary_input");
+
+        // SAFETY: both providers belong to this in-process, windowless fixture.
+        unsafe {
+            let value = sink
+                .GetPatternProvider(UIA_ValuePatternId)
+                .unwrap()
+                .cast::<IValueProvider>()
+                .unwrap();
+            surface.uia_keyboard_sink_id.set(Some(SINK_ID));
+            surface.record_events();
+
+            assert!(sink.GetPatternProvider(UIA_ValuePatternId).is_err());
+            assert!(ordinary.GetPatternProvider(UIA_ValuePatternId).is_ok());
+            assert_eq!(
+                value
+                    .SetValue(windows::core::w!("first\n  second"))
+                    .unwrap_err()
+                    .code(),
+                HRESULT(UIA_E_NOTSUPPORTED as i32)
+            );
+            assert_eq!(
+                value.Value().unwrap_err().code(),
+                HRESULT(UIA_E_NOTSUPPORTED as i32)
+            );
+            assert_eq!(
+                value.IsReadOnly().unwrap_err().code(),
+                HRESULT(UIA_E_NOTSUPPORTED as i32)
+            );
+            let kind = Var(sink.GetPropertyValue(UIA_ControlTypePropertyId).unwrap());
+            let kind = &*kind.0.Anonymous.Anonymous;
+            assert_eq!(kind.vt, VT_I4);
+            assert_eq!(kind.Anonymous.lVal, UIA_EditControlTypeId.0);
+            let name = Var(sink.GetPropertyValue(UIA_NamePropertyId).unwrap());
+            let name = &*name.0.Anonymous.Anonymous;
+            assert_eq!(name.vt, VT_BSTR);
+            assert_eq!(name.Anonymous.bstrVal.to_string(), "Markdown editor");
+        }
+        assert!(surface.take_events().is_empty());
     }
 
     #[test]

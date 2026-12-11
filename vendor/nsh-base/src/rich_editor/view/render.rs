@@ -92,7 +92,7 @@ fn rect(b: Bounds<Points>) -> View {
 
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
-    let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let (scroll_rv, layout_rv, tools_rv) = (rv.clone(), rv.clone(), rv.clone());
     let props = rv.props;
     let thumb =
         (os() == nsh_core::platform::Os::Windows).then(|| super::thumb::receiver(rv.clone()));
@@ -116,7 +116,12 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
             .child(
                 scroll()
                     .element_ref(&rv.scroll)
+                    .test_id("rich-editor-document-scroll")
                     .flex_auto()
+                    .scrollbar_inset(move || EdgeInsets {
+                        top: props.viewport_top_inset.get(),
+                        ..EdgeInsets::default()
+                    })
                     // The editor's own taps keep its keyboard (Android's scroll
                     // views dismiss it on a tap otherwise).
                     .keyboard_taps(KeyboardTaps::Always)
@@ -159,9 +164,11 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
             .child(when(
                 move || props.viewport_layer.get().is_some(),
                 move || {
+                    let tools = tools_rv.clone();
                     view()
                         .absolute()
                         .inset(px(0.0))
+                        .top(move || tools.visible_viewport().0)
                         .pointer_events(PointerEvents::BoxNone)
                         .child(props.viewport_layer.place(|slot| slot))
                 },
@@ -183,11 +190,31 @@ fn content(rv: Rv) -> impl IntoElement {
     let claim = rv.clone();
     let placed = rv.clone();
     let height = rv.content_height;
+    let padding = rv.props.content_padding;
+    let tail = {
+        let rv = rv.clone();
+        computed(move || {
+            let visible = rv.visible_viewport().1.height;
+            if rv.props.centered_caret_scroll_tail.get() && rv.document_size.get().height > visible
+            {
+                visible / 2.0
+            } else {
+                px(0.0)
+            }
+        })
+    };
     part(
         view()
             .element_ref(&rv.content)
             .on_layout(move |b: &Bounds<Points>| {
+                let current = tail.get_untracked();
+                let previous = placed.laid_out_scroll_tail.replace(current);
                 height.set(b.size.height);
+                let max = (b.size.height - placed.viewport.get_untracked().height).max(px(0.0));
+                let scroll = placed.scroll_y.get_untracked();
+                if previous > current && scroll > max {
+                    placed.set_viewport_scroll(scroll.0);
+                }
                 placed.place();
             })
             .relative()
@@ -200,6 +227,16 @@ fn content(rv: Rv) -> impl IntoElement {
             .focusable(false),
         &rv,
         Part::Content,
+    )
+    .style_when(
+        move || padding.with(Option::is_some),
+        |style| {
+            style
+                .pl(move || padding.get().unwrap_or_default().left)
+                .pr(move || padding.get().unwrap_or_default().right)
+                .pt(move || padding.get().unwrap_or_default().top)
+                .pb(move || padding.get().unwrap_or_default().bottom)
+        },
     )
     .on(EventKind::PressDown, move |p: &EventPayload| {
         match (desktop, p) {
@@ -311,6 +348,16 @@ fn content(rv: Rv) -> impl IntoElement {
     // to shrink an overestimated height and discover offscreen blocks
     // without progressively enlarging the editor.
     .child(document_flow(rv.clone()))
+    .child(when(
+        move || tail.get() > px(0.0),
+        move || {
+            view()
+                .h(move || tail.get())
+                .flex_shrink_0()
+                .pointer_events(PointerEvents::None)
+                .accessible(false)
+        },
+    ))
     .child(super::gutter::layer(rv.clone()))
     .child(table::controls(rv.clone()))
     .child(table::drop_line(rv.clone()))
@@ -863,6 +910,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
             };
             props.classes.with(|c| {
                 let mut list = parts::node_classes(c, &it.node);
+                it.context.extend_classes(c, &mut list);
                 list.extend(decorations);
                 if selected && let Some(s) = c.part(Part::SelectedNode) {
                     list.push(s.to_string());
@@ -961,6 +1009,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                         .h(px(20.))
                         .items_center()
                         .justify_center()
+                        .cursor(Cursor::Pointer)
                         .role(AccessibilityRole::Button)
                         .label(move || {
                             super::folding::control_label(
@@ -973,13 +1022,16 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
                             ..Default::default()
                         })
                         .on_press(move |_: &()| click.toggle_fold(id))
-                        .child(text(move || {
-                            SharedString::from(if folded.get() == Some(true) {
-                                "▸"
-                            } else {
-                                "▾"
+                        .child(
+                            text(move || {
+                                SharedString::from(if folded.get() == Some(true) {
+                                    "▸"
+                                } else {
+                                    "▾"
+                                })
                             })
-                        }))
+                            .pointer_events(PointerEvents::None),
+                        )
                 },
             ))
     } else {
@@ -2415,7 +2467,7 @@ fn sink(rv: Rv) -> impl IntoElement {
                 .caret_rect()
                 .or_else(|| rv.node_selection_box())
                 .unwrap_or_default();
-            let size = rv.viewport.get();
+            let (inset, size) = rv.visible_viewport();
             // At the bottom of the caret's line: input methods open their
             // candidates under the field's line, which would cover the
             // lower part of a taller line (a heading's).
@@ -2434,7 +2486,7 @@ fn sink(rv: Rv) -> impl IntoElement {
             });
             Point::new(
                 x.min(size.width - px(1.0)).max(px(0.0)),
-                y.min(size.height - px(1.0)).max(px(0.0)),
+                y.min(inset + size.height - px(1.0)).max(inset),
             )
         })
     };
@@ -2456,7 +2508,11 @@ fn sink(rv: Rv) -> impl IntoElement {
     let modifier_down = rv.clone();
     let modifier_up = rv.clone();
     let value = rv.sink_value;
-    input()
+    let mut keyboard_input = input();
+    if let Some(id) = props.keyboard_input_id.get_untracked() {
+        keyboard_input = keyboard_input.test_id(&id);
+    }
+    keyboard_input
         .element_ref(&rv.input)
         .absolute()
         .left(move || Length::from(at.get().x))

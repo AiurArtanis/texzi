@@ -154,6 +154,10 @@ fn entries(history: Vec<PathBuf>, current: Option<&Path>) -> Vec<Entry> {
 }
 
 fn row(label: impl Into<SharedString>) -> View {
+    row_with_icon(label, None)
+}
+
+fn row_with_icon(label: impl Into<SharedString>, icon: Option<&'static str>) -> View {
     view()
         .min_h(px(31.0))
         .w_full()
@@ -161,6 +165,7 @@ fn row(label: impl Into<SharedString>) -> View {
         .items_center()
         .gap(px(8.0))
         .px(px(8.0))
+        .child(icon.map(|icon| crate::origami_icons::glyph(icon, 16.0)))
         .child(
             text(label.into())
                 .flex_1()
@@ -181,6 +186,7 @@ fn separator() -> impl IntoElement {
 
 fn action(
     label: &'static str,
+    icon: Option<&'static str>,
     destructive: bool,
     disabled: bool,
     on_select: impl Fn() + 'static,
@@ -190,7 +196,10 @@ fn action(
         .disabled(disabled)
         .rounded(px(7.0))
         .app_class(CONTROL_STATES)
-        .child(row(label).when(destructive, |row| row.text_color(|| color("error-fg"))))
+        .child(
+            row_with_icon(label, icon)
+                .when(destructive, |row| row.text_color(|| color("error-fg"))),
+        )
         .on_select(move |_: &()| on_select())
 }
 
@@ -245,7 +254,11 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
                 .label("工作区菜单")
-                .child(shell_glyph(FOLDER_ICON, 18.0))
+                .child(crate::origami_icons::state_glyph(
+                    FOLDER_ICON,
+                    18.0,
+                    move || opened.get(),
+                ))
                 .child(when(
                     move || !s.compact_menu(),
                     move || {
@@ -268,7 +281,11 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                         .text_overflow(EllipsizeMode::Tail)
                     },
                 ))
-                .child(shell_glyph(CHEVRON_DOWN_ICON, 12.0)),
+                .child(crate::origami_icons::state_glyph(
+                    CHEVRON_DOWN_ICON,
+                    12.0,
+                    move || opened.get(),
+                )),
         )
         .child(dynamic(move || {
             let current = root.get();
@@ -289,12 +306,20 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                 .w_full()
                 .p(px(6.0))
                 .gap(px(1.0))
-                .child(action("打开文件夹", false, false, move || {
-                    open.run("texzi.folder.open")
-                }))
-                .child(action("删除文件夹…", true, !ready, move || {
-                    confirm_trash(&delete, opened)
-                }))
+                .child(action(
+                    "打开文件夹",
+                    Some("folder-open"),
+                    false,
+                    false,
+                    move || open.run("texzi.folder.open"),
+                ))
+                .child(action(
+                    "删除文件夹…",
+                    Some("trash"),
+                    ready,
+                    !ready,
+                    move || confirm_trash(&delete, opened),
+                ))
                 .child(separator())
                 .child(
                     text("切换工作区")
@@ -316,7 +341,7 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                         .trigger(
                             row("… 所有工作区")
                                 .label("所有工作区")
-                                .child(shell_glyph("M10 6l6 6-6 6", 10.0)),
+                                .child(shell_glyph("chevron-right", 10.0)),
                         )
                         .child(
                             view()
@@ -338,7 +363,7 @@ pub(super) fn control(s: Rc<Shell>) -> impl IntoElement {
                         )
                 }))
                 .child(separator())
-                .child(action("关闭工作区", true, !ready, move || {
+                .child(action("关闭工作区", None, true, !ready, move || {
                     close.run("texzi.folder.close")
                 }))
         }))
@@ -533,7 +558,13 @@ fn workspace_recycle_choice(
         .close_on_backdrop_press(true);
     #[cfg(not(test))]
     {
-        nsh_platform_windows::show_workspace_recycle_confirmation(host, options, name, directory)
+        nsh_platform_windows::show_workspace_recycle_confirmation(
+            host,
+            options,
+            name,
+            directory,
+            crate::origami_icons::workspace_recycle_icon(),
+        )
     }
     #[cfg(test)]
     {

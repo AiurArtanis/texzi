@@ -5,12 +5,14 @@ use nsh_base::rich_editor::{
     formats::{DocFormat, MarkdownFormat},
     model::{Fragment, Node, Schema},
     state::{GapCursor, Selection, Transaction},
-    transform::ReplaceStep,
+    transform::{ReplaceAroundStep, ReplaceStep},
 };
 use serde_json::json;
 use std::{cell::OnceCell, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[cfg(test)]
+mod authored_gap_tests;
 mod block_deletion;
 mod block_handles;
 mod block_styles;
@@ -21,6 +23,7 @@ mod fenced_input;
 mod folded_edits;
 pub(crate) mod footnotes;
 mod frontmatter;
+mod heading_gaps;
 mod heading_import;
 mod heading_spaces;
 mod input_markers;
@@ -30,6 +33,7 @@ mod list_items;
 mod local_patch;
 #[path = "markdown_wiki.rs"]
 pub(crate) mod markdown_wiki;
+mod paragraph_paste;
 mod plain_insert;
 mod references;
 mod resources;
@@ -139,39 +143,55 @@ fn parse_import_gfm(input: &str) -> Result<mdast::Node, markdown::message::Messa
     import_format().parse_mdast(input, &ParseOptions::gfm())
 }
 
-fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
+fn paragraph_mark_edges(raw: &str, range: Range<usize>) -> Option<(String, String)> {
     let ast = import_format().parse_mdast(raw, &parse_options()).ok()?;
     let [mdast::Node::Paragraph(paragraph)] = ast.children()?.as_slice() else {
         return None;
     };
-    let mut children = &paragraph.children;
+    let mut children = paragraph.children.as_slice();
     let mut markers = Vec::new();
     loop {
         let child = children.iter().find(|child| {
             child
                 .position()
-                .is_some_and(|span| span.start.offset < byte && byte < span.end.offset)
+                .is_some_and(|span| span.start.offset < range.start && range.end < span.end.offset)
         })?;
-        let allowed = match child {
-            mdast::Node::Text(_) => break,
-            mdast::Node::Emphasis(_) => ["*", "_"],
-            mdast::Node::Strong(_) => ["**", "__"],
-            _ => return None,
-        };
-        let span = child.position()?;
-        children = child.children()?;
-        let first = children.first()?.position()?;
-        let last = children.last()?.position()?;
-        let marker = raw.get(span.start.offset..first.start.offset)?;
-        if !allowed.contains(&marker) || raw.get(last.end.offset..span.end.offset)? != marker {
-            return None;
+        if matches!(child, mdast::Node::Text(_)) {
+            break;
         }
+        let (marker, _, marked_children) = source_mark_content(raw, child)?;
+        children = marked_children;
         markers.push(marker);
     }
     (!markers.is_empty()).then(|| {
         let close = markers.iter().rev().copied().collect::<String>();
-        format!("{close}\n\n{}", markers.concat())
+        (close, markers.concat())
     })
+}
+
+fn paragraph_mark_separator(raw: &str, byte: usize) -> Option<String> {
+    let (close, open) = paragraph_mark_edges(raw, byte..byte)?;
+    Some(format!("{close}\n\n{open}"))
+}
+
+fn source_mark_content<'source, 'ast>(
+    raw: &'source str,
+    node: &'ast mdast::Node,
+) -> Option<(&'source str, Range<usize>, &'ast [mdast::Node])> {
+    let allowed = match node {
+        mdast::Node::Emphasis(_) => ["*", "_"],
+        mdast::Node::Strong(_) => ["**", "__"],
+        _ => return None,
+    };
+    let span = node.position()?;
+    let children = node.children()?;
+    let first = children.first()?.position()?;
+    let last = children.last()?.position()?;
+    let marker = raw.get(span.start.offset..first.start.offset)?;
+    if !allowed.contains(&marker) || raw.get(last.end.offset..span.end.offset)? != marker {
+        return None;
+    }
+    Some((marker, first.start.offset..last.end.offset, children))
 }
 
 fn list_content_end(node: &mdast::Node, source: &str) -> Option<usize> {
@@ -520,6 +540,12 @@ impl Projection {
         if let Some(edits) = table_structures::transaction_edits(self, next, applied)? {
             return Ok(edits);
         }
+        if let Some((edit, verified)) =
+            paragraph_paste::edit_with_selected_blocks(self, next, applied)?
+        {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if let Some(edits) = list_items::transaction_edits(self, next, applied)? {
             return Ok(edits);
         }
@@ -535,6 +561,13 @@ impl Projection {
         }
         let steps: Vec<_> = applied.iter().flat_map(|t| t.steps.iter()).collect();
         if let [step] = steps.as_slice()
+            && let Some(step) = step.as_any().downcast_ref::<ReplaceStep>()
+            && let Some((edit, verified)) = heading_gaps::edit(self, next, step)
+        {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
+        if let [step] = steps.as_slice()
             && let Some((edits, verified)) = block_deletion::edit(self, next, step.as_ref())
         {
             *projection = Some(verified);
@@ -542,6 +575,14 @@ impl Projection {
         }
         if let Some(edits) = block_styles::edits(self, next)? {
             return Ok(edits);
+        }
+        if let [step] = steps.as_slice()
+            && let Some(step) = step.as_any().downcast_ref::<ReplaceAroundStep>()
+            && let Some((edit, verified)) =
+                paragraph_paste::edit_from_quote(self, next, applied, step)?
+        {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
         }
         if steps.len() == 1 {
             if let Some(step) = steps[0].as_any().downcast_ref::<ReplaceStep>() {
@@ -554,6 +595,10 @@ impl Projection {
                     return Ok(vec![edit]);
                 }
                 if let Some((edit, verified)) = table_inline::paste_edit(self, next, step)? {
+                    *projection = Some(verified);
+                    return Ok(vec![edit]);
+                }
+                if let Some((edit, verified)) = paragraph_paste::edit(self, next, applied, step)? {
                     *projection = Some(verified);
                     return Ok(vec![edit]);
                 }
@@ -1026,18 +1071,23 @@ impl Projection {
         // Markdown discards blank paragraphs. Project pairs of otherwise unused
         // LF separators as empty top-level paragraphs without changing source.
         // A normal single terminal LF remains trivia, not an extra paragraph.
-        let mut spaced = Vec::new();
+        let mut spaced: Vec<Block> = Vec::new();
         let mut previous_end = 0;
         for block in blocks {
             let gap = &source[previous_end..block.source.start];
-            let has_previous = !spaced.is_empty();
-            let count = if gap.bytes().all(|b| b == b'\n') {
-                gap.len() / 2 - usize::from(has_previous).min(gap.len() / 2)
+            let reserved = if gap.bytes().all(|b| b == b'\n') {
+                if spaced.is_empty() { 0 } else { 2 }
+            } else if spaced
+                .last()
+                .is_some_and(|b| b.node.ty().name() == "heading")
+            {
+                heading_gaps::separator_end(gap).unwrap_or(gap.len())
             } else {
-                0
+                gap.len()
             };
+            let count = gap.len().saturating_sub(reserved) / 2;
             for i in 0..count {
-                let at = previous_end + 2 * (i + usize::from(has_previous));
+                let at = previous_end + reserved + 2 * i;
                 spaced.push(empty_block(schema, at)?);
             }
             previous_end = block.source.end;
@@ -1192,10 +1242,11 @@ impl Projection {
         } else {
             start
         };
-        // Removing a trailing empty paragraph also removes its separator pair.
+        // An empty paragraph is represented by a pair of line endings.
         if new_end == first && old_end > first && start == end && first > 0 {
-            let previous = self.blocks[first - 1].source.end;
-            if start >= previous + 2 && &self.source[start - 2..start] == "\n\n" {
+            let previous = &self.blocks[first - 1];
+            let gap = &self.source.as_bytes()[previous.source.end..start];
+            if gap.ends_with(b"\n\n") {
                 start -= 2;
             }
         }

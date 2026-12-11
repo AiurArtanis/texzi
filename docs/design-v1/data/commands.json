@@ -279,7 +279,7 @@
       "WYSIWYG/源码局部命令",
       "窗口命令"
     ],
-    "chords": "Ctrl+K 立即打开统一搜索；其他工作台快捷键直接执行。专注模式可连续两次按 Esc 退出。",
+    "chords": "Ctrl+K 立即打开统一搜索；其他工作台快捷键直接执行。禅模式下，Esc 先处理当前编辑操作或浮层，空闲时退出禅模式。",
     "customBindings": "用户重绑优先于同上下文默认；上下文重叠的重复键必须显式选择替换或取消，不能静默覆盖；系统保留键不可绑定。",
     "wysiwyg": "WYSIWYG首版为单主选区。多光标、矩形选择和按源码行操作通过原位切源码执行，保留源码锚点；建议边界写入PRD。",
     "findScopes": "WYSIWYG普通查找是可见正文；启用正则、替换或选择全部匹配时先切源码、说明范围变化并重算。部分匹配=全字关闭。",
@@ -1961,13 +1961,6 @@
       "category": "视图",
       "defaultKeys": [],
       "keywords": ["当前段落", "spotlight"]
-    },
-    {
-      "id": "texzi.view.toggleQuietWriting",
-      "name": "安静模式",
-      "category": "视图",
-      "defaultKeys": [],
-      "keywords": ["写作", "quiet"]
     },
     {
       "id": "texzi.navigation.gotoLine",
@@ -3739,13 +3732,13 @@
     },
     {
       "id": "texzi.view.toggleZen",
-      "name": "专注模式",
+      "name": "切换禅模式",
       "category": "界面",
       "defaultKeys": [
         "F11"
       ],
       "context": "windowFocus && !modalOpen && !imeComposing",
-      "behavior": "进入或退出当前窗口的专注模式。退出时恢复原布局。",
+      "behavior": "进入或退出当前窗口的禅模式。退出时恢复原布局。",
       "markdownBehavior": "两种Markdown编辑模式均可用，按当前文档事务执行。",
       "vsCodeId": "workbench.action.toggleZenMode",
       "vsCodeKeys": [

@@ -117,6 +117,11 @@ struct SourceTable {
     separator: SourceRow,
     columns: usize,
 }
+
+pub(super) fn validate_whole_source_table(block: &Block, source: &str) -> Result<(), String> {
+    SourceTable::parse(block, source, None).map(|_| ())
+}
+
 /// Extract the selected columns using the authored separators and cell spelling.
 pub(super) fn copy_rectangle(
     block: &Block,

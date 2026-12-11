@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::VecDeque;
 
-const CHEVRON_RIGHT: &str = "M10 6l6 6-6 6";
+const CHEVRON_RIGHT: &str = "chevron-right";
 const TAB_SCROLLBAR_LABEL: &str = "横向滚动打开的标签";
 const TAB_SCROLLBAR_HEIGHT: f32 = 5.0;
 
@@ -561,7 +561,7 @@ pub(super) fn lock_badge() -> View {
         .role(AccessibilityRole::Text)
         .label("标签已锁定")
         .text_color(secondary_foreground)
-        .child(shell_glyph("M6 11h12v9H6zM9 11V8a3 3 0 0 1 6 0v3", 12.0))
+        .child(shell_glyph("lock-readonly", 12.0))
 }
 
 #[cfg(test)]

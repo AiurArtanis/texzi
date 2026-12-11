@@ -2,6 +2,7 @@
 use super::{
     EditorSession, EditorState, ExternalDocument, ModeGate, RichOwner, Transaction, owner,
 };
+use crate::settings::DOT_OR_BACKTICK;
 use nsh_base::rich_editor::state::{KeyEvent, Plugin, PluginSpec, TransactionOrigin};
 use std::sync::Arc;
 mod catalog;
@@ -18,24 +19,21 @@ const STALE: &str = "输入位置已变化，请重新打开正文命令";
 pub(crate) enum SlashTrigger {
     #[default]
     Slash,
-    Backtick,
-    MiddleDot,
+    DotOrBacktick,
 }
 
 impl SlashTrigger {
     pub(crate) fn from_setting(value: &str) -> Self {
         match value {
-            "backtick" => Self::Backtick,
-            "middle-dot" => Self::MiddleDot,
+            DOT_OR_BACKTICK => Self::DotOrBacktick,
             _ => Self::Slash,
         }
     }
 
-    fn character(self) -> char {
+    fn accepts(self, character: char) -> bool {
         match self {
-            Self::Slash => '/',
-            Self::Backtick => '`',
-            Self::MiddleDot => '·',
+            Self::Slash => character == '/',
+            Self::DotOrBacktick => matches!(character, '·' | '`'),
         }
     }
 }
@@ -66,7 +64,7 @@ pub(crate) struct SlashMenu {
     pub selected: usize,
     pub request: Option<u64>,
     pub choose_table_size: bool,
-    trigger: SlashTrigger,
+    opener: char,
     target: SlashTarget,
     token: u64,
 }
@@ -85,9 +83,91 @@ pub(crate) enum SlashOutcome {
     Link,
 }
 struct Input(u64);
+struct BacktickInput(u64);
 pub(super) fn plugin(id: u64) -> Plugin {
     Arc::new(Input(id))
 }
+pub(super) fn backtick_plugin(id: u64) -> Plugin {
+    Arc::new(BacktickInput(id))
+}
+impl PluginSpec for BacktickInput {
+    fn handle_text_input(
+        &self,
+        state: &EditorState,
+        from: usize,
+        to: usize,
+        text: &str,
+        dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        text == "`" && open(self.0, state, from, to, text, dispatch)
+    }
+}
+
+fn open(
+    id: u64,
+    state: &EditorState,
+    from: usize,
+    to: usize,
+    text: &str,
+    dispatch: &mut dyn FnMut(Transaction),
+) -> bool {
+    if from != to || from != state.selection().head() {
+        return false;
+    }
+    let Some(o) = owner(id) else { return false };
+    let trigger = o.slash_trigger.get();
+    let mut typed = text.chars();
+    if !typed.next().is_some_and(|ch| trigger.accepts(ch))
+        || typed.next().is_some()
+        || o.native.is_composing()
+        || o.session.composing()
+    {
+        return false;
+    }
+    if trigger == SlashTrigger::DotOrBacktick
+        && o.slash
+            .get_untracked()
+            .is_some_and(|m| m.target.current(&o))
+    {
+        return false;
+    }
+    let at = state.selection().resolved_head();
+    if !matches!(at.parent().ty().name(), "paragraph" | "heading")
+        || o.projection
+            .borrow()
+            .blocks
+            .get(at.index(0))
+            .is_none_or(|b| b.opaque)
+    {
+        return false;
+    }
+    let before = at.parent_offset;
+    if before > 0
+        && !at
+            .parent()
+            .text_between(before - 1, before, None, Some("▫"))
+            .chars()
+            .all(char::is_whitespace)
+    {
+        return false;
+    }
+    let marks = at.marks();
+    if state
+        .stored_marks()
+        .unwrap_or(&marks)
+        .iter()
+        .any(|m| matches!(m.ty().name(), "code" | "link"))
+    {
+        return false;
+    }
+    let mut tr = state.tr();
+    tr.insert_text(text, Some(from), Some(to));
+    tr.set_meta(START, from.into())
+        .set_origin(TransactionOrigin::Input);
+    dispatch(tr);
+    true
+}
+
 impl PluginSpec for Input {
     fn handle_text_input(
         &self,
@@ -97,49 +177,7 @@ impl PluginSpec for Input {
         text: &str,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
-        if from != to || from != state.selection().head() {
-            return false;
-        }
-        let Some(o) = owner(self.0) else { return false };
-        if !text.chars().eq([o.slash_trigger.get().character()])
-            || o.native.is_composing()
-            || o.session.composing()
-        {
-            return false;
-        }
-        let at = state.selection().resolved_head();
-        if !matches!(at.parent().ty().name(), "paragraph" | "heading")
-            || o.projection
-                .borrow()
-                .blocks
-                .get(at.index(0))
-                .is_none_or(|b| b.opaque)
-        {
-            return false;
-        }
-        let before = at.parent_offset;
-        if before > 0
-            && !at
-                .parent()
-                .text_between(before - 1, before, None, Some("▫"))
-                .chars()
-                .all(char::is_whitespace)
-        {
-            return false;
-        }
-        if at
-            .marks()
-            .iter()
-            .any(|m| matches!(m.ty().name(), "code" | "link"))
-        {
-            return false;
-        }
-        let mut tr = state.tr();
-        tr.insert_text(text, Some(from), Some(to));
-        tr.set_meta(START, from.into())
-            .set_origin(TransactionOrigin::Input);
-        dispatch(tr);
-        true
+        matches!(text, "/" | "·") && open(self.0, state, from, to, text, dispatch)
     }
     fn handle_key_down(
         &self,
@@ -266,8 +304,14 @@ impl RichOwner {
             }
             let value = state.doc().text_between(anchor, end, None, Some("▫"));
             let trigger = self.slash_trigger.get();
-            let query = value.strip_prefix(trigger.character())?;
-            if query.contains([trigger.character(), '/', '\\', '\n', '\r', '▫'])
+            let opener = if started.is_some() {
+                value.chars().next().filter(|&ch| trigger.accepts(ch))?
+            } else {
+                old.as_ref()?.opener
+            };
+            let query = value.strip_prefix(opener)?;
+            if query
+                .contains(|ch| trigger.accepts(ch) || matches!(ch, '/' | '\\' | '\n' | '\r' | '▫'))
                 || query.ends_with("  ")
             {
                 return None;
@@ -286,7 +330,7 @@ impl RichOwner {
                 selected,
                 request: None,
                 choose_table_size: false,
-                trigger,
+                opener,
                 target: SlashTarget::capture(self),
                 token: self.next_slash_token(),
             })

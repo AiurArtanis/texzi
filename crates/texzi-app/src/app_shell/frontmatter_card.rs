@@ -331,6 +331,8 @@ fn card(
                                     .h(px(26.0))
                                     .px(px(7.0))
                                     .flex_shrink_0()
+                                    .flex_row()
+                                    .gap(px(4.0))
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(5.0))
@@ -353,7 +355,8 @@ fn card(
                                             "显示只读 YAML 原文"
                                         }
                                     })
-                                    .child(text("{ } YAML").text_size(px(font_size("meta"))))
+                                    .child(super::shell_glyph("yaml-frontmatter", 14.0))
+                                    .child(text("YAML").text_size(px(font_size("meta"))))
                                     .on_press(move |_: &()| {
                                         state.search_hit.set(None);
                                         state.show_yaml.update(|show| *show = !*show);

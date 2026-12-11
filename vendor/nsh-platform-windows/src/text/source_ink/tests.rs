@@ -1,17 +1,5 @@
 use super::*;
 
-// The app owns these caches for the lifetime of its UI thread. A Rust test
-// thread has no message loop and must release GPU resources before Windows
-// begins thread-local destruction under its loader lock.
-struct TestDevice;
-
-impl Drop for TestDevice {
-    fn drop(&mut self) {
-        RESOURCES.with_borrow_mut(Option::take);
-        crate::gfx::lost();
-    }
-}
-
 #[test]
 fn wavy_and_dashed_decoration_pixels_keep_their_phase_across_han_clusters() {
     use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_U;

@@ -2,6 +2,7 @@ use super::{ModeGate, RichOwner, owner};
 use crate::rich_projection::equations::{self as projection, Target};
 use nsh_base::{
     editor::ExternalDocument,
+    rich_editor::model::Node,
     rich_editor::state::{
         ClickEvent, EditorState, NodeSelection, Plugin, PluginSpec, TextSelection, Transaction,
     },
@@ -12,6 +13,15 @@ pub(crate) mod tests;
 pub(super) mod typed;
 
 const STALE: &str = "公式或编辑组已变化，请重新点击公式";
+
+fn is_display_equation(node: &Node) -> bool {
+    node.ty().name() == projection::NODE
+        && node
+            .attrs()
+            .get("display")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EquationToken {
     owner: u64,
@@ -157,6 +167,26 @@ impl ModeGate {
             .ok()
             .map(|(f, _)| f.field)
     }
+    pub(crate) fn has_display_equations(&self) -> bool {
+        if !self.rich_mode.get() {
+            return false;
+        }
+        let Some(owner) = self.active.borrow().clone() else {
+            return false;
+        };
+        owner.revision.get();
+        let mut found = false;
+        owner
+            .session
+            .state()
+            .doc()
+            .descendants(&mut |node, _, _, _| {
+                found = found || is_display_equation(node);
+                !found
+            });
+        found
+    }
+
     pub(crate) fn visible_display_equations(&self, visible: Range<usize>) -> Vec<EquationEntry> {
         if !self.rich_mode.get() {
             return Vec::new();
@@ -175,13 +205,7 @@ impl ModeGate {
                 if entries.len() >= 32 {
                     return false;
                 }
-                if node.ty().name() == projection::NODE
-                    && node
-                        .attrs()
-                        .get("display")
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                {
+                if is_display_equation(node) {
                     entries.push(EquationEntry {
                         owner: owner.id,
                         revision,

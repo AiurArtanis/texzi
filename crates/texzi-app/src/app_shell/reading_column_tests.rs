@@ -1,15 +1,20 @@
 use super::*;
 use nsh_core::{
-    ApproxTextEngine, Core, MountItem, Op,
+    ApproxTextEngine, Core, MountItem, NodeId, Op,
     element::{JsEvent, Root, RustCall, RustOp, ToJs},
     platform::Os,
 };
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
+
+mod image_rhythm;
 
 thread_local! {
     static START_RICH: Cell<bool> = const { Cell::new(true) };
     static MOUNTED: RefCell<Option<(Rc<Shell>, Rc<Document>)>> = const { RefCell::new(None) };
 }
+
+const TOOLBAR_SCROLL_MARKER: &str = "QA105 reading line.";
+const TOOLBAR_FOLD_MARKER: &str = "QA105 folding title";
 
 #[component]
 fn ReadingColumnFixture() -> impl IntoElement {
@@ -23,8 +28,52 @@ fn ReadingColumnFixture() -> impl IntoElement {
     render_shell(shell)
 }
 
-fn inspect<T: 'static>(
-    core: &mut Core<ApproxTextEngine>,
+#[component]
+fn StickyToolbarFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let mut source = format!("{TOOLBAR_SCROLL_MARKER}\n\n# {TOOLBAR_FOLD_MARKER}\n\n");
+    for row in 1..=168 {
+        source.push_str(&format!("Body paragraph {row}.\n\n"));
+    }
+    let doc = shell.add_with_mode(
+        NativeView::fixture(&source),
+        Some("sticky-toolbar.md".into()),
+        Some(true),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+const RHYTHM_SOURCE: &str = "# Rhythm first\n\n## Rhythm child\n\nRhythm body\n\n## Rhythm standalone\n\n- Rhythm item one\n- Rhythm item two\n\n### Rhythm three\n\n#### Rhythm four\n\n##### Rhythm five\n\n###### Rhythm six\n";
+
+#[component]
+fn VerticalRhythmFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture(RHYTHM_SOURCE),
+        Some("vertical-rhythm.md".into()),
+        Some(true),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+const LIST_RHYTHM_SOURCE: &str = "- QA114 tight first\n- QA114 tight second\n\n## Direct paragraphs\n\n- QA114 direct first\n\n  QA114 direct second\n\n## Mixed blocks\n\n- QA114 mixed first\n\n  - QA114 nested child\n\n  QA114 mixed second\n\n  QA114 mixed third\n";
+
+#[component]
+fn ListRhythmFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    let doc = shell.add_with_mode(
+        NativeView::fixture(LIST_RHYTHM_SOURCE),
+        Some("list-rhythm.md".into()),
+        Some(true),
+    );
+    MOUNTED.with(|fixture| fixture.replace(Some((shell.clone(), doc))));
+    render_shell(shell)
+}
+
+pub(super) fn inspect<T: 'static, E: nsh_core::TextEngine>(
+    core: &mut Core<E>,
     revise_or_read: impl FnOnce() -> T + 'static,
 ) -> T {
     let value = Rc::new(RefCell::new(None));
@@ -38,6 +87,37 @@ fn inspect<T: 'static>(
     }))
     .unwrap();
     value.take().expect("the mounted editor callback completed")
+}
+
+pub(super) fn settle_layout<E: nsh_core::TextEngine>(
+    core: &mut Core<E>,
+    mut observe: impl FnMut(MountItem),
+) {
+    for _ in 0..12 {
+        core.run_component_tasks();
+        core.run_frame(Instant::now());
+        if let Some(batch) = core.commit() {
+            batch.items.into_iter().for_each(&mut observe);
+        }
+        let mut events = Vec::new();
+        core.take_events(&mut events);
+        for event in events {
+            match event {
+                JsEvent::Event(id, kind @ (EventKind::Layout | EventKind::TextLayout), payload) => {
+                    core.component_event(id, kind, &payload);
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    core.component_layout(host, id, &listener, frame);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 fn mounted_widths<const N: usize>(client_width: f32, rich: bool, limits: [u32; N]) -> [f32; N] {
@@ -59,45 +139,15 @@ fn mounted_widths<const N: usize>(client_width: f32, rich: bool, limits: [u32; N
 
     let mut column = None;
     let mut settle = |core: &mut Core<ApproxTextEngine>| {
-        for _ in 0..12 {
-            core.run_component_tasks();
-            core.run_frame(Instant::now());
-            if let Some(batch) = core.commit() {
-                for item in batch.items {
-                    match item {
-                        MountItem::ViewProps { id, props }
-                            if props.test_id.as_deref() == Some("texzi.editor.reading-column") =>
-                        {
-                            column = Some(id);
-                        }
-                        MountItem::Delete { id } if column == Some(id) => column = None,
-                        _ => {}
-                    }
-                }
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("texzi.editor.reading-column") =>
+            {
+                column = Some(id);
             }
-            let mut events = Vec::new();
-            core.take_events(&mut events);
-            for event in events {
-                match event {
-                    JsEvent::Event(
-                        id,
-                        kind @ (EventKind::Layout | EventKind::TextLayout),
-                        payload,
-                    ) => {
-                        core.component_event(id, kind, &payload);
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        core.component_layout(host, id, &listener, frame);
-                    }
-                    _ => {}
-                }
-            }
-        }
+            MountItem::Delete { id } if column == Some(id) => column = None,
+            _ => {}
+        });
         column
     };
     settle(&mut core);
@@ -139,6 +189,304 @@ fn mounted_widths<const N: usize>(client_width: f32, rich: bool, limits: [u32; N
         );
         core.measure(column).unwrap().frame.size.width.0
     })
+}
+
+#[test]
+fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_caret() {
+    for width in [960.0, 335.0] {
+        MOUNTED.with(|fixture| fixture.take());
+        let size = Size::new(px(width), px(420.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<StickyToolbarFixture>(|| ()));
+
+        let mut toolbar: Option<NodeId> = None;
+        let mut scroll: Option<NodeId> = None;
+        let mut text: Option<NodeId> = None;
+        let mut heading: Option<NodeId> = None;
+        let mut fold: Option<NodeId> = None;
+        let mut behaviors = HashMap::new();
+        let mut extents = HashMap::new();
+        settle_layout(&mut core, |item| match item {
+            MountItem::ViewProps { id, props } => match props.test_id.as_deref() {
+                Some("texzi.rich.sticky-toolbar") => toolbar = Some(id),
+                Some("rich-editor-document-scroll") => scroll = Some(id),
+                Some("rich-editor-leading-fold") => fold = Some(id),
+                _ => {}
+            },
+            MountItem::Text { id, text: line, .. } if line.text == TOOLBAR_SCROLL_MARKER => {
+                text = Some(id)
+            }
+            MountItem::Text { id, text: line, .. } if line.text == TOOLBAR_FOLD_MARKER => {
+                heading = Some(id)
+            }
+            MountItem::ScrollBehavior { id, behavior } => {
+                behaviors.insert(id, *behavior);
+            }
+            MountItem::ScrollContent { id, size } => {
+                extents.insert(id, size);
+            }
+            _ => {}
+        });
+        let toolbar = toolbar.expect("mounted workbench toolbar");
+        let scroll = scroll.expect("mounted document scroller");
+        let text = text.expect("measured first line");
+        let heading = heading.expect("measured heading");
+        let fold = fold.expect("mounted leading fold button");
+        let (_, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+        let inspect_doc = doc.clone();
+        let (initial, selection, revision) = inspect(&mut core, move || {
+            let api = inspect_doc.rich_reference.api::<RichEditorApi>().unwrap();
+            (
+                api.viewport_caret_top(),
+                api.selection(),
+                inspect_doc.source.snapshot().unwrap().revision,
+            )
+        });
+
+        let fixed = core.measure(toolbar).unwrap();
+        let viewport = core.measure(scroll).unwrap();
+        let first = core.measure(text).unwrap();
+        let heading_y = core.measure(heading).unwrap().page.y;
+        assert_eq!(fixed.frame.size.height, px(39.0));
+        assert_eq!(viewport.page.y, fixed.page.y, "{width} DIP");
+        let initial_gap = first.page.y - fixed.page.y - fixed.frame.size.height;
+        assert!(
+            (initial_gap.0 - 16.0).abs() <= 1.0,
+            "scrolling document padding: {initial_gap:?}"
+        );
+        assert!(initial.is_some());
+
+        let mut scrollbar = nsh_core::scroll::ScrollState::default();
+        scrollbar.content = extents[&scroll];
+        scrollbar.behavior = behaviors.remove(&scroll).unwrap();
+        scrollbar.indicator = true;
+        let viewport_size = viewport.frame.size;
+        let (thumb, _) = scrollbar
+            .thumb(viewport_size)
+            .expect("vertical thumb on a long document");
+        assert_eq!(thumb.size.height, px(32.0));
+        assert!(thumb.origin.y >= fixed.frame.size.height);
+        let grab = Point::new(
+            thumb.origin.x + thumb.size.width * 0.5,
+            thumb.origin.y + thumb.size.height * 0.5,
+        );
+        assert!(scrollbar.grabs_thumb(viewport_size, grab));
+
+        let scroll_to = first.page.y - fixed.page.y - px(10.0);
+        let inspect_doc = doc.clone();
+        inspect(&mut core, move || {
+            inspect_doc
+                .rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .set_scroll_top(scroll_to.0);
+        });
+        core.set_scroll_offset(scroll, Point::new(px(0.0), scroll_to), u32::MAX);
+        settle_layout(&mut core, |_| {});
+
+        let after = core.measure(toolbar).unwrap();
+        let crossing = core.measure(text).unwrap();
+        assert_eq!(after.page, fixed.page);
+        assert_eq!(after.frame.size, fixed.frame.size);
+        assert!((crossing.page.y.0 - fixed.page.y.0 - 10.0).abs() <= 1.0);
+        let inspect_doc = doc.clone();
+        let (anchor, covered, kept, source_revision) = inspect(&mut core, move || {
+            let api = inspect_doc.rich_reference.api::<RichEditorApi>().unwrap();
+            (
+                api.reading_anchor().unwrap(),
+                api.viewport_caret_top(),
+                api.selection(),
+                inspect_doc.source.snapshot().unwrap().revision,
+            )
+        });
+        assert!(covered.is_none());
+        assert_eq!(kept, selection);
+        assert_eq!(source_revision, revision);
+
+        let fold_covered_at = heading_y - fixed.page.y;
+        let inspect_doc = doc.clone();
+        inspect(&mut core, move || {
+            inspect_doc
+                .rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .set_scroll_top(fold_covered_at.0);
+        });
+        core.set_scroll_offset(scroll, Point::new(px(0.0), fold_covered_at), u32::MAX);
+        settle_layout(&mut core, |_| {});
+        assert!(
+            core.measure(fold).is_none(),
+            "covered gutter action remains mounted"
+        );
+
+        let (restored, caret, requested) = inspect(&mut core, move || {
+            let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+            api.set_scroll_top(scroll_to.0 + 80.0);
+            assert!(api.restore_reading_anchor(anchor));
+            let restored = api.scroll_top();
+            api.reveal_primary_caret(Some(4.0));
+            (restored, api.viewport_caret_top(), api.scroll_top())
+        });
+        assert!((restored - scroll_to.0).abs() <= 1.0);
+        assert!(caret.is_some_and(|top| (top - 4.0).abs() <= 1.0));
+        assert!(requested < restored);
+    }
+}
+
+#[test]
+fn rich_vertical_rhythm_uses_the_first_and_adjacent_blocks_without_changing_source() {
+    MOUNTED.with(|fixture| fixture.take());
+    let size = Size::new(px(960.0), px(720.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<VerticalRhythmFixture>(|| ()));
+    let mut toolbar = None;
+    let mut markers = HashMap::new();
+    settle_layout(&mut core, |item| match item {
+        MountItem::ViewProps { id, props }
+            if props.test_id.as_deref() == Some("texzi.rich.sticky-toolbar") =>
+        {
+            toolbar = Some(id);
+        }
+        MountItem::Text { id, text, .. } if text.text.starts_with("Rhythm ") => {
+            markers.insert(text.text.to_string(), id);
+        }
+        _ => {}
+    });
+    let toolbar = core.measure(toolbar.unwrap()).unwrap();
+    let at = |marker: &str| core.measure(markers[marker]).unwrap();
+    let gap = |above: &str, below: &str| {
+        let above = at(above);
+        at(below).page.y.0 - (above.page.y.0 + above.frame.size.height.0)
+    };
+    let top = at("Rhythm first").page.y.0 - toolbar.page.y.0 - toolbar.frame.size.height.0;
+    assert!((top - 16.0).abs() <= 1.0, "heading inset {top}");
+    let heading_gaps = [
+        gap("Rhythm first", "Rhythm child"),
+        gap("Rhythm body", "Rhythm standalone"),
+    ];
+    assert!(heading_gaps[0] + 5.0 < heading_gaps[1], "{heading_gaps:?}");
+    let item_gap = gap("Rhythm item one", "Rhythm item two");
+    assert!(
+        (item_gap - 3.0).abs() <= 1.0,
+        "list item separation {item_gap}"
+    );
+    let smaller = ["Rhythm three", "Rhythm four", "Rhythm five", "Rhythm six"]
+        .map(|marker| at(marker).frame.size.height.0);
+    assert!(
+        smaller.windows(2).all(|pair| pair[0] >= pair[1]),
+        "{smaller:?}"
+    );
+    let (_, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+    let snapshot = inspect(&mut core, move || doc.source.snapshot().unwrap());
+    assert_eq!(snapshot.rope.to_string(), RHYTHM_SOURCE);
+}
+
+#[test]
+fn loose_list_rhythm_only_spaces_adjacent_paragraphs() {
+    use nsh_platform_windows::DWriteTextEngine;
+
+    MOUNTED.with(|fixture| fixture.take());
+    let window = Size::new(px(960.0), px(1100.0));
+    let mut core = Core::new(DWriteTextEngine::default(), window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<ListRhythmFixture>(|| ()));
+    let mut markers = HashMap::new();
+    let mut measure_layout = |core: &mut Core<DWriteTextEngine>| {
+        settle_layout(core, |item| match item {
+            MountItem::Text { id, text, .. } if text.text.starts_with("QA114 ") => {
+                markers.insert(text.text.to_string(), id);
+            }
+            MountItem::Delete { id } => markers.retain(|_, marker| *marker != id),
+            _ => {}
+        });
+        let at = |marker: &str| core.measure(markers[marker]).unwrap();
+        let vertical = |above: &str, below: &str| {
+            let above = at(above);
+            at(below).page.y.0 - (above.page.y.0 + above.frame.size.height.0)
+        };
+        [
+            vertical("QA114 tight first", "QA114 tight second"),
+            vertical("QA114 direct first", "QA114 direct second"),
+            vertical("QA114 mixed first", "QA114 nested child"),
+            vertical("QA114 nested child", "QA114 mixed second"),
+            vertical("QA114 mixed second", "QA114 mixed third"),
+            at("QA114 nested child").page.x.0 - at("QA114 mixed first").page.x.0,
+        ]
+    };
+
+    let normal = measure_layout(&mut core);
+    let (_, doc) = MOUNTED.with(|fixture| fixture.take().expect("mounted list workbench"));
+    let initial_revision = inspect(&mut core, {
+        let doc = doc.clone();
+        move || doc.source.snapshot().unwrap().revision
+    });
+    let percent = inspect(&mut core, {
+        let doc = doc.clone();
+        move || {
+            doc.page_zoom.restore_percent(150);
+            doc.page_zoom.percent()
+        }
+    });
+    assert_eq!(percent, 150);
+    let enlarged = measure_layout(&mut core);
+    let snapshot = inspect(&mut core, move || doc.source.snapshot().unwrap());
+    assert_eq!(snapshot.revision, initial_revision);
+    assert_eq!(snapshot.rope.to_string(), LIST_RHYTHM_SOURCE);
+
+    for (percent, actual) in [(100, normal), (150, enlarged)] {
+        eprintln!(
+            "list_rhythm zoom={percent} tight={} adjacent={} nested_top={} nested_bottom={} next_adjacent={} nested_indent={}",
+            actual[0], actual[1], actual[2], actual[3], actual[4], actual[5],
+        );
+    }
+    for (scale, actual) in [(1.0, normal), (1.5, enlarged)] {
+        for (feature, (actual, expected)) in [
+            "tight item gap",
+            "adjacent paragraph gap",
+            "nested list top gap",
+            "nested list bottom gap",
+            "adjacent paragraph gap after mixed blocks",
+            "nested list left indent",
+        ]
+        .into_iter()
+        .zip(actual.into_iter().zip([3.0, 6.0, 3.0, 2.0, 6.0, 20.0]))
+        {
+            assert!(
+                (actual - expected * scale).abs() <= 0.5,
+                "{feature} at zoom {scale}: got {actual}, expected {}",
+                expected * scale
+            );
+        }
+    }
 }
 
 #[test]

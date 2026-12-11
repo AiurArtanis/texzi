@@ -121,6 +121,8 @@ pub struct RichEditorProps {
     /// The editor takes the focus when it appears.
     #[prop(default)]
     pub auto_focus: Prop<bool>,
+    /// Optional automation ID of the native input used for keys and IME.
+    pub keyboard_input_id: Prop<Option<SharedString>>,
     /// Classes of the editor's parts and of the document's nodes and marks
     /// (by type name), after their own styles.
     #[prop(default)]
@@ -144,7 +146,10 @@ pub struct RichEditorProps {
     /// Rich block positions annotated with their logical source lines.
     #[prop(default)]
     pub source_line_numbers: Prop<Vec<RichEditorLineNumber>>,
-    /// Total source lines, used to keep the number column width stable.
+    /// Show each labeled block's 1-based index; its source line remains available.
+    #[prop(default)]
+    pub number_projected_blocks: Prop<bool>,
+    /// Number of lines in the displayed coordinate system, for a stable column width.
     #[prop(default)]
     pub source_line_count: Prop<u32>,
     /// Inline styles of the parts, over their classes.
@@ -182,6 +187,17 @@ pub struct RichEditorProps {
     /// The host's overlay fixed to this editor's visible viewport. The
     /// layer passes pointer events through outside the host's controls.
     pub viewport_layer: Prop<Option<Slot>>,
+    /// The top of the scroll view covered by the host's fixed overlay.
+    /// The document still paints there; caret and viewport tools use the
+    /// unobstructed area below it.
+    #[prop(default = px(0.0))]
+    pub viewport_top_inset: Prop<Points>,
+    /// Optional padding of the scrolling document, inside the scrollbars and overlays.
+    pub content_padding: Prop<Option<EdgeInsets>>,
+    /// Let a long document scroll past its last block far enough to center
+    /// the caret. The extra space is outside the intrinsic document flow.
+    #[prop(default = false)]
+    pub centered_caret_scroll_tail: Prop<bool>,
 }
 
 /// A block's starting model position and 1-based authored line.
@@ -338,17 +354,28 @@ impl RichEditorApi {
     /// Captures a reading position from the actual visible lines without
     /// changing the editor selection or requesting a second text layout.
     pub fn reading_anchor(&self) -> Option<RichReadingAnchor> {
-        self.rv.geo.borrow().reading_anchor(
-            self.rv.scroll_y.get_untracked(),
-            self.rv.viewport.get_untracked(),
-        )
+        self.reading_anchor_at_scroll_top(self.rv.scroll_y.get_untracked())
+    }
+
+    /// Captures a reading position that can be restored without the temporary scroll tail.
+    pub fn reading_anchor_without_tail(&self) -> Option<RichReadingAnchor> {
+        self.reading_anchor_at_scroll_top(px(self.scroll_top_without_tail()))
+    }
+
+    fn reading_anchor_at_scroll_top(&self, scroll_top: Points) -> Option<RichReadingAnchor> {
+        let (inset, size) = untracked(|| self.rv.visible_viewport());
+        self.rv
+            .geo
+            .borrow()
+            .reading_anchor(scroll_top + inset, size)
     }
 
     /// Restores a reading anchor after the view has reflowed.
     pub fn restore_reading_anchor(&self, anchor: RichReadingAnchor) -> bool {
         let restored = self.rv.geo.borrow().reading_scroll_top(anchor);
         if let Some(top) = restored {
-            self.rv.set_viewport_scroll(top);
+            let (inset, _) = untracked(|| self.rv.visible_viewport());
+            self.rv.set_viewport_scroll(top - inset.0);
         }
         restored.is_some()
     }
@@ -438,8 +465,8 @@ impl RichEditorApi {
     /// Subscribes the caller to scroll, geometry and viewport-size changes.
     pub fn visible_document_range(&self) -> Option<std::ops::Range<usize>> {
         self.rv.layout_rev.get();
-        let top = self.rv.scroll_y.get();
-        let size = self.rv.viewport.get();
+        let (inset, size) = self.rv.visible_viewport();
+        let top = self.rv.scroll_y.get() + inset;
         if size.height.0 <= 0.0 || size.width.0 <= 0.0 {
             return None;
         }
@@ -452,22 +479,63 @@ impl RichEditorApi {
         Some(from.min(to)..from.max(to))
     }
 
-    /// Visible top and bottom of the current paragraph and the height of
-    /// the viewport, in device-independent pixels.
+    /// The active paragraph relative to the unobstructed viewport, which
+    /// may extend beyond either edge, and the viewport height in DIP.
+    /// Document-wide selection keeps the last text anchor in this view.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.rv.layout_rev.get();
-        let top = self.rv.scroll_y.get().0;
-        let height = self.rv.viewport.get().height.0;
-        let state = self.rv.session.state();
-        let head = state.selection().resolved_head();
-        if height <= 0.0 || !head.parent().is_textblock() {
+        self.rv.sel_rev.get();
+        let (inset, size) = self.rv.visible_viewport();
+        let top = self.rv.scroll_y.get() + inset;
+        let height = size.height.0;
+        if height <= 0.0 {
             return None;
         }
-        let start = self.rv.session.coords_at_pos(head.start(head.depth))?;
-        let end = self.rv.session.coords_at_pos(head.end(head.depth))?;
-        let first = (start.origin.y.0 - top).clamp(0.0, height);
-        let last = (end.origin.y.0 + end.size.height.0 - top).clamp(0.0, height);
-        (first < last).then_some((first, last, height))
+        let state = self.rv.session.state();
+        // An extended selection keeps its original paragraph in focus.
+        let selection = state.selection();
+        let all_anchor;
+        let anchor = if selection.is_all() {
+            let pos = self
+                .rv
+                .all_selection_paragraph_anchor(state.doc(), top, size)?;
+            all_anchor = state.doc().resolve(pos).ok()?;
+            &all_anchor
+        } else {
+            selection.resolved_anchor()
+        };
+        if !anchor.parent().is_textblock() {
+            return None;
+        }
+        // Use the mounted paragraph's layout, not its endpoint carets.
+        // The caret at a composition's start intentionally stays before
+        // its preedit span, including when the span wraps at the end.
+        let bounds = {
+            let geo = self.rv.geo.borrow();
+            geo.text_at(anchor.start(anchor.depth))
+                .and_then(|id| geo.text_box(id))
+                .map(|(origin, text)| (origin.y.0, text.frame.size.height.0))
+                .filter(|(_, height)| *height > 0.0)
+        };
+        let Some((y, paragraph_height)) = bounds else {
+            // A remote anchor can be outside the mounted block window.
+            // Its logical side of the viewport remains exact.
+            let visible = self.visible_document_range()?;
+            let pos = anchor.pos;
+            return if pos < visible.start {
+                Some((-1.0, 0.0, height))
+            } else if pos >= visible.end {
+                Some((height, height + 1.0, height))
+            } else {
+                None
+            };
+        };
+        Some((y - top.0, y + paragraph_height - top.0, height))
+    }
+
+    /// Document coordinate at the top of the unobstructed viewport layer.
+    pub fn viewport_scroll_origin(&self) -> Points {
+        self.rv.scroll_y.get() + self.rv.visible_viewport().0
     }
 }
 
@@ -512,6 +580,19 @@ impl RichEditorApi {
     /// How far the rich document is scrolled vertically.
     pub fn scroll_top(&self) -> f32 {
         self.rv.scroll_y.get_untracked().0
+    }
+
+    /// The offset that can be restored without the temporary scroll tail.
+    pub fn scroll_top_without_tail(&self) -> f32 {
+        let tail = self.rv.laid_out_scroll_tail.get();
+        if tail == px(0.0) {
+            return self.scroll_top();
+        }
+        let max = (self.rv.content_height.get_untracked()
+            - tail
+            - self.rv.viewport.get_untracked().height)
+            .max(px(0.0));
+        self.scroll_top().min(max.0)
     }
 
     /// Restores a saved vertical position in the current rich layout.

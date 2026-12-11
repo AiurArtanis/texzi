@@ -4,9 +4,9 @@ use super::{Block, Projection};
 use markdown::mdast;
 use nsh_base::rich_editor::{
     formats::DocFormat,
-    model::{Fragment, Node, Schema},
+    model::{Fragment, Node, ResolvedPos, Schema},
     state::Transaction,
-    transform::{ReplaceAroundStep, ReplaceStep},
+    transform::{ReplaceAroundStep, ReplaceStep, Step},
 };
 use std::ops::Range;
 
@@ -250,6 +250,8 @@ struct ItemSource {
     prefix: Range<usize>,
     body: Range<usize>,
     paragraph_source_end: usize,
+    first_code: Option<Range<usize>>,
+    last_code: Option<Range<usize>>,
     span: Range<usize>,
     rich: Range<usize>,
     paragraph: Range<usize>,
@@ -258,6 +260,15 @@ struct ItemSource {
     checked: Option<usize>,
     parent: Option<usize>,
     previous: Option<usize>,
+    movable: bool,
+}
+
+fn inline_code_span(node: &mdast::Node) -> Option<Range<usize>> {
+    let mdast::Node::InlineCode(code) = node else {
+        return None;
+    };
+    let span = code.position.as_ref()?;
+    Some(span.start.offset..span.end.offset)
 }
 
 fn list_name(node: &Node) -> bool {
@@ -268,6 +279,7 @@ fn list_name(node: &Node) -> bool {
 enum LaterParagraphs {
     Reject,
     Allow,
+    MapMovableItems,
 }
 
 fn collect(
@@ -359,10 +371,19 @@ fn collect(
             .first()
             .and_then(mdast::Node::position)
             .map_or(end, |position| end.max(position.end.offset));
+        let (first_code, last_code) = match item.children.first() {
+            Some(mdast::Node::Paragraph(paragraph)) => (
+                paragraph.children.first().and_then(inline_code_span),
+                paragraph.children.last().and_then(inline_code_span),
+            ),
+            _ => (None, None),
+        };
         out.push(ItemSource {
             prefix: start..start + body,
             body: start + body..end,
             paragraph_source_end,
+            first_code,
+            last_code,
             span: start..position.end.offset,
             rich: before..before + node.node_size(),
             paragraph: before + 2..before + 2 + p.content().size(),
@@ -371,6 +392,7 @@ fn collect(
             checked,
             parent,
             previous,
+            movable: true,
         });
         let mut child_base = before + 1 + p.node_size();
         for (j, child) in item.children.iter().enumerate().skip(1) {
@@ -388,8 +410,17 @@ fn collect(
                     )?;
                 }
                 mdast::Node::Paragraph(_)
-                    if matches!(later_paragraphs, LaterParagraphs::Allow)
+                    if !matches!(later_paragraphs, LaterParagraphs::Reject)
                         && rich_child.ty().name() == "paragraph" => {}
+                _ if matches!(later_paragraphs, LaterParagraphs::MapMovableItems) => {
+                    // Keep the rich child's width so later siblings stay addressable.
+                    // Reindenting this subtree or any enclosing item is still protected.
+                    let mut containing = Some(index);
+                    while let Some(item) = containing {
+                        out[item].movable = false;
+                        containing = out[item].parent;
+                    }
+                }
                 _ => return None,
             }
             child_base += rich_child.node_size();
@@ -472,32 +503,87 @@ fn continuation(item: &ItemSource, source: &str) -> Option<String> {
     Some(prefix)
 }
 
-fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> Option<Edit> {
-    let split_item = step.structure && step.slice.open_start == 2 && step.slice.open_end == 2;
-    let hard_break = !step.structure
-        && step.slice.open_start == 0
-        && step.slice.open_end == 0
-        && step.slice.content.child_count() == 1
-        && step.slice.content.child(0).ty().name() == "hardBreak";
-    if step.from != step.to || !(split_item || hard_break) {
+fn starts_atx_heading(text: &str) -> bool {
+    let count = text.bytes().take(7).take_while(|&b| b == b'#').count();
+    (1..=6).contains(&count)
+        && matches!(
+            text.as_bytes().get(count),
+            None | Some(b' ' | b'\t' | b'\n' | b'\r')
+        )
+}
+
+fn selected_break_source(
+    projection: &Projection,
+    block: &Block,
+    from: &ResolvedPos,
+    to: usize,
+) -> Option<(Range<usize>, bool)> {
+    let depth = from.depth;
+    let end = projection.doc.resolve(to).ok()?;
+    if from.parent().ty().name() != "paragraph"
+        || end.depth != depth
+        || end.start(depth) != from.start(depth)
+    {
         return None;
     }
-    let caret = projection.doc.resolve(step.from).ok()?;
+    let index = from.index(depth);
+    let leaf = from.parent().maybe_child(index)?;
+    if !leaf.is_text() || to > from.pos_at_index(index, depth) + leaf.node_size() {
+        return None;
+    }
+
+    // Use the selected sides of both endpoints. An adjacent hard break or
+    // other inline atom can share a rich position but own other source bytes.
+    let base = from.before(1);
+    let mut rich = from.pos - base;
+    let end = to - base;
+    let units = &block.text_map.units[..block.text_map.inline_start];
+    let first = units.partition_point(|unit| unit.rich.end <= rich);
+    let start = units.get(first)?.source.start;
+    let mut byte = start;
+    for unit in &units[first..] {
+        if unit.rich.start != rich || unit.rich.end > end || unit.source.start != byte {
+            return None;
+        }
+        rich = unit.rich.end;
+        byte = unit.source.end;
+        if rich == end {
+            return (!projection.source.get(start..byte)?.contains('\n'))
+                .then_some((start..byte, !leaf.marks().is_empty()));
+        }
+    }
+    None
+}
+
+fn paragraph_break(
+    projection: &Projection,
+    next: &Node,
+    positions: Range<usize>,
+    split_item: bool,
+) -> Option<Edit> {
+    let caret = projection.doc.resolve(positions.start).ok()?;
     if caret.depth == 0 {
         return None;
     }
     let block = projection.blocks.get(caret.index(0))?;
-    let position = step.from - caret.before(1);
+    let base = caret.before(1);
+    let position = positions.start - base;
+    let end_position = positions.end - base;
     let item = item_sources(block, &projection.source, LaterParagraphs::Allow)?
         .into_iter()
-        .find(|item| (item.paragraph.start..=item.paragraph.end).contains(&position))?;
+        .find(|item| item.paragraph.start <= position && end_position <= item.paragraph.end)?;
     // A continued paragraph can span several source lines. Its end excludes
     // nested lists and other children of the same item.
-    let at = projection.source_position(step.from)?;
-    if !(item.body.start..=item.paragraph_source_end).contains(&at) {
+    let (range, selected_marked) = if positions.is_empty() {
+        let at = projection.source_position(positions.start)?;
+        (at..at, false)
+    } else {
+        selected_break_source(projection, block, &caret, positions.end)?
+    };
+    if range.start < item.body.start || range.end > item.paragraph_source_end {
         return None;
     }
-    let insertion = if hard_break {
+    let mut insertion = if !split_item {
         // A hard break stays in this item. Replace the ASCII list marker with
         // its width in spaces; preserve its padding and omit any task checkbox.
         let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
@@ -507,7 +593,112 @@ fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> 
     } else {
         format!("\n{}", continuation(&item, &projection.source)?)
     };
-    verified(projection, next, vec![(at..at, insertion)])?.pop()
+    let verify = |text| verified(projection, next, vec![(range.clone(), text)])?.pop();
+    let with_mark_edges = |insertion: &str| {
+        // Both cuts must be inside one source text run and the same authored
+        // emphasis or strong delimiters. Keep those delimiters on both sides.
+        if item.body.end != item.paragraph_source_end
+            || caret.text_offset() == 0
+            || !caret
+                .marks()
+                .iter()
+                .any(|mark| matches!(mark.ty.name(), "bold" | "italic"))
+        {
+            return None;
+        }
+        let raw = projection.source.get(item.body.clone())?;
+        let local = range.start - item.body.start..range.end - item.body.start;
+        let (close, open) = super::paragraph_mark_edges(raw, local)?;
+        verify(format!("{close}{insertion}{open}"))
+    };
+    if split_item {
+        if selected_marked {
+            return with_mark_edges(&insertion);
+        }
+        return verify(insertion.clone()).or_else(|| with_mark_edges(&insertion));
+    }
+    let at = range.end;
+    let suffix = projection.source.get(at..)?;
+    if starts_atx_heading(suffix) || suffix.starts_with('>') {
+        if selected_marked {
+            return None;
+        }
+        if let Some(edit) = verify(insertion.clone()) {
+            return Some(edit);
+        }
+        // Moving literal text to the next line can start a heading or quote.
+        // Only escape a single unmarked source character at the caret.
+        let unit = block.text_map.unit_at(end_position)?;
+        let before_suffix = projection.doc.resolve(positions.end).ok()?;
+        let right = before_suffix
+            .parent()
+            .maybe_child(before_suffix.index(before_suffix.depth))?;
+        if unit.source != (at..at + 1) || !right.is_text() || !right.marks().is_empty() {
+            return None;
+        }
+        insertion.push('\\');
+    } else if let Some(edit) = with_mark_edges(&insertion) {
+        return Some(edit);
+    } else if selected_marked {
+        return None;
+    }
+    verify(insertion)
+}
+
+fn split_candidate(projection: &Projection, next: &Node, step: &ReplaceStep) -> Option<Edit> {
+    let split_item = step.structure && step.slice.open_start == 2 && step.slice.open_end == 2;
+    let hard_break = !step.structure
+        && step.slice.open_start == 0
+        && step.slice.open_end == 0
+        && step.slice.content.child_count() == 1
+        && step.slice.content.child(0).ty().name() == "hardBreak";
+    if !(hard_break || split_item && step.from == step.to) {
+        return None;
+    }
+    paragraph_break(projection, next, step.from..step.to, split_item)
+}
+
+fn split_selected_item(projection: &Projection, next: &Node, tr: &Transaction) -> Option<Edit> {
+    let [deletion, split] = tr.steps.as_slice() else {
+        return None;
+    };
+    let deletion = deletion.as_any().downcast_ref::<ReplaceStep>()?;
+    let split = split.as_any().downcast_ref::<ReplaceStep>()?;
+    // Enter deletes the selected text, then splits its list item at the
+    // same position in the intermediate document.
+    if deletion.structure
+        || deletion.from >= deletion.to
+        || deletion.slice.open_start != 0
+        || deletion.slice.open_end != 0
+        || deletion.slice.content.size() != 0
+        || !split.structure
+        || split.from != deletion.from
+        || split.to != deletion.from
+        || split.slice.open_start != 2
+        || split.slice.open_end != 2
+    {
+        return None;
+    }
+    let [left, right] = split.slice.content.children() else {
+        return None;
+    };
+    let caret = projection.doc.resolve(deletion.from).ok()?;
+    let item = caret.node(caret.depth.checked_sub(1)?);
+    let empty_wrapper = |node: &Node| {
+        node.ty() == item.ty()
+            && node.child_count() == 1
+            && node.child(0).ty().name() == "paragraph"
+            && node.child(0).child_count() == 0
+    };
+    if !empty_wrapper(left) || !empty_wrapper(right) || left.attrs() != item.attrs() {
+        return None;
+    }
+    match item.ty().name() {
+        "listItem" => {}
+        "taskItem" if right.attrs().get("checked") == Some(&serde_json::Value::Bool(false)) => {}
+        _ => return None,
+    }
+    paragraph_break(projection, next, deletion.from..deletion.to, true)
 }
 
 // Compatibility with the older flat-list entry point; same full-tree check.
@@ -515,27 +706,275 @@ pub(super) fn split_edit(projection: &Projection, next: &Node, step: &ReplaceSte
     split_candidate(projection, next, step)
 }
 
-fn indentation(item: &ItemSource, source: &str, amount: usize, add: bool) -> Option<Vec<Edit>> {
+fn indentation(
+    span: Range<usize>,
+    source: &str,
+    amount: usize,
+    add: bool,
+    required_indent: &str,
+) -> Option<Vec<Edit>> {
     let mut edits = Vec::new();
-    let mut at = item.span.start;
+    let mut at = span.start;
+    let padding = " ".repeat(amount);
     loop {
-        if add {
-            edits.push((at..at, " ".repeat(amount)));
-        } else {
-            if source.get(at..at + amount)? != " ".repeat(amount) {
-                return None;
+        let line = source.get(at..span.end)?.split('\n').next()?;
+        if line.starts_with(required_indent) && !line.trim_matches([' ', '\t']).is_empty() {
+            if add {
+                edits.push((at..at, padding.clone()));
+            } else {
+                if !line.starts_with(&padding) {
+                    return None;
+                }
+                edits.push((at..at + amount, String::new()));
             }
-            edits.push((at..at + amount, String::new()));
         }
-        let Some(n) = source.get(at..item.span.end)?.find('\n') else {
-            break;
-        };
-        at += n + 1;
-        if at >= item.span.end {
+        at += line.len() + 1;
+        if at >= span.end {
             break;
         }
     }
     Some(edits)
+}
+
+/// The continuation column includes the actual marker padding; the task
+/// checkbox, when present, is inline content. Markdown tab stops are four.
+fn content_column(source: &str, item: &ItemSource) -> usize {
+    let padding_end = item.checked.map_or(item.body.start, |at| at - 1);
+    let marker_column = item.marker.end - item.prefix.start;
+    let column = source[item.marker.end..padding_end].bytes().fold(
+        marker_column,
+        |column, byte| match byte {
+            b'\t' => column + (4 - column % 4),
+            _ => column + 1,
+        },
+    );
+    if column - marker_column > 4 {
+        marker_column + 1
+    } else {
+        column
+    }
+}
+
+/// Try preserving the original marker before changing it to join an existing
+/// destination list, or to start a new nested ordered list at one.
+fn indent_candidates(
+    source: &str,
+    item: &ItemSource,
+    edits: Vec<Edit>,
+    destination: Option<&ItemSource>,
+    candidates: &mut Vec<Vec<Edit>>,
+) {
+    let original = &source[item.marker.clone()];
+    let target = destination.map_or(original, |d| &source[d.marker.clone()]);
+    let delimiter = &target[target.len() - 1..];
+    let marker = if matches!(delimiter, "." | ")") {
+        let number = if destination.is_some() {
+            original.strip_suffix(['.', ')']).unwrap_or("1")
+        } else {
+            "1"
+        };
+        format!("{number}{delimiter}")
+    } else {
+        delimiter.to_owned()
+    };
+    if marker == original {
+        candidates.push(edits);
+        return;
+    }
+    let mut adapted = edits.clone();
+    // Keep indentation and marker in one edit if they share an offset.
+    let (prefix, replacement) = &mut adapted[0];
+    replacement.push_str(&source[prefix.end..item.marker.start]);
+    replacement.push_str(&marker);
+    prefix.end = item.marker.end;
+    candidates.extend([edits, adapted]);
+}
+
+fn hoist_branching_list(
+    projection: &Projection,
+    next: &Node,
+    tr: &Transaction,
+) -> Option<Vec<Edit>> {
+    let [remove, insert] = tr.steps.as_slice() else {
+        return None;
+    };
+    let remove = remove.as_any().downcast_ref::<ReplaceStep>()?;
+    let insert = insert.as_any().downcast_ref::<ReplaceStep>()?;
+    if remove.structure
+        || insert.structure
+        || remove.slice.content.size() != 0
+        || remove.slice.open_start != 0
+        || remove.slice.open_end != 0
+        || insert.slice.open_start != 0
+        || insert.slice.open_end != 0
+        || insert.from != insert.to
+        || !tr.selection_set()
+        || tr.docs.first() != Some(&projection.doc)
+    {
+        return None;
+    }
+    // NSH explicitly keeps the caret before the moved wrapper. Resolve it
+    // against the source tree to identify the exact top-level host item.
+    let selection = tr.selection();
+    let caret = projection.doc.resolve(selection.from()).ok()?;
+    if !selection.empty()
+        || caret.depth != 3
+        || !list_name(caret.node(1))
+        || caret.parent().ty().name() != "paragraph"
+        || caret.pos != caret.end(3)
+        || caret.index(2) != 0
+    {
+        return None;
+    }
+    let host = caret.node(2);
+    if host.child_count() != 2 {
+        // Following host content would require moving source across it.
+        return None;
+    }
+    let nested = host.child(1);
+    if nested.ty() != caret.node(1).ty()
+        || !nested.content().iter().any(|item| item.child_count() > 1)
+        || remove.from != caret.after(3)
+        || remove.to != remove.from + nested.node_size()
+        || insert.from != remove.get_map().map(caret.after(2), 1)
+        || &insert.slice.content != nested.content()
+    {
+        return None;
+    }
+
+    // The AST bounds each item and preserves its authored marker and the
+    // line endings of its descendant blocks. Change only the nesting indent.
+    let block = projection.blocks.get(caret.index(0))?;
+    let items = item_sources(block, &projection.source, LaterParagraphs::MapMovableItems)?;
+    let host_start = caret.before(2) - caret.before(1);
+    let index = items
+        .iter()
+        .position(|item| item.parent.is_none() && item.rich.start == host_start)?;
+    let amount = content_column(&projection.source, &items[index]) - items[index].indent;
+    let mut edits = Vec::new();
+    for item in items.iter().filter(|item| item.parent == Some(index)) {
+        if !item.movable {
+            return None;
+        }
+        edits.extend(indentation(
+            item.span.clone(),
+            &projection.source,
+            amount,
+            false,
+            "",
+        )?);
+    }
+    verified(projection, next, edits)
+}
+
+fn join_adjacent_items(
+    projection: &Projection,
+    next: &Node,
+    items: &[ItemSource],
+    base: usize,
+    step: &ReplaceStep,
+) -> Option<Vec<Edit>> {
+    if !step.structure
+        || step.slice.content.size() != 0
+        || step.slice.open_start != 0
+        || step.slice.open_end != 0
+    {
+        return None;
+    }
+    let right = items.iter().find(|item| {
+        item.parent.is_none()
+            && item.movable
+            && !item.paragraph.is_empty()
+            && base + item.paragraph.start == step.to
+    })?;
+    let left = items.get(right.previous?)?;
+    if left.paragraph.is_empty()
+        || left.rich.end != right.rich.start
+        || left.paragraph.end + 2 != left.rich.end
+        || base + left.paragraph.end != step.from
+    {
+        return None;
+    }
+    // The empty structural step joins the two paragraphs and their items.
+    // Keep the right text and descendants verbatim; only consume the gap and
+    // now-redundant right list prefix, after the left author's closing marks.
+    let gap = projection
+        .source
+        .get(left.paragraph_source_end..right.prefix.start)?;
+    if !gap.contains('\n') || !gap.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')) {
+        return None;
+    }
+    let mut edits = vec![(left.paragraph_source_end..right.body.start, String::new())];
+    if let Some(edits) = verified(projection, next, edits.clone()) {
+        return Some(edits);
+    }
+    if let Some(seam) = code_join_seam(projection, left, right, step)
+        && let Some(edits) = verified(projection, next, vec![(seam, String::new())])
+    {
+        return Some(edits);
+    }
+
+    // Reparenting the remainder of the right item can change the Markdown
+    // column its explicitly indented lines are relative to. Leave lazy
+    // continuations and empty lines at their original source indentation.
+    let source = &projection.source;
+    let left_column = content_column(source, left);
+    let right_column = content_column(source, right);
+    let remainder = right.body.end + 1..right.span.end;
+    if left_column == right_column || remainder.is_empty() {
+        return None;
+    }
+    edits.extend(indentation(
+        remainder,
+        source,
+        left_column.abs_diff(right_column),
+        left_column > right_column,
+        &" ".repeat(right_column),
+    )?);
+    verified(projection, next, edits)
+}
+
+/// Two adjacent code runs coalesce after a structural join. For exact
+/// same-width source fences, use the two interior boundaries and keep both
+/// outer fences and both payloads as the author wrote them.
+fn code_join_seam(
+    projection: &Projection,
+    left: &ItemSource,
+    right: &ItemSource,
+    step: &ReplaceStep,
+) -> Option<Range<usize>> {
+    let left_span = left.last_code.as_ref()?;
+    let right_span = right.first_code.as_ref()?;
+    if left_span.end != left.paragraph_source_end
+        || left_span.start < left.body.start
+        || left_span.end != left.body.end
+        || right_span.start != right.body.start
+        || right_span.end > right.body.end
+    {
+        return None;
+    }
+    let before = projection.doc.resolve(step.from).ok()?;
+    let after = projection.doc.resolve(step.to).ok()?;
+    let left_text = before.parent().last_child()?;
+    let right_text = after.parent().first_child()?;
+    if !matches!(left_text.marks(), [mark] if mark.ty.name() == "code")
+        || !left_text.same_markup(right_text)
+    {
+        return None;
+    }
+
+    let exact_fence_len = |span: &Range<usize>, text: &str| {
+        let raw = projection.source.get(span.clone())?;
+        let open = raw.bytes().take_while(|&byte| byte == b'`').count();
+        let close = raw.len().checked_sub(open)?;
+        (open != 0
+            && raw.get(open..close)? == text
+            && raw.get(close..)?.bytes().all(|byte| byte == b'`'))
+        .then_some(open)
+    };
+    let width = exact_fence_len(left_span, left_text.text()?)?;
+    (width == exact_fence_len(right_span, right_text.text()?)?)
+        .then_some(left_span.end - width..right_span.start + width)
 }
 
 pub(super) fn transaction_edits(
@@ -548,6 +987,14 @@ pub(super) fn transaction_edits(
     }
     let steps: Vec<_> = applied.iter().flat_map(|tr| tr.steps.iter()).collect();
     let [step] = steps.as_slice() else {
+        if let [tr] = applied {
+            if let Some(edit) = split_selected_item(projection, next, tr) {
+                return Ok(Some(vec![edit]));
+            }
+            if let Some(edits) = hoist_branching_list(projection, next, tr) {
+                return Ok(Some(edits));
+            }
+        }
         let structural = steps.iter().any(|step| {
             step.as_any().is::<ReplaceAroundStep>()
                 || step
@@ -611,10 +1058,16 @@ pub(super) fn transaction_edits(
         if list_name(&block.node) && from < end && to > base {
             in_list = true;
         }
-        let Some(items) = item_sources(block, &projection.source, LaterParagraphs::Reject) else {
+        let Some(items) = item_sources(block, &projection.source, LaterParagraphs::MapMovableItems)
+        else {
             base = end;
             continue;
         };
+        if let Some(step) = replace
+            && let Some(edits) = join_adjacent_items(projection, next, &items, base, step)
+        {
+            return Ok(Some(edits));
+        }
         for item in &items {
             // A structural step, not a text search, identifies the source item.
             let matches = around.is_some_and(|s| {
@@ -624,47 +1077,52 @@ pub(super) fn transaction_edits(
             }) || (item.paragraph.is_empty()
                 && from <= base + item.paragraph.start
                 && to >= base + item.paragraph.start);
-            if !matches {
+            if !matches || !item.movable {
                 continue;
             }
             let mut candidates = Vec::new();
             if let Some(previous) = item.previous {
-                let previous = &items[previous];
-                if let Some(amount) = (previous.marker.end - previous.prefix.start + 1)
-                    .checked_sub(item.indent)
-                    .filter(|n| *n > 0 && *n <= 10)
-                {
-                    if let Some(edits) = indentation(item, &projection.source, amount, true) {
-                        // A newly nested ordered list starts at one. Preserve
-                        // the original marker first, including its punctuation;
-                        // only change its digits when replay requires it.
-                        let raw = &projection.source[item.marker.clone()];
-                        if let Some(digits) = raw.strip_suffix(['.', ')'])
-                            && !digits.is_empty()
-                            && digits != "1"
-                            && digits.bytes().all(|b| b.is_ascii_digit())
-                        {
-                            let mut numbered = edits.clone();
-                            // The Store disallows an insertion and a
-                            // replacement at the same offset. Keep both in
-                            // the opening line's one provenance-aware edit.
-                            let (prefix, replacement) = &mut numbered[0];
-                            replacement.push_str(&projection.source[prefix.end..item.marker.start]);
-                            replacement.push('1');
-                            prefix.end = item.marker.end - 1;
-                            candidates.push(edits);
-                            candidates.push(numbered);
-                        } else {
-                            candidates.push(edits);
-                        }
+                let parent = &items[previous];
+                // Only the last nested list can be joined by sink_list_item.
+                // Its last item's end precedes the list and parent closers.
+                let existing = items.iter().rev().find(|child| {
+                    child.parent == Some(previous)
+                        && child.rich.end + 2 == parent.rich.end
+                        && child.checked.is_some() == item.checked.is_some()
+                        && projection.source.as_bytes()[child.marker.start].is_ascii_digit()
+                            == projection.source.as_bytes()[item.marker.start].is_ascii_digit()
+                });
+                let column = existing.map_or_else(
+                    || content_column(&projection.source, parent),
+                    |child| child.indent,
+                );
+                if let Some(amount) = column.checked_sub(item.indent).filter(|n| *n > 0) {
+                    if let Some(edits) =
+                        indentation(item.span.clone(), &projection.source, amount, true, "")
+                    {
+                        indent_candidates(
+                            &projection.source,
+                            item,
+                            edits,
+                            existing,
+                            &mut candidates,
+                        );
                     }
                 }
             }
             if let Some(parent) = item.parent {
                 let parent = &items[parent];
                 if let Some(amount) = item.indent.checked_sub(parent.indent).filter(|n| *n > 0) {
-                    if let Some(edits) = indentation(item, &projection.source, amount, false) {
-                        candidates.push(edits);
+                    if let Some(edits) =
+                        indentation(item.span.clone(), &projection.source, amount, false, "")
+                    {
+                        indent_candidates(
+                            &projection.source,
+                            item,
+                            edits,
+                            Some(parent),
+                            &mut candidates,
+                        );
                     }
                 }
                 if item.paragraph.is_empty() && item.body.is_empty() {
@@ -703,8 +1161,12 @@ pub(super) fn transaction_edits(
 
 #[cfg(test)]
 mod tests {
-    use super::Projection;
+    use super::{Projection, ReplaceStep};
     use crate::rich_projection::manager;
+    use nsh_base::rich_editor::{
+        extensions::list_keymap::{ListKeymapOptions, list_keymap},
+        state::{EditorState, EditorStateConfig, TextSelection},
+    };
 
     #[test]
     fn mixed_list_families_keep_opening_indent_and_literal_checkboxes() {
@@ -756,8 +1218,146 @@ mod tests {
         let cases: Vec<serde_json::Value> =
             serde_json::from_str(include_str!("list_items/hard_break_cases.json")).unwrap();
         for case in &cases {
+            if case["originalDisk"].is_string() {
+                crate::quiet_input_tests::run_case(case, "mixed");
+                continue;
+            }
             for eol in ["\n", "\r\n"] {
                 crate::quiet_input_tests::run_case(case, eol);
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_second_item_indent_and_outdent_preserve_author_source() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/indent_cases.json")).unwrap();
+        for case in &cases {
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(case, eol);
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_list_hard_break_respects_selection_and_source_boundaries() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/selected_break_cases.json")).unwrap();
+        for case in &cases {
+            if case["originalDisk"].is_string() {
+                crate::quiet_input_tests::run_case(case, "mixed");
+            } else {
+                for eol in ["\n", "\r\n"] {
+                    crate::quiet_input_tests::run_case(case, eol);
+                }
+            }
+        }
+    }
+
+    fn run_selected_list_keys(key: &str) {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/selected_key_cases.json")).unwrap();
+        for case in cases.iter().filter(|case| case["steps"][0]["key"] == key) {
+            for eol in ["\n", "\r\n"] {
+                crate::quiet_input_tests::run_case(case, eol);
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_list_enter_splits_a_selection_without_rewriting_neighbors() {
+        run_selected_list_keys("enter");
+    }
+
+    #[test]
+    fn mounted_list_hard_break_keeps_authored_marks_across_the_break() {
+        run_selected_list_keys("shift+enter");
+    }
+
+    #[test]
+    fn mounted_delete_hoists_then_joins_without_rewriting_list_source() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/hoist_delete_cases.json")).unwrap();
+        for case in &cases {
+            if case["originalDisk"].is_string() {
+                crate::quiet_input_tests::run_case(case, "mixed");
+            } else {
+                for eol in ["\n", "\r\n"] {
+                    crate::quiet_input_tests::run_case(case, eol);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn list_delete_keeps_soft_breaks_as_text_in_the_key_transaction() {
+        let manager = manager();
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/primary_lazy_delete_cases.json"))
+                .unwrap();
+        let (_, delete) = list_keymap(&ListKeymapOptions::default())
+            .into_iter()
+            .find(|(key, _)| key == "Delete")
+            .unwrap();
+        for case in cases.iter().filter(|case| case["requiresEdit"] == true) {
+            let (left, right) = case["source"].as_str().unwrap().split_once('|').unwrap();
+            let input = Projection::parse(manager.schema(), format!("{left}{right}")).unwrap();
+            let final_source = case["final"]
+                .as_str()
+                .or_else(|| case["finalDisk"].as_str())
+                .unwrap()
+                .trim_start_matches('\u{feff}')
+                .replace("\r\n", "\n");
+            let expected = Projection::parse(manager.schema(), final_source).unwrap();
+            let from = input.rich_position(left.len()).unwrap();
+            let selection = TextSelection::create(&input.doc, from, None);
+            let state = EditorState::create(
+                EditorStateConfig::new(manager.schema().clone())
+                    .doc(input.doc)
+                    .selection(selection),
+            )
+            .unwrap();
+            let mut captured = None;
+            assert!(delete(&state, Some(&mut |tr| captured = Some(tr))));
+            let joined = captured.unwrap();
+            let [step] = joined.steps.as_slice() else {
+                panic!(
+                    "list Delete must only emit a structural join: {}",
+                    case["id"]
+                );
+            };
+            let join = step.as_any().downcast_ref::<ReplaceStep>().unwrap();
+            assert!(join.structure && join.slice.content.size() == 0);
+            assert_eq!((join.from, join.to), (from, from + 4));
+            assert_eq!(joined.selection().from(), from);
+            assert_eq!(joined.doc(), &expected.doc, "{}", case["id"]);
+
+            if case["id"] == "V060-list-join-lazy-line" {
+                let mut legacy = state.tr();
+                legacy.join(from + 2, 2).unwrap();
+                let [_, step] = legacy.steps.as_slice() else {
+                    panic!("generic join must still convert the inline LF");
+                };
+                let conversion = step.as_any().downcast_ref::<ReplaceStep>().unwrap();
+                assert_eq!((conversion.from, conversion.to), (17, 18));
+                assert_eq!(conversion.slice.content.child(0).ty().name(), "hardBreak");
+                assert_ne!(legacy.doc(), joined.doc());
+            }
+        }
+    }
+
+    #[test]
+    fn mounted_list_delete_preserves_the_right_paragraph_soft_breaks() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("list_items/primary_lazy_delete_cases.json"))
+                .unwrap();
+        for case in &cases {
+            if case["originalDisk"].is_string() {
+                crate::quiet_input_tests::run_case(case, "mixed");
+            } else {
+                for eol in ["\n", "\r\n"] {
+                    crate::quiet_input_tests::run_case(case, eol);
+                }
             }
         }
     }

@@ -106,11 +106,16 @@ pub(super) fn replay(
                     .unwrap_or(&bytes_str)
                     .replace("\r\n", "\n")
                     .replace('\r', "\n");
+                // Multi-step structural edits can insert or delete mixed line
+                // endings. When supplied, require a byte oracle for each save.
+                let expected_disk = if let Some(stages) = case["stageDisks"].as_object() {
+                    stages.get(stage).and_then(Value::as_str) == Some(bytes_str.as_str())
+                } else {
+                    case["finalDisk"].as_str() == Some(bytes_str.as_str())
+                        || endings(&bytes_str) == endings(original)
+                };
                 logical == saved["raw"].as_str().unwrap()
-                    // A structural edit can delete line endings. Accept its exact
-                    // declared disk image, otherwise require the original EOL sequence.
-                    && (case["finalDisk"].as_str() == Some(bytes_str.as_str())
-                        || endings(&bytes_str) == endings(original))
+                    && expected_disk
                     && bytes_str.starts_with('\u{feff}') == original.starts_with('\u{feff}')
             } else {
                 bytes_str == encode(saved["raw"].as_str().unwrap())

@@ -30,6 +30,46 @@ thread_local! {
     static SCREENS: RefCell<Option<Screens>> = const { RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SCREEN_READ: RefCell<Option<Screens>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestScreenRead {
+    saved_cache: Option<Screens>,
+    // The read override and production cache belong to this test's UI thread.
+    _thread_only: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl TestScreenRead {
+    pub(crate) fn install(first: Screens) -> Self {
+        TEST_SCREEN_READ.with(|screens| {
+            let mut screens = screens.borrow_mut();
+            assert!(screens.is_none(), "a screen override is already installed");
+            *screens = Some(first);
+        });
+        Self {
+            saved_cache: SCREENS.with(|screens| screens.take()),
+            _thread_only: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn set_next(&self, next: Screens) {
+        // Leave SCREENS intact until production refreshes after the broadcast.
+        TEST_SCREEN_READ.with(|screens| screens.replace(Some(next)));
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestScreenRead {
+    fn drop(&mut self) {
+        TEST_SCREEN_READ.with(|screens| screens.take());
+        SCREENS.with(|screens| screens.replace(self.saved_cache.take()));
+    }
+}
+
 /// Runs `f` with the monitors.
 fn with_screens<R>(f: impl FnOnce(&Screens) -> R) -> R {
     SCREENS.with(|s| {
@@ -55,6 +95,15 @@ pub(crate) fn refresh() -> bool {
 /// The displays.
 pub(crate) fn displays() -> Vec<Display> {
     with_screens(Screens::displays)
+}
+
+/// The display that contains a known top-level native window. Resolves the
+/// handle through the same stable display IDs as [`nsh_core::element::desktop::displays`].
+pub fn display_for_window(handle: usize) -> Option<DisplayId> {
+    if handle == 0 {
+        return None;
+    }
+    state(HWND(handle as *mut std::ffi::c_void))?.display
 }
 
 /// A top-level window, not a child of the embedding app's.
@@ -330,11 +379,18 @@ pub(crate) fn report_main(surface: &Surface) {
 /// The displays changed (or may have): tells the engine, and reports the
 /// main window again.
 pub(crate) fn displays_changed(surface: &Surface) {
-    if refresh() {
+    let changed = refresh_displays(surface);
+    report_main(surface);
+    crate::app_window::work_areas_changed(surface, changed);
+}
+
+pub(crate) fn refresh_displays(surface: &Surface) -> bool {
+    let changed = refresh();
+    if changed {
         let displays = displays();
         surface.control(|c| c.set_displays(displays));
     }
-    report_main(surface);
+    changed
 }
 
 /// The mode `hwnd` itself is in: a hidden window may be held for another
@@ -569,7 +625,7 @@ pub(crate) fn set_placement(hwnd: HWND, placement: WindowPlacement) {
 }
 
 /// Centers `hwnd` on display `display`'s work area (the one it is on
-/// without it).
+/// without it). An explicit target also caps the visible size to its work area.
 pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
     if !top_level(hwnd) {
         return;
@@ -581,20 +637,7 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
     let rect = inset(rect, margins);
     let target = with_screens(|screens| {
         let current = screen_of(screens, hwnd, rect)?;
-        let target = display
-            .and_then(|id| screens.by_id(id).cloned())
-            .unwrap_or(current.clone());
-        // Its size in points stays as it moves to another scale.
-        let bounds = current.bounds(rect);
-        let area = target.display.visible_bounds;
-        let centered = Bounds::new(
-            point(
-                area.origin.x + (area.size.width - bounds.size.width) / 2.0,
-                area.origin.y + (area.size.height - bounds.size.height) / 2.0,
-            ),
-            bounds.size,
-        );
-        Some(outset(target.native_bounds(centered), margins))
+        Some(centered_rect(screens, &current, rect, margins, display))
     });
     if let Some(r) = target {
         // SAFETY: a plain call on a live window.
@@ -610,6 +653,89 @@ pub(crate) fn center(hwnd: HWND, display: Option<DisplayId>) {
             )
         };
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum LiveWindowFit {
+    Rejected,
+    Unconfirmed,
+    Confirmed,
+}
+
+/// Places an opted-in visible normal window on a known display. On a
+/// scale change reapply once at the new DPI, as for the initial placement.
+pub(crate) fn fit_live_window(
+    hwnd: HWND,
+    display: DisplayId,
+    bounds: Bounds<Points>,
+) -> LiveWindowFit {
+    for _ in 0..2 {
+        let dpi = window::dpi(hwnd);
+        let measured = window_rect(hwnd).map(|rect| margins(hwnd, rect));
+        let Some(rect) = with_screens(|screens| {
+            let screen = screens.by_id(display)?;
+            let extent = if screen.scale == dpi as f32 / 96.0 {
+                measured.unwrap_or((0, 0, 0, 0))
+            } else {
+                (0, 0, 0, 0)
+            };
+            Some(outset(screen.native_bounds(bounds), extent))
+        }) else {
+            return LiveWindowFit::Unconfirmed;
+        };
+        // SAFETY: a move of the retained window on its own UI thread.
+        let placed = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if placed.is_err() {
+            return LiveWindowFit::Rejected;
+        }
+        if window::dpi(hwnd) == dpi {
+            // A successful call can still leave the HWND at a different
+            // rectangle. Use the native request as the readback identity.
+            return if window_rect(hwnd) == Some(rect) {
+                LiveWindowFit::Confirmed
+            } else {
+                LiveWindowFit::Unconfirmed
+            };
+        }
+    }
+    LiveWindowFit::Unconfirmed
+}
+
+fn centered_rect(
+    screens: &Screens,
+    current: &Screen,
+    rect: RECT,
+    margins: Margins,
+    display: Option<DisplayId>,
+) -> RECT {
+    let explicit = display.and_then(|id| screens.by_id(id));
+    let target = explicit.unwrap_or(current);
+    let area = target.display.visible_bounds;
+    let mut size = current.bounds(rect).size;
+    // When moving to a specified display, keep the visible frame inside its
+    // work area. Centering on the current display still keeps the window size.
+    if explicit.is_some() {
+        size.width = size.width.min(area.size.width);
+        size.height = size.height.min(area.size.height);
+    }
+    let bounds = Bounds::new(
+        point(
+            area.origin.x + (area.size.width - size.width) / 2.0,
+            area.origin.y + (area.size.height - size.height) / 2.0,
+        ),
+        size,
+    );
+    outset(target.native_bounds(bounds), margins)
 }
 
 /// The outer rectangle (pixels) that a window with content `content`
@@ -724,6 +850,104 @@ mod tests {
     use nsh_core::geometry::{point, px, size};
 
     use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn screen(id: u64, native: RECT, work: RECT, scale: f32, primary: bool) -> Screen {
+        Screen {
+            monitor: Default::default(),
+            native,
+            work,
+            scale,
+            display: Display::new(DisplayId(id), Bounds::default(), Bounds::default(), primary),
+        }
+    }
+
+    #[test]
+    fn explicit_center_fits_each_axis_without_growing_the_window() {
+        let primary = DisplayId(1);
+        let other = DisplayId(2);
+        let work = rect(0, 0, 800, 600);
+        let other_work = rect(800, 0, 2400, 1100);
+        let screens = Screens::layout(vec![
+            screen(1, work, work, 1.0, true),
+            screen(2, other_work, other_work, 1.0, false),
+        ]);
+        let current = screens.by_id(other).unwrap();
+
+        for (width, height, expected) in [
+            (1200, 900, rect(0, 0, 800, 600)),
+            (1200, 420, rect(0, 90, 800, 510)),
+            (560, 900, rect(120, 0, 680, 600)),
+            (560, 420, rect(120, 90, 680, 510)),
+        ] {
+            // The legacy placement can straddle the surviving monitor.
+            let visible = rect(2240, 80, 2240 + width, 80 + height);
+            assert_eq!(
+                centered_rect(&screens, current, visible, (0, 0, 0, 0), Some(primary)),
+                expected,
+                "{width} × {height}"
+            );
+        }
+
+        let visible = rect(1000, 80, 2800, 1280);
+        for display in [None, Some(DisplayId(3))] {
+            assert_eq!(
+                centered_rect(&screens, current, visible, (0, 0, 0, 0), display),
+                rect(700, -50, 2500, 1150),
+                "an unspecified or disconnected target keeps the current display and size"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_center_uses_negative_work_area_coordinates() {
+        let primary = rect(0, 0, 800, 600);
+        let other = rect(-800, -160, 0, 600);
+        let other_work = rect(-800, -120, 0, 480);
+        let screens = Screens::layout(vec![
+            screen(1, primary, primary, 1.0, true),
+            screen(2, other, other_work, 1.0, false),
+        ]);
+        let current = screens.by_id(DisplayId(1)).unwrap();
+
+        assert_eq!(
+            centered_rect(
+                &screens,
+                current,
+                rect(100, 0, 1300, 900),
+                (0, 0, 0, 0),
+                Some(DisplayId(2)),
+            ),
+            other_work
+        );
+    }
+
+    #[test]
+    fn explicit_center_at_120_dpi_fits_the_visible_frame_not_the_resize_border() {
+        let native = rect(0, 0, 2560, 1440);
+        let work = rect(0, 0, 2560, 1380);
+        let screens = Screens::layout(vec![screen(1, native, work, 1.25, true)]);
+        let current = screens.by_id(DisplayId(1)).unwrap();
+        let margins = (8, 0, 8, 8);
+        let fitted = centered_rect(
+            &screens,
+            current,
+            rect(-3, -37, 2563, 1417),
+            margins,
+            Some(DisplayId(1)),
+        );
+
+        assert_eq!(inset(fitted, margins), work);
+        assert_eq!(fitted, rect(-8, 0, 2568, 1388));
+    }
 
     #[test]
     fn bounds_change_by_the_fields_given() {

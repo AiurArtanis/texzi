@@ -31,7 +31,7 @@ fn RichShortcutFixture() -> impl IntoElement {
     shell.run(command);
     assert!(!doc.displayed_rich() && shell.panel.get() == "find");
     OUTPUT.with_borrow_mut(|out| *out = Some(source));
-    overlay(shell, doc)
+    overlay(shell, doc, computed(|| px(0.0)))
 }
 
 #[test]

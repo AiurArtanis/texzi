@@ -1,6 +1,8 @@
 use super::{RichEditorProps, controller::Rv, folding, geometry::DOC};
 use crate::{rich_editor::model::Node, theme};
 use nsh_core::prelude::*;
+use rustc_hash::FxHashMap;
+use std::cell::RefCell;
 
 const FOLD_WIDTH: f32 = 20.0;
 const NUMBER_INSET: f32 = 4.0;
@@ -44,30 +46,103 @@ fn first_text_start(node: &Node, position: usize) -> Option<usize> {
     first
 }
 
+struct MarkerNode {
+    node: Node,
+    text_start: usize,
+}
+
+#[derive(Default)]
+struct MarkerNodes {
+    document: Option<Node>,
+    revision: u64,
+    mounted: FxHashMap<(u64, usize), Option<MarkerNode>>,
+}
+
+impl MarkerNodes {
+    fn prepare(
+        &mut self,
+        doc: &Node,
+        revision: u64,
+        mounted_count: usize,
+        mounted: impl Fn(u64) -> bool,
+    ) {
+        // The session can publish a document before this view takes its state.
+        if self.revision != revision || self.document.as_ref().is_none_or(|n| !n.ptr_eq(doc)) {
+            self.document = Some(doc.clone());
+            self.revision = revision;
+            self.mounted.clear();
+        } else if self.mounted.len() >= mounted_count.saturating_mul(2) {
+            self.mounted.retain(|&(id, _), _| mounted(id));
+        }
+    }
+
+    fn get(
+        &mut self,
+        id: u64,
+        position: usize,
+        load: impl FnOnce() -> Option<Node>,
+    ) -> Option<&MarkerNode> {
+        self.mounted
+            .entry((id, position))
+            .or_insert_with(|| {
+                let node = load()?;
+                let text_start = first_text_start(&node, position)?;
+                Some(MarkerNode { node, text_start })
+            })
+            .as_ref()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LineLabel {
+    source: u32,
+    block: Option<u32>,
+}
+
+impl LineLabel {
+    fn caption(self) -> String {
+        self.block.unwrap_or(self.source).to_string()
+    }
+
+    fn description(self) -> String {
+        match self.block {
+            Some(block) => format!("富文第 {block} 行，源码第 {} 行", self.source),
+            None => format!("源码第 {} 行", self.source),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Marker {
     id: u64,
     top: Points,
     left: Points,
     label_width: Points,
-    number: Option<u32>,
+    number: Option<LineLabel>,
     fold: Option<(bool, SharedString)>,
 }
 
 pub(super) fn layer(rv: Rv) -> impl IntoElement {
     let geometry = rv.clone();
+    let nodes = RefCell::new(MarkerNodes::default());
     let markers = computed(move || {
         if width(geometry.props) == px(0.0) {
             return Vec::new();
         }
-        geometry.doc_rev.get();
+        let revision = geometry.doc_rev.get();
         geometry.layout_rev.get();
-        let scroll = geometry.scroll_y.get();
-        let viewport = geometry.viewport.get();
+        let number_blocks = geometry.props.number_projected_blocks.get();
+        geometry.props.outline_folding.get();
+        let (inset, viewport) = geometry.visible_viewport();
+        let visible_top = geometry.scroll_y.get() + inset;
         let label_width = px(number_width(geometry.props.source_line_count.get()));
         let state = geometry.session.state();
+        let mut nodes = nodes.borrow_mut();
         let (left, measured) = {
             let geo = geometry.geo.borrow();
+            nodes.prepare(state.doc(), revision, geo.frames.len(), |id| {
+                geo.frames.contains_key(&id)
+            });
             let Some(inset) = geo.insets.get(&DOC) else {
                 return Vec::new();
             };
@@ -87,29 +162,35 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                     let number = u32::try_from(position)
                         .ok()
                         .and_then(|pos| numbers.binary_search_by_key(&pos, |n| n.position).ok())
-                        .map(|index| numbers[index].line);
-                    let node = state.doc().node_at(position)?;
+                        .map(|index| LineLabel {
+                            source: numbers[index].line,
+                            block: number_blocks.then(|| (index + 1) as u32),
+                        });
+                    let MarkerNode { node, text_start } =
+                        nodes.get(id, position, || state.doc().node_at(position))?;
                     let fold = matches!(node.ty().name(), "heading" | "listItem" | "taskItem")
                         .then(|| geometry.fold_button(id))
                         .flatten()
                         .map(|closed| {
                             (
                                 closed,
-                                SharedString::from(folding::control_label(&node, closed)),
+                                SharedString::from(folding::control_label(node, closed)),
                             )
                         });
                     if number.is_none() && fold.is_none() {
                         return None;
                     }
-                    let row = geometry
-                        .session
-                        .coords_at_pos(first_text_start(&node, position)?)?;
-                    if row.bottom() <= scroll || row.origin.y >= scroll + viewport.height {
+                    let row = geometry.session.coords_at_pos(*text_start)?;
+                    let top = row.origin.y + (row.size.height - px(ROW_HEIGHT)) * 0.5;
+                    if row.bottom() <= visible_top
+                        || row.origin.y >= visible_top + viewport.height
+                        || (inset > px(0.0) && top + px(ROW_HEIGHT) <= visible_top)
+                    {
                         return None;
                     }
                     Some(Marker {
                         id,
-                        top: row.origin.y + (row.size.height - px(ROW_HEIGHT)) * 0.5,
+                        top,
                         left,
                         label_width,
                         number,
@@ -144,14 +225,23 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                             .pr(px(NUMBER_INSET))
                             .items_end()
                             .justify_center()
-                            .pointer_events(PointerEvents::None)
+                            .pointer_events(PointerEvents::BoxNone)
                             .child(when(
                                 move || marker.with(|marker| marker.number.is_some()),
                                 move || {
+                                    let description = move || {
+                                        marker.with(|m| {
+                                            m.number.map(LineLabel::description).unwrap_or_default()
+                                        })
+                                    };
                                     text(move || {
-                                        marker.get().number.unwrap_or_default().to_string()
+                                        marker.with(|m| {
+                                            m.number.map(LineLabel::caption).unwrap_or_default()
+                                        })
                                     })
                                     .test_id("rich-editor-source-line")
+                                    .label(description)
+                                    .tooltip(crate::tooltip().child(text(description)))
                                     .font_family("Cascadia Mono, Consolas, monospace")
                                     .text_color(move || {
                                         tokens()
@@ -172,6 +262,7 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                                 .h(px(ROW_HEIGHT))
                                 .items_center()
                                 .justify_center()
+                                .cursor(Cursor::Pointer)
                                 .accessibility_label(move || {
                                     marker.with(|marker| {
                                         marker
@@ -193,10 +284,91 @@ pub(super) fn layer(rv: Rv) -> impl IntoElement {
                                         }
                                     })
                                     .accessible(false)
+                                    .pointer_events(PointerEvents::None)
                                     .text_size(px(12.0)),
                                 )
                         },
                     ))
             },
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rich_editor::{
+        extensions::starter,
+        formats::{DocFormat, MarkdownFormat},
+    };
+    use std::cell::Cell;
+
+    #[test]
+    fn marker_nodes_match_uncached_positions_and_only_lookup_measured_blocks() {
+        for paragraphs in [300, 301] {
+            let markdown = format!(
+                "# Heading\n\nSoft\nline\n\n- Item\n  - Nested\n\n| A | B |\n| - | - |\n| X | Y |\n\n{}",
+                "Next paragraph.\n\n".repeat(paragraphs)
+            );
+            let format = MarkdownFormat::default();
+            let schema = starter::schema();
+            let doc = format.parse(&schema, &markdown).unwrap();
+            let mut positions = Vec::new();
+            doc.descendants(&mut |node, position, _, _| {
+                if !node.is_text() {
+                    positions.push(position);
+                }
+                true
+            });
+            let mounts: Vec<_> = positions.into_iter().enumerate().collect();
+            let cache = &mut MarkerNodes::default();
+            let lookups = Cell::new(0);
+            let check =
+                |cache: &mut MarkerNodes, doc: &Node, revision, frames: &[(usize, usize)]| {
+                    cache.prepare(doc, revision, frames.len(), |id| {
+                        frames.iter().any(|&(mounted, _)| mounted as u64 == id)
+                    });
+                    for &(id, position) in frames {
+                        let uncached = doc.node_at(position).and_then(|node| {
+                            first_text_start(&node, position).map(|start| (node, start))
+                        });
+                        let actual = cache.get(id as u64, position, || {
+                            lookups.set(lookups.get() + 1);
+                            doc.node_at(position)
+                        });
+                        assert_eq!(
+                            actual.map(|marker| (&marker.node, marker.text_start)),
+                            uncached.as_ref().map(|(node, start)| (node, *start))
+                        );
+                    }
+                };
+            const MOUNTED: usize = 24;
+            let first = &mounts[..MOUNTED];
+            check(cache, &doc, 1, first);
+            check(cache, &doc, 1, first);
+            assert_eq!(lookups.get(), MOUNTED);
+            for frames in mounts.chunks_exact(MOUNTED).skip(1) {
+                let before = lookups.get();
+                check(cache, &doc, 1, frames);
+                check(cache, &doc, 1, frames);
+                assert_eq!(lookups.get() - before, MOUNTED);
+                assert!(cache.mounted.len() <= 2 * MOUNTED);
+            }
+            let absent = &[(usize::MAX, doc.content().size())];
+            let before = lookups.get();
+            check(cache, &doc, 1, absent);
+            check(cache, &doc, 1, absent);
+            assert_eq!(lookups.get() - before, 1, "cache the missing node too");
+            check(cache, &doc, 2, absent);
+            assert_eq!(
+                lookups.get() - before,
+                2,
+                "a new revision clears old lookups"
+            );
+            let edited = format
+                .parse(&schema, &format!("Prefix.\n\n{markdown}"))
+                .unwrap();
+            check(cache, &edited, 2, absent);
+            assert_eq!(lookups.get() - before, 3, "the session may publish first");
+        }
+    }
 }

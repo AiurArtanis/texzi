@@ -105,6 +105,8 @@ pub struct EditorProps {
     /// The editor takes the focus when it appears.
     #[prop(default)]
     pub auto_focus: Prop<bool>,
+    /// Optional automation ID of the native input used for keys and IME.
+    pub keyboard_input_id: Prop<Option<SharedString>>,
     /// Emit the logical range when the editor viewport changes.
     #[prop(default)]
     pub viewport_feedback: Prop<bool>,
@@ -544,10 +546,22 @@ pub struct EditorApi {
 }
 
 impl EditorApi {
-    /// Visible top and bottom of the current paragraph and the height of
-    /// the viewport, in device-independent pixels.
+    /// The selection anchor paragraph relative to the viewport, and the
+    /// viewport height. An entirely offscreen band preserves its direction.
     pub fn paragraph_viewport(&self) -> Option<(f32, f32, f32)> {
         self.ed.paragraph_viewport()
+    }
+
+    /// Reactively reads the caret bounds and the laid-out viewport height.
+    pub fn caret_viewport_bounds(&self) -> Option<(EditorBounds, f32)> {
+        self.ed.caret_viewport_bounds()
+    }
+
+    /// The visible text area's left and right edges in editor coordinates,
+    /// excluding line numbers and folding controls.
+    pub fn text_viewport_span(&self) -> Option<(f32, f32)> {
+        let (left, right) = self.ed.text_viewport_span.get();
+        (left < right).then_some((left, right))
     }
 
     /// The first one-based line where a windowed highlighter lost context

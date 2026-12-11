@@ -727,6 +727,72 @@ fn heading_deletion_keys_publish_the_empty_heading_boundary_transaction() {
 }
 
 #[test]
+fn heading_body_deletion_keeps_authored_delimiters_when_saved_and_reopened() {
+    use serde_json::json;
+
+    let tail = "\n\n邻 __Keep__ &amp; [文](x.md)";
+    let at = |key: &str, path: &str, offset: usize| json!({"key": key, "path": path, "offset": offset, "ownUndo": true, "save": true});
+    let cases = [
+        (
+            "backspace-into-heading",
+            "# 标题 ###\n\n正|文 __未变__",
+            vec![
+                at("backspace", "doc/paragraph", 0),
+                at("backspace", "doc/heading", 2),
+                at("backspace", "doc/heading", 1),
+            ],
+            "# 标文 __未变__ ###",
+        ),
+        (
+            "delete-into-body",
+            "## 标题| ##\n\n正文 __未变__",
+            vec![
+                at("delete", "doc/heading", 2),
+                at("delete", "doc/heading", 2),
+            ],
+            "## 标题文 __未变__ ##",
+        ),
+        (
+            "select-across-heading-body",
+            "## 标‹题 ##\n\n正›文 __未变__",
+            vec![at("delete", "doc/heading", 1)],
+            "## 标文 __未变__ ##",
+        ),
+        (
+            "delete-entire-heading-then-body",
+            "# |标题 ###\n\n正文 __未变__",
+            vec![
+                at("delete", "doc/heading", 0),
+                at("delete", "doc/heading", 0),
+                at("delete", "doc/paragraph", 0),
+                at("delete", "doc/paragraph", 0),
+            ],
+            "文 __未变__",
+        ),
+        (
+            "backspace-into-setext",
+            "标题\n=====\n\n|正文 __未变__",
+            vec![at("backspace", "doc/heading", 2)],
+            "标题正文 __未变__\n=====",
+        ),
+    ];
+    for (id, source, steps, expected) in cases {
+        let case = json!({"id": id, "source": format!("{source}{tail}"), "steps": steps,
+            "final": format!("{expected}{tail}"), "requiresEdit": true, "bom": true});
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(&case, eol);
+        }
+    }
+    // Different line endings on either side of the edit make it possible to
+    // detect regeneration of the untouched block even after the model agrees.
+    let mixed = json!({"id": "author-mixed-heading-body", "source": format!("# 标题 ###\n\n|正文 __未变__{tail}"),
+        "originalDisk": "\u{feff}# 标题 ###\r\n\n正文 __未变__\n\r\n邻 __Keep__ &amp; [文](x.md)",
+        "steps": [at("backspace", "doc/heading", 2)], "requiresEdit": true,
+        "finalDisk": "\u{feff}# 标题正文 __未变__ ###\n\r\n邻 __Keep__ &amp; [文](x.md)"});
+    crate::quiet_input_tests::run_case(&mixed, "mixed");
+}
+
+#[test]
 fn heading_deletion_preserves_disk_serialization_through_save_undo_and_reopen() {
     use std::{
         fs,

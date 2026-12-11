@@ -291,6 +291,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         Vec::new()
     };
     let command_shell = s.clone();
+    let icon_shell = s.clone();
     let run = s.clone();
     let cancel = s.clone();
     let search = s.clone();
@@ -392,14 +393,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .gap(px(8.0))
                         .rounded(px(12.0));
                     if spotlight {
-                        s.border(|| {
-                            if tokens().number("workbench-high-contrast") == Some(1.0) {
-                                border_width()
-                            } else {
-                                px(0.0)
-                            }
-                        })
-                        .border_color(move || {
+                        // Reserve equal space at both edges so focus never
+                        // moves the query or changes the list viewport.
+                        s.border_t(px(2.0)).pb(px(2.0)).border_t_color(move || {
                             if query_focused.get() {
                                 color("ring")
                             } else {
@@ -430,15 +426,31 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     .font_weight(FontWeight::SEMIBOLD).text_color(description))
                 .render_item(move |entry: &nsh_base::CommandEntry| {
                     let is_setting = entry.id.starts_with("setting:");
-                    let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:") || entry.id.starts_with("history:");
-                    let glyph = if is_setting {
+                    let is_history = entry.id.starts_with("history:");
+                    let is_file = entry.id.starts_with("file:") || entry.id.starts_with("quick:");
+                    let glyph = if is_history {
+                        "history"
+                    } else if is_setting {
                         SETTINGS_ICON
                     } else if is_file {
                         FILES_ICON
+                    } else if matches!(entry.id.as_ref(), "texzi.file.save" | "texzi.file.saveAs") {
+                        "save"
                     } else if entry.id.starts_with("texzi.group.") || entry.id.starts_with("texzi.window.") {
                         SPLIT_ICON
                     } else {
                         SOURCE_ICON
+                    };
+                    let icon = if let Some(mode) = writing_modes::Mode::ALL
+                        .into_iter()
+                        .find(|mode| mode.command() == entry.id.as_ref())
+                    {
+                        let shell = icon_shell.clone();
+                        crate::origami_icons::state_glyph(mode.icon(), 16.0, move || {
+                            shell.writing_mode_active(mode)
+                        })
+                    } else {
+                        shell_glyph(glyph, 15.0)
                     };
                     let caps = entry.shortcut.as_ref().map(|keys| {
                         keys.split(" / ").take(if compact { 1 } else { 3 })
@@ -454,7 +466,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .map(|path| {
                             let absolute = display_path(&path);
                             let parent = path.parent();
-                            let visible = if entry.id.starts_with("history:") {
+                            let visible = if is_history {
                                 parent.map(display_path).unwrap_or_else(|| absolute.clone())
                             } else {
                                 row_root.with_untracked(|root| {
@@ -475,7 +487,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .child(view().w(px(26.0)).h(px(if entry.disabled { 20.0 } else { 26.0 })).flex_shrink_0()
                             .items_center().justify_center().rounded(px(6.0))
                             .bg(|| color("iris-soft")).text_color(|| color("selected-text"))
-                            .child(shell_glyph(glyph, 15.0)))
+                            .child(icon))
                         .child(view().min_w(px(0.0)).flex_1().child(dynamic(move || {
                             query.with(|query| spotlight_match(&label, query))
                         })))
@@ -515,8 +527,16 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     if composing.get() {
                         return;
                     }
-                    if spotlight && id.strip_prefix("action:").unwrap_or(id) == crate::rich_links::OPEN_COMMAND {
-                        return run.open_spotlight_current_link();
+                    let command = id.strip_prefix("action:").unwrap_or(id);
+                    if spotlight && command == crate::rich_links::OPEN_COMMAND {
+                        return run.run_spotlight_origin_command(command, "链接所在的编辑视图已变化，请重新打开命令面板。");
+                    }
+                    if spotlight
+                        && crate::rich_commands::list_indent_direction(command).is_some()
+                        && (run.quick_focus_origin.borrow().as_ref().is_some_and(|origin| origin.rich)
+                            || run.current().is_some_and(|doc| doc.displayed_rich()))
+                    {
+                        return run.run_spotlight_origin_command(command, "列表所在的编辑视图已变化，请重新打开命令面板。");
                     }
                     let selected_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(id).cloned());
                     run.hide_quick();
@@ -535,7 +555,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             });
                         }
                     } else {
-                        run.run(id.strip_prefix("action:").unwrap_or(id));
+                        run.run(command);
                         if run.panel.get().is_empty()
                             && !run.modal.get()
                             && !run.current().is_some_and(|d| d.controls.open())

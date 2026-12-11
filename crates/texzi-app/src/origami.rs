@@ -275,6 +275,35 @@ pub(super) fn shell_border() -> Points {
     px(tokens().number("shell-border").unwrap_or(1.0))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct StickyToolbarPaint {
+    pub paper: AdaptiveColor,
+    pub edge: AdaptiveColor,
+    pub edge_width: Points,
+    pub shadow: bool,
+}
+
+pub(super) fn sticky_toolbar_paint() -> StickyToolbarPaint {
+    sticky_toolbar_paint_for(&tokens())
+}
+
+fn sticky_toolbar_paint_for(palette: &Tokens) -> StickyToolbarPaint {
+    let paper = palette
+        .color("paper")
+        .unwrap_or_else(|| sample_color("paper"));
+    // The wash is disabled by system contrast or reduced transparency,
+    // independently of whether the window supports Mica.
+    let solid = palette.number("shell-wash") == Some(0.0);
+    let (light, dark) = if solid { (1.0, 1.0) } else { (0.80, 0.84) };
+    let edge = if solid { "chrome-edge" } else { "seam" };
+    StickyToolbarPaint {
+        paper: AdaptiveColor::new(paper.light.alpha(light), paper.dark.alpha(dark)),
+        edge: palette.color(edge).unwrap_or_else(|| sample_color(edge)),
+        edge_width: px(if solid { 1.5 } else { 1.0 }),
+        shadow: !solid,
+    }
+}
+
 pub(super) fn shell_divider() -> Hsla {
     current_color("shell-edge")
 }
@@ -473,6 +502,48 @@ pub(super) fn install(palette: impl Fn() -> PaletteId + 'static) {
 pub(super) struct VisualPreferences(Signal<SystemVisuals>);
 
 impl VisualPreferences {
+    #[cfg(test)]
+    pub(super) fn install_menu_contrast_fixture(text: u32, disabled_text: u32) {
+        let system = SystemColors {
+            surface: 0x152537,
+            text,
+            highlight: 0x154242,
+            highlight_text: 0xf8fcce,
+            button_face: 0x152537,
+            button_text: text,
+            disabled_text,
+        };
+        let visuals = SystemVisuals {
+            high_contrast: Some(system),
+            ..Default::default()
+        };
+        nsh_core::element::provide_context(Self(signal(visuals)));
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_spotlight_fixture() -> impl Fn(Option<bool>, bool, Option<[u32; 4]>) + Copy
+    {
+        let current = signal(SystemVisuals::default());
+        nsh_core::element::provide_context(Self(current));
+        move |transparency, mica_applied, contrast| {
+            let high_contrast =
+                contrast.map(|[surface, text, highlight, highlight_text]| SystemColors {
+                    surface,
+                    text,
+                    highlight,
+                    highlight_text,
+                    button_face: surface,
+                    button_text: text,
+                    disabled_text: text,
+                });
+            current.set(SystemVisuals {
+                transparency,
+                mica_applied,
+                high_contrast,
+            });
+        }
+    }
+
     pub(super) fn watch(root: ElementRef) -> Self {
         let current = signal(SystemVisuals::read(false));
         let window = nsh_core::element::desktop::current_window();
@@ -659,6 +730,10 @@ impl SystemVisuals {
     }
 
     fn read(mica_applied: bool) -> Self {
+        #[cfg(test)]
+        if let Some(sample) = live_material_tests::read_sample() {
+            return sample;
+        }
         use nsh_platform_windows::windows::{
             Win32::{
                 System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
@@ -742,6 +817,9 @@ impl SystemColors {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod live_material_tests;
 
 #[cfg(test)]
 mod tests {
@@ -902,6 +980,69 @@ mod tests {
             }
             .local_glass()
         );
+    }
+
+    #[test]
+    fn sticky_toolbar_uses_palette_paper_and_falls_back_only_for_system_accessibility() {
+        let normal = SystemVisuals {
+            transparency: Some(true),
+            mica_applied: true,
+            high_contrast: None,
+        };
+        let system = SystemColors {
+            surface: 0x120043,
+            text: 0xf7fff0,
+            highlight: 0xffff10,
+            highlight_text: 0x08051a,
+            button_face: 0x241536,
+            button_text: 0xfff8f0,
+            disabled_text: 0x887791,
+        };
+        for id in PaletteId::ALL {
+            let default_paper = palette_sample(id, "paper");
+            let default_seam = palette_sample(id, "seam");
+            for visuals in [
+                normal,
+                SystemVisuals {
+                    mica_applied: false,
+                    ..normal
+                },
+                SystemVisuals::default(),
+            ] {
+                let paint = sticky_toolbar_paint_for(&visuals.palette(id));
+                assert_eq!(paint.paper.light, default_paper.light.alpha(0.80));
+                assert_eq!(paint.paper.dark, default_paper.dark.alpha(0.84));
+                assert_eq!(paint.edge, default_seam);
+                assert_eq!(paint.edge_width, px(1.0));
+                assert!(paint.shadow);
+            }
+            for visuals in [
+                SystemVisuals {
+                    transparency: Some(false),
+                    ..normal
+                },
+                SystemVisuals {
+                    high_contrast: Some(system),
+                    ..normal
+                },
+            ] {
+                let tokens = visuals.palette(id);
+                let paint = sticky_toolbar_paint_for(&tokens);
+                assert_eq!(Some(paint.paper), tokens.color("paper"));
+                assert_eq!(paint.paper.light.a, 1.0);
+                assert_eq!(paint.paper.dark.a, 1.0);
+                assert_eq!(Some(paint.edge), tokens.color("chrome-edge"));
+                assert_eq!(paint.edge_width, px(1.5));
+                assert!(!paint.shadow);
+                if visuals.high_contrast.is_some() {
+                    assert_eq!(paint.edge, AdaptiveColor::rgb(system.text, system.text));
+                    assert_eq!(
+                        paint.paper,
+                        AdaptiveColor::rgb(system.surface, system.surface)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

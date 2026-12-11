@@ -17,6 +17,7 @@ mod paragraph_drop;
 mod pasted_images;
 mod quiet_clipboard;
 mod quiet_edit;
+pub(crate) use quiet_edit::list_indentation;
 pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_quiet_tasks};
 mod quiet_move;
 mod wiki;
@@ -212,6 +213,8 @@ impl RichOwner {
         plugins.push(quiet_edit::plugin(id));
         plugins.push(quiet_clipboard::plugin(id));
         plugins.extend(m.plugins_for_external_history());
+        // A literal backtick becomes a command only after Markdown input rules decline it.
+        plugins.push(slash::backtick_plugin(id));
         plugins.push(crate::code_highlight::plugin());
         let mut config = EditorStateConfig::new(m.schema().clone())
             .doc(p.doc.clone())
@@ -547,9 +550,12 @@ impl RichOwner {
             // Validate both source projections before the first mutation.
             let previous_cells = self.selected_cells_checkpoint(old.selection());
             let mut typed_fallback = None;
-            if let Some(meta) =
-                rule_input.filter(|m| m["text"].as_str().is_some_and(|t| !t.is_empty()))
-            {
+            'input_format: {
+                let Some(meta) =
+                    rule_input.filter(|m| m["text"].as_str().is_some_and(|t| !t.is_empty()))
+                else {
+                    break 'input_format;
+                };
                 let from = meta["from"]
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())
@@ -572,6 +578,21 @@ impl RichOwner {
                     let mut typed_projection =
                         Projection::parse_live(typed_state.doc(), typed_raw)?;
                     typed_projection.carry_generated_spaces(&p, &input_edits);
+                    // Typing the closing backtick can already produce the final
+                    // code span on disk. Only persist the typed edit in that case.
+                    if text == "`"
+                        && self.slash_trigger.get() == SlashTrigger::DotOrBacktick
+                        && &typed_projection.doc == next.doc()
+                    {
+                        let caret = edited_caret(&typed_projection, &next, &input_edits);
+                        after = source_selection(&typed_projection, next.selection(), |pos| {
+                            caret.or_else(|| typed_projection.source_position(pos))
+                        })
+                        .ok_or("格式位置不能映射")?;
+                        edits = input_edits;
+                        projected = typed_projection;
+                        break 'input_format;
+                    }
                     let (format_edits, mut final_projection) =
                         match typed_projection.rule_edits(next.doc(), &meta, true) {
                             Some(verified) => verified,

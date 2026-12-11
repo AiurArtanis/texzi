@@ -131,6 +131,8 @@ fn Fixture() -> impl IntoElement {
 struct Mounted {
     core: Core<ApproxTextEngine>,
     labels: BTreeMap<NodeId, String>,
+    gutter_descriptions: BTreeMap<NodeId, String>,
+    drawn_text: BTreeMap<NodeId, String>,
     keys: Option<Arc<Keymap>>,
     focus: Vec<NodeId>,
     autofocus: Vec<NodeId>,
@@ -172,6 +174,8 @@ impl Mounted {
         let mut this = Self {
             core,
             labels: BTreeMap::new(),
+            gutter_descriptions: BTreeMap::new(),
+            drawn_text: BTreeMap::new(),
             keys: None,
             focus: Vec::new(),
             autofocus: Vec::new(),
@@ -203,11 +207,25 @@ impl Mounted {
                             self.inputs.insert(id);
                         }
                         MountItem::ViewProps { id, props } => {
+                            if props.test_id.as_deref() == Some("rich-editor-source-line") {
+                                self.gutter_descriptions.insert(
+                                    id,
+                                    props
+                                        .accessibility
+                                        .label
+                                        .as_deref()
+                                        .unwrap_or_default()
+                                        .into(),
+                                );
+                            }
                             if let Some(label) = props.accessibility.label {
                                 self.labels.insert(id, label.to_string());
                             }
                         }
                         MountItem::AccessibilityLabel { id, label } => {
+                            if let Some(description) = self.gutter_descriptions.get_mut(&id) {
+                                *description = label.as_deref().unwrap_or_default().into();
+                            }
                             if let Some(label) = label {
                                 self.labels.insert(id, label.to_string());
                             } else {
@@ -215,9 +233,13 @@ impl Mounted {
                             }
                         }
                         MountItem::Text { id, text, .. } => {
-                            self.labels.insert(id, text.visible_text().into_owned());
+                            let visible = text.visible_text().into_owned();
+                            self.drawn_text.insert(id, visible.clone());
+                            self.labels.insert(id, visible);
                         }
                         MountItem::Delete { id } => {
+                            self.gutter_descriptions.remove(&id);
+                            self.drawn_text.remove(&id);
                             self.labels.remove(&id);
                             self.inputs.remove(&id);
                         }

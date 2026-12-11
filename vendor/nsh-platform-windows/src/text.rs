@@ -24,7 +24,10 @@
 //! text that only differs in its colors
 //! (`TextEngine::draws_colors_from_text`).
 
+#[cfg(test)]
+mod mixed_font_tests;
 mod source_ink;
+mod span_fallback;
 
 use std::{
     cell::{Cell, RefCell},
@@ -1137,6 +1140,12 @@ pub struct DWriteTextEngine {
     custom: RefCell<(u64, Option<IDWriteFontCollection>)>,
 }
 
+fn uniform_family(text: &AttributedText) -> bool {
+    text.spans
+        .windows(2)
+        .all(|pair| pair[0].style.font_family == pair[1].style.font_family)
+}
+
 /// The first strong direction of `s`: right to left for Hebrew and Arabic
 /// letters, left to right for other letters.
 fn first_strong(s: &str) -> Option<bool> {
@@ -1344,7 +1353,8 @@ impl DWriteTextEngine {
                     &HSTRING::new(),
                 )
                 .ok()?;
-            if let Some(fallback) = &face.fallback
+            if uniform_family(t)
+                && let Some(fallback) = &face.fallback
                 && let Ok(format1) = format.cast::<IDWriteTextFormat1>()
             {
                 let _ = format1.SetFontFallback(fallback);
@@ -1414,18 +1424,33 @@ impl DWriteTextEngine {
                 .CreateTextLayout(text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
             let spacing: Option<IDWriteTextLayout1> = layout.cast().ok();
-            let apply = |r: DWRITE_TEXT_RANGE, style: &ResolvedTextStyle| {
+            // The single-family case (including bold/italic) keeps cached native
+            // fallback and needs no extra resolution. Mixed paragraphs default to
+            // system fallback except where a span specifies its own ordered stack.
+            let mixed = !uniform_family(t);
+            let mut analysis = None;
+            let mut apply = |r: DWRITE_TEXT_RANGE, style: &ResolvedTextStyle| {
                 if r.length == 0 {
                     return;
                 }
                 let face = self.face(style);
                 let _ = layout.SetFontFamilyName(&face.name, r);
-                if face.custom {
-                    let _ = layout.SetFontCollection(self.custom().as_ref(), r);
+                let custom = face.custom.then(|| self.custom()).flatten();
+                let collection = custom.as_ref().or(self.system.as_ref());
+                if face.custom || mixed {
+                    let _ = layout.SetFontCollection(collection, r);
                 }
                 let _ = layout.SetFontSize(style.font_size.0.max(0.1), r);
                 let _ = layout.SetFontWeight(DWRITE_FONT_WEIGHT(i32::from(style.font_weight)), r);
                 let _ = layout.SetFontStyle(font_style(style.italic), r);
+                if mixed && let Some(fallback) = &face.fallback {
+                    let source =
+                        analysis.get_or_insert_with(|| span_fallback::source(text, format));
+                    // Unresolved ranges keep the primary family and native system fallback.
+                    let _ = span_fallback::apply(
+                        &layout, source, fallback, collection, r, &face, style,
+                    );
+                }
                 if style.letter_spacing.0 != 0.0
                     && let Some(s) = &spacing
                 {
@@ -2522,6 +2547,25 @@ struct Resources {
 
 thread_local! {
     static RESOURCES: RefCell<Option<Rc<Resources>>> = const { RefCell::new(None) };
+}
+
+// The app owns these caches for the lifetime of its UI thread. A Rust test
+// thread has no message loop and must release GPU resources before Windows
+// begins thread-local destruction under its loader lock.
+#[cfg(test)]
+struct TestDevice;
+
+#[cfg(test)]
+pub(crate) fn release_test_resources() {
+    RESOURCES.with_borrow_mut(Option::take);
+}
+
+#[cfg(test)]
+impl Drop for TestDevice {
+    fn drop(&mut self) {
+        release_test_resources();
+        crate::gfx::lost();
+    }
 }
 
 fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
@@ -4702,6 +4746,7 @@ mod tests {
 
     #[test]
     fn baseline_snap_aligns_device_rows_across_fractional_offsets() {
+        let _device_lifetime = TestDevice;
         let Ok(gfx) = crate::gfx::get() else {
             return;
         };
@@ -4762,15 +4807,31 @@ mod tests {
         };
         assert_eq!(rotated.snap_y(12.345), 12.345);
 
-        // End-to-end draw at 1.0x and 1.5x: two fractional view Y offsets that
-        // round to the same device row produce identical pixels.
+        // A scrolled mixed line is redrawn on the same device row when its
+        // fractional offsets round to the same pixel.
         let engine = engine();
-        let t = Arc::new(text(&[("Hamburgefonstiv 0123456789", plain(14.0))]));
+        let t = Arc::new(text(&[
+            (
+                "Hamburgefonstiv 中 ",
+                ResolvedTextStyle {
+                    font_family: Some(FontFamily::new("Segoe UI, Microsoft YaHei UI")),
+                    ..plain(14.0)
+                },
+            ),
+            (
+                "中⅐⼆𠮷",
+                ResolvedTextStyle {
+                    font_family: Some(FontFamily::new("monospace")),
+                    ..plain(14.0)
+                },
+            ),
+            (" 0123456789", plain(14.0)),
+        ]));
         let (_, layout) = layout_of(&engine, &t, None);
         let l = layout.downcast::<WinLayout>().unwrap();
         let baseline = l.runs[0].baseline;
-        for scale in [1.0f32, 1.5] {
-            let w_px = (220.0 * scale).round() as u32;
+        for scale in [1.0f32, 1.25, 1.5] {
+            let w_px = (320.0 * scale).round() as u32;
             let h_px = (40.0 * scale).round() as u32;
             let render_at = |m32: f32| -> Vec<u8> {
                 let props = windows::Win32::Graphics::Direct2D::D2D1_BITMAP_PROPERTIES1 {
@@ -4866,6 +4927,21 @@ mod tests {
             let a = render_at(exact_m32);
             let b = render_at(exact_m32 + 0.2 / scale);
             let c = render_at(exact_m32 - 0.2 / scale);
+            let ink = a.chunks_exact(4).filter(|p| p[0] < 192).count();
+            assert!(ink > 50, "offscreen surface must contain painted glyphs");
+            eprintln!("MIXED_REDRAW dpi_scale={scale} ink_pixels={ink}");
+            if let Some(dir) = std::env::var_os("TEXZI_TEST_TEXT_RASTER_DIR") {
+                let image = image::RgbaImage::from_fn(w_px, h_px, |x, y| {
+                    let i = ((y * w_px + x) * 4) as usize;
+                    image::Rgba([a[i + 2], a[i + 1], a[i], 255])
+                });
+                image
+                    .save(
+                        std::path::Path::new(&dir)
+                            .join(format!("mixed-{}.png", (scale * 100.0) as u32)),
+                    )
+                    .unwrap();
+            }
             assert_eq!(a, b, "scale={scale} +0.2px should snap identically");
             assert_eq!(a, c, "scale={scale} -0.2px should snap identically");
         }

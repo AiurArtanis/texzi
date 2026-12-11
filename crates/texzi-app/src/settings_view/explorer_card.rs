@@ -51,7 +51,10 @@ fn entry_details(label: &str, entry: &MenuEntry) -> Option<String> {
     })
 }
 
-fn action(label: &'static str, on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+pub(super) fn action(
+    label: &'static str,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
     center_action(nsh_base::button())
         .app_class(CONTROL_STATES)
         .min_h(px(28.0))

@@ -1775,7 +1775,10 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                 .child(when(
                     move || page.with(Option::is_some),
                     || {
-                        text("只读分页")
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
                             .px(px(10.0))
                             .py(px(4.0))
                             .rounded(px(6.0))
@@ -1785,6 +1788,8 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(font_size("meta")))
                             .text_color(|| color("ink-1"))
+                            .child(crate::origami_icons::glyph("lock-readonly", 14.0))
+                            .child(text("只读分页"))
                     },
                 ))
                 .child(when(

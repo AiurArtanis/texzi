@@ -1,0 +1,97 @@
+[
+  {
+    "id": "V060-list-join-lazy-line",
+    "source": "-  Item 1|\n- Item 1.1\nlazy continuation\n  - Grand A\n  - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__\n",
+    "requiresEdit": true,
+    "final": "-  Item 1Item 1.1\nlazy continuation\n   - Grand A\n   - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__\n",
+    "steps": [
+      {
+        "key": "delete",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "Item 1Item 1.1\nlazy continuation",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      }
+    ]
+  },
+  {
+    "id": "V060-list-join-lazy-with-hard-break",
+    "source": "-  Item 1|\n- Item 1.1\\\n  hard neighbor\n lazy continuation\n  - Grand A\n  - Grand B\n- Item 1.2\n- Item 2\n\nTail __keep__ &amp;",
+    "requiresEdit": true,
+    "steps": [
+      {
+        "key": "delete",
+        "path": "doc/bulletList/listItem/paragraph",
+        "textContent": "Item 1Item 1.1\nhard neighbor\nlazy continuation",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      }
+    ],
+    "originalDisk": "﻿-  Item 1\r\n- Item 1.1\\\n  hard neighbor\r\n lazy continuation\n  - Grand A\r\n  - Grand B\n- Item 1.2\r\n- Item 2\n\r\nTail __keep__ &amp;",
+    "finalDisk": "﻿-  Item 1Item 1.1\\\n   hard neighbor\r\n lazy continuation\n   - Grand A\r\n   - Grand B\n- Item 1.2\r\n- Item 2\n\r\nTail __keep__ &amp;",
+    "stageDisks": {
+      "step-1-save": "﻿-  Item 1Item 1.1\\\n   hard neighbor\r\n lazy continuation\n   - Grand A\r\n   - Grand B\n- Item 1.2\r\n- Item 2\n\r\nTail __keep__ &amp;",
+      "save-final": "﻿-  Item 1Item 1.1\\\n   hard neighbor\r\n lazy continuation\n   - Grand A\r\n   - Grand B\n- Item 1.2\r\n- Item 2\n\r\nTail __keep__ &amp;",
+      "undo-0": "﻿-  Item 1\r\n- Item 1.1\\\n  hard neighbor\r\n lazy continuation\n  - Grand A\r\n  - Grand B\n- Item 1.2\r\n- Item 2\n\r\nTail __keep__ &amp;",
+      "redo-1": "﻿-  Item 1Item 1.1\\\n   hard neighbor\r\n lazy continuation\n   - Grand A\r\n   - Grand B\n- Item 1.2\r\n- Item 2\n\r\nTail __keep__ &amp;"
+    }
+  },
+  {
+    "id": "V060-list-join-ordered-lazy",
+    "source": "09) Item 1|\n10) Item 1.1\n lazy continuation\n    - Grand A\n    - Grand B\n11) Item 2\n\nTail __keep__ &amp;\n",
+    "requiresEdit": true,
+    "final": "09) Item 1Item 1.1\n lazy continuation\n    - Grand A\n    - Grand B\n11) Item 2\n\nTail __keep__ &amp;\n",
+    "steps": [
+      {
+        "key": "delete",
+        "path": "doc/orderedList/listItem/paragraph",
+        "textContent": "Item 1Item 1.1\nlazy continuation",
+        "offset": 6,
+        "selection": [
+          9,
+          9
+        ],
+        "ownUndo": true,
+        "save": true
+      }
+    ]
+  },
+  {
+    "id": "V060-list-join-lazy-fence-protected",
+    "source": "-  Item 1|\n- Item 1.1\nlazy continuation\n\n  ```txt\n  author\n  ```\n- Item 2\n\nTail __keep__\n",
+    "requiresEdit": false,
+    "final": "-  Item 1\n- Item 1.1\nlazy continuation\n\n  ```txt\n  author\n  ```\n- Item 2\n\nTail __keep__\n",
+    "steps": [
+      {
+        "key": "delete",
+        "statusContains": "不能保真",
+        "preserveEditorState": true,
+        "save": true
+      }
+    ]
+  },
+  {
+    "id": "V060-list-join-lazy-quote-protected",
+    "source": "-  Item 1|\n- Item 1.1\nlazy continuation\n\n  > author &amp;\n- Item 2\n\nTail __keep__\n",
+    "requiresEdit": false,
+    "final": "-  Item 1\n- Item 1.1\nlazy continuation\n\n  > author &amp;\n- Item 2\n\nTail __keep__\n",
+    "steps": [
+      {
+        "key": "delete",
+        "statusContains": "不能保真",
+        "preserveEditorState": true,
+        "save": true
+      }
+    ]
+  }
+]

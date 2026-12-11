@@ -37,7 +37,7 @@ fn InvalidRegexFixture() -> impl IntoElement {
         (before.revision, before.token)
     );
     assert_eq!(after.body.to_utf8(), b"target");
-    overlay(shell, doc)
+    overlay(shell, doc, computed(|| px(0.0)))
 }
 
 #[test]

@@ -61,8 +61,8 @@ use std::{
 
 pub use nsh_core::image::loader::AssetBase;
 use nsh_core::{
-    Command, EventKind, EventPayload, ImageData, ImageOptions, ImageSource, NodeId, ObjectPosition,
-    PayloadValue, ResizeMode,
+    Color, Command, EventKind, EventPayload, ImageData, ImageOptions, ImageSource, NodeId,
+    ObjectPosition, PayloadValue, ResizeMode,
     geometry::{DevicePixels, Points, Size, size},
     image::{
         DiskCache, Frames, Images, Key, Lease, Natural, Request, Target, Want,
@@ -206,6 +206,11 @@ thread_local! {
     /// This UI thread's Direct2D bitmaps by frame, with the device
     /// generation each was made in.
     static BITMAPS: RefCell<FxHashMap<u64, (u64, ID2D1Bitmap1)>> = RefCell::default();
+}
+
+#[cfg(test)]
+pub(crate) fn release_test_bitmaps() {
+    BITMAPS.with_borrow_mut(FxHashMap::clear);
 }
 
 /// One decoded image (or frame): its pixels, and its Direct2D bitmap on
@@ -521,6 +526,19 @@ fn decode_svg(bytes: &[u8], longest: u32) -> Result<Picture, String> {
         data,
     };
     Ok(Picture::still(pixels, Natural::Vector(raster.size)))
+}
+
+/// Rasterizes an inline template for surface-hosted controls using their text color.
+pub(crate) fn svg_template_frame(svg: &str, pixels: u32, color: Color) -> Option<Arc<Frame>> {
+    let picture = decode_svg(svg.as_bytes(), pixels).ok()?;
+    let (width, height) = picture.frame.size();
+    let mut data = picture.frame.data().to_vec();
+    nsh_core::desktop::menu_icon::tint(&mut data, color);
+    Some(Frame::new(Pixels {
+        width,
+        height,
+        data,
+    }))
 }
 
 /// The size `onLoad` and `Image.getSize` report: pixels, or an SVG's whole

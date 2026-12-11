@@ -6,7 +6,8 @@ const DRAWER_BELOW: f32 = 600.0;
 const FULL_SIDEBAR_AT: f32 = 760.0;
 const SIDEBAR_AT_BREAKPOINT: f32 = 196.0;
 const DRAWER_TRAILING_GAP: f32 = 28.0;
-const MAX_SIDEBAR_WIDTH: f32 = 560.0;
+pub(super) const MAX_SIDEBAR_WIDTH: f32 = 560.0;
+pub(super) const MIN_TOOLBOX_WIDTH: f32 = 88.0;
 
 /// The current client width in DIPs, including during a native live resize.
 /// The desktop window-state notification is deferred until the drag settles.

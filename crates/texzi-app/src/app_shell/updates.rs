@@ -1,0 +1,1894 @@
+//! Window-owned update requests. Cancelled and superseded replies cannot
+//! reopen an earlier offer.
+
+use super::{Shell, notifications, update_msix, update_release};
+use crate::{
+    origami::{CONTROL_STATES, color, font_size, ribbon},
+    settings::{Settings, UpdateAttempt, UpdateReminder},
+    update_deploy::{PrepareError, ReceiptRead, WorkerStatus, worker_status},
+};
+use nsh_core::{
+    element::{blocking, set_interval},
+    prelude::*,
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use update_release::{CheckError, Distribution, Offer, RELEASE_PAGE};
+
+const REMIND_AFTER: Duration = Duration::from_secs(24 * 3600);
+const INSTALL_RECEIPT_TIMEOUT: Duration = Duration::from_secs(3600);
+const CHECKSUM_NOTICE_KEY: &str = "updates.checksum-failed";
+const READY_NOTICE_KEY: &str = "updates.ready";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum State {
+    Idle,
+    Checking,
+    Current,
+    Available(Offer),
+    Downloading {
+        offer: Offer,
+        received: Arc<Progress>,
+    },
+    Ready(Arc<update_msix::Staged>),
+    Applying,
+    Failed(String),
+    ChecksumFailed {
+        error: String,
+        offer: Offer,
+    },
+}
+
+#[derive(Debug, Default)]
+struct Progress {
+    bytes: AtomicU64,
+}
+
+impl PartialEq for Progress {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Progress {}
+
+pub(super) struct Controller {
+    distribution: Distribution,
+    state: Signal<State>,
+    request: Cell<u64>,
+    cancel_download: RefCell<Option<Arc<AtomicBool>>>,
+    on_exit: Signal<Option<Arc<update_msix::Staged>>>,
+}
+
+pub(super) struct RecoveryTarget(UpdateAttempt);
+
+impl RecoveryTarget {
+    pub(super) fn for_attempt(attempt: &UpdateAttempt) -> Self {
+        Self(attempt.clone())
+    }
+
+    pub(super) fn window(&self) -> &str {
+        &self.0.window
+    }
+
+    fn matches(&self, attempt: &UpdateAttempt) -> bool {
+        self.0 == *attempt
+    }
+}
+
+impl Controller {
+    pub(super) fn new() -> Rc<Self> {
+        #[cfg(test)]
+        let distribution = download_notice_tests::MOUNT_DISTRIBUTION
+            .take()
+            .unwrap_or_else(Distribution::running);
+        #[cfg(not(test))]
+        let distribution = Distribution::running();
+        Rc::new(Self {
+            distribution,
+            state: signal(State::Idle),
+            request: Cell::new(0),
+            cancel_download: RefCell::new(None),
+            on_exit: signal(None),
+        })
+    }
+
+    pub(super) fn check(self: &Rc<Self>, shell: &Rc<Shell>, automatic: bool) {
+        if matches!(
+            self.state.get_untracked(),
+            State::Checking | State::Downloading { .. } | State::Ready(_) | State::Applying
+        ) {
+            return;
+        }
+        let ticket = self.begin_request(shell);
+        let distribution = self.distribution;
+        let controller = self.clone();
+        let shell = Rc::downgrade(shell);
+        self.state.set(State::Checking);
+        spawn(async move {
+            let result = blocking(move || update_release::check(distribution))
+                .await
+                .unwrap_or(Err(CheckError::Network));
+            if controller.request.get() != ticket {
+                return;
+            }
+            let active = shell.upgrade();
+            if result.is_ok()
+                && let Some(active) = &active
+            {
+                let _ = active
+                    .settings
+                    .write_update_preferences(|state| state.last_check = Some(now()));
+            }
+            let next = match result {
+                Ok(Some(offer))
+                    if automatic
+                        && active
+                            .as_ref()
+                            .is_some_and(|shell| quietly_deferred(shell, &offer.version)) =>
+                {
+                    State::Idle
+                }
+                Ok(Some(offer)) => {
+                    if let Some(active) = active {
+                        let goto = shell.clone();
+                        active.notifications.post(
+                            "updates.available",
+                            notifications::Severity::Info,
+                            format!("发现更新 v{}", offer.version),
+                            "打开关于与更新可查看下载方式。",
+                            Some(notifications::Action::new("查看更新", move || {
+                                if let Some(shell) = goto.upgrade() {
+                                    shell.settings_view.open_updates();
+                                    shell.open_settings(true);
+                                }
+                            })),
+                        );
+                    }
+                    State::Available(offer)
+                }
+                Ok(None) => State::Current,
+                Err(_) if automatic => State::Idle,
+                Err(error) => {
+                    if let Some(active) = shell.upgrade() {
+                        let retry = shell.clone();
+                        active.notifications.post(
+                            "updates.check-failed",
+                            notifications::Severity::Error,
+                            "无法检查更新",
+                            error.message(),
+                            Some(notifications::Action::new("重试", move || {
+                                if let Some(shell) = retry.upgrade() {
+                                    shell.updates.check(&shell, false);
+                                }
+                            })),
+                        );
+                    }
+                    State::Failed(error.message().into())
+                }
+            };
+            let _ = controller.state.try_set(next);
+        });
+    }
+
+    fn begin_request(&self, shell: &Shell) -> u64 {
+        let id = self.next_request();
+        shell.notifications.dismiss_source(CHECKSUM_NOTICE_KEY);
+        id
+    }
+
+    fn next_request(&self) -> u64 {
+        let ticket = self.request.get().wrapping_add(1);
+        self.request.set(ticket);
+        ticket
+    }
+
+    fn cancel(&self) {
+        let next = match self.state.get_untracked() {
+            State::Checking => State::Idle,
+            State::Downloading { offer, .. } => State::Available(offer),
+            _ => return,
+        };
+        self.next_request();
+        if let Some(cancel) = self.cancel_download.borrow_mut().take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.state.set(next);
+    }
+
+    fn dismiss(self: &Rc<Self>, shell: &Rc<Shell>, version: &semver::Version, skip: bool) {
+        let key = version.to_string();
+        if let Err(error) = shell.settings.write_update_preferences(|state| {
+            if skip {
+                state.skipped_version = Some(key.clone());
+                state.reminder = None;
+            } else {
+                state.reminder = Some(UpdateReminder {
+                    version: key.clone(),
+                    after: now().saturating_add(REMIND_AFTER.as_secs()),
+                });
+            }
+        }) {
+            shell
+                .notice
+                .set(format!("无法记住更新选择：{error}").into());
+            return;
+        }
+        self.state.set(State::Idle);
+        if !skip {
+            let shell = Rc::downgrade(shell);
+            set_timeout(REMIND_AFTER, move || {
+                if let Some(shell) = shell.upgrade()
+                    && shell
+                        .settings
+                        .update_preferences()
+                        .reminder
+                        .is_some_and(|reminder| reminder.version == key)
+                {
+                    shell.updates.check(&shell, true);
+                }
+            });
+        }
+    }
+
+    fn install_result(
+        &self,
+        shell: &Shell,
+    ) -> Option<(UpdateAttempt, crate::update_deploy::UpdateResult)> {
+        if self.distribution != Distribution::Installed {
+            return None;
+        }
+        let attempt = shell.settings.update_preferences().awaiting_result?;
+        let family = crate::update_deploy::installed_family().ok()?;
+        let result = install_result_for(&attempt, &family)?;
+        Some((attempt, result))
+    }
+
+    pub(super) fn recovery_target(&self, shell: &Shell) -> Option<RecoveryTarget> {
+        if self.distribution != Distribution::Installed {
+            return None;
+        }
+        let attempt = shell.settings.update_preferences().awaiting_result?;
+        let family = crate::update_deploy::installed_family().ok()?;
+        attempt_recovery_target(&attempt, &family)?;
+        Some(RecoveryTarget::for_attempt(&attempt))
+    }
+
+    pub(super) fn watch_install_result(&self, shell: &Rc<Shell>) {
+        if self.distribution != Distribution::Installed {
+            return;
+        }
+        let Some(attempt) = shell.settings.update_preferences().awaiting_result else {
+            return;
+        };
+        let Ok(family) = crate::update_deploy::installed_family() else {
+            return;
+        };
+        if !family.eq_ignore_ascii_case(&attempt.family) {
+            return;
+        }
+        if expired_attempt_can_retire(
+            &attempt,
+            &family,
+            now(),
+            super::session_recovery::update_checkpoint_absent,
+        ) && take_attempt(&shell.settings, &attempt).is_some()
+        {
+            crate::update_deploy::retire_stage(&attempt.staging_directory, &attempt.helper);
+            shell.notifications.post(
+                "updates.result-missing",
+                notifications::Severity::Warning,
+                "无法确认更新结果",
+                "没有可领取的更新恢复记录。请在设置中核对当前版本。",
+                None,
+            );
+        } else if self.install_result(shell).is_some() {
+            shell.notifications.post(
+                "updates.recovery-ready",
+                notifications::Severity::Info,
+                "更新结果已就绪",
+                "重新打开 Texzi 可查看结果并恢复更新前的工作区。",
+                None,
+            );
+        } else if attempt_worker_status(&attempt) != WorkerStatus::Exited {
+            let shell = Rc::downgrade(shell);
+            set_timeout(Duration::from_secs(2), move || {
+                if let Some(shell) = shell.upgrade() {
+                    shell.updates.watch_install_result(&shell);
+                }
+            });
+        } else if let Some(recovery) = interrupted_checkpoint(&attempt) {
+            let message = match recovery {
+                InterruptedRecovery::MissingReceipt => {
+                    "更新助手未留下完成回执。请关闭此窗口并重新打开 Texzi，以恢复更新前的工作区。"
+                }
+                InterruptedRecovery::OtherHelperReceipt => {
+                    "收到的回执不属于本次更新。请关闭此窗口并重新打开 Texzi，以恢复更新前的工作区。"
+                }
+            };
+            shell.notifications.post(
+                "updates.recovery-ready",
+                notifications::Severity::Warning,
+                "无法确认更新结果",
+                message,
+                None,
+            );
+        }
+    }
+
+    pub(super) fn present_install_result(
+        &self,
+        shell: &Shell,
+        claimed: Option<&RecoveryTarget>,
+    ) -> bool {
+        let Some((attempt, result)) = self.install_result(shell) else {
+            return false;
+        };
+        if !take_install_result(
+            &shell.settings,
+            &attempt,
+            claimed,
+            super::session_recovery::update_checkpoint_absent,
+        ) {
+            return false;
+        }
+        crate::update_deploy::retire_stage(&attempt.staging_directory, &attempt.helper);
+        let uncertain = result.uncertain;
+        match (result.installed, result.error, result.relaunch_error) {
+            (true, _, None) => shell.notifications.post(
+                "updates.installed",
+                notifications::Severity::Success,
+                "已安装更新",
+                format!("当前版本 v{}。", env!("CARGO_PKG_VERSION")),
+                None,
+            ),
+            (installed, failure, relaunch) => {
+                let message = failure
+                    .or(relaunch)
+                    .unwrap_or_else(|| "Windows 未确认更新完成。".into());
+                self.state.set(State::Failed(message.clone()));
+                let title = if uncertain {
+                    "待确认更新结果"
+                } else if installed {
+                    "已安装更新，未能自动启动"
+                } else {
+                    "更新未安装"
+                };
+                shell.notifications.post(
+                    "updates.install-result",
+                    notifications::Severity::Warning,
+                    title,
+                    message,
+                    None,
+                );
+            }
+        }
+        true
+    }
+
+    pub(super) fn present_interrupted_recovery(
+        &self,
+        shell: &Shell,
+        claimed: &RecoveryTarget,
+    ) -> bool {
+        if self.distribution != Distribution::Installed {
+            return false;
+        }
+        let Ok(family) = crate::update_deploy::installed_family() else {
+            return false;
+        };
+        let Some(recovery) = complete_interrupted_recovery(&shell.settings, &family, Some(claimed))
+        else {
+            return false;
+        };
+        let message = match recovery {
+            InterruptedRecovery::MissingReceipt => {
+                "更新助手未留下完成回执。已读取更新前的恢复记录，请核对草稿和当前版本。"
+            }
+            InterruptedRecovery::OtherHelperReceipt => {
+                "收到的回执不属于本次更新。已读取更新前的恢复记录，请核对草稿和当前版本。"
+            }
+        };
+        shell.notifications.post(
+            "updates.result-missing",
+            notifications::Severity::Warning,
+            "无法确认更新结果",
+            message,
+            None,
+        );
+        true
+    }
+
+    fn download(self: &Rc<Self>, shell: &Rc<Shell>, offer: Offer) {
+        if self.distribution != Distribution::Installed
+            || !matches!(self.state.get_untracked(), State::Available(ref offered) if offered == &offer)
+        {
+            return;
+        }
+        self.start_download(shell, offer);
+    }
+
+    fn retry_checksum(self: &Rc<Self>, shell: &Rc<Shell>, id: u64) {
+        if self.request.get() == id
+            && self.distribution == Distribution::Installed
+            && let State::ChecksumFailed { offer, .. } = self.state.get_untracked()
+        {
+            self.start_download(shell, offer);
+        }
+    }
+
+    fn start_download(self: &Rc<Self>, shell: &Rc<Shell>, offer: Offer) {
+        let id = self.begin_request(shell);
+        let received = Arc::<Progress>::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_download.replace(Some(cancel.clone()));
+        self.state.set(State::Downloading {
+            offer: offer.clone(),
+            received: received.clone(),
+        });
+        let controller = self.clone();
+        let shell = Rc::downgrade(shell);
+        spawn(async move {
+            let result = blocking(move || update_msix::download(offer, &cancel, &received.bytes))
+                .await
+                .unwrap_or_else(|_| Err("更新下载任务中断。".to_owned().into()));
+            controller.finish_download(shell.upgrade().as_ref(), id, result);
+        });
+    }
+
+    fn finish_download(
+        self: &Rc<Self>,
+        shell: Option<&Rc<Shell>>,
+        id: u64,
+        result: Result<update_msix::Staged, update_msix::DownloadError>,
+    ) {
+        if self.request.get() != id {
+            return;
+        }
+        self.cancel_download.replace(None);
+        let next = match result {
+            Ok(update) => {
+                if let Some(shell) = shell {
+                    let open = Rc::downgrade(shell);
+                    shell.notifications.post(
+                        READY_NOTICE_KEY,
+                        notifications::Severity::Success,
+                        "更新已就绪",
+                        "更新包已验证，重启前可保留编辑草稿。",
+                        Some(notifications::Action::new("查看更新", move || {
+                            if let Some(shell) = open.upgrade() {
+                                shell.settings_view.open_updates();
+                                shell.open_settings(true);
+                            }
+                        })),
+                    );
+                }
+                State::Ready(Arc::new(update))
+            }
+            Err(update_msix::DownloadError::Verification(
+                error @ update_msix::VerifyError::Checksum,
+            )) => {
+                let State::Downloading { offer, .. } = self.state.get_untracked() else {
+                    return;
+                };
+                let error = error.message();
+                if let Some(shell) = shell {
+                    let controller = Rc::downgrade(self);
+                    let active = Rc::downgrade(shell);
+                    shell.notifications.post(
+                        CHECKSUM_NOTICE_KEY,
+                        notifications::Severity::Error,
+                        "更新包完整性校验失败",
+                        format!("{error} 已中止升级，当前版本可继续使用。"),
+                        Some(notifications::Action::new("重试下载", move || {
+                            if let (Some(controller), Some(shell)) =
+                                (controller.upgrade(), active.upgrade())
+                            {
+                                controller.retry_checksum(&shell, id);
+                            }
+                        })),
+                    );
+                }
+                State::ChecksumFailed { error, offer }
+            }
+            Err(error) => State::Failed(error.message()),
+        };
+        let _ = self.state.try_set(next);
+    }
+
+    pub(super) fn handle_close(self: &Rc<Self>, shell: &Rc<Shell>) -> bool {
+        let queued = self.on_exit.get_untracked();
+        if let Some(update) = queued {
+            self.apply(shell, update);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply(self: &Rc<Self>, shell: &Rc<Shell>, update: Arc<update_msix::Staged>) {
+        if shell.escape_blocked()
+            || shell.handoff_pending.get()
+            || shell.saving_explicitly.get()
+            || shell.auto_saving.get().is_some()
+            || shell.folder_replace.in_progress()
+        {
+            shell
+                .notice
+                .set("请先结束正在进行的编辑或文件操作，再安装更新。".into());
+            return;
+        }
+        if shell.blitz.blocks_restart() {
+            shell
+                .notice
+                .set("请先处理闪写草稿并关闭闪写窗口，再安装更新。".into());
+            return;
+        }
+        // Busy operations can defer an exit update. Once preparation is
+        // attempted, a failure should leave a manual retry and normal close.
+        self.on_exit.set(None);
+        let window = match super::session_recovery::update_window(shell) {
+            Ok(window) => window,
+            Err(error) => {
+                shell.notice.set(error.to_string());
+                return;
+            }
+        };
+        let controller = self.clone();
+        let owner = shell.clone();
+        let retained = update.clone();
+        shell.modal.set(true);
+        self.state.set(State::Applying);
+        spawn(async move {
+            let mut reserved = false;
+            let prepared = blocking(move || {
+                crate::update_deploy::prepare(
+                    &retained.path(),
+                    retained.offer.bytes,
+                    retained.offer.sha256,
+                    retained.package_version,
+                )
+            })
+            .await;
+            let package_missing = matches!(&prepared, Ok(Err(PrepareError::PackageMissing)));
+            let result = async {
+                let helper = prepared
+                    .map_err(|error| error.to_string())?
+                    .map_err(PrepareError::message)?;
+                if owner.blitz.blocks_restart()
+                    || owner.panel_composing()
+                    || owner.current().is_some_and(|doc| doc.gate.busy())
+                    || owner.folder_replace.in_progress()
+                    || owner.saving_explicitly.get()
+                    || owner.auto_saving.get().is_some()
+                {
+                    return Err("预检期间编辑或文件操作发生变化，更新已停在原处。".into());
+                }
+                let family = crate::update_deploy::installed_family()?;
+                // Persist the recovery pointer only after its checkpoint is durable.
+                let checkpoint_written =
+                    super::session_recovery::finish_for_update(&owner)
+                        .await
+                        .map_err(|error| format!("未能保留更新前的工作区和草稿：{error}"))?;
+                let mut previous = None;
+                owner
+                    .settings
+                    .write_update_preferences(|state| {
+                        let started = now();
+                        if state.awaiting_result.as_ref().is_none_or(|attempt| {
+                            expired_attempt_can_retire(
+                                attempt,
+                                &family,
+                                started,
+                                super::session_recovery::update_checkpoint_absent,
+                            )
+                        }) {
+                            previous = state.awaiting_result.take();
+                            state.awaiting_result = Some(UpdateAttempt {
+                                staging_directory: update.stage_name().into(),
+                                version: update.package_version,
+                                started,
+                                family,
+                                window,
+                                worker_pid: helper.worker_pid,
+                                worker_created: helper.worker_created,
+                                helper: helper.executable_name().into(),
+                                checkpoint_written: Some(checkpoint_written),
+                            });
+                            reserved = true;
+                        }
+                    })
+                    .map_err(|error| format!("未能记录更新结果的位置：{error}"))?;
+                if !reserved {
+                    return Err("已有一个更新仍在等待 Windows 完成。".into());
+                }
+                if let Some(previous) = previous {
+                    crate::update_deploy::retire_stage(
+                        &previous.staging_directory,
+                        &previous.helper,
+                    );
+                }
+                crate::update_deploy::ensure_single_editor()?;
+                helper.commit()
+            }
+            .await;
+            owner.modal.set(false);
+            match result {
+                Ok(()) => {
+                    controller.on_exit.set(None);
+                    owner.window.close();
+                }
+                Err(error) => {
+                    if reserved {
+                        let _ = owner.settings.write_update_preferences(|state| {
+                            if state.awaiting_result.as_ref().is_some_and(|attempt| {
+                                attempt.staging_directory == update.stage_name()
+                            }) {
+                                state.awaiting_result = None;
+                            }
+                        });
+                    }
+                    let action = if package_missing {
+                        owner.notifications.dismiss_source(READY_NOTICE_KEY);
+                        controller.state.set(State::Available(update.offer.clone()));
+                        let shell = Rc::downgrade(&owner);
+                        Some(notifications::Action::new("查看更新", move || {
+                            if let Some(shell) = shell.upgrade() {
+                                shell.settings_view.open_updates();
+                                shell.open_settings(true);
+                            }
+                        }))
+                    } else {
+                        controller.state.set(State::Ready(update));
+                        None
+                    };
+                    owner.notice.set(error.clone());
+                    owner.notifications.post(
+                        "updates.restart-failed",
+                        notifications::Severity::Error,
+                        "更新未安装",
+                        error,
+                        action,
+                    );
+                }
+            }
+        });
+    }
+
+    fn confirm(self: &Rc<Self>, shell: &Rc<Shell>, update: Arc<update_msix::Staged>) {
+        if shell.escape_blocked() {
+            return;
+        }
+        let count = unmatched_drafts(shell);
+        let target = shell.clone();
+        let controller = self.clone();
+        super::await_shell_modal(
+            &shell.owner,
+            shell.modal.clone(),
+            move || {
+                nsh_base::alert_dialog()
+                    .title("重启安装更新")
+                    .description(format!(
+                        "未保存的文档：{count} 份。安装前会保留恢复草稿，原文与设置继续可用。"
+                    ))
+                    .cancel("cancel", "继续编辑")
+                    .action("on-exit", "退出时自动更新")
+                    .action("restart", "保存草稿并立即重启")
+                    .close_on_escape(true)
+                    .show()
+            },
+            move |result| match result.ok().and_then(|result| result.action).as_deref() {
+                Some("restart") => controller.apply(&target, update.clone()),
+                Some("on-exit") => {
+                    controller.on_exit.set(Some(update.clone()));
+                    target.notice.set("退出此窗口时安装更新。".into());
+                }
+                _ => target.restore_editor_focus(),
+            },
+        );
+    }
+}
+
+fn install_result_for(
+    attempt: &UpdateAttempt,
+    family: &str,
+) -> Option<crate::update_deploy::UpdateResult> {
+    if !attempt.family.eq_ignore_ascii_case(family) {
+        return None;
+    }
+    let ReceiptRead::Matched(result) = read_attempt_result(attempt) else {
+        return None;
+    };
+    if result.installed && update_msix::Identity::current()?.version < attempt.version {
+        return None;
+    }
+    Some(result)
+}
+
+pub(super) fn attempt_recovery_target<'a>(
+    attempt: &'a UpdateAttempt,
+    family: &str,
+) -> Option<&'a str> {
+    if !attempt.family.eq_ignore_ascii_case(family) {
+        return None;
+    }
+    (install_result_for(attempt, family).is_some() || interrupted_checkpoint(attempt).is_some())
+        .then_some(attempt.window.as_str())
+}
+
+fn read_attempt_result(attempt: &UpdateAttempt) -> ReceiptRead {
+    crate::update_deploy::read_result(
+        &attempt.staging_directory,
+        attempt.version,
+        &attempt.family,
+        &attempt.helper,
+    )
+}
+
+fn attempt_worker_status(attempt: &UpdateAttempt) -> WorkerStatus {
+    worker_status(attempt.worker_pid, attempt.worker_created)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InterruptedRecovery {
+    MissingReceipt,
+    OtherHelperReceipt,
+}
+
+fn interrupted_checkpoint(attempt: &UpdateAttempt) -> Option<InterruptedRecovery> {
+    if attempt.checkpoint_written == Some(false)
+        || attempt_worker_status(attempt) != WorkerStatus::Exited
+    {
+        return None;
+    }
+    // The saved window belongs to the recorded attempt, independently of
+    // any receipt whose helper does not match that attempt.
+    match read_attempt_result(attempt) {
+        ReceiptRead::Unavailable => Some(InterruptedRecovery::MissingReceipt),
+        ReceiptRead::OtherHelper => Some(InterruptedRecovery::OtherHelperReceipt),
+        ReceiptRead::Matched(_) => None,
+    }
+}
+
+pub(super) fn expired_attempt_can_retire(
+    attempt: &UpdateAttempt,
+    family: &str,
+    timestamp: u64,
+    checkpoint_absent: impl FnOnce(&str) -> bool,
+) -> bool {
+    if !attempt.family.eq_ignore_ascii_case(family)
+        || timestamp.saturating_sub(attempt.started) < INSTALL_RECEIPT_TIMEOUT.as_secs()
+        || attempt_worker_status(attempt) != WorkerStatus::Exited
+    {
+        return false;
+    }
+    let result = read_attempt_result(attempt);
+    if matches!(result, ReceiptRead::OtherHelper) {
+        return false;
+    }
+    match attempt.checkpoint_written {
+        Some(false) => matches!(result, ReceiptRead::Unavailable),
+        None => matches!(result, ReceiptRead::Unavailable) && checkpoint_absent(&attempt.window),
+        Some(true) => checkpoint_absent(&attempt.window),
+    }
+}
+
+fn take_attempt(settings: &Settings, attempt: &UpdateAttempt) -> Option<UpdateAttempt> {
+    let mut taken = None;
+    settings
+        .write_update_preferences(|state| {
+            if state.awaiting_result.as_ref() == Some(attempt) {
+                taken = state.awaiting_result.take();
+            }
+        })
+        .ok()?;
+    taken
+}
+
+pub(super) fn take_install_result(
+    settings: &Settings,
+    attempt: &UpdateAttempt,
+    claimed: Option<&RecoveryTarget>,
+    checkpoint_absent: impl FnOnce(&str) -> bool,
+) -> bool {
+    let may_consume = attempt.checkpoint_written == Some(false)
+        || claimed.is_some_and(|target| target.matches(attempt))
+        || attempt.checkpoint_written.is_none() && checkpoint_absent(&attempt.window);
+    may_consume
+        && !matches!(read_attempt_result(attempt), ReceiptRead::OtherHelper)
+        && take_attempt(settings, attempt).is_some()
+}
+
+pub(super) fn complete_interrupted_recovery(
+    settings: &Settings,
+    family: &str,
+    claimed: Option<&RecoveryTarget>,
+) -> Option<InterruptedRecovery> {
+    let attempt = settings.update_preferences().awaiting_result?;
+    if !claimed.is_some_and(|target| target.matches(&attempt))
+        || !attempt.family.eq_ignore_ascii_case(family)
+    {
+        return None;
+    }
+    let recovery = interrupted_checkpoint(&attempt)?;
+    let taken = take_attempt(settings, &attempt)?;
+    if recovery == InterruptedRecovery::MissingReceipt {
+        crate::update_deploy::retire_stage(&taken.staging_directory, &taken.helper);
+    }
+    Some(recovery)
+}
+
+fn unmatched_drafts(shell: &Shell) -> usize {
+    shell.docs.with(|docs| {
+        docs.iter()
+            .filter(|doc| doc.needs_close_confirmation())
+            .count()
+    })
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn quietly_deferred(shell: &Shell, version: &semver::Version) -> bool {
+    let preferences = shell.settings.update_preferences();
+    let version = version.to_string();
+    preferences.skipped_version.as_ref() == Some(&version)
+        || preferences
+            .reminder
+            .is_some_and(|reminder| reminder.version == version && now() < reminder.after)
+}
+
+fn last_checked(shell: &Shell) -> String {
+    let Some(checked) = shell.settings.update_preferences().last_check else {
+        return "上次检查：尚未检查".into();
+    };
+    match now().saturating_sub(checked) {
+        0..60 => "上次检查：刚刚".into(),
+        seconds @ 60..3600 => format!("上次检查：{} 分钟前", seconds / 60),
+        seconds @ 3600..86400 => format!("上次检查：{} 小时前", seconds / 3600),
+        seconds => format!("上次检查：{} 天前", seconds / 86400),
+    }
+}
+
+fn release_notes(notes: String) -> impl IntoElement {
+    use nsh_base::text_view::{Image, text_view};
+    view()
+        .w_full()
+        .min_w(px(0.0))
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .bg(|| color("surface-recessed"))
+        .child(
+            text_view()
+                .markdown(notes)
+                .render_image(|image: &Image| text(image.alt.clone())),
+        )
+}
+
+fn action(
+    label: &'static str,
+    glyph: Option<&'static str>,
+    press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    nsh_base::button()
+        .h(px(32.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .app_class(CONTROL_STATES)
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .accessibility_label(label)
+        .child(glyph.map(|icon| crate::origami_icons::glyph(icon, 14.0)))
+        .child(text(label))
+        .on_press(move |_: &()| press())
+}
+
+fn open_release(url: SharedString) {
+    let _ = nsh_core::element::open_url(url.to_string());
+}
+
+fn progress(received: Arc<Progress>, total: u64) -> impl IntoElement {
+    let measurement = signal((received.bytes.load(Ordering::Acquire), 0));
+    let interval = set_interval(Duration::from_millis(500), move || {
+        let bytes = received.bytes.load(Ordering::Acquire);
+        let previous = measurement.get_untracked().0;
+        measurement.set((bytes, bytes.saturating_sub(previous).saturating_mul(2)));
+    });
+    cleanup(move || interval.cancel());
+    view()
+        .gap(px(7.0))
+        .child(text(move || {
+            let (received, speed) = measurement.get();
+            if received >= total {
+                return "正在核验 SHA-256、安装包身份和签名…".into();
+            }
+            format!(
+                "已下载 {:.1} / {:.1} MiB · {:.0} KiB/s",
+                received as f64 / 1_048_576.0,
+                total as f64 / 1_048_576.0,
+                speed as f64 / 1024.0
+            )
+        }))
+        .child(
+            view()
+                .h(px(5.0))
+                .w_full()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(|| color("surface-recessed"))
+                .child(ribbon(view().h_full().w(move || {
+                    relative((measurement.get().0 as f64 / total as f64).clamp(0.0, 1.0) as f32)
+                }))),
+        )
+}
+
+pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
+    let controller = shell.updates.clone();
+    let distribution = controller.distribution;
+    let checked = shell.clone();
+    view()
+        .test_id("texzi.settings.update")
+        .w_full()
+        .p(px(16.0))
+        .gap(px(9.0))
+        .rounded(px(11.0))
+        .border(px(1.0))
+        .border_color(|| color("divider-hairline"))
+        .child(text("关于与更新").font_weight(FontWeight::SEMIBOLD))
+        .child(text(format!(
+            "Texzi v{} · {}",
+            env!("CARGO_PKG_VERSION"),
+            match distribution {
+                Distribution::Portable => "便携版（手动更新）",
+                Distribution::Installed => "安装版",
+            }
+        )))
+        .child(text(move || last_checked(&checked)).text_size(px(font_size("meta"))))
+        .child(dynamic(move || {
+            let model = controller.clone();
+            let check_shell = shell.clone();
+            let check = action("检查更新", Some("update-download"), move || {
+                model.check(&check_shell, false)
+            });
+            match controller.state.get() {
+                State::Idle => check.into_element(),
+                State::Checking => {
+                    let cancel = controller.clone();
+                    view()
+                        .gap(px(8.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(
+                                    view()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .accessible(false)
+                                        .bg(|| color("iris"))
+                                        .style_when(
+                                            || !nsh_core::element::reduce_motion(),
+                                            |style| style.animate_pulse(),
+                                        ),
+                                )
+                                .child(text("正在检查更新…")),
+                        )
+                        .child(action("取消", None, move || cancel.cancel()))
+                        .into_element()
+                }
+                State::Current => view()
+                    .gap(px(8.0))
+                    .child(text("已是最新版本").text_color(|| color("success-fg")))
+                    .child(check)
+                    .into_element(),
+                State::Available(offer) => {
+                    let skip = controller.clone();
+                    let later = controller.clone();
+                    let skip_version = offer.version.clone();
+                    let later_version = offer.version.clone();
+                    let skip_shell = shell.clone();
+                    let later_shell = shell.clone();
+                    let url: SharedString = offer.source.clone().into();
+                    let download_model = controller.clone();
+                    let download_shell = shell.clone();
+                    let install_offer = offer.clone();
+                    let sha = offer.sha256[..8]
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>();
+                    view()
+                        .gap(px(8.0))
+                        .child(
+                            text(format!("发现新版本 v{}", offer.version))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(
+                            text(format!(
+                                "{:.1} MiB · SHA-256 {sha}…",
+                                offer.bytes as f64 / 1_048_576.0
+                            ))
+                            .text_size(px(font_size("meta"))),
+                        )
+                        .child((!offer.notes.is_empty()).then(|| release_notes(offer.notes)))
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(action(
+                                    match distribution {
+                                        Distribution::Portable => "前往下载压缩包",
+                                        Distribution::Installed => "立即下载更新",
+                                    },
+                                    Some("update-download"),
+                                    move || match distribution {
+                                        Distribution::Portable => open_release(url.clone()),
+                                        Distribution::Installed => download_model
+                                            .download(&download_shell, install_offer.clone()),
+                                    },
+                                ))
+                                .child(action("跳过此版本", None, move || {
+                                    skip.dismiss(&skip_shell, &skip_version, true)
+                                }))
+                                .child(action("稍后提醒", None, move || {
+                                    later.dismiss(&later_shell, &later_version, false)
+                                })),
+                        )
+                        .into_element()
+                }
+                State::Downloading { offer, received } => {
+                    let cancel = controller.clone();
+                    view()
+                        .gap(px(8.0))
+                        .child(text(format!("正在下载 v{}", offer.version)))
+                        .child(progress(received, offer.bytes))
+                        .child(action("取消", None, move || cancel.cancel()))
+                        .into_element()
+                }
+                State::Ready(update) => {
+                    let ready = controller.clone();
+                    let queued = controller.clone();
+                    let restart = shell.clone();
+                    view()
+                        .gap(px(8.0))
+                        .child(
+                            text(format!("v{} 已就绪 · 待重启更新", update.offer.version))
+                                .text_color(|| color("success-fg")),
+                        )
+                        .child(action(
+                            "重启更新…",
+                            Some("update-restart"),
+                            move || ready.confirm(&restart, update.clone()),
+                        ))
+                        .child(controller.on_exit.with(Option::is_some).then(|| {
+                            action("取消退出时更新", None, move || {
+                                queued.on_exit.set(None)
+                            })
+                        }))
+                        .into_element()
+                }
+                State::Applying => text("正在保护会话并准备安装更新…").into_element(),
+                State::Failed(error) | State::ChecksumFailed { error, .. } => {
+                    let model = controller.clone();
+                    let retry_shell = shell.clone();
+                    view()
+                        .gap(px(8.0))
+                        .child(text(error).text_color(|| color("error-fg")))
+                        .child(text("当前版本可继续使用，文档和用户设置仍可用。"))
+                        .child(
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .child(action("重试", None, move || {
+                                    model.check(&retry_shell, false)
+                                }))
+                                .child(action("手动下载", Some("update-download"), || {
+                                    open_release(RELEASE_PAGE.into())
+                                })),
+                        )
+                        .into_element()
+                }
+            }
+        }))
+}
+
+#[cfg(test)]
+mod download_notice_tests {
+    use super::*;
+    use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+    use nsh_core::{ApproxTextEngine, Core, MountItem, NodeId, element::Root, platform::Os};
+    use std::collections::HashMap;
+
+    const TITLE: &str = "错误：更新包完整性校验失败";
+    const RETRY: &str = "重试下载";
+
+    thread_local! {
+        static MOUNTED: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+        pub(super) static MOUNT_DISTRIBUTION: Cell<Option<Distribution>> = const { Cell::new(None) };
+    }
+
+    #[component]
+    fn UpdateNoticeWorkbench() -> impl IntoElement {
+        let shell = Shell::new();
+        shell.add_blank();
+        MOUNTED.with(|mounted| mounted.replace(Some(shell.clone())));
+        super::super::render_shell(shell)
+    }
+
+    fn read_notices(core: &mut Core<ApproxTextEngine>, nodes: &mut HashMap<NodeId, Arc<str>>) {
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props } => {
+                if let Some(label) = props.accessibility.label {
+                    nodes.insert(id, label);
+                }
+            }
+            MountItem::Delete { id } => {
+                nodes.remove(&id);
+            }
+            _ => {}
+        });
+    }
+
+    fn with_workbench(run: impl FnOnce(&mut Core<ApproxTextEngine>, Rc<Shell>, Rc<Controller>)) {
+        with_distribution(Distribution::Installed, run);
+    }
+
+    fn with_distribution(
+        distribution: Distribution,
+        run: impl FnOnce(&mut Core<ApproxTextEngine>, Rc<Shell>, Rc<Controller>),
+    ) {
+        let size = Size::new(px(960.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        MOUNT_DISTRIBUTION.set(Some(distribution));
+        core.mount_root(&Root::new::<UpdateNoticeWorkbench>(|| ()));
+        settle_layout(&mut core, |_| {});
+        let shell = MOUNTED.with(|mounted| mounted.take().unwrap());
+        let controller = shell.updates.clone();
+        assert_eq!(controller.distribution, distribution);
+        run(&mut core, shell, controller);
+    }
+
+    fn fail_checksum(
+        controller: &Rc<Controller>,
+        shell: &Rc<Shell>,
+        request: u64,
+        patch: u64,
+    ) -> Offer {
+        let offer = Offer {
+            version: semver::Version::new(0, 6, patch),
+            notes: String::new(),
+            source: "offline-test-no-uri".into(),
+            bytes: 16,
+            sha256: [0x42; 32],
+        };
+        controller.state.set(State::Downloading {
+            offer: offer.clone(),
+            received: Arc::default(),
+        });
+        controller.finish_download(
+            Some(shell),
+            request,
+            Err(update_msix::DownloadError::Verification(
+                update_msix::VerifyError::Checksum,
+            )),
+        );
+        offer
+    }
+
+    fn button(nodes: &HashMap<NodeId, Arc<str>>, name: &str) -> Option<NodeId> {
+        nodes
+            .iter()
+            .find_map(|(&id, label)| (label.as_ref() == name).then_some(id))
+    }
+
+    #[derive(Default)]
+    struct SettingsControls {
+        buttons: HashMap<NodeId, Arc<str>>,
+        selected: std::collections::HashSet<NodeId>,
+        text: HashMap<NodeId, String>,
+    }
+
+    impl SettingsControls {
+        fn read(&mut self, core: &mut Core<ApproxTextEngine>) {
+            settle_layout(core, |item| match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(label) = props.accessibility.label {
+                        self.buttons.insert(id, label);
+                    } else {
+                        self.buttons.remove(&id);
+                    }
+                    if props.accessibility.state.selected {
+                        self.selected.insert(id);
+                    } else {
+                        self.selected.remove(&id);
+                    }
+                }
+                MountItem::Text { id, text, .. } => {
+                    self.text.insert(id, text.text.to_string());
+                }
+                MountItem::Delete { id } => {
+                    self.buttons.remove(&id);
+                    self.selected.remove(&id);
+                    self.text.remove(&id);
+                }
+                _ => {}
+            });
+        }
+
+        fn button(&self, name: &str) -> Option<NodeId> {
+            button(&self.buttons, name)
+        }
+
+        fn has_text(&self, expected: &str) -> bool {
+            self.text.values().any(|line| line == expected)
+        }
+    }
+
+    fn open_update_settings(
+        core: &mut Core<ApproxTextEngine>,
+        shell: &Rc<Shell>,
+        controls: &mut SettingsControls,
+    ) {
+        inspect(core, {
+            let shell = shell.clone();
+            move || shell.open_settings(true)
+        });
+        controls.read(core);
+        let search = inspect(core, {
+            let shell = shell.clone();
+            move || {
+                shell
+                    .settings_view
+                    .search
+                    .node()
+                    .expect("settings search input")
+            }
+        });
+        assert!(core.component_event(
+            search,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "关于与更新".into(),
+                count: 1,
+            },
+        ));
+        controls.read(core);
+    }
+
+    fn settings_offer() -> Offer {
+        Offer {
+            version: semver::Version::new(0, 6, 9),
+            notes: "Offline fixture release notes".into(),
+            source: "offline-fixture/texzi-123abc-win-x64.msix".into(),
+            bytes: 4 * 1_048_576,
+            sha256: [0x3a; 32],
+        }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct StartupPolicyProps {
+        path: String,
+    }
+
+    #[component]
+    fn StartupPolicyWorkbench(props: StartupPolicyProps) -> impl IntoElement {
+        let shell = Shell::new();
+        shell.settings_view.open_updates();
+        let settings = Rc::new(Settings::update_fixture(props.path.into()));
+        super::super::settings_view::content(
+            settings,
+            shell.settings_view.clone(),
+            shell.root,
+            signal(false),
+            Some(shell),
+        )
+    }
+
+    #[test]
+    fn mounted_about_update_policy_persists_true_and_false_in_user_scope() {
+        use crate::settings::UPDATE_CHECK_ON_STARTUP;
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "texzi-startup-policy-{}-{stamp}.json",
+            std::process::id()
+        ));
+        let size = Size::new(px(960.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<StartupPolicyWorkbench>({
+            let path = path.to_str().expect("private settings path").to_owned();
+            move || StartupPolicyProps { path: path.clone() }
+        }));
+        let mut controls = SettingsControls::default();
+        controls.read(&mut core);
+        assert!(controls.has_text("启动时检查更新"));
+        assert!(controls.button("检查更新").is_some());
+        let on = controls
+            .button("开启")
+            .expect("About update policy is missing the On option");
+        let off = controls
+            .button("关闭")
+            .expect("About update policy is missing the Off option");
+        assert!(controls.selected.contains(&on));
+        assert!(!controls.selected.contains(&off));
+        assert!(!path.exists(), "displaying the default wrote settings");
+
+        for (target, other, enabled) in [(off, on, false), (on, off, true)] {
+            assert!(core.component_event(target, EventKind::Press, &EventPayload::None));
+            controls.read(&mut core);
+            assert!(controls.selected.contains(&target));
+            assert!(!controls.selected.contains(&other));
+            let disk: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(
+                disk["user"][UPDATE_CHECK_ON_STARTUP].as_bool(),
+                Some(enabled)
+            );
+            assert_eq!(disk["folders"], serde_json::json!({}));
+            let reopened = inspect(&mut core, {
+                let path = path.clone();
+                move || Settings::update_fixture(path).effective(UPDATE_CHECK_ON_STARTUP, None)
+            });
+            assert_eq!(reopened, (serde_json::json!(enabled), "用户"));
+        }
+    }
+
+    #[test]
+    fn mounted_cancelled_download_restores_the_same_offer_after_late_replies() {
+        with_workbench(|core, shell, controller| {
+            let offer = settings_offer();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
+            let ticket = inspect(core, {
+                let (shell, controller, offer, cancel) = (
+                    shell.clone(),
+                    controller.clone(),
+                    offer.clone(),
+                    cancel.clone(),
+                );
+                move || {
+                    let ticket = controller.begin_request(&shell);
+                    controller.cancel_download.replace(Some(cancel));
+                    controller.state.set(State::Downloading {
+                        offer,
+                        received: Arc::new(Progress {
+                            bytes: AtomicU64::new(1_572_864),
+                        }),
+                    });
+                    ticket
+                }
+            });
+            controls.read(core);
+            assert!(
+                controls.has_text("安装版")
+                    || controls
+                        .text
+                        .values()
+                        .any(|line| line.ends_with(" · 安装版"))
+            );
+            assert!(controls.has_text("正在下载 v0.6.9"));
+            assert!(controls.has_text("已下载 1.5 / 4.0 MiB · 0 KiB/s"));
+            let cancel_button = controls
+                .button("取消")
+                .expect("settings download cancel button");
+            assert!(core.component_event(cancel_button, EventKind::Press, &EventPayload::None));
+
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let directory = std::env::temp_dir().join(format!(
+                "texzi-cancelled-download-{}-{stamp}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            let mut late = update_msix::Staged::fixture(directory.clone());
+            late.offer = offer.clone();
+            std::fs::write(late.path(), b"offline delayed payload").unwrap();
+            let (cancelled, after) = inspect(core, move || {
+                assert_eq!(controller.request.get(), ticket + 1);
+                assert!(controller.cancel_download.borrow().is_none());
+                let cancelled = controller.state.get_untracked();
+                controller.finish_download(Some(&shell), ticket, Ok(late));
+                assert!(
+                    !directory.exists(),
+                    "stale success retained its staging directory"
+                );
+                controller.finish_download(
+                    Some(&shell),
+                    ticket,
+                    Err(update_msix::DownloadError::Verification(
+                        update_msix::VerifyError::Checksum,
+                    )),
+                );
+                (cancelled, controller.state.get_untracked())
+            });
+            assert!(cancel.load(Ordering::Acquire));
+            assert_eq!(
+                after, cancelled,
+                "late result changed the cancelled request"
+            );
+            controls.read(core);
+            assert!(controls.button(TITLE).is_none());
+            assert!(controls.button("重启更新…").is_none());
+            assert_eq!(
+                cancelled,
+                State::Available(offer),
+                "cancelled download lost its original offer"
+            );
+            assert!(controls.has_text("发现新版本 v0.6.9"));
+            assert!(controls.has_text("4.0 MiB · SHA-256 3a3a3a3a3a3a3a3a…"));
+            assert!(controls.has_text("Offline fixture release notes"));
+            assert!(controls.button("立即下载更新").is_some());
+            assert!(controls.button("前往下载压缩包").is_none());
+            assert!(controls.button("取消").is_none());
+        });
+    }
+
+    #[test]
+    fn mounted_cancelled_check_returns_to_idle() {
+        with_workbench(|core, shell, controller| {
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
+            let ticket = inspect(core, {
+                let (shell, controller) = (shell.clone(), controller.clone());
+                move || {
+                    let ticket = controller.begin_request(&shell);
+                    controller.state.set(State::Checking);
+                    ticket
+                }
+            });
+            controls.read(core);
+            assert!(controls.has_text("正在检查更新…"));
+            let cancel = controls
+                .button("取消")
+                .expect("settings check cancel button");
+            assert!(core.component_event(cancel, EventKind::Press, &EventPayload::None));
+            inspect(core, move || {
+                assert_eq!(controller.state.get_untracked(), State::Idle);
+                assert_eq!(controller.request.get(), ticket + 1);
+                assert!(controller.cancel_download.borrow().is_none());
+            });
+            controls.read(core);
+            assert!(controls.button("检查更新").is_some());
+            assert!(controls.button("立即下载更新").is_none());
+            assert!(controls.button("取消").is_none());
+        });
+    }
+
+    #[test]
+    fn mounted_portable_offer_has_only_the_manual_download() {
+        with_distribution(Distribution::Portable, |core, shell, controller| {
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
+            inspect(core, move || {
+                let mut offer = settings_offer();
+                offer.source = "offline-fixture/texzi-123abc-win-x64.zip".into();
+                controller.state.set(State::Available(offer.clone()));
+                let request = controller.request.get();
+                controller.download(&shell, offer.clone());
+                assert_eq!(controller.state.get_untracked(), State::Available(offer));
+                assert_eq!(controller.request.get(), request);
+                assert!(controller.cancel_download.borrow().is_none());
+            });
+            controls.read(core);
+            assert!(controls.button("前往下载压缩包").is_some());
+            assert!(controls.button("立即下载更新").is_none());
+            assert!(controls.button("取消").is_none());
+            assert!(controls.has_text("发现新版本 v0.6.9"));
+        });
+    }
+
+    #[test]
+    fn mounted_checksum_failure_is_persistent_and_its_retry_is_consumed_once() {
+        use nsh_core::time::{Clock, now};
+
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        with_workbench(|core, shell, controller| {
+            let mut nodes = HashMap::new();
+            let (offer, request) = inspect(core, {
+                let controller = controller.clone();
+                move || {
+                    let request = controller.begin_request(&shell);
+                    (fail_checksum(&controller, &shell, request, 1), request)
+                }
+            });
+            read_notices(core, &mut nodes);
+            clock.advance_to(now() + Duration::from_secs(30));
+            read_notices(core, &mut nodes);
+            assert!(
+                button(&nodes, TITLE).is_some(),
+                "completed checksum failure must display its persistent workbench alert"
+            );
+            let retry = button(&nodes, RETRY).unwrap();
+            assert!(core.component_event(retry, EventKind::Press, &EventPayload::None));
+            let (state, after) = inspect(core, move || {
+                let result = (controller.state.get_untracked(), controller.request.get());
+                controller.cancel();
+                result
+            });
+            assert!(matches!(state, State::Downloading { offer: next, .. } if next == offer));
+            assert_eq!(after, request + 1);
+            read_notices(core, &mut nodes);
+            assert!(button(&nodes, TITLE).is_none());
+            assert!(!core.component_event(retry, EventKind::Press, &EventPayload::None));
+        });
+    }
+
+    #[test]
+    fn failed_exit_update_preflight_allows_the_next_normal_close() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("texzi-queued-close-{}-{stamp}", std::process::id()));
+        let original = base.with_extension("txt");
+        std::fs::write(
+            &original,
+            b"original on disk
+",
+        )
+        .unwrap();
+        std::fs::create_dir(&base).unwrap();
+        let staged = Arc::new(update_msix::Staged::fixture(base));
+        std::fs::write(staged.path(), b"staged update fixture").unwrap();
+        let again = Cell::new(None);
+        with_workbench(|core, shell, controller| {
+            let update = staged.clone();
+            let path = original.canonicalize().unwrap();
+            again.set(Some(inspect(core, move || {
+                use crate::app_shell::ExternalSelections;
+                use nsh_base::editor::{ExternalDocument, ExternalEditKind};
+                let doc = shell.open_canonical_with_view(path, None).unwrap();
+                let snapshot = doc.source.snapshot().unwrap();
+                doc.source
+                    .edit(
+                        snapshot.revision,
+                        snapshot.view_epoch,
+                        vec![(0..0, "draft ".into())],
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(6, 6)],
+                        },
+                        ExternalEditKind::Other,
+                    )
+                    .unwrap();
+                controller.state.set(State::Ready(update.clone()));
+                controller.on_exit.set(Some(update.clone()));
+
+                // The transient guard must leave the same scheduled update available.
+                shell.handoff_pending.set(true);
+                assert!(controller.handle_close(&shell));
+                assert!(controller.on_exit.get_untracked().is_some());
+                shell.handoff_pending.set(false);
+
+                // Missing recovery identity blocks before any Windows helper is prepared.
+                assert!(shell.session.borrow().is_none());
+                assert!(controller.handle_close(&shell));
+                assert_eq!(shell.notice.get_untracked(), "本窗口无法保留更新前的工作区");
+                assert!(matches!(
+                    controller.state.get_untracked(),
+                    State::Ready(ref current) if Arc::ptr_eq(current, &update)
+                ));
+                assert_eq!(
+                    std::fs::read(update.path()).unwrap(),
+                    b"staged update fixture"
+                );
+                assert_eq!(
+                    doc.source.current_body().unwrap().to_utf8(),
+                    b"draft original on disk
+"
+                );
+                assert!(doc.source.is_dirty().unwrap());
+                controller.handle_close(&shell)
+            })));
+        });
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            b"original on disk
+"
+        );
+        std::fs::remove_file(&original).unwrap();
+        drop(staged);
+        assert_eq!(
+            again.get(),
+            Some(false),
+            "a failed exit update intercepted another ordinary close"
+        );
+    }
+
+    fn staged_exit_preflight(keep_package: bool) -> (bool, bool, bool, bool) {
+        use crate::app_shell::ExternalSelections;
+        use nsh_base::editor::{ExternalDocument, ExternalEditKind};
+        use sha2::{Digest, Sha256};
+        use std::{fs, time::Instant};
+        use windows_sys::Win32::{
+            Foundation::APPMODEL_ERROR_NO_PACKAGE,
+            Storage::Packaging::Appx::GetCurrentPackageFullName,
+        };
+
+        // The existing package reaches the real Windows identity check, which
+        // must refuse before preparing or starting an update helper.
+        let mut package_name_len = 0;
+        assert_eq!(
+            unsafe { GetCurrentPackageFullName(&mut package_name_len, std::ptr::null_mut()) },
+            APPMODEL_ERROR_NO_PACKAGE,
+            "run this fixture from an unpackaged test executable"
+        );
+
+        const ORIGINAL: &[u8] = b"original on disk\n";
+        const PACKAGE: &[u8] = b"staged update fixture";
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("texzi-staged-exit-{}-{stamp}", std::process::id()));
+        let stage = base.join("stage");
+        fs::create_dir(&base).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let original = base.join("original.txt");
+        fs::write(&original, ORIGINAL).unwrap();
+        let mut staged = update_msix::Staged::fixture(stage.clone());
+        staged.offer = settings_offer();
+        staged.offer.bytes = PACKAGE.len() as u64;
+        staged.offer.sha256 = Sha256::digest(PACKAGE).into();
+        staged.package_version = [0, 6, 9, 0];
+        let offer = staged.offer.clone();
+        let package = staged.path();
+        fs::write(&package, PACKAGE).unwrap();
+
+        let mut outcome = None;
+        with_workbench(|core, shell, controller| {
+            let path = original.canonicalize().unwrap();
+            let doc = inspect(core, {
+                let shell = shell.clone();
+                move || {
+                    let doc = shell.open_canonical_with_view(path, None).unwrap();
+                    let snapshot = doc.source.snapshot().unwrap();
+                    doc.source
+                        .edit(
+                            snapshot.revision,
+                            snapshot.view_epoch,
+                            vec![(0..0, "draft ".into())],
+                            ExternalSelections {
+                                primary: 0,
+                                ranges: vec![(6, 6)],
+                            },
+                            ExternalEditKind::Other,
+                        )
+                        .unwrap();
+                    doc
+                }
+            });
+            let mut controls = SettingsControls::default();
+            open_update_settings(core, &shell, &mut controls);
+            let (record, ready) = inspect(core, {
+                let (base, shell, controller) = (base.clone(), shell.clone(), controller.clone());
+                move || {
+                    let record =
+                        super::super::session_recovery::claim_update_fixture(&shell, &base)
+                            .unwrap();
+                    let ticket = controller.begin_request(&shell);
+                    controller.finish_download(Some(&shell), ticket, Ok(staged));
+                    let State::Ready(ready) = controller.state.get_untracked() else {
+                        panic!("download did not become ready");
+                    };
+                    controller.on_exit.set(Some(ready.clone()));
+                    if !keep_package {
+                        fs::remove_file(ready.path()).unwrap();
+                    }
+                    assert!(controller.handle_close(&shell));
+                    assert_eq!(controller.state.get_untracked(), State::Applying);
+                    (record, ready)
+                }
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                controls.read(core);
+                let applying = inspect(core, {
+                    let controller = controller.clone();
+                    move || controller.state.get_untracked() == State::Applying
+                });
+                if !applying {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "update preflight never finished");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            controls.read(core);
+
+            let (available, retained) = inspect(core, {
+                let offer = offer.clone();
+                move || {
+                    let state = controller.state.get_untracked();
+                    assert!(controller.on_exit.get_untracked().is_none());
+                    assert!(!shell.modal.get());
+                    assert!(
+                        !controller.handle_close(&shell),
+                        "ordinary close was intercepted again"
+                    );
+                    assert!(
+                        shell
+                            .settings
+                            .update_preferences()
+                            .awaiting_result
+                            .is_none()
+                    );
+                    assert_eq!(
+                        doc.source.current_body().unwrap().to_utf8(),
+                        b"draft original on disk\n"
+                    );
+                    assert!(doc.source.is_dirty().unwrap());
+                    let notice = shell.notice.get_untracked();
+                    if keep_package {
+                        assert!(notice.contains("Windows 安装标识"), "{notice}");
+                        assert_eq!(fs::read(ready.path()).unwrap(), PACKAGE);
+                    } else {
+                        assert!(notice.contains("更新包"), "{notice}");
+                        assert!(!ready.path().exists());
+                    }
+                    assert_eq!(
+                        fs::read_dir(ready.path().parent().unwrap())
+                            .unwrap()
+                            .count(),
+                        usize::from(keep_package),
+                        "preflight must leave no staged helper"
+                    );
+                    *shell.session.borrow_mut() = None;
+                    controller.state.set(State::Idle);
+                    (
+                        state == State::Available(offer),
+                        matches!(state, State::Ready(ref current) if Arc::ptr_eq(current, &ready)),
+                    )
+                }
+            });
+            assert!(
+                !record.exists(),
+                "preflight failure wrote a recovery checkpoint"
+            );
+            fs::remove_file(record.with_extension("lock")).unwrap();
+            outcome = Some((
+                available,
+                retained,
+                controls.button("立即下载更新").is_some(),
+                controls.button("重启更新…").is_some(),
+            ));
+        });
+
+        assert_eq!(fs::read(&original).unwrap(), ORIGINAL);
+        assert!(!stage.exists(), "test stage was not retired");
+        fs::remove_file(original).unwrap();
+        fs::remove_dir(base).unwrap();
+        outcome.unwrap()
+    }
+
+    #[test]
+    fn missing_staged_exit_update_returns_to_the_same_download_offer() {
+        assert_eq!(staged_exit_preflight(false), (true, false, true, false));
+    }
+
+    #[test]
+    fn staged_exit_update_keeps_the_package_after_a_windows_identity_error() {
+        assert_eq!(staged_exit_preflight(true), (false, true, false, true));
+    }
+
+    #[test]
+    fn newer_download_replaces_only_its_own_stale_checksum_action() {
+        with_workbench(|core, shell, controller| {
+            let mut nodes = HashMap::new();
+            inspect(core, {
+                let (controller, shell) = (controller.clone(), shell.clone());
+                move || {
+                    shell.notifications.post(
+                        "different-warning",
+                        notifications::Severity::Warning,
+                        "Unrelated pending warning",
+                        "",
+                        Some(notifications::Action::new("Handle warning", || {})),
+                    );
+                    let request = controller.begin_request(&shell);
+                    fail_checksum(&controller, &shell, request, 1);
+                }
+            });
+            read_notices(core, &mut nodes);
+            let old = button(&nodes, RETRY).expect("request A action");
+            let warning = button(&nodes, "警告：Unrelated pending warning").unwrap();
+            let request = inspect(core, {
+                let (controller, shell) = (controller.clone(), shell.clone());
+                move || {
+                    let request = controller.begin_request(&shell);
+                    controller.state.set(State::Checking);
+                    request
+                }
+            });
+            read_notices(core, &mut nodes);
+            let visible_while_checking = button(&nodes, RETRY).is_some();
+            let (offer, request) = inspect(core, {
+                let (controller, shell) = (controller.clone(), shell.clone());
+                move || {
+                    assert_eq!(controller.request.get(), request);
+                    let request = controller.begin_request(&shell);
+                    (fail_checksum(&controller, &shell, request, 2), request)
+                }
+            });
+            read_notices(core, &mut nodes);
+            let delivered_old = core.component_event(old, EventKind::Press, &EventPayload::None);
+            let current = inspect(core, {
+                let controller = controller.clone();
+                move || {
+                    let current = controller.request.get();
+                    if delivered_old {
+                        controller.cancel();
+                    }
+                    current
+                }
+            });
+            assert!(
+                !visible_while_checking && !delivered_old && current == request,
+                "superseded A action stayed visible={visible_while_checking}, delivered={delivered_old}, request={current} expected={request}"
+            );
+            assert_eq!(
+                button(&nodes, "警告：Unrelated pending warning"),
+                Some(warning)
+            );
+            let new = button(&nodes, RETRY).expect("fresh request B action");
+            assert_ne!(old, new);
+            assert!(core.component_event(new, EventKind::Press, &EventPayload::None));
+            let (state, current) = inspect(core, move || {
+                let result = (controller.state.get_untracked(), controller.request.get());
+                controller.cancel();
+                result
+            });
+            assert_eq!(current, request + 1);
+            assert!(matches!(state, State::Downloading { offer: next, .. } if next == offer));
+            read_notices(core, &mut nodes);
+            assert!(!core.component_event(new, EventKind::Press, &EventPayload::None));
+            assert_eq!(
+                button(&nodes, "警告：Unrelated pending warning"),
+                Some(warning)
+            );
+        });
+    }
+}

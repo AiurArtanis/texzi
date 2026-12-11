@@ -1,4 +1,5 @@
 use super::*;
+use crate::origami::sticky_toolbar_paint;
 use nsh_base::rich_editor::{state::Selection, view::EditorSession};
 use std::{cell::RefCell, collections::BTreeMap};
 
@@ -17,26 +18,25 @@ const TOOLS: [Tool; 4] = [
     Tool {
         id: "texzi.markdown.bold",
         label: "粗体",
-        glyph: "M7 5h6a3.5 3.5 0 0 1 0 7H7m0 0h7a3.5 3.5 0 0 1 0 7H7V5",
+        glyph: "bold",
     },
     Tool {
         id: "texzi.markdown.italic",
         label: "斜体",
-        glyph: "M11 5h8M5 19h8M15 5l-6 14",
+        glyph: "italic",
     },
     Tool {
         id: "texzi.markdown.strikethrough",
         label: "删除线",
-        glyph: "M17 7a6 6 0 0 0-5-2C7 5 6 9 10 11m4 2c5 1 4 6-2 6a6 6 0 0 1-5-2M4 12h16",
+        glyph: "strikethrough",
     },
     Tool {
         id: "texzi.markdown.inlineCode",
         label: "行内代码",
-        glyph: "M8 7l-5 5 5 5m8-10 5 5-5 5M14 4l-4 16",
+        glyph: "inline-code",
     },
 ];
-const LINK_GLYPH: &str =
-    "M10 13a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-6-6l-1 1m2 5a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 6 6l1-1";
+const LINK_GLYPH: &str = "link";
 const LINK_COMMAND: &str = "texzi.markdown.insertLink";
 
 pub(super) fn toolbar(
@@ -56,12 +56,26 @@ pub(super) fn toolbar(
             let tools_doc = doc.clone();
             let format_shell = shell.clone();
             let format_doc = doc.clone();
+            let paint = computed(sticky_toolbar_paint);
             view()
                 .role(AccessibilityRole::Group)
                 .label("编辑工具栏")
                 .test_id("texzi.rich.sticky-toolbar")
-                .bg(|| color("paper"))
-                .app_class("rounded-b-[8px] shadow-sm")
+                .bg(move || {
+                    if rich.get() {
+                        paint.get().paper
+                    } else {
+                        color("paper")
+                    }
+                })
+                .app_class(move || {
+                    Some(SharedString::from(if rich.get() && !paint.get().shadow {
+                        "rounded-b-[8px]"
+                    } else {
+                        "rounded-b-[8px] shadow-sm"
+                    }))
+                })
+                .relative()
                 .min_w(px(0.0))
                 .flex_shrink_0()
                 .flex_row()
@@ -79,6 +93,21 @@ pub(super) fn toolbar(
                         show_link.set(link);
                     }
                 })
+                .child(when(
+                    move || rich.get(),
+                    move || {
+                        // The seam belongs to the surface; its width must not
+                        // move the controls inside the fixed-height toolbar.
+                        view()
+                            .absolute()
+                            .inset(px(0.0))
+                            .pointer_events(PointerEvents::None)
+                            .accessible(false)
+                            .app_class("rounded-b-[8px]")
+                            .border_b(move || paint.get().edge_width)
+                            .border_color(move || paint.get().edge)
+                    },
+                ))
                 .child(when(
                     move || rich.get() && show_tools.get(),
                     move || {
@@ -268,7 +297,21 @@ fn toolbar_action(
     let down_shell = shell.clone();
     let down = doc.clone();
     let released = target.clone();
-    icon_button(tool.glyph, tool.label, 29.0, 16.0)
+    let state = doc.clone();
+    let active = move || {
+        let mark = match tool.glyph {
+            "bold" => "bold",
+            "italic" => "italic",
+            "strikethrough" => "strike",
+            _ => return false,
+        };
+        state.gate.selection_view().track_selection();
+        let _ = state.source.body_snapshot();
+        state.gate.session().is_active(Some(mark), None)
+    };
+    icon_button_base(29.0)
+        .accessibility_label(tool.label)
+        .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active))
         .disabled(move || unavailable.get().is_some())
         .accessibility_hint(move || unavailable.get())
         .on_press_down(move |_: &()| {

@@ -36,18 +36,23 @@
 //!   (`WindowEvent::TitleBar`): reported as soon as the window is made, so
 //!   the app's first frame reserves it, and again whenever it changes.
 
+#[cfg(test)]
+mod native_topology_tests;
+mod work_area;
+
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use nsh_core::{
     Bounds, Color, EdgeInsets, EventKind, EventPayload, NodeId, Points, ROOT_ID, Size,
     desktop::{
-        Backdrop, CloseReason, DesktopCommand, OpenWindow, WindowCloseCause, WindowEvent,
+        Backdrop, CloseReason, DesktopCommand, Display, OpenWindow, WindowCloseCause, WindowEvent,
         WindowKind, WindowPosition, WindowRequest, WindowState,
     },
-    geometry::Edges,
+    geometry::{Edges, point, size},
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -70,6 +75,55 @@ const SHOW_WAIT_MS: u32 = 500;
 const STATE_TIMER: usize = 2;
 /// How long a window must stay put before its new bounds are reported.
 const STATE_WAIT_MS: u32 = 150;
+
+/// The work-area message reserves zero for its existing topology recheck.
+static NEXT_WORK_AREA_LAYOUT: AtomicUsize = AtomicUsize::new(1);
+
+struct WorkAreaTracker {
+    close_control: &'static str,
+    location: RefCell<work_area::Tracker>,
+    layout: RefCell<work_area::LayoutReadback>,
+    moving: Cell<bool>,
+    work_area_changed_during_move: Cell<bool>,
+    drag_start: Cell<Option<DragStart>>,
+}
+
+#[derive(Clone, Copy)]
+struct DragStart {
+    location: work_area::Location,
+    native_after_dpi_resize: Option<RECT>,
+}
+
+impl WorkAreaTracker {
+    fn for_window(policy: Option<crate::app::WorkAreaWindow>, id: &str) -> Option<Self> {
+        let policy = policy.filter(|policy| policy.window_id == id)?;
+        Some(Self {
+            close_control: policy.close_control,
+            location: RefCell::default(),
+            layout: RefCell::default(),
+            moving: Cell::new(false),
+            work_area_changed_during_move: Cell::new(false),
+            drag_start: Cell::new(None),
+        })
+    }
+
+    fn finish_move(&self, hwnd: HWND) {
+        self.moving.set(false);
+        if self.work_area_changed_during_move.replace(false) {
+            // SetWindowPos can dispatch a topology change before returning.
+            // Recheck the HWND after this native transaction has unwound.
+            // SAFETY: this only posts to our retained window.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    crate::window::WM_NSH_WORK_AREA,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+    }
+}
 
 /// A window of the app's own.
 pub(crate) struct AppWindow {
@@ -121,6 +175,7 @@ pub(crate) struct AppWindow {
     closed: Cell<bool>,
     /// The state last reported.
     state: Cell<Option<WindowState>>,
+    work_area: Option<WorkAreaTracker>,
 }
 
 /// The window showing dialog root `id`.
@@ -369,6 +424,9 @@ pub(crate) fn command(
             WindowRequest::Hide => {
                 // Asked before its first show: it opens hidden.
                 window.hidden.set(true);
+                if let Some(tracking) = &window.work_area {
+                    tracking.layout.borrow_mut().cancel_dpi_drag();
+                }
                 crate::file_drop::window_closing(surface, id);
                 release_owner(&window);
                 // SAFETY: a plain call on the window, alive while listed.
@@ -380,6 +438,24 @@ pub(crate) fn command(
                 hold_owner(&window);
                 crate::shell::request(hwnd, request);
                 crate::file_drop::sync(surface);
+            }
+            request @ (WindowRequest::SetBounds(_)
+            | WindowRequest::SetContentSize { .. }
+            | WindowRequest::SetPlacement(_)
+            | WindowRequest::Center { .. })
+                if window.opened.get() && window.work_area.is_some() =>
+            {
+                let tracking = window.work_area.as_ref().unwrap();
+                tracking.layout.borrow_mut().cancel_dpi_drag();
+                if let Some(before) = native_location(hwnd) {
+                    tracking.moving.set(true);
+                    crate::shell::request(hwnd, request);
+                    tracking.finish_move(window.hwnd);
+                    crate::window_state::refresh_displays(surface);
+                    report_position(surface, &window, Some(before));
+                } else {
+                    crate::shell::request(hwnd, request);
+                }
             }
             request => {
                 crate::shell::request(hwnd, request);
@@ -468,6 +544,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         closed: Cell::new(false),
         hidden: Cell::new(false),
         state: Cell::new(None),
+        work_area: WorkAreaTracker::for_window(surface.work_area_window.get(), &options.id),
     });
     let weak = Rc::downgrade(&window);
     view.set_invalidate(Rc::new(move |_, _| {
@@ -655,6 +732,16 @@ fn fill_background(surface: &Surface, id: NodeId, hwnd: HWND) {
     }
 }
 
+fn client_pixels(hwnd: HWND) -> Option<(u32, u32)> {
+    let mut rect = RECT::default();
+    // SAFETY: query this window into a writable local RECT.
+    unsafe { GetClientRect(hwnd, &mut rect) }.ok()?;
+    Some((
+        (rect.right - rect.left).max(0) as u32,
+        (rect.bottom - rect.top).max(0) as u32,
+    ))
+}
+
 /// The window's client area was resized or moved to another scale: the
 /// root view takes its size, which the core lays the root out at.
 fn resized(surface: &Surface, window: &AppWindow) {
@@ -664,16 +751,10 @@ fn resized(surface: &Surface, window: &AppWindow) {
     if !window.positioned.get() {
         return;
     }
-    let mut rect = RECT::default();
-    // SAFETY: plain call with a local out value.
-    let _ = unsafe { GetClientRect(window.hwnd, &mut rect) };
-    let pixels = (
-        (rect.right - rect.left).max(0) as u32,
-        (rect.bottom - rect.top).max(0) as u32,
-    );
+    let pixels = client_pixels(window.hwnd).unwrap_or_default();
     let scale = crate::window::dpi(window.hwnd) as f32 / 96.0;
-    window.pixels.set(pixels);
-    window.scale.set(scale);
+    let pixels_changed = window.pixels.replace(pixels) != pixels;
+    let scale_changed = window.scale.replace(scale) != scale;
     // Minimized: the root keeps its size.
     if pixels.0 == 0 || pixels.1 == 0 {
         return;
@@ -686,8 +767,37 @@ fn resized(surface: &Surface, window: &AppWindow) {
     if std::mem::replace(&mut window.view.state_mut().frame, frame) != frame {
         window.view.moved();
     }
-    if window.reported.replace(Some(size)) != Some(size) {
-        surface.control(|c| c.set_root_size(window.id, size, EdgeInsets::default()));
+    let size_changed = window.reported.replace(Some(size)) != Some(size);
+    if size_changed || (window.work_area.is_some() && (pixels_changed || scale_changed)) {
+        surface.control(|c| {
+            let ticket = window.work_area.as_ref().map(|tracking| {
+                let ticket = NEXT_WORK_AREA_LAYOUT
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        Some(n.wrapping_add(1).max(1))
+                    })
+                    .unwrap();
+                tracking.layout.borrow_mut().begin(ticket);
+                ticket
+            });
+            c.set_root_size(window.id, size, EdgeInsets::default());
+            if let Some(ticket) = ticket {
+                let hwnd = window.hwnd.0 as isize;
+                c.flush(move |_| {
+                    // SAFETY: post after the root-size layout batches have
+                    // been submitted. The receiver validates this layout ticket.
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(HWND(hwnd as *mut _)),
+                            crate::window::WM_NSH_WORK_AREA,
+                            WPARAM(ticket),
+                            LPARAM(0),
+                        )
+                    };
+                });
+            }
+        });
+    }
+    if size_changed {
         // The dialogs presented in it follow its size.
         crate::navigation::surface_resized(surface, size.width.0, size.height.0);
         crate::system::window_resized(surface, window.id, size.width.0, size.height.0);
@@ -766,6 +876,9 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     };
     if window.closed.replace(true) {
         return;
+    }
+    if let Some(tracking) = &window.work_area {
+        tracking.layout.borrow_mut().cancel_dpi_drag();
     }
     crate::file_drop::window_closing(surface, id);
     release_children(surface, window.hwnd, true);
@@ -878,21 +991,394 @@ pub(crate) fn state_changed(surface: &Surface, id: NodeId) {
     }
 }
 
+fn native_location(hwnd: HWND) -> Option<work_area::Location> {
+    work_area::Location::read(crate::window_state::state(hwnd)?)
+}
+
+/// A user entered the native moving or sizing loop for this window.
+pub(crate) fn move_started(surface: &Surface, id: NodeId) {
+    if let Some(window) = get(surface, id)
+        && let Some(tracking) = &window.work_area
+    {
+        let mut layout = tracking.layout.borrow_mut();
+        let start = native_location(window.hwnd).map(|location| DragStart {
+            location,
+            native_after_dpi_resize: layout
+                .begin_native_drag(location, || crate::window_state::window_rect(window.hwnd)),
+        });
+        if start.is_none() {
+            layout.cancel_dpi_drag();
+        }
+        tracking.drag_start.set(start);
+    }
+}
+
+/// Only the end of an actual native move loop can confirm a user relocation.
+pub(crate) fn move_ended(surface: &Surface, id: NodeId) {
+    let Some(window) = get(surface, id) else {
+        return;
+    };
+    let Some(tracking) = &window.work_area else {
+        state_changed(surface, id);
+        return;
+    };
+    let start = tracking.drag_start.take();
+    let mut before = start.map(|start| start.location);
+    crate::window_state::refresh_displays(surface);
+    if let Some(start) = start {
+        let landing = native_location(window.hwnd).and_then(|location| {
+            (start.native_after_dpi_resize.is_some() || start.location.display != location.display)
+                .then(|| crate::window_state::window_rect(window.hwnd))
+                .flatten()
+                .map(|native| (location, native))
+        });
+        let mut layout = tracking.layout.borrow_mut();
+        if let Some(native_before) = start.native_after_dpi_resize {
+            layout.end_native_drag(start.location, native_before, landing);
+            before = None;
+        }
+        if let Some((location, native)) = landing
+            && let Some(target) = crate::window_state::displays()
+                .into_iter()
+                .find(|display| display.id == location.display)
+            && layout.note_dpi_drag(start.location, location, native, &target)
+        {
+            before = None;
+        }
+    }
+    report_position(surface, &window, before);
+}
+
+pub(crate) fn work_areas_changed(surface: &Surface, changed: bool) {
+    let windows: Vec<_> = surface
+        .windows
+        .borrow()
+        .iter()
+        .filter(|window| window.work_area.is_some() && window.opened.get() && !window.closed.get())
+        .cloned()
+        .collect();
+    for window in windows {
+        if let Some(tracking) = &window.work_area
+            && tracking.moving.get()
+        {
+            if changed {
+                tracking.work_area_changed_during_move.set(true);
+            }
+            continue;
+        }
+        // The open sequence can have marked the window opened before its
+        // first show. Leave its placement and initial report to that sequence.
+        if native_location(window.hwnd).is_some() {
+            report_now(surface, &window);
+        }
+    }
+}
+
 fn report_now(surface: &Surface, window: &AppWindow) {
+    report_position(surface, window, None);
+}
+
+fn wait_for_layout(
+    window: &AppWindow,
+    tracking: &WorkAreaTracker,
+    state: WindowState,
+    current: work_area::Location,
+    before_move: Option<work_area::Location>,
+) -> bool {
+    // The first visible state can arrive before the startup layout (the
+    // first-show timer). There is no previously tracked placement to protect.
+    if window.state.get().is_none() {
+        return false;
+    }
+    let mut layout = tracking.layout.borrow_mut();
+    if !layout.pending()
+        && state.scale_factor == window.scale.get()
+        && client_pixels(window.hwnd) == Some(window.pixels.get())
+    {
+        return false;
+    }
+    layout.defer(current, before_move);
+    true
+}
+
+fn report_position(
+    surface: &Surface,
+    window: &AppWindow,
+    before_deliberate_move: Option<work_area::Location>,
+) {
     // SAFETY: the timer of this window, if it runs.
     let _ = unsafe { KillTimer(Some(window.hwnd), STATE_TIMER) };
+    if let Some(tracking) = &window.work_area
+        && (tracking.moving.get()
+            || window.closed.get()
+            || crate::window::shell(window.hwnd).is_some_and(|s| s.sizing.get()))
+    {
+        return;
+    }
     // Its title bar's area, before its first state.
     title_bar_changed(
         surface,
         window.id,
         crate::chrome::title_bar_area(window.hwnd),
     );
-    let Some(state) = crate::window_state::state(window.hwnd) else {
+    let Some(mut state) = crate::window_state::state(window.hwnd) else {
         return;
     };
+    if let Some(tracking) = &window.work_area {
+        let Some(current) = work_area::Location::read(state) else {
+            tracking.layout.borrow_mut().cancel_dpi_drag();
+            if tracking
+                .location
+                .borrow()
+                .can_publish_without_location(state.display)
+            {
+                report_state(surface, window, state);
+            } else {
+                report_unconfirmed_state(surface, window, state);
+            }
+            return;
+        };
+        tracking
+            .layout
+            .borrow_mut()
+            .read_dpi_position(current, || crate::window_state::window_rect(window.hwnd));
+        let before_move = before_deliberate_move.filter(|before| !before.same_position(current));
+        if wait_for_layout(window, tracking, state, current, before_move) {
+            report_unconfirmed_state(surface, window, state);
+            return;
+        }
+        // A layout ACK can be dispatched inside another native drag;
+        // keep the intent until this report reaches a safe boundary.
+        let displays = crate::window_state::displays();
+        let current_display = displays
+            .iter()
+            .find(|display| display.id == current.display);
+        let at_display_scale =
+            current_display.is_none_or(|display| current.at_display_scale(display));
+        let Some(deliberate) =
+            tracking
+                .layout
+                .borrow_mut()
+                .position_intent(current, before_move, at_display_scale)
+        else {
+            report_unconfirmed_state(surface, window, state);
+            return;
+        };
+        let decision =
+            tracking
+                .location
+                .borrow_mut()
+                .observe(current, &displays, deliberate, |target| {
+                    let display = current_display.unwrap_or(target);
+                    controls_reachable(surface, window, tracking.close_control, state, display)
+                });
+        match decision {
+            work_area::Decision::Hold => {
+                if !at_display_scale {
+                    tracking.layout.borrow_mut().defer(current, None);
+                }
+                report_unconfirmed_state(surface, window, state);
+                return;
+            }
+            work_area::Decision::Publish => {}
+            work_area::Decision::Fit(destination) => {
+                // SetWindowPos can dispatch position and DPI messages on this
+                // thread before it returns. None of them publish an interim fit.
+                tracking.moving.set(true);
+                let fitted = crate::window_state::fit_live_window(
+                    window.hwnd,
+                    destination.display,
+                    destination.bounds,
+                );
+                tracking.finish_move(window.hwnd);
+                let observed = crate::window_state::state(window.hwnd);
+                let actual = observed.and_then(work_area::Location::read);
+                if fitted == crate::window_state::LiveWindowFit::Rejected {
+                    tracking
+                        .location
+                        .borrow_mut()
+                        .fit_rejected(destination, actual.unwrap_or(current));
+                }
+                let (Some(result), Some(actual)) = (observed, actual) else {
+                    report_unconfirmed_state(surface, window, observed.unwrap_or(state));
+                    return;
+                };
+                if wait_for_layout(window, tracking, result, actual, None) {
+                    report_unconfirmed_state(surface, window, result);
+                    return;
+                }
+                let displays = crate::window_state::displays();
+                let Some(display) = displays.iter().find(|display| display.id == actual.display)
+                else {
+                    report_unconfirmed_state(surface, window, result);
+                    return;
+                };
+                if !actual.at_display_scale(display) {
+                    tracking.layout.borrow_mut().defer(actual, None);
+                }
+                if fitted != crate::window_state::LiveWindowFit::Confirmed
+                    || !tracking
+                        .location
+                        .borrow_mut()
+                        .confirm_fit(actual, display, || {
+                            controls_reachable(
+                                surface,
+                                window,
+                                tracking.close_control,
+                                result,
+                                display,
+                            )
+                        })
+                {
+                    report_unconfirmed_state(surface, window, result);
+                    return;
+                }
+                state = result;
+            }
+        }
+    }
+    report_state(surface, window, state);
+}
+
+/// Apply the system's suggested outer rectangle once. Only a recognized drag
+/// can carry its position intent across this native resize and its layout.
+fn apply_dpi_rect(
+    surface: &Surface,
+    window: Option<&AppWindow>,
+    hwnd: HWND,
+    rect: RECT,
+    scale: f32,
+) {
+    let resize = window.and_then(|window| {
+        let tracking = window.work_area.as_ref()?;
+        if window.hwnd != hwnd
+            || !window.opened.get()
+            || window.closed.get()
+            || window.state.get().is_none()
+            || tracking.moving.get()
+        {
+            return None;
+        }
+        let current = native_location(hwnd)?;
+        if !crate::window_state::displays()
+            .iter()
+            .any(|display| display.id == current.display && display.scale_factor == scale)
+        {
+            return None;
+        }
+        let native = crate::window_state::window_rect(hwnd)?;
+        let resize = tracking
+            .layout
+            .borrow()
+            .start_dpi_resize(current, native, scale)?;
+        Some((window, tracking, resize))
+    });
+    if let Some((_, tracking, _)) = resize {
+        // Suppress reentrant position reports, while WM_SIZE still lays out.
+        tracking.moving.set(true);
+    }
+    // SAFETY: a plain call on this window with the system's suggested rectangle.
+    let placed = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if let Some(window) = window {
+        resized(surface, window);
+    }
+    if let Some((window, tracking, resize)) = resize {
+        let still_live = !window.closed.get()
+            && get(surface, window.id).is_some_and(|live| std::ptr::eq(live.as_ref(), window));
+        let state = still_live
+            .then(|| crate::window_state::state(hwnd))
+            .flatten();
+        let actual = state
+            .filter(|_| placed.is_ok() && crate::window_state::window_rect(hwnd) == Some(rect))
+            .and_then(work_area::Location::read);
+        tracking
+            .layout
+            .borrow_mut()
+            .finish_dpi_resize(resize, actual, rect);
+        tracking.finish_move(hwnd);
+        if let Some(state) = state {
+            report_unconfirmed_state(surface, window, state);
+        }
+    }
+}
+
+fn report_unconfirmed_state(surface: &Surface, window: &AppWindow, observed: WindowState) {
+    if let Some(last) = window.state.get()
+        && let Some(state) = work_area::state_during_hold(last, observed)
+    {
+        report_state(surface, window, state);
+    }
+}
+
+fn report_state(surface: &Surface, window: &AppWindow, state: WindowState) {
     if window.state.replace(Some(state)) != Some(state) {
         report(surface, window.id, WindowEvent::State(Box::new(state)));
     }
+}
+
+fn control_with_id(view: &NshView, id: &str) -> Option<NshView> {
+    if view.state().props.test_id.as_deref() == Some(id) {
+        return Some(view.clone());
+    }
+    view.with_children(|children| children.iter().find_map(|child| control_with_id(child, id)))
+}
+
+fn view_bounds(view: &NshView, state: WindowState, display: &Display) -> Option<Bounds<Points>> {
+    let extent = view.state().frame.size;
+    let (x, y, width, height) =
+        view.to_root()?
+            .bounds(0.0, 0.0, extent.width.0, extent.height.0)?;
+    let scale = state.scale_factor / display.scale_factor;
+    if width <= 0.0 || height <= 0.0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let origin = state.content_bounds.origin;
+    Some(Bounds::new(
+        point(origin.x + Points(x * scale), origin.y + Points(y * scale)),
+        size(Points(width * scale), Points(height * scale)),
+    ))
+}
+
+/// Only a known inaccessible control warrants moving a window on a
+/// display that is still connected. An incomplete layout is inconclusive.
+fn controls_reachable(
+    surface: &Surface,
+    window: &AppWindow,
+    close_id: &str,
+    state: WindowState,
+    display: &Display,
+) -> Option<bool> {
+    let close = control_with_id(&window.view, close_id)?;
+    let drag = std::iter::successors(close.parent_view(), NshView::parent_view)
+        .find(|view| view.state().props.window_drag == Some(true))?;
+    let work = display.visible_bounds;
+    let button = view_bounds(&close, state, display)?;
+    let band = view_bounds(&drag, state, display)?;
+    let Some(visible) = work_area::accessible_drag_band(work, state.content_bounds, button, band)
+    else {
+        return Some(false);
+    };
+    let scale = display.scale_factor / state.scale_factor;
+    let origin = state.content_bounds.origin;
+    let _root = enter(surface, window.id)?;
+    let local_y = (visible.origin.y.0 + visible.size.height.0 / 2.0 - origin.y.0) * scale;
+    for fraction in [0.1, 0.3, 0.5, 0.7, 0.9] {
+        let x = (visible.origin.x.0 + visible.size.width.0 * fraction - origin.x.0) * scale;
+        if crate::input::drag_view(surface, x, local_y).is_some() {
+            return Some(true);
+        }
+    }
+    None
 }
 
 /// The area of window `id`'s hidden title bar is now `area`.
@@ -977,20 +1463,9 @@ pub(crate) fn handle(
             if !crate::window::is_full_screen(hwnd) {
                 // SAFETY: `lparam` is the suggested window rectangle.
                 let r = unsafe { &*(lparam.0 as *const RECT) };
-                // SAFETY: plain call on this window.
-                let _ = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        r.left,
-                        r.top,
-                        r.right - r.left,
-                        r.bottom - r.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                };
-            }
-            if let Some(window) = &window {
+                let scale = (wparam.0 & 0xffff) as f32 / 96.0;
+                apply_dpi_rect(surface, window.as_deref(), hwnd, *r, scale);
+            } else if let Some(window) = &window {
                 resized(surface, window);
             }
             Some(Some(LRESULT(0)))
@@ -1021,6 +1496,25 @@ pub(crate) fn handle(
         }
         // Its own tree: the views of its dialog root.
         WM_GETOBJECT => Some(crate::access::get_object(surface, id, hwnd, wparam, lparam)),
+        crate::window::WM_NSH_WORK_AREA => {
+            if let Some(window) = &window
+                && let Some(tracking) = &window.work_area
+            {
+                let layout_ready = tracking.layout.borrow().awaits(wparam.0);
+                if wparam.0 == 0 {
+                    report_now(surface, window);
+                } else if layout_ready {
+                    // Apply the committed frames first, even if the wake-up
+                    // for the engine's queue is still pending on the host.
+                    surface.drain();
+                    let recheck = tracking.layout.borrow_mut().committed(wparam.0);
+                    if recheck {
+                        report_now(surface, window);
+                    }
+                }
+            }
+            Some(Some(LRESULT(0)))
+        }
         // A context menu this window asked for (`Menu.popup` in it).
         crate::window::WM_NSH_MENU => {
             crate::chrome::show_popup(surface, hwnd);
@@ -1121,6 +1615,19 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn live_work_area_tracking_requires_the_exact_opted_in_window() {
+        let policy = crate::app::WorkAreaWindow {
+            window_id: "texzi-blitz",
+            close_control: "texzi.blitz.close",
+        };
+        let tracking = WorkAreaTracker::for_window(Some(policy), "texzi-blitz").unwrap();
+        assert_eq!(tracking.close_control, "texzi.blitz.close");
+        assert!(WorkAreaTracker::for_window(Some(policy), "main").is_none());
+        assert!(WorkAreaTracker::for_window(Some(policy), "portal").is_none());
+        assert!(WorkAreaTracker::for_window(None, "texzi-blitz").is_none());
+    }
 
     #[test]
     fn only_current_visible_local_glass_presentations_request_pressure() {
@@ -1241,6 +1748,7 @@ mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            work_area: None,
         }));
         // Its attributes, as `open` sets them.
         let mut resolved = crate::shell::Attrs::of_kind(WindowKind::Normal);
@@ -1299,6 +1807,7 @@ mod tests {
             closed: Cell::new(false),
             hidden: Cell::new(false),
             state: Cell::new(None),
+            work_area: None,
         }));
         (hwnd, view)
     }

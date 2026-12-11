@@ -30,34 +30,33 @@ pub(super) fn edit(
     Some((vec![edit], parsed))
 }
 
-/// Join the two parser-owned bodies without serializing either paragraph. For
-/// headings keep the surviving block's closing hashes or Setext underline.
+/// Join adjacent textblocks without serializing their inline content. The
+/// surviving heading keeps its closing hashes or Setext underline, including
+/// when a selection removes some text on either side of the block boundary.
 fn join(
     projection: &Projection,
     next: &Node,
     step: &ReplaceStep,
 ) -> Option<(Vec<SourceEdit>, Projection)> {
-    if !step.structure || step.to.checked_sub(step.from) != Some(2) {
+    if step.structure && step.to.checked_sub(step.from) != Some(2) {
         return None;
     }
     let left_pos = projection.doc.resolve(step.from).ok()?;
     let right_pos = projection.doc.resolve(step.to).ok()?;
     let index = left_pos.index(0);
-    if left_pos.depth != 1
-        || right_pos.depth != 1
-        || right_pos.index(0) != index + 1
-        || right_pos.parent_offset != 0
-    {
+    if left_pos.depth != 1 || right_pos.depth != 1 || right_pos.index(0) != index + 1 {
         return None;
     }
     let left = projection.blocks.get(index)?;
     let right = projection.blocks.get(index + 1)?;
     let kind = left.node.ty().name();
     if !matches!(kind, "paragraph" | "heading")
-        || right.node.ty().name() != kind
+        || !matches!(right.node.ty().name(), "paragraph" | "heading")
         || left.has_source_action()
         || right.has_source_action()
-        || left_pos.parent_offset != left.node.content().size()
+        || (step.structure
+            && (left_pos.parent_offset != left.node.content().size()
+                || right_pos.parent_offset != 0))
         || !left.node.same_markup(next.child(index))
     {
         return None;
@@ -71,7 +70,11 @@ fn join(
     {
         return None;
     }
-    if kind == "paragraph" {
+    let paragraphs = kind == "paragraph" && right.node.ty().name() == "paragraph";
+    if paragraphs && !step.structure {
+        return None;
+    }
+    if paragraphs {
         let separator = left.source.end..right.source.start;
         if let Some((edit, parsed)) = verify(projection, next, separator, String::new()) {
             return Some((vec![edit], parsed));
@@ -100,7 +103,7 @@ fn join(
     };
     let (left_body, _, left_mark) = body(left)?;
     let (right_body, right_mark, _) = body(right)?;
-    if kind == "paragraph" {
+    if paragraphs {
         let mark = left_mark?;
         if right_mark != Some(mark)
             || left.source.end != left_body.end
@@ -126,11 +129,29 @@ fn join(
         let parsed = Projection::parse_live(next, raw).ok()?;
         (&parsed.doc == next).then_some((edits, parsed))
     };
-    if let Some(joined) = verify(left_body.end..right_body.start) {
+    let from = if left_pos.parent_offset == left.node.content().size() {
+        left_body.end
+    } else {
+        projection.source_position(step.from)?
+    };
+    let to = if right_pos.parent_offset == 0 {
+        right_body.start
+    } else {
+        projection.source_position(step.to)?
+    };
+    if !(left_body.start..=left_body.end).contains(&from)
+        || !(right_body.start..=right_body.end).contains(&to)
+    {
+        return None;
+    }
+    if let Some(joined) = verify(from..to) {
         return Some(joined);
     }
     // The rich join merges adjacent equal marks. Their original close/open
     // pair can form a different CommonMark delimiter run after joining.
+    if from != left_body.end || to != right_body.start {
+        return None;
+    }
     let mark = left_mark?;
     if right_mark? != mark {
         return None;

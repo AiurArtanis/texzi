@@ -16,6 +16,7 @@ use std::{
 use nsh_core::{
     input::PRESS_SLOP,
     keymap::{Keystroke, Modifiers, When},
+    platform::Os,
     prelude::*,
 };
 use serde_json::Value;
@@ -74,13 +75,17 @@ const GAP_PROBES: usize = 64;
 pub(crate) struct BlockItem {
     pub(crate) id: u64,
     pub(crate) node: Node,
+    pub(crate) context: super::parts::BlockContext,
     /// The id of the box its frame is measured in.
     pub(crate) parent: u64,
 }
 
 impl PartialEq for BlockItem {
     fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.parent == other.parent && self.node.ptr_eq(&other.node)
+        self.id == other.id
+            && self.parent == other.parent
+            && self.context == other.context
+            && self.node.ptr_eq(&other.node)
     }
 }
 
@@ -272,6 +277,22 @@ struct Sink {
     held: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum ParagraphAnchor {
+    Text(usize),
+    AllSelectionFallback(usize),
+}
+
+impl ParagraphAnchor {
+    fn from_selection(selection: &Selection) -> Option<Self> {
+        let anchor = selection.as_text()?.anchor();
+        anchor
+            .parent()
+            .is_textblock()
+            .then_some(Self::Text(anchor.pos))
+    }
+}
+
 /// The view's controller. Cloned into the closures that need it.
 #[derive(Clone)]
 pub(crate) struct Rv {
@@ -291,6 +312,8 @@ pub(crate) struct Rv {
     pub(crate) doc_rev: Signal<u64>,
     /// The selection changed.
     pub(crate) sel_rev: Signal<u64>,
+    /// View-local model position for the active paragraph during Select All.
+    paragraph_anchor: Rc<Cell<Option<ParagraphAnchor>>>,
     /// The decorations changed.
     pub(crate) deco_rev: Signal<u64>,
     /// A block's frame or a text's lines changed.
@@ -340,6 +363,8 @@ pub(crate) struct Rv {
     pub(crate) viewport: Signal<Size<Points>>,
     /// The content box's height, how far the scroll view scrolls.
     pub(crate) content_height: Signal<Points>,
+    /// Root layout's most recently measured extra scroll extent.
+    pub(super) laid_out_scroll_tail: Rc<Cell<Points>>,
     /// Intrinsic flow extent, without the content box's minimum viewport height.
     pub(crate) document_size: Signal<Size<Points>>,
     /// A drag scrolling on its own past the viewport's edge.
@@ -393,6 +418,9 @@ impl Rv {
             external_points: signal(Rc::from([])),
             doc_rev: signal(0),
             sel_rev: signal(0),
+            paragraph_anchor: Rc::new(Cell::new(ParagraphAnchor::from_selection(
+                state.selection(),
+            ))),
             deco_rev: signal(0),
             layout_rev: signal(0),
             block_heights: Rc::default(),
@@ -426,6 +454,7 @@ impl Rv {
             scrolled: Rc::default(),
             viewport: signal(Size::default()),
             content_height: signal(px(0.0)),
+            laid_out_scroll_tail: Rc::new(Cell::new(px(0.0))),
             document_size: signal(Size::default()),
             autoscroll: Rc::default(),
             scroll_pending: signal(false),
@@ -453,7 +482,11 @@ impl Rv {
     /// Subscribes to the session and binds the keys while focused.
     fn connect(&self) {
         let viewport = self.viewport;
-        let width = computed(move || viewport.get().width);
+        let padding = self.props.content_padding;
+        let width = computed(move || {
+            let padding = padding.get().unwrap_or_default();
+            viewport.get().width - padding.left - padding.right
+        });
         let rv = self.clone();
         effect(move || {
             width.get();
@@ -647,6 +680,17 @@ impl Rv {
     pub(crate) fn take_state(&self, state: EditorState) {
         let old = std::mem::replace(&mut *self.st.borrow_mut(), state.clone());
         let doc_changed = !old.doc().ptr_eq(state.doc());
+        if let Some(anchor) = ParagraphAnchor::from_selection(state.selection()) {
+            self.paragraph_anchor.set(Some(anchor));
+        } else if doc_changed
+            || (!state.selection().is_all()
+                && matches!(
+                    self.paragraph_anchor.get(),
+                    Some(ParagraphAnchor::AllSelectionFallback(_))
+                ))
+        {
+            self.paragraph_anchor.set(None);
+        }
         if doc_changed {
             self.cancel_completed_click();
             self.clear_link_hover();
@@ -695,6 +739,31 @@ impl Rv {
                 )));
         }
         self.restart_blink();
+    }
+
+    /// Gives a document-level selection a textblock to measure, without
+    /// changing the selection or caching any layout coordinates.
+    pub(super) fn all_selection_paragraph_anchor(
+        &self,
+        doc: &Node,
+        top: Points,
+        viewport: Size<Points>,
+    ) -> Option<usize> {
+        if !self.st.borrow().doc().ptr_eq(doc) {
+            return None;
+        }
+        if let Some(ParagraphAnchor::Text(pos) | ParagraphAnchor::AllSelectionFallback(pos)) =
+            self.paragraph_anchor.get()
+        {
+            return Some(pos);
+        }
+        let pos = self.geo.borrow().closest_visible_textblock(top, viewport)?;
+        if !doc.resolve(pos).ok()?.parent().is_textblock() {
+            return None;
+        }
+        self.paragraph_anchor
+            .set(Some(ParagraphAnchor::AllSelectionFallback(pos)));
+        Some(pos)
     }
 
     // The tree of blocks.
@@ -1135,8 +1204,20 @@ impl Rv {
             return;
         }
         let (from, to) = (state.selection().from(), state.selection().to());
-        if self.some_hook(&state, |p, d| {
-            p.handle_text_input(&state, from, to, text, d)
+        let composition = if composed {
+            self.sink.borrow().composition
+        } else {
+            None
+        };
+        if self.some_hook(&state, |plugin, dispatch| {
+            plugin.handle_text_input(&state, from, to, text, &mut |mut tr| {
+                if let Some(id) = composition
+                    && tr.doc_changed()
+                {
+                    tr.set_meta("composition", Value::from(id));
+                }
+                dispatch(tr);
+            })
         }) {
             return;
         }
@@ -1144,7 +1225,7 @@ impl Rv {
         tr.insert_text(text, None, None);
         tr.set_origin(TransactionOrigin::Input);
         tr.scroll_into_view();
-        if composed && let Some(id) = self.sink.borrow().composition {
+        if let Some(id) = composition {
             tr.set_meta("composition", Value::from(id));
         }
         self.dispatch(tr);
@@ -1357,7 +1438,13 @@ impl Rv {
                 sink.composition = Some(id);
             }
             sink.composing = composing;
-            (if composing { None } else { sink.held.take() }, changed)
+            let held = if composing { None } else { sink.held.take() };
+            if changed && !composing && held.is_none() && os() == Os::Windows {
+                // RichEdit sends committed text before the end. A bare end
+                // cancelled the composition, so the next input is ordinary.
+                sink.composition = None;
+            }
+            (held, changed)
         };
         self.session.set_composing(composing);
         if let Some(held) = held {
@@ -1888,7 +1975,7 @@ impl Rv {
         let x = self.goal_x.get().unwrap_or(caret.origin.x);
         self.goal_x.set(Some(x));
         let distance = match m.unit {
-            Unit::Page => self.viewport.get_untracked().height.max(caret.size.height),
+            Unit::Page => untracked(|| self.visible_viewport().1.height).max(caret.size.height),
             _ => caret.size.height * 0.5 + px(1.0),
         };
         // A gap between blocks (margins, a divider) can be taller than a
@@ -3116,8 +3203,12 @@ impl Rv {
         };
         let scroll_y = self.scroll_y.get_untracked();
         let y = page.y + drag.shift.y + (scroll_y - drag.scroll) - scroll_y;
-        let viewport = self.viewport.get_untracked();
-        let dy = autoscroll::edge_speed(y, viewport.height, autoscroll::AUTOSCROLL_INNER_ZONE);
+        let (inset, viewport) = untracked(|| self.visible_viewport());
+        let dy = autoscroll::edge_speed(
+            y - inset,
+            viewport.height,
+            autoscroll::AUTOSCROLL_INNER_ZONE,
+        );
         let mut auto = self.autoscroll.borrow_mut();
         auto.page = page;
         if dy.0 == 0.0 {
@@ -3422,6 +3513,18 @@ impl Rv {
         handle.scroll_to(Point::new((*offset + delta).max(px(0.)), px(0.)), false);
     }
 
+    pub(crate) fn visible_viewport(&self) -> (Points, Size<Points>) {
+        let mut size = self.viewport.get();
+        let inset = self
+            .props
+            .viewport_top_inset
+            .get()
+            .max(px(0.0))
+            .min(size.height);
+        size.height -= inset;
+        (inset, size)
+    }
+
     fn viewport_caret_rect(&self) -> Option<Bounds<Points>> {
         let gap = {
             let state = self.st.borrow();
@@ -3437,13 +3540,13 @@ impl Rv {
 
     pub(crate) fn viewport_caret_top(&self) -> Option<f32> {
         let caret = self.viewport_caret_rect()?;
-        let height = self.viewport.get_untracked().height.0;
-        let offset = (caret.origin.y - self.scroll_y.get_untracked()).0;
-        (offset >= 0.0 && offset + caret.size.height.0 <= height).then_some(offset)
+        let (inset, size) = untracked(|| self.visible_viewport());
+        let offset = caret.origin.y - self.scroll_y.get_untracked() - inset;
+        (offset >= px(0.0) && offset + caret.size.height <= size.height).then_some(offset.0)
     }
 
     pub(crate) fn reveal_primary_caret(&self, viewport_top: Option<f32>) {
-        let midpoint = self.viewport.get_untracked().height.0 / 2.0;
+        let midpoint = untracked(|| self.visible_viewport().1.height).0 / 2.0;
         self.selection_viewport_top
             .set(Some(viewport_top.unwrap_or(midpoint)));
         self.scroll_pending.set(true);
@@ -3467,7 +3570,8 @@ impl Rv {
     /// whole, as ProseMirror scrolls its DOM node, else the caret.
     fn scroll_into_view(&self) {
         let state = self.session.state();
-        let height = self.viewport.get_untracked().height;
+        let (inset, size) = untracked(|| self.visible_viewport());
+        let height = size.height;
         if height <= px(0.0) {
             return;
         }
@@ -3496,14 +3600,14 @@ impl Rv {
         super::code_scroll::reveal_selection(self, &state, caret);
         if let Some(offset) = self.selection_viewport_top.take() {
             let room = (height - caret.size.height).0.max(0.0);
-            self.set_viewport_scroll(caret.origin.y.0 - offset.clamp(0.0, room));
+            self.set_viewport_scroll((caret.origin.y - inset).0 - offset.clamp(0.0, room));
             return;
         }
-        let top = self.scroll_y.get_untracked();
+        let top = self.scroll_y.get_untracked() + inset;
         let y = if caret.origin.y < top {
-            caret.origin.y
+            caret.origin.y - inset
         } else if caret.origin.y + caret.size.height > top + height {
-            caret.origin.y + caret.size.height - height
+            caret.origin.y + caret.size.height - height - inset
         } else {
             return;
         };
@@ -3556,8 +3660,30 @@ fn walk(
             .collect()
     };
     let mut items = Vec::with_capacity(children.len());
+    let in_list_item = matches!(node.ty().name(), "listItem" | "taskItem");
+    let mut previous_was_h1 = false;
+    let mut previous_was_paragraph = false;
     for (index, (child, pos)) in children.iter().enumerate() {
         let (child, pos) = (child, *pos);
+        let kind = child.ty().name();
+        let paragraph = kind == "paragraph";
+        let image_paragraph = super::parts::RichEditorClasses::is_standalone_image_paragraph(child);
+        let heading_level = (kind == "heading")
+            .then(|| child.attrs().get("level").and_then(Value::as_u64))
+            .flatten();
+        let last = index + 1 == children.len();
+        let context = super::parts::BlockContext {
+            image_paragraph,
+            nested_list: in_list_item && matches!(kind, "bulletList" | "orderedList" | "taskList"),
+            list_paragraph: in_list_item && paragraph,
+            subsequent_list_paragraph: in_list_item && paragraph && previous_was_paragraph,
+            last_list_item: last && matches!(kind, "listItem" | "taskItem"),
+            heading_two_after_one: heading_level == Some(2) && previous_was_h1,
+            first_document_block: id == DOC && index == 0,
+            last_document_paragraph: id == DOC && last && paragraph && !image_paragraph,
+        };
+        previous_was_h1 = heading_level == Some(1);
+        previous_was_paragraph = paragraph;
         // The same node first (at the same index in O(1), else indexed by
         // pointer), then the node at its index with its type.
         let same_ptr = if old
@@ -3600,7 +3726,9 @@ fn walk(
                 tree.next
             }
         };
-        if parent == DOC && matched.is_some() && same_ptr.is_none() {
+        if parent == DOC
+            && matched.is_some_and(|index| same_ptr.is_none() || old[index].context != context)
+        {
             tree.changed_roots.push(child_id);
         }
         alive.insert(child_id);
@@ -3609,6 +3737,7 @@ fn walk(
         items.push(BlockItem {
             id: child_id,
             node: child.clone(),
+            context,
             parent,
         });
         let view = views.get(child.ty().name());

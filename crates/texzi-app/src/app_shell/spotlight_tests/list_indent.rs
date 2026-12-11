@@ -1,0 +1,290 @@
+use super::{
+    EventKind, EventPayload, Harness, MenuItem, PayloadValue, ROOT_ID, rich_origin::checked,
+};
+use crate::{app_shell::Document, editor_owner::NativeView, rich_projection::Projection};
+use nsh_base::{editor::ExternalDocument, rich_editor::view::RichEditorApi};
+use std::{fs, path::PathBuf, rc::Rc, time::SystemTime};
+
+const INDENT: &str = "texzi.edit.indent";
+const OUTDENT: &str = "texzi.edit.outdent";
+const LEFT: &str = "Unchanged other group.\n";
+
+struct File(PathBuf);
+
+impl File {
+    fn new(contents: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("texzi-indent-{}-{nonce}.md", std::process::id()));
+        fs::write(&path, contents).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn caret(doc: &Rc<Document>, needle: &str) {
+    let source = doc.source.snapshot().unwrap().rope.to_string();
+    let state = doc.gate.session().state();
+    let projection = Projection::parse(state.schema(), source.clone()).unwrap();
+    let position = projection
+        .rich_position(source.find(needle).unwrap() + 1)
+        .unwrap() as u32;
+    doc.rich_reference
+        .api::<RichEditorApi>()
+        .unwrap()
+        .set_selection(position, position);
+}
+
+fn open_command(harness: &mut Harness, id: &str) {
+    harness.run("texzi.commandPalette.open");
+    harness.focus_query();
+    harness.query(id);
+}
+
+fn pair(harness: &mut Harness, path: PathBuf) {
+    checked(harness, move |shell| {
+        let left = shell.add_with_mode(
+            NativeView::fixture(LEFT),
+            Some("rich-indent-other.md".into()),
+            Some(true),
+        );
+        let right = shell.add_with_mode(
+            NativeView::open_file(&path).unwrap(),
+            Some(path),
+            Some(true),
+        );
+        shell.activate_primary(left.id);
+        let right_view = shell.secondary_document_view(&right).unwrap();
+        right_view.gate.to_rich();
+        shell.split.set(Some(right_view));
+        shell
+            .shelf_pair
+            .set(Some(crate::app_shell::split_tabs::ShelfPair::new(
+                left.id, right.id, false,
+            )));
+        shell.second_active.set(true);
+    });
+}
+
+#[test]
+fn rich_list_indent_spotlight_commands_save_only_the_active_group_and_undo_once() {
+    for (id, caption, original, changed) in [
+        (
+            INDENT,
+            "增加缩进",
+            "\u{feff}09) first\r\n10) second甲\n\n<custom>KEEP</custom>\r\n",
+            "\u{feff}09) first\r\n    1) second甲\n\n<custom>KEEP</custom>\r\n",
+        ),
+        (
+            OUTDENT,
+            "减少缩进",
+            "\u{feff}* first\n  * second甲\r\n\n<custom>KEEP</custom>\n",
+            "\u{feff}* first\n* second甲\r\n\n<custom>KEEP</custom>\n",
+        ),
+    ] {
+        let file = File::new(original);
+        let mut harness = Harness::new();
+        assert!(harness.press("escape").consumed());
+        pair(&mut harness, file.0.clone());
+        checked(&mut harness, |shell| {
+            caret(&shell.current().unwrap(), "second")
+        });
+
+        open_command(&mut harness, id);
+        let _ = harness.option_row(caption, false);
+        assert!(harness.press("enter").consumed());
+        assert!(harness.state().panel.is_empty());
+
+        let path = file.0.clone();
+        let runtime = harness._runtime.handle().clone();
+        checked(&mut harness, move |shell| {
+            let target = shell.current().unwrap();
+            let left = shell.primary().unwrap();
+            assert!(shell.second_active.get() && target.displayed_rich());
+            assert!(shell.notice.get().is_empty(), "{}", shell.notice.get());
+            assert_eq!(left.source.snapshot().unwrap().rope.to_string(), LEFT);
+            assert_eq!(left.gate.selection_view().can_history(), (false, false));
+            assert_eq!(target.gate.selection_view().can_history(), (true, false));
+
+            runtime
+                .block_on(target.source.save_file(path.clone(), true, false))
+                .unwrap();
+            let edited = fs::read(&path).unwrap();
+            assert_eq!(String::from_utf8_lossy(&edited), changed);
+            let reopened = NativeView::open_file(&path).unwrap();
+            assert_eq!(
+                reopened.snapshot().unwrap().rope.to_string(),
+                changed.trim_start_matches('\u{feff}').replace("\r\n", "\n")
+            );
+
+            shell.run("texzi.edit.undo");
+            runtime
+                .block_on(target.source.save_file(path.clone(), true, false))
+                .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), original.as_bytes());
+            assert_eq!(target.gate.selection_view().can_history(), (false, true));
+            eprintln!("rich list {id} active right, saved exact bytes, one Undo restored");
+        });
+    }
+}
+
+#[test]
+fn rich_list_indent_spotlight_blocks_non_list_readonly_ime_and_stale_carets() {
+    const BODY: &str = "Paragraph.\n\n| Head |\n| --- |\n| Cell |\n\n* first\n* second\n* third\n";
+    let file = File::new(BODY);
+    let mut harness = Harness::new();
+    assert!(harness.press("escape").consumed());
+    pair(&mut harness, file.0.clone());
+    for needle in ["Paragraph", "Cell"] {
+        checked(&mut harness, move |shell| {
+            caret(&shell.current().unwrap(), needle)
+        });
+        open_command(&mut harness, INDENT);
+        harness.option_row("增加缩进 · 请先把光标或选区放在同一列表内", false);
+        harness.press("enter");
+        assert_eq!(harness.state().panel, "spotlight");
+        assert!(harness.press("escape").consumed());
+    }
+
+    checked(&mut harness, |shell| {
+        let doc = shell.current().unwrap();
+        caret(&doc, "second");
+        doc.gate.session().set_editable(false);
+    });
+    open_command(&mut harness, INDENT);
+    harness.option_row("增加缩进 · 当前文档为只读，不能调整列表缩进", false);
+    assert!(harness.press("escape").consumed());
+    checked(&mut harness, |shell| {
+        shell.current().unwrap().gate.session().set_editable(true)
+    });
+
+    open_command(&mut harness, INDENT);
+    harness.option_row("增加缩进", false);
+    checked(&mut harness, |shell| {
+        shell.current().unwrap().source.set_composing(true)
+    });
+    harness.option_row(
+        "增加缩进 · 请先完成或取消中文组合，再执行 Markdown 命令",
+        false,
+    );
+    checked(&mut harness, |shell| {
+        shell.current().unwrap().source.set_composing(false)
+    });
+    assert!(harness.press("escape").consumed());
+
+    open_command(&mut harness, INDENT);
+    harness.option_row("增加缩进", false);
+    checked(&mut harness, |shell| {
+        caret(&shell.current().unwrap(), "third")
+    });
+    assert!(harness.press("enter").consumed());
+    checked(&mut harness, |shell| {
+        let doc = shell.current().unwrap();
+        assert!(shell.second_active.get() && doc.displayed_rich());
+        assert_eq!(
+            shell.notice.get(),
+            "列表所在的编辑视图已变化，请重新打开命令面板。"
+        );
+        assert_eq!(doc.source.snapshot().unwrap().rope.to_string(), BODY);
+        assert_eq!(doc.gate.selection_view().can_history(), (false, false));
+    });
+    assert_eq!(fs::read(&file.0).unwrap(), BODY.as_bytes());
+}
+
+#[test]
+fn rich_list_indent_format_menu_and_source_spotlight_use_their_own_paths() {
+    const RAW: &str = "* first\n* second\n";
+    let file = File::new(RAW);
+    let mut harness = Harness::new();
+    assert!(harness.press("escape").consumed());
+    pair(&mut harness, file.0.clone());
+    checked(&mut harness, |shell| {
+        caret(&shell.current().unwrap(), "second")
+    });
+    let button = harness
+        .format_buttons
+        .iter()
+        .copied()
+        .filter_map(|id| harness.core.measure(id).map(|frame| (id, frame.page.x.0)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .expect("mounted right format button")
+        .0;
+    assert!(
+        harness
+            .core
+            .component_event(button, EventKind::Press, &EventPayload::None)
+    );
+    harness.settle();
+    let action = harness
+        .popup_items
+        .iter()
+        .find_map(|item| match item {
+            MenuItem::Action(action) if action.label == "缩进" && action.enabled => {
+                Some(action.id)
+            }
+            _ => None,
+        })
+        .expect("enabled list indent in the actual popup");
+    assert!(harness.core.component_event(
+        ROOT_ID,
+        EventKind::Menu,
+        &EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(action)))])
+    ));
+    harness.core.component_event(
+        ROOT_ID,
+        EventKind::Menu,
+        &EventPayload::Map(vec![
+            ("id", PayloadValue::Number(0.0)),
+            ("closed", PayloadValue::Bool(true)),
+        ]),
+    );
+    harness.settle();
+    checked(&mut harness, |shell| {
+        let doc = shell.current().unwrap();
+        assert!(shell.second_active.get() && doc.displayed_rich());
+        assert_eq!(
+            doc.source.snapshot().unwrap().rope.to_string(),
+            "* first\n  * second\n"
+        );
+        assert_eq!(doc.gate.selection_view().can_history(), (true, false));
+    });
+
+    let mut source = Harness::new();
+    assert!(source.press("escape").consumed());
+    checked(&mut source, |shell| {
+        shell.add_with_mode(
+            NativeView::fixture("alpha\nbeta\n"),
+            Some("indent-source.md".into()),
+            Some(false),
+        );
+    });
+    open_command(&mut source, INDENT);
+    source.option_row("增加缩进", false);
+    assert!(source.press("enter").consumed());
+    checked(&mut source, |shell| {
+        let doc = shell.current().unwrap();
+        assert!(!doc.displayed_rich());
+        let body = doc.source.snapshot().unwrap().rope.to_string();
+        assert_ne!(body, "alpha\nbeta\n");
+        assert_eq!(body.trim_start(), "alpha\nbeta\n");
+    });
+    open_command(&mut source, OUTDENT);
+    source.option_row("减少缩进", false);
+    assert!(source.press("enter").consumed());
+    checked(&mut source, |shell| {
+        let doc = shell.current().unwrap();
+        assert!(!doc.displayed_rich());
+        assert_eq!(
+            doc.source.snapshot().unwrap().rope.to_string(),
+            "alpha\nbeta\n"
+        );
+    });
+}

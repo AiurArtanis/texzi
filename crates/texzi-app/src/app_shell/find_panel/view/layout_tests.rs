@@ -6,6 +6,10 @@ use nsh_core::{
 };
 use std::collections::HashMap;
 
+mod input_colors;
+mod live_material;
+mod toolbar_inset;
+
 const COUNT: &str = "1 / 2";
 const FIRST_ROW: [&str; 11] = [
     "显示或收起替换",
@@ -61,13 +65,11 @@ fn SplitFindFixture() -> impl IntoElement {
                                 .label("编辑模式"),
                         ),
                 )
-                .child(
-                    view()
-                        .relative()
-                        .min_h(px(0.0))
-                        .flex_1()
-                        .child(overlay(shell, doc)),
-                ),
+                .child(view().relative().min_h(px(0.0)).flex_1().child(overlay(
+                    shell,
+                    doc,
+                    computed(|| px(0.0)),
+                ))),
         )
 }
 

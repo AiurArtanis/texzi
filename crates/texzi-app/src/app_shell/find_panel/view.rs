@@ -1,5 +1,6 @@
 use super::*;
 use crate::origami::{center_action, input_focus};
+use crate::origami_icons::{duotone_glyph, glyph, state_glyph};
 use nsh_base::{
     editor::{EditorDecoration, EditorPosition, EditorRange},
     rich_editor::state::Decoration,
@@ -10,7 +11,19 @@ use texzi_search::Rope;
 #[cfg(test)]
 mod layout_tests;
 
-pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+fn input_foreground() -> Hsla {
+    if tokens().number("workbench-high-contrast") == Some(1.0) {
+        current_color("ink-1")
+    } else {
+        foreground()
+    }
+}
+
+pub(in crate::app_shell) fn overlay(
+    s: Rc<Shell>,
+    doc: Rc<Document>,
+    toolbar_inset: Memo<Points>,
+) -> impl IntoElement {
     let observer = s.clone();
     let rich_doc = doc.clone();
     effect(move || {
@@ -96,7 +109,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
             let compact = signal(false);
             let query_focused = signal(false);
             let nav_width = move || px(if compact.get() { 22.0 } else { 27.0 });
-            let glyph = move || {
+            let mode_glyph = move || {
                 if mode.get() == "replace" {
                     "⌄"
                 } else {
@@ -126,7 +139,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                         .flex_shrink_0()
                         .rounded(px(7.0))
                         .app_class(CONTROL_STATES)
-                        .child(text(glyph))
+                        .child(text(mode_glyph))
                         .on_press(move |_: &()| {
                             if expand.panel.get() == "replace" {
                                 expand.panel.set("find".into());
@@ -183,7 +196,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                 .min_w(px(0.0))
                                 .h(px(27.0))
                                 .px(px(2.0))
-                                .text_color(foreground)
+                                .text_color(input_foreground)
                                 .text_size(px(font_size("label")))
                                 .value(move || query.get())
                                 .on_focus(move |_: &()| query_focused.set(true))
@@ -211,10 +224,15 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                 .app_class("font-semibold")
                                 .text_color(|| color("success-fg")),
                         )
-                        .child(toggle(&s, Toggle::Case, "Aa", "区分大小写"))
-                        .child(toggle(&s, Toggle::Word, "ab", "整词匹配"))
-                        .child(toggle(&s, Toggle::Regex, ".*", "正则表达式"))
-                        .child(toggle(&s, Toggle::Selection, "选区", "仅在选区内查找")),
+                        .child(toggle(&s, Toggle::Case, "match-case", "区分大小写"))
+                        .child(toggle(&s, Toggle::Word, "whole-word", "整词匹配"))
+                        .child(toggle(&s, Toggle::Regex, "regex", "正则表达式"))
+                        .child(toggle(
+                            &s,
+                            Toggle::Selection,
+                            "selection-filter",
+                            "仅在选区内查找",
+                        )),
                 );
             let button_group = || {
                 view()
@@ -233,13 +251,13 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 .child(
                     action("上一个")
                         .w(nav_width)
-                        .child(text("↑"))
+                        .child(glyph("arrow-up", 13.0))
                         .on_press(move |_: &()| navigate(&prev, true)),
                 )
                 .child(
                     action("下一个")
                         .w(nav_width)
-                        .child(text("↓"))
+                        .child(glyph("arrow-down", 13.0))
                         .on_press(move |_: &()| navigate(&next, false)),
                 )
                 .child(
@@ -302,7 +320,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                                     .rounded(px(7.0))
                                     .focus(input_focus)
                                     .placeholder_color(secondary_foreground)
-                                    .text_color(foreground)
+                                    .text_color(input_foreground)
                                     .text_size(px(font_size("label")))
                                     .value(move || value.get())
                                     .on_composition_change(move |e: &Composition| {
@@ -380,7 +398,7 @@ pub(in crate::app_shell) fn overlay(s: Rc<Shell>, doc: Rc<Document>) -> impl Int
                 ));
             view()
                 .absolute()
-                .top(px(10.0))
+                .top(move || toolbar_inset.get() + px(10.0))
                 .left(px(metric("findInset")))
                 .right(px(metric("findInset")))
                 .items_end()
@@ -501,7 +519,7 @@ fn action(label: &'static str) -> nsh_base::ButtonElement {
 fn toggle(
     s: &Rc<Shell>,
     which: Toggle,
-    label: &'static str,
+    icon: &'static str,
     name: &'static str,
 ) -> impl IntoElement {
     let run = s.clone();
@@ -553,7 +571,11 @@ fn toggle(
                 },
             )
         })
-        .child(text(label).text_size(px(10.5)))
+        .child(if which == Toggle::Selection {
+            duotone_glyph(icon, 14.0).into_element()
+        } else {
+            state_glyph(icon, 14.0, move || flag.get()).into_element()
+        })
         .on_press(move |_: &()| change(&run, which))
 }
 

@@ -121,6 +121,149 @@ fn source_roundtrip(source: &NativeView, gate: &ModeGate, original: &Identity, e
     );
 }
 
+fn marked_item_split_roundtrip(
+    raw: &str,
+    at: usize,
+    expected: &str,
+    mark: &str,
+    halves: [&str; 2],
+) {
+    runtime(|| {
+        let (source, gate) = fixture(raw);
+        let original = identity(&source);
+        assert_eq!(original.bytes, raw.as_bytes());
+        assert_eq!(history(&source), (0, 0));
+
+        let initial = gate.session().state();
+        let list = initial.doc().child(0);
+        assert_eq!(list.ty().name(), "bulletList");
+        assert_eq!(list.child_count(), 1);
+        let text = list.child(0).child(0).child(0);
+        assert_eq!(text.text_content(), halves.concat());
+        assert_eq!(text.marks().len(), 1);
+        assert_eq!(text.marks()[0].ty.name(), mark);
+
+        select_byte(&source, &gate, at);
+        key(&gate, "Enter", false);
+        assert_eq!(identity(&source).bytes, expected.as_bytes());
+
+        let edited = gate.session().state();
+        let list = edited.doc().child(0);
+        assert_eq!(list.ty().name(), "bulletList");
+        assert_eq!(list.child_count(), 2);
+        for (i, half) in halves.into_iter().enumerate() {
+            let item = list.child(i);
+            assert_eq!(item.child_count(), 1);
+            let paragraph = item.child(0);
+            assert_eq!(paragraph.child_count(), 1);
+            let text = paragraph.child(0);
+            assert_eq!(text.text_content(), half);
+            assert_eq!(text.marks().len(), 1);
+            assert_eq!(text.marks()[0].ty.name(), mark);
+        }
+        assert_eq!(edited.doc().child(1), initial.doc().child(1));
+        source_roundtrip(&source, &gate, &original, expected);
+    });
+}
+
+fn ordered_item_join_roundtrip(
+    raw: &str,
+    at: usize,
+    expected: &str,
+    runs: &[(&str, Option<&str>)],
+) {
+    runtime(|| {
+        let (source, gate) = fixture(raw);
+        let original = identity(&source);
+        assert_eq!(original.bytes, raw.as_bytes());
+        assert_eq!(history(&source), (0, 0));
+        let initial = gate.session().state();
+        let original_list = initial.doc().child(0);
+        assert_eq!(original_list.ty().name(), "orderedList");
+        select_byte(&source, &gate, at);
+        let caret = gate.session().state().selection().from();
+
+        key(&gate, "Delete", false);
+        let edited = gate.session().state();
+        let list = edited.doc().child(0);
+        assert_eq!(edited.selection().from(), caret);
+        assert!(edited.selection().empty());
+        assert_eq!(list.child_count(), original_list.child_count() - 1);
+        assert_eq!(list.attrs(), original_list.attrs());
+        let paragraph = list.child(0).child(0);
+        assert_eq!(paragraph.child_count(), runs.len());
+        for (text, &(value, mark)) in paragraph.content().children().iter().zip(runs) {
+            assert_eq!(text.text(), Some(value));
+            assert_eq!(text.marks().len(), usize::from(mark.is_some()));
+            assert_eq!(text.marks().first().map(|mark| mark.ty.name()), mark);
+        }
+        for i in 1..list.child_count() {
+            assert_eq!(list.child(i), original_list.child(i + 1));
+        }
+        for i in 1..edited.doc().child_count() {
+            assert_eq!(edited.doc().child(i), initial.doc().child(i));
+        }
+        source_roundtrip(&source, &gate, &original, expected);
+        assert_eq!(
+            gate.session().state().doc().to_json(),
+            edited.doc().to_json()
+        );
+    });
+}
+
+#[test]
+fn list_structural_delete_joins_ordered_items_with_adjacent_code_spans() {
+    ordered_item_join_roundtrip("7) `a`\n8) `b`", 5, "7) `ab`", &[("ab", Some("code"))]);
+}
+
+#[test]
+fn list_structural_delete_keeps_authored_long_code_fences_and_neighbor_bytes() {
+    ordered_item_join_roundtrip(
+        "7) ``a`x``\n8) ``b`y``\n9) __untouched__\n\nTail &amp;",
+        8,
+        "7) ``a`xb`y``\n9) __untouched__\n\nTail &amp;",
+        &[("a`xb`y", Some("code"))],
+    );
+}
+
+#[test]
+fn list_structural_delete_keeps_plain_ordered_join_and_other_marks() {
+    ordered_item_join_roundtrip(
+        "7) aa\n8) bb\n9) __untouched__\n\nTail &amp;",
+        5,
+        "7) aabb\n9) __untouched__\n\nTail &amp;",
+        &[("aabb", None)],
+    );
+    ordered_item_join_roundtrip(
+        "7) `a`\n8) **b**",
+        5,
+        "7) `a`**b**",
+        &[("a", Some("code")), ("b", Some("bold"))],
+    );
+}
+
+#[test]
+fn list_structural_enter_inside_bold_preserves_underline_markers_and_tail_bytes() {
+    marked_item_split_roundtrip(
+        "- __bold__\n\nTail &amp;\n",
+        6,
+        "- __bo__\n- __ld__\n\nTail &amp;\n",
+        "bold",
+        ["bo", "ld"],
+    );
+}
+
+#[test]
+fn list_structural_enter_inside_italic_preserves_asterisk_and_marker_padding() {
+    marked_item_split_roundtrip(
+        "*   _pina_\n\nTail &amp;\n",
+        7,
+        "*   _pi_\n*   _na_\n\nTail &amp;\n",
+        "italic",
+        ["pi", "na"],
+    );
+}
+
 fn continuation_split_roundtrip(original: &str, expected: &str, neighbor_paragraphs: usize) {
     runtime(|| {
         use std::{
