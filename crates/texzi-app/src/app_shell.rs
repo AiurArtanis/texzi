@@ -2451,7 +2451,12 @@ impl Shell {
                     }
                     (_, Some(target)) => {
                         doc.source
-                            .save_confirmed_overwrite(path.clone(), target.clone(), use_utf8)
+                            .save_confirmed_overwrite(
+                                path.clone(),
+                                target.clone(),
+                                original.clone(),
+                                use_utf8,
+                            )
                             .await
                     }
                     (None, None) => doc.source.save_file(path.clone(), replace, use_utf8).await,

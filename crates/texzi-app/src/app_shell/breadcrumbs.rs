@@ -615,6 +615,8 @@ mod tests {
                                 }
                                 if let Some(label) = props.accessibility.label {
                                     self.labels.insert(id, label.to_string());
+                                } else {
+                                    self.labels.remove(&id);
                                 }
                             }
                             MountItem::AccessibilityLabel { id, label } => {
@@ -668,6 +670,13 @@ mod tests {
             self.labels
                 .iter()
                 .find_map(|(id, name)| (label == name).then_some(*id))
+        }
+
+        fn sees_laid_out(&self, core: &Core<ApproxTextEngine>, label: &str) -> bool {
+            // A detached branch can keep props until Core releases its elements.
+            self.labels
+                .iter()
+                .any(|(&id, name)| name == label && core.measure(id).is_some())
         }
 
         fn press(&self, core: &mut Core<ApproxTextEngine>, label: &str) {
@@ -832,7 +841,7 @@ mod tests {
         core.mount_root(&Root::new::<BookshelfDraft>(|| ()));
         let mut mounted = MountedSlot::default();
         mounted.settle(&mut core);
-        assert!(mounted.sees("草稿"));
+        assert!(mounted.sees_laid_out(&core, "草稿"));
         assert!(mounted.sees("未命名-1"));
         let shell = DRAFT_SHELL.with(|fixture| fixture.borrow_mut().take().unwrap());
         let saved_path = PathBuf::from(r"D:\Archive\Saved draft.md");
@@ -895,16 +904,21 @@ mod tests {
         });
         assert!(reopened.is_some_and(|doc| Rc::ptr_eq(&doc, &second)));
         assert!(mounted.sees("未命名-2"));
+        assert!(mounted.sees_laid_out(&core, "草稿"));
 
-        inspect(&mut core, {
+        let bound = inspect(&mut core, {
             let path = saved_path.clone();
-            move || shell.owner.run(|| shell.bind_saved_path(&second, &path))
+            move || {
+                shell.owner.run(|| shell.bind_saved_path(&second, &path));
+                second.path.get_untracked()
+            }
         });
+        assert_eq!(bound.as_deref(), Some(saved_path.as_path()));
         mounted.settle(&mut core);
-        assert!(!mounted.sees("草稿"));
-        assert!(mounted.sees("外部"));
-        assert!(mounted.sees(&display_path(&saved_path)));
-        assert!(mounted.sees("浏览：Saved draft.md"));
+        assert!(mounted.sees_laid_out(&core, "外部"));
+        assert!(mounted.sees_laid_out(&core, &display_path(&saved_path)));
+        assert!(mounted.sees_laid_out(&core, "浏览：Saved draft.md"));
+        assert!(!mounted.sees_laid_out(&core, "草稿"));
     }
 
     #[test]

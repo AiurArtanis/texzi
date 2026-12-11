@@ -1378,11 +1378,12 @@ mod tests {
                         }),
                     );
                 }
+                let summary = shell.quick_notice.get().summary;
                 // This fixture supplies the reports and leaves no directory
                 // for Spotlight's background scanner.
                 shell.root.set(None);
                 let queue = shell.notifications.queue.borrow();
-                (queue.entries[1].id, shell.quick_notice.get().summary)
+                (queue.entries[1].id, summary)
             }
         });
         assert_eq!(summary, "扫描结束 · 结果不完整");

@@ -622,7 +622,7 @@ fn plain_text_save_as_transition(transition: SaveAsTransition) {
         let chrome = harness
             .labels
             .iter()
-            .find_map(|(id, label)| label.starts_with("转到行/列（当前：").then_some(*id))
+            .find_map(|(id, label)| label.starts_with("转到行与列，当前第 ").then_some(*id))
             .unwrap();
         assert!(core.component_event(rich_input, EventKind::Blur, &EventPayload::None));
         core.set_states(chrome, nsh_core::tailwind::state::FOCUSED);

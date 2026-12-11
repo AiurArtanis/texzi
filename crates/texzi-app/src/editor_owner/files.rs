@@ -105,7 +105,10 @@ enum SaveTarget {
     Create,
     Replace,
     OriginalAlias(Arc<save::OriginalSaveAlias>),
-    ConfirmedOverwrite(Arc<save::ExistingSaveTarget>),
+    ConfirmedOverwrite {
+        destination: Arc<save::ExistingSaveTarget>,
+        original: Option<PathBuf>,
+    },
 }
 
 impl NativeView {
@@ -603,10 +606,18 @@ impl NativeView {
         &self,
         path: PathBuf,
         target: Arc<save::ExistingSaveTarget>,
+        original: Option<PathBuf>,
         use_utf8: bool,
     ) -> Result<SaveCompletion, SaveError> {
-        self.save_file_to(path, SaveTarget::ConfirmedOverwrite(target), use_utf8)
-            .await
+        self.save_file_to(
+            path,
+            SaveTarget::ConfirmedOverwrite {
+                destination: target,
+                original,
+            },
+            use_utf8,
+        )
+        .await
     }
 
     async fn save_file_to(
@@ -796,14 +807,20 @@ impl NativeView {
             let identity = if let Some(canonical) = canonical.as_deref()
                 && lock.as_ref().is_some_and(shared_save::SaveLock::active)
             {
-                let identity = if let SaveTarget::ConfirmedOverwrite(destination) = &target
-                    && baseline.as_ref().is_none_or(|original| {
-                        original.identity.is_some()
-                            && original
-                                .canonical
-                                .as_deref()
-                                .is_some_and(|path| path.as_os_str() != canonical.as_os_str())
-                    }) {
+                let identity = if let SaveTarget::ConfirmedOverwrite {
+                    destination,
+                    original,
+                } = &target
+                    && match (&baseline, original) {
+                        (None, None) => true,
+                        (Some(disk), Some(original)) if disk.identity.is_some() => disk
+                            .canonical
+                            .as_ref()
+                            .cloned()
+                            .or_else(|| shared_save::canonical_target(original).ok())
+                            .is_some_and(|original| original.as_os_str() != canonical.as_os_str()),
+                        _ => false,
+                    } {
                     let original = baseline.as_ref().and_then(|disk| disk.identity);
                     destination.write_distinct_with_identity(&path, &bytes, original)
                 } else {
@@ -828,8 +845,8 @@ impl NativeView {
                         original.expect("original alias has a disk baseline"),
                         alias,
                     ),
-                    SaveTarget::ConfirmedOverwrite(target) => {
-                        target.write_with_identity(&path, &bytes)
+                    SaveTarget::ConfirmedOverwrite { destination, .. } => {
+                        destination.write_with_identity(&path, &bytes)
                     }
                     SaveTarget::Replace => save::write_with_identity(&path, &bytes, original),
                     SaveTarget::Create => save::write_with_identity(&path, &bytes, None),
@@ -975,7 +992,12 @@ mod tests {
                 let picked = Arc::new(save::ExistingSaveTarget::pin(&file).unwrap().unwrap());
                 assert!(
                     worker
-                        .block_on(second.save_confirmed_overwrite(file.clone(), picked, false))
+                        .block_on(second.save_confirmed_overwrite(
+                            file.clone(),
+                            picked,
+                            Some(file.clone()),
+                            false,
+                        ))
                         .is_err()
                 );
                 assert!(second.is_dirty().unwrap());
@@ -985,7 +1007,12 @@ mod tests {
                 fs::write(&different, b"unrelated old file").unwrap();
                 let picked = Arc::new(save::ExistingSaveTarget::pin(&different).unwrap().unwrap());
                 worker
-                    .block_on(second.save_confirmed_overwrite(different.clone(), picked, false))
+                    .block_on(second.save_confirmed_overwrite(
+                        different.clone(),
+                        picked,
+                        Some(file.clone()),
+                        false,
+                    ))
                     .unwrap();
                 assert_eq!(fs::read(&different).unwrap(), b"# Original\nfirst B");
                 assert!(
@@ -1125,7 +1152,12 @@ mod tests {
                     .unwrap();
                 assert!(
                     worker
-                        .block_on(source.save_confirmed_overwrite(other.clone(), stale, false))
+                        .block_on(source.save_confirmed_overwrite(
+                            other.clone(),
+                            stale,
+                            Some(original.clone()),
+                            false,
+                        ))
                         .is_err()
                 );
                 assert!(source.is_dirty().unwrap());
@@ -1133,7 +1165,12 @@ mod tests {
 
                 let confirmed = Arc::new(save::ExistingSaveTarget::pin(&other).unwrap().unwrap());
                 worker
-                    .block_on(source.save_confirmed_overwrite(other.clone(), confirmed, false))
+                    .block_on(source.save_confirmed_overwrite(
+                        other.clone(),
+                        confirmed,
+                        Some(original.clone()),
+                        false,
+                    ))
                     .unwrap();
                 assert_eq!(fs::read(&other).unwrap(), b"source\nseparate draft");
                 assert_eq!(fs::read(&original).unwrap(), b"source\n");

@@ -636,6 +636,7 @@ fn large_import_status_follows_the_active_document_in_wide_and_compact_groups() 
 
 #[test]
 fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
+    use super::spotlight::{CARD_ID, SCRIM_ID};
     use nsh_core::{
         desktop::{WindowMode, WindowPlacement, WindowState},
         geometry::{Bounds, point},
@@ -663,6 +664,8 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     let title_menu = Cell::new(None);
     let workspace_menu = Cell::new(None);
     let sidebar = Cell::new(None);
+    let card = Cell::new(None);
+    let scrim = Cell::new(None);
     let search_nodes = |core: &mut Core<ApproxTextEngine>| {
         let mut nodes = Vec::new();
         for _ in 0..5 {
@@ -670,6 +673,11 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = item {
+                        match props.test_id.as_deref() {
+                            Some(CARD_ID) => card.set(Some(id)),
+                            Some(SCRIM_ID) => scrim.set(Some(id)),
+                            _ => {}
+                        }
                         match props.accessibility.label.as_deref() {
                             Some(super::SPOTLIGHT_LABEL) if !nodes.contains(&id) => nodes.push(id),
                             Some("菜单") => title_menu.set(Some(id)),
@@ -718,17 +726,16 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
         .filter_map(|id| core.measure(id).map(|rect| (id, rect)))
         .find(|(_, measure)| measure.page.y.0 >= 38.0)
         .expect("quick input below the title");
-    assert!(input.frame.size.width.0 > 280.0);
-    assert!(input.page.x.0 >= 8.0);
-    assert!(input.page.x.0 + input.frame.size.width.0 <= 321.0 - 8.0);
+    let card_box = core.measure(card.get().unwrap()).unwrap();
+    assert_eq!(card_box.page.x, px(14.0));
+    assert_eq!(card_box.frame.size.width, px(293.0));
+    assert!(input.frame.size.width.0 >= card_box.frame.size.width.0 - 40.0);
+    assert!(input.page.x.0 > card_box.page.x.0);
+    assert!(input.page.x.0 + input.frame.size.width.0 < 321.0 - 14.0);
     assert!(core.presses_on_native(input_id, input.page).is_empty());
 
     let at_trigger = point(button.page.x + px(3.0), button.page.y + px(3.0));
-    let outside = core.presses_on_native(trigger, at_trigger);
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    assert!(core.presses_on_native(trigger, at_trigger).is_empty());
     search_nodes(&mut core);
     assert!(
         core.measure(input_id).is_some(),
@@ -743,15 +750,15 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
         .into_iter()
         .find(|&id| id != trigger)
         .expect("the trigger reopens Spotlight");
-    let outside = core.presses_beyond_root(point(px(2.0), px(400.0)));
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    let scrim_id = scrim.get().unwrap();
+    let scrim_box = core.measure(scrim_id).unwrap();
+    assert_eq!(scrim_box.page, point(px(0.0), px(0.0)));
+    assert_eq!(scrim_box.frame.size, size);
+    assert!(core.component_event(scrim_id, EventKind::Press, &EventPayload::None));
     search_nodes(&mut core);
     assert!(
         core.measure(reopened).is_none(),
-        "outside press closed Spotlight"
+        "pressing the scrim closed Spotlight"
     );
 
     assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
@@ -762,11 +769,7 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     let menu = title_menu.get().unwrap();
     let frame = core.measure(menu).unwrap();
     let at_menu = point(frame.page.x + px(3.0), frame.page.y + px(3.0));
-    let outside = core.presses_on_native(menu, at_menu);
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    assert!(core.presses_on_native(menu, at_menu).is_empty());
     search_nodes(&mut core);
     assert!(core.measure(input).is_some());
     assert!(core.component_event(menu, EventKind::Press, &EventPayload::None));
