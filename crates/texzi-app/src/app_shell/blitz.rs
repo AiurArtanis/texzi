@@ -15,14 +15,14 @@ use nsh_base::{
     editor::{ExternalDocument, ExternalSelections, editor},
     rich_editor::view::rich_editor,
 };
+#[cfg(not(windows))]
+use nsh_core::element::{create_root, desktop::register_global_shortcut};
 use nsh_core::{
     EllipsizeMode,
     desktop::{DisplayId, Shortcut, TitleBarOptions, TitleBarStyle, WindowKind, WindowPosition},
     element::{
-        ClipboardWrite, KeyOptions, SignalEquals, blocking, create_root,
-        desktop::{
-            WindowRef, current_window, displays, open_window, register_global_shortcut, window,
-        },
+        ClipboardWrite, KeyOptions, SignalEquals, blocking,
+        desktop::{WindowRef, current_window, displays, open_window, window},
         on_key_with, run_on_main_thread, timer,
     },
     keymap::When,
@@ -34,6 +34,8 @@ use sha2::{Digest, Sha256};
 
 use crate::{editor_owner::NativeView, origami::color, rich_owner::ModeGate};
 
+#[cfg(windows)]
+mod shortcut;
 #[cfg(windows)]
 mod windows;
 
@@ -204,54 +206,69 @@ impl Blitz {
     /// NSH releases the old registration as the configured shortcut changes.
     pub(super) fn install(self: &Rc<Self>, shortcut: impl Fn() -> String + 'static) {
         let blitz = self.clone();
+        let shortcut = Rc::new(shortcut);
         effect(move || {
             let keystroke = shortcut().trim().to_owned();
             let retry = custom_shortcut(&keystroke);
-            let attempt = Rc::new(Cell::new(None::<Owner>));
-            cleanup({
-                let attempt = attempt.clone();
-                move || {
-                    if let Some(owner) = attempt.take() {
-                        owner.dispose();
-                    }
-                }
-            });
+            #[cfg(windows)]
+            {
+                let preference = shortcut.clone();
+                let expected = keystroke.clone();
+                shortcut::install(blitz.clone(), &keystroke, retry, move || {
+                    preference().trim() == expected.as_str()
+                });
+            }
+            #[cfg(not(windows))]
+            blitz.install_portable(keystroke, retry);
+        });
+    }
 
-            let blitz = blitz.clone();
-            spawn(async move {
-                loop {
-                    blitz.registration.set(None);
-                    let open = blitz.clone();
-                    let (owner, answer) = create_root(|| {
-                        register_global_shortcut(&keystroke, move || {
-                            if open.window.borrow().is_some() {
-                                open.focus_window();
-                            } else {
-                                open.open(capture());
-                            }
-                        })
-                    });
-                    attempt.set(Some(owner));
-                    let available = answer.await;
-                    if !blitz.registration.try_set(Some(available)) {
-                        return;
-                    }
-                    if available {
-                        if untracked(|| blitz.feedback.try_get()).flatten()
-                            == Some(SHORTCUT_UNAVAILABLE)
-                        {
-                            let _ = blitz.feedback.try_set(None);
-                        }
-                        return;
-                    }
-                    attempt.take();
+    #[cfg(not(windows))]
+    fn install_portable(self: &Rc<Self>, keystroke: String, retry: bool) {
+        let attempt = Rc::new(Cell::new(None::<Owner>));
+        cleanup({
+            let attempt = attempt.clone();
+            move || {
+                if let Some(owner) = attempt.take() {
                     owner.dispose();
-                    if !retry {
-                        return;
-                    }
-                    timer(RETRY_SHORTCUT_INTERVAL).await;
                 }
-            });
+            }
+        });
+
+        let blitz = self.clone();
+        spawn(async move {
+            loop {
+                blitz.registration.set(None);
+                let open = blitz.clone();
+                let (owner, answer) = create_root(|| {
+                    register_global_shortcut(&keystroke, move || {
+                        if open.window.borrow().is_some() {
+                            open.focus_window();
+                        } else {
+                            open.open(Invocation::Unavailable(None));
+                        }
+                    })
+                });
+                attempt.set(Some(owner));
+                let available = answer.await;
+                if !blitz.registration.try_set(Some(available)) {
+                    return;
+                }
+                if available {
+                    if untracked(|| blitz.feedback.try_get()).flatten()
+                        == Some(SHORTCUT_UNAVAILABLE)
+                    {
+                        let _ = blitz.feedback.try_set(None);
+                    }
+                    return;
+                }
+                attempt.take();
+                owner.dispose();
+                if !retry {
+                    return;
+                }
+                timer(RETRY_SHORTCUT_INTERVAL).await;
+            }
         });
     }
 
@@ -880,20 +897,6 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
         .child(text(label).text_size(px(11.0)))
 }
 
-fn capture() -> Invocation {
-    #[cfg(windows)]
-    {
-        let origin = windows::foreground_window();
-        let display = nsh_platform_windows::display_for_window(origin);
-        if let Some(target) = windows::Target::capture(origin, display) {
-            return Invocation::External(target);
-        }
-        return Invocation::Unavailable(display);
-    }
-    #[cfg(not(windows))]
-    Invocation::Unavailable(None)
-}
-
 fn custom_shortcut(keystroke: &str) -> bool {
     let Ok(shortcut) = Shortcut::parse(keystroke, false) else {
         return false;
@@ -967,8 +970,10 @@ mod tests {
 
     mod live_topology;
 
+    #[cfg(not(windows))]
     const CUSTOM_SHORTCUT: &str = "ctrl+alt+f9";
 
+    #[cfg(not(windows))]
     #[component]
     fn ShortcutHost() -> impl IntoElement {
         let blitz = Blitz::new();
@@ -976,6 +981,7 @@ mod tests {
         view()
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn a_contended_custom_global_shortcut_retries_then_keeps_the_new_owner() {
         let clock = Clock::manual(SystemTime::UNIX_EPOCH);
@@ -1017,6 +1023,7 @@ mod tests {
         assert!(!custom_shortcut("not-a-shortcut"));
     }
 
+    #[cfg(not(windows))]
     fn registration_requests(core: &mut Core<ApproxTextEngine>) -> Vec<u32> {
         let mut requests = Vec::new();
         for _ in 0..8 {
@@ -1040,6 +1047,7 @@ mod tests {
         requests
     }
 
+    #[cfg(not(windows))]
     fn respond_to_registration(core: &mut Core<ApproxTextEngine>, id: u32, available: bool) {
         assert!(core.component_event(
             ROOT_ID,

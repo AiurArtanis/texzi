@@ -6,18 +6,20 @@ use std::{
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     ptr::null_mut,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use nsh_core::desktop::DisplayId;
 use windows_sys::Win32::{
-    Foundation::{HANDLE, HWND, WAIT_TIMEOUT},
+    Foundation::{FILETIME, HANDLE, HWND, WAIT_TIMEOUT},
     Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
     },
     System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-        PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, WaitForSingleObject,
+        GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW,
+        WaitForSingleObject,
     },
     UI::{
         Controls::{EM_GETLIMITTEXT, EM_GETPASSWORDCHAR, EM_GETSEL, EM_REPLACESEL},
@@ -33,6 +35,112 @@ use windows_sys::Win32::{
 };
 
 const TIMEOUT_MS: u32 = 180;
+const SHORTCUT_READ_BUDGET: Duration = Duration::from_millis(60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WindowIdentity {
+    hwnd: usize,
+    thread: u32,
+    pid: u32,
+}
+
+impl WindowIdentity {
+    fn read(hwnd: HWND) -> Option<Self> {
+        let (thread, pid) = thread_process(hwnd)?;
+        Some(Self {
+            hwnd: hwnd as usize,
+            thread,
+            pid,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FocusIdentity {
+    root: WindowIdentity,
+    focus: Option<WindowIdentity>,
+    caret: Option<WindowIdentity>,
+}
+
+impl FocusIdentity {
+    fn read() -> Option<Self> {
+        let window = foreground();
+        let root = WindowIdentity::read(window)?;
+        // SAFETY: GetAncestor takes a borrowed window handle.
+        if unsafe { GetAncestor(window, GA_ROOT) } != window {
+            return None;
+        }
+        let info = gui_thread(root.thread)?;
+        if info.hwndActive != window
+            || info.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) != 0
+        {
+            return None;
+        }
+        let optional = |hwnd: HWND| {
+            if hwnd.is_null() {
+                Some(None)
+            } else {
+                WindowIdentity::read(hwnd).map(Some)
+            }
+        };
+        let result = Self {
+            root,
+            focus: optional(info.hwndFocus)?,
+            caret: optional(info.hwndCaret)?,
+        };
+        (foreground() == window).then_some(result)
+    }
+}
+
+struct ProcessIdentity {
+    pid: u32,
+    handle: Arc<OwnedHandle>,
+    created: u64,
+}
+
+pub(super) struct ShortcutSource {
+    focus: FocusIdentity,
+    processes: Vec<ProcessIdentity>,
+}
+
+impl ShortcutSource {
+    pub(super) fn capture() -> Option<Self> {
+        let focus = FocusIdentity::read()?;
+        let mut processes = Vec::<ProcessIdentity>::with_capacity(3);
+        for window in [Some(focus.root), focus.focus, focus.caret]
+            .into_iter()
+            .flatten()
+        {
+            if processes.iter().any(|process| process.pid == window.pid) {
+                continue;
+            }
+            let handle = Arc::new(pin_process(window.pid)?);
+            let created = process_creation(&handle)?;
+            processes.push(ProcessIdentity {
+                pid: window.pid,
+                handle,
+                created,
+            });
+        }
+        let source = Self { focus, processes };
+        source.is_current().then_some(source)
+    }
+
+    pub(super) fn window(&self) -> usize {
+        self.focus.root.hwnd
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        self.processes.iter().all(|process| {
+            process_alive(&process.handle)
+                && process_creation(&process.handle) == Some(process.created)
+        }) && FocusIdentity::read().as_ref() == Some(&self.focus)
+    }
+
+    pub(super) fn target(&self, display: Option<DisplayId>) -> Option<Target> {
+        Target::capture(self, display, Instant::now() + SHORTCUT_READ_BUDGET)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Target {
@@ -69,40 +177,60 @@ pub(super) enum TargetFocus {
 }
 
 impl Target {
-    pub(super) fn capture(window: usize, display: Option<DisplayId>) -> Option<Self> {
-        let window = window as HWND;
-        let (thread, pid) = thread_process(window)?;
+    fn capture(
+        source: &ShortcutSource,
+        display: Option<DisplayId>,
+        deadline: Instant,
+    ) -> Option<Self> {
+        let WindowIdentity { hwnd, thread, pid } = source.focus.root;
+        let window = hwnd as HWND;
         if pid == std::process::id() {
             return None;
         }
-        let focus = gui_thread(thread)?;
-        let edit = focus.hwndFocus;
-        // Initial focus and the live caret must point to the actual Edit.
-        if focus.hwndActive != window || focus.hwndCaret != edit || !usable_focus(&focus) {
+        let edit = source.focus.focus?;
+        if source.focus.caret != Some(edit) {
             return None;
         }
+        let edit = edit.hwnd as HWND;
         verify_window(window, edit, thread, pid)?;
-        let process = pin_process(pid)?;
+        let process = source
+            .processes
+            .iter()
+            .find(|process| process.pid == pid)?
+            .handle
+            .clone();
         // SAFETY: GetCurrentProcess supplies a non-owning pseudo-handle.
         let integrity = integrity(unsafe { GetCurrentProcess() })?;
         if integrity_of(&process)? != integrity {
             return None;
         }
-        let facts = edit_facts(edit)?;
-        let caption = process_name(&process)
-            .map(|name| format!("回填目标：{name}"))
-            .unwrap_or_else(|| "回填目标：原输入框".to_owned());
-        (foreground() == window && gui_thread(thread)?.hwndFocus == edit).then(|| Self {
+        let facts = edit_facts_before(edit, deadline)?;
+        Some(Self {
             window: window as usize,
             edit: edit as usize,
             thread,
             pid,
-            process: Arc::new(process),
+            process,
             facts,
             integrity,
-            caption: caption.into(),
+            caption: "回填目标：原输入框".into(),
             display,
         })
+    }
+
+    pub(super) fn confirm_shortcut(mut self) -> Option<Self> {
+        let edit = self.edit as HWND;
+        let deadline = Instant::now() + SHORTCUT_READ_BUDGET;
+        if !self.has_focus()
+            || edit_facts_before(edit, deadline) != Some(self.facts)
+            || !self.has_focus()
+        {
+            return None;
+        }
+        if let Some(name) = process_name(&self.process) {
+            self.caption = format!("回填目标：{name}").into();
+        }
+        Some(self)
     }
 
     pub(super) fn caption(&self) -> &str {
@@ -222,10 +350,6 @@ pub(super) fn active_blitz() -> Option<usize> {
     is_blitz(window).then_some(window as usize)
 }
 
-pub(super) fn foreground_window() -> usize {
-    foreground() as usize
-}
-
 fn is_blitz(window: HWND) -> bool {
     if thread_process(window).is_none_or(|(_, pid)| pid != std::process::id()) {
         return false;
@@ -261,11 +385,6 @@ fn gui_thread(thread: u32) -> Option<GUITHREADINFO> {
     (unsafe { GetGUIThreadInfo(thread, &mut info) } != 0).then_some(info)
 }
 
-fn usable_focus(focus: &GUITHREADINFO) -> bool {
-    !focus.hwndFocus.is_null()
-        && focus.flags & (GUI_INMENUMODE | GUI_INMOVESIZE | GUI_POPUPMENUMODE) == 0
-}
-
 fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<()> {
     if thread_process(edit) != Some((thread, pid)) || thread_process(window) != Some((thread, pid))
     {
@@ -288,18 +407,38 @@ fn verify_window(window: HWND, edit: HWND, thread: u32, pid: u32) -> Option<()> 
 }
 
 fn edit_facts(edit: HWND) -> Option<EditFacts> {
+    edit_facts_with(edit, |msg, wparam, lparam| {
+        message(edit, msg, wparam, lparam)
+    })
+}
+
+fn edit_facts_before(edit: HWND, deadline: Instant) -> Option<EditFacts> {
+    let facts = edit_facts_with(edit, |msg, wparam, lparam| {
+        let remaining = message_budget(deadline, Instant::now())?;
+        message_with_timeout(edit, msg, wparam, lparam, remaining)
+    })?;
+    (Instant::now() <= deadline).then_some(facts)
+}
+
+fn message_budget(deadline: Instant, now: Instant) -> Option<u32> {
+    let remaining = deadline.checked_duration_since(now)?.as_millis() as u32;
+    (remaining > 0).then_some(remaining)
+}
+
+fn edit_facts_with(
+    edit: HWND,
+    query: impl Fn(u32, usize, isize) -> Option<usize>,
+) -> Option<EditFacts> {
     // SAFETY: GWL_STYLE reads style bits, never the control value.
     let style = unsafe { GetWindowLongPtrW(edit, GWL_STYLE) } as u32;
     let forbidden = (ES_PASSWORD | ES_READONLY | ES_NUMBER | ES_UPPERCASE | ES_LOWERCASE) as u32;
-    if style == 0
-        || style & (forbidden | WS_DISABLED) != 0
-        || message(edit, EM_GETPASSWORDCHAR, 0, 0)? != 0
+    if style == 0 || style & (forbidden | WS_DISABLED) != 0 || query(EM_GETPASSWORDCHAR, 0, 0)? != 0
     {
         return None;
     }
-    let length = message(edit, WM_GETTEXTLENGTH, 0, 0)?;
-    let capacity = message(edit, EM_GETLIMITTEXT, 0, 0)?;
-    let (start, end) = selection(edit)?;
+    let length = query(WM_GETTEXTLENGTH, 0, 0)?;
+    let capacity = query(EM_GETLIMITTEXT, 0, 0)?;
+    let (start, end) = selection_with(&query)?;
     // An existing selection is user data: write-back never replaces it.
     (start == end && end <= length && length <= capacity).then_some(EditFacts {
         caret: start,
@@ -310,10 +449,15 @@ fn edit_facts(edit: HWND) -> Option<EditFacts> {
 }
 
 fn selection(edit: HWND) -> Option<(usize, usize)> {
+    selection_with(|msg, wparam, lparam| message(edit, msg, wparam, lparam))
+}
+
+fn selection_with(
+    query: impl FnOnce(u32, usize, isize) -> Option<usize>,
+) -> Option<(usize, usize)> {
     let mut start = u32::MAX;
     let mut end = u32::MAX;
-    message(
-        edit,
+    query(
         EM_GETSEL,
         (&mut start as *mut u32) as usize,
         (&mut end as *mut u32) as isize,
@@ -336,6 +480,16 @@ fn replacement(text: &str, field: EditFacts) -> Option<Vec<u16>> {
 }
 
 fn message(edit: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<usize> {
+    message_with_timeout(edit, msg, wparam, lparam, TIMEOUT_MS)
+}
+
+fn message_with_timeout(
+    edit: HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    timeout: u32,
+) -> Option<usize> {
     let mut answer = 0;
     // SAFETY: Callers supply the argument forms for supported system-range
     // messages and keep any referenced buffers valid during the call.
@@ -346,7 +500,7 @@ fn message(edit: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<usize> 
             wparam,
             lparam,
             SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            TIMEOUT_MS,
+            timeout,
             &mut answer,
         )
     };
@@ -368,6 +522,25 @@ fn pin_process(pid: u32) -> Option<OwnedHandle> {
 fn process_alive(process: &OwnedHandle) -> bool {
     // SAFETY: The owned process handle is live for the call. Zero wait is a probe.
     unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
+}
+
+fn process_creation(process: &OwnedHandle) -> Option<u64> {
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: All time records are initialized and writable for this call.
+    let read = unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    (read != 0)
+        .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 fn process_name(process: &OwnedHandle) -> Option<String> {
@@ -446,6 +619,29 @@ fn integrity(process: HANDLE) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_edit_queries_share_one_deadline() {
+        let start = Instant::now();
+        let deadline = start + SHORTCUT_READ_BUDGET;
+        for (elapsed, remaining) in [
+            (0, Some(60)),
+            (18, Some(42)),
+            (33, Some(27)),
+            (49, Some(11)),
+            (60, None),
+            (61, None),
+        ] {
+            assert_eq!(
+                message_budget(deadline, start + Duration::from_millis(elapsed)),
+                remaining
+            );
+        }
+        assert_eq!(
+            message_budget(deadline, deadline - Duration::from_micros(999)),
+            None
+        );
+    }
 
     #[test]
     fn writeback_waits_through_the_target_windows_focus_handoff() {

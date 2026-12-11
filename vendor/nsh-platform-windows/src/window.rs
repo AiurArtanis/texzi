@@ -1494,7 +1494,7 @@ fn handle(
             return Some(LRESULT(0));
         }
         WM_HOTKEY => {
-            crate::global_shortcut::pressed(hwnd, wparam);
+            crate::global_shortcut::pressed(hwnd, wparam, lparam);
             return Some(LRESULT(0));
         }
         WM_NCCALCSIZE if data.top_level || data.window.is_some() => {
