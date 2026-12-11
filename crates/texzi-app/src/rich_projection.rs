@@ -612,7 +612,10 @@ impl Projection {
                 if let Some((range, text)) = table_rows::append_edit(self, next, step)? {
                     let mut raw = self.source.clone();
                     raw.replace_range(range.clone(), &text);
-                    if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
+                    if let Ok(verified) = Self::parse_live(next, raw)
+                        && &verified.doc == next
+                    {
+                        *projection = Some(verified);
                         return Ok(vec![(range, text)]);
                     }
                     return Err("新增表格行暂不能保真往返，原文未变".into());
@@ -636,7 +639,10 @@ impl Projection {
                             .ok_or("该列表拆分暂不能保真映射，原文未变")?;
                         let mut raw = self.source.clone();
                         raw.replace_range(range.clone(), &text);
-                        if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
+                        if let Ok(verified) = Self::parse_live(next, raw)
+                            && &verified.doc == next
+                        {
+                            *projection = Some(verified);
                             return Ok(vec![(range, text)]);
                         }
                         return Err("该列表拆分不能保真往返，原文未变".into());
@@ -679,8 +685,10 @@ impl Projection {
                             let mut raw = self.source.clone();
                             raw.replace_range(a..h, &text);
                             if (a != h || !text.is_empty())
-                                && Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next)
+                                && let Ok(verified) = Self::parse_live(next, raw)
+                                && &verified.doc == next
                             {
+                                *projection = Some(verified);
                                 return Ok(vec![(a..h, text)]);
                             }
                             if let Some((edits, verified)) =
@@ -703,7 +711,10 @@ impl Projection {
                                     let replacement = format!("{text}\n");
                                     let mut raw = self.source.clone();
                                     raw.replace_range(a..h, &replacement);
-                                    if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
+                                    if let Ok(verified) = Self::parse_live(next, raw)
+                                        && &verified.doc == next
+                                    {
+                                        *projection = Some(verified);
                                         return Ok(vec![(a..h, replacement)]);
                                     }
                                     return Err("该空围栏输入暂不能保真往返，原文未变".into());
