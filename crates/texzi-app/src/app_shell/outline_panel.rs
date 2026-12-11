@@ -1341,8 +1341,8 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
 mod tests {
     use super::*;
     use nsh_core::{
-        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, PointerType,
-        PressEvent, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
+        ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
+        PointerType, PressEvent, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
         element::{Environment, JsEvent, Root},
     };
     use std::collections::BTreeMap;
@@ -1431,7 +1431,7 @@ mod tests {
                 ));
             }
         }
-        let doc = shell.add_with_mode(
+        shell.add_with_mode(
             NativeView::fixture(&source),
             Some("大纲.md".into()),
             Some(true),
@@ -1440,26 +1440,13 @@ mod tests {
         view()
             .size_full()
             .child(
-                view()
-                    .h(px(26.0))
-                    .flex_row()
-                    .child(
-                        nsh_base::button()
-                            .accessibility_label("测试将大纲移左")
-                            .on_press(move |_: &()| {
-                                assert!(prefs.apply(settings::MINIMAP, None, Some("left".into())));
-                            }),
-                    )
-                    .child(
-                        nsh_base::button()
-                            .accessibility_label("测试只滚动正文")
-                            .on_press(move |_: &()| {
-                                doc.rich_reference
-                                    .api::<RichEditorApi>()
-                                    .unwrap()
-                                    .set_scroll_top(1100.0);
-                            }),
-                    ),
+                view().h(px(26.0)).flex_row().child(
+                    nsh_base::button()
+                        .accessibility_label("测试将大纲移左")
+                        .on_press(move |_: &()| {
+                            assert!(prefs.apply(settings::MINIMAP, None, Some("left".into())));
+                        }),
+                ),
             )
             .child(super::super::groups(shell))
     }
@@ -1859,6 +1846,12 @@ mod tests {
         core.mount_root(&Root::new::<OutlineLayoutFixture>(|| ()));
         let mut mounted = Mounted::default();
         mounted.wait_for_label(&mut core, "H1 第一章");
+        assert!(mounted.selected.iter().any(|id| {
+            mounted
+                .labels
+                .get(id)
+                .is_some_and(|label| label == "H1 第一章")
+        }));
         let group = core.measure(mounted.anchor(GROUP)).unwrap();
         let outline = core.measure(mounted.anchor(SURFACE)).unwrap();
         assert!((group.frame.size.height.0 - outline.frame.size.height.0 - 28.0).abs() <= 1.0);
@@ -1888,7 +1881,22 @@ mod tests {
 
         core.set_scroll_offset(scroller, point(px(0.0), px(0.0)), 0);
         mounted.settle(&mut core);
-        mounted.press(&mut core, "测试只滚动正文");
+        let editor = mounted.anchor("rich-editor-document-scroll");
+        let size = core.measure(editor).unwrap().frame.size;
+        let content = mounted.scrolls[&editor];
+        let offset = point(px(0.0), px(1100.0));
+        assert!(offset.y + size.height <= content.height);
+        core.set_scroll_offset(editor, offset, 0);
+        assert!(core.component_event(
+            editor,
+            EventKind::Scroll,
+            &EventPayload::Map(vec![
+                ("offset", PayloadValue::Point(offset)),
+                ("contentSize", PayloadValue::Size(content)),
+                ("size", PayloadValue::Size(size)),
+            ]),
+        ));
+        mounted.settle(&mut core);
         assert!(mounted.selected.iter().any(|id| {
             mounted
                 .labels

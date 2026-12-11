@@ -202,8 +202,22 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             assert_eq!(bounds.page, next_bounds.page);
 
             let mut destinations = Vec::new();
-            for button in ["文字工具箱", "资源管理器"] {
+            assert!(inspect(&mut core, {
+                let shell = shell.clone();
+                move || active_activity(&shell) == Some(Activity::Files)
+            }));
+            for (button, activity) in [
+                ("文字工具箱", Activity::Toolbox),
+                ("资源管理器", Activity::Files),
+            ] {
                 mounted.press(&mut core, button);
+                assert!(
+                    inspect(&mut core, {
+                        let shell = shell.clone();
+                        move || active_activity(&shell) == Some(activity)
+                    }),
+                    "{button} did not become the selected activity"
+                );
                 assert_eq!(mounted.clock(MARKER, AnimationProp::Transform(0)), rail);
                 let bound = mounted
                     .starts
@@ -228,6 +242,15 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
                 assert_eq!(destinations.len(), 2);
                 assert!(destinations[0] > destinations[1]);
             }
+
+            mounted.press(&mut core, "资源管理器");
+            assert!(inspect(&mut core, {
+                let shell = shell.clone();
+                move || active_activity(&shell).is_none()
+            }));
+            mounted.press(&mut core, "文字工具箱");
+            assert_eq!(mounted.clock(MARKER, AnimationProp::Transform(0)), rail);
+            assert!(!mounted.starts.iter().any(|(node, _, _, _)| *node == rail));
         }
     }
 }

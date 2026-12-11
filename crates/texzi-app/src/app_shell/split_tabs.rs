@@ -324,6 +324,7 @@ fn side(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_shell::reading_column_tests::settle_layout;
     use nsh_core::{
         ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size, ViewKind,
     };
@@ -361,6 +362,7 @@ mod tests {
     #[component]
     fn ShelfPairGeometryFixture() -> impl IntoElement {
         let shell = Shell::new();
+        let startup = shell.primary().expect("the starter tab").id;
         assert!(
             shell
                 .settings
@@ -373,6 +375,7 @@ mod tests {
                 Some(false),
             )
         });
+        shell.remove_tab(startup, CloseHistory::Forget);
         shell.activate_primary(first.id);
         let edge = if SHELF_DOWN.get() {
             tab_drag::Edge::Bottom
@@ -383,7 +386,7 @@ mod tests {
 
         let responsive = shell.clone();
         let inline = shell.clone();
-        view().relative().size_full().child(
+        view().relative().size_full().flex_row().child(
             when(
                 move || !window_metrics::sidebar_is_drawer(responsive.content_width()),
                 move || file_sidebar(inline.clone(), false),
@@ -605,35 +608,30 @@ mod tests {
         labels: &mut BTreeMap<String, NodeId>,
         mut geometry: Option<&mut ShelfGeometry>,
     ) {
-        for _ in 0..4 {
-            core.run_component_tasks();
-            if let Some(batch) = core.commit() {
-                for item in batch.items {
-                    if let Some(geometry) = geometry.as_deref_mut() {
-                        geometry.observe(&item);
-                    }
-                    match item {
-                        MountItem::ViewProps { id, props } => {
-                            if let Some(label) = props.accessibility.label {
-                                if label.as_ref() == OPEN_PAIR {
-                                    assert_eq!(props.focusable, Some(true));
-                                }
-                                labels.insert(label.to_string(), id);
-                            }
+        settle_layout(core, |item| {
+            if let Some(geometry) = geometry.as_deref_mut() {
+                geometry.observe(&item);
+            }
+            match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(label) = props.accessibility.label {
+                        if label.as_ref() == OPEN_PAIR {
+                            assert_eq!(props.focusable, Some(true));
                         }
-                        MountItem::AccessibilityLabel {
-                            id,
-                            label: Some(label),
-                        } => {
-                            labels.retain(|_, node| *node != id);
-                            labels.insert(label.to_string(), id);
-                        }
-                        MountItem::Delete { id } => labels.retain(|_, node| *node != id),
-                        _ => {}
+                        labels.insert(label.to_string(), id);
                     }
                 }
+                MountItem::AccessibilityLabel {
+                    id,
+                    label: Some(label),
+                } => {
+                    labels.retain(|_, node| *node != id);
+                    labels.insert(label.to_string(), id);
+                }
+                MountItem::Delete { id } => labels.retain(|_, node| *node != id),
+                _ => {}
             }
-        }
+        });
     }
 
     #[test]
@@ -758,8 +756,10 @@ mod tests {
                     .measure(pair_id)
                     .unwrap_or_else(|| panic!("{case}: pair {pair_id} was not laid out"));
                 assert!(contains(slot, pair), "{case} slot={slot:?} pair={pair:?}");
+                // The shelf gives the contents of this scroll slot a 1 DIP inset.
                 assert!(
-                    (slot.frame.size.width.0 - pair.frame.size.width.0).abs() <= 1.0,
+                    (pair.page.x.0 - slot.page.x.0 - 1.0).abs() <= 0.5
+                        && (slot.frame.size.width.0 - pair.frame.size.width.0 - 2.0).abs() <= 0.5,
                     "{case} slot={slot:?} pair={pair:?}"
                 );
                 widths.push(slot.frame.size.width.0);

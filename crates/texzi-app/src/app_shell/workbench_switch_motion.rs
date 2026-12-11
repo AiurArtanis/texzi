@@ -1,5 +1,5 @@
 use super::*;
-use nsh_core::element::{Easing, reduce_motion};
+use nsh_core::element::{Easing, after_render, reduce_motion};
 
 #[cfg(test)]
 mod tests;
@@ -72,17 +72,25 @@ pub(super) fn rail_indicator(
     let motion = position.clone();
     effect(move || {
         let next = target.get();
-        let old = previous.replace(next);
         let duration = rail_duration();
         if let Some((activity, top)) = next {
+            let old = previous.replace(next);
             if duration > 0.0 && old.is_some_and(|(last, _)| last != activity) {
                 // Starting on the same native value replaces its current motion.
                 motion.timing(top, duration, SETTLE);
             } else if next != old || duration == 0.0 {
                 motion.set(top);
             }
-        } else {
-            motion.stop();
+        } else if previous.get().is_some() {
+            // Closing one activity and opening its replacement can briefly
+            // leave the rail empty in the same update. Keep the old origin
+            // until the update has settled.
+            let motion = motion.clone();
+            after_render(move || {
+                if target.try_get() == Some(None) && previous.replace(None).is_some() {
+                    motion.stop();
+                }
+            });
         }
     });
     view()
