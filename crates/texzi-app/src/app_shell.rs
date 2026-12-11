@@ -1949,36 +1949,53 @@ impl Shell {
         let work = blocking(move || crate::quick_open::scan(worker_root, limits, worker_cancel));
         let shell = self.clone();
         spawn(async move {
-            let result = work.await;
-            let current = shell
-                .quick_cancel
-                .borrow()
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, &cancel));
-            if !current || shell.root.get() != Some(root) || !quick_lists_files(&shell.panel.get())
-            {
-                return;
-            }
-            shell.quick_scanning.set(false);
-            match result {
-                Ok(report) => {
-                    if let Some(error) = report.errors.first() {
-                        shell.notice.set(format!("部分目录候选无法读取：{error}"));
-                    } else if report.limited {
-                        shell
-                            .notice
-                            .set("已达到目录扫描上限，部分结果未列出。".into());
-                    }
-                    shell.quick_notice.set(SearchStatus::quick(&report, limits));
-                    shell.quick_files.set(report.files);
-                }
-                Err(error) => {
-                    let message = format!("目录候选扫描失败：{error}");
-                    shell.quick_notice.set(message.clone().into());
-                    shell.notice.set(message);
-                }
-            }
+            shell.finish_quick_scan(root, &cancel, limits, work.await.map_err(|e| e.to_string()));
         });
+    }
+
+    fn finish_quick_scan(
+        &self,
+        root: PathBuf,
+        cancel: &Arc<AtomicBool>,
+        limits: crate::quick_open::ScanLimits,
+        result: Result<crate::quick_open::ScanReport, String>,
+    ) {
+        let current = self
+            .quick_cancel
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, cancel));
+        if !current
+            || self
+                .root
+                .with_untracked(|active_root| active_root.as_ref() != Some(&root))
+            || !quick_lists_files(&self.panel.get())
+        {
+            return;
+        }
+        self.quick_scanning.set(false);
+        match result {
+            Ok(report) => {
+                if let Some(error) = report.errors.first() {
+                    self.notice.set(format!("部分目录候选无法读取：{error}"));
+                }
+                if report.limited && !report.cancelled {
+                    self.notifications.post_scoped_warning(
+                        "quick-scan-limit",
+                        root,
+                        "目录扫描已达上限",
+                        "已达到目录扫描上限，部分结果未列出。",
+                    );
+                }
+                self.quick_notice.set(SearchStatus::quick(&report, limits));
+                self.quick_files.set(report.files);
+            }
+            Err(error) => {
+                let message = format!("目录候选扫描失败：{error}");
+                self.quick_notice.set(message.clone().into());
+                self.notice.set(message);
+            }
+        }
     }
     fn open(self: &Rc<Self>, path: &Path) {
         let path = match path.canonicalize() {
@@ -3895,15 +3912,6 @@ pub(crate) fn supported(id: &str) -> bool {
                 | "texzi.help.about"
         )
 }
-fn line_column(value: &str) -> Result<(usize, usize), String> {
-    let value = value.trim();
-    let (line, column) = value.split_once(':').map_or((value, "1"), |pair| pair);
-    let parse = |value: &str| value.trim().parse::<usize>().ok().filter(|n| *n > 0);
-    match (parse(line), parse(column)) {
-        (Some(line), Some(column)) => Ok((line, column)),
-        _ => Err("请输入从 1 开始的行或行:列，例如 12 或 12:8".into()),
-    }
-}
 fn document_action(id: &str) -> bool {
     find_panel::Toggle::command(id).is_some()
         || source_command(id).is_some()
@@ -5085,7 +5093,7 @@ fn title_bar(
                     .on_layout(move |bounds: &Bounds<Points>| quick_trigger.set(Some(*bounds)))
                     .window_drag(false)
                     .child(
-                        icon_button(SEARCH_ICON, SPOTLIGHT_LABEL, TITLE_WORKSPACE_BUTTON, 18.0)
+                        icon_button(COMMAND_ICON, SPOTLIGHT_LABEL, TITLE_WORKSPACE_BUTTON, 18.0)
                             .style_when(
                                 move || is_quick_panel(&panel.get()),
                                 |style| style.bg(|| color("iris-soft")),
@@ -5481,6 +5489,7 @@ const SPLIT_ICON: &str = "split-view";
 const OUTLINE_ICON: &str = "outline";
 const FILES_ICON: &str = "open-docs";
 const SEARCH_ICON: &str = "search";
+const COMMAND_ICON: &str = "command";
 const TOOLBOX_ICON: &str = "toolbox";
 const SETTINGS_ICON: &str = "settings";
 const CLOSE_ICON: &str = "close";
@@ -6488,6 +6497,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         .child(notifications::layer(s.clone()))
         .child(tab_drag::preview(s.clone()))
         .child(workspace_motion::drop_feedback(s.clone()))
+        .child(goto_line::overlay(s.clone()))
         .child(when(
             move || zen.get(),
             move || zen_count::footer(zen_footer.clone()),
@@ -7447,7 +7457,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let mode = s.panel.get();
     if matches!(
         mode.as_str(),
-        "" | "folder" | text_transform_panel::PANEL | language_picker::PANEL
+        "" | "folder" | goto_line::PANEL | text_transform_panel::PANEL | language_picker::PANEL
     ) || is_quick_panel(&mode)
         || find_panel::is_open(&mode)
     {
@@ -7455,9 +7465,6 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     }
     if mode == line_endings::PANEL {
         return Some(line_endings::panel(s));
-    }
-    if mode == goto_line::PANEL {
-        return Some(goto_line::panel(s));
     }
     let close = s.clone();
     let mut panel = view().p(px(8.0)).gap(px(8.0)).bg(frame).child(

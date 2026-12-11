@@ -406,11 +406,16 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         s.border_b(border_width).border_color(divider)
                     }
                 })
-                .when(!compact, |command| {
-                    command
-                        .search_prefix(view().text_color(|| color("iris")).child(shell_glyph(SEARCH_ICON, 16.0)))
-                        .search_suffix(spotlight_shortcut_cap("Esc", spotlight))
+                .when(spotlight || !compact, |command| {
+                    let icon = if spotlight { COMMAND_ICON } else { SEARCH_ICON };
+                    command.search_prefix(
+                        view()
+                            .when(spotlight, |slot| slot.test_id("texzi.spotlight.header-icon"))
+                            .text_color(|| color("iris"))
+                            .child(shell_glyph(icon, 16.0)),
+                    )
                 })
+                .when(!compact, |command| command.search_suffix(spotlight_shortcut_cap("Esc", spotlight)))
                 .search_accessibility_label(match mode {
                     "spotlight" => SPOTLIGHT_LABEL,
                     "files" => "搜索文件",

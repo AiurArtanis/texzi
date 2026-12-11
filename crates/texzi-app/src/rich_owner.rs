@@ -464,7 +464,28 @@ impl RichOwner {
         });
     }
 
-    fn dispatch(&self, session: &EditorSession, mut tr: Transaction) -> Result<(), String> {
+    fn dispatch(&self, session: &EditorSession, tr: Transaction) -> Result<(), String> {
+        // Read ProseMirror's pointer metadata before a selection can trigger a
+        // transaction rewrite, such as finalizing an inline equation.
+        if tr
+            .get_meta("pointer")
+            .is_some_and(|value| value.as_bool() == Some(true))
+        {
+            return batch(|| {
+                self.apply_transaction(session, tr)?;
+                self.native
+                    .note_pointer_selection(self.revision.get_untracked());
+                Ok(())
+            });
+        }
+        self.apply_transaction(session, tr)
+    }
+
+    fn apply_transaction(
+        &self,
+        session: &EditorSession,
+        mut tr: Transaction,
+    ) -> Result<(), String> {
         let mut current = self.native.snapshot()?;
         if current.revision != self.revision.get_untracked()
             || current.view_epoch != self.epoch.get()

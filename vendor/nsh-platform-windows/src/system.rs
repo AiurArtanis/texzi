@@ -801,7 +801,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
     match command {
         Command::CloseDialog(dialog) => close_dialog(surface, *dialog),
         Command::SetClipboard(text) => {
-            let written = set_clipboard_text(text);
+            let written = write_clipboard_text(surface_clipboard_owner(surface), text);
             if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
@@ -821,10 +821,8 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
             );
         }
         Command::SetClipboardItem(item) => {
-            let units: Vec<u16> = item.text.encode_utf16().chain(Some(0)).collect();
-            let text: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
             let unicode = u32::from(windows::Win32::System::Ole::CF_UNICODETEXT.0);
-            let mut formats = vec![(unicode, text)];
+            let mut formats = vec![(unicode, clipboard_text_bytes(&item.text))];
             if let Some(html) = &item.html {
                 let mut html = clipboard::cf_html(html).into_bytes();
                 html.push(0);
@@ -834,7 +832,7 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
                 .iter()
                 .map(|(kind, bytes)| (*kind, bytes.as_slice()))
                 .collect();
-            let written = set_clipboard_formats(&formats);
+            let written = set_clipboard_formats(surface_clipboard_owner(surface), &formats);
             if !written {
                 log::debug!("windows: cannot set the clipboard");
             }
@@ -842,7 +840,10 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         }
         Command::SetClipboardImage(uri) => match clipboard::decode_data_uri(uri) {
             Some(("image/png", bytes)) => {
-                if !set_clipboard_bytes(png_format(), &bytes) {
+                if !set_clipboard_formats(
+                    surface_clipboard_owner(surface),
+                    &[(png_format(), &bytes)],
+                ) {
                     log::debug!("windows: cannot set the clipboard");
                 }
             }
@@ -4410,39 +4411,51 @@ fn dialog_in_window(
 
 /// Puts `text` on the clipboard (Unicode text).
 pub(crate) fn set_clipboard_text(text: &str) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+
+    // SAFETY: GetFocus reads this thread's input queue. Check the returned
+    // HWND's actual creating thread in case the input queues are attached.
+    let focus = unsafe { GetFocus() };
+    let owner = clipboard_owner_is_local(focus)
+        .then_some(focus)
+        .or_else(|| {
+            Surface::all()
+                .iter()
+                .find_map(|surface| surface_clipboard_owner(surface))
+        });
+    write_clipboard_text(owner, text)
+}
+
+fn write_clipboard_text(owner: Option<HWND>, text: &str) -> bool {
+    use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+    let bytes = clipboard_text_bytes(text);
+    set_clipboard_formats(owner, &[(u32::from(CF_UNICODETEXT.0), &bytes)])
+}
+
+fn clipboard_text_bytes(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+fn surface_clipboard_owner(surface: &Surface) -> Option<HWND> {
+    crate::app_window::focused_hwnd(surface)
+        .filter(|&hwnd| clipboard_owner_is_local(hwnd))
+        .or_else(|| {
+            let hwnd = surface.hwnd();
+            clipboard_owner_is_local(hwnd).then_some(hwnd)
+        })
+}
+
+fn clipboard_owner_is_local(hwnd: HWND) -> bool {
     use windows::Win32::{
-        Foundation::{GlobalFree, HANDLE, HGLOBAL},
-        System::{
-            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
-            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-            Ole::CF_UNICODETEXT,
-        },
+        System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::GetWindowThreadProcessId,
     };
-    let units: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the clipboard is opened and closed here; the global memory
-    // holds `units` and is owned by the clipboard once `SetClipboardData`
-    // succeeds (freed here otherwise).
-    unsafe {
-        if OpenClipboard(None).is_err() {
-            return false;
-        }
-        let mut ok = false;
-        if EmptyClipboard().is_ok()
-            && let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)
-        {
-            let ptr = GlobalLock(memory) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
-                let _ = GlobalUnlock(memory);
-                ok = SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))).is_ok();
-            }
-            if !ok {
-                let _ = GlobalFree(Some(HGLOBAL(memory.0)));
-            }
-        }
-        let _ = CloseClipboard();
-        ok
-    }
+
+    // SAFETY: GetWindowThreadProcessId returns zero for an invalid HWND.
+    !hwnd.is_invalid() && unsafe { GetWindowThreadProcessId(hwnd, None) == GetCurrentThreadId() }
 }
 
 /// The clipboard's text, if it has some.
@@ -4559,14 +4572,9 @@ fn html_format() -> u32 {
     unsafe { RegisterClipboardFormatW(w!("HTML Format")) }
 }
 
-/// Puts `bytes` on the clipboard as `format`, replacing what it holds.
-fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> bool {
-    set_clipboard_formats(&[(format, bytes)])
-}
-
 /// Puts each of `formats`' bytes on the clipboard as its format, together,
 /// replacing what it holds: the same content in several formats.
-fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
+fn set_clipboard_formats(owner: Option<HWND>, formats: &[(u32, &[u8])]) -> bool {
     use windows::Win32::{
         Foundation::{GlobalFree, HANDLE, HGLOBAL},
         System::{
@@ -4574,10 +4582,13 @@ fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
         },
     };
-    // SAFETY: as in `set_clipboard_text`: each format's memory is the
-    // clipboard's once `SetClipboardData` succeeds, freed here otherwise.
+    let Some(owner) = owner else { return false };
+    // EmptyClipboard assigns ownership to the HWND passed to OpenClipboard.
+    // A null owner causes SetClipboardData to fail.
+    // SAFETY: owner is a live HWND on this thread. Each format's memory is
+    // the clipboard's once SetClipboardData succeeds, freed here otherwise.
     unsafe {
-        if OpenClipboard(None).is_err() {
+        if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
         let mut ok = EmptyClipboard().is_ok();

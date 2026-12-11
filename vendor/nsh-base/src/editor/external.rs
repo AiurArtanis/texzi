@@ -59,6 +59,15 @@ pub trait ExternalDocument {
         epoch: u64,
         selections: ExternalSelections,
     ) -> Result<ExternalSnapshot, String>;
+    /// A selection made by pressing or dragging in the editor view.
+    fn select_from_pointer(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+    ) -> Result<ExternalSnapshot, String> {
+        self.select(revision, epoch, selections)
+    }
     fn can_history(&self) -> (bool, bool);
     fn fence(&self);
     fn track(&self);

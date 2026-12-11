@@ -10,6 +10,7 @@ use nsh_core::{
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     time::Duration,
 };
@@ -83,6 +84,7 @@ impl Action {
 struct Notice {
     severity: Severity,
     key: &'static str,
+    scope: Option<PathBuf>,
     title: String,
     body: String,
     action: Option<Action>,
@@ -126,10 +128,11 @@ struct Queue {
 
 impl Queue {
     fn insert(&mut self, notice: Notice) {
-        if notice.severity == Severity::Error
+        if (notice.severity == Severity::Error || notice.scope.is_some())
             && let Some(existing) = self.entries.iter_mut().find(|entry| {
                 entry.notice.severity == notice.severity
                     && entry.notice.key == notice.key
+                    && entry.notice.scope == notice.scope
                     && entry.notice.title == notice.title
                     && entry.notice.body == notice.body
             })
@@ -280,9 +283,29 @@ impl Center {
             queue.insert(Notice {
                 key,
                 severity,
+                scope: None,
                 title: title.into(),
                 body: body.into(),
                 action,
+            })
+        });
+    }
+
+    pub(super) fn post_scoped_warning(
+        self: &Rc<Self>,
+        key: &'static str,
+        scope: PathBuf,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) {
+        self.change(|queue| {
+            queue.insert(Notice {
+                key,
+                severity: Severity::Warning,
+                scope: Some(scope),
+                title: title.into(),
+                body: body.into(),
+                action: None,
             })
         });
     }
@@ -905,6 +928,7 @@ mod tests {
         Notice {
             severity,
             key: "fixture",
+            scope: None,
             title: title.into(),
             body: body.into(),
             action,
@@ -1190,6 +1214,104 @@ mod tests {
         value
             .take()
             .expect("the mounted notification callback completed")
+    }
+
+    #[test]
+    fn mounted_quick_scan_limit_warns_once_per_root_without_replacing_status() {
+        use crate::quick_open::{Candidate, ScanLimits, ScanReport};
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let viewport = size(px(960.0), px(640.0));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let mut core = Core::new(ApproxTextEngine, viewport);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: viewport,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<NotificationWorkbench>(|| ()));
+        let mut mounted = Mounted::default();
+        settle(&mut core, &mut mounted);
+        let shell = MOUNTED.with(|slot| slot.take().unwrap());
+        let original_id = inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                let first = PathBuf::from("first-scan-root");
+                let second = PathBuf::from("second-scan-root");
+                let report = |root: &PathBuf| ScanReport {
+                    limited: true,
+                    files: vec![Candidate {
+                        path: root.join("kept.md"),
+                        display: "kept.md".into(),
+                    }],
+                    ..Default::default()
+                };
+                let limits = ScanLimits::default();
+                shell.root.set(Some(first.clone()));
+                shell.panel.set("files".into());
+                shell.notice.set("现有状态消息".into());
+                shell.quick_scanning.set(true);
+                let job = Arc::new(AtomicBool::new(false));
+                let stale = Arc::new(AtomicBool::new(true));
+                shell.quick_cancel.replace(Some(job.clone()));
+
+                shell.finish_quick_scan(first.clone(), &stale, limits, Ok(report(&first)));
+                shell.finish_quick_scan(second.clone(), &job, limits, Ok(report(&second)));
+                assert!(shell.quick_scanning.get());
+                assert_eq!(shell.notifications.display.get().all, 0);
+
+                shell.finish_quick_scan(first.clone(), &job, limits, Ok(report(&first)));
+                assert!(!shell.quick_scanning.get());
+                assert_eq!(shell.notice.get(), "现有状态消息");
+                assert_eq!(shell.quick_notice.get().summary, "扫描结束 · 结果不完整");
+                assert_eq!(shell.quick_files.get()[0].path, first.join("kept.md"));
+                assert_eq!(shell.notifications.display.get().all, 1);
+                let original_id = shell.notifications.queue.borrow().entries[0].id;
+
+                let next = Arc::new(AtomicBool::new(false));
+                shell.quick_cancel.replace(Some(next.clone()));
+                shell.finish_quick_scan(first.clone(), &next, limits, Ok(report(&first)));
+                assert_eq!(shell.notifications.display.get().all, 1);
+
+                shell.root.set(Some(second.clone()));
+                shell.quick_cancel.replace(Some(next.clone()));
+                let mut with_read_error = report(&second);
+                with_read_error.errors.push("fixture read error".into());
+                shell.finish_quick_scan(second.clone(), &next, limits, Ok(with_read_error));
+                assert_eq!(
+                    shell.notice.get(),
+                    "部分目录候选无法读取：fixture read error"
+                );
+                shell.panel.set(String::new());
+                shell.quick_cancel.replace(Some(next.clone()));
+                shell.finish_quick_scan(second.clone(), &next, limits, Ok(report(&second)));
+                assert_eq!(shell.notifications.display.get().all, 2);
+                shell.root.set(None);
+                original_id
+            }
+        });
+        settle(&mut core, &mut mounted);
+        let final_state = inspect(&mut core, move || shell.notifications.display.get());
+        assert_eq!(final_state.all, 2);
+        assert_eq!(final_state.detail.len(), 2);
+        assert_eq!(final_state.detail[0], (original_id, 2, false));
+        assert_ne!(final_state.detail[1].0, original_id);
+        assert_eq!(final_state.detail[1].1, 1);
+        assert_eq!(mounted.cards.len(), 2);
+        assert!(mounted.label("警告：目录扫描已达上限").is_some());
+        assert!(mounted.texts.values().any(|text| text == "×2"));
+        assert!(
+            mounted
+                .texts
+                .values()
+                .any(|text| text == "已达到目录扫描上限，部分结果未列出。")
+        );
     }
 
     #[derive(Default)]

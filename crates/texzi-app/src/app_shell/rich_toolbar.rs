@@ -1,7 +1,11 @@
 use super::*;
 use crate::origami::sticky_toolbar_paint;
 use nsh_base::rich_editor::{state::Selection, view::EditorSession};
+use nsh_core::{color::rgb, element::tokens};
 use std::{cell::RefCell, collections::BTreeMap};
+
+#[cfg(test)]
+mod press_tests;
 
 pub(super) const HEIGHT: f32 = 39.0;
 
@@ -283,6 +287,47 @@ impl ToolbarPress {
     }
 }
 
+fn toolbar_icon_button(
+    tool: Tool,
+    active: impl Fn() -> bool + Clone + 'static,
+) -> nsh_base::ButtonElement {
+    icon_button_base(29.0)
+        .app_class("group")
+        .accessibility_label(tool.label)
+        .selected(active.clone())
+        .child(
+            // The painted face scales without changing the button's hit area.
+            view()
+                .test_id("texzi.rich.toolbar-action-face")
+                .accessible(false)
+                .size_full()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .app_class(concat!(
+                    "group-hover:bg-(--pill-hover) group-selected:bg-(--selected-bg) ",
+                    "group-selected:ring-1 group-selected:ring-(--iris-border) ",
+                    "group-focus-visible:ring-2 group-focus-visible:ring-(--iris) ring-inset ",
+                    "group-disabled:bg-(--control-face) ",
+                    "motion-safe:group-active:scale-95 motion-safe:transition-transform ",
+                    "motion-safe:duration-60",
+                ))
+                .group_active(|style| style.bg(toolbar_pressed_fill))
+                .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active)),
+        )
+}
+
+fn toolbar_pressed_fill() -> AdaptiveColor {
+    if tokens().number("workbench-high-contrast") == Some(1.0) {
+        color("sidebar-accent")
+    } else {
+        AdaptiveColor::new(
+            rgb(0x5b50e6).to_hsla().alpha(0.16),
+            rgb(0x9b92ff).to_hsla().alpha(0.22),
+        )
+    }
+}
+
 fn toolbar_action(
     shell: Rc<Shell>,
     doc: Rc<Document>,
@@ -298,20 +343,19 @@ fn toolbar_action(
     let down = doc.clone();
     let released = target.clone();
     let state = doc.clone();
-    let active = move || {
+    let active = computed(move || {
         let mark = match tool.glyph {
             "bold" => "bold",
             "italic" => "italic",
             "strikethrough" => "strike",
+            "inline-code" => "code",
             _ => return false,
         };
         state.gate.selection_view().track_selection();
         let _ = state.source.body_snapshot();
         state.gate.session().is_active(Some(mark), None)
-    };
-    icon_button_base(29.0)
-        .accessibility_label(tool.label)
-        .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active))
+    });
+    toolbar_icon_button(tool, move || active.get())
         .disabled(move || unavailable.get().is_some())
         .accessibility_hint(move || unavailable.get())
         .on_press_down(move |_: &()| {

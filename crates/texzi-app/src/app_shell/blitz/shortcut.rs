@@ -12,7 +12,7 @@ use nsh_platform_windows::{
 };
 use tokio::sync::mpsc;
 
-use super::{Blitz, Invocation, RETRY_SHORTCUT_INTERVAL, SHORTCUT_UNAVAILABLE, windows};
+use super::{Blitz, Feedback, Invocation, RETRY_SHORTCUT_INTERVAL, windows};
 
 pub(super) fn install(
     blitz: Rc<Blitz>,
@@ -49,7 +49,7 @@ pub(super) fn install(
         else {
             return;
         };
-        if untracked(|| blitz.feedback.try_get()).flatten() == Some(SHORTCUT_UNAVAILABLE) {
+        if untracked(|| blitz.feedback.try_get()).flatten() == Some(Feedback::ShortcutUnavailable) {
             let _ = blitz.feedback.try_set(None);
         }
         while let Some(notice) = queued.recv().await {

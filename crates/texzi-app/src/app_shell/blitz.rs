@@ -62,6 +62,12 @@ const WRITEBACK_UNCONFIRMED: &str =
 const COMPOSING: &str = "输入法组字中，提交后可按 Ctrl+Enter 回写。";
 const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，可在设置中更改。";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Feedback {
+    ShortcutUnavailable,
+    Copy(ClipboardWrite),
+}
+
 #[derive(Clone)]
 enum Invocation {
     Internal,
@@ -135,7 +141,7 @@ pub(super) struct Blitz {
     unconfirmed_drafts: Signal<UnconfirmedDrafts>,
     #[cfg(windows)]
     blocked_draft: Memo<bool>,
-    feedback: Signal<Option<&'static str>>,
+    feedback: Signal<Option<Feedback>>,
     show_safety: Signal<bool>,
     sending: Signal<bool>,
     editor_generation: Signal<u64>,
@@ -256,7 +262,7 @@ impl Blitz {
                 }
                 if available {
                     if untracked(|| blitz.feedback.try_get()).flatten()
-                        == Some(SHORTCUT_UNAVAILABLE)
+                        == Some(Feedback::ShortcutUnavailable)
                     {
                         let _ = blitz.feedback.try_set(None);
                     }
@@ -384,8 +390,8 @@ impl Blitz {
         }
     }
 
-    fn shortcut_feedback(&self) -> Option<&'static str> {
-        (self.shortcut_available() == Some(false)).then_some(SHORTCUT_UNAVAILABLE)
+    fn shortcut_feedback(&self) -> Option<Feedback> {
+        (self.shortcut_available() == Some(false)).then_some(Feedback::ShortcutUnavailable)
     }
 
     fn closed(&self) {
@@ -495,13 +501,30 @@ impl Blitz {
         let copy = nsh_core::element::set_clipboard(text);
         let feedback = self.feedback;
         spawn(async move {
-            let message = match copy.await {
-                ClipboardWrite::Written => "已复制草稿",
-                ClipboardWrite::Failed => "无法访问剪贴板，草稿仍在",
-                ClipboardWrite::Requested => "已请求复制草稿",
-            };
-            let _ = feedback.try_set(Some(message));
+            let _ = feedback.try_set(Some(Feedback::Copy(copy.await)));
         });
+    }
+
+    fn footer_status(&self) -> String {
+        let edit_status = self.gate.status.get();
+        match self.feedback.get() {
+            Some(Feedback::Copy(result)) => {
+                let message = match result {
+                    ClipboardWrite::Written => "已复制草稿",
+                    ClipboardWrite::Failed => "无法访问剪贴板，草稿仍在",
+                    ClipboardWrite::Requested => "已请求复制草稿",
+                };
+                if edit_status.is_empty() {
+                    message.into()
+                } else {
+                    format!("{message} · {edit_status}")
+                }
+            }
+            _ if !edit_status.is_empty() => edit_status,
+            Some(Feedback::ShortcutUnavailable) => SHORTCUT_UNAVAILABLE.into(),
+            None if self.external() => "Ctrl+Shift+C 复制 · Ctrl+Enter 回写".into(),
+            None => "Ctrl+Shift+C 复制 · Esc 关闭".into(),
+        }
     }
 
     fn external(&self) -> bool {
@@ -688,7 +711,6 @@ impl Blitz {
         let clear = self.clone();
         let status = self.clone();
         let editor_ui = self.clone();
-        let footer = self.clone();
         let title = self.clone();
         let blocked = self.clone();
         let busy = self.clone();
@@ -741,10 +763,17 @@ impl Blitz {
                     })))
                     .child(
                         view()
+                            .test_id("texzi.blitz.mode")
+                            .h(px(28.0))
+                            .p(px(2.0))
                             .flex_row()
+                            .items_center()
                             .flex_shrink_0()
+                            .gap(px(2.0))
                             .bg(move || color("surface-recessed"))
-                            .rounded(px(6.0))
+                            .border(px(1.0))
+                            .border_color(move || color("seam-strong"))
+                            .rounded(px(8.0))
                             .child(mode_button(self.clone(), "富文本", true))
                             .child(mode_button(self.clone(), "纯文本", false)),
                     )
@@ -840,18 +869,8 @@ impl Blitz {
                     .border_t(px(1.0))
                     .border_color(move || color("seam"))
                     .child(
-                        text(move || {
-                            let error = status.gate.status.get();
-                            if !error.is_empty() {
-                                error
-                            } else if let Some(feedback) = status.feedback.get() {
-                                feedback.to_owned()
-                            } else if footer.external() {
-                                "Ctrl+Shift+C 复制 · Ctrl+Enter 回写".into()
-                            } else {
-                                "Ctrl+Shift+C 复制 · Esc 关闭".into()
-                            }
-                        })
+                        text(move || status.footer_status())
+                        .test_id("texzi.blitz.status")
                         .text_color(move || color("muted-readable"))
                         .text_size(px(11.0))
                         .min_w(px(0.0))
@@ -883,18 +902,73 @@ impl Blitz {
 
 fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoElement {
     let active = blitz.gate.rich_mode;
+    let unavailable = {
+        let blitz = blitz.clone();
+        move || blitz.gate.busy() || blitz.sending.get()
+    };
     button()
-        .test_id(if rich { "texzi.blitz.rich" } else { "texzi.blitz.source" })
+        .test_id(if rich {
+            "texzi.blitz.rich"
+        } else {
+            "texzi.blitz.source"
+        })
         .accessibility_label(label)
-        .h(px(26.0))
-        .px(px(6.0))
+        .h(px(22.0))
+        .px(px(10.0))
+        .flex_row()
+        .gap(px(4.0))
         .items_center()
         .justify_center()
         .rounded(px(6.0))
+        .border(px(1.0))
+        .border_color(AdaptiveColor::TRANSPARENT)
         .selected(move || active.get() == rich)
-        .app_class("selected:bg-(--paper) hover:bg-(--pill-hover) focus-visible:ring-2 focus-visible:ring-(--iris)")
+        .disabled(unavailable.clone())
+        .app_class("hover:bg-(--pill-hover) focus-visible:outline-2 focus-visible:outline-ring")
+        .style_when(
+            move || active.get() == rich,
+            |style| {
+                style
+                    .bg(|| color("tab-active-bg"))
+                    .border_color(|| color("iris-border"))
+            },
+        )
+        .style_when(
+            move || {
+                active.get() == rich
+                    && nsh_core::element::tokens().number("workbench-high-contrast") != Some(1.0)
+            },
+            |style| {
+                style.shadow([nsh_core::BoxShadow {
+                    offset_y: px(1.0),
+                    blur: px(2.0),
+                    color: nsh_core::Color(0x0000001a),
+                    ..Default::default()
+                }])
+            },
+        )
+        .style_when(unavailable, |style| style.opacity(0.45))
         .on_press(move |_: &()| blitz.set_mode(rich))
-        .child(text(label).text_size(px(11.0)))
+        .child(crate::origami_icons::glyph(
+            if rich { "rich-mode" } else { "source-mode" },
+            12.0,
+        ))
+        .child(
+            text(label)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    color(if active.get() == rich {
+                        "selected-text"
+                    } else {
+                        "ink-2"
+                    })
+                })
+                .style_when(
+                    move || active.get() == rich,
+                    |style| style.font_weight(FontWeight::BOLD),
+                ),
+        )
 }
 
 fn custom_shortcut(keystroke: &str) -> bool {
@@ -1429,18 +1503,20 @@ mod tests {
         thread_local! {
             static TARGET: RefCell<Option<Rc<WritebackProbe>>> = const { RefCell::new(None) };
             static BLITZ: RefCell<Option<Rc<Blitz>>> = const { RefCell::new(None) };
+            static INITIAL_DRAFT: Cell<&'static str> = const { Cell::new(DRAFT) };
         }
 
         #[component]
         fn WritebackHost() -> impl IntoElement {
             let blitz = Blitz::new();
+            let draft = INITIAL_DRAFT.replace(DRAFT);
             let snapshot = blitz.source.snapshot().unwrap();
             blitz
                 .source
                 .edit_scoped(
                     snapshot.revision,
                     snapshot.view_epoch,
-                    vec![(0..0, DRAFT.into())],
+                    vec![(0..0, draft.into())],
                     ExternalSelections {
                         ranges: vec![(0, 0)],
                         primary: 0,
@@ -1475,6 +1551,10 @@ mod tests {
 
         impl MountedWriteback {
             fn new(probe: Option<Rc<WritebackProbe>>) -> Self {
+                Self::with_draft(probe, DRAFT)
+            }
+
+            fn with_draft(probe: Option<Rc<WritebackProbe>>, draft: &'static str) -> Self {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -1485,8 +1565,10 @@ mod tests {
                 core.set_environment(Environment {
                     os: Os::Windows,
                     window: dimensions,
+                    clipboard_write_result: true,
                     ..Default::default()
                 });
+                INITIAL_DRAFT.set(draft);
                 core.mount_root(&Root::of::<WritebackHost>());
                 let launcher = core
                     .commit()
@@ -1546,7 +1628,10 @@ mod tests {
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::ViewProps { id, props } => {
                             if let Some(label) = props.accessibility.label.as_deref()
-                                && matches!(label, "关闭闪写" | "纯文本" | "清空" | "复制" | "回写")
+                                && matches!(
+                                    label,
+                                    "关闭闪写" | "富文本" | "纯文本" | "清空" | "复制" | "回写"
+                                )
                             {
                                 self.controls.insert(
                                     label.to_owned(),
@@ -1720,6 +1805,85 @@ mod tests {
             let window = mounted.window.unwrap();
             assert!(!mounted.ctrl_enter(window));
             assert_eq!(mounted.window, Some(window));
+        }
+
+        #[test]
+        fn internal_blitz_copies_exact_markdown_in_both_modes_and_reports_the_actual_result() {
+            const COPY_DRAFT: &str = "# 中文笔记\n\n正文 😀 &amp;\n\n- [ ] 第一项\n- 第二项\n";
+            const REJECTED_EDIT: &str = "该富文本操作不能保真往返；请在纯文本视图编辑此结构";
+            let mut mounted = MountedWriteback::with_draft(None, COPY_DRAFT);
+
+            for (switch, rich, written, readback) in [
+                (None, true, true, "已复制草稿"),
+                (Some("纯文本"), false, true, "已复制草稿"),
+                (Some("富文本"), true, false, "无法访问剪贴板，草稿仍在"),
+            ] {
+                if let Some(mode) = switch {
+                    mounted.press(mode);
+                }
+                let blitz = mounted.blitz.clone();
+                let before = inspect(&mut mounted.core, move || {
+                    blitz.gate.status.set(REJECTED_EDIT.into());
+                    blitz.source.snapshot().unwrap()
+                });
+                mounted.pump();
+                assert_blitz_document(&mut mounted.core, &mounted.blitz, rich, COPY_DRAFT);
+                let (copy, disabled) = mounted.controls["复制"];
+                assert!(!disabled);
+                assert!(
+                    mounted
+                        .core
+                        .component_event(copy, EventKind::Press, &EventPayload::None)
+                );
+                let items = settle_blitz_layout(&mut mounted.core);
+                let writes = items
+                    .iter()
+                    .filter_map(|item| match item {
+                        MountItem::Command {
+                            command: Command::SetClipboard(text),
+                            ..
+                        } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(writes, [COPY_DRAFT]);
+                assert!(
+                    !items.iter().any(|item| matches!(item,
+                        MountItem::Text { text, .. } if text.visible_text().starts_with(readback)
+                    )),
+                    "no result before clipboard acknowledgement"
+                );
+                assert!(mounted.core.component_event(
+                    ROOT_ID,
+                    EventKind::ClipboardWrite,
+                    &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+                ));
+                assert_rendered_text(
+                    &settle_blitz_layout(&mut mounted.core),
+                    &format!("{readback} · {REJECTED_EDIT}"),
+                );
+                assert_blitz_document(&mut mounted.core, &mounted.blitz, rich, COPY_DRAFT);
+                let blitz = mounted.blitz.clone();
+                let after = inspect(&mut mounted.core, move || blitz.source.snapshot().unwrap());
+                assert_eq!(before.revision, after.revision);
+                assert_eq!(before.view_epoch, after.view_epoch);
+                assert_eq!(before.selections, after.selections);
+            }
+        }
+
+        #[test]
+        fn blitz_mode_and_copy_controls_are_disabled_during_composition() {
+            let mut mounted = MountedWriteback::new(None);
+            for composing in [true, false] {
+                let blitz = mounted.blitz.clone();
+                inspect(&mut mounted.core, move || {
+                    blitz.source.set_composing(composing)
+                });
+                mounted.pump();
+                for name in ["富文本", "纯文本", "复制"] {
+                    assert_eq!(mounted.controls[name].1, composing, "{name}");
+                }
+            }
         }
 
         #[test]

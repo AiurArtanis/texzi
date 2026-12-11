@@ -404,11 +404,14 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
         .gap(px(2.0))
         .children(CATEGORIES.iter().copied().map(move |category| {
             let icon = match category {
-                "外观" => Some("theme-palette"),
-                "Markdown" => Some("markdown-doc"),
-                "窗口与标签" => Some("layout-switch"),
-                "快捷键" => Some("keyboard"),
-                "关于与更新" => Some("update-download"),
+                "常用" => Some(("settings-general", 16.0)),
+                "编辑器" => Some(("settings-editor", 16.0)),
+                "文件与恢复" => Some(("settings-files", 16.0)),
+                "外观" => Some(("theme-palette", 15.0)),
+                "Markdown" => Some(("markdown-doc", 15.0)),
+                "窗口与标签" => Some(("layout-switch", 15.0)),
+                "快捷键" => Some(("keyboard", 15.0)),
+                "关于与更新" => Some(("update-download", 15.0)),
                 _ => None,
             };
             nsh_base::button()
@@ -442,7 +445,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                     })
                 })
                 .selected(move || section.get() == category)
-                .child(icon.map(|icon| crate::origami_icons::glyph(icon, 15.0)))
+                .child(icon.map(|(icon, size)| crate::origami_icons::glyph(icon, size)))
                 .child(text(category).text_size(px(font_size("label"))).style_when(
                     move || section.get() == category,
                     |style| style.font_weight(FontWeight::SEMIBOLD),

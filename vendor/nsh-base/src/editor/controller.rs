@@ -560,6 +560,10 @@ impl Ed {
     /// What follows a command: the state brought up to date, the view
     /// told, the app told, the caret shown.
     pub(crate) fn after(&self, outcome: Outcome) {
+        self.after_selection(outcome, false);
+    }
+
+    fn after_selection(&self, outcome: Outcome, pointer: bool) {
         match outcome {
             Outcome::Nothing => {}
             Outcome::Moved => {
@@ -578,7 +582,7 @@ impl Ed {
                     self.bump_text();
                 }
                 self.bump_selection();
-                self.report_selections();
+                self.report_selection(pointer);
                 self.report_search_position();
                 self.report_folds();
                 self.show_caret();
@@ -1121,7 +1125,7 @@ impl Ed {
         clicks: u32,
     ) {
         self.focus();
-        let selection = {
+        {
             let mut st = self.st.borrow_mut();
             let offset = st.offset_at(at);
             let word_chars = st.language.word_chars;
@@ -1173,10 +1177,8 @@ impl Ed {
                 scroll: self.scroll_offset(),
                 block: block.then_some(at),
             }));
-            st.selections.primary()
-        };
-        let _ = selection;
-        self.after(Outcome::Moved);
+        }
+        self.after_selection(Outcome::Moved, true);
     }
 
     /// The scroll views' offsets.
@@ -1195,7 +1197,7 @@ impl Ed {
                 st.selections = block;
             }
             self.bump_selection();
-            self.report_selections();
+            self.report_selection(true);
             self.show_caret();
             return;
         }
@@ -1227,7 +1229,7 @@ impl Ed {
             st.selections = Selections::new(all, index);
         }
         self.bump_selection();
-        self.report_selections();
+        self.report_selection(true);
         // Past the viewport's edge the view scrolls on its own, rather than
         // jumping to the caret.
         self.follow_drag_edge(page);
@@ -1517,16 +1519,24 @@ impl Ed {
     }
 
     pub(crate) fn report_selections(&self) {
+        self.report_selection(false);
+    }
+
+    fn report_selection(&self, pointer: bool) {
         // The external document publishes its selection synchronously. Let
         // its observers read the editor after the selection is reconciled.
         batch(|| {
             let mut st = self.st.borrow_mut();
             if let Some(ext) = st.buffer.external.clone() {
-                match ext.0.select(
-                    st.buffer.version(),
-                    st.buffer.external_epoch,
-                    super::ExternalSelections::from_internal(&st.selections),
-                ) {
+                let revision = st.buffer.version();
+                let epoch = st.buffer.external_epoch;
+                let selections = super::ExternalSelections::from_internal(&st.selections);
+                let result = if pointer {
+                    ext.0.select_from_pointer(revision, epoch, selections)
+                } else {
+                    ext.0.select(revision, epoch, selections)
+                };
+                match result {
                     Ok(snapshot) => {
                         st.buffer.external_epoch = snapshot.view_epoch;
                         if super::ExternalSelections::from_internal(&st.selections)
