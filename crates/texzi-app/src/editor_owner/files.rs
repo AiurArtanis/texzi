@@ -960,7 +960,7 @@ mod tests {
                 assert!(second.is_dirty().unwrap());
                 assert_eq!(
                     second.current_body().unwrap().to_utf8(),
-                    "# Original\nfirst B"
+                    b"# Original\nfirst B"
                 );
                 assert_eq!(fs::read(&canonical).unwrap(), winner);
 
@@ -1092,7 +1092,7 @@ mod tests {
                 assert!(source.is_dirty().unwrap());
                 assert_eq!(
                     source.current_body().unwrap().to_utf8(),
-                    "# Original\ndirty"
+                    b"# Original\ndirty"
                 );
                 assert_eq!(fs::read(&original).unwrap(), disk);
                 assert_eq!(fs::read(&redirected).unwrap(), disk);
