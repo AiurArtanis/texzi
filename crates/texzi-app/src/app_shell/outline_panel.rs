@@ -161,6 +161,7 @@ enum Side {
 pub(super) struct PaneState {
     width: Signal<f32>,
     height: Signal<f32>,
+    rich_reading_view: Signal<Option<nsh_core::NodeId>>,
     outline_width: Signal<f32>,
     outline_hovered: Signal<bool>,
     collapsed: Signal<bool>,
@@ -173,11 +174,22 @@ impl PaneState {
         Self {
             width: signal(0.0),
             height: signal(0.0),
+            rich_reading_view: signal(None),
             outline_width: signal(OUTLINE_DEFAULT_WIDTH),
             outline_hovered: signal(false),
             collapsed: signal(false),
             drawer: signal(false),
             viewport: signal((0, 0)),
+        }
+    }
+
+    pub(super) fn rich_view_mounted(self, node: nsh_core::NodeId) {
+        self.rich_reading_view.set(Some(node));
+    }
+
+    pub(super) fn rich_view_unmounted(self, node: nsh_core::NodeId) {
+        if untracked(|| self.rich_reading_view.try_get()) == Some(Some(node)) {
+            self.rich_reading_view.try_set(None);
         }
     }
 
@@ -939,6 +951,14 @@ fn outline_state(doc: &Rc<Document>) -> (Signal<Outline>, Memo<Option<usize>>) {
             .ranges
             .get(state.selections.primary)
             .map(|&(_, head)| head);
+        // ComponentRef attachment isn't reactive. Subscribe when the current
+        // rich view reports its first layout, then track its own reading state.
+        let Some(mounted) = target.auxiliary.rich_reading_view.get() else {
+            return caret;
+        };
+        if target.rich_reference.node() != Some(mounted) {
+            return caret;
+        }
         let Some(api) = target.rich_reference.api::<RichEditorApi>() else {
             return caret;
         };
@@ -1563,6 +1583,24 @@ mod tests {
             self.settle(core);
         }
 
+        fn scroll_prose(&mut self, core: &mut Core<ApproxTextEngine>, editor: NodeId, y: Points) {
+            let size = core.measure(editor).unwrap().frame.size;
+            let content = self.scrolls[&editor];
+            let offset = point(px(0.0), y);
+            assert!(y + size.height <= content.height);
+            core.set_scroll_offset(editor, offset, 0);
+            assert!(core.component_event(
+                editor,
+                EventKind::Scroll,
+                &EventPayload::Map(vec![
+                    ("offset", PayloadValue::Point(offset)),
+                    ("contentSize", PayloadValue::Size(content)),
+                    ("size", PayloadValue::Size(size)),
+                ]),
+            ));
+            self.settle(core);
+        }
+
         fn wait_for_label(&mut self, core: &mut Core<ApproxTextEngine>, label: &str) {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while !self.labels.values().any(|name| name == label) {
@@ -1898,26 +1936,13 @@ mod tests {
             }
         });
         let editor = mounted.anchor("rich-editor-document-scroll");
-        let size = core.measure(editor).unwrap().frame.size;
-        let content = mounted.scrolls[&editor];
-        let offset = point(px(0.0), px(1100.0));
-        assert!(offset.y + size.height <= content.height);
-        core.set_scroll_offset(editor, offset, 0);
-        assert!(core.component_event(
-            editor,
-            EventKind::Scroll,
-            &EventPayload::Map(vec![
-                ("offset", PayloadValue::Point(offset)),
-                ("contentSize", PayloadValue::Size(content)),
-                ("size", PayloadValue::Size(size)),
-            ]),
-        ));
-        mounted.settle(&mut core);
+        let prose_y = px(1100.0);
+        mounted.scroll_prose(&mut core, editor, prose_y);
         let (rich_position, source_byte) = inspect(&mut core, {
             let doc = doc.clone();
             move || {
                 let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
-                assert_eq!(api.scroll_top(), offset.y.0, "rich scroll feedback");
+                assert_eq!(api.scroll_top(), prose_y.0, "rich scroll feedback");
                 assert!(
                     api.viewport_caret_top().is_none(),
                     "caret should be offscreen"
@@ -1971,7 +1996,7 @@ mod tests {
         );
         inspect(&mut core, move || {
             let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
-            assert_eq!(api.scroll_top(), offset.y.0);
+            assert_eq!(api.scroll_top(), prose_y.0);
             assert_eq!(api.reading_anchor().unwrap().position(), rich_position);
             assert_eq!(
                 doc.gate.selection_view().snapshot().unwrap().selections,
@@ -1981,6 +2006,16 @@ mod tests {
             assert_eq!(after.revision, original.revision);
             assert_eq!(after.rope.to_string(), original.rope.to_string());
         });
+
+        core.set_scroll_offset(scroller, point(px(0.0), px(0.0)), 0);
+        mounted.scroll_prose(&mut core, editor, px(0.0));
+        assert_eq!(mounted.anchor("rich-editor-document-scroll"), editor);
+        assert!(mounted.selected.iter().any(|id| {
+            mounted
+                .labels
+                .get(id)
+                .is_some_and(|label| label == "H1 第一章")
+        }));
     }
 
     #[test]

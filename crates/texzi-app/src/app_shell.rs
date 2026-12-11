@@ -4269,7 +4269,15 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let focus_doc = rich_focus_doc.clone();
                 let editing_focus = focus_doc.editing_focus;
                 let switching_mode = focus_doc.pending_mode.get_untracked().is_some();
-                cleanup(move || clear_editor_focus(editing_focus, true));
+                let outline = focus_doc.auxiliary;
+                let outline_view = Rc::new(Cell::new(None));
+                let unmounted_outline_view = outline_view.clone();
+                cleanup(move || {
+                    clear_editor_focus(editing_focus, true);
+                    if let Some(node) = unmounted_outline_view.get() {
+                        outline.rich_view_unmounted(node);
+                    }
+                });
                 let blur_shell = focus_shell.clone();
                 let blur_doc = focus_doc.clone();
                 let focus: Rc<dyn Fn()> =
@@ -4326,6 +4334,17 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                         view()
                             .element_ref(&focus_scope)
                             .test_id("texzi.rich.focus-scope")
+                            .on_layout(move |bounds: &Bounds<Points>| {
+                                if bounds.size.width > px(0.0)
+                                    && bounds.size.height > px(0.0)
+                                    && let Some(node) = rich_reference.node()
+                                    && outline_view.get() != Some(node)
+                                    && rich_reference.api::<RichEditorApi>().is_some()
+                                {
+                                    outline_view.set(Some(node));
+                                    outline.rich_view_mounted(node);
+                                }
+                            })
                             .flex_1()
                             .min_w(px(0.0))
                             .min_h(px(0.0))
