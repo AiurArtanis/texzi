@@ -145,6 +145,11 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
         let _ = next_frame().await;
         let _ = mounted.try_set(true);
     });
+    // Only documents with display equations need the live viewport geometry.
+    let has_display_equations = {
+        let gate = doc.gate.clone();
+        computed(move || gate.has_display_equations())
+    };
     let anchors = {
         let shell = shell.clone();
         let doc = doc.clone();
@@ -154,6 +159,7 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
                 || !active_editor(&shell, &doc, second)
                 || doc.controls.open()
                 || doc.gate.equation_editor().is_some()
+                || !has_display_equations.get()
             {
                 return Vec::new();
             }

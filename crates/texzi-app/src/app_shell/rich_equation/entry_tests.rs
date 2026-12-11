@@ -27,9 +27,24 @@ thread_local! {
 
 #[component]
 fn EquationEntryWorkbench() -> impl IntoElement {
+    render_equation_workbench(SOURCE)
+}
+
+const FORMULA_TARGET: &str = "Formula target";
+
+#[component]
+fn EquationRevisionWorkbench() -> impl IntoElement {
+    let source = format!(
+        "{FORMULA_TARGET}\n\nInline $a$.\n\n{}",
+        "Viewport filler.\n\n".repeat(80)
+    );
+    render_equation_workbench(&source)
+}
+
+fn render_equation_workbench(source: &str) -> impl IntoElement + use<> {
     let shell = Shell::new();
     let left = shell.add_with_mode(
-        NativeView::fixture(SOURCE),
+        NativeView::fixture(source),
         Some(r"C:\texzi-test\equation-action.md".into()),
         Some(true),
     );
@@ -149,6 +164,117 @@ fn inspect_editor<T: 'static>(
 
 fn open_formula(core: &mut Core<ApproxTextEngine>, doc: &Rc<Document>) -> Option<EquationEditor> {
     inspect_editor(core, doc, |doc| doc.gate.equation_editor())
+}
+
+#[test]
+fn display_entry_tracks_editor_revision_and_visible_range() {
+    let size = Size::new(px(1100.0), px(630.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        ..Default::default()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<EquationRevisionWorkbench>(|| ()));
+    let mut controls = Controls::new();
+    settle(&mut core, &mut controls);
+    let Workbench { left, right, .. } =
+        WORKBENCH.with(|workbench| workbench.take().expect("mounted editor panes"));
+    let session = left.gate.session();
+    let entries =
+        |core: &Core<ApproxTextEngine>, controls: &Controls| button_ids(core, controls, "编辑公式");
+    let display_equations = |core: &mut Core<ApproxTextEngine>| {
+        inspect_editor(core, &left, |doc| {
+            let mut kinds = Vec::new();
+            doc.gate
+                .session()
+                .state()
+                .doc()
+                .descendants(&mut |node, _, _, _| {
+                    if node.ty().name() == "quietEquation" {
+                        kinds.push(node.attrs()["display"].as_bool().unwrap());
+                    }
+                    true
+                });
+            assert!(
+                kinds.contains(&false),
+                "fixture retains its inline equation"
+            );
+            kinds.into_iter().filter(|&display| display).count()
+        })
+    };
+    assert_eq!(display_equations(&mut core), 0);
+    assert!(entries(&core, &controls).is_empty());
+
+    inspect_editor(&mut core, &left, |doc| {
+        let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+        api.set_selection(1, 1 + FORMULA_TARGET.len() as u32);
+        for input in ["$", "$", "y", "$", "$"] {
+            api.insert_text(input.to_owned());
+        }
+    });
+    settle(&mut core, &mut controls);
+    assert_eq!(display_equations(&mut core), 1);
+    let right_selection = right.gate.session().state().selection().to_json();
+    let visible = entries(&core, &controls);
+    assert_eq!(visible.len(), 1);
+    press(&mut core, &mut controls, visible[0]);
+    let form = open_formula(&mut core, &left).expect("mounted display entry opens");
+    assert!(form.block);
+    assert_eq!(form.latex, "y");
+    let done = button_ids(&core, &controls, "完成公式编辑");
+    assert_eq!(done.len(), 1);
+    press(&mut core, &mut controls, done[0]);
+
+    for (top, expected) in [(1200.0, 0), (0.0, 1)] {
+        inspect_editor(&mut core, &left, move |doc| {
+            doc.rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .set_scroll_top(top);
+        });
+        settle(&mut core, &mut controls);
+        let actual = inspect_editor(&mut core, &left, |doc| {
+            doc.rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .scroll_top()
+        });
+        assert_eq!(actual, top);
+        assert_eq!(
+            entries(&core, &controls).len(),
+            expected,
+            "scroll top {top}"
+        );
+    }
+
+    // The panes share a document. Check independence while the document is
+    // unchanged; edits and history can remap the sibling's selection.
+    assert_eq!(
+        right.gate.session().state().selection().to_json(),
+        right_selection
+    );
+    inspect_editor(&mut core, &left, |doc| doc.gate.shell_history(true)).unwrap();
+    settle(&mut core, &mut controls);
+    assert_eq!(display_equations(&mut core), 0);
+    assert!(entries(&core, &controls).is_empty());
+    assert!(left.gate.session() == session);
+
+    inspect_editor(&mut core, &left, |doc| doc.gate.to_source());
+    settle(&mut core, &mut controls);
+    assert!(!left.displayed_rich());
+    inspect_editor(&mut core, &left, |doc| doc.gate.to_rich());
+    settle(&mut core, &mut controls);
+    assert!(left.displayed_rich());
+    assert!(left.gate.session() != session);
+    assert_eq!(display_equations(&mut core), 0);
+    assert!(entries(&core, &controls).is_empty());
 }
 
 fn box_at(x: f32, y: f32, width: f32, height: f32) -> Bounds<Points> {
