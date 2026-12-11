@@ -161,7 +161,8 @@ pub fn register_native_shortcut(
     Some(registration)
 }
 
-/// Releases only this current owner, even if the same chord has a new owner.
+/// Releases only this owner, even if the same chord has a new owner.
+/// Run on the registering UI thread; `NativeShortcutOwner::revoke` is thread-safe.
 pub fn unregister_native_shortcut(owner: &Arc<NativeShortcutOwner>) {
     owner.revoke();
     remove(
@@ -280,28 +281,43 @@ pub(crate) fn destroyed(hwnd: HWND) {
     remove(|key| key.registration.hwnd == hwnd.0 as usize);
 }
 
+pub(crate) fn stop_native(surface: &Surface) {
+    release(take_native_for(surface));
+}
+
+fn take_native_for(surface: &Surface) -> Vec<HotKey> {
+    take_matching(|key| {
+        matches!(&key.delivery, Delivery::Native(_)) && std::ptr::eq(key.surface.as_ptr(), surface)
+    })
+}
+
 fn remove(matches: impl Fn(&HotKey) -> bool) {
-    let removed: Vec<HotKey> = HOT_KEYS.with(|h| {
+    release(take_matching(matches));
+}
+
+fn take_matching(matches: impl Fn(&HotKey) -> bool) -> Vec<HotKey> {
+    HOT_KEYS.with(|h| {
         let mut keys = h.borrow_mut();
         let (removed, kept) = std::mem::take(&mut *keys).into_iter().partition(matches);
         *keys = kept;
         removed
-    });
-    release(removed);
+    })
 }
 
 fn release(keys: Vec<HotKey>) {
+    release_with(keys, |registration| {
+        // SAFETY: a hot key this thread registered on a window of its own.
+        let _ =
+            unsafe { UnregisterHotKey(Some(HWND(registration.hwnd as *mut _)), registration.id) };
+    });
+}
+
+fn release_with(keys: Vec<HotKey>, mut unregister: impl FnMut(NativeShortcutRegistration)) {
     for key in keys {
         if let Delivery::Native(native) = &key.delivery {
             native.owner.revoke();
         }
-        // SAFETY: a hot key this thread registered on a window of its own.
-        let _ = unsafe {
-            UnregisterHotKey(
-                Some(HWND(key.registration.hwnd as *mut _)),
-                key.registration.id,
-            )
-        };
+        unregister(key.registration);
     }
 }
 
@@ -408,5 +424,57 @@ mod tests {
         owner.revoke();
         delivery.pressed(registration, chord(0x42, MOD_WIN), 2, || panic!("revoked"));
         assert_eq!(*sent.borrow(), [registration]);
+    }
+
+    #[test]
+    fn stopping_a_surface_releases_only_its_native_hot_keys_before_restart() {
+        let surface = Surface::new(Default::default());
+        let other = Surface::new(Default::default());
+        let owner = Arc::new(NativeShortcutOwner::default());
+        let other_owner = Arc::new(NativeShortcutOwner::default());
+        let native = |owner| {
+            Delivery::Native(Rc::new(NativeDelivery {
+                owner,
+                on_press: Box::new(|_| panic!("no native input in this test")),
+                last_message_time: Cell::new(None),
+            }))
+        };
+        let insert = |surface: &Rc<Surface>, delivery| {
+            let registration = NativeShortcutRegistration {
+                hwnd: 0x100,
+                id: next_id().unwrap(),
+                vk: 0x42,
+                modifiers: MOD_WIN.0 as u16,
+            };
+            HOT_KEYS.with(|keys| {
+                keys.borrow_mut().push(HotKey {
+                    delivery,
+                    registration,
+                    surface: Rc::downgrade(surface),
+                })
+            });
+            registration
+        };
+        let old = insert(&surface, native(owner.clone()));
+        let ordinary = insert(&surface, Delivery::Menu(7));
+        let unrelated = insert(&other, native(other_owner.clone()));
+
+        let mut released = Vec::new();
+        release_with(take_native_for(&surface), |key| released.push(key));
+        assert_eq!(released, [old]);
+        assert!(!owner.is_active());
+        assert!(other_owner.is_active());
+        let successor = insert(&surface, native(Arc::new(NativeShortcutOwner::default())));
+        assert_eq!(successor.hwnd, old.hwnd);
+        assert_ne!(successor.id, old.id);
+        let remaining = take_matching(|_| true);
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|key| key.registration)
+                .collect::<Vec<_>>(),
+            [ordinary, unrelated, successor]
+        );
+        assert!(matches!(&remaining[0].delivery, Delivery::Menu(7)));
     }
 }

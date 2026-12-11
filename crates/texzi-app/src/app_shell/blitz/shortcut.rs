@@ -57,7 +57,13 @@ pub(super) fn install(
                 return;
             }
             let draft_open = blitz.window.borrow().is_some();
-            let action = notice.consume(&owner, registration, draft_open, Source::confirm);
+            let action = notice.consume(
+                &owner,
+                registration,
+                draft_open,
+                windows::foreground_is,
+                Source::confirm,
+            );
             if !active() {
                 return;
             }
@@ -118,15 +124,41 @@ struct Source {
 }
 
 impl Source {
-    fn capture() -> Option<Self> {
-        let identity = windows::ShortcutSource::capture()?;
-        let display = display_for_window(identity.window());
-        let target = identity.target(display);
-        identity.is_current().then_some(Self {
-            identity,
-            target,
-            display,
-        })
+    fn capture() -> Capture<Self> {
+        let Some(window) = windows::foreground_window() else {
+            return Capture::CopyOnly {
+                window: None,
+                display: None,
+            };
+        };
+        let Some(identity) = windows::ShortcutSource::capture(window) else {
+            if !windows::foreground_is(window) {
+                return Capture::Changed;
+            }
+            let display = display_for_window(window);
+            return if windows::foreground_is(window) {
+                Capture::CopyOnly {
+                    window: Some(window),
+                    display,
+                }
+            } else {
+                Capture::Changed
+            };
+        };
+        if !identity.is_current() {
+            return Capture::Changed;
+        }
+        let target = identity.target();
+        let display = display_for_window(window);
+        if identity.is_current() {
+            Capture::Bound(Self {
+                identity,
+                target: target.map(|target| target.on_display(display)),
+                display,
+            })
+        } else {
+            Capture::Changed
+        }
     }
 
     fn confirm(self) -> Option<Invocation> {
@@ -141,10 +173,19 @@ impl Source {
     }
 }
 
+enum Capture<S> {
+    Bound(S),
+    CopyOnly {
+        window: Option<usize>,
+        display: Option<DisplayId>,
+    },
+    Changed,
+}
+
 struct Notice<I, S> {
     owner: Arc<NativeShortcutOwner>,
     registration: I,
-    source: Option<S>,
+    source: Capture<S>,
 }
 
 enum Action {
@@ -157,7 +198,7 @@ impl<I: Eq, S> Notice<I, S> {
         transmit: &mpsc::Sender<Self>,
         owner: &Arc<NativeShortcutOwner>,
         registration: I,
-        capture: impl FnOnce() -> Option<S>,
+        capture: impl FnOnce() -> Capture<S>,
     ) {
         if !owner.is_active() {
             return;
@@ -181,6 +222,7 @@ impl<I: Eq, S> Notice<I, S> {
         owner: &Arc<NativeShortcutOwner>,
         registration: I,
         draft_open: bool,
+        same_window: impl FnOnce(usize) -> bool,
         confirm: impl FnOnce(S) -> Option<Invocation>,
     ) -> Option<Action> {
         if !Arc::ptr_eq(owner, &self.owner)
@@ -192,7 +234,18 @@ impl<I: Eq, S> Notice<I, S> {
         if draft_open {
             return Some(Action::FocusDraft);
         }
-        let invocation = confirm(self.source?)?;
+        let invocation = match self.source {
+            Capture::Bound(source) => confirm(source)?,
+            Capture::CopyOnly { window, display } => {
+                if let Some(window) = window
+                    && !same_window(window)
+                {
+                    return None;
+                }
+                Invocation::Unavailable(display)
+            }
+            Capture::Changed => return None,
+        };
         owner.is_active().then_some(Action::Open(invocation))
     }
 }
@@ -221,29 +274,47 @@ mod tests {
         root: u32,
         focus: u32,
         caret: usize,
+        caret_rect: [i32; 4],
     }
 
     const A: Snapshot = Snapshot {
         root: 4,
         focus: 42,
         caret: 5,
+        caret_rect: [20, 10, 21, 29],
     };
     const B: Snapshot = Snapshot {
         root: 7,
         focus: 75,
         caret: 2,
+        caret_rect: [8, 10, 9, 29],
     };
 
     #[test]
     fn queued_blitz_shortcut_confirms_a_and_rejects_b_or_a_changed_caret() {
         let owner = Arc::new(NativeShortcutOwner::default());
         let (send, mut receive) = mpsc::channel(1);
-        for (current, opens) in [(A, true), (B, false), (Snapshot { caret: 11, ..A }, false)] {
-            Notice::enqueue(&send, &owner, CHORD, || Some(A));
+        for (current, opens) in [
+            (A, true),
+            (B, false),
+            (Snapshot { caret: 11, ..A }, false),
+            (
+                Snapshot {
+                    caret_rect: [30, 10, 31, 29],
+                    ..A
+                },
+                false,
+            ),
+        ] {
+            Notice::enqueue(&send, &owner, CHORD, || Capture::Bound(A));
             let queued = receive.try_recv().unwrap();
-            let actual = queued.consume(&owner, CHORD, false, |snapshot| {
-                (snapshot == current).then_some(Invocation::Unavailable(None))
-            });
+            let actual = queued.consume(
+                &owner,
+                CHORD,
+                false,
+                |_| unreachable!(),
+                |snapshot| (snapshot == current).then_some(Invocation::Unavailable(None)),
+            );
             assert_eq!(
                 matches!(actual, Some(Action::Open(Invocation::Unavailable(None)))),
                 opens
@@ -252,28 +323,120 @@ mod tests {
     }
 
     #[test]
+    fn cold_shortcut_can_open_copy_only_without_a_source_but_rejects_a_known_change() {
+        let owner = Arc::new(NativeShortcutOwner::default());
+        let (send, mut receive) = mpsc::channel::<Notice<Registration, Snapshot>>(1);
+        Notice::enqueue(&send, &owner, CHORD, || Capture::CopyOnly {
+            window: None,
+            display: None,
+        });
+        assert!(matches!(
+            receive.try_recv().unwrap().consume(
+                &owner,
+                CHORD,
+                false,
+                |_| unreachable!(),
+                |_| { panic!("a missing source must never trigger a late capture") }
+            ),
+            Some(Action::Open(Invocation::Unavailable(None)))
+        ));
+
+        let copy_on_a = || Capture::CopyOnly {
+            window: Some(A.root as usize),
+            display: Some(DisplayId(71)),
+        };
+        Notice::enqueue(&send, &owner, CHORD, copy_on_a);
+        assert!(matches!(
+            receive.try_recv().unwrap().consume(
+                &owner,
+                CHORD,
+                false,
+                |window| window == A.root as usize,
+                |_| panic!("copy-only must never acquire an Edit")
+            ),
+            Some(Action::Open(Invocation::Unavailable(Some(DisplayId(71)))))
+        ));
+        Notice::enqueue(&send, &owner, CHORD, copy_on_a);
+        assert!(
+            receive
+                .try_recv()
+                .unwrap()
+                .consume(
+                    &owner,
+                    CHORD,
+                    false,
+                    |window| window == B.root as usize,
+                    |_| panic!("copy-only must never rebind to B")
+                )
+                .is_none()
+        );
+
+        Notice::enqueue(&send, &owner, CHORD, || Capture::Changed);
+        assert!(
+            receive
+                .try_recv()
+                .unwrap()
+                .consume(
+                    &owner,
+                    CHORD,
+                    false,
+                    |_| unreachable!(),
+                    |_| { panic!("a changed native source must never trigger a late capture") }
+                )
+                .is_none()
+        );
+
+        Notice::enqueue(&send, &owner, CHORD, copy_on_a);
+        owner.revoke();
+        assert!(
+            receive
+                .try_recv()
+                .unwrap()
+                .consume(
+                    &owner,
+                    CHORD,
+                    false,
+                    |_| unreachable!(),
+                    |_| { panic!("an old registration cannot open even a copy-only draft") }
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
     fn queued_blitz_shortcut_preserves_copy_only_and_refocuses_existing_draft() {
         let owner = Arc::new(NativeShortcutOwner::default());
         let (send, mut receive) = mpsc::channel(1);
-        Notice::enqueue(&send, &owner, CHORD, || Some(A));
+        Notice::enqueue(&send, &owner, CHORD, || Capture::Bound(A));
         Notice::enqueue(&send, &owner, CHORD, || {
             panic!("cannot capture behind a pending receipt")
         });
         let notice = receive.try_recv().unwrap();
         assert!(matches!(
-            notice.consume(&owner, CHORD, false, |_| Some(Invocation::Unavailable(
-                None
-            ))),
+            notice.consume(
+                &owner,
+                CHORD,
+                false,
+                |_| unreachable!(),
+                |_| Some(Invocation::Unavailable(None))
+            ),
             Some(Action::Open(Invocation::Unavailable(None)))
         ));
         assert!(receive.try_recv().is_err(), "one delivery, then empty");
 
-        Notice::enqueue(&send, &owner, CHORD, || None::<Snapshot>);
+        Notice::enqueue(&send, &owner, CHORD, || Capture::<Snapshot>::CopyOnly {
+            window: Some(A.root as usize),
+            display: Some(DisplayId(71)),
+        });
         let notice = receive.try_recv().unwrap();
         assert!(matches!(
-            notice.consume(&owner, CHORD, true, |_| panic!(
-                "keep existing draft and ticket"
-            )),
+            notice.consume(
+                &owner,
+                CHORD,
+                true,
+                |_| unreachable!(),
+                |_| panic!("keep existing draft and ticket")
+            ),
             Some(Action::FocusDraft)
         ));
     }
@@ -288,34 +451,48 @@ mod tests {
             Registration("workbench", 42, "ctrl+alt+f9"),
             Registration("workbench", 41, "meta+b"),
         ] {
-            Notice::enqueue(&send, &owner, CHORD, || Some(A));
+            Notice::enqueue(&send, &owner, CHORD, || Capture::Bound(A));
             assert!(
                 receive
                     .try_recv()
                     .unwrap()
-                    .consume(&owner, wrong, true, |_| panic!(
-                        "wrong registration reached confirm"
-                    ))
+                    .consume(
+                        &owner,
+                        wrong,
+                        true,
+                        |_| unreachable!(),
+                        |_| panic!("wrong registration reached confirm")
+                    )
                     .is_none()
             );
         }
-        Notice::enqueue(&send, &owner, CHORD, || Some(A));
+        Notice::enqueue(&send, &owner, CHORD, || Capture::Bound(A));
         assert!(
             receive
                 .try_recv()
                 .unwrap()
-                .consume(&newer, CHORD, true, |_| panic!("old owner reached confirm"))
+                .consume(
+                    &newer,
+                    CHORD,
+                    true,
+                    |_| unreachable!(),
+                    |_| panic!("old owner reached confirm")
+                )
                 .is_none()
         );
-        Notice::enqueue(&send, &owner, CHORD, || Some(A));
+        Notice::enqueue(&send, &owner, CHORD, || Capture::Bound(A));
         owner.revoke();
         assert!(
             receive
                 .try_recv()
                 .unwrap()
-                .consume(&owner, CHORD, true, |_| panic!(
-                    "revoked owner reached confirm"
-                ))
+                .consume(
+                    &owner,
+                    CHORD,
+                    true,
+                    |_| unreachable!(),
+                    |_| panic!("revoked owner reached confirm")
+                )
                 .is_none()
         );
         Notice::enqueue(&send, &owner, CHORD, || {
@@ -366,7 +543,6 @@ mod tests {
         let _clock = clock.enter();
         let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
         core.mount_root(&Root::of::<RetryShortcuts>());
-        let (default, custom) = REGISTRATIONS.with(|record| record.take().unwrap());
         let pump = |core: &mut Core<ApproxTextEngine>| {
             for _ in 0..8 {
                 core.run_component_tasks();
@@ -375,6 +551,8 @@ mod tests {
             }
         };
         pump(&mut core);
+        let (default, custom) =
+            REGISTRATIONS.with(|record| record.take().expect("mounted shortcut retry fixture"));
         assert_eq!(*default.borrow(), [None, Some(false)]);
         assert_eq!(*custom.borrow(), [None, Some(false)]);
         clock.advance_to(now() + RETRY_SHORTCUT_INTERVAL - Duration::from_millis(1));

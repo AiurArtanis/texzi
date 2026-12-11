@@ -60,11 +60,14 @@ struct FocusIdentity {
     root: WindowIdentity,
     focus: Option<WindowIdentity>,
     caret: Option<WindowIdentity>,
+    caret_rect: Option<[i32; 4]>,
 }
 
 impl FocusIdentity {
-    fn read() -> Option<Self> {
-        let window = foreground();
+    fn read(window: HWND) -> Option<Self> {
+        if foreground() != window {
+            return None;
+        }
         let root = WindowIdentity::read(window)?;
         // SAFETY: GetAncestor takes a borrowed window handle.
         if unsafe { GetAncestor(window, GA_ROOT) } != window {
@@ -83,10 +86,15 @@ impl FocusIdentity {
                 WindowIdentity::read(hwnd).map(Some)
             }
         };
+        let caret = optional(info.hwndCaret)?;
         let result = Self {
             root,
             focus: optional(info.hwndFocus)?,
-            caret: optional(info.hwndCaret)?,
+            caret,
+            caret_rect: caret.map(|_| {
+                let rect = info.rcCaret;
+                [rect.left, rect.top, rect.right, rect.bottom]
+            }),
         };
         (foreground() == window).then_some(result)
     }
@@ -104,8 +112,8 @@ pub(super) struct ShortcutSource {
 }
 
 impl ShortcutSource {
-    pub(super) fn capture() -> Option<Self> {
-        let focus = FocusIdentity::read()?;
+    pub(super) fn capture(window: usize) -> Option<Self> {
+        let focus = FocusIdentity::read(window as HWND)?;
         let mut processes = Vec::<ProcessIdentity>::with_capacity(3);
         for window in [Some(focus.root), focus.focus, focus.caret]
             .into_iter()
@@ -122,23 +130,18 @@ impl ShortcutSource {
                 created,
             });
         }
-        let source = Self { focus, processes };
-        source.is_current().then_some(source)
-    }
-
-    pub(super) fn window(&self) -> usize {
-        self.focus.root.hwnd
+        Some(Self { focus, processes })
     }
 
     pub(super) fn is_current(&self) -> bool {
         self.processes.iter().all(|process| {
             process_alive(&process.handle)
                 && process_creation(&process.handle) == Some(process.created)
-        }) && FocusIdentity::read().as_ref() == Some(&self.focus)
+        }) && FocusIdentity::read(self.focus.root.hwnd as HWND).as_ref() == Some(&self.focus)
     }
 
-    pub(super) fn target(&self, display: Option<DisplayId>) -> Option<Target> {
-        Target::capture(self, display, Instant::now() + SHORTCUT_READ_BUDGET)
+    pub(super) fn target(&self) -> Option<Target> {
+        Target::capture(self, Instant::now() + SHORTCUT_READ_BUDGET)
     }
 }
 
@@ -177,11 +180,7 @@ pub(super) enum TargetFocus {
 }
 
 impl Target {
-    fn capture(
-        source: &ShortcutSource,
-        display: Option<DisplayId>,
-        deadline: Instant,
-    ) -> Option<Self> {
+    fn capture(source: &ShortcutSource, deadline: Instant) -> Option<Self> {
         let WindowIdentity { hwnd, thread, pid } = source.focus.root;
         let window = hwnd as HWND;
         if pid == std::process::id() {
@@ -214,8 +213,13 @@ impl Target {
             facts,
             integrity,
             caption: "回填目标：原输入框".into(),
-            display,
+            display: None,
         })
+    }
+
+    pub(super) fn on_display(mut self, display: Option<DisplayId>) -> Self {
+        self.display = display;
+        self
     }
 
     pub(super) fn confirm_shortcut(mut self) -> Option<Self> {
@@ -367,6 +371,15 @@ fn is_blitz(window: HWND) -> bool {
 fn foreground() -> HWND {
     // SAFETY: No parameters or retained resources.
     unsafe { GetForegroundWindow() }
+}
+
+pub(super) fn foreground_window() -> Option<usize> {
+    let window = foreground();
+    (!window.is_null()).then_some(window as usize)
+}
+
+pub(super) fn foreground_is(window: usize) -> bool {
+    foreground() == window as HWND
 }
 
 fn thread_process(window: HWND) -> Option<(u32, u32)> {

@@ -596,6 +596,8 @@ impl Surface {
 
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
+        // A native callback belongs to this engine even if the HWND survives.
+        crate::global_shortcut::stop_native(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
