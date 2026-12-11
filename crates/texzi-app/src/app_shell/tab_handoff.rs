@@ -202,15 +202,18 @@ fn retire_source(shell: &Rc<Shell>, target: Target) {
             shell.settings_tab.set(SettingsTab::Closed);
             shell.settings_pane.set(None);
         }
-        Target::Secondary(id) => {
-            let first_uses_same_file = shell.primary().is_some_and(|doc| doc.id == id);
+        Target::Secondary(_) => {
+            let Some(moved) = document(shell, target) else {
+                return;
+            };
             shell.leave_second_group();
-            if !first_uses_same_file {
-                shell.docs.update(|docs| docs.retain(|doc| doc.id != id));
-            }
+            shell
+                .docs
+                .update(|docs| docs.retain(|doc| !Rc::ptr_eq(doc, &moved)));
         }
         Target::Document(id) => {
             if let Some(second) = shell.split.get().filter(|second| second.id == id) {
+                session_recovery::keep_scroll(&second);
                 shell.docs.update(|docs| {
                     if let Some(doc) = docs.iter_mut().find(|doc| doc.id == id) {
                         *doc = second;
@@ -766,6 +769,21 @@ mod tests {
                 .is_some_and(|entry| Rc::ptr_eq(&entry, &paired))
         );
         assert_eq!(paired.gate.recovery_selection().unwrap(), before);
+
+        // When a transfer is eventually allowed, finalizing the right view
+        // must remove its exact instance, leaving the original document tab.
+        retire_source(&shell, target);
+        assert!(shell.split.get().is_none());
+        assert!(
+            shell
+                .docs
+                .with(|docs| docs.iter().any(|entry| Rc::ptr_eq(entry, &doc)))
+        );
+        assert!(
+            shell
+                .primary()
+                .is_some_and(|active| Rc::ptr_eq(&active, &other))
+        );
         ATTACHED.set(true);
         view()
     }
