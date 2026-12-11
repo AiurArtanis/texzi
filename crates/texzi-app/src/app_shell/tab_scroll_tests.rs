@@ -201,6 +201,7 @@ fn visible_scroll_feedback(
     offset: Point<Points>,
     size: Size<Points>,
 ) -> bool {
+    core.set_scroll_offset(id, offset, u32::MAX);
     core.component_event(
         id,
         EventKind::Scroll,
@@ -209,6 +210,14 @@ fn visible_scroll_feedback(
             ("size", PayloadValue::Size(size)),
         ]),
     )
+}
+
+fn acknowledge_scroll(core: &mut Core<ApproxTextEngine>, id: NodeId, offset: Point<Points>) {
+    let (_, content, viewport, _) = core.scroll_listener(id).expect("mounted scroll listener");
+    assert!(viewport.width > px(0.0) && viewport.height > px(0.0));
+    assert!(offset.x <= (content.width - viewport.width).max(px(0.0)));
+    assert!(offset.y <= (content.height - viewport.height).max(px(0.0)));
+    assert!(visible_scroll_feedback(core, id, offset, viewport));
 }
 
 fn scroll_nodes(scrolls: &[(NodeId, Point<Points>)], rich: bool) -> Vec<(NodeId, Point<Points>)> {
@@ -266,7 +275,7 @@ fn tab_scroll_mounts_in_place_and_survives_switching_again_before_feedback() {
         });
         mounts.pump(&mut core);
         for (id, offset) in scroll_nodes(&mounts.scrolls, rich) {
-            assert!(visible_scroll_feedback(&mut core, id, offset, size));
+            acknowledge_scroll(&mut core, id, offset);
         }
         mounts.press_document(&mut core, SECOND);
         assert_eq!(
@@ -295,14 +304,14 @@ fn tab_scroll_mounts_in_place_and_survives_switching_again_before_feedback() {
         );
         mounts.press_document(&mut core, FIRST);
         let second_mount = scroll_nodes(&mounts.initial_scrolls, rich);
-        let layout = EventPayload::Layout(Bounds::new(Point::default(), size));
         for ((old, _), &(current, _)) in first_mount.into_iter().zip(&second_mount) {
             assert_ne!(old, current);
+            let frame = core.measure(current).unwrap().frame;
             assert!(!visible_scroll_feedback(
                 &mut core,
                 old,
                 Point::default(),
-                size
+                frame.size
             ));
             assert!(visible_scroll_feedback(
                 &mut core,
@@ -310,6 +319,7 @@ fn tab_scroll_mounts_in_place_and_survives_switching_again_before_feedback() {
                 Point::default(),
                 Size::default()
             ));
+            let layout = EventPayload::Layout(frame);
             assert!(core.component_event(current, EventKind::Layout, &layout));
             assert!(core.component_event(current, EventKind::Layout, &layout));
         }
@@ -321,15 +331,13 @@ fn tab_scroll_mounts_in_place_and_survives_switching_again_before_feedback() {
                     .iter()
                     .filter(|&&(id, p)| id == current && p == offset)
                     .count(),
-                1
+                1,
+                "rich={rich}, node={current}, offset={offset:?}, commands={:?}",
+                mounts.scrolls
             );
-            assert!(visible_scroll_feedback(&mut core, current, offset, size));
-            assert!(visible_scroll_feedback(
-                &mut core,
-                current,
-                Point::default(),
-                size
-            ));
+            acknowledge_scroll(&mut core, current, offset);
+            acknowledge_scroll(&mut core, current, Point::default());
+            let layout = EventPayload::Layout(core.measure(current).unwrap().frame);
             assert!(core.component_event(current, EventKind::Layout, &layout));
         }
         mounts.pump(&mut core);
@@ -423,8 +431,18 @@ fn shared_text_panes_keep_independent_carets_and_scroll_in_both_layouts() {
                 .iter()
                 .find_map(|(id, current)| (*current == offset).then_some(*id))
                 .unwrap_or_else(|| panic!("no mounted scroll command at {y}"));
-            assert!(visible_scroll_feedback(&mut core, node, offset, size));
+            acknowledge_scroll(&mut core, node, offset);
         }
+        let before_switch = inspect(&mut core, {
+            let (a, b) = (a.clone(), b.clone());
+            move |_| {
+                (
+                    session_recovery::scroll_position(&a),
+                    session_recovery::scroll_position(&b),
+                )
+            }
+        });
+        assert_eq!(before_switch, (Some((0.0, LEFT)), Some((0.0, RIGHT))));
         mounts.press_document(&mut core, SECOND);
         if bookshelf {
             assert!(inspect(&mut core, |shell| shell.visible_split().is_none()));
@@ -489,8 +507,8 @@ fn shared_text_panes_keep_independent_carets_and_scroll_in_both_layouts() {
         assert_eq!(left_cursor.as_deref(), Some("行 3，列 3"));
         assert_eq!(right_cursor.as_deref(), Some("行 5，列 5"));
         assert!(left_dirty && right_dirty && same_revision);
-        assert_eq!(left_scroll, Some((0.0, LEFT)));
-        assert_eq!(right_scroll, Some((0.0, RIGHT)));
+        assert_eq!(left_scroll, Some((0.0, LEFT)), "bookshelf={bookshelf}");
+        assert_eq!(right_scroll, Some((0.0, RIGHT)), "bookshelf={bookshelf}");
         TEST_SHELL.take();
     }
 }

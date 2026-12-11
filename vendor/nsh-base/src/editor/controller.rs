@@ -1792,7 +1792,12 @@ impl Ed {
     ) -> Option<Points> {
         let top = self.rows_top.get_untracked();
         let y = self.scroll_y.get_untracked();
-        let anchor = if self.props.anchor_wrap_reflow.get_untracked() && y > top {
+        // The saved offset already belongs to the incoming layout. Before the
+        // viewport acknowledges it, the old display can still have one empty row.
+        let anchor = if self.initial_y.get_untracked().offset().is_none()
+            && self.props.anchor_wrap_reflow.get_untracked()
+            && y > top
+        {
             let line_height = state.line_height().0.max(1.0);
             let caret = keep_visible_caret
                 .then(|| {
