@@ -1,4 +1,4 @@
-use super::{EditorApi, RichEditorApi, Shell, language_picker};
+use super::{EditorApi, RichEditorApi, SPOTLIGHT_PANEL, Shell, language_picker};
 use crate::origami::{center_action, color, local_glass_description, local_glass_surface, metric};
 use nsh_base::rich_editor::tables::is_table;
 use nsh_core::{
