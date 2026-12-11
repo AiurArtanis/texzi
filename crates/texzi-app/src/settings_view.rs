@@ -17,6 +17,9 @@ use std::{path::PathBuf, rc::Rc};
 
 #[path = "settings_view/explorer_card.rs"]
 mod explorer_card;
+#[cfg(windows)]
+#[path = "settings_view/win_b_card.rs"]
+mod win_b_card;
 
 const PALETTE_CARD_WIDTH: f32 = 100.0;
 const PALETTE_CARD_GAP: f32 = 10.0;
@@ -1238,13 +1241,43 @@ pub(super) fn content(
                         ));
                         if let Some(shell) = &shell {
                             let blitz = shell.blitz.clone();
-                            items = items.child(when(
-                                move || blitz.shortcut_available() == Some(false),
-                                || {
-                                    text("系统未注册此快捷键，请更改组合。")
-                                        .text_color(|| color("warning-fg"))
-                                },
-                            ));
+                            #[cfg(windows)]
+                            {
+                                use nsh_core::desktop::Shortcut;
+                                let (chosen, _) =
+                                    settings.effective(settings::BLITZ_SHORTCUT, None);
+                                let configured = chosen
+                                    .as_str()
+                                    .and_then(|key| Shortcut::parse(key, false).ok());
+                                let win_b = Shortcut::parse(
+                                    crate::app_shell::blitz::DEFAULT_SHORTCUT,
+                                    false,
+                                )
+                                .ok();
+                                items = items.child(win_b_card::WinBOverrideCard::element(
+                                    win_b_card::WinBOverrideProps {
+                                        exact_chord: configured.is_some() && configured == win_b,
+                                    },
+                                ));
+                                items = items.child(dynamic(move || {
+                                    let (label, tone) = match blitz.shortcut_available() {
+                                        Some(true) => ("Texzi 已注册当前快捷键。", "success-fg"),
+                                        Some(false) => ("Texzi 尚未注册当前快捷键。", "warning-fg"),
+                                        None => ("等待 Texzi 注册当前快捷键。", "muted-readable"),
+                                    };
+                                    text(label).text_color(move || color(tone))
+                                }));
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                items = items.child(when(
+                                    move || blitz.shortcut_available() == Some(false),
+                                    || {
+                                        text("系统未注册此快捷键，请更改组合。")
+                                            .text_color(|| color("warning-fg"))
+                                    },
+                                ));
+                            }
                         }
                     }
                     for index in indices {
