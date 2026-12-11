@@ -76,6 +76,13 @@ impl Mounts {
                                 self.labels.insert(id, label.to_string());
                             }
                         }
+                        MountItem::AccessibilityLabel { id, label } => {
+                            if let Some(label) = label {
+                                self.labels.insert(id, label.to_string());
+                            } else {
+                                self.labels.remove(&id);
+                            }
+                        }
                         MountItem::Delete { id } => {
                             self.labels.remove(&id);
                             self.created.remove(&id);
@@ -134,16 +141,39 @@ impl Mounts {
     }
 
     fn press(&mut self, core: &mut Core<ApproxTextEngine>, label: &str) {
-        let id = self
+        let mut matches = self
             .labels
             .iter()
-            .find_map(|(&id, name)| {
-                (name.contains(label) && core.measure(id).is_some()).then_some(id)
-            })
-            .expect("mounted tab button");
+            .filter_map(|(&id, name)| (name == label && core.measure(id).is_some()).then_some(id));
+        let id = matches
+            .next()
+            .unwrap_or_else(|| panic!("missing mounted tab button {label}"));
+        assert!(
+            matches.next().is_none(),
+            "duplicate mounted tab button {label}"
+        );
         assert!(core.component_event(id, EventKind::Press, &EventPayload::None));
         self.pump(core);
     }
+
+    fn press_document(&mut self, core: &mut Core<ApproxTextEngine>, name: &'static str) {
+        let label = inspect(core, move |shell| {
+            save_status::tab_accessibility_label(&shell, &fixture_document(&shell, name))
+        });
+        self.press(core, &label);
+    }
+}
+
+fn fixture_document(shell: &Shell, name: &str) -> Rc<Document> {
+    shell.docs.with(|docs| {
+        docs.iter()
+            .find(|doc| {
+                doc.path
+                    .with(|path| path.as_deref() == Some(Path::new(name)))
+            })
+            .unwrap_or_else(|| panic!("missing fixture document {name}"))
+            .clone()
+    })
 }
 
 fn inspect<R: 'static>(
@@ -238,11 +268,11 @@ fn tab_scroll_mounts_in_place_and_survives_switching_again_before_feedback() {
         for (id, offset) in scroll_nodes(&mounts.scrolls, rich) {
             assert!(visible_scroll_feedback(&mut core, id, offset, size));
         }
-        mounts.press(&mut core, SECOND);
+        mounts.press_document(&mut core, SECOND);
         assert_eq!(
-            inspect(&mut core, |shell| shell
-                .docs
-                .with(|docs| docs[0].retained_scroll.get())),
+            inspect(&mut core, |shell| fixture_document(&shell, FIRST)
+                .retained_scroll
+                .get()),
             saved
         );
         inspect(&mut core, |shell| shell.run("texzi.tab.previous"));
@@ -256,14 +286,14 @@ fn tab_scroll_mounts_in_place_and_survives_switching_again_before_feedback() {
                 Size::default()
             ));
         }
-        mounts.press(&mut core, SECOND);
+        mounts.press_document(&mut core, SECOND);
         assert_eq!(
-            inspect(&mut core, |shell| shell
-                .docs
-                .with(|docs| docs[0].retained_scroll.get())),
+            inspect(&mut core, |shell| fixture_document(&shell, FIRST)
+                .retained_scroll
+                .get()),
             saved
         );
-        mounts.press(&mut core, FIRST);
+        mounts.press_document(&mut core, FIRST);
         let second_mount = scroll_nodes(&mounts.initial_scrolls, rich);
         let layout = EventPayload::Layout(Bounds::new(Point::default(), size));
         for ((old, _), &(current, _)) in first_mount.into_iter().zip(&second_mount) {
@@ -317,11 +347,11 @@ fn tab_scroll_mounts_in_place_and_survives_switching_again_before_feedback() {
             .as_deref(),
             Some("行 1，列 1")
         );
-        mounts.press(&mut core, SECOND);
+        mounts.press_document(&mut core, SECOND);
         assert_eq!(
-            inspect(&mut core, |shell| shell
-                .docs
-                .with(|docs| docs[0].retained_scroll.get())),
+            inspect(&mut core, |shell| fixture_document(&shell, FIRST)
+                .retained_scroll
+                .get()),
             Some((rich, 0.0, 0.0))
         );
         TEST_SHELL.take();
@@ -386,7 +416,16 @@ fn shared_text_panes_keep_independent_carets_and_scroll_in_both_layouts() {
             }
         });
         mounts.pump(&mut core);
-        mounts.press(&mut core, SECOND);
+        for y in [LEFT, RIGHT] {
+            let offset = point(px(0.0), px(y));
+            let node = mounts
+                .scrolls
+                .iter()
+                .find_map(|(id, current)| (*current == offset).then_some(*id))
+                .unwrap_or_else(|| panic!("no mounted scroll command at {y}"));
+            assert!(visible_scroll_feedback(&mut core, node, offset, size));
+        }
+        mounts.press_document(&mut core, SECOND);
         if bookshelf {
             assert!(inspect(&mut core, |shell| shell.visible_split().is_none()));
         } else {
@@ -399,26 +438,59 @@ fn shared_text_panes_keep_independent_carets_and_scroll_in_both_layouts() {
                 Some(old_right)
             );
         }
-        mounts.press(&mut core, "编辑组 2：");
+        let label = inspect(&mut core, {
+            let b = b.clone();
+            move |_| save_status::split_tab_accessibility_label(&b, 2)
+        });
+        mounts.press(&mut core, &label);
         if bookshelf {
             for y in [LEFT, RIGHT] {
                 assert!(mounts.initial_scrolls.iter().any(|(_, p)| p.y == px(y)));
             }
         }
-        inspect(&mut core, move |shell| {
-            assert!(Rc::ptr_eq(&shell.primary().unwrap(), &a));
-            assert!(Rc::ptr_eq(&shell.current().unwrap(), &b));
-            assert_eq!(a.source.cursor_status().as_deref(), Some("行 3，列 3"));
-            assert_eq!(b.source.cursor_status().as_deref(), Some("行 5，列 5"));
-            assert!(a.source.is_dirty().unwrap());
-            assert!(b.source.is_dirty().unwrap());
-            assert_eq!(
-                a.source.snapshot().unwrap().revision,
-                b.source.snapshot().unwrap().revision
-            );
-            assert_eq!(session_recovery::scroll_position(&a), Some((0.0, LEFT)));
-            assert_eq!(session_recovery::scroll_position(&b), Some((0.0, RIGHT)));
+        let (primary, current, second) = inspect(&mut core, |shell| {
+            (
+                shell.primary(),
+                shell.current(),
+                fixture_document(&shell, SECOND),
+            )
         });
+        // The modern second group changes focus while keeping the new left
+        // tab. In the bookshelf, the same action restores the suspended pair.
+        let left = if bookshelf { &a } else { &second };
+        assert!(primary.is_some_and(|doc| Rc::ptr_eq(&doc, left)));
+        assert!(current.is_some_and(|doc| Rc::ptr_eq(&doc, &b)));
+        let (
+            left_cursor,
+            right_cursor,
+            left_dirty,
+            right_dirty,
+            same_revision,
+            left_scroll,
+            right_scroll,
+        ) = inspect(&mut core, move |_| {
+            (
+                a.source.cursor_status(),
+                b.source.cursor_status(),
+                a.source.is_dirty().unwrap(),
+                b.source.is_dirty().unwrap(),
+                a.source.snapshot().unwrap().revision == b.source.snapshot().unwrap().revision,
+                if bookshelf {
+                    session_recovery::scroll_position(&a)
+                } else {
+                    a.retained_scroll.get().map(|(rich, x, y)| {
+                        assert!(!rich);
+                        (x, y)
+                    })
+                },
+                session_recovery::scroll_position(&b),
+            )
+        });
+        assert_eq!(left_cursor.as_deref(), Some("行 3，列 3"));
+        assert_eq!(right_cursor.as_deref(), Some("行 5，列 5"));
+        assert!(left_dirty && right_dirty && same_revision);
+        assert_eq!(left_scroll, Some((0.0, LEFT)));
+        assert_eq!(right_scroll, Some((0.0, RIGHT)));
         TEST_SHELL.take();
     }
 }

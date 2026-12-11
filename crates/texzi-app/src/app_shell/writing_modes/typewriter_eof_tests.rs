@@ -712,21 +712,32 @@ fn vertically_split_typewriter_keeps_the_edited_last_line_near_the_middle() {
     }
 }
 
-fn pointer_point(doc: &Document, rich: bool, byte: usize) -> Point<Points> {
-    let bounds = if rich {
+fn pointer_point(
+    doc: &Document,
+    rich_content_origin: Option<Point<Points>>,
+    byte: usize,
+) -> Point<Points> {
+    if let Some(origin) = rich_content_origin {
         let revision = doc.source.snapshot().unwrap().revision;
         let pos = doc
             .gate
             .with_visible_projection(revision, |p| p.rich_position(byte))
             .flatten()
             .unwrap();
-        doc.gate.session().page_coords_at_pos(pos).unwrap()
-    } else {
-        let api = doc.reference.api::<EditorApi>().unwrap();
-        let utf16 = text_of(doc)[..byte].encode_utf16().count() as u32;
-        let at = api.offset_to_position(utf16);
-        api.range_bounds(EditorRange::new(at, at))[0].page_bounds
-    };
+        let session = doc.gate.session();
+        let bounds = session.coords_at_pos(pos).unwrap();
+        let local = bounds.origin + Point::new(px(0.2), bounds.size.height * 0.5);
+        assert_eq!(
+            session.pos_at_coords(local),
+            Some(pos),
+            "source byte {byte}"
+        );
+        return origin + local;
+    }
+    let api = doc.reference.api::<EditorApi>().unwrap();
+    let utf16 = text_of(doc)[..byte].encode_utf16().count() as u32;
+    let at = api.offset_to_position(utf16);
+    let bounds = api.range_bounds(EditorRange::new(at, at))[0].page_bounds;
     bounds.origin + Point::new(px(0.2), bounds.size.height * 0.5)
 }
 
@@ -863,9 +874,12 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
             path: mounted.editor_pointer_path(&core, body),
             time: 0.0,
         };
-        let point = |core: &mut Core<ApproxTextEngine>, byte| {
+        let point = |core: &mut Core<ApproxTextEngine>, node, byte| {
             let doc = doc.clone();
-            inspect(core, move || pointer_point(&doc, rich, byte))
+            // PressEvent uses this same mounted node's origin. A rich page query
+            // can still be a frame behind a scroll or an inset change.
+            let origin = rich.then(|| core.measure(node).unwrap().page);
+            inspect(core, move || pointer_point(&doc, origin, byte))
         };
         let read_text = |core: &mut Core<ApproxTextEngine>| {
             let doc = doc.clone();
@@ -906,7 +920,7 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
             scroll > 100.0,
             "the editor starts scrolled into the document"
         );
-        let click = point(&mut core, offset(26, 7));
+        let click = point(&mut core, pointer.path[0], offset(26, 7));
         pointer.press(&mut core, click, 1);
         mounted.settle(&mut core);
         let clicked = observe(&mut core);
@@ -919,7 +933,7 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
         pointer.release(&mut core, click, 1);
         mounted.settle(&mut core);
 
-        let word = point(&mut core, offset(22, 6));
+        let word = point(&mut core, pointer.path[0], offset(22, 6));
         pointer.click(&mut core, &mut mounted, word, 2);
         let doubled = observe(&mut core);
         assert_eq!(doubled.1, revision);
@@ -929,8 +943,8 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
             "double click jumped: {doubled:?}"
         );
 
-        let start = point(&mut core, offset(22, 1));
-        let end = point(&mut core, offset(26, 3));
+        let start = point(&mut core, pointer.path[0], offset(22, 1));
+        let end = point(&mut core, pointer.path[0], offset(26, 3));
         pointer.press(&mut core, start, 1);
         mounted.settle(&mut core);
         pointer.touch(&mut core, TouchPhase::Move, end);
@@ -957,7 +971,7 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
         );
 
         let byte = offset(24, 3);
-        let click = point(&mut core, byte);
+        let click = point(&mut core, pointer.path[0], byte);
         pointer.click(&mut core, &mut mounted, click, 1);
         assert_eq!(observe(&mut core).2, [(byte, byte)]);
         text_input(&mut core, "Z");
@@ -971,7 +985,7 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
         expected.insert(byte, 'Z');
         assert_eq!(read_text(&mut core), expected);
 
-        let click = point(&mut core, offset(22, 2));
+        let click = point(&mut core, pointer.path[0], offset(22, 2));
         pointer.click(&mut core, &mut mounted, click, 1);
         assert!((observe(&mut core).0 - typed.0).abs() <= 1.0);
         let composition = |composing, text: &str| {
@@ -1005,7 +1019,7 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
 
         // Re-enabling deliberately centers a pointer-positioned caret.
         let edge_anchor = expected.find("BodZy paragraph 24").unwrap() + 1;
-        let click = point(&mut core, edge_anchor);
+        let click = point(&mut core, pointer.path[0], edge_anchor);
         pointer.click(&mut core, &mut mounted, click, 1);
         let positioned = observe(&mut core);
         assert_eq!(positioned.2, [(edge_anchor, edge_anchor)], "rich={rich}");
@@ -1027,10 +1041,13 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
         // and the scroll view in their ancestor path, not the pane wrapper.
         pointer.path = mounted.editor_pointer_path(&core, body);
         let viewport = mounted.editor_viewport(&core, body, &pointer.path);
-        let edge_start = point(&mut core, edge_anchor);
+        let edge_start = point(&mut core, pointer.path[0], edge_anchor);
         let bottom = viewport.origin.y + viewport.size.height;
         assert!(
-            edge_start.y > viewport.origin.y && edge_start.y < bottom,
+            edge_start.x >= viewport.origin.x
+                && edge_start.x < viewport.origin.x + viewport.size.width
+                && edge_start.y > viewport.origin.y
+                && edge_start.y < bottom,
             "rich={rich}: press {edge_start:?} is outside {viewport:?}"
         );
         let outside = Point::new(edge_start.x, bottom + px(4.0));

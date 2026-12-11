@@ -803,6 +803,8 @@ mod tests {
 
     #[test]
     fn bookshelf_draft_numbers_survive_switch_close_reopen_and_first_save() {
+        use super::super::reading_column_tests::inspect;
+
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -822,46 +824,71 @@ mod tests {
         assert!(mounted.sees("草稿"));
         assert!(mounted.sees("未命名-1"));
         let shell = DRAFT_SHELL.with(|fixture| fixture.borrow_mut().take().unwrap());
-        let first = shell.primary().unwrap();
         let saved_path = PathBuf::from(r"D:\Archive\Saved draft.md");
-        let (second, third) = shell.owner.run(|| {
-            shell.add_with_mode(
-                NativeView::fixture("saved"),
-                Some(PathBuf::from(r"D:\Archive\Already open.md")),
-                Some(false),
-            );
-            let second = shell.add_with_mode(NativeView::fixture(""), None, Some(false));
-            let third = shell.add_with_mode(
-                NativeView::fixture("\n## 真实标题\n\n剩余正文"),
-                None,
-                Some(false),
-            );
-            (second, third)
+        let (first, second, third) = inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                let first = shell.primary().unwrap();
+                shell.owner.run(|| {
+                    shell.add_with_mode(
+                        NativeView::fixture("saved"),
+                        Some(PathBuf::from(r"D:\Archive\Already open.md")),
+                        Some(false),
+                    );
+                    let second = shell.add_with_mode(NativeView::fixture(""), None, Some(false));
+                    let third = shell.add_with_mode(
+                        NativeView::fixture("\n## 真实标题\n\n剩余正文"),
+                        None,
+                        Some(false),
+                    );
+                    (first, second, third)
+                })
+            }
         });
         mounted.settle(&mut core);
         assert!(mounted.sees("真实标题"));
         assert_eq!(third.untitled_number, Some(3));
-        assert!(third.path.get_untracked().is_none());
+        assert!(inspect(&mut core, move || third
+            .path
+            .get_untracked()
+            .is_none()));
 
-        shell.owner.run(|| {
-            let secondary = shell.secondary_document_view(&second).unwrap();
-            assert_eq!(secondary.untitled_number, Some(2));
-            shell.remove(first.id);
-            shell.activate_primary(second.id);
+        let number = inspect(&mut core, {
+            let (shell, second) = (shell.clone(), second.clone());
+            move || {
+                shell.owner.run(|| {
+                    let secondary = shell.secondary_document_view(&second).unwrap();
+                    shell.remove(first.id);
+                    shell.activate_primary(second.id);
+                    secondary.untitled_number
+                })
+            }
         });
+        assert_eq!(number, Some(2));
         mounted.settle(&mut core);
         assert!(mounted.sees("未命名-2"));
-        shell.owner.run(|| {
-            shell.remove(second.id);
-            shell.reopen_closed_tab();
+        inspect(&mut core, {
+            let shell = shell.clone();
+            let id = second.id;
+            move || {
+                shell.owner.run(|| {
+                    shell.remove(id);
+                    shell.reopen_closed_tab();
+                })
+            }
         });
         mounted.settle(&mut core);
-        assert!(Rc::ptr_eq(&shell.primary().unwrap(), &second));
+        let reopened = inspect(&mut core, {
+            let shell = shell.clone();
+            move || shell.primary()
+        });
+        assert!(reopened.is_some_and(|doc| Rc::ptr_eq(&doc, &second)));
         assert!(mounted.sees("未命名-2"));
 
-        shell
-            .owner
-            .run(|| shell.bind_saved_path(&second, &saved_path));
+        inspect(&mut core, {
+            let path = saved_path.clone();
+            move || shell.owner.run(|| shell.bind_saved_path(&second, &path))
+        });
         mounted.settle(&mut core);
         assert!(!mounted.sees("草稿"));
         assert!(mounted.sees("外部"));

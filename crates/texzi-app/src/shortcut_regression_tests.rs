@@ -79,14 +79,19 @@ fn SourceRectangleFixture() -> impl IntoElement {
 
 #[test]
 fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_release() {
-    use nsh_core::element::JsEvent;
-    use std::time::Duration;
+    use nsh_core::{
+        element::JsEvent,
+        time::{Clock, now},
+    };
+    use std::time::{Duration, SystemTime};
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap();
     let _entered = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
     let viewport = Size::new(px(240.0), px(120.0));
     let mut core = Core::new(ApproxTextEngine, viewport);
     core.set_task_runtime(runtime.handle().clone());
@@ -124,14 +129,23 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
             let mut events = Vec::new();
             core.take_events(&mut events);
             for event in events {
-                if let JsEvent::LayoutListener {
-                    host,
-                    id,
-                    listener,
-                    frame,
-                } = event
-                {
-                    core.component_layout(host, id, &listener, frame);
+                match event {
+                    JsEvent::Event(
+                        id,
+                        kind @ (EventKind::Layout | EventKind::TextLayout),
+                        payload,
+                    ) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -171,14 +185,14 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
     native(&mut core, "texziRectangleBegin", 18.0, 13.0);
     native(&mut core, "texziRectangleMove", 270.0, 145.0);
     settle(&mut core);
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(35)).await });
+    clock.advance_to(now() + Duration::from_millis(16));
     let (_, scrolls) = settle(&mut core);
     assert!(scrolls.iter().any(|(x, _)| x.0 > 0.0), "{scrolls:?}");
     assert!(scrolls.iter().any(|(_, y)| y.0 > 0.0), "{scrolls:?}");
     native(&mut core, "texziRectangleEnd", 270.0, 145.0);
     settle(&mut core);
     let released = source.snapshot().unwrap();
-    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(35)).await });
+    clock.advance_to(now() + Duration::from_millis(16));
     assert!(settle(&mut core).1.is_empty());
     assert_eq!(source.snapshot().unwrap().selections, released.selections);
     assert_eq!(released.revision, before.revision);
