@@ -54,6 +54,136 @@ fn SavePickerFixture() -> impl IntoElement {
 
 const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
 
+thread_local! {
+    static RECTANGLE_SOURCE: RefCell<Option<Rc<NativeView>>> = const { RefCell::new(None) };
+}
+
+#[component]
+fn SourceRectangleFixture() -> impl IntoElement {
+    let text = format!(
+        "a\t中bcdef\nx\naz中bcdef\n{}",
+        format!("{}\n", "wide line ".repeat(20)).repeat(48)
+    );
+    let source = NativeView::fixture(&text);
+    RECTANGLE_SOURCE.with(|slot| *slot.borrow_mut() = Some(source.clone()));
+    provide_context(source.buffer());
+    nsh_base::editor::editor()
+        .middle_button_rectangle(true)
+        .font_family(Some(SharedString::from("monospace")))
+        .font_size(px(16.0))
+        .line_height(px(24.0))
+        .line_numbers(false)
+        .folding(false)
+        .size_full()
+}
+
+#[test]
+fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_release() {
+    use nsh_core::element::JsEvent;
+    use std::time::Duration;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let viewport = Size::new(px(240.0), px(120.0));
+    let mut core = Core::new(ApproxTextEngine, viewport);
+    core.set_task_runtime(runtime.handle().clone());
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: viewport,
+        ..Default::default()
+    });
+    core.mount_root(&Root::new::<SourceRectangleFixture>(|| ()));
+
+    let mut rows = None;
+    let mut settle = |core: &mut Core<ApproxTextEngine>| {
+        let mut scrolls = Vec::new();
+        for _ in 0..8 {
+            core.run_component_tasks();
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::ViewProps { id, props }
+                            if props.test_id.as_deref()
+                                == Some("texzi.source.rectangle-selection") =>
+                        {
+                            rows = Some(id);
+                        }
+                        MountItem::Command {
+                            command: Command::ScrollTo { x, y, .. },
+                            ..
+                        } => {
+                            scrolls.push((x, y));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            for event in events {
+                if let JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } = event
+                {
+                    core.component_layout(host, id, &listener, frame);
+                }
+            }
+        }
+        (rows, scrolls)
+    };
+    let (rows, _) = settle(&mut core);
+    let rows = rows.expect("the mounted source rows receive rectangle gestures");
+    let origin = core.measure(rows).unwrap().page;
+    let source = RECTANGLE_SOURCE.with(|slot| slot.borrow_mut().take().unwrap());
+    let before = source.snapshot().unwrap();
+    let native = |core: &mut Core<ApproxTextEngine>, name: &str, x: f32, y: f32| {
+        assert!(core.component_event(
+            rows,
+            EventKind::NativeEvent,
+            &EventPayload::Native {
+                name: name.into(),
+                data: serde_json::json!([x, y, origin.x.0 + x, origin.y.0 + y]),
+            }
+        ));
+    };
+    native(&mut core, "texziRectangleBegin", 50.0, 60.0);
+    native(&mut core, "texziRectangleMove", 18.0, 37.0);
+    let first = source.snapshot().unwrap();
+    assert!(first.view_epoch > before.view_epoch);
+    native(&mut core, "texziRectangleEnd", 18.0, 13.0);
+    let selected = source.snapshot().unwrap();
+    assert!(selected.view_epoch > first.view_epoch);
+    assert_eq!(selected.revision, before.revision);
+    assert_eq!(selected.selections.primary, 0);
+    assert_eq!(selected.selections.ranges.len(), 3);
+    assert_eq!(selected.selections.ranges[1], (12, 12));
+    for &(anchor, head) in [selected.selections.ranges[0], selected.selections.ranges[2]].iter() {
+        assert!(anchor > head, "the input was dragged to the left");
+    }
+    settle(&mut core);
+
+    native(&mut core, "texziRectangleBegin", 18.0, 13.0);
+    native(&mut core, "texziRectangleMove", 270.0, 145.0);
+    settle(&mut core);
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(35)).await });
+    let (_, scrolls) = settle(&mut core);
+    assert!(scrolls.iter().any(|(x, _)| x.0 > 0.0), "{scrolls:?}");
+    assert!(scrolls.iter().any(|(_, y)| y.0 > 0.0), "{scrolls:?}");
+    native(&mut core, "texziRectangleEnd", 270.0, 145.0);
+    settle(&mut core);
+    let released = source.snapshot().unwrap();
+    runtime.block_on(async { tokio::time::sleep(Duration::from_millis(35)).await });
+    assert!(settle(&mut core).1.is_empty());
+    assert_eq!(source.snapshot().unwrap().selections, released.selections);
+    assert_eq!(released.revision, before.revision);
+}
+
 struct GuardedEditorFixture<C>(PhantomData<C>);
 
 impl<C: Component<Props = ()>> Component for GuardedEditorFixture<C> {

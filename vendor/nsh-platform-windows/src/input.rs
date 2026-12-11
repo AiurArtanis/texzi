@@ -290,8 +290,10 @@ pub(crate) struct Input {
     pointers: RefCell<Vec<Pointer>>,
     /// The mouse buttons held as of the last mouse message
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
-    /// buttons hold no pointer.
+    /// buttons hold no ordinary pointer.
     mouse_buttons: Cell<u8>,
+    /// The workbench editor that captured a middle-button rectangle.
+    editor_rectangle: RefCell<Option<EditorRectangle>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A pinch by Ctrl + wheel (or a precision touchpad's pinch), with the
@@ -348,6 +350,15 @@ pub(crate) struct Input {
     /// click or the window's move ([`crate::chrome::WindowPress`]).
     pub(crate) window_press: RefCell<Option<crate::chrome::WindowPress>>,
 }
+
+struct EditorRectangle {
+    rows: NshView,
+    window: NodeId,
+}
+
+const RECTANGLE_TARGET: &str = "texzi.source.rectangle-selection";
+const MIDDLE_BUTTON: u8 = 2;
+const VK_ESCAPE: u16 = 0x1b;
 
 /// What a pointer is doing.
 #[derive(Debug, Clone, PartialEq)]
@@ -1075,6 +1086,9 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     let button = pressed_button(event.buttons);
     if key == Key::Mouse {
         surface.input.mouse_buttons.set(event.buttons);
+        if continue_editor_rectangle(surface, &event) {
+            return;
+        }
     }
     if raw_pointer(surface, key, &event) {
         // A drag in a web view still moves over the views around it.
@@ -1099,6 +1113,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 surface.input.last.set(Some((x, y)));
                 match event.button {
                     0 => {}
+                    MIDDLE_BUTTON => {
+                        begin_editor_rectangle(surface, &event);
+                        return;
+                    }
                     // The mouse's back button goes back, as in browsers.
                     3 => {
                         crate::navigation::go_back(surface);
@@ -1143,6 +1161,93 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
             set_hover_item(surface, None, (x, y), event.modifiers);
         }
     }
+}
+
+fn begin_editor_rectangle(surface: &Surface, event: &PointerEvent) {
+    if event.buttons != 1 << MIDDLE_BUTTON || !surface.input.pointers.borrow().is_empty() {
+        return;
+    }
+    let Some(hit) = pick(&surface.input_root(), event.x, event.y, true) else {
+        return;
+    };
+    if hit.item.is_some() || hit.view.kind() == ViewKind::Input {
+        return;
+    }
+    let Some(rows) = chain(&hit.view).into_iter().find(|view| {
+        let state = view.state();
+        state.props.test_id.as_deref() == Some(RECTANGLE_TARGET)
+            && state.events.contains(EventKind::NativeEvent)
+    }) else {
+        return;
+    };
+    let window = crate::app_window::window_of(surface, &rows);
+    surface
+        .input
+        .editor_rectangle
+        .replace(Some(EditorRectangle {
+            rows: rows.clone(),
+            window,
+        }));
+    editor_rectangle_event(
+        surface,
+        &rows,
+        "texziRectangleBegin",
+        Some((event.x, event.y)),
+    );
+}
+
+fn continue_editor_rectangle(surface: &Surface, event: &PointerEvent) -> bool {
+    let Some(drag) = surface.input.editor_rectangle.take() else {
+        return false;
+    };
+    if !drag.rows.attached() {
+        return false;
+    }
+    let same_window = drag.window == crate::app_window::window_of(surface, &surface.input_root())
+        && drag.window == crate::app_window::window_of(surface, &drag.rows)
+        && shown(&drag.rows);
+    let (name, handled) = match event.kind {
+        PointerKind::Move if same_window && event.buttons == 1 << MIDDLE_BUTTON => {
+            surface.input.last.set(Some((event.x, event.y)));
+            editor_rectangle_event(
+                surface,
+                &drag.rows,
+                "texziRectangleMove",
+                Some((event.x, event.y)),
+            );
+            surface.input.editor_rectangle.replace(Some(drag));
+            return true;
+        }
+        // Win32 capture keeps delivering moves, even when the pointer leaves the client.
+        PointerKind::Leave if same_window => {
+            surface.input.editor_rectangle.replace(Some(drag));
+            return false;
+        }
+        PointerKind::Up if same_window && event.button == MIDDLE_BUTTON => {
+            surface.input.last.set(Some((event.x, event.y)));
+            ("texziRectangleEnd", true)
+        }
+        PointerKind::Cancel => ("texziRectangleCancel", true),
+        _ => ("texziRectangleCancel", false),
+    };
+    let at = (name == "texziRectangleEnd").then_some((event.x, event.y));
+    editor_rectangle_event(surface, &drag.rows, name, at);
+    handled
+}
+
+fn editor_rectangle_event(surface: &Surface, rows: &NshView, name: &str, at: Option<(f32, f32)>) {
+    let data = at.map_or(serde_json::Value::Null, |(page_x, page_y)| {
+        let (x, y) = local(rows, page_x, page_y);
+        serde_json::json!([x, y, page_x, page_y])
+    });
+    surface.event(
+        rows.id(),
+        EventKind::NativeEvent,
+        EventPayload::Native {
+            name: name.into(),
+            data,
+        },
+    );
 }
 
 /// Gives `event` to the raw item (a web view) its pointer went down on, or
@@ -1398,6 +1503,14 @@ fn dispatch_key(surface: &Rc<Surface>, event: KeyEvent, from_menu: bool) -> bool
         return true;
     }
     let input = &surface.input;
+    if event.down
+        && event.vk == VK_ESCAPE
+        && let Some(drag) = input.editor_rectangle.take()
+        && drag.rows.attached()
+    {
+        // Still let the editor's Escape binding collapse its selection.
+        editor_rectangle_event(surface, &drag.rows, "texziRectangleCancel", None);
+    }
     if crate::scroll::key_move(&event).is_some() {
         crate::scroll::rich_thumb::supersede_input(surface);
     }
@@ -3161,6 +3274,98 @@ mod tests {
 
     /// A click on blank space (no stop of the keyboard focus) blurs the
     /// field that has the focus; a click on the field keeps it.
+    #[test]
+    fn middle_rectangle_owns_moves_and_release_outside_its_rows() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        let rows = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(20.0, 40.0, 120.0, 80.0),
+        );
+        rows.state_mut().props.test_id = Some(RECTANGLE_TARGET.into());
+        rows.state_mut().events.set(EventKind::NativeEvent, true);
+        let other = view(
+            &surface.root,
+            3,
+            ViewKind::View,
+            rect(240.0, 240.0, 100.0, 100.0),
+        );
+        other.state_mut().events.set(EventKind::Press, true);
+        let mouse = |kind, (x, y), buttons| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button: MIDDLE_BUTTON,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 0.0,
+                    clicks: 1,
+                    modifiers: Modifiers::default(),
+                },
+            );
+        };
+        let held = 1 << MIDDLE_BUTTON;
+        mouse(PointerKind::Down, (260.0, 260.0), held);
+        mouse(PointerKind::Up, (260.0, 260.0), 0);
+        assert!(surface.take_events().is_empty());
+
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        mouse(PointerKind::Move, (260.0, 260.0), held);
+        mouse(PointerKind::Up, (270.0, 270.0), 0);
+        let trace = surface.take_events();
+        let native = |name: &str, coordinates: serde_json::Value| {
+            (
+                2,
+                EventKind::NativeEvent,
+                EventPayload::Native {
+                    name: name.into(),
+                    data: coordinates,
+                },
+            )
+        };
+        assert_eq!(
+            trace,
+            [
+                native(
+                    "texziRectangleBegin",
+                    serde_json::json!([40.0, 20.0, 60.0, 60.0])
+                ),
+                native(
+                    "texziRectangleMove",
+                    serde_json::json!([240.0, 220.0, 260.0, 260.0])
+                ),
+                native(
+                    "texziRectangleEnd",
+                    serde_json::json!([250.0, 230.0, 270.0, 270.0])
+                ),
+            ]
+        );
+
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        mouse(PointerKind::Cancel, (0.0, 0.0), 0);
+        mouse(PointerKind::Move, (70.0, 90.0), held);
+        mouse(PointerKind::Up, (70.0, 90.0), 0);
+        let trace = surface.take_events();
+        assert_eq!(
+            trace,
+            [
+                native(
+                    "texziRectangleBegin",
+                    serde_json::json!([40.0, 20.0, 60.0, 60.0])
+                ),
+                native("texziRectangleCancel", serde_json::Value::Null),
+            ]
+        );
+    }
+
     #[test]
     fn a_click_on_blank_space_blurs_the_field() {
         let surface = Surface::new(nsh_core::platform::Environment::default());

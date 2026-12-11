@@ -4449,6 +4449,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.active_line = Some("bg-(--paper-active-line)".into());
                 let editor = nsh_base::editor::editor()
                     .initial_scroll_offset(initial_scroll)
+                    .middle_button_rectangle(true)
                     .read_only(move || handoff.get())
                     .component_ref(&reference)
                     .anchor_wrap_reflow(true)

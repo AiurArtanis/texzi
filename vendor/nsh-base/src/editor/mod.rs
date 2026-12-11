@@ -109,6 +109,9 @@ pub struct EditorProps {
     pub initial_scroll_offset: Prop<Option<Point<Points>>>,
     /// Optional automation ID of the native input used for keys and IME.
     pub keyboard_input_id: Prop<Option<SharedString>>,
+    /// Select a rectangle by dragging the middle mouse button over the editor rows.
+    #[prop(default)]
+    pub middle_button_rectangle: Prop<bool>,
     /// Emit the logical range when the editor viewport changes.
     #[prop(default)]
     pub viewport_feedback: Prop<bool>,

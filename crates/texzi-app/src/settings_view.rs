@@ -25,6 +25,7 @@ const PALETTE_CARD_WIDTH: f32 = 100.0;
 const PALETTE_CARD_GAP: f32 = 10.0;
 const PALETTE_OPTIONS_WIDTH: f32 = 5.0 * PALETTE_CARD_WIDTH + 4.0 * PALETTE_CARD_GAP;
 const CARD_RADIUS: f32 = 11.0;
+pub(super) const CATEGORY_SCROLL_ID: &str = "texzi.settings.categories";
 
 const CATEGORIES: &[&str] = &[
     "常用",
@@ -416,6 +417,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             };
             nsh_base::button()
                 .h(px(if compact { 28.0 } else { 27.0 }))
+                .accessibility_label(category)
                 .flex_shrink_0()
                 .px(px(12.0))
                 .justify_center()
@@ -465,7 +467,12 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             .bg(|| color("mica-sidebar"))
             .border_b(border_width)
             .border_color(quiet_divider_color)
-            .child(scroll().horizontal().child(categories))
+            .child(
+                scroll()
+                    .horizontal()
+                    .test_id(CATEGORY_SCROLL_ID)
+                    .child(categories),
+            )
     } else {
         view()
             .w(px(metric("sidebar")))

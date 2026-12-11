@@ -65,6 +65,7 @@ const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，可在设�
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Feedback {
     ShortcutUnavailable,
+    CopyPending(u64),
     Copy(ClipboardWrite),
 }
 
@@ -142,6 +143,7 @@ pub(super) struct Blitz {
     #[cfg(windows)]
     blocked_draft: Memo<bool>,
     feedback: Signal<Option<Feedback>>,
+    copy_request: Cell<u64>,
     show_safety: Signal<bool>,
     sending: Signal<bool>,
     editor_generation: Signal<u64>,
@@ -192,6 +194,7 @@ impl Blitz {
             #[cfg(windows)]
             blocked_draft,
             feedback: signal(None),
+            copy_request: Cell::new(0),
             show_safety: signal(false),
             sending: signal(false),
             editor_generation: signal(0),
@@ -398,6 +401,7 @@ impl Blitz {
         self.window.take();
         let _ = self.invocation.try_set(None);
         let _ = self.sending.try_set(false);
+        let _ = self.feedback.try_set(None);
     }
 
     fn toggle_mode(&self) {
@@ -498,10 +502,17 @@ impl Blitz {
         if text.is_empty() {
             return;
         }
+        let request = self.copy_request.get().wrapping_add(1);
+        self.copy_request.set(request);
+        let pending = Some(Feedback::CopyPending(request));
+        self.feedback.set(pending);
         let copy = nsh_core::element::set_clipboard(text);
         let feedback = self.feedback;
         spawn(async move {
-            let _ = feedback.try_set(Some(Feedback::Copy(copy.await)));
+            let result = copy.await;
+            if feedback.try_get() == Some(pending) {
+                let _ = feedback.try_set(Some(Feedback::Copy(result)));
+            }
         });
     }
 
@@ -522,6 +533,7 @@ impl Blitz {
             }
             _ if !edit_status.is_empty() => edit_status,
             Some(Feedback::ShortcutUnavailable) => SHORTCUT_UNAVAILABLE.into(),
+            Some(Feedback::CopyPending(_)) => "正在复制草稿…".into(),
             None if self.external() => "Ctrl+Shift+C 复制 · Ctrl+Enter 回写".into(),
             None => "Ctrl+Shift+C 复制 · Esc 关闭".into(),
         }
@@ -1546,6 +1558,7 @@ mod tests {
             keys: Option<Arc<Keymap>>,
             window: Option<NodeId>,
             closed: usize,
+            footer: Option<(NodeId, String)>,
             _runtime: tokio::runtime::Runtime,
         }
 
@@ -1588,6 +1601,7 @@ mod tests {
                     keys: None,
                     window: None,
                     closed: 0,
+                    footer: None,
                     _runtime: runtime,
                 };
                 mounted.open(probe);
@@ -1622,8 +1636,45 @@ mod tests {
                 })
             }
 
+            fn settle(&mut self) -> Vec<MountItem> {
+                let items = settle_blitz_layout(&mut self.core);
+                for item in &items {
+                    match item {
+                        MountItem::ViewProps { id, props }
+                            if props.test_id.as_deref() == Some("texzi.blitz.status") =>
+                        {
+                            if self.footer.as_ref().is_none_or(|(node, _)| node != id) {
+                                self.footer = Some((*id, String::new()));
+                            }
+                        }
+                        MountItem::Text { id, text, .. } => {
+                            if let Some((_, content)) =
+                                self.footer.as_mut().filter(|(node, _)| *node == *id)
+                            {
+                                *content = text.visible_text().into_owned();
+                            }
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id }
+                            if self.footer.as_ref().is_some_and(|(node, _)| node == id) =>
+                        {
+                            self.footer = None;
+                        }
+                        _ => {}
+                    }
+                }
+                items
+            }
+
+            fn footer(&self) -> &str {
+                self.footer
+                    .as_ref()
+                    .expect("mounted Blitz status")
+                    .1
+                    .as_str()
+            }
+
             fn pump(&mut self) {
-                for item in settle_blitz_layout(&mut self.core) {
+                for item in self.settle() {
                     match item {
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::ViewProps { id, props } => {
@@ -1835,7 +1886,7 @@ mod tests {
                         .core
                         .component_event(copy, EventKind::Press, &EventPayload::None)
                 );
-                let items = settle_blitz_layout(&mut mounted.core);
+                let items = mounted.settle();
                 let writes = items
                     .iter()
                     .filter_map(|item| match item {
@@ -1847,21 +1898,18 @@ mod tests {
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(writes, [COPY_DRAFT]);
-                assert!(
-                    !items.iter().any(|item| matches!(item,
-                        MountItem::Text { text, .. } if text.visible_text().starts_with(readback)
-                    )),
-                    "no result before clipboard acknowledgement"
+                assert_eq!(
+                    mounted.footer(),
+                    REJECTED_EDIT,
+                    "pending copy in rich={rich}"
                 );
                 assert!(mounted.core.component_event(
                     ROOT_ID,
                     EventKind::ClipboardWrite,
                     &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
                 ));
-                assert_rendered_text(
-                    &settle_blitz_layout(&mut mounted.core),
-                    &format!("{readback} · {REJECTED_EDIT}"),
-                );
+                mounted.settle();
+                assert_eq!(mounted.footer(), format!("{readback} · {REJECTED_EDIT}"));
                 assert_blitz_document(&mut mounted.core, &mounted.blitz, rich, COPY_DRAFT);
                 let blitz = mounted.blitz.clone();
                 let after = inspect(&mut mounted.core, move || blitz.source.snapshot().unwrap());
@@ -1869,6 +1917,43 @@ mod tests {
                 assert_eq!(before.view_epoch, after.view_epoch);
                 assert_eq!(before.selections, after.selections);
             }
+        }
+
+        #[test]
+        fn an_older_blitz_copy_reply_does_not_resolve_a_newer_request() {
+            let mut mounted = MountedWriteback::new(None);
+            for _ in 0..2 {
+                let (copy, disabled) = mounted.controls["复制"];
+                assert!(!disabled);
+                assert!(
+                    mounted
+                        .core
+                        .component_event(copy, EventKind::Press, &EventPayload::None)
+                );
+                let items = mounted.settle();
+                assert_eq!(
+                    items
+                        .iter()
+                        .filter(|item| matches!(item, MountItem::Command {
+                    command: Command::SetClipboard(text), ..
+                } if text == DRAFT))
+                        .count(),
+                    1
+                );
+                assert_eq!(mounted.footer(), "正在复制草稿…");
+            }
+            for (written, expected) in
+                [(true, "正在复制草稿…"), (false, "无法访问剪贴板，草稿仍在")]
+            {
+                assert!(mounted.core.component_event(
+                    ROOT_ID,
+                    EventKind::ClipboardWrite,
+                    &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+                ));
+                mounted.settle();
+                assert_eq!(mounted.footer(), expected);
+            }
+            assert_blitz_document(&mut mounted.core, &mounted.blitz, true, DRAFT);
         }
 
         #[test]

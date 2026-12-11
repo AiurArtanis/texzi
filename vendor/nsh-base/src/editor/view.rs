@@ -947,6 +947,43 @@ fn rows_box(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) -> 
             }),
         Layer::Paint => el,
     };
+    let el = el.when(
+        layer == Layer::Hit
+            && desktop
+            && os() == nsh_core::platform::Os::Windows
+            && props.middle_button_rectangle.get_untracked(),
+        |rows| {
+            let editor = ed.clone();
+            rows.test_id("texzi.source.rectangle-selection").on(
+                EventKind::NativeEvent,
+                move |event: &EventPayload| {
+                    let EventPayload::Native { name, data } = event else {
+                        return;
+                    };
+                    let coordinate = |x: usize, y: usize| {
+                        let x = data[x].as_f64()? as f32;
+                        let y = data[y].as_f64()? as f32;
+                        (x.is_finite() && y.is_finite()).then(|| point(px(x), px(y)))
+                    };
+                    match name.as_ref() {
+                        "texziRectangleBegin" => {
+                            if let (Some(at), Some(page)) = (coordinate(0, 1), coordinate(2, 3)) {
+                                editor.begin_middle_rectangle(at, page);
+                            }
+                        }
+                        "texziRectangleMove" => {
+                            if let Some(page) = coordinate(2, 3) {
+                                editor.move_middle_rectangle(page);
+                            }
+                        }
+                        "texziRectangleEnd" => editor.end_middle_rectangle(coordinate(2, 3)),
+                        "texziRectangleCancel" => editor.end_middle_rectangle(None),
+                        _ => {}
+                    }
+                },
+            )
+        },
+    );
     // The rows take the pointer's presses; the keyboard's focus is the
     // editor's text input, so the rows are no Tab stop of their own.
     let mut el = el

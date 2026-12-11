@@ -13,5 +13,6 @@ The ampersands in the two `settings-files` titles and accessibility labels
 are escaped for native XML parsing.
 
 The original browser animation assets stay in the upstream project. Texzi
-applies the icon's hover treatment with the native renderer and its system
-reduced-motion preference.
+plays sampled native SVG frames and uses the settled artwork for reduced
+motion. The eleven icons changed or added by 50e3bf0 use new tracks derived
+from that commit. The other native tracks retain the previous import.

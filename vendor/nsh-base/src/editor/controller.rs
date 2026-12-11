@@ -54,9 +54,17 @@ struct Drag {
     /// The scroll offsets at the press (the rows move under the pointer as
     /// they scroll).
     scroll: Point<Points>,
-    /// Where an Alt+Shift press was in the rows' box: the drag makes a block
-    /// selection from there.
+    /// Where the rectangle gesture began in the rows' box.
     block: Option<Point<Points>>,
+    middle: Option<MiddleRectangle>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MiddleRectangle {
+    revision: u64,
+    epoch: u64,
+    viewport: Size<Points>,
+    started: bool,
 }
 
 /// What the native input that takes typed text holds.
@@ -120,6 +128,8 @@ pub(crate) struct Ed {
     pub(crate) sink_value: Signal<String>,
     sink: Rc<RefCell<Sink>>,
     drag: Rc<Cell<Option<Drag>>>,
+    /// The current selections came from a rectangle, including its empty rows.
+    rectangle: Rc<Cell<bool>>,
     /// The last text copied from carets (whole lines), to paste it as
     /// lines again.
     line_copy: Rc<RefCell<Option<String>>>,
@@ -224,6 +234,7 @@ impl Ed {
             sink_value: signal(String::new()),
             sink: Rc::default(),
             drag: Rc::default(),
+            rectangle: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
             vscroll: element_ref(),
@@ -493,6 +504,7 @@ impl Ed {
     }
 
     pub(crate) fn bump_selection(&self) {
+        self.rectangle.set(false);
         self.sel_rev.update(|r| *r += 1);
     }
 
@@ -547,7 +559,7 @@ impl Ed {
                 ed.sel_rev.get();
                 let st = ed.st.borrow();
                 let all = st.selections.all();
-                all.len() > 1 || all.iter().any(|s| !s.is_empty())
+                ed.rectangle.get() || all.len() > 1 || all.iter().any(|s| !s.is_empty())
             })
         };
         let ed = self.clone();
@@ -566,11 +578,29 @@ impl Ed {
 
     /// Runs `command` at the selections.
     pub(crate) fn run(&self, command: Command) {
+        if command == Command::SingleSelection
+            && self.drag.get().is_some_and(|drag| drag.block.is_some())
+        {
+            self.release();
+        }
+        let rectangle = self.rectangle.get();
         let outcome = {
             let mut st = self.st.borrow_mut();
             let page = st.page_rows(self.viewport.get_untracked().height);
-            st.editing(page, |e| e.run(command))
+            st.editing(page, |e| {
+                if rectangle && matches!(command, Command::Backspace | Command::Delete) {
+                    e.delete_rectangle()
+                } else {
+                    e.run(command)
+                }
+            })
         };
+        if command == Command::SingleSelection
+            && self.rectangle.replace(false)
+            && outcome == Outcome::Nothing
+        {
+            self.bump_selection();
+        }
         self.after(outcome);
     }
 
@@ -1096,8 +1126,11 @@ impl Ed {
     pub(crate) fn copy(&self) {
         let (text, line_wise) = {
             let mut st = self.st.borrow_mut();
-            st.editing(1, |e| e.copy())
+            st.editing(1, |e| e.copy_selections(self.rectangle.get()))
         };
+        if text.is_empty() {
+            return;
+        }
         *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
         drop(set_clipboard(text));
     }
@@ -1105,10 +1138,12 @@ impl Ed {
     pub(crate) fn cut(&self) {
         let (text, line_wise, outcome) = {
             let mut st = self.st.borrow_mut();
-            st.editing(1, |e| e.cut())
+            st.editing(1, |e| e.cut_selections(self.rectangle.get()))
         };
-        *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        if !text.is_empty() {
+            *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
+            drop(set_clipboard(text));
+        }
         self.after(outcome);
     }
 
@@ -1117,7 +1152,9 @@ impl Ed {
         let line_wise = self.line_copy.borrow().as_deref() == Some(text);
         let outcome = {
             let mut st = self.st.borrow_mut();
-            st.editing(1, |e| e.paste(text, line_wise))
+            st.editing(1, |e| {
+                e.paste_selections(text, line_wise, self.rectangle.get())
+            })
         };
         self.after(outcome);
     }
@@ -1193,6 +1230,7 @@ impl Ed {
                 shift: at - page,
                 scroll: self.scroll_offset(),
                 block: block.then_some(at),
+                middle: None,
             }));
         }
         self.after_selection(Outcome::Moved, true);
@@ -1203,19 +1241,100 @@ impl Ed {
         Point::new(self.scroll_x.get_untracked(), self.scroll_y.get_untracked())
     }
 
+    pub(crate) fn begin_middle_rectangle(&self, at: Point<Points>, page: Point<Points>) {
+        let st = self.st.borrow();
+        let viewport = self.viewport.get_untracked();
+        if self.drag.get().is_some()
+            || st.composition.is_some()
+            || viewport.width <= Points::ZERO
+            || viewport.height <= Points::ZERO
+        {
+            return;
+        }
+        self.drag.set(Some(Drag {
+            origin: st.selections.primary(),
+            clicks: 1,
+            shift: at - page,
+            scroll: self.scroll_offset(),
+            block: Some(at),
+            middle: Some(MiddleRectangle {
+                revision: st.buffer.version(),
+                epoch: st.buffer.external_epoch,
+                viewport,
+                started: false,
+            }),
+        }));
+    }
+
+    pub(crate) fn move_middle_rectangle(&self, page: Point<Points>) {
+        if self.drag.get().is_some_and(|drag| drag.middle.is_some()) {
+            self.drag_to(page);
+        }
+    }
+
+    pub(crate) fn end_middle_rectangle(&self, page: Option<Point<Points>>) {
+        if let Some(page) = page {
+            self.move_middle_rectangle(page);
+        }
+        if let Some(drag) = self.drag.get()
+            && let Some(middle) = drag.middle
+        {
+            if middle.started {
+                self.release();
+            } else {
+                self.drag.set(None);
+            }
+        }
+    }
+
     /// The pointer moved to `page` (in the root view) while pressed.
     pub(crate) fn drag_to(&self, page: Point<Points>) {
-        let Some(drag) = self.drag.get() else { return };
+        let Some(mut drag) = self.drag.get() else {
+            return;
+        };
         let at = page + drag.shift + (self.scroll_offset() - drag.scroll);
         if let Some(from) = drag.block {
-            {
-                let mut st = self.st.borrow_mut();
-                let block = st.block_selection(from, at);
-                st.selections = block;
+            if let Some(mut middle) = drag.middle {
+                let current = {
+                    let st = self.st.borrow();
+                    st.composition.is_none()
+                        && st.buffer.version() == middle.revision
+                        && st.buffer.external_epoch == middle.epoch
+                        && self.viewport.get_untracked() == middle.viewport
+                };
+                if !current {
+                    self.autoscroll.borrow_mut().stop();
+                    self.drag.set(None);
+                    return;
+                }
+                if !middle.started {
+                    let motion = page + drag.shift - from;
+                    if motion.x.0.abs().max(motion.y.0.abs()) < 3.0 {
+                        return;
+                    }
+                    self.focus();
+                    self.st.borrow_mut().buffer.break_undo_group();
+                    middle.started = true;
+                    drag.middle = Some(middle);
+                    self.drag.set(Some(drag));
+                }
             }
-            self.bump_selection();
+            let mut st = self.st.borrow_mut();
+            st.selections = st.block_selection(from, at);
+            drop(st);
+            self.rectangle.set(true);
+            self.sel_rev.update(|r| *r += 1);
             self.report_selection(true);
-            self.show_caret();
+            if let Some(mut middle) = drag.middle
+                && self.drag.get().is_some()
+            {
+                // Reporting a different selection advances the Store's view epoch.
+                middle.epoch = self.st.borrow().buffer.external_epoch;
+                drag.middle = Some(middle);
+                self.drag.set(Some(drag));
+            }
+            // Keep the physical pointer at its column as both scroll views move.
+            self.follow_drag_edge(page);
             return;
         }
         {
@@ -1310,6 +1429,7 @@ impl Ed {
         });
         if !focused {
             self.drag.set(None);
+            self.autoscroll.borrow_mut().stop();
             self.completion_blurred();
         }
         self.restart_blink();

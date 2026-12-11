@@ -81,6 +81,9 @@ impl Mounted {
                         {
                             self.pointer_targets.insert(id);
                         }
+                        MountItem::Events { id, .. } => {
+                            self.pointer_targets.remove(&id);
+                        }
                         MountItem::ViewProps { id, props }
                             if props.test_id.as_deref() == Some("rich-editor-document-scroll") =>
                         {
@@ -94,6 +97,9 @@ impl Mounted {
                         }
                         MountItem::Insert { parent, child, .. } => {
                             self.parents.insert(child, parent);
+                        }
+                        MountItem::Remove { id } => {
+                            self.parents.remove(&id);
                         }
                         MountItem::Delete { id } => {
                             self.inputs.remove(&id);
@@ -214,11 +220,12 @@ impl Mounted {
         ));
     }
 
-    fn editor_pointer_path(&self, body: NodeId) -> Vec<NodeId> {
+    fn editor_pointer_path(&self, core: &Core<ApproxTextEngine>, body: NodeId) -> Vec<NodeId> {
         let paths: Vec<_> = self
             .pointer_targets
             .iter()
             .filter_map(|&id| {
+                core.measure(id)?;
                 let mut path = vec![id];
                 let mut in_editor_scroll = false;
                 while let Some(&parent) = self.parents.get(path.last().unwrap()) {
@@ -234,6 +241,25 @@ impl Mounted {
             .collect();
         assert_eq!(paths.len(), 1, "one native pointer path: {paths:?}");
         paths.into_iter().next().unwrap()
+    }
+
+    fn editor_viewport(
+        &self,
+        core: &Core<ApproxTextEngine>,
+        body: NodeId,
+        path: &[NodeId],
+    ) -> Bounds<Points> {
+        let pane = path.iter().position(|&id| id == body).unwrap();
+        path[..pane]
+            .iter()
+            .rev()
+            .find_map(|id| {
+                let content = self.contents.get(id)?;
+                let view = core.measure(*id)?;
+                (content.height > view.frame.size.height)
+                    .then(|| Bounds::new(view.page, view.frame.size))
+            })
+            .expect("the hit rows are inside the editor's vertical viewport")
     }
 
     fn scroll_max(&self, core: &Core<ApproxTextEngine>, body: NodeId) -> f32 {
@@ -834,7 +860,7 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
         });
         mounted.settle(&mut core);
         let mut pointer = PointerGesture {
-            path: mounted.editor_pointer_path(body),
+            path: mounted.editor_pointer_path(&core, body),
             time: 0.0,
         };
         let point = |core: &mut Core<ApproxTextEngine>, byte| {
@@ -978,10 +1004,12 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
         assert_eq!(read_text(&mut core), expected);
 
         // Re-enabling deliberately centers a pointer-positioned caret.
-        let extra = "制".len();
-        let click = point(&mut core, offset(24, 1) + extra);
+        let edge_anchor = expected.find("BodZy paragraph 24").unwrap() + 1;
+        let click = point(&mut core, edge_anchor);
         pointer.click(&mut core, &mut mounted, click, 1);
-        assert!((observe(&mut core).0 - committed.0).abs() <= 1.0);
+        let positioned = observe(&mut core);
+        assert_eq!(positioned.2, [(edge_anchor, edge_anchor)], "rich={rich}");
+        assert!((positioned.0 - committed.0).abs() <= 1.0);
         for _ in 0..2 {
             let shell = shell.clone();
             inspect(&mut core, move || {
@@ -995,27 +1023,80 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
             "enabling must center the current caret"
         );
 
-        let edge_start = point(&mut core, offset(24, 2) + extra);
-        let frame = core.measure(body).unwrap();
-        let outside = Point::new(
-            edge_start.x,
-            frame.page.y + frame.frame.size.height + px(12.0),
+        // Toggling the mode can change layout. Address the current hit rows
+        // and the scroll view in their ancestor path, not the pane wrapper.
+        pointer.path = mounted.editor_pointer_path(&core, body);
+        let viewport = mounted.editor_viewport(&core, body, &pointer.path);
+        let edge_start = point(&mut core, edge_anchor);
+        let bottom = viewport.origin.y + viewport.size.height;
+        assert!(
+            edge_start.y > viewport.origin.y && edge_start.y < bottom,
+            "rich={rich}: press {edge_start:?} is outside {viewport:?}"
         );
+        let outside = Point::new(edge_start.x, bottom + px(4.0));
         pointer.press(&mut core, edge_start, 1);
+        mounted.settle(&mut core);
+        let pressed = observe(&mut core);
+        eprintln!("typewriter edge rich={rich} anchor={edge_anchor} pressed={pressed:?}");
+        assert_eq!(pressed.2, [(edge_anchor, edge_anchor)], "rich={rich}");
+        assert!(
+            (pressed.0 - enabled.0).abs() <= 1.0,
+            "rich={rich} {pressed:?}"
+        );
         pointer.touch(&mut core, TouchPhase::Move, outside);
         mounted.settle(&mut core);
         let edge_before = observe(&mut core);
-        clock.advance_to(now() + Duration::from_millis(40));
-        mounted.settle(&mut core);
-        let edge_after = observe(&mut core);
+        eprintln!("typewriter edge rich={rich} viewport={viewport:?} before={edge_before:?}");
         assert!(
-            edge_after.0 > edge_before.0,
-            "the original edge timer must still scroll"
+            (edge_before.0 - pressed.0).abs() <= 1.0,
+            "rich={rich} {edge_before:?}"
         );
-        assert_eq!(edge_after.1, committed.1);
+        let [(anchor, head)] = edge_before.2.as_slice() else {
+            panic!("rich={rich}: one edge selection, got {edge_before:?}");
+        };
+        assert_eq!(*anchor, edge_anchor, "rich={rich} {edge_before:?}");
+        assert!(head > anchor, "rich={rich} {edge_before:?}");
+
+        let mut previous_scroll = edge_before.0;
+        let mut previous_head = *head;
+        let mut previous_step: Option<f32> = None;
+        for tick in 1..=3 {
+            // The native drag timer is 16 ms. A stationary pointer should
+            // produce equal steps rather than a separate caret-centering jump.
+            clock.advance_to(now() + Duration::from_millis(16));
+            mounted.settle(&mut core);
+            let sample = observe(&mut core);
+            let [(anchor, head)] = sample.2.as_slice() else {
+                panic!("rich={rich} tick={tick}: one edge selection, got {sample:?}");
+            };
+            let step = sample.0 - previous_scroll;
+            eprintln!("typewriter edge rich={rich} tick={tick} step={step} sample={sample:?}");
+            assert_eq!(sample.1, committed.1, "rich={rich} tick={tick}");
+            assert_eq!(*anchor, edge_anchor, "rich={rich} tick={tick}");
+            assert!(*head >= previous_head, "rich={rich} tick={tick}");
+            assert!(step > 0.0 && step <= 64.0, "rich={rich} tick={tick}");
+            if let Some(previous) = previous_step {
+                assert!((step - previous).abs() <= 1.0, "rich={rich} tick={tick}");
+            }
+            previous_scroll = sample.0;
+            previous_head = *head;
+            previous_step = Some(step);
+        }
         assert!(
-            matches!(edge_after.2.as_slice(), [(a, h)] if *a == offset(24, 2) + extra && h > a)
+            previous_head > *head,
+            "rich={rich}: the selection follows the scroll"
         );
         pointer.release(&mut core, outside, 1);
+        clock.advance_to(now() + Duration::from_millis(16));
+        mounted.settle(&mut core);
+        assert_eq!(
+            observe(&mut core),
+            (
+                previous_scroll,
+                committed.1,
+                vec![(edge_anchor, previous_head)]
+            ),
+            "rich={rich}: release stops the edge timer and keeps the selection"
+        );
     }
 }

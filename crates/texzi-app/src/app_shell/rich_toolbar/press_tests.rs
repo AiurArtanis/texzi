@@ -138,10 +138,9 @@ fn rich_toolbar_pressed_face_uses_theme_fill_and_reduces_motion_without_losing_f
                 assert!(pressed.transition.is_none());
             } else {
                 let scale = pressed.transform.ops();
-                assert_eq!(scale.len(), 2, "{scale:?}");
-                assert_eq!(scale[0].kind, TransformKind::ScaleX);
-                assert_eq!(scale[1].kind, TransformKind::ScaleY);
-                assert!(scale.iter().all(|axis| (axis.value - 0.95).abs() < 1e-6));
+                assert_eq!(scale.len(), 1, "{scale:?}");
+                assert_eq!(scale[0].kind, TransformKind::Scale);
+                assert!((scale[0].value - 0.95).abs() < 1e-6);
                 assert_eq!(pressed.transition.unwrap().duration, 60.0);
             }
             assert_eq!(ui.core.measure(ui.button).unwrap().frame, button_frame);

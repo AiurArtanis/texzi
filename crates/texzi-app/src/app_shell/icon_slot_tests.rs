@@ -106,6 +106,7 @@ struct Workbench {
     texts: HashMap<NodeId, String>,
     text_ink: HashMap<NodeId, Option<Color>>,
     inputs: HashMap<NodeId, String>,
+    scroll_content: HashMap<NodeId, Size<Points>>,
     autofocus: HashSet<NodeId>,
     _runtime: tokio::runtime::Runtime,
 }
@@ -141,6 +142,7 @@ impl Workbench {
             texts: HashMap::new(),
             text_ink: HashMap::new(),
             inputs: HashMap::new(),
+            scroll_content: HashMap::new(),
             autofocus: HashSet::new(),
             _runtime: runtime,
         };
@@ -173,10 +175,14 @@ impl Workbench {
                 self.texts.remove(&id);
                 self.text_ink.remove(&id);
                 self.inputs.remove(&id);
+                self.scroll_content.remove(&id);
                 self.autofocus.remove(&id);
             }
             MountItem::Canvas { id, drawing } => {
                 self.drawings.insert(id, drawing);
+            }
+            MountItem::ScrollContent { id, size } => {
+                self.scroll_content.insert(id, size);
             }
             MountItem::Text { id, text, .. } => {
                 self.text_ink
@@ -273,12 +279,62 @@ impl Workbench {
         self.parents[&titles[0]]
     }
 
-    fn category_button(&self, title: &str) -> NodeId {
-        let mut owner = self.owner_of_text(title);
-        while self.props[&owner].accessibility.role != AccessibilityRole::Button {
-            owner = self.parents[&owner];
+    fn category_button(&mut self, title: &str) -> NodeId {
+        let scroller = self.props.iter().find_map(|(&id, props)| {
+            (props.test_id.as_deref() == Some(settings_view::CATEGORY_SCROLL_ID)).then_some(id)
+        });
+        let Some(scroller) = scroller else {
+            let button = self.named(AccessibilityRole::Button, title);
+            self.assert_category_caption(button, title);
+            return button;
+        };
+        let viewport = self.core.measure(scroller).expect("compact category strip");
+        let width = viewport.frame.size.width.0;
+        assert!(width > 0.0);
+        let last_offset = (self.scroll_content[&scroller].width.0 - width).max(0.0);
+        let mut offset = 0.0_f32;
+        loop {
+            // The native platform normally reports this after the strip scrolls.
+            // Core materializes clipped text and art once the button is in view.
+            self.core
+                .set_scroll_offset(scroller, point(px(offset), px(0.0)), u32::MAX);
+            self.settle();
+            let matches: Vec<_> = self
+                .props
+                .iter()
+                .filter_map(|(&id, props)| {
+                    if props.accessibility.role != AccessibilityRole::Button
+                        || props.accessibility.label.as_deref() != Some(title)
+                        || !self.under(id, scroller)
+                    {
+                        return None;
+                    }
+                    let frame = self.core.measure(id)?;
+                    let left = viewport.page.x.0;
+                    let right = frame.page.x.0 + frame.frame.size.width.0;
+                    (frame.page.x.0 >= left - 0.5 && right <= left + width + 0.5).then_some(id)
+                })
+                .collect();
+            match matches.as_slice() {
+                [id] => {
+                    self.assert_category_caption(*id, title);
+                    return *id;
+                }
+                [] if offset < last_offset => offset = (offset + width / 2.0).min(last_offset),
+                _ => panic!("unique visible settings category {title}: {matches:?}"),
+            }
         }
-        owner
+    }
+
+    fn assert_category_caption(&self, button: NodeId, title: &str) {
+        let captions = self
+            .texts
+            .iter()
+            .filter(|&(&node, value)| {
+                value == title && self.under(node, button) && self.core.measure(node).is_some()
+            })
+            .count();
+        assert_eq!(captions, 1, "visible text of settings category {title}");
     }
 
     fn open_frame_menu(&mut self) {
@@ -428,17 +484,9 @@ fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
         assert!(!app.props[&keyboard].accessibility.state.selected);
         app.check_icon(&mut issues, keyboard, "settings-keyboard");
         app.click(keyboard);
-        assert!(
-            app.props[&app.category_button("快捷键")]
-                .accessibility
-                .state
-                .selected
-        );
-        app.check_icon(
-            &mut issues,
-            app.category_button("快捷键"),
-            "settings-keyboard",
-        );
+        let keyboard = app.category_button("快捷键");
+        assert!(app.props[&keyboard].accessibility.state.selected);
+        app.check_icon(&mut issues, keyboard, "settings-keyboard");
         for (category, reference) in [
             ("常用", "settings-general"),
             ("编辑器", "settings-editor"),
@@ -455,7 +503,8 @@ fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
                 px(height)
             );
         }
-        app.click(app.category_button("外观"));
+        let appearance = app.category_button("外观");
+        app.click(appearance);
         let reset = app.named(
             AccessibilityRole::Button,
             settings_view::APPEARANCE_RESET_LABEL,
