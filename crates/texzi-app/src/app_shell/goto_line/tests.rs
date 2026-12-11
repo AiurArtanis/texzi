@@ -624,6 +624,7 @@ fn go_to_line_old_callbacks_do_not_refocus_a_returned_group_or_close_a_new_form(
     assert_eq!(mounted.carets(), before);
 
     mounted.key("ctrl+g");
+    assert!(mounted.node(STALE_TARGET).is_none());
     mounted.click(STALE_SUBMIT);
     assert!(mounted.node(INPUT).is_some());
     assert_eq!(mounted.carets(), before);

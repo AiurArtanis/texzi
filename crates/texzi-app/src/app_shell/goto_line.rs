@@ -154,6 +154,8 @@ pub(super) fn open(shell: &Rc<Shell>) {
         shell.panel.set(PANEL.into());
         if was_rich {
             shell.notice.set("转到行的范围已切换为源码".into());
+        } else if shell.notice.with(|message| message == STALE_TARGET) {
+            shell.notice.set(String::new());
         }
         if replacing {
             form.input.focus();
