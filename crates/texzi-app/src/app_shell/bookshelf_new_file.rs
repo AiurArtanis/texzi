@@ -286,4 +286,23 @@ mod tests {
         assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
         assert_eq!(fs::read_dir(moved).unwrap().count(), 0);
     }
+
+    #[test]
+    fn bookshelf_create_rejects_a_replaced_workspace_even_with_the_same_folder() {
+        let scratch = Scratch::new();
+        let workspace = scratch.0.join("书库");
+        let moved = scratch.0.join("旧书库");
+        let folder = workspace.join("写作");
+        fs::create_dir_all(&folder).unwrap();
+        let destination = Destination::capture(&workspace, &folder).unwrap();
+        fs::rename(&workspace, &moved).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        fs::rename(moved.join("写作"), &folder).unwrap();
+        assert_eq!(
+            Directory::capture(&folder).unwrap().identity,
+            destination.folder.identity
+        );
+        assert!(destination.approve(&folder.join("新稿.md")).is_err());
+        assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    }
 }
