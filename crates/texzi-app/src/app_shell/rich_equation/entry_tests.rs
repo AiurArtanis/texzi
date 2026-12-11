@@ -268,10 +268,10 @@ fn display_entry_tracks_editor_revision_and_visible_range() {
 
     inspect_editor(&mut core, &left, |doc| doc.gate.to_source());
     settle(&mut core, &mut controls);
-    assert!(!left.displayed_rich());
+    assert!(!inspect_editor(&mut core, &left, Document::displayed_rich));
     inspect_editor(&mut core, &left, |doc| doc.gate.to_rich());
     settle(&mut core, &mut controls);
-    assert!(left.displayed_rich());
+    assert!(inspect_editor(&mut core, &left, Document::displayed_rich));
     assert!(left.gate.session() != session);
     assert_eq!(display_equations(&mut core), 0);
     assert!(entries(&core, &controls).is_empty());
