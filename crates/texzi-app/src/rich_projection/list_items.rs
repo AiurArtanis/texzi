@@ -1273,10 +1273,6 @@ mod tests {
     #[test]
     fn empty_nested_list_item_needs_a_separator_after_the_parent_paragraph() {
         let manager = manager();
-        let (_, sink) = list_keymap(&ListKeymapOptions::default())
-            .into_iter()
-            .find(|(key, _)| key == "Tab")
-            .unwrap();
         for (source, old, expected) in [
             (
                 "- 甲  \n- \n\n尾",
@@ -1290,7 +1286,11 @@ mod tests {
             ),
         ] {
             let input = Projection::parse(manager.schema(), source.into()).unwrap();
-            let caret = input.rich_position(source.find("\n\n尾").unwrap()).unwrap();
+            let empty_byte = source.find("\n\n尾").unwrap();
+            let (caret, _) = super::empty_positions(&input.blocks[0], &input.source)
+                .into_iter()
+                .find(|&(_, byte)| byte == empty_byte)
+                .expect("empty list item maps to its original marker line");
             let state = EditorState::create(
                 EditorStateConfig::new(manager.schema().clone())
                     .doc(input.doc.clone())
@@ -1298,7 +1298,11 @@ mod tests {
             )
             .unwrap();
             let mut captured = None;
-            assert!(sink(&state, Some(&mut |tr| captured = Some(tr))));
+            // The adjacent-paragraph Tab command does not operate inside a list.
+            // The application's list-indentation command uses the same step as
+            // the rich editor's Tab binding at this caret.
+            crate::rich_owner::list_indentation(&state, false, Some(&mut |tr| captured = Some(tr)))
+                .unwrap();
             let transaction = captured.unwrap();
             let legacy = Projection::parse(manager.schema(), old.into()).unwrap();
             assert_ne!(transaction.doc(), &legacy.doc);
