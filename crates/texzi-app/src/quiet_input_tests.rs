@@ -261,6 +261,7 @@ pub(crate) fn run_case_on_platform(case: &serde_json::Value, eol: &str, os: Os) 
         };
     }
     if case.get("steps").is_some() {
+        let exact_keys = case["exactKeySequence"] == true;
         let mut sink_value = String::new();
         parity::replay(case, &file, eol, &original, |command| {
             use parity::Command;
@@ -367,14 +368,14 @@ pub(crate) fn run_case_on_platform(case: &serde_json::Value, eol: &str, os: Os) 
                             reopened.snapshot().unwrap().rope.to_string(),
                         )
                         .unwrap();
-                        let mut value = parity::observe(s, g);
+                        let mut value = parity::observe_for_replay(s, g, exact_keys);
                         value["reopened"] = parsed.doc.to_json();
                         value
                     });
                 }
                 Command::Inspect => (),
             }
-            owner!(|s: &NativeView, g: &ModeGate| parity::observe(s, g))
+            owner!(move |s: &NativeView, g: &ModeGate| parity::observe_for_replay(s, g, exact_keys))
         });
         return;
     }
