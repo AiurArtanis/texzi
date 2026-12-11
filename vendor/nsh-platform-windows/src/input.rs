@@ -314,6 +314,8 @@ pub(crate) struct Input {
     mouse_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
+    /// Opted-in scroll viewports under the last real mouse position.
+    overlay_hovered: RefCell<Vec<NshView>>,
     /// The link of a text the mouse is over, with its text view
     /// ([`hover_link`]).
     link_hovered: RefCell<Option<(NshView, nsh_core::TextLink)>>,
@@ -585,6 +587,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.hover_tracked.borrow_mut().clear();
     input.mouse_tracked.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
+    input.overlay_hovered.borrow_mut().clear();
     input.link_hovered.borrow_mut().take();
     input.hover_item.borrow_mut().take();
     input.raw.borrow_mut().clear();
@@ -1156,6 +1159,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
             // Leaving the window has no position of its own: the views
             // hear where the mouse last was.
             let at = surface.input.last.take().unwrap_or((x, y));
+            update_overlay_hover(surface, Vec::new());
             set_hovered(surface, Vec::new(), at, event.modifiers, None);
             hover_link(surface, None, at, event.modifiers, None);
             set_hover_item(surface, None, (x, y), event.modifiers);
@@ -2724,16 +2728,21 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers, button: Op
     let tracking = !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty();
     let pressed = input.pointers.borrow().iter().any(|p| p.key == Key::Mouse);
     let hit = pick(&surface.input_root(), x, y, true);
-    // Reveal only the scroll thumb under the pointer, including in nested scroll views.
+    // Each opted-in viewport follows its own hover; untouched scroll views
+    // still reveal only the thumb under the pointer.
+    let mut overlay_hovered = Vec::new();
     if let Some(hit) = &hit {
         for v in chain(&hit.view)
             .iter()
             .filter(|v| v.kind() == ViewKind::Scroll)
         {
             let (lx, ly) = local(v, x, y);
-            crate::scroll::hovered(surface, v, lx, ly);
+            if crate::scroll::hovered(surface, v, lx, ly) {
+                overlay_hovered.push(v.clone());
+            }
         }
     }
+    update_overlay_hover(surface, overlay_hovered);
     if tracking {
         let views = match &hit {
             Some(hit) => chain(&hit.view).into_iter().filter(hoverable).collect(),
@@ -2752,6 +2761,18 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers, button: Op
         let item = hit.and_then(|h| h.item.map(|n| Item::Hosted(h.view, n)));
         set_hover_item(surface, item, (x, y), modifiers);
     }
+}
+
+fn update_overlay_hover(surface: &Rc<Surface>, current: Vec<NshView>) {
+    {
+        let previous = surface.input.overlay_hovered.borrow();
+        for view in previous.iter() {
+            if !current.contains(view) && view.attached() {
+                crate::scroll::hover_left(surface, view);
+            }
+        }
+    }
+    surface.input.overlay_hovered.replace(current);
 }
 
 /// The views under the mouse at `at` (root coordinates) are `views`

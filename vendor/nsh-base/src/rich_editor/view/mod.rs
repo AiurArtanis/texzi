@@ -63,6 +63,9 @@ pub struct RichEditorProps {
     pub editor: Prop<Option<EditorSession>>,
     /// Sets the initial vertical scroll offset when this view mounts.
     pub initial_scroll_offset: Prop<Option<Point<Points>>>,
+    /// Use the workbench's native overlay indicator for the document viewport.
+    #[prop(default)]
+    pub native_overlay_scrollbar: Prop<bool>,
     /// Enable per-view Markdown heading and nested list disclosures.
     /// Set when the view mounts. Fold state never enters the document.
     #[prop(default)]

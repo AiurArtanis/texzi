@@ -110,6 +110,10 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
     // coordinates. Both use `flex_auto` so an editor without a height is as
     // tall as its document, and past its `max-height` it scrolls.
     let scroller = scroll();
+    let overlay = props
+        .native_overlay_scrollbar
+        .get_untracked()
+        .then(|| crate::native_overlay_scrollbar(rv.scroll));
     let scroller = if let Some(offset) = rv.initial_y.get_untracked().offset() {
         scroller.content_offset(point(px(0.0), offset))
     } else {
@@ -143,6 +147,9 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
                         scroll_rv.viewport.set(e.size);
                     })
                     .on_layout(move |b: &Bounds<Points>| {
+                        if let Some(overlay) = &overlay {
+                            overlay(b);
+                        }
                         layout_rv.viewport.set(b.size);
                         if let Some(offset) =
                             InitialScroll::layout(layout_rv.initial_y, b.size.height)

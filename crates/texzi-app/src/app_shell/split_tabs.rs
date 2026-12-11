@@ -134,6 +134,8 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 current_color("tab-active-bg")
             }
         })
+        .transition_colors()
+        .duration(workbench_switch_motion::tab_duration)
         .child(side(shell.clone(), first, false, shelf, primary))
         .child(
             view()
@@ -144,10 +146,7 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 .pointer_events(PointerEvents::None),
         )
         .child(side(shell, second, true, shelf, primary))
-        .child(when(
-            move || !shelf && settings_tab.get() != SettingsTab::Active,
-            tab_ribbon,
-        ))
+        .child((!shelf).then(|| tab_ribbon(move || settings_tab.get() != SettingsTab::Active)))
 }
 
 fn side(
@@ -243,6 +242,8 @@ fn side(
             };
             color(foreground)
         })
+        .transition_colors()
+        .duration(workbench_switch_motion::tab_duration)
         .style_when(
             move || !shelf && selected(),
             |part| part.font_weight(FontWeight::MEDIUM),

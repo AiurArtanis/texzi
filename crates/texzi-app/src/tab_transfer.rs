@@ -30,7 +30,9 @@ pub(crate) const FLAG: &str = "--texzi-tab-transfer=";
 const MAX_WIRE: u64 = 96 * 1024 * 1024;
 const CONTROL_LIMIT: u64 = 1024;
 const NEW_OFFER_LIFETIME: Duration = Duration::from_secs(60);
-const PROTOCOL: u8 = 1;
+// The settings payload now requires scroll and all pending input drafts.
+// An older receiver must refuse it before acknowledging an incomplete copy.
+const PROTOCOL: u8 = 2;
 const REQUEST: &str = "offer.json";
 const CLAIMED: &str = "claim";
 const ACK: &str = "ack.json";
@@ -613,6 +615,22 @@ mod tests {
         origin.acknowledge_completion().unwrap();
         assert!(receiver.completion_acknowledged().unwrap());
         receiver.finish().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn the_previous_wire_version_cannot_claim_or_acknowledge_an_offer() {
+        let root = directory();
+        let offer = Offer::create_in(&root, &17u64).unwrap();
+        let directory = root.join(offer.token().as_str());
+        let mut old: Envelope<u64> =
+            serde_json::from_slice(&fs::read(directory.join(REQUEST)).unwrap()).unwrap();
+        old.protocol = 1;
+        fs::write(directory.join(REQUEST), serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(Claim::<u64>::open_in(&root, offer.token().clone()).is_err());
+        assert!(!directory.join(CLAIMED).exists());
+        assert!(!directory.join(ACK).exists());
+        offer.reclaim_after_receiver_exit().unwrap();
         fs::remove_dir(root).unwrap();
     }
 

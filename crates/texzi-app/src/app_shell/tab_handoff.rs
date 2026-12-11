@@ -68,6 +68,33 @@ fn document(shell: &Shell, target: Target) -> Option<Rc<Document>> {
     }
 }
 
+fn has_other_view(shell: &Shell, target: Target) -> bool {
+    match target {
+        Target::Document(id) => shell
+            .split
+            .with(|doc| doc.as_ref().is_some_and(|doc| doc.id == id)),
+        Target::Secondary(id) => {
+            shell.primary().is_some_and(|doc| doc.id == id)
+                || shell
+                    .shelf_pair
+                    .get()
+                    .is_some_and(|pair| pair.primary == id)
+        }
+        Target::Settings => false,
+    }
+}
+
+fn failure(shell: &Shell, error: impl std::fmt::Display) {
+    shell.notice.set(format!("原标签已保留 · {error}"));
+    shell.notifications.post(
+        "tab-handoff-failed",
+        notifications::Severity::Warning,
+        "未能将标签移到新窗口",
+        format!("原标签已保留。{error}"),
+        None,
+    );
+}
+
 fn valid_shell(shell: &Shell) -> bool {
     !shell.saving_explicitly.get()
         && shell.auto_saving.get().is_none()
@@ -88,14 +115,14 @@ fn mounted(shell: &Shell, expected: Option<&Rc<Document>>) -> bool {
                     doc.source_editor_laid_out.get() && doc.reference.api::<EditorApi>().is_some()
                 }
         }
-        None => shell.settings_active() && shell.settings_view.search.node().is_some(),
+        None => shell.settings_active() && shell.settings_view.handoff_mounted(),
     }
 }
 
 fn retire_source(shell: &Rc<Shell>, target: Target) {
     match target {
         Target::Settings => {
-            shell.settings_view.discard_font_size_draft();
+            shell.settings_view.clear_handoff_drafts();
             shell.settings_tab.set(SettingsTab::Closed);
             shell.settings_pane.set(None);
         }
@@ -164,6 +191,13 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
     if !valid_shell(shell) || !tab_actions::exists(shell, target) {
         return;
     }
+    if has_other_view(shell, target) {
+        failure(
+            shell,
+            "此文档仍在拆分组中打开。请先合并为单组，再拖出标签。",
+        );
+        return;
+    }
     let document = document(shell, target);
     let capture = || -> Result<_, String> {
         match document.as_ref() {
@@ -191,7 +225,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                 Ok((Payload::Document { file: disk, state }, Some(stamp)))
             }
             None if target == Target::Settings => {
-                Ok((Payload::Settings(shell.settings_view.handoff()), None))
+                Ok((Payload::Settings(shell.settings_view.handoff()?), None))
             }
             _ => Err("请先载入全文并完成当前编辑。".into()),
         }
@@ -199,7 +233,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
     let (payload, stamp) = match capture() {
         Ok(capture) => capture,
         Err(error) => {
-            shell.notice.set(error);
+            failure(shell, error);
             return;
         }
     };
@@ -208,6 +242,9 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
         _ => None,
     };
     shell.handoff_pending.set(true);
+    if expected_settings.is_some() {
+        shell.settings_view.set_transfer_pending(true);
+    }
     shell.notice.set("正在把标签移到新窗口…".into());
     let shell = shell.clone();
     shell.owner.run(|| {
@@ -218,9 +255,12 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     document_in_shell(&shell, target, origin, stamp.as_ref())
                 } else {
                     tab_actions::exists(&shell, target)
-                        && expected_settings
-                            .as_ref()
-                            .is_some_and(|settings| *settings == shell.settings_view.handoff())
+                        && expected_settings.as_ref().is_some_and(|settings| {
+                            shell
+                                .settings_view
+                                .handoff()
+                                .is_ok_and(|now| &now == settings)
+                        })
                 }
             };
             let started = blocking(move || {
@@ -259,17 +299,25 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                 Ok(Err(error)) => Err(error),
                 Err(error) => Err(io::Error::other(error)),
             };
+            shell.handoff_pending.set(false);
             if result.is_ok() {
-                shell.handoff_pending.set(false);
                 retire_source(&shell, target);
-            } else {
-                shell.handoff_pending.set(false);
+            }
+            if expected_settings.is_some() {
+                shell.settings_view.set_transfer_pending(false);
             }
             match result {
                 Ok(()) => shell.notice.set("已移到新窗口".into()),
-                Err(error) => shell.notice.set(format!("原标签已保留 · {error}")),
+                Err(error) => failure(&shell, error),
             }
-            shell.restore_editor_focus();
+            if shell.settings_active() {
+                let _ = next_frame().await;
+                if shell.settings_active() && !shell.handoff_pending.get_untracked() {
+                    shell.settings_view.focus_after_handoff();
+                }
+            } else {
+                shell.restore_editor_focus();
+            }
         });
     });
 }
@@ -281,7 +329,8 @@ fn document_in_shell(
     stamp: Option<&DocumentStamp>,
 ) -> bool {
     let Some(stamp) = stamp else { return false };
-    document(shell, target).is_some_and(|active| Rc::ptr_eq(&active, origin))
+    !has_other_view(shell, target)
+        && document(shell, target).is_some_and(|active| Rc::ptr_eq(&active, origin))
         && stamp.path == origin.path.get()
         && stamp.language == origin.language_mode.get()
         && stamp.view == session_recovery::EditorView::capture(origin)
@@ -302,7 +351,15 @@ pub(super) fn receive(shell: &Rc<Shell>, token: &str) {
             let result = receive_inner(&shell, token).await;
             if result.is_ok() {
                 shell.handoff_pending.set(false);
-                shell.restore_editor_focus();
+                shell.settings_view.set_transfer_pending(false);
+                if shell.settings_active() {
+                    let _ = next_frame().await;
+                    if shell.settings_active() && !shell.handoff_pending.get_untracked() {
+                        shell.settings_view.focus_after_handoff();
+                    }
+                } else {
+                    shell.restore_editor_focus();
+                }
                 session_recovery::checkpoint(&shell, true);
                 return;
             }
@@ -332,8 +389,9 @@ mod tests {
     fn HandoffMountFixture() -> impl IntoElement {
         let rich = MOUNT_RICH.get();
         let shell = Shell::new();
+        let source = "# mount proof\n\n收稿\n\n".repeat(60);
         let doc = shell.add_with_mode(
-            NativeView::fixture("# mount proof\n\n收稿"),
+            NativeView::fixture(&source),
             Some(r"C:\texzi-test\receiving.md".into()),
             Some(rich),
         );
@@ -403,12 +461,82 @@ mod tests {
                         doc.body.node().is_some(),
                         mounted(&shell, Some(&doc)),
                     )));
+                    if rich {
+                        let editor = doc.rich_reference.api::<RichEditorApi>().unwrap();
+                        editor.set_selection(3, 8);
+                        editor.set_scroll_top(96.0);
+                    } else {
+                        let editor = doc.reference.api::<EditorApi>().unwrap();
+                        editor.set_selections(vec![nsh_base::editor::EditorSelection {
+                            anchor: nsh_base::editor::EditorPosition::new(0, 3),
+                            head: nsh_base::editor::EditorPosition::new(0, 8),
+                        }]);
+                        editor.set_scroll_offset(point(px(0.0), px(96.0)));
+                    }
+                    let selection = doc.gate.recovery_selection().unwrap();
+                    let moved = EditorHandoff::capture(&doc).unwrap();
+                    assert!(moved.view.has_scroll());
+                    let wire = serde_json::to_vec(&moved).unwrap();
+                    let moved = serde_json::from_slice::<EditorHandoff>(&wire).unwrap();
+                    let attached = moved.attach(&Shell::new(), None, None).unwrap();
+                    assert_eq!(attached.retained_scroll.get(), Some((rich, 0.0, 96.0)));
+                    assert_eq!(attached.gate.recovery_selection().unwrap(), selection);
+                    assert_eq!(
+                        attached.source.current_body().unwrap().to_utf8(),
+                        doc.source.current_body().unwrap().to_utf8()
+                    );
                     Ok(Box::new(()) as Box<dyn ToJs>)
                 })),
             }))
             .unwrap();
             assert_eq!(result.get(), Some((rich, true, true)));
         }
+    }
+
+    #[component]
+    fn PairedHandoffFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        let doc = shell.add_with_mode(NativeView::fixture("# 保持原样\n"), None, Some(false));
+        let paired = shell.mount_split(&doc, false).unwrap();
+        assert_eq!(doc.id, paired.id);
+        for target in [Target::Document(doc.id), Target::Secondary(doc.id)] {
+            assert!(has_other_view(&shell, target));
+            send(&shell, target);
+            assert!(!shell.handoff_pending.get());
+            assert!(shell.notice.get().contains("先合并为单组"));
+            assert!(
+                shell
+                    .primary()
+                    .is_some_and(|current| Rc::ptr_eq(&current, &doc))
+            );
+            assert!(
+                shell
+                    .split
+                    .get()
+                    .is_some_and(|current| Rc::ptr_eq(&current, &paired))
+            );
+            assert_eq!(
+                doc.source.snapshot().unwrap().rope.to_string(),
+                "# 保持原样\n"
+            );
+        }
+        ATTACHED.set(true);
+        view()
+    }
+
+    #[test]
+    fn same_document_in_two_panes_refuses_detach_without_retiring_either_view() {
+        let window = size(px(800.0), px(600.0));
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, window);
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            ..Default::default()
+        });
+        ATTACHED.set(false);
+        core.mount_root(&nsh_core::element::Root::new::<PairedHandoffFixture>(|| ()));
+        let _ = core.commit();
+        assert!(ATTACHED.get());
     }
 
     #[component]
@@ -544,6 +672,7 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
             Some(doc)
         }
         Payload::Settings(state) => {
+            shell.settings_view.set_transfer_pending(true);
             if !shell.settings_view.receive_handoff(state) {
                 return Err("设置标签状态无效".into());
             }

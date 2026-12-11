@@ -59,6 +59,7 @@ mod updates;
 mod wiki_navigation;
 pub(crate) mod window_metrics;
 mod workbench_chrome;
+mod workbench_switch_motion;
 mod workspace_menu;
 mod workspace_motion;
 mod writing_modes;
@@ -4323,6 +4324,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             .min_h(px(0.0))
                             .child(
                                 nsh_base::rich_editor::view::rich_editor()
+                                    .native_overlay_scrollbar(true)
                                     .initial_scroll_offset(initial_scroll)
                                     .component_ref(&rich_reference)
                                     .editor(rich.session())
@@ -4450,6 +4452,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 let editor = nsh_base::editor::editor()
                     .initial_scroll_offset(initial_scroll)
                     .middle_button_rectangle(true)
+                    .native_overlay_scrollbar(true)
                     .read_only(move || handoff.get())
                     .component_ref(&reference)
                     .anchor_wrap_reflow(true)
@@ -4888,6 +4891,8 @@ fn document_paper(
 ) -> impl IntoElement {
     let reading_progress = fullscreen_zen::reading_progress(&shell);
     let document_chrome = fullscreen_zen::document_chrome_fraction(&shell);
+    let active = computed(active);
+    let motion_shell = shell.clone();
     view()
         .relative()
         .flex_1()
@@ -4904,7 +4909,7 @@ fn document_paper(
         })
         .border(move || px(shell_border().0 * document_chrome()))
         .border_color(move || {
-            color(if !zen.get() && active() {
+            color(if !zen.get() && active.get() {
                 "shell-active-edge"
             } else {
                 "shell-edge"
@@ -4920,7 +4925,9 @@ fn document_paper(
                     .gradient_to(|| AdaptiveColor::TRANSPARENT)
             },
         )
-        .child(content)
+        .child(workbench_switch_motion::content(content, move || {
+            !zen.get() && !motion_shell.settings_active() && active.get()
+        }))
         .child(workbench_chrome::active_pane_marker(shell, second))
 }
 
@@ -5345,12 +5352,15 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
     let settings_selected = s.settings_tab;
     let blitz = s.blitz.clone();
     let compact = computed(move || rail.get().compact);
+    let height = signal(0.0);
     fullscreen_zen::animate_chrome(
         view()
             .element_ref(&s.goto_line.chrome_focus())
+            .relative()
             .w(px(metric("rail")))
             .flex_shrink_0()
-            .items_center(),
+            .items_center()
+            .on_layout(move |bounds: &Bounds<Points>| height.set(bounds.size.height.0)),
         &s,
         fullscreen_zen::Chrome::Activity,
     )
@@ -5423,6 +5433,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
         move || settings_selected.get() == SettingsTab::Active,
         move || settings.show_settings(),
     ))
+    .child(workbench_switch_motion::rail_indicator(s, rail, height))
 }
 
 fn activity_icon(
@@ -5473,6 +5484,8 @@ fn activity_icon(
                         rgba(0).into()
                     }
                 })
+                .transition_colors()
+                .duration(workbench_switch_motion::rail_duration)
                 .text_color(move || {
                     color(if ink() {
                         "selected-text"
@@ -5483,16 +5496,6 @@ fn activity_icon(
                 .selected(selected.clone())
                 .on_press(move |_: &()| activate()),
         )
-        .child(when(selected, || {
-            view()
-                .absolute()
-                .left(px(0.0))
-                .top(px(8.0))
-                .bottom(px(8.0))
-                .w(px(3.0))
-                .rounded(px(2.0))
-                .bg(indicator)
-        }))
 }
 
 const FOLDER_ICON: &str = "workspace-folder";
@@ -5776,8 +5779,8 @@ fn tab_close_button(
         .on_press(move |_: &()| close())
 }
 
-fn tab_ribbon() -> impl IntoElement {
-    crate::origami::ribbon(
+fn tab_ribbon(selected: impl Fn() -> bool + Clone + 'static) -> impl IntoElement {
+    workbench_switch_motion::tab_accent(
         view()
             .absolute()
             .bottom(px(0.0))
@@ -5786,6 +5789,8 @@ fn tab_ribbon() -> impl IntoElement {
             .h(px(metric("tabMark")))
             .rounded_full()
             .pointer_events(PointerEvents::None),
+        selected,
+        false,
     )
 }
 
@@ -5817,6 +5822,8 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                 Hsla::from(rgba(0))
             }
         })
+        .transition_colors()
+        .duration(workbench_switch_motion::tab_duration)
         .child(
             nsh_base::button()
                 .h_full()
@@ -5856,10 +5863,9 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                 )
             },
         ))
-        .child(when(
-            move || settings_tab.get() == SettingsTab::Active,
-            tab_ribbon,
-        ))
+        .child(tab_ribbon(move || {
+            settings_tab.get() == SettingsTab::Active
+        }))
 }
 
 fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
@@ -5900,6 +5906,8 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 Hsla::from(rgba(0))
             }
         })
+        .transition_colors()
+        .duration(workbench_switch_motion::tab_duration)
         .child(
             nsh_base::button()
                 .flex_1()
@@ -5974,10 +5982,9 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 )
             },
         ))
-        .child(when(
-            move || active.get() == id && settings_tab.get() != SettingsTab::Active,
-            tab_ribbon,
-        ))
+        .child(tab_ribbon(move || {
+            active.get() == id && settings_tab.get() != SettingsTab::Active
+        }))
 }
 
 fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
@@ -6041,6 +6048,40 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
         move || tab_actions::rows(&order),
         |row| *row,
         move |row, _| {
+            let document = computed({
+                let shell = shell.clone();
+                move || {
+                    let Row::Document(id) = row.get() else {
+                        return None;
+                    };
+                    shell.docs.with(|docs| {
+                        docs.iter()
+                            .find(|doc| doc.id == id)
+                            .map(|doc| (Rc::as_ptr(doc), doc.clone()))
+                    })
+                }
+            });
+            let pair = computed({
+                let shell = shell.clone();
+                move || {
+                    let Row::Document(id) = row.get() else {
+                        return None;
+                    };
+                    let second = if shelf
+                        && shell
+                            .shelf_pair
+                            .get()
+                            .is_some_and(|pair| pair.primary == id)
+                    {
+                        shell.split.get()
+                    } else if !shelf && shell.active.get() == id {
+                        shell.visible_split()
+                    } else {
+                        None
+                    };
+                    second.map(|doc| (Rc::as_ptr(&doc), doc))
+                }
+            });
             let shell = shell.clone();
             dynamic(move || {
                 let Row::Document(id) = row.get() else {
@@ -6050,25 +6091,13 @@ fn workbench_tabs(shell: Rc<Shell>, shelf: bool) -> impl IntoElement {
                             .into_element(),
                     );
                 };
-                let doc = shell
-                    .docs
-                    .with(|docs| docs.iter().find(|doc| doc.id == id).cloned())?;
-                if shelf
-                    && shell
-                        .shelf_pair
-                        .get()
-                        .is_some_and(|pair| pair.primary == id)
-                    && let Some(second) = shell.split.get()
-                {
-                    return Some(
-                        split_tabs::render_shelf(shell.clone(), doc, second).into_element(),
-                    );
-                }
-                if !shelf
-                    && shell.active.get() == id
-                    && let Some(second) = shell.visible_split()
-                {
-                    return Some(split_tabs::render(shell.clone(), doc, second).into_element());
+                let (_, doc) = document.get()?;
+                if let Some((_, second)) = pair.get() {
+                    return Some(if shelf {
+                        split_tabs::render_shelf(shell.clone(), doc, second).into_element()
+                    } else {
+                        split_tabs::render(shell.clone(), doc, second).into_element()
+                    });
                 }
                 let button = if shelf {
                     bookshelf::card(shell.clone(), doc)
@@ -6322,6 +6351,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                             move || settings_tab.get() != SettingsTab::Closed,
                             move || {
                                 let categories = preferences_page.settings_view.clone();
+                                let settings_opacity =
+                                    workbench_switch_motion::content_opacity(move || {
+                                        settings_tab.get() == SettingsTab::Active
+                                    });
                                 // The document layout has different sidebars. Keep the last
                                 // settings viewport while hidden so it cannot clamp the scroll.
                                 let retained_size = move || {
@@ -6395,6 +6428,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                                             .flex_1()
                                             .min_w(px(0.0))
                                             .min_h(px(0.0))
+                                            .bind_opacity(&settings_opacity)
                                             .on_layout(move |bounds: &Bounds<Points>| {
                                                 let compact = bounds.size.width.0
                                                     < metric("settingsStackBelow");

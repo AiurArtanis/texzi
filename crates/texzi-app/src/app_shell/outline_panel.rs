@@ -974,6 +974,7 @@ fn document_outline(
     nsh_core::element::scroll()
         .test_id("texzi.editor.outline.scroll")
         .element_ref(&focus_scope)
+        .on_layout(nsh_base::native_overlay_scrollbar(focus_scope))
         .min_h(px(0.0))
         .max_h(move || {
             px((pane.outline_limit() - OUTLINE_HEADER - 2.0 * shell_border().0).max(0.0))

@@ -62,6 +62,12 @@ const WRITEBACK_UNCONFIRMED: &str =
 const COMPOSING: &str = "输入法组字中，提交后可按 Ctrl+Enter 回写。";
 const SHORTCUT_UNAVAILABLE: &str = "系统未注册闪写快捷键，可在设置中更改。";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortcutRegistration {
+    Registered,
+    Failed(Option<u32>),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Feedback {
     ShortcutUnavailable,
@@ -147,7 +153,7 @@ pub(super) struct Blitz {
     show_safety: Signal<bool>,
     sending: Signal<bool>,
     editor_generation: Signal<u64>,
-    registration: Signal<Option<bool>>,
+    registration: Signal<Option<ShortcutRegistration>>,
     opened_once: Cell<bool>,
     #[cfg(windows)]
     external_activation_attempted: Cell<bool>,
@@ -208,7 +214,30 @@ impl Blitz {
     }
 
     pub(super) fn shortcut_available(&self) -> Option<bool> {
-        self.registration.get()
+        self.registration
+            .get()
+            .map(|state| state == ShortcutRegistration::Registered)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn shortcut_registration_message(&self) -> (String, &'static str) {
+        match self.registration.get() {
+            Some(ShortcutRegistration::Registered) => {
+                ("Texzi 已注册当前快捷键。".into(), "success-fg")
+            }
+            Some(ShortcutRegistration::Failed(Some(0x8007_0581))) => (
+                "Windows 拒绝注册当前快捷键，组合已被占用（1409）。".into(),
+                "warning-fg",
+            ),
+            Some(ShortcutRegistration::Failed(Some(code))) => (
+                format!("Windows 拒绝注册当前快捷键（0x{code:08X}）。"),
+                "warning-fg",
+            ),
+            Some(ShortcutRegistration::Failed(None)) => {
+                ("Texzi 尚未注册当前快捷键。".into(), "warning-fg")
+            }
+            None => ("等待 Texzi 注册当前快捷键。".into(), "muted-readable"),
+        }
     }
 
     /// The owner of the settings effect is also the owner of the registration.
@@ -260,7 +289,12 @@ impl Blitz {
                 });
                 attempt.set(Some(owner));
                 let available = answer.await;
-                if !blitz.registration.try_set(Some(available)) {
+                let state = if available {
+                    ShortcutRegistration::Registered
+                } else {
+                    ShortcutRegistration::Failed(None)
+                };
+                if !blitz.registration.try_set(Some(state)) {
                     return;
                 }
                 if available {

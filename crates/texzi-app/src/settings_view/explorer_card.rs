@@ -41,9 +41,17 @@ fn presentation(state: explorer_menu::MenuState) -> Presentation {
 fn entry_details(label: &str, entry: &MenuEntry) -> Option<String> {
     let reason = match entry.state {
         MenuEntryState::Healthy => return None,
-        MenuEntryState::Missing => "缺失",
-        MenuEntryState::Invalid => "注册记录损坏",
-        MenuEntryState::PathMismatch => "旧路径",
+        MenuEntryState::Missing => "缺失".into(),
+        MenuEntryState::Invalid if !entry.invalid_values.is_empty() => {
+            let values = entry
+                .invalid_values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            format!("注册记录损坏 · {}", values.join("；"))
+        }
+        MenuEntryState::Invalid => "注册记录损坏".into(),
+        MenuEntryState::PathMismatch => "旧路径".into(),
     };
     Some(match &entry.registered_exe {
         Some(path) => format!("{label} · {reason} · {path}"),

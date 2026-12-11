@@ -1,0 +1,231 @@
+use super::*;
+use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+use nsh_core::{
+    ApproxTextEngine, Core, MountItem, NodeId,
+    animation::{AnimationOp, AnimationProp, Driver},
+    element::{Environment, Root},
+    platform::Os,
+};
+use std::collections::BTreeMap;
+
+thread_local! {
+    static BOOKSHELF: Cell<bool> = const { Cell::new(false) };
+    static SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+}
+
+const FIRST: &str = "switch-a.txt";
+const SECOND: &str = "switch-b.txt";
+const MARKER: &str = "texzi.activity.selection";
+const ACCENT: &str = "texzi.tab.selection";
+const CONTENT: &str = "texzi.document.settle";
+
+#[component]
+fn SwitchWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    let layout = if BOOKSHELF.get() {
+        "bookshelf"
+    } else {
+        "modern"
+    };
+    assert!(
+        shell
+            .settings
+            .apply(settings::WORKBENCH_LAYOUT, None, Some(layout.into()))
+    );
+    let first = shell.add_with_mode(
+        NativeView::fixture("first"),
+        Some(FIRST.into()),
+        Some(false),
+    );
+    shell.add_with_mode(
+        NativeView::fixture("second"),
+        Some(SECOND.into()),
+        Some(false),
+    );
+    shell.activate_primary(first.id);
+    SHELL.set(Some(shell.clone()));
+    render_shell(shell)
+}
+
+#[derive(Default)]
+struct MountedMotion {
+    nodes: BTreeMap<NodeId, String>,
+    labels: BTreeMap<NodeId, String>,
+    durations: BTreeMap<NodeId, f32>,
+    bindings: BTreeMap<NodeId, Vec<(AnimationProp, NodeId)>>,
+    starts: Vec<(NodeId, f32, f32, Easing)>,
+}
+
+impl MountedMotion {
+    fn collect(&mut self, core: &mut Core<ApproxTextEngine>) {
+        self.starts.clear();
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props } => {
+                if let Some(name) = props.test_id {
+                    self.nodes.insert(id, name.to_string());
+                }
+                if props.accessibility.role == AccessibilityRole::Button
+                    && let Some(label) = props.accessibility.label
+                {
+                    self.labels.insert(id, label.to_string());
+                }
+            }
+            MountItem::ViewStyle { id, style } => {
+                self.durations
+                    .insert(id, style.transition.map_or(0.0, |value| value.duration));
+            }
+            MountItem::AnimationBindings { id, bindings } => {
+                self.bindings.insert(id, bindings);
+            }
+            MountItem::Animation(AnimationOp::Start {
+                node,
+                driver:
+                    Driver::Timing {
+                        duration_ms,
+                        to,
+                        easing,
+                        ..
+                    },
+                ..
+            }) => self.starts.push((node, duration_ms, to, easing)),
+            MountItem::Delete { id } => {
+                self.nodes.remove(&id);
+                self.labels.remove(&id);
+                self.durations.remove(&id);
+                self.bindings.remove(&id);
+            }
+            _ => {}
+        });
+    }
+
+    fn ids(&self, name: &str) -> Vec<NodeId> {
+        self.nodes
+            .iter()
+            .filter_map(|(&id, value)| (value == name).then_some(id))
+            .collect()
+    }
+
+    fn clock(&self, name: &str, property: AnimationProp) -> NodeId {
+        let ids = self.ids(name);
+        assert_eq!(ids.len(), 1, "{name}: {ids:?}");
+        self.bindings[&ids[0]]
+            .iter()
+            .find_map(|&(kind, node)| (kind == property).then_some(node))
+            .unwrap()
+    }
+
+    fn press(&mut self, core: &mut Core<ApproxTextEngine>, label: &str) {
+        let ids: Vec<_> = self
+            .labels
+            .iter()
+            .filter_map(|(&id, name)| {
+                (name.starts_with(label) && core.measure(id).is_some()).then_some(id)
+            })
+            .collect();
+        assert_eq!(ids.len(), 1, "{label}: {ids:?}");
+        assert!(core.component_event(ids[0], EventKind::Press, &EventPayload::None));
+        self.collect(core);
+    }
+}
+
+#[test]
+fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() {
+    for bookshelf in [false, true] {
+        for reduced in [false, true] {
+            BOOKSHELF.set(bookshelf);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let size = Size::new(px(960.0), px(640.0));
+            let mut core = Core::new(ApproxTextEngine, size);
+            core.set_environment(Environment {
+                os: Os::Windows,
+                window: size,
+                reduce_motion: reduced,
+                ..Default::default()
+            });
+            core.set_task_runtime(runtime.handle().clone());
+            core.mount_root(
+                &Root::new::<SwitchWorkbench>(|| ()).tokens(crate::origami::initial_tokens()),
+            );
+            let mut mounted = MountedMotion::default();
+            mounted.collect(&mut core);
+            let shell = SHELL.take().unwrap();
+            let rail = mounted.clock(MARKER, AnimationProp::Transform(0));
+            let accents = mounted.ids(ACCENT);
+            assert_eq!(accents.len(), 2);
+            for id in &accents {
+                assert_eq!(mounted.durations[id], if reduced { 0.0 } else { TAB_MS });
+            }
+            let source = inspect(&mut core, {
+                let shell = shell.clone();
+                move || shell.current().unwrap().body.node().unwrap()
+            });
+            let bounds = core.measure(source).unwrap();
+            mounted.press(&mut core, SECOND);
+            assert_eq!(
+                mounted.ids(ACCENT),
+                accents,
+                "the tab controls and their accents stay mounted"
+            );
+            let paper = mounted.clock(CONTENT, AnimationProp::Opacity);
+            assert_eq!(
+                mounted.starts.contains(&(paper, CONTENT_MS, 1.0, SETTLE)),
+                !reduced
+            );
+            let next = inspect(&mut core, {
+                let shell = shell.clone();
+                move || {
+                    let doc = shell.current().unwrap();
+                    assert_eq!(doc.name(), SECOND);
+                    doc.reference
+                        .api::<EditorApi>()
+                        .unwrap()
+                        .insert("live ".into());
+                    assert!(
+                        doc.source
+                            .snapshot()
+                            .unwrap()
+                            .rope
+                            .to_string()
+                            .contains("live ")
+                    );
+                    doc.body.node().unwrap()
+                }
+            });
+            let next_bounds = core.measure(next).unwrap();
+            assert_eq!(bounds.frame.size, next_bounds.frame.size);
+            assert_eq!(bounds.page, next_bounds.page);
+
+            let mut destinations = Vec::new();
+            for button in ["文字工具箱", "资源管理器"] {
+                mounted.press(&mut core, button);
+                assert_eq!(mounted.clock(MARKER, AnimationProp::Transform(0)), rail);
+                let bound = mounted
+                    .starts
+                    .iter()
+                    .filter(|(node, _, _, _)| *node == rail);
+                for &(_, duration, to, easing) in bound {
+                    assert_eq!(duration, RAIL_MS);
+                    assert_eq!(easing, SETTLE);
+                    destinations.push(to);
+                }
+                assert_eq!(
+                    inspect(&mut core, {
+                        let shell = shell.clone();
+                        move || shell.current().unwrap().body.node()
+                    }),
+                    Some(next)
+                );
+            }
+            if reduced {
+                assert!(destinations.is_empty());
+            } else {
+                assert_eq!(destinations.len(), 2);
+                assert!(destinations[0] > destinations[1]);
+            }
+        }
+    }
+}

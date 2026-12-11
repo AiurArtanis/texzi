@@ -83,6 +83,10 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
         pressed: signal(None),
     };
     let vertical = scroll();
+    let overlay = props
+        .native_overlay_scrollbar
+        .get_untracked()
+        .then(|| crate::native_overlay_scrollbar(ed.vscroll));
     let vertical = if let Some(offset) = ed.initial_y.get_untracked().offset() {
         vertical.content_offset(point(px(0.0), offset))
     } else {
@@ -120,6 +124,9 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
                     vscroll_ed.schedule_highlight();
                 })
                 .on_layout(move |b: &Bounds<Points>| {
+                    if let Some(overlay) = &overlay {
+                        overlay(b);
+                    }
                     layout_ed.viewport.set(b.size);
                     if let Some(offset) = InitialScroll::layout(layout_ed.initial_y, b.size.height)
                     {
@@ -859,6 +866,10 @@ fn text_area(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) ->
         let scroll_ed = ed.clone();
         let layout_ed = ed.clone();
         let horizontal = scroll();
+        let overlay = props
+            .native_overlay_scrollbar
+            .get_untracked()
+            .then(|| crate::native_overlay_scrollbar(ed.hscroll));
         let horizontal = if let Some(offset) = ed.initial_x.get_untracked().offset() {
             horizontal.content_offset(point(offset, px(0.0)))
         } else {
@@ -874,6 +885,9 @@ fn text_area(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) ->
                 }
             })
             .on_layout(move |bounds: &Bounds<Points>| {
+                if let Some(overlay) = &overlay {
+                    overlay(bounds);
+                }
                 layout_ed.text_width.set(bounds.size.width);
                 measure_text_viewport(bounds);
                 if let Some(offset) = InitialScroll::layout(layout_ed.initial_x, bounds.size.width)

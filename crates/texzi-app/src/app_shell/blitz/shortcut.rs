@@ -7,12 +7,12 @@ use nsh_core::{
     element::{cleanup, run_on_main_thread, spawn, timer, untracked},
 };
 use nsh_platform_windows::{
-    NativeShortcutOwner, NativeShortcutRegistration, display_for_window, register_native_shortcut,
-    unregister_native_shortcut,
+    NativeShortcutError, NativeShortcutOwner, NativeShortcutRegistration, display_for_window,
+    register_native_shortcut, unregister_native_shortcut,
 };
 use tokio::sync::mpsc;
 
-use super::{Blitz, Feedback, Invocation, RETRY_SHORTCUT_INTERVAL, windows};
+use super::{Blitz, Feedback, Invocation, RETRY_SHORTCUT_INTERVAL, ShortcutRegistration, windows};
 
 pub(super) fn install(
     blitz: Rc<Blitz>,
@@ -35,17 +35,20 @@ pub(super) fn install(
 
     spawn(async move {
         let active = || owner.is_active() && untracked(&still_current);
-        let Some((registration, mut queued)) = acquire_registration(
-            retry,
-            &active,
-            |available| blitz.registration.try_set(available),
-            || {
-                let owner = owner.clone();
-                let shortcut = parsed;
-                async move { register(owner, shortcut?).await }
-            },
-        )
-        .await
+        let Some((registration, mut queued)) =
+            acquire_registration(
+                retry,
+                &active,
+                |available| blitz.registration.try_set(available),
+                || {
+                    let owner = owner.clone();
+                    let shortcut = parsed;
+                    async move {
+                        register(owner, shortcut.ok_or(NativeShortcutError::Unavailable)?).await
+                    }
+                },
+            )
+            .await
         else {
             return;
         };
@@ -79,19 +82,26 @@ pub(super) fn install(
 async fn acquire_registration<R, F>(
     retry: bool,
     active: impl Fn() -> bool,
-    publish: impl Fn(Option<bool>) -> bool,
+    publish: impl Fn(Option<ShortcutRegistration>) -> bool,
     mut register: impl FnMut() -> F,
 ) -> Option<R>
 where
-    F: Future<Output = Option<R>>,
+    F: Future<Output = Result<R, NativeShortcutError>>,
 {
     while active() && publish(None) {
         let registration = register().await;
-        if !active() || !publish(Some(registration.is_some())) {
+        let state = match &registration {
+            Ok(_) => ShortcutRegistration::Registered,
+            Err(NativeShortcutError::Windows(code)) => {
+                ShortcutRegistration::Failed(Some(*code as u32))
+            }
+            Err(NativeShortcutError::Unavailable) => ShortcutRegistration::Failed(None),
+        };
+        if !active() || !publish(Some(state)) {
             return None;
         }
-        if registration.is_some() || !retry {
-            return registration;
+        if registration.is_ok() || !retry {
+            return registration.ok();
         }
         timer(RETRY_SHORTCUT_INTERVAL).await;
     }
@@ -101,10 +111,13 @@ where
 async fn register(
     owner: Arc<NativeShortcutOwner>,
     shortcut: Shortcut,
-) -> Option<(
-    NativeShortcutRegistration,
-    mpsc::Receiver<Notice<NativeShortcutRegistration, Source>>,
-)> {
+) -> Result<
+    (
+        NativeShortcutRegistration,
+        mpsc::Receiver<Notice<NativeShortcutRegistration, Source>>,
+    ),
+    NativeShortcutError,
+> {
     let (transmit, queued) = mpsc::channel(1);
     let result = run_on_main_thread(move || {
         register_native_shortcut(owner.clone(), &shortcut, move |registration| {
@@ -112,9 +125,8 @@ async fn register(
         })
     })
     .await
-    .ok()
-    .flatten()?;
-    Some((result, queued))
+    .map_err(|_| NativeShortcutError::Unavailable)??;
+    Ok((result, queued))
 }
 
 struct Source {
@@ -501,7 +513,9 @@ mod tests {
         assert!(receive.try_recv().is_err());
     }
 
-    type Publications = Rc<RefCell<Vec<Option<bool>>>>;
+    type Publications = Rc<RefCell<Vec<Option<ShortcutRegistration>>>>;
+
+    const CONFLICT: u32 = 0x8007_0581;
 
     thread_local! {
         static REGISTRATIONS: RefCell<Option<(Publications, Publications)>> = const { RefCell::new(None) };
@@ -528,7 +542,11 @@ mod tests {
                     },
                     || {
                         attempts += 1;
-                        std::future::ready((attempts > 1).then_some(attempts))
+                        std::future::ready(if attempts > 1 {
+                            Ok(attempts)
+                        } else {
+                            Err(NativeShortcutError::Windows(CONFLICT as i32))
+                        })
                     },
                 )
                 .await;
@@ -553,17 +571,19 @@ mod tests {
         pump(&mut core);
         let (default, custom) =
             REGISTRATIONS.with(|record| record.take().expect("mounted shortcut retry fixture"));
-        assert_eq!(*default.borrow(), [None, Some(false)]);
-        assert_eq!(*custom.borrow(), [None, Some(false)]);
+        let failure = Some(ShortcutRegistration::Failed(Some(CONFLICT)));
+        assert_eq!(*default.borrow(), [None, failure]);
+        assert_eq!(*custom.borrow(), [None, failure]);
         clock.advance_to(now() + RETRY_SHORTCUT_INTERVAL - Duration::from_millis(1));
         pump(&mut core);
-        assert_eq!(*custom.borrow(), [None, Some(false)]);
+        assert_eq!(*custom.borrow(), [None, failure]);
         clock.advance_to(now() + Duration::from_millis(1));
         pump(&mut core);
-        assert_eq!(*custom.borrow(), [None, Some(false), None, Some(true)]);
+        let recovered = [None, failure, None, Some(ShortcutRegistration::Registered)];
+        assert_eq!(*custom.borrow(), recovered);
         clock.advance_to(now() + RETRY_SHORTCUT_INTERVAL);
         pump(&mut core);
-        assert_eq!(*default.borrow(), [None, Some(false)]);
-        assert_eq!(*custom.borrow(), [None, Some(false), None, Some(true)]);
+        assert_eq!(*default.borrow(), [None, failure]);
+        assert_eq!(*custom.borrow(), recovered);
     }
 }

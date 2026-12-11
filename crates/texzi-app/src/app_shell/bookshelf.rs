@@ -406,7 +406,15 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                 rgba(0).into()
             }
         })
-        .style_when(move || selected.get(), |v| v.bg(|| color("tab-active-bg")))
+        .bg(move || {
+            if selected.get() {
+                current_color("tab-active-bg")
+            } else {
+                rgba(0).into()
+            }
+        })
+        .transition_colors()
+        .duration(workbench_switch_motion::tab_duration)
         .style_when(
             move || selected.get() && border_width().0 <= 1.0,
             |v| {
@@ -418,20 +426,17 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                 }])
             },
         )
-        .child(when(
+        .child(workbench_switch_motion::tab_accent(
+            view()
+                .absolute()
+                .left(px(0.0))
+                .top(px(5.0))
+                .bottom(px(5.0))
+                .w(px(3.0))
+                .rounded_full()
+                .pointer_events(PointerEvents::None),
             move || selected.get(),
-            || {
-                crate::origami::ribbon(
-                    view()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(5.0))
-                        .bottom(px(5.0))
-                        .w(px(3.0))
-                        .rounded_full()
-                        .pointer_events(PointerEvents::None),
-                )
-            },
+            true,
         ))
         .child(
             nsh_base::button()

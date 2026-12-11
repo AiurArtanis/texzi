@@ -540,6 +540,7 @@ impl VisualPreferences {
                 transparency,
                 mica_applied,
                 high_contrast,
+                show_scrollbars: false,
             });
         }
     }
@@ -582,6 +583,7 @@ struct SystemVisuals {
     transparency: Option<bool>,
     mica_applied: bool,
     high_contrast: Option<SystemColors>,
+    show_scrollbars: bool,
 }
 
 impl SystemVisuals {
@@ -607,6 +609,10 @@ impl SystemVisuals {
             } else {
                 0.0
             },
+        );
+        palette.set_number(
+            "workbench-scrollbars-always",
+            if self.show_scrollbars { 1.0 } else { 0.0 },
         );
         if !self.mica() {
             let solid = required(&palette, "shell-solid");
@@ -780,6 +786,10 @@ impl SystemVisuals {
             transparency,
             mica_applied,
             high_contrast: high_contrast.then(SystemColors::read),
+            #[cfg(not(test))]
+            show_scrollbars: nsh_platform_windows::auto_hide_scrollbars() == Some(false),
+            #[cfg(test)]
+            show_scrollbars: false,
         }
     }
 }
@@ -854,6 +864,7 @@ mod tests {
                 transparency: Some(true),
                 mica_applied: true,
                 high_contrast: None,
+                ..Default::default()
             };
             let live = system.palette(id);
             let fallback = SystemVisuals {
@@ -970,6 +981,7 @@ mod tests {
             transparency: Some(true),
             mica_applied: false,
             high_contrast: None,
+            ..Default::default()
         };
         assert!(local_only.local_glass());
         assert!(!local_only.mica());
@@ -988,6 +1000,7 @@ mod tests {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: None,
+            ..Default::default()
         };
         let system = SystemColors {
             surface: 0x120043,
@@ -1051,6 +1064,7 @@ mod tests {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: None,
+            ..Default::default()
         };
         let live = normal.palette(PaletteId::default());
         let opaque = SystemVisuals {
@@ -1083,12 +1097,14 @@ mod tests {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: None,
+            ..Default::default()
         }
         .palette(PaletteId::default());
         let solid = SystemVisuals {
             transparency: Some(false),
             mica_applied: true,
             high_contrast: None,
+            ..Default::default()
         }
         .palette(PaletteId::default());
         let system = SystemColors {
@@ -1104,6 +1120,7 @@ mod tests {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: Some(system),
+            ..Default::default()
         };
         let contrast = high_contrast.palette(PaletteId::default());
         for id in PaletteId::ALL {

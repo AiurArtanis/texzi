@@ -13,7 +13,7 @@ use nsh_core::{
     prelude::*,
 };
 use serde_json::Value;
-use std::{path::PathBuf, rc::Rc};
+use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 #[path = "settings_view/explorer_card.rs"]
 mod explorer_card;
@@ -62,7 +62,14 @@ pub(super) struct SettingsView {
     query: Signal<String>,
     folder_scope: Signal<bool>,
     target: Signal<Option<&'static str>>,
-    font_size_draft: Signal<Option<FieldDraft>>,
+    drafts: BTreeMap<&'static str, DraftInput>,
+    viewport: ElementRef,
+    viewport_laid_out: Signal<bool>,
+    scroll_y: Signal<f32>,
+    draft_focus: Signal<Option<&'static str>>,
+    search_selection: Signal<Option<(u32, u32)>>,
+    transfer_pending: Signal<bool>,
+    transfer_epoch: Signal<u64>,
     tab_focused: Signal<bool>,
     field: ElementRef,
     pub search: ElementRef,
@@ -133,7 +140,28 @@ impl SettingsView {
             query: signal(String::new()),
             folder_scope: signal(false),
             target: signal(None),
-            font_size_draft: signal(None),
+            drafts: settings::ENABLED
+                .iter()
+                .copied()
+                .filter(|id| is_draft_input(id))
+                .map(|id| {
+                    (
+                        id,
+                        DraftInput {
+                            draft: signal(None),
+                            input: element_ref(),
+                            selection: signal(None),
+                        },
+                    )
+                })
+                .collect(),
+            viewport: element_ref(),
+            viewport_laid_out: signal(false),
+            scroll_y: signal(0.0),
+            draft_focus: signal(None),
+            search_selection: signal(None),
+            transfer_pending: signal(false),
+            transfer_epoch: signal(0),
             tab_focused: signal(false),
             field: element_ref(),
             search: element_ref(),
@@ -180,16 +208,19 @@ impl SettingsView {
         settings: &settings::Settings,
         root: Signal<Option<PathBuf>>,
     ) {
+        if self.transfer_pending.get_untracked() {
+            return;
+        }
         commit_field(
             settings,
             settings::FONT_SIZE,
             selected_root(self, root).as_deref(),
-            self.font_size_draft,
+            self.drafts[settings::FONT_SIZE].draft,
         );
     }
 
     pub(super) fn discard_font_size_draft(&self) {
-        self.font_size_draft.set(None);
+        self.drafts[settings::FONT_SIZE].draft.set(None);
     }
 
     pub(super) fn set_tab_focused(&self, focused: bool) {
@@ -381,11 +412,13 @@ fn palette_choices(
             let apply = settings.clone();
             let scope = state.clone();
             palette_choice(palette, move || selected.get() == palette).on_change(move |_: &bool| {
-                apply.apply(
-                    settings::PALETTE,
-                    selected_root(&scope, root).as_deref(),
-                    Some(palette.key().into()),
-                );
+                if !scope.transfer_pending.get_untracked() {
+                    apply.apply(
+                        settings::PALETTE,
+                        selected_root(&scope, root).as_deref(),
+                        Some(palette.key().into()),
+                    );
+                }
             })
         }))
 }
@@ -394,6 +427,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
     let section = state.section;
     let query = state.query;
     let target = state.target;
+    let transfer_pending = state.transfer_pending;
     let labels = if compact {
         view().flex_row().items_center()
     } else {
@@ -416,6 +450,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                 _ => None,
             };
             nsh_base::button()
+                .disabled(transfer_pending)
                 .h(px(if compact { 28.0 } else { 27.0 }))
                 .accessibility_label(category)
                 .flex_shrink_0()
@@ -453,6 +488,9 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                     |style| style.font_weight(FontWeight::SEMIBOLD),
                 ))
                 .on_press(move |_: &()| {
+                    if transfer_pending.get_untracked() {
+                        return;
+                    }
                     section.set(category);
                     target.set(None);
                     query.set(String::new());
@@ -508,25 +546,56 @@ struct FieldDraft {
     text: String,
 }
 
+struct DraftInput {
+    draft: Signal<Option<FieldDraft>>,
+    input: ElementRef,
+    selection: Signal<Option<(u32, u32)>>,
+}
+
+fn is_draft_input(id: &str) -> bool {
+    id != settings::DEFAULT_ENCODING
+        && matches!(
+            settings::definition(id)["type"].as_str(),
+            Some("integer" | "string")
+        )
+}
+
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Handoff {
     category: String,
     query: String,
     target: Option<String>,
-    font_size: Option<String>,
+    drafts: BTreeMap<String, String>,
+    focus: Option<String>,
+    selection: Option<(u32, u32)>,
+    scroll_y: f32,
 }
 
 impl SettingsView {
-    pub(super) fn handoff(&self) -> Handoff {
-        Handoff {
+    pub(super) fn handoff(&self) -> Result<Handoff, &'static str> {
+        let mut drafts = BTreeMap::new();
+        for (&id, field) in &self.drafts {
+            if let Some(draft) = field.draft.get_untracked() {
+                if draft.root.is_some() {
+                    return Err("请先应用或取消当前文件夹范围的设置草稿，再拖出设置标签。");
+                }
+                drafts.insert(id.to_owned(), draft.text);
+            }
+        }
+        if self.folder_scope.get_untracked() {
+            return Err("请先切回用户范围，再拖出设置标签。");
+        }
+        let focus = self.draft_focus.get_untracked();
+        let selection = focus.map_or(self.search_selection, |id| self.drafts[id].selection);
+        Ok(Handoff {
             category: self.section.get_untracked().to_owned(),
             query: self.query.get_untracked(),
             target: self.target.get_untracked().map(str::to_owned),
-            font_size: self
-                .font_size_draft
-                .get_untracked()
-                .and_then(|draft| draft.root.is_none().then_some(draft.text)),
-        }
+            drafts,
+            focus: focus.map(str::to_owned),
+            selection: selection.get_untracked(),
+            scroll_y: self.scroll_y.get_untracked(),
+        })
     }
 
     pub(super) fn receive_handoff(&self, handoff: &Handoff) -> bool {
@@ -541,16 +610,86 @@ impl SettingsView {
             .target
             .as_deref()
             .and_then(|id| settings::ENABLED.iter().copied().find(|known| *known == id));
+        let focus = handoff
+            .focus
+            .as_deref()
+            .and_then(|id| self.drafts.get_key_value(id).map(|(&key, _)| key));
+        if !handoff.scroll_y.is_finite()
+            || handoff.scroll_y < 0.0
+            || handoff
+                .drafts
+                .keys()
+                .any(|id| !self.drafts.contains_key(id.as_str()))
+            || (handoff.focus.is_some() && focus.is_none())
+            || (handoff.target.is_some() && target.is_none())
+        {
+            return false;
+        }
         self.section.set(category);
         self.query.set(handoff.query.clone());
         self.target.set(target);
-        self.font_size_draft.set(
-            handoff
-                .font_size
-                .clone()
-                .map(|text| FieldDraft { root: None, text }),
-        );
+        self.draft_focus.set(focus);
+        focus
+            .map_or(self.search_selection, |id| self.drafts[id].selection)
+            .set(handoff.selection);
+        self.scroll_y.set(handoff.scroll_y);
+        for (&id, field) in &self.drafts {
+            field.draft.set(
+                handoff
+                    .drafts
+                    .get(id)
+                    .cloned()
+                    .map(|text| FieldDraft { root: None, text }),
+            );
+        }
         true
+    }
+
+    pub(super) fn set_transfer_pending(&self, pending: bool) {
+        if pending {
+            self.transfer_epoch
+                .update(|epoch| *epoch = epoch.wrapping_add(1));
+        }
+        self.transfer_pending.set(pending);
+    }
+
+    pub(super) fn clear_handoff_drafts(&self) {
+        for field in self.drafts.values() {
+            let _ = field.draft.try_set(None);
+            let _ = field.selection.try_set(None);
+        }
+        let _ = self.viewport_laid_out.try_set(false);
+        let _ = self.scroll_y.try_set(0.0);
+        let _ = self.draft_focus.try_set(None);
+        let _ = self.search_selection.try_set(None);
+    }
+
+    pub(super) fn handoff_mounted(&self) -> bool {
+        self.search.node().is_some()
+            && self.viewport.node().is_some()
+            && self.viewport_laid_out.get()
+    }
+
+    pub(super) fn focus_after_handoff(&self) {
+        if let Some(id) = self.draft_focus.get_untracked()
+            && let Some(field) = self.drafts.get(id)
+            && field.input.node().is_some()
+        {
+            field.input.focus();
+            if let Some((start, end)) = field.selection.get_untracked() {
+                field.input.set_selection(start, end);
+            }
+        } else {
+            self.focus_target();
+            if let Some((start, end)) = self.search_selection.get_untracked() {
+                self.search.set_selection(start, end);
+            }
+        }
+    }
+
+    pub(super) fn begin_tab_drag(&self) {
+        self.transfer_epoch
+            .update(|epoch| *epoch = epoch.wrapping_add(1));
     }
 }
 
@@ -606,12 +745,13 @@ fn control(
         })
         .into_element();
     }
-    if matches!(spec["type"].as_str(), Some("integer" | "string")) {
-        let draft = if id == settings::FONT_SIZE {
-            state.font_size_draft
-        } else {
-            signal(None)
-        };
+    if let Some(field) = state.drafts.get(id) {
+        let draft = field.draft;
+        let input_ref = field.input;
+        let selection = field.selection;
+        let draft_focus = state.draft_focus;
+        let transfer_pending = state.transfer_pending;
+        let transfer_epoch = state.transfer_epoch;
         let composing = state.composing_input;
         cleanup(move || update_composition(composing, id, false));
         let show = settings.clone();
@@ -629,10 +769,15 @@ fn control(
         });
         let tab_focused = state.tab_focused;
         let commit = Rc::new(move || {
-            commit_field(&settings, id, selected_root(&state, root).as_deref(), draft);
+            if !transfer_pending.get_untracked() {
+                commit_field(&settings, id, selected_root(&state, root).as_deref(), draft);
+            }
         });
         let blur = commit.clone();
         return input()
+            .element_ref(&input_ref)
+            .disabled(transfer_pending)
+            .readonly(transfer_pending)
             .h(px(metric("field")))
             .w(px(if spec["type"] == "integer" {
                 100.0
@@ -661,6 +806,9 @@ fn control(
                     })
             })
             .on_change(move |value: &str| {
+                if transfer_pending.get_untracked() {
+                    return;
+                }
                 draft.update(|pending| {
                     let draft = pending.get_or_insert_with(|| FieldDraft {
                         root: selected_root(&edit_scope, root),
@@ -669,17 +817,30 @@ fn control(
                     draft.text = value.into();
                 })
             })
+            .on_focus(move |_: &()| draft_focus.set(Some(id)))
+            .on_selection_change(move |value: &Selection| {
+                if !transfer_pending.get_untracked() {
+                    selection.set(Some((value.start, value.end)));
+                }
+            })
             .on_composition_change(move |event: &Composition| {
                 update_composition(composing, id, event.composing)
             })
             .on_submit(move |_: &str| commit())
             .on_blur(move |_: &()| {
                 update_composition(composing, id, false);
+                if transfer_pending.get_untracked() {
+                    return;
+                }
+                let epoch = transfer_epoch.get_untracked();
                 let seen = draft.get_untracked();
                 let blur = blur.clone();
                 spawn(async move {
                     let _ = next_frame().await;
-                    if !tab_focused.get_untracked() && draft.get_untracked() == seen {
+                    if transfer_epoch.get_untracked() == epoch
+                        && !tab_focused.get_untracked()
+                        && draft.get_untracked() == seen
+                    {
                         blur();
                     }
                 });
@@ -718,12 +879,15 @@ fn control(
                     };
                     choice(caption, is_selected)
                         .accessibility_label(label)
+                        .disabled(apply_scope.transfer_pending)
                         .on_press(move |_: &()| {
-                            apply.apply(
-                                id,
-                                selected_root(&apply_scope, root).as_deref(),
-                                Some(value.clone()),
-                            );
+                            if !apply_scope.transfer_pending.get_untracked() {
+                                apply.apply(
+                                    id,
+                                    selected_root(&apply_scope, root).as_deref(),
+                                    Some(value.clone()),
+                                );
+                            }
                         })
                 }),
         )
@@ -747,6 +911,9 @@ fn encoding_picker(
         SharedString::from(value.as_str().unwrap_or("utf-8").to_owned())
     });
     let choose = Rc::new(move |encoding: &str| {
+        if state.transfer_pending.get_untracked() {
+            return;
+        }
         if selected_root(&state, root) != scope {
             prefs
                 .error
@@ -874,11 +1041,13 @@ fn reset_action(
         .app_class(CONTROL_STATES)
         .text_color(secondary_foreground)
         .accessibility_label(format!("重置{name}"))
+        .disabled(state.transfer_pending)
         .on_press(move |_: &()| {
-            if settings.apply(id, selected_root(&state, root).as_deref(), None)
-                && id == settings::FONT_SIZE
+            if !state.transfer_pending.get_untracked()
+                && settings.apply(id, selected_root(&state, root).as_deref(), None)
+                && let Some(field) = state.drafts.get(id)
             {
-                state.discard_font_size_draft();
+                field.draft.set(None);
             }
         })
         .child(text("重置此项").text_size(px(11.0)))
@@ -900,8 +1069,9 @@ fn reset_appearance_action(
         .app_class(CONTROL_STATES)
         .text_color(secondary_foreground)
         .accessibility_label(APPEARANCE_RESET_LABEL)
+        .disabled(state.transfer_pending)
         .on_press(move |_: &()| {
-            if selected_root(&state, root).is_none() {
+            if !state.transfer_pending.get_untracked() && selected_root(&state, root).is_none() {
                 settings.reset_appearance();
             }
         })
@@ -1068,7 +1238,12 @@ pub(super) fn content(
     let query = state.query;
     let target = state.target;
     let composing = state.composing_input;
-    cleanup(move || update_composition(composing, SEARCH_INPUT, false));
+    let transfer_pending = state.transfer_pending;
+    let retired = state.clone();
+    cleanup(move || {
+        update_composition(composing, SEARCH_INPUT, false);
+        retired.clear_handoff_drafts();
+    });
     let notice = settings.error;
     let rows = state.clone();
     let search = state.clone();
@@ -1080,8 +1255,26 @@ pub(super) fn content(
     });
     let retry_settings = settings.clone();
     let retry_scope = state.clone();
-    let page = scroll().test_id("texzi.settings.scroll");
-    view().size_full().min_h(px(0.0)).items_center().child(
+    let scroll_y = state.scroll_y;
+    let draft_focus = state.draft_focus;
+    let search_selection = state.search_selection;
+    let viewport_laid_out = state.viewport_laid_out;
+    let page = scroll()
+        .test_id("texzi.settings.scroll")
+        .element_ref(&state.viewport)
+        .content_offset(point(px(0.0), px(scroll_y.get_untracked())))
+        .on_layout(move |bounds: &Bounds<Points>| {
+            viewport_laid_out.set(bounds.size.width.0 > 0.0 && bounds.size.height.0 > 0.0);
+        })
+        .on_scroll(move |event: &ScrollEvent| {
+            let y = event.offset.y.0;
+            if y.is_finite() && y >= 0.0 && scroll_y.get_untracked() != y {
+                scroll_y.set(y);
+            }
+        });
+    view().size_full().min_h(px(0.0)).items_center()
+        .style_when(transfer_pending, |style| style.pointer_events(PointerEvents::None))
+        .child(
         view()
             .w_full()
             .max_w(px(1040.0))
@@ -1133,7 +1326,9 @@ pub(super) fn content(
                             .child(
                                 input()
                                     .element_ref(&state.search)
-                                    .auto_focus(true)
+                                    .auto_focus(!transfer_pending.get_untracked())
+                                    .disabled(transfer_pending)
+                                    .readonly(transfer_pending)
                                     .label("搜索设置")
                                     .placeholder("搜索设置项或键名…")
                                     .h_full()
@@ -1151,8 +1346,20 @@ pub(super) fn content(
                                         update_composition(composing, SEARCH_INPUT, false)
                                     })
                                     .on_change(move |value: &str| {
-                                        target.set(None);
-                                        query.set(value.into());
+                                        if !transfer_pending.get_untracked() {
+                                            target.set(None);
+                                            query.set(value.into());
+                                        }
+                                    })
+                                    .on_focus(move |_: &()| {
+                                        if !transfer_pending.get_untracked() {
+                                            draft_focus.set(None);
+                                        }
+                                    })
+                                    .on_selection_change(move |value: &Selection| {
+                                        if !transfer_pending.get_untracked() {
+                                            search_selection.set(Some((value.start, value.end)));
+                                        }
                                     }),
                             )
                             .child(when(
@@ -1201,7 +1408,9 @@ pub(super) fn content(
                             center_action(nsh_base::button())
                                 .child(text(label))
                                 .on_press(move |_: &()| {
-                                    settings.retry(&entry, selected_root(&state, root).as_deref());
+                                    if !state.transfer_pending.get_untracked() {
+                                        settings.retry(&entry, selected_root(&state, root).as_deref());
+                                    }
                                 })
                         }))
                 })
@@ -1235,7 +1444,7 @@ pub(super) fn content(
                             .text_color(secondary_foreground)
                             .into_element()
                     } else {
-                        no_results(term, query)
+                        no_results(term, query, transfer_pending)
                     };
                 }
                 if let SettingsRows::Bindings(indices) = results {
@@ -1270,11 +1479,7 @@ pub(super) fn content(
                                     },
                                 ));
                                 items = items.child(dynamic(move || {
-                                    let (label, tone) = match blitz.shortcut_available() {
-                                        Some(true) => ("Texzi 已注册当前快捷键。", "success-fg"),
-                                        Some(false) => ("Texzi 尚未注册当前快捷键。", "warning-fg"),
-                                        None => ("等待 Texzi 注册当前快捷键。", "muted-readable"),
-                                    };
+                                    let (label, tone) = blitz.shortcut_registration_message();
                                     text(label).text_color(move || color(tone))
                                 }));
                             }
@@ -1419,14 +1624,19 @@ fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
     )
 }
 
-fn no_results(term: String, query: Signal<String>) -> AnyElement {
+fn no_results(term: String, query: Signal<String>, pending: Signal<bool>) -> AnyElement {
     view()
         .gap(px(8.0))
         .items_start()
         .child(text(format!("没有与「{term}」匹配的项目")))
         .child(
             center_action(nsh_base::button())
-                .on_press(move |_: &()| query.set(String::new()))
+                .disabled(pending)
+                .on_press(move |_: &()| {
+                    if !pending.get_untracked() {
+                        query.set(String::new());
+                    }
+                })
                 .child(text("清除搜索")),
         )
         .into_element()
@@ -1435,6 +1645,124 @@ fn no_results(term: String, query: Signal<String>) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static TRANSFERRED_SETTINGS: std::cell::RefCell<Option<(Rc<settings::Settings>, Rc<SettingsView>)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[component]
+    fn SettingsHandoffFixture() -> impl IntoElement {
+        let from = SettingsView::new();
+        from.scroll_y.set(92.0);
+        from.draft_focus.set(Some(settings::FONT_SIZE));
+        from.drafts[settings::FONT_SIZE].selection.set(Some((1, 2)));
+        for (id, text) in [
+            (settings::FONT_SIZE, "23"),
+            (settings::BLITZ_SHORTCUT, "Ctrl+Alt+F9"),
+        ] {
+            from.drafts[id].draft.set(Some(FieldDraft {
+                root: None,
+                text: text.into(),
+            }));
+        }
+        let before = from.handoff().unwrap();
+        let wire = serde_json::to_vec(&before).unwrap();
+        let received: Handoff = serde_json::from_slice(&wire).unwrap();
+        let to = Rc::new(SettingsView::new());
+        to.set_transfer_pending(true);
+        assert!(to.receive_handoff(&received));
+        assert!(to.handoff().is_ok_and(|state| state == before));
+        assert!(!to.handoff_mounted());
+
+        let mut invalid = received;
+        invalid
+            .drafts
+            .insert(settings::DEFAULT_ENCODING.into(), "UTF-8".into());
+        assert!(!to.receive_handoff(&invalid));
+        assert!(to.handoff().is_ok_and(|state| state == before));
+        from.drafts[settings::FONT_SIZE].draft.set(Some(FieldDraft {
+            root: Some(PathBuf::from(r"C:\texzi-test\workspace")),
+            text: "24".into(),
+        }));
+        assert!(from.handoff().is_err());
+        assert_eq!(
+            from.drafts[settings::FONT_SIZE].draft.get().unwrap().text,
+            "24"
+        );
+
+        let preferences = Rc::new(settings::Settings::new());
+        TRANSFERRED_SETTINGS.set(Some((preferences.clone(), to.clone())));
+        content(preferences, to, signal(None), signal(false), None)
+    }
+
+    #[test]
+    fn a_settings_handoff_mounts_its_drafts_scroll_and_caret_without_applying_them() {
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{
+            ApproxTextEngine, Command, Core, MountItem,
+            element::{Environment, Root},
+        };
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let window = size(px(840.0), px(420.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_environment(Environment {
+            window,
+            os: nsh_core::platform::Os::Windows,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<SettingsHandoffFixture>(|| ()));
+        let mut items = Vec::new();
+        settle_layout(&mut core, |item| items.push(item));
+        let (preferences, view) = TRANSFERRED_SETTINGS.with(|value| value.take().unwrap());
+        let state = view.clone();
+        let (viewport, field) = inspect(&mut core, move || {
+            assert!(state.handoff_mounted());
+            (
+                state.viewport.node().unwrap(),
+                state.drafts[settings::FONT_SIZE].input.node().unwrap(),
+            )
+        });
+        assert!(items.iter().any(|item| matches!(item, MountItem::Command {
+            id, command: Command::ScrollTo { y, animated: false, .. }
+        } if *id == viewport && *y == px(92.0))));
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, MountItem::InputValue { id, text, .. }
+            if *id == field && text == "23"))
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item, MountItem::ViewProps { id, props }
+            if *id == field && props.accessibility.state.disabled))
+        );
+
+        let state = view.clone();
+        inspect(&mut core, move || {
+            state.commit_font_size(&preferences, signal(None));
+            assert_eq!(
+                preferences.effective(settings::FONT_SIZE, None).0,
+                Value::from(16)
+            );
+            assert_eq!(
+                state.drafts[settings::FONT_SIZE].draft.get().unwrap().text,
+                "23"
+            );
+            state.set_transfer_pending(false);
+            state.focus_after_handoff();
+        });
+        items.clear();
+        settle_layout(&mut core, |item| items.push(item));
+        assert!(items.iter().any(|item| matches!(item, MountItem::Command { id, command: Command::Focus } if *id == field)));
+        assert!(items.iter().any(|item| matches!(item, MountItem::Command {
+            id, command: Command::SetSelection { start: 1, end: 2 }
+        } if *id == field)));
+    }
 
     #[derive(Clone, PartialEq, Props)]
     struct SettingsLayoutProps {

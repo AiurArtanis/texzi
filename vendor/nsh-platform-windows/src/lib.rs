@@ -93,10 +93,11 @@ pub use crate::file_requests::{
     with_document_save_types,
 };
 pub use crate::global_shortcut::{
-    NativeShortcutOwner, NativeShortcutRegistration, register_native_shortcut,
+    NativeShortcutError, NativeShortcutOwner, NativeShortcutRegistration, register_native_shortcut,
     unregister_native_shortcut,
 };
 pub use crate::image::pasted_raster_mime;
+pub use crate::scroll::overlay::auto_hide_scrollbars;
 pub use crate::surface::node_presentation;
 pub use crate::system::{
     RecoveredDraftChoice, RecoveredDraftDetails, WorkspaceRecycleIcon,

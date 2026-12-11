@@ -268,7 +268,7 @@ impl Harness {
                         }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::ViewStyle { id, style } => {
-                            self.styles.insert(id, style);
+                            self.styles.insert(id, *style);
                         }
                         MountItem::Command {
                             id,

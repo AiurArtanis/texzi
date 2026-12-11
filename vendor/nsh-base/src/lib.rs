@@ -226,8 +226,8 @@ pub use crate::{
     },
     scrollbar::{
         Scrollbar, ScrollbarElement, ScrollbarEntrance, ScrollbarLook, ScrollbarMode,
-        ScrollbarMotion, ScrollbarProps, ScrollbarTarget, ScrollbarTheme, scrollbar,
-        set_scrollbar_theme,
+        ScrollbarMotion, ScrollbarProps, ScrollbarTarget, ScrollbarTheme, native_overlay_scrollbar,
+        scrollbar, set_scrollbar_theme,
     },
     select::{
         Select, SelectElement, SelectEntry, SelectEvent, SelectGroup, SelectItem, SelectProps,

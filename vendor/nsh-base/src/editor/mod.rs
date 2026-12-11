@@ -112,6 +112,9 @@ pub struct EditorProps {
     /// Select a rectangle by dragging the middle mouse button over the editor rows.
     #[prop(default)]
     pub middle_button_rectangle: Prop<bool>,
+    /// Use the workbench's native overlay indicator for the two scroll axes.
+    #[prop(default)]
+    pub native_overlay_scrollbar: Prop<bool>,
     /// Emit the logical range when the editor viewport changes.
     #[prop(default)]
     pub viewport_feedback: Prop<bool>,
