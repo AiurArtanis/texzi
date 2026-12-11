@@ -25,7 +25,7 @@ use std::{
 };
 use texzi_document::{
     Body, Eol,
-    files::{Encoding, Format, paged::FileSource},
+    files::{Encoding, Format, paged::FileSource, save::SaveFileIdentity},
 };
 
 const INTERVAL: Duration = Duration::from_secs(2);
@@ -196,6 +196,8 @@ pub(super) struct Draft {
     disk_sha256: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_wire_sha256: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_save_identity: Option<(u64, [u8; 16])>,
 }
 
 impl Draft {
@@ -212,6 +214,32 @@ impl Draft {
         (digest(&bytes) == expected).then(|| Arc::from(bytes))
     }
 
+    fn verify_save_identity(
+        &self,
+        source: &FileSource,
+        path: &Path,
+    ) -> io::Result<Option<(PathBuf, SaveFileIdentity)>> {
+        let canonical = path.canonicalize()?;
+        match (
+            NativeView::shared_save_active(&canonical)?,
+            self.shared_save_identity,
+        ) {
+            (false, None) => Ok(source
+                .save_identity()
+                .ok()
+                .map(|identity| (canonical, identity))),
+            (true, Some((volume, file))) => {
+                source.verify_path(&canonical)?;
+                let expected = SaveFileIdentity { volume, file };
+                if source.save_identity()? != expected {
+                    return Err(io::Error::other("共享保存的原文件已被替换"));
+                }
+                Ok(Some((canonical, expected)))
+            }
+            _ => Err(io::Error::other("无法确认共享保存的原文件身份")),
+        }
+    }
+
     pub(super) fn prepare(
         &self,
         source: &FileSource,
@@ -221,17 +249,29 @@ impl Draft {
     ) -> Result<(PreparedFile, bool), PrepareError> {
         PreparedFile::check_recovery_size(self.text.len()).map_err(PrepareError::RecoveryLimit)?;
         let original = self.verified_baseline(source, path, limit, cancel);
-        let named = original.is_some();
+        let identity = self.verify_save_identity(source, path);
+        let mut named = original.is_some() && identity.is_ok();
         let (format, eol) = self.format.restore();
-        PreparedFile::from_recovery(
+        let mut prepared = PreparedFile::from_recovery(
             self.text.clone(),
             format,
             eol,
             original,
             self.legacy_wire_sha256,
             cancel,
-        )
-        .map(|prepared| (prepared, named))
+        )?;
+        if named
+            && let Ok(Some((canonical, identity))) = identity
+            && prepared.bind_save_baseline(&canonical, identity).is_err()
+        {
+            named = false;
+        }
+        if !named {
+            // Keep the recovered text and its encoding, but never attach it
+            // to a target whose saved identity or byte baseline has changed.
+            prepared.detach_baseline();
+        }
+        Ok((prepared, named))
     }
 }
 
@@ -246,6 +286,7 @@ struct DraftCapture {
     body: Arc<Body>,
     format: Format,
     baseline: Option<Arc<[u8]>>,
+    shared_save_identity: Option<SaveFileIdentity>,
 }
 
 impl DraftCapture {
@@ -264,6 +305,7 @@ impl DraftCapture {
             format: FilePreference::capture(self.format, self.body.default_eol()),
             disk_sha256: self.baseline.as_deref().map(digest),
             legacy_wire_sha256,
+            shared_save_identity: self.shared_save_identity.map(|id| (id.volume, id.file)),
         }
     }
 }
@@ -279,16 +321,34 @@ pub(super) struct EditorHandoff {
 }
 
 impl EditorHandoff {
+    pub(super) fn bind_shared_save(&mut self, doc: &Document, path: &Path) -> io::Result<()> {
+        let identity = doc
+            .source
+            .shared_save_baseline(path)?
+            .ok_or_else(|| io::Error::other("共享保存未完成准备"))?;
+        self.body.shared_save_identity = Some((identity.volume, identity.file));
+        Ok(())
+    }
+
     pub(super) fn capture(doc: &Document) -> Result<Self, String> {
         let body = doc.source.current_body().ok_or("文档内容尚未载入")?;
         PreparedFile::check_recovery_size(body.source().len_bytes())?;
         let (format, baseline) = doc.source.recovery_format();
+        let shared_save_identity = doc
+            .path
+            .get()
+            .as_deref()
+            .map(|path| doc.source.shared_save_baseline(path))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
         Ok(Self {
             view: EditorView::capture(doc),
             body: DraftCapture {
                 body,
                 format,
                 baseline,
+                shared_save_identity,
             }
             .materialize(),
             language: doc.language_mode.get().id().to_owned(),
@@ -302,13 +362,23 @@ impl EditorHandoff {
         path: Option<PathBuf>,
         pinned: Option<FileSource>,
     ) -> Result<Rc<Document>, String> {
-        let original = match (path.as_deref(), pinned) {
-            (Some(path), Some(file)) => Some(
-                self.body
+        let (original, save_identity) = match (path.as_deref(), pinned) {
+            (Some(path), Some(file)) => {
+                let original = self
+                    .body
                     .verified_baseline(&file, path, MAX_EDIT_BYTES, &AtomicBool::new(false))
-                    .ok_or("原文件已在磁盘上更改，请保留原标签后重试")?,
-            ),
-            (None, None) if self.body.disk_sha256.is_none() => None,
+                    .ok_or("原文件已在磁盘上更改，请保留原标签后重试")?;
+                let shared = self
+                    .body
+                    .verify_save_identity(&file, path)
+                    .map_err(|error| error.to_string())?;
+                (Some(original), shared)
+            }
+            (None, None)
+                if self.body.disk_sha256.is_none() && self.body.shared_save_identity.is_none() =>
+            {
+                (None, None)
+            }
             _ => return Err("无法确认原文件身份".into()),
         };
         let (format, eol) = self.body.format.restore();
@@ -325,6 +395,11 @@ impl EditorHandoff {
                 NativeView::receive_clean_file(&self.body.text, format, eol, original)
             }
         })?;
+        if let Some((canonical, identity)) = save_identity {
+            source
+                .bind_save_baseline(&canonical, identity)
+                .map_err(|error| error.to_string())?;
+        }
         self.view.restore_source(&source);
         let language = super::source_highlight::LanguageMode::choices()
             .find(|mode| mode.id() == self.language)
@@ -991,6 +1066,11 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
                     && let Some(body) = doc.source.current_body()
                 {
                     let (format, baseline) = doc.source.recovery_format();
+                    let shared_save_identity = doc
+                        .path
+                        .get()
+                        .as_deref()
+                        .and_then(|path| doc.source.shared_save_baseline(path).ok().flatten());
                     revisions.push((doc.id, revision));
                     bodies.push((
                         doc.id,
@@ -998,6 +1078,7 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
                             body,
                             format,
                             baseline,
+                            shared_save_identity,
                         },
                     ));
                 } else if revision.is_some() {
@@ -1816,6 +1897,7 @@ mod tests {
                 },
                 disk_sha256: Some(digest(bytes)),
                 legacy_wire_sha256: None,
+                shared_save_identity: None,
             }),
             blank: None,
             archived: None,
@@ -1980,6 +2062,78 @@ mod tests {
         core.mount_root(&Root::new::<RecoveryFixture>(|| ()));
         core.run_component_tasks();
         let _ = core.commit();
+    }
+
+    #[test]
+    fn shared_recovery_requires_the_same_file_even_when_replacement_bytes_match() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("texzi-shared-recovery-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        let _runtime = nsh_core::element::Runtime::default();
+        let _entered = _runtime.enter();
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let original = b"same on disk\r\n";
+        let path = root.join("published.md");
+        fs::write(&path, original).unwrap();
+        let path = path.canonicalize().unwrap();
+        NativeView::with_shared_save_profile(&root, || {
+            let mut draft = recovery_tab(&path, original).draft.unwrap();
+            let (prepared, named) = draft
+                .prepare(
+                    &FileSource::open(&path).unwrap(),
+                    &path,
+                    MAX_EDIT_BYTES,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            assert!(named, "the ordinary saved draft is still a named document");
+            let original_view = prepared.attach().unwrap();
+            worker
+                .block_on(original_view.activate_shared_save(&path))
+                .unwrap();
+            let guard = original_view.shared_save_baseline(&path).unwrap().unwrap();
+            draft.shared_save_identity = Some((guard.volume, guard.file));
+            let draft: Draft =
+                serde_json::from_slice(&serde_json::to_vec(&draft).unwrap()).unwrap();
+            let recover = || {
+                let file = FileSource::open(&path).unwrap();
+                draft
+                    .prepare(&file, &path, MAX_EDIT_BYTES, &AtomicBool::new(false))
+                    .unwrap()
+            };
+            let (prepared, named) = recover();
+            assert!(named);
+            let restored = prepared.attach().unwrap();
+            assert!(restored.is_dirty().unwrap());
+            assert_eq!(restored.shared_save_baseline(&path).unwrap(), Some(guard));
+            drop(restored);
+            drop(original_view);
+
+            let displaced = root.join("displaced.md");
+            fs::rename(&path, &displaced).unwrap();
+            fs::write(&path, original).unwrap();
+            assert_ne!(
+                FileSource::open(&path).unwrap().save_identity().unwrap(),
+                guard
+            );
+            let (prepared, named) = recover();
+            assert!(!named);
+            let restored = prepared.attach().unwrap();
+            assert!(restored.is_dirty().unwrap());
+            assert!(!restored.has_disk_baseline());
+            assert_eq!(
+                restored.current_body().unwrap().to_utf8(),
+                draft.text.as_bytes()
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read(displaced).unwrap(), original);
+        });
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[component]

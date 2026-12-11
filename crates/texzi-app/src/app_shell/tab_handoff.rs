@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command},
     time::{Duration, Instant},
 };
-use texzi_document::files::paged::FileSource;
+use texzi_document::files::{paged::FileSource, save::SaveFileIdentity};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -35,8 +35,26 @@ impl NamedFile {
         })
     }
 
+    fn path(&self) -> PathBuf {
+        PathBuf::from(std::ffi::OsString::from_wide(&self.path))
+    }
+
+    fn verify_original(&self, expected: Option<SaveFileIdentity>) -> io::Result<()> {
+        let expected =
+            expected.ok_or_else(|| io::Error::other("无法确认原文件身份，请重新打开后重试"))?;
+        if self.identity
+            != (FileIdentity::Wide {
+                volume: expected.volume,
+                file: expected.file,
+            })
+        {
+            return Err(io::Error::other("原文件已被替换"));
+        }
+        Ok(())
+    }
+
     fn open(&self) -> io::Result<(PathBuf, FileSource)> {
-        let path = PathBuf::from(std::ffi::OsString::from_wide(&self.path));
+        let path = self.path();
         if FileIdentity::read(&path)? != self.identity {
             return Err(io::Error::other("该文件已被替换"));
         }
@@ -160,6 +178,21 @@ fn has_other_view(shell: &Shell, target: Target) -> bool {
     }
 }
 
+fn other_document_view(
+    shell: &Shell,
+    target: Target,
+    origin: &Rc<Document>,
+) -> Option<Rc<Document>> {
+    let is_peer = |doc: &Rc<Document>| doc.id == origin.id && !Rc::ptr_eq(doc, origin);
+    match target {
+        Target::Document(_) => shell.split.get().filter(is_peer),
+        Target::Secondary(_) => shell
+            .docs
+            .with(|docs| docs.iter().find(|doc| is_peer(doc)).cloned()),
+        Target::Settings => None,
+    }
+}
+
 fn failure(shell: &Shell, error: impl std::fmt::Display) {
     shell.notice.set(format!("原标签已保留 · {error}"));
     shell.notifications.post(
@@ -270,14 +303,22 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
     if !valid_shell(shell) || !tab_actions::exists(shell, target) {
         return;
     }
-    if has_other_view(shell, target) {
+    let document = document(shell, target);
+    let peer = document
+        .as_ref()
+        .and_then(|doc| other_document_view(shell, target, doc));
+    if has_other_view(shell, target)
+        && (peer.is_none()
+            || !document
+                .as_ref()
+                .is_some_and(|doc| doc.path.with(Option::is_some)))
+    {
         failure(
             shell,
             "此文档仍在拆分组中打开。请先合并为单组，再拖出标签。",
         );
         return;
     }
-    let document = document(shell, target);
     let capture = || -> Result<_, String> {
         match document.as_ref() {
             Some(doc)
@@ -289,7 +330,11 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     .path
                     .get()
                     .as_deref()
-                    .map(NamedFile::capture)
+                    .map(|path| {
+                        let file = NamedFile::capture(path)?;
+                        file.verify_original(doc.source.save_baseline_identity())?;
+                        Ok::<_, io::Error>(file)
+                    })
                     .transpose()
                     .map_err(|error| error.to_string())?;
                 let snapshot = doc.gate.selection_view().snapshot()?;
@@ -320,7 +365,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
             _ => Err("请先载入全文并完成当前编辑。".into()),
         }
     };
-    let (payload, stamp, workspace_pin) = match capture() {
+    let (mut payload, stamp, workspace_pin) = match capture() {
         Ok(capture) => capture,
         Err(error) => {
             failure(shell, error);
@@ -343,7 +388,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
             let _workspace_pin = workspace_pin;
             let is_unchanged = || {
                 if let Some(origin) = &document {
-                    document_in_shell(&shell, target, origin, stamp.as_ref())
+                    document_in_shell(&shell, target, origin, stamp.as_ref(), peer.as_ref())
                 } else {
                     tab_actions::exists(&shell, target)
                         && expected_settings
@@ -361,16 +406,38 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                             })
                 }
             };
-            let started = blocking(move || {
-                let offer = Offer::create(&payload)?;
-                let child = Command::new(std::env::current_exe()?)
-                    .arg(format!("{FLAG}{}", offer.token()))
-                    .spawn()?;
-                Ok::<_, io::Error>((offer, child))
-            })
+            let started = async {
+                if peer.is_some() {
+                    let (
+                        Some(origin),
+                        Payload::Document {
+                            file: Some(file),
+                            state,
+                        },
+                    ) = (&document, &mut payload)
+                    else {
+                        return Err(io::Error::other("无法确认共享保存的原文件"));
+                    };
+                    let path = file.path();
+                    origin.source.activate_shared_save(&path).await?;
+                    state.bind_shared_save(origin, &path)?;
+                }
+                if !is_unchanged() {
+                    return Err(io::Error::other("原标签已更改，请重试"));
+                }
+                blocking(move || {
+                    let offer = Offer::create(&payload)?;
+                    let child = Command::new(std::env::current_exe()?)
+                        .arg(format!("{FLAG}{}", offer.token()))
+                        .spawn()?;
+                    Ok::<_, io::Error>((offer, child))
+                })
+                .await
+                .map_err(io::Error::other)?
+            }
             .await;
             let result = match started {
-                Ok(Ok((offer, mut child))) => {
+                Ok((offer, mut child)) => {
                     let deadline = Instant::now() + HANDOFF_DEADLINE;
                     let sent = async {
                         wait_for(deadline, &mut child, is_unchanged, || offer.acknowledged())
@@ -397,8 +464,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     }
                     sent
                 }
-                Ok(Err(error)) => Err(error),
-                Err(error) => Err(io::Error::other(error)),
+                Err(error) => Err(error),
             };
             shell.handoff_pending.set(false);
             if result.is_ok() {
@@ -428,9 +494,15 @@ fn document_in_shell(
     target: Target,
     origin: &Rc<Document>,
     stamp: Option<&DocumentStamp>,
+    peer: Option<&Rc<Document>>,
 ) -> bool {
     let Some(stamp) = stamp else { return false };
-    !has_other_view(shell, target)
+    let peer_unchanged = match peer {
+        Some(peer) => other_document_view(shell, target, origin)
+            .is_some_and(|current| Rc::ptr_eq(&current, peer)),
+        None => !has_other_view(shell, target),
+    };
+    peer_unchanged
         && document(shell, target).is_some_and(|active| Rc::ptr_eq(&active, origin))
         && stamp.path == origin.path.get()
         && stamp.language == origin.language_mode.get()
@@ -937,12 +1009,23 @@ mod tests {
         let displaced = directory.join("original.md");
         let bytes = b"\xef\xbb\xbf# title\r\n\nbody";
         std::fs::write(&document, bytes).unwrap();
+        let original_identity = FileSource::open(&document)
+            .unwrap()
+            .save_identity()
+            .unwrap();
         let named = NamedFile::capture(&document).unwrap();
+        named.verify_original(Some(original_identity)).unwrap();
         assert!(named.open().unwrap().1.verify_path(&document).is_ok());
 
         std::fs::rename(&document, &displaced).unwrap();
         std::fs::write(&document, bytes).unwrap();
         assert!(named.open().is_err());
+        assert!(
+            NamedFile::capture(&document)
+                .unwrap()
+                .verify_original(Some(original_identity))
+                .is_err()
+        );
         assert_eq!(std::fs::read(&document).unwrap(), bytes);
         assert_eq!(std::fs::read(&displaced).unwrap(), bytes);
         std::fs::remove_file(document).unwrap();
