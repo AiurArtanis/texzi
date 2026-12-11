@@ -796,20 +796,29 @@ impl NativeView {
             let identity = if let Some(canonical) = canonical.as_deref()
                 && lock.as_ref().is_some_and(shared_save::SaveLock::active)
             {
-                let baseline = baseline
-                    .as_ref()
-                    .ok_or_else(|| write_error(missing_disk()))?;
-                let expected = baseline.shared_identity(canonical).map_err(write_error)?;
-                let target = save::ExistingSaveTarget::pin(canonical)
-                    .map_err(write_error)?
-                    .ok_or_else(|| {
-                        SaveError::Other("共享文件已移除，已保留草稿。请另存为。".into())
-                    })?;
-                Some(
-                    target
-                        .write_expected(&path, &bytes, expected, &baseline.bytes)
-                        .map_err(write_error)?,
-                )
+                let identity = if let SaveTarget::ConfirmedOverwrite(destination) = &target
+                    && baseline.as_ref().is_none_or(|original| {
+                        original.identity.is_some()
+                            && original
+                                .canonical
+                                .as_deref()
+                                .is_some_and(|path| path.as_os_str() != canonical.as_os_str())
+                    }) {
+                    let original = baseline.as_ref().and_then(|disk| disk.identity);
+                    destination.write_distinct_with_identity(&path, &bytes, original)
+                } else {
+                    let baseline = baseline
+                        .as_ref()
+                        .ok_or_else(|| write_error(missing_disk()))?;
+                    let expected = baseline.shared_identity(canonical).map_err(write_error)?;
+                    let target = save::ExistingSaveTarget::pin(canonical)
+                        .map_err(write_error)?
+                        .ok_or_else(|| {
+                            SaveError::Other("共享文件已移除，已保留草稿。请另存为。".into())
+                        })?;
+                    target.write_expected(&path, &bytes, expected, &baseline.bytes)
+                };
+                Some(identity.map_err(write_error)?)
             } else {
                 let original = baseline.as_ref().map(|disk| disk.bytes.as_ref());
                 match &target {
@@ -1091,6 +1100,57 @@ mod tests {
                 assert!(
                     !NativeView::shared_save_active(&redirected.canonicalize().unwrap()).unwrap()
                 );
+            });
+        });
+    }
+
+    #[test]
+    fn shared_save_as_honors_only_a_current_confirmation_for_a_different_file() {
+        with_file("shared-save-as", |root, worker| {
+            let original = root.join("source.md");
+            let other = root.join("other.md");
+            fs::write(&original, b"source\n").unwrap();
+            fs::write(&other, b"other\n").unwrap();
+            let original = original.canonicalize().unwrap();
+            let other = other.canonicalize().unwrap();
+            NativeView::with_shared_save_profile(root, || {
+                let source = NativeView::open_file(&original).unwrap();
+                let owner = NativeView::open_file(&other).unwrap();
+                worker.block_on(owner.activate_shared_save(&other)).unwrap();
+                let stale = Arc::new(save::ExistingSaveTarget::pin(&other).unwrap().unwrap());
+                append(&source, "separate draft");
+                append(&owner, "first writer");
+                worker
+                    .block_on(owner.save_file(other.clone(), true, false))
+                    .unwrap();
+                assert!(
+                    worker
+                        .block_on(source.save_confirmed_overwrite(other.clone(), stale, false))
+                        .is_err()
+                );
+                assert!(source.is_dirty().unwrap());
+                assert_eq!(fs::read(&other).unwrap(), b"other\nfirst writer");
+
+                let confirmed = Arc::new(save::ExistingSaveTarget::pin(&other).unwrap().unwrap());
+                worker
+                    .block_on(source.save_confirmed_overwrite(other.clone(), confirmed, false))
+                    .unwrap();
+                assert_eq!(fs::read(&other).unwrap(), b"source\nseparate draft");
+                assert_eq!(fs::read(&original).unwrap(), b"source\n");
+                assert_eq!(
+                    source.shared_save_baseline(&other).unwrap(),
+                    NativeView::open_file(&other)
+                        .unwrap()
+                        .save_baseline_identity()
+                );
+                append(&owner, "stale second write");
+                assert!(
+                    worker
+                        .block_on(owner.save_file(other.clone(), true, false))
+                        .is_err()
+                );
+                assert!(owner.is_dirty().unwrap());
+                assert_eq!(fs::read(&other).unwrap(), b"source\nseparate draft");
             });
         });
     }

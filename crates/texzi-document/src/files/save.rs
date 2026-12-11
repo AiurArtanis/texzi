@@ -122,7 +122,8 @@ impl ExistingSaveTarget {
     }
 
     pub fn write(&self, selected: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.write_confirmed(selected, bytes, false).map(|_| ())
+        self.write_confirmed(selected, bytes, false, Previous::Source(&self.previous))
+            .map(|_| ())
     }
 
     /// Perform the confirmed overwrite and optionally identify the published file.
@@ -131,7 +132,22 @@ impl ExistingSaveTarget {
         selected: &Path,
         bytes: &[u8],
     ) -> io::Result<Option<SaveFileIdentity>> {
-        self.write_confirmed(selected, bytes, true)
+        self.write_confirmed(selected, bytes, true, Previous::Source(&self.previous))
+    }
+
+    /// Replace a confirmed shared destination that belongs to another document.
+    pub fn write_distinct_with_identity(
+        &self,
+        selected: &Path,
+        bytes: &[u8],
+        original: Option<SaveFileIdentity>,
+    ) -> io::Result<SaveFileIdentity> {
+        let identity = self.previous.save_identity()?;
+        if original == Some(identity) {
+            return Err(io::Error::other("覆盖目标仍是原文件。已保留草稿。"));
+        }
+        self.write_confirmed(selected, bytes, false, Previous::Exact(identity))?
+            .ok_or_else(|| io::Error::other("无法确认保存后的共享文件标识。"))
     }
 
     fn write_confirmed(
@@ -139,9 +155,10 @@ impl ExistingSaveTarget {
         selected: &Path,
         bytes: &[u8],
         report_identity: bool,
+        previous: Previous<'_>,
     ) -> io::Result<Option<SaveFileIdentity>> {
         let commit = Commit::ReplacePinned {
-            previous: Previous::Source(&self.previous),
+            previous,
             canonical_target: Some(&self.canonical),
         };
         write_validated_with(

@@ -1611,7 +1611,7 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
     if let Some(draft) = &tab.draft {
         PreparedFile::check_recovery_size(draft.text.len())?;
         let pinned = path.as_deref().and_then(|path| FileSource::open(path).ok());
-        let baseline = match (path.as_ref(), pinned) {
+        let (source, restored_named) = match (path.as_ref(), pinned) {
             (Some(path), Some(file))
                 if (super::large_file::LARGE_BYTES..=MAX_EDIT_BYTES).contains(&file.len)
                     && draft.disk_sha256.is_some() =>
@@ -1625,25 +1625,32 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
                 );
                 return Ok(true);
             }
-            (Some(path), Some(file)) => draft.verified_baseline(
-                &file,
-                path,
-                super::large_file::LARGE_BYTES - 1,
-                &AtomicBool::new(false),
-            ),
-            _ => None,
+            (Some(path), Some(file)) => {
+                let (prepared, matched) = draft
+                    .prepare(
+                        &file,
+                        path,
+                        super::large_file::LARGE_BYTES - 1,
+                        &AtomicBool::new(false),
+                    )
+                    .map_err(|error| error.to_string())?;
+                (prepared.attach()?, matched)
+            }
+            _ => {
+                let (format, eol) = draft.format.restore();
+                let source = NativeView::recover_file(
+                    draft.text.clone(),
+                    format,
+                    eol,
+                    None,
+                    draft.legacy_wire_sha256,
+                )?;
+                (source, false)
+            }
         };
-        if baseline.is_none() {
+        if !restored_named {
             path = None;
         }
-        let (format, eol) = draft.format.restore();
-        let source = NativeView::recover_file(
-            draft.text.clone(),
-            format,
-            eol,
-            baseline,
-            draft.legacy_wire_sha256,
-        )?;
         tab.view.restore_source(&source);
         let detached = named && path.is_none();
         shell.add_with_mode(source, path, Some(tab.view.rich && !detached));
@@ -2072,8 +2079,17 @@ mod tests {
             .as_nanos();
         let root = std::env::temp_dir().join(format!("texzi-shared-recovery-{nonce}"));
         fs::create_dir(&root).unwrap();
-        let _runtime = nsh_core::element::Runtime::default();
-        let _entered = _runtime.enter();
+        RECOVERY_PATH.with(|slot| *slot.borrow_mut() = Some(root.clone()));
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<SharedRecoveryFixture>(|| ()));
+        let _ = core.commit();
+        drop(core);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[component]
+    fn SharedRecoveryFixture() -> impl IntoElement {
+        let root = RECOVERY_PATH.with(|slot| slot.borrow_mut().take()).unwrap();
         let worker = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -2082,7 +2098,9 @@ mod tests {
         fs::write(&path, original).unwrap();
         let path = path.canonicalize().unwrap();
         NativeView::with_shared_save_profile(&root, || {
-            let mut draft = recovery_tab(&path, original).draft.unwrap();
+            let mut tab = recovery_tab(&path, original);
+            let draft = tab.draft.as_mut().unwrap();
+            let expected = draft.text.clone();
             let (prepared, named) = draft
                 .prepare(
                     &FileSource::open(&path).unwrap(),
@@ -2098,20 +2116,7 @@ mod tests {
                 .unwrap();
             let guard = original_view.shared_save_baseline(&path).unwrap().unwrap();
             draft.shared_save_identity = Some((guard.volume, guard.file));
-            let draft: Draft =
-                serde_json::from_slice(&serde_json::to_vec(&draft).unwrap()).unwrap();
-            let recover = || {
-                let file = FileSource::open(&path).unwrap();
-                draft
-                    .prepare(&file, &path, MAX_EDIT_BYTES, &AtomicBool::new(false))
-                    .unwrap()
-            };
-            let (prepared, named) = recover();
-            assert!(named);
-            let restored = prepared.attach().unwrap();
-            assert!(restored.is_dirty().unwrap());
-            assert_eq!(restored.shared_save_baseline(&path).unwrap(), Some(guard));
-            drop(restored);
+            let tab: Tab = serde_json::from_slice(&serde_json::to_vec(&tab).unwrap()).unwrap();
             drop(original_view);
 
             let displaced = root.join("displaced.md");
@@ -2121,19 +2126,47 @@ mod tests {
                 FileSource::open(&path).unwrap().save_identity().unwrap(),
                 guard
             );
-            let (prepared, named) = recover();
-            assert!(!named);
-            let restored = prepared.attach().unwrap();
-            assert!(restored.is_dirty().unwrap());
-            assert!(!restored.has_disk_baseline());
+            let detached = Shell::new();
+            assert!(!restore_tab(&detached, &tab).unwrap());
+            let restored = detached.primary().unwrap();
+            assert!(restored.path.get().is_none());
+            assert!(restored.source.is_dirty().unwrap());
+            assert!(!restored.source.has_disk_baseline());
             assert_eq!(
-                restored.current_body().unwrap().to_utf8(),
-                draft.text.as_bytes()
+                restored.source.current_body().unwrap().to_utf8(),
+                expected.as_bytes()
             );
             assert_eq!(fs::read(&path).unwrap(), original);
-            assert_eq!(fs::read(displaced).unwrap(), original);
+            assert_eq!(fs::read(&displaced).unwrap(), original);
+
+            fs::remove_file(&path).unwrap();
+            fs::rename(&displaced, &path).unwrap();
+            let named = Shell::new();
+            assert!(restore_tab(&named, &tab).unwrap());
+            let restored = named.primary().unwrap();
+            assert_eq!(restored.path.get().as_deref(), Some(path.as_path()));
+            assert_eq!(
+                restored.source.snapshot().unwrap().selections.ranges,
+                [(2, 6)]
+            );
+            assert!(restored.source.is_dirty().unwrap());
+            assert_eq!(
+                restored.source.shared_save_baseline(&path).unwrap(),
+                Some(guard)
+            );
+            worker
+                .block_on(restored.source.save_file(path.clone(), true, false))
+                .unwrap();
+            assert!(!restored.source.is_dirty().unwrap());
+            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+            let published = FileSource::open(&path).unwrap().save_identity().unwrap();
+            assert_ne!(published, guard);
+            assert_eq!(
+                restored.source.shared_save_baseline(&path).unwrap(),
+                Some(published)
+            );
         });
-        fs::remove_dir_all(root).unwrap();
+        text("")
     }
 
     #[component]
