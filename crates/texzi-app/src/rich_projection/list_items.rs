@@ -1070,13 +1070,15 @@ pub(super) fn transaction_edits(
         }
         for item in &items {
             // A structural step, not a text search, identifies the source item.
-            let matches = around.is_some_and(|s| {
+            let moves_this_item = around.is_some_and(|s| {
                 (s.gap_from == base + item.rich.start && s.gap_to == base + item.rich.end)
                     || (s.gap_from == base + item.rich.start + 1
                         && s.gap_to == base + item.rich.end - 1)
-            }) || (item.paragraph.is_empty()
-                && from <= base + item.paragraph.start
-                && to >= base + item.paragraph.start);
+            });
+            let matches = moves_this_item
+                || (item.paragraph.is_empty()
+                    && from <= base + item.paragraph.start
+                    && to >= base + item.paragraph.start);
             if !matches || !item.movable {
                 continue;
             }
@@ -1100,6 +1102,7 @@ pub(super) fn transaction_edits(
                     if let Some(edits) =
                         indentation(item.span.clone(), &projection.source, amount, true, "")
                     {
+                        let first = candidates.len();
                         indent_candidates(
                             &projection.source,
                             item,
@@ -1107,6 +1110,34 @@ pub(super) fn transaction_edits(
                             existing,
                             &mut candidates,
                         );
+                        // An empty list item cannot interrupt its parent's paragraph.
+                        // Try a blank separator only when creating the first child
+                        // list of a plain item directly above the empty item.
+                        if moves_this_item
+                            && existing.is_none()
+                            && item.checked.is_none()
+                            && parent.checked.is_none()
+                            && item.paragraph.is_empty()
+                            && item.body.is_empty()
+                            && !parent.paragraph.is_empty()
+                            && parent.paragraph_source_end == parent.span.end
+                            && let Some(separator @ ("\n" | "\r\n")) =
+                                projection.source.get(parent.span.end..item.span.start)
+                        {
+                            let separated: Vec<_> = candidates[first..]
+                                .iter()
+                                .cloned()
+                                .filter_map(|mut candidate| {
+                                    let (range, replacement) = candidate.first_mut()?;
+                                    if range.start != item.span.start {
+                                        return None;
+                                    }
+                                    replacement.insert_str(0, separator);
+                                    Some(candidate)
+                                })
+                                .collect();
+                            candidates.extend(separated);
+                        }
                     }
                 }
             }
@@ -1236,6 +1267,53 @@ mod tests {
             for eol in ["\n", "\r\n"] {
                 crate::quiet_input_tests::run_case(case, eol);
             }
+        }
+    }
+
+    #[test]
+    fn empty_nested_list_item_needs_a_separator_after_the_parent_paragraph() {
+        let manager = manager();
+        let (_, sink) = list_keymap(&ListKeymapOptions::default())
+            .into_iter()
+            .find(|(key, _)| key == "Tab")
+            .unwrap();
+        for (source, old, expected) in [
+            (
+                "- 甲  \n- \n\n尾",
+                "- 甲  \n  - \n\n尾",
+                "- 甲  \n\n  - \n\n尾",
+            ),
+            (
+                "1. 甲\n2. \n\n尾",
+                "1. 甲\n   1. \n\n尾",
+                "1. 甲\n\n   1. \n\n尾",
+            ),
+        ] {
+            let input = Projection::parse(manager.schema(), source.into()).unwrap();
+            let caret = input.rich_position(source.find("\n\n尾").unwrap()).unwrap();
+            let state = EditorState::create(
+                EditorStateConfig::new(manager.schema().clone())
+                    .doc(input.doc.clone())
+                    .selection(TextSelection::create(&input.doc, caret, None)),
+            )
+            .unwrap();
+            let mut captured = None;
+            assert!(sink(&state, Some(&mut |tr| captured = Some(tr))));
+            let transaction = captured.unwrap();
+            let legacy = Projection::parse(manager.schema(), old.into()).unwrap();
+            assert_ne!(transaction.doc(), &legacy.doc);
+            let edits = super::transaction_edits(
+                &input,
+                transaction.doc(),
+                std::slice::from_ref(&transaction),
+            )
+            .unwrap()
+            .unwrap();
+            let mut actual = source.to_owned();
+            for (range, replacement) in edits.into_iter().rev() {
+                actual.replace_range(range, &replacement);
+            }
+            assert_eq!(actual, expected);
         }
     }
 

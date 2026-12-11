@@ -685,10 +685,10 @@ mod tests {
                         editor.set_scroll_top(96.0);
                     } else {
                         let editor = doc.reference.api::<EditorApi>().unwrap();
-                        editor.set_selections(vec![nsh_base::editor::EditorSelection {
-                            anchor: nsh_base::editor::EditorPosition::new(0, 3),
-                            head: nsh_base::editor::EditorPosition::new(0, 8),
-                        }]);
+                        editor.set_selections(vec![nsh_base::editor::EditorSelection::new(
+                            nsh_base::editor::EditorPosition::new(0, 3),
+                            nsh_base::editor::EditorPosition::new(0, 8),
+                        )]);
                         editor.set_scroll_offset(point(px(0.0), px(96.0)));
                     }
                     let selection = doc.gate.recovery_selection().unwrap();
