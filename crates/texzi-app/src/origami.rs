@@ -552,22 +552,52 @@ impl VisualPreferences {
         let refresh = move || {
             let node = root.node();
             spawn(async move {
-                if let Ok(observed) = run_on_main_thread(move || {
+                if let Ok(mut observed) = run_on_main_thread(move || {
                     nsh_platform_windows::refresh_local_glass_pressure();
                     SystemVisuals::read(node.is_some_and(nsh_platform_windows::node_has_mica_alt))
                 })
                 .await
-                    && current.get_untracked() != observed
                 {
-                    current.set(observed);
+                    let previous = current.get_untracked();
+                    observed.show_scrollbars = previous.show_scrollbars;
+                    if observed != previous {
+                        current.set(observed);
+                    }
                 }
             });
         };
+        let reading_scrollbars = Rc::new(Cell::new(false));
+        let refresh_scrollbars = move || {
+            if !visible.get_untracked() || reading_scrollbars.replace(true) {
+                return;
+            }
+            let reading_scrollbars = reading_scrollbars.clone();
+            spawn(async move {
+                // Keep WinRT activation out of the first visible window's commit.
+                let _ = next_frame().await;
+                if visible.get_untracked() {
+                    let show_scrollbars = read_auto_hide_scrollbars().await == Some(false);
+                    let previous = current.get_untracked();
+                    if previous.show_scrollbars != show_scrollbars {
+                        current.set(SystemVisuals {
+                            show_scrollbars,
+                            ..previous
+                        });
+                    }
+                }
+                reading_scrollbars.set(false);
+            });
+        };
+        let refresh_visible_scrollbars = refresh_scrollbars.clone();
         effect(move || {
             visible.get();
             refresh();
+            refresh_visible_scrollbars();
         });
-        set_interval(std::time::Duration::from_secs(1), refresh);
+        set_interval(std::time::Duration::from_secs(1), move || {
+            refresh();
+            refresh_scrollbars();
+        });
         Self(current)
     }
 
@@ -576,6 +606,17 @@ impl VisualPreferences {
         attributes.backdrop = Some(Backdrop::Sidebar);
         attributes
     }
+}
+
+async fn read_auto_hide_scrollbars() -> Option<bool> {
+    #[cfg(not(test))]
+    return blocking(nsh_platform_windows::auto_hide_scrollbars)
+        .await
+        .ok()
+        .flatten();
+
+    #[cfg(test)]
+    live_material_tests::read_auto_hide_scrollbars()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -786,9 +827,6 @@ impl SystemVisuals {
             transparency,
             mica_applied,
             high_contrast: high_contrast.then(SystemColors::read),
-            #[cfg(not(test))]
-            show_scrollbars: nsh_platform_windows::auto_hide_scrollbars() == Some(false),
-            #[cfg(test)]
             show_scrollbars: false,
         }
     }

@@ -1,8 +1,8 @@
 use super::*;
 use nsh_core::{
-    ApproxTextEngine, Core, MountItem, NodeId, Outline,
+    ApproxTextEngine, Command, Core, EventKind, MountItem, NodeId, Outline,
     desktop::{WindowMode, WindowPlacement, WindowState},
-    element::{Environment, Root, provide_context},
+    element::{Environment, JsEvent, Root, provide_context},
     geometry::point,
     platform::Os,
     tailwind::state::{FOCUS_WITHIN, FOCUSED},
@@ -17,12 +17,20 @@ thread_local! {
     static SAMPLE: Cell<Option<SystemVisuals>> = const { Cell::new(None) };
     static READS: Cell<usize> = const { Cell::new(0) };
     static PUBLICATIONS: Cell<usize> = const { Cell::new(0) };
+    static SCROLLBAR_SAMPLE: Cell<Option<Option<bool>>> = const { Cell::new(None) };
+    static SCROLLBAR_READS: Cell<usize> = const { Cell::new(0) };
 }
 
 pub(super) fn read_sample() -> Option<SystemVisuals> {
     let sample = SAMPLE.get()?;
     READS.set(READS.get() + 1);
     Some(sample)
+}
+
+pub(super) fn read_auto_hide_scrollbars() -> Option<bool> {
+    let sample = SCROLLBAR_SAMPLE.get()?;
+    SCROLLBAR_READS.set(SCROLLBAR_READS.get() + 1);
+    sample
 }
 
 struct ScopedSample(Option<SystemVisuals>);
@@ -55,6 +63,17 @@ fn MaterialSettings() -> impl IntoElement {
         .size_full()
         .element_ref(&root)
         .child(crate::app_shell::settings_material_fixture())
+}
+
+#[component]
+fn MaterialScrollbar() -> impl IntoElement {
+    let root = element_ref();
+    install_material_poll(root);
+    nsh_core::element::scroll()
+        .size_full()
+        .element_ref(&root)
+        .on_layout(nsh_base::native_overlay_scrollbar(root))
+        .child(view().h(px(1000.0)))
 }
 
 fn normal_sample() -> SystemVisuals {
@@ -273,4 +292,91 @@ fn settings_search_repaints_on_system_poll_and_skips_unchanged_sample() {
         counts().0,
         counts().1
     );
+}
+
+#[test]
+fn scrollbar_system_preference_follows_the_first_visible_commit() {
+    struct RestoreScrollbarSample(Option<Option<bool>>);
+    impl Drop for RestoreScrollbarSample {
+        fn drop(&mut self) {
+            SCROLLBAR_SAMPLE.set(self.0);
+        }
+    }
+    let _scrollbar = RestoreScrollbarSample(SCROLLBAR_SAMPLE.replace(Some(Some(false))));
+    with_material_clock(|clock| {
+        let reads = SCROLLBAR_READS.get();
+        let visible = clock.environment(680.0, 480.0);
+        let mut hidden = visible;
+        hidden.window_state.as_mut().unwrap().visible = false;
+        let mut core = Core::new(ApproxTextEngine, visible.window);
+        core.set_environment(hidden);
+        core.mount_root(&Root::of::<MaterialScrollbar>().tokens(initial_tokens()));
+
+        let pump = |core: &mut Core<ApproxTextEngine>| {
+            let mut commands = Vec::new();
+            for _ in 0..3 {
+                drain_material(core, |item| {
+                    if let MountItem::Command {
+                        id,
+                        command: Command::Native { name, args },
+                    } = item
+                        && name.as_ref() == "texziOverlayScrollbar"
+                    {
+                        commands.push((id, args[0].as_bool().unwrap()));
+                    }
+                });
+                let mut events = Vec::new();
+                core.take_events(&mut events);
+                for event in events {
+                    match event {
+                        JsEvent::Event(id, EventKind::Layout, payload) => {
+                            core.component_event(id, EventKind::Layout, &payload);
+                        }
+                        JsEvent::LayoutListener {
+                            host,
+                            id,
+                            listener,
+                            frame,
+                        } => {
+                            core.component_layout(host, id, &listener, frame);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            commands
+        };
+
+        let initial = pump(&mut core);
+        let &(scroll, false) = initial.last().expect("mounted native scrollbar policy") else {
+            panic!("the initial preference must use the default auto-hide policy");
+        };
+        core.run_frame(clock.start);
+        pump(&mut core);
+        assert_eq!(SCROLLBAR_READS.get(), reads);
+
+        core.set_environment(visible);
+        assert!(pump(&mut core).is_empty());
+        assert_eq!(SCROLLBAR_READS.get(), reads);
+        assert!(core.wants_frame());
+        core.run_frame(clock.start + Duration::from_millis(16));
+        assert_eq!(pump(&mut core), [(scroll, true)]);
+        assert_eq!(SCROLLBAR_READS.get(), reads + 1);
+
+        clock.advance(1000, false);
+        assert!(pump(&mut core).is_empty());
+        clock.advance(2000, false);
+        assert!(pump(&mut core).is_empty());
+        assert_eq!(SCROLLBAR_READS.get(), reads + 1);
+        core.run_frame(clock.start + Duration::from_millis(2000));
+        assert!(pump(&mut core).is_empty());
+        assert_eq!(SCROLLBAR_READS.get(), reads + 2);
+
+        SCROLLBAR_SAMPLE.set(Some(None));
+        clock.advance(3000, false);
+        pump(&mut core);
+        core.run_frame(clock.start + Duration::from_millis(3000));
+        assert_eq!(pump(&mut core), [(scroll, false)]);
+        assert_eq!(SCROLLBAR_READS.get(), reads + 3);
+    });
 }

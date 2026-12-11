@@ -12,7 +12,7 @@ use crate::{
 };
 use windows::{
     UI::ViewManagement::UISettings,
-    Win32::System::WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
 };
 
 const IDLE_SECONDS: f64 = 0.9;
@@ -231,10 +231,10 @@ pub(super) fn draw(cx: &DrawCx<'_>, state: &ViewState, rect: Bounds<Points>, hor
 }
 
 /// Windows 10 1903 and newer expose the system's auto-hide preference here.
-/// Query on the application UI thread and balance even an already initialized apartment.
+/// Query on a blocking worker and balance even an already initialized apartment.
 pub fn auto_hide_scrollbars() -> Option<bool> {
-    // SAFETY: the UI thread may initialize this STA again. This call does not run in the renderer.
-    unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.ok()?;
+    // SAFETY: this worker uses and releases the WinRT objects on the same thread.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
     let preference = UISettings::new()
         .and_then(|settings| settings.AutoHideScrollBars())
         .ok();

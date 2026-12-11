@@ -96,7 +96,9 @@ pub(super) fn rail_indicator(
         .bg(indicator)
         .accessible(false)
         .pointer_events(PointerEvents::None)
-        .opacity(move || if target.get().is_some() { 1.0 } else { 0.0 })
+        .opacity(move || -> f32 {
+            if target.get().is_some() { 1.0 } else { 0.0 }
+        })
         .bind_translate_y(&position)
 }
 
@@ -110,7 +112,9 @@ pub(super) fn tab_accent(
         accent
             .test_id("texzi.tab.selection")
             .accessible(false)
-            .opacity(move || if selected() { 1.0 } else { 0.0 })
+            .opacity(move || -> f32 {
+                if selected() { 1.0 } else { 0.0 }
+            })
             .map(move |view| {
                 let offset = move || DefiniteLength::from(px(if position() { 0.0 } else { -3.0 }));
                 if vertical {
