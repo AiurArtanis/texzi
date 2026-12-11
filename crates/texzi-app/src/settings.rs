@@ -599,12 +599,20 @@ mod tests {
             fs::remove_dir(&lock).unwrap();
 
             prefs.refresh();
-            assert_eq!(read(&path).unwrap(), expected);
+            assert_eq!(
+                read(&path).unwrap(),
+                data,
+                "refresh does not write settings"
+            );
             let reopened = Settings::with_path(Some(path.clone()));
             assert_eq!(
                 reopened.effective(id, None),
                 (json!(DOT_OR_BACKTICK), "用户")
             );
+            assert!(reopened.apply(FONT_SIZE, None, Some(json!(18))));
+            let mut changed = expected.clone();
+            changed["user"][FONT_SIZE] = json!(18);
+            assert_eq!(read(&path).unwrap(), changed);
             assert!(reopened.apply(id, None, Some(json!("slash"))));
             assert_eq!(read(&path).unwrap()["user"][id], json!("slash"));
 
@@ -840,12 +848,10 @@ impl Settings {
     pub fn refresh(&self) {
         if let Some(path) = &self.path {
             match read(path) {
-                Ok(mut data) => {
-                    if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER])
-                        && let Ok(migrated) = write(path, |_| Ok(()))
-                    {
-                        data = migrated;
-                    }
+                Ok(data) => {
+                    // Reads already interpret the old shortcuts. Normalize
+                    // them with the next write instead of locking settings
+                    // during startup or the refresh timer.
                     if self.data.get_untracked() != data {
                         self.data.set(data);
                     }
