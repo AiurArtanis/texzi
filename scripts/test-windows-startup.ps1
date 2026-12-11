@@ -129,19 +129,21 @@ $phase = 'visible workbench'
 try {
     $mine = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $proc.Id)
     $editCondition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)
+    $commandPanelButton = [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, '命令面板（Spotlight）'),
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button))
     $workbench = Wait-For 'a visible workbench' {
         $roots = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $mine)
-        $searchName = [Windows.Automation.PropertyCondition]::new(
-            [Windows.Automation.AutomationElement]::NameProperty, '搜索文件、命令或设置'
-        )
         $visible = @($roots | Where-Object {
             [TexziStartup]::Visible($_.Current.NativeWindowHandle) -and
-            $_.FindFirst([Windows.Automation.TreeScope]::Descendants, $searchName)
+            $_.FindFirst([Windows.Automation.TreeScope]::Descendants, $commandPanelButton)
         })
         if ($visible.Count -eq 1) { $visible[0] }
     }
     $handle = [IntPtr]$workbench.Current.NativeWindowHandle
-    Wait-For 'the workbench search' { Find-Named '搜索文件、命令或设置' } | Out-Null
+    Wait-For 'the workbench command panel button' {
+        $workbench.FindFirst([Windows.Automation.TreeScope]::Descendants, $commandPanelButton)
+    } | Out-Null
     $phase = 'Markdown source and autosave'
     Invoke-Named '切换到纯文本'
     Wait-For 'Markdown source' { (Find-Named '切换到富文本') -and (Has-Text 'TEXZI-STARTUP-HEADING') } | Out-Null
