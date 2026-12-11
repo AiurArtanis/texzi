@@ -5,6 +5,7 @@ mod blitz;
 #[cfg(windows)]
 pub(crate) use blitz::{BLITZ_KEYBOARD_INPUT_ID, WORK_AREA_WINDOW};
 mod bookshelf;
+mod bookshelf_new_file;
 mod breadcrumbs;
 mod caption_art;
 mod draft_close;
@@ -7266,10 +7267,20 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                                 }
                             });
                         if directory {
+                            let content = if bookshelf {
+                                bookshelf_new_file::directory_row(
+                                    drop_shell.clone(),
+                                    root.clone(),
+                                    drop_path.clone(),
+                                    button,
+                                )
+                            } else {
+                                view().child(button)
+                            };
                             workspace_motion::drop_zone(
                                 drop_shell,
                                 workspace_motion::DropTarget::Directory(drop_path),
-                                view().child(button),
+                                content,
                             )
                             .into_element()
                         } else {
