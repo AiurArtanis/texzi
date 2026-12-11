@@ -1677,12 +1677,12 @@ mod tests {
 
     #[derive(Clone, PartialEq, Props)]
     struct SettingsHandoffProps {
-        workspace: Option<PathBuf>,
+        workspace: Option<String>,
     }
 
     #[component]
     fn SettingsHandoffFixture(props: SettingsHandoffProps) -> impl IntoElement {
-        let workspace = props.workspace;
+        let workspace = props.workspace.map(PathBuf::from);
         let from = SettingsView::new();
         from.folder_scope.set(workspace.is_some());
         from.scroll_y.set(92.0);
@@ -1766,7 +1766,9 @@ mod tests {
             os: nsh_core::platform::Os::Windows,
             ..Default::default()
         });
-        let fixture_scope = workspace.clone();
+        let fixture_scope = workspace
+            .as_deref()
+            .map(|path| path.to_str().expect("UTF-8 test workspace").to_owned());
         core.mount_root(&Root::new::<SettingsHandoffFixture>(move || {
             SettingsHandoffProps {
                 workspace: fixture_scope.clone(),
