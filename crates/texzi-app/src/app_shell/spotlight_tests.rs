@@ -980,16 +980,14 @@ fn spotlight_scrim_covers_the_workbench_and_dismisses_to_the_editor() {
 #[test]
 fn spotlight_selected_file_path_uses_the_secondary_ink_on_glass() {
     use nsh_core::{Color, platform::Appearance};
-    for (appearance, contrast, expected) in [
-        (Appearance::Light, None, Color(0x52596bff)),
-        (Appearance::Dark, None, Color(0xa4aebfff)),
-        (
-            Appearance::Light,
-            Some([0x193553, 0xeff1ec, 0xff9359, 0x17110d]),
-            Color(0xeff1ecff),
-        ),
+    for (appearance, transparency, mica, expected) in [
+        (Appearance::Light, true, true, Color(0x52596bff)),
+        (Appearance::Light, true, false, Color(0x4c5364ff)),
+        (Appearance::Light, false, false, Color(0x52596bff)),
+        (Appearance::Dark, true, true, Color(0xa4aebfff)),
+        (Appearance::Dark, true, false, Color(0xa4aebfff)),
     ] {
-        CARD_VISUALS.with(|fixture| fixture.set(Some((true, true, contrast))));
+        CARD_VISUALS.with(|fixture| fixture.set(Some((transparency, mica, None))));
         PAIR.with(|paired| paired.set(true));
         let mut h = Harness::new();
         h.core.set_appearance(appearance);
@@ -1010,6 +1008,45 @@ fn spotlight_selected_file_path_uses_the_secondary_ink_on_glass() {
             .collect();
         assert_eq!(paths, [Some(expected)]);
     }
+}
+
+#[test]
+fn spotlight_high_contrast_paths_follow_the_highlighted_file() {
+    use nsh_core::Color;
+    let system = [0x193553, 0xeff1ec, 0xff9359, 0x17110d];
+    CARD_VISUALS.with(|fixture| fixture.set(Some((true, true, Some(system)))));
+    PAIR.with(|paired| paired.set(true));
+    let mut h = Harness::new();
+    h.query("同名");
+    assert!(h.press("tab").consumed());
+    assert_eq!(h.results.map(|(_, count)| count), Some(2));
+    let selected = |h: &Harness| {
+        let active = h.active_descendants[&h.input.unwrap()];
+        let list = h.list.unwrap();
+        let mut selected = Vec::new();
+        let mut idle = Vec::new();
+        for (&id, text) in &h.texts {
+            if !h.is_exposed_within(id, list)
+                || !["east", "west"]
+                    .iter()
+                    .any(|dir| Path::new(text) == Path::new("C:/texzi-test").join(dir))
+            {
+                continue;
+            }
+            if h.is_exposed_within(id, active) {
+                assert_eq!(h.text_inks[&id], Some(Color(0x17110dff)));
+                selected.push(text.clone());
+            } else {
+                assert_eq!(h.text_inks[&id], Some(Color(0xeff1ecff)));
+                idle.push(text.clone());
+            }
+        }
+        assert_eq!((selected.len(), idle.len()), (1, 1));
+        selected.pop().unwrap()
+    };
+    let first = selected(&h);
+    assert!(h.press("down").consumed());
+    assert_ne!(selected(&h), first);
 }
 
 #[test]

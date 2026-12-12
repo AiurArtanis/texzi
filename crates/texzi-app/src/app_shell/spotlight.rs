@@ -70,6 +70,20 @@ fn card_paper() -> AdaptiveColor {
     }
 }
 
+fn result_path_style() -> nsh_core::element::Style {
+    if nsh_core::element::tokens().number("workbench-high-contrast") == Some(1.0) {
+        // Inherit WindowText or HighlightText from the projected Option.
+        return Default::default();
+    }
+    let mut ink = color("ink-2");
+    if !opaque_card() && !frosted_backdrop() {
+        ink.light = ink.light.blend(color("ink-1").light.alpha(0.10));
+    }
+    nsh_core::element::StyleRefinement::default()
+        .text_color(ink)
+        .into()
+}
+
 fn card_surface() -> View {
     view()
         .test_id(CARD_ID)
@@ -588,7 +602,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             text(visible).label(absolute).accessible(true)
                                 .max_w(px(if compact { 105.0 } else { 230.0 })).min_w(px(34.0))
                                 .number_of_lines(1).text_overflow(EllipsizeMode::Head)
-                                .text_size(px(font_size("meta"))).text_color(|| color("ink-2"))
+                                .text_size(px(font_size("meta"))).state_inline_style(result_path_style)
                         }))
                         .child((!caps.is_empty()).then(|| {
                             view().flex_row().gap(px(3.0)).flex_shrink_0().children(caps)
