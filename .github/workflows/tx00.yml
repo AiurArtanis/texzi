@@ -25,7 +25,7 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe a reselected Rich tab on modern and bookshelf owners
+      - name: Check R25 tab focus, Spotlight and independently addressed Rich viewports
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
@@ -34,7 +34,10 @@ jobs:
           python -I -B scripts/qa-v061-outline.py rich-modern
           $first = $LASTEXITCODE
           python -I -B scripts/qa-v061-outline.py rich-shelf
+          $second = $LASTEXITCODE
+          python -I -B scripts/qa-v061-outline.py outline-wide-pair
           if ($first -ne 0) { exit $first }
+          if ($second -ne 0) { exit $second }
           exit $LASTEXITCODE
       - name: Keep scoped receipts
         if: always()

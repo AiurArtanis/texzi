@@ -1,4 +1,4 @@
-"""Only the private R23 rich document view and two named tabs."""
+"""Only the private R25 rich document view and two named tabs."""
 import hashlib
 import json
 import re
@@ -95,6 +95,56 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     ns,again=read("A","A-clicked")
     rec["sameActive"]={k:b[k]==again[k] for k in ("status","active","document","viewport","offset","landmarks","fieldInBody","focus")}
     require(all(rec["sameActive"].values()),"changed A on reactivation")
+
+    if rec['case']=="rich-modern":
+        from pathlib import Path
+        import runpy
+        lib=runpy.run_path(str(Path(__file__).with_name("qa_v061_scoped_views.py")))
+        unique,actionable,panel,SPOT=(lib[n] for n in ("unique","actionable","panel","SPOT"))
+        rec["stage"]="spotlight-open"
+        button=unique(ns,lambda n:n.get("role")=="button" and n.get("name")==SPOT)
+        actionable(ns,button,visible,"Click")
+        invoke(ns,SPOT)
+        def sheet(label):
+            for i in range(6):
+                ns=snap(label+str(i))
+                try:
+                    refs=panel(ns,"QA117-A.md（已保存）",visible)
+                except ValueError:
+                    refs=None
+                if refs:break
+                time.sleep(.18)
+            frame=rec["case"]+"-"+label
+            tree=frame+"-owned-tree.json"
+            (root/"evidence"/tree).write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
+            png=frame+"-owned-window.png";dest=private/png
+            require(not dest.exists(),"duplicate proof path")
+            check()
+            reply=ad("screenshot","--app",app.name,"--window-id",wid,str(dest))
+            check()
+            raw=dest.read_bytes()
+            require(reply.get("format")=="png" and raw[:8]==bytes.fromhex("89504e470d0a1a0a"),"not owned PNG")
+            (root/"evidence"/png).write_bytes(raw)
+            rec.setdefault("panel",{})[label]={"refs":refs,"tree":tree,"png":png,"sha256":hashlib.sha256(raw).hexdigest()}
+            require(refs,"unproven panel or query focus")
+            ns=snap(label+"-confirmed")
+            current=panel(ns,"QA117-A.md（已保存）",visible)
+            require(("tab" in refs)==("tab" in current),"panel inconsistent")
+            return ns,current
+        ns,refs=sheet("opened")
+        rec["stage"]="spotlight-underlay"
+        if "tab" in refs:
+            single(ns,"QA117-A.md（已保存）",True)
+            ns,updated=sheet("after-underlay")
+            require(refs["query"].split(":")[0]!=updated["query"].split(":")[0],"same panel snapshot")
+        else:
+            rec["panelUntargetable"]=True
+        rec["stage"]="spotlight-toolbar-close"
+        invoke(ns,SPOT)
+        ns,closed=read("A","A-closed")
+        require(not any(n.get("role")=="textfield" and n.get("name")==SPOT for n in ns),"query retained")
+        rec["sameClosed"]={k:b[k]==closed[k] for k in ("status","active","document","viewport","offset","landmarks","fieldInBody","focus")}
+        require(all(rec["sameClosed"].values()),"changed A on closing panel")
 
     for tag,phase in (("B","B-active"),("A","A-return")):
         title=rec["anchors"][tag]["file"]+"（已保存）"

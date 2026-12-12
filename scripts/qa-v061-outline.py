@@ -1,4 +1,4 @@
-"""R23 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
+"""R25 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
@@ -17,14 +17,14 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "584fc19b39d1adb32636949884b1b8371ac957a8"
-TREE = "12adbae782552c60ad531dae1e98ff011f6748e3"
-COMMIT = "685a632e3b091ac74f311448a3296441eeaa0ea4"
-RUN = 48948243179
-ARTIFACT = 16606307916
-OUTER = "05e0374dafc296e575cd8d8686e76ca2201bc3154ad0f68f2caac1b002541e2a"
-PORTABLE = "6caf4db57cb351e365c88928ef4fc938f37e5880b6c7e9a7d68dd86ea76ffdce"
-TEXZI = "479412d6a5c012a40c40c11d6d5c2b05fb9bb5621a4da776c83a2dc345ec8ef7"
+HEAD = "f26db170842f31e5e2e76100e12e610c2dcba550"
+TREE = "4d45507469b8cf63d4a1f3352bd094b29e065c39"
+COMMIT = "6a9aee1eb2d1dd4bab1a8c94923ed1c487eac0ea"
+RUN = 48959616584
+ARTIFACT = 16611765139
+OUTER = "dc08bf7c0ec8e2082b518e2a5f54b868333a55317a3238175323055447dfc93a"
+PORTABLE = "3945c9829455bb3d66a901ffaf3ec86b84cf19f01e766242f8f84982e2371700"
+TEXZI = "096d6d56255ce837d80a9fd061ef9ef9a27283911e1c937fb69fa4803d1fe879"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
@@ -470,7 +470,7 @@ def observe(root, rec):
         group_suite["stage"](doc,seed,rec)
     if panel_case:
         import runpy
-        panel_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_outline_geometry.py")))
+        panel_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scoped_views.py" if rec["case"]=="outline-wide-pair" else "qa_v061_outline_geometry.py")))
         panel_suite["stage"](doc,seed,rec)
     if scan_case:
         import runpy
@@ -556,6 +556,10 @@ def observe(root, rec):
         prior=json.loads((root/"evidence/shortcut-custom.json").read_bytes())
         require(prior["workflowCommit"]==rec["workflowCommit"] and prior["run"]==rec["run"] and prior["attempt"]==rec["attempt"] and prior["naturalExit"] and prior["processExited"] and prior["inventoryEmpty"] and prior["exitCode"]==0,"prior owner not retired")
         require(prior["baseSHA"]==rec["baseSHA"] and prior["originalFiles"]==original and prior["identity"]["session"]==session,"pair changed")
+    if rec["case"]=="outline-wide-pair":
+        for k in ("rich-modern","rich-shelf"):
+            sibling=json.loads((root/"evidence"/(k+".json")).read_bytes())
+            require(sibling["run"]==rec["run"] and sibling["workflowCommit"]==rec["workflowCommit"] and sibling["naturalExit"] and sibling["processExited"] and sibling["inventoryEmpty"],"previous owner retained")
     rec["stage"]="launch"
     proc=subprocess.Popen([str(app)],cwd=app.parent,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     bound=False
@@ -886,7 +890,7 @@ def observe(root, rec):
                     value=json.loads(item.read_bytes())
                     if value.get("folder")==seed["folder"]:
                         rec.setdefault("restored",[]).append({"active":value.get("active"),"tabs":[{"id":t["id"],"noPath":t.get("path") is None,"matchesFile":t.get("path")==wide(doc),"matchesOutput":savecase and t.get("path")==wide(out),"bodySHA":digest((t.get("draft") or {}).get("text","").encode("utf8")),"rich":t["view"]["rich"]} for t in value["tabs"]]})
-        if rich_tabs:rec["inventoryEmpty"]=inventory()==[]
+        if rich_tabs or panel_case:rec["inventoryEmpty"]=inventory()==[]
         if rich_tabs and rec["naturalExit"]:
             for item in recovery.glob("*.json"):
                 value=json.loads(item.read_bytes())
