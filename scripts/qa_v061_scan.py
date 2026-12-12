@@ -66,3 +66,30 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
     photo("returned")
     ns,b=read("return-second")
     rec["stage"]="returned-after-own-file"
+
+    if phase=="scan-2000" and len(b["cards"])==1 and b["cards"][0]["name"]==warning:
+        first_seen=rec["observations"]["return-first"]["time"]
+        time.sleep(max(0,first_seen+2.6-time.monotonic()))
+        ns,b=read("before-repeat")
+        if len(b["cards"])!=1:
+            rec["repeatStop"]="first card no longer uniquely observable"
+            return
+        invoke(ns,"命令面板（Spotlight）")
+        ns,b=read("second-panel")
+        require(len(b["scope"])==1,"repeat scope unavailable")
+        if "selected" not in (b["scope"][0]["states"] or []):invoke(ns,scope)
+        ns,b=read("second-files")
+        if b["resultCounts"]!=["2000 项结果"]:
+            time.sleep(.35);ns,b=read("second-files-settled")
+        require(b["resultCounts"]==["2000 项结果"],"second file count not available")
+        hits=[n for n in b["active"] if n["role"] in ("option","listitem") and n["name"]==target and "Click" in (n["available_actions"] or [])]
+        require(len(hits)==1 and re.fullmatch(r"@[^:]+:e\d+",hits[0]["ref_id"] or ""),"second result not addressable")
+        check();rec["secondResultAction"]={"ref":hits[0]["ref_id"],"returned":False}
+        ad("click",hits[0]["ref_id"]);check();rec["secondResultAction"]["returned"]=True
+        ns,b=read("second-return");require(not b["scope"],"second panel remained open")
+        photo("second-return")
+        start=b["time"]
+        for delay in (3,5.3,8):
+            time.sleep(max(0,start+delay-time.monotonic()))
+            ns,b=read("elapsed-"+str(delay))
+        rec["stage"]="same-root-repeat-observed"
