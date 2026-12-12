@@ -588,7 +588,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             text(visible).label(absolute).accessible(true)
                                 .max_w(px(if compact { 105.0 } else { 230.0 })).min_w(px(34.0))
                                 .number_of_lines(1).text_overflow(EllipsizeMode::Head)
-                                .text_size(px(font_size("meta"))).text_color(description)
+                                .text_size(px(font_size("meta"))).text_color(|| color("ink-2"))
                         }))
                         .child((!caps.is_empty()).then(|| {
                             view().flex_row().gap(px(3.0)).flex_shrink_0().children(caps)

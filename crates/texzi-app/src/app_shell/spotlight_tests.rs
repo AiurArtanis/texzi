@@ -35,7 +35,7 @@ thread_local! {
     static OBSERVER: RefCell<Option<Observation>> = const { RefCell::new(None) };
     static TEST_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
     static PAIR: Cell<bool> = const { Cell::new(false) };
-    static CARD_VISUALS: Cell<Option<(bool, bool)>> = const { Cell::new(None) };
+    static CARD_VISUALS: Cell<Option<(bool, bool, Option<[u32; 4]>)>> = const { Cell::new(None) };
 }
 
 #[derive(Clone)]
@@ -54,11 +54,11 @@ type Observation = Rc<RefCell<Option<State>>>;
 
 #[component]
 fn SpotlightKeyboardFixture() -> impl IntoElement {
-    if let Some((transparency, mica)) = CARD_VISUALS.with(Cell::take) {
+    if let Some((transparency, mica, contrast)) = CARD_VISUALS.with(Cell::take) {
         crate::origami::VisualPreferences::install_spotlight_fixture()(
             Some(transparency),
             mica,
-            None,
+            contrast,
         );
     }
     let shell = Shell::new();
@@ -131,6 +131,7 @@ struct Harness {
     hidden: HashSet<NodeId>,
     active_descendants: HashMap<NodeId, NodeId>,
     texts: BTreeMap<NodeId, String>,
+    text_inks: HashMap<NodeId, Option<nsh_core::Color>>,
     list_scroll: Option<Point<Points>>,
     frame_regions: HashMap<String, NodeId>,
     styles: HashMap<NodeId, nsh_core::ViewStyle>,
@@ -187,6 +188,7 @@ impl Harness {
             hidden: HashSet::new(),
             active_descendants: HashMap::new(),
             texts: BTreeMap::new(),
+            text_inks: HashMap::new(),
             list_scroll: None,
             frame_regions: HashMap::new(),
             styles: HashMap::new(),
@@ -378,6 +380,7 @@ impl Harness {
                             self.report_scroll(id, Point::new(offset.x + dx, offset.y + dy));
                         }
                         MountItem::Text { id, text, .. } => {
+                            self.text_inks.insert(id, text.uniform_color());
                             let text = text.visible_text();
                             if let Some(count) = text
                                 .strip_suffix(" 项结果")
@@ -420,6 +423,7 @@ impl Harness {
                             self.hidden.remove(&id);
                             self.active_descendants.remove(&id);
                             self.texts.remove(&id);
+                            self.text_inks.remove(&id);
                             self.styles.remove(&id);
                             self.frame_regions.retain(|_, node| *node != id);
                             self.menu_nodes.remove(&id);
@@ -974,6 +978,41 @@ fn spotlight_scrim_covers_the_workbench_and_dismisses_to_the_editor() {
 }
 
 #[test]
+fn spotlight_selected_file_path_uses_the_secondary_ink_on_glass() {
+    use nsh_core::{Color, platform::Appearance};
+    for (appearance, contrast, expected) in [
+        (Appearance::Light, None, Color(0x52596bff)),
+        (Appearance::Dark, None, Color(0xa4aebfff)),
+        (
+            Appearance::Light,
+            Some([0x193553, 0xeff1ec, 0xff9359, 0x17110d]),
+            Color(0xeff1ecff),
+        ),
+    ] {
+        CARD_VISUALS.with(|fixture| fixture.set(Some((true, true, contrast))));
+        PAIR.with(|paired| paired.set(true));
+        let mut h = Harness::new();
+        h.core.set_appearance(appearance);
+        h.settle();
+        h.query("east");
+        assert!(h.press("tab").consumed());
+        assert_eq!(h.state().scope, QuickScope::Files);
+        assert_eq!(h.results.map(|(_, count)| count), Some(1));
+        let active = h.active_descendants[&h.input.unwrap()];
+        let paths: Vec<_> = h
+            .texts
+            .iter()
+            .filter_map(|(&id, text)| {
+                (Path::new(text) == Path::new("C:/texzi-test/east")
+                    && h.is_exposed_within(id, active))
+                .then(|| h.text_inks[&id])
+            })
+            .collect();
+        assert_eq!(paths, [Some(expected)]);
+    }
+}
+
+#[test]
 fn spotlight_material_tracks_native_backdrop_and_transparency_preferences() {
     use super::spotlight::{CARD_ID, SCRIM_ID};
     use nsh_core::{Filter, platform::Appearance};
@@ -984,7 +1023,7 @@ fn spotlight_material_tracks_native_backdrop_and_transparency_preferences() {
         (true, false, false, 51, 219),
         (false, true, false, 51, 255),
     ] {
-        CARD_VISUALS.with(|fixture| fixture.set(Some((transparency, mica))));
+        CARD_VISUALS.with(|fixture| fixture.set(Some((transparency, mica, None))));
         let mut harness = Harness::new();
         harness.core.set_appearance(if dark {
             Appearance::Dark
