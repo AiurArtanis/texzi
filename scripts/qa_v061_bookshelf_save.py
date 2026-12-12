@@ -56,35 +56,63 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     ns=snap("file-menu")
     (root/"evidence"/"file-menu-tree.json").write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
     command=unique(ns,("另存为","另存为…"),("menuitem","button"),"Click")
+    known=None
     def listing():
         native(wid)
         rows=inventory()
-        require(isinstance(rows,list) and len(rows) in (1,2) and all(r.get("pid")==proc.pid and r.get("process_instance")==instance for r in rows),"owner generation changed")
+        event={"stage":rec["stage"],"count":len(rows) if isinstance(rows,list) else None}
+        rec.setdefault("inventoryCounts",[]).append(event)
+        require(isinstance(rows,list),"invalid list")
+        event["rows"]=[]
+        for r in rows:
+            kind="main" if r.get("id")==wid else "picker" if r.get("title")=="另存为新文件" else "extra"
+            match=lambda value,want:None if value is None else value==want
+            event["rows"].append({"kind":kind,"visible":r.get("visible"),"pidMatch":match(r.get("pid"),proc.pid),
+                "generationMatch":match(r.get("process_instance"),instance),"knownPicker":None if not known or kind!="picker" else r.get("id")==known})
+        require(all(x["pidMatch"] is True and x["generationMatch"] is True for x in event["rows"]),"missing or mismatched PID/creation")
+        require(not any(x["kind"]=="extra" for x in event["rows"]) and len(rows)<=2,"extra window or unrecognized title")
         main=[r for r in rows if r.get("id")==wid]
-        require(len(main)==1 and main[0].get("title") in (title,expected),"unexpected main window")
+        require(len(main)==1 and main[0].get("visible") and main[0].get("title") in (title,expected),"missing or different main window")
         return rows
     def modal():
+        nonlocal known
         other=[r for r in listing() if r["id"]!=wid]
         if not other:return None
         r,=other
         require(r.get("visible") and r.get("title")=="另存为新文件" and re.fullmatch(r"w-\d+",r["id"]),"unrecognized picker")
         native(r["id"])
-        require(owner(int(r["id"][2:]))==int(wid[2:]),"GW_OWNER mismatch")
-        return r["id"]
+        same=owner(int(r["id"][2:]))==int(wid[2:])
+        rec["inventoryCounts"][-1]["sameOwner"]=same
+        require(same and (known is None or r["id"]==known),"picker generation or owner mismatch")
+        known=r["id"]
+        return known
     check()
     send(command,"click")
     rec["stage"]="bind-modal"
-    mid=None
-    for _ in range(15):
-        mid=modal()
-        if mid:break
-        time.sleep(.25)
-    require(mid,"no distinct owned Save As picker")
-    rec["picker"]={"window":mid,"owner":wid,"sameGeneration":True}
-    def bind():require(modal()==mid,"owned picker changed")
+    def wait_pair():
+        for _ in range(10):
+            if modal():return known
+            time.sleep(.25)
+        require(False,"no distinct owned Save As picker")
+    def fault(err):
+        return {"stage":rec["stage"],"reason":str(err) if type(err).__name__=="Halt" else getattr(err,"report",type(err).__name__)}
+    try:
+        mid=wait_pair()
+        rec["picker"]={"window":mid,"owner":wid,"sameGeneration":True}
+        time.sleep(.35)
+        require(modal()==mid,"second picker binding missing")
+    except Exception as err:
+        rec["firstFault"]=fault(err)
+        raise
+    def bind():
+        require(modal()==mid,"missing picker before stable pair")
+        time.sleep(.12)
+        require(modal()==mid,"missing consecutive picker")
     def snapshot():
         bind()
+        rec["phase"]="picker-snapshot"
         reply=ad("snapshot","--window-id",mid,"--include-bounds","--max-depth","36")
+        rec["phase"]="picker-snapshot-returned"
         bind()
         require(reply.get("complete") and reply["window"]["id"]==mid and reply["tree"]["name"]=="另存为新文件","incomplete picker")
         ns=list(walk(reply["tree"]))
@@ -132,13 +160,25 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         photo(ns,"saved")
         require(ns[0]["name"]==expected and rec["output"]["exact"],"unexpected bytes or title")
         rec["stage"]="saved-and-renamed"
+    except Exception as err:
+        rec["firstFault"]=fault(err)
+        raise
     finally:
-        if not submitted and modal()==mid:
+        if not submitted:
             rec["cleanupStage"]=rec["stage"]
-            buttons=snapshot()
-            cancel=unique(buttons,("Cancel","取消"),("button",),"Click")
-            bind()
-            send(cancel,"click")
-            for _ in range(8):
-                if modal() is None:break
-                time.sleep(.25)
+            rec["stage"]="cancel-owned-picker"
+            try:
+                if not rec.get("firstFault") or rec["firstFault"]["reason"] in ("no unique filename field","unconfirmed path","absent or ambiguous Click at submit"):
+                    buttons=snapshot()
+                    cancel=unique(buttons,("Cancel","取消"),("button",),"Click")
+                    bind()
+                    send(cancel,"click")
+                    for _ in range(8):
+                        if modal() is None:break
+                        time.sleep(.25)
+                else:
+                    modal()
+                    rec["cleanupFault"]="no modal input after identity or capability failure"
+            except Exception as err:
+                rec["cleanupFault"]=fault(err)
+            rec["stage"]=rec["cleanupStage"]
