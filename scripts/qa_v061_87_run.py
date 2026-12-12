@@ -10,15 +10,15 @@ def load(name):
     return SimpleNamespace(**runpy.run_path(str(HERE/name)))
 
 def run(rec,private,app,env,desk,session,ad,inventory,require):
-    seed=load("qa-v061-recovery-seed.py")
+    seed=load("qa_v061_87_long_seed.py")
     clock=load("qa_v061_source_fixture.py")
     m=load("qa_v061_87_model.py")
     def sha(b): return hashlib.sha256(b).hexdigest()
     def code(name):
         return sha((HERE/name).read_bytes().replace(b"\r\n",b"\n"))
-    require(code("qa-v061-recovery-seed.py")=="bc4f35a56bc66fd4b2b8f010f9c0a700045ad3fab1bda4a07924504ed5bcc653" and
+    require(code("qa_v061_87_long_seed.py")=="0b722f920b2bf381e7cff0bab2278ca43ee6a91cfe75e6732ddc3e831d29ebcd" and
             code("qa_v061_source_fixture.py")=="31e6d2d5237b0fab783ae3425cd1ca4ede195b9eeed7d069f3818c532e83cc51","fixture changed")
-    require(code("qa_v061_87_model.py")=="1d7c0895d135010fd6bd8e6c424fe46c5c16f461d2e3c08702df6e180c51a0c1","changed model")
+    require(code("qa_v061_87_model.py")=="0410de223289d527fa3ff9ade12dead5917f651991e6fcd6ba353fe0cc5c9da4","changed model")
     rec["stage"]="seed"
     arm="single-rich"
     base=private/("edit-"+rec["case"])

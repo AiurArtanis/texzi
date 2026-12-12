@@ -11,8 +11,12 @@ import re
 
 A = 'active-87.md'
 NEIGHBOR = 'neighbor.md'
-SEED = b'# Start87\n\nRECOVERY87ACTIVE\n'
-GOLD = b'# Start87\n\n**RECOVERY87ACTIVE**\n'
+def row87(i):
+    return f"QA87 row {i:05d} ".ljust(62,'x')
+TAIL = b''.join(b'\n'+row87(i).encode('ascii')+b'\n' for i in range(1,8192)) + b'\n'+b'QA87 final'.ljust(34,b'z')+b'\n'
+SEED = b'# Start87\n\nRECOVERY87ACTIVE\n' + TAIL
+GOLD = b'# Start87\n\n**RECOVERY87ACTIVE**\n' + TAIL
+assert (len(SEED),len(GOLD))==(524288,524292)
 GUARD = b'QA87 GUARD 271828\n'
 ARMS = {'single-small': (), 'single-rich': ('inactive-02.md', 'inactive-03.md', 'inactive-04.md')}
 BACKGROUND = {
@@ -205,8 +209,15 @@ def document87(scroll, facts=None):
                    if n.get('role') == 'button' and visible(n)), 'document owner')
     text = body.get('name') or ''
     plain = 'Start87 RECOVERY87ACTIVE'
-    rows = '富文第 1 行，源码第 1 行 富文第 2 行，源码第 3 行'
-    names = {plain: 'plain', plain + ' ' + rows: 'numbered'}
+    # Require a contiguous, exact leading sequence of virtualized paragraphs and its source mapping.
+    count=text.count('QA87 row ')
+    line_count=text.count('富文第 ')
+    if not (1<=count<=128 and (line_count==0 or 2<=line_count<=count+2)):
+        raise ValueError('virtualized body length')
+    plain += ' ' + ' '.join(row87(i) for i in range(1,count+1))
+    rows = ' '.join(f'富文第 {i} 行，源码第 {2*i-1} 行' for i in range(1,line_count+1))
+    names = {plain:'plain'} if not rows else {plain+' '+rows:'numbered'}
+    if facts is not None:facts.update(tailParagraphs=count,rowLabels=line_count)
     form = names.get(text)
     if facts is not None:
         raw = text.encode('utf-8')
