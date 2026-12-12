@@ -337,6 +337,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
+    scan_case=rec["case"].startswith("scan-")
     settings_case=rec["case"] in ("settings-empty","settings-split")
     omni = rec["case"].startswith("omni-")
     book = rec["case"] in ("bookshelf-71","draft-115","scroll-121")
@@ -362,7 +363,7 @@ def observe(root, rec):
         require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
                 "private child not bound")
         env[k] = str(target)
-    if omni or settings_case or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
+    if omni or scan_case or settings_case or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
         for key in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
             target=Path(env[key])/rec["case"]
             target.mkdir()
@@ -386,7 +387,7 @@ def observe(root, rec):
 
     rec["stage"] = "empty-application-inventory"
     require(inventory() == [], "owned name already present or inventory unknown")
-    project = private / ("QA061-"+rec["case"] if omni or settings_case or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
+    project = private / ("QA061-"+rec["case"] if omni or scan_case or settings_case or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
     doc = project / "QA120-outline.md"
@@ -401,6 +402,16 @@ def observe(root, rec):
             "placement":{"mode":"normal","bounds":{"origin":{"x":32,"y":32},"size":{"width":960,"height":640}}},
             "active":21,"tabs":[{"id":21,"path":wide(doc),"blank":None,"draft":None,
             "view":{"rich":True,"wrap":None,"tabs":None,"selection":[[[0,0]],0],"scroll":None}}],"split":None}
+    if scan_case:
+        import runpy
+        scan_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scan.py")))
+        doc,zone=scan_suite["stage"](private,project,seed,wide,int(rec["case"].split("-")[1]))
+        def scan_files():
+            leaves=list(zone.iterdir())
+            require(all(f.is_file() and (f.stat().st_file_attributes & 0x400)==0 and f.read_bytes()==b"q\n" for f in leaves),"unexpected scratch member")
+            return {"count":len(leaves),"namesSHA256":digest("\n".join(sorted(f.name for f in leaves)).encode()),"bodySHA256":digest(b"q\n")}
+        rec["scanRootBefore"]=scan_files()
+        require(rec["scanRootBefore"]["count"]==int(rec["case"].split("-")[1]),"wrong seed size")
     if settings_case:
         if rec["case"]=="settings-empty":
             seed.update(tabs=[],active=0,split=None)
@@ -543,7 +554,9 @@ def observe(root, rec):
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
-        if settings_case:
+        if scan_case:
+            scan_suite["observe"](rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid,zone)
+        elif settings_case:
             import runpy
             allow_settings_title=True
             suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_settings_scopes.py")))
@@ -686,6 +699,7 @@ def observe(root, rec):
         if proc.poll() is None:
             proc.terminate();proc.wait(6)
         rec["processExited"]=proc.poll() is not None
+        if scan_case: rec["scanRootAfter"]=scan_files()
         rec["finalFiles"]=[file_id(p) for p in files]
         require(original==rec["finalFiles"],"fixture bytes changed")
     require(rec["naturalExit"],"normal window close unconfirmed")
@@ -693,10 +707,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
