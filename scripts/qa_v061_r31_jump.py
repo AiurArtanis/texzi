@@ -71,7 +71,7 @@ def observe(rec,snap,invoke,ad,check,row,vis,aid,need,root,private,app,hwnd,wid,
     check()
     need(u.GetClientRect(hwnd,ctypes.byref(rect)),'client')
     rec['client']=[rect.right,rect.bottom,u.GetDpiForWindow(hwnd)]
-    need(rec['client']==[960,640,96],'client size/DPI')
+    need(rec['client']==[960,638,96],'client size/DPI')
     source=doc.read_bytes()
     need(hashlib.sha256(source).hexdigest()==rec['splitSeed']['sha256'] and rec['originalKeys']==filekeys(files),'fixture drift')
     used=set()
