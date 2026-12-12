@@ -36,12 +36,15 @@ impl Selection {
 pub struct SelectionSet {
     pub selections: Vec<Selection>,
     pub primary: usize,
+    /// A block selection preserves empty display rows on copy and deletion.
+    pub rectangular: bool,
 }
 impl SelectionSet {
     pub fn caret(s: &Snapshot, offset: usize) -> Self {
         Self {
             selections: vec![Selection::caret(s, offset)],
             primary: 0,
+            rectangular: false,
         }
     }
     pub(crate) fn reversion(&self, s: &Snapshot) -> Self {
@@ -178,6 +181,7 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
     Ok(SelectionSet {
         selections: groups.into_iter().map(|(s, _)| s).collect(),
         primary,
+        rectangular: set.rectangular,
     })
 }
 pub(crate) fn validate_selection(s: &Snapshot, set: &SelectionSet) -> Result<(), Error> {

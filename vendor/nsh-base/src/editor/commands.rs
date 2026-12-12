@@ -352,6 +352,10 @@ impl Editing<'_> {
             AddCaretAbove => self.add_caret(-1),
             AddCaretBelow => self.add_caret(1),
             SingleSelection => self.single_selection(),
+            Backspace | Delete if self.selections.is_rectangular() => {
+                // Short rows contribute a caret without selecting a newline.
+                self.delete_selected(EditKind::Deleting)
+            }
             Backspace => self.delete_each(EditKind::Deleting, Self::backspace_range),
             Delete => self.delete_each(EditKind::Deleting, |cx, head| {
                 head..movement::next_grapheme(cx.buffer, head)
@@ -462,17 +466,13 @@ impl Editing<'_> {
     /// Pastes `text`: one line per selection when the counts match;
     /// `line_wise` text (copied from carets) goes in as whole lines above
     /// each caret's line.
-    pub(crate) fn paste_selections(
-        &mut self,
-        text: &str,
-        line_wise: bool,
-        rectangle: bool,
-    ) -> Outcome {
+    pub(crate) fn paste_selections(&mut self, text: &str, line_wise: bool) -> Outcome {
         if self.options.read_only || text.is_empty() {
             return Outcome::Nothing;
         }
         let text = normalize(text);
         let selections = self.selections.clone();
+        let rectangle = selections.is_rectangular();
         let count = selections.len();
         let mut plan = Plan::new(selections.primary_index());
         if !rectangle && line_wise && selections.all().iter().all(Selection::is_empty) {
@@ -508,9 +508,9 @@ impl Editing<'_> {
 
     /// What copying gives: the selections joined by "\n"; when all are
     /// carets, their whole lines (`line_wise`).
-    pub(crate) fn copy_selections(&self, rectangle: bool) -> (String, bool) {
+    pub(crate) fn copy_selections(&self) -> (String, bool) {
         let all = self.selections.all();
-        if rectangle {
+        if self.selections.is_rectangular() {
             if all.iter().all(Selection::is_empty) {
                 return (String::new(), false);
             }
@@ -541,8 +541,8 @@ impl Editing<'_> {
     }
 
     /// Copy, then delete what was copied (whole lines for carets).
-    pub(crate) fn cut_selections(&mut self, rectangle: bool) -> (String, bool, Outcome) {
-        let (text, line_wise) = self.copy_selections(rectangle);
+    pub(crate) fn cut_selections(&mut self) -> (String, bool, Outcome) {
+        let (text, line_wise) = self.copy_selections();
         if self.options.read_only {
             return (text, line_wise, Outcome::Nothing);
         }
@@ -848,13 +848,11 @@ impl Editing<'_> {
 
     // Deleting.
 
-    /// Deletes only the selected bytes of a rectangle. A short row can
-    /// contribute a caret without selecting any of its text or its newline.
-    pub(crate) fn delete_rectangle(&mut self) -> Outcome {
-        self.delete_selected(EditKind::Deleting)
-    }
-
     fn delete_selected(&mut self, kind: EditKind) -> Outcome {
+        if self.selections.is_rectangular() && self.selections.all().iter().all(Selection::is_empty)
+        {
+            return Outcome::Nothing;
+        }
         self.delete_each(kind, |_, head| head..head)
     }
 
@@ -1978,65 +1976,69 @@ mod tests {
     #[test]
     fn copy_cut_and_paste_whole_lines() {
         let mut t = Test::plain("aˇb\ncd");
-        assert_eq!(
-            t.edit(|cx| cx.copy_selections(false)),
-            ("ab\n".to_owned(), true)
-        );
-        let (text, line_wise, outcome) = t.edit(|cx| cx.cut_selections(false));
+        assert_eq!(t.edit(|cx| cx.copy_selections()), ("ab\n".to_owned(), true));
+        let (text, line_wise, outcome) = t.edit(|cx| cx.cut_selections());
         assert_eq!((text.as_str(), line_wise), ("ab\n", true));
         assert!(edited(&outcome));
         t.assert("cˇd");
-        t.edit(|cx| cx.paste_selections("ab\n", true, false));
+        t.edit(|cx| cx.paste_selections("ab\n", true));
         t.assert("ab\ncˇd");
 
         // The last line, without a line break.
         let mut t = Test::plain("a\nbˇ");
-        let (text, _, _) = t.edit(|cx| cx.cut_selections(false));
+        let (text, _, _) = t.edit(|cx| cx.cut_selections());
         assert_eq!(text, "b\n");
         t.assert("aˇ");
 
         let mut t = Test::plain("«ab» «cd»");
         assert_eq!(
-            t.edit(|cx| cx.copy_selections(false)),
+            t.edit(|cx| cx.copy_selections()),
             ("ab\ncd".to_owned(), false)
         );
-        t.edit(|cx| cx.cut_selections(false));
+        t.edit(|cx| cx.cut_selections());
         t.assert("ˇ ˇ");
 
         // One line per caret when the counts match.
         let mut t = Test::plain("ˇ\nˇ");
-        t.edit(|cx| cx.paste_selections("x\ny", false, false));
+        t.edit(|cx| cx.paste_selections("x\ny", false));
         t.assert("xˇ\nyˇ");
 
         let mut t = Test::plain("ˇ\nˇ");
-        t.edit(|cx| cx.paste_selections("x\ny\nz", false, false));
+        t.edit(|cx| cx.paste_selections("x\ny\nz", false));
         t.assert("x\ny\nzˇ\nx\ny\nzˇ");
 
         let mut t = Test::plain("aˇ\nbˇ");
-        t.edit(|cx| cx.paste_selections("1\n2\n", true, false));
+        t.edit(|cx| cx.paste_selections("1\n2\n", true));
         t.assert("1\naˇ\n2\nbˇ");
     }
 
     #[test]
     fn rectangle_copy_paste_and_delete_keep_short_rows() {
         let original = "a«bcd»ef\nxˇ\na«bcd»ef\nyˇ";
-        let mut t = Test::plain(original);
-        let clipboard = t.edit(|cx| cx.copy_selections(true));
-        assert_eq!(clipboard, ("bcd\n\nbcd\n".to_owned(), false));
+        let mut ordinary = Test::plain(original);
         assert_eq!(
-            t.edit(|cx| cx.copy_selections(false)),
+            ordinary.edit(|cx| cx.copy_selections()),
             ("bcd\nbcd".to_owned(), false)
         );
-        assert!(edited(&t.edit(|cx| cx.delete_rectangle())));
+        assert!(edited(&ordinary.run(Command::Delete)));
+        assert_eq!(ordinary.buffer.text(), "aef\nxaef\ny");
+
+        let mut t = Test::plain(original);
+        t.selections = t.selections.with_rectangular(true);
+        let clipboard = t.edit(|cx| cx.copy_selections());
+        assert_eq!(clipboard, ("bcd\n\nbcd\n".to_owned(), false));
+        assert!(edited(&t.run(Command::Delete)));
         t.assert("aˇef\nxˇ\naˇef\nyˇ");
         assert!(edited(&t.run(Command::Undo)));
         t.assert(original);
+        assert_eq!(t.edit(|cx| cx.copy_selections()), clipboard);
+        assert!(edited(&t.run(Command::Delete)));
+        t.assert("aˇef\nxˇ\naˇef\nyˇ");
+        assert!(edited(&t.run(Command::Undo)));
 
-        assert!(edited(&t.edit(|cx| cx.paste_selections(
-            "中\n\t\n字\n",
-            false,
-            true
-        ))));
+        assert!(edited(
+            &t.edit(|cx| cx.paste_selections("中\n\t\n字\n", false))
+        ));
         t.assert("a中ˇef\nx\tˇ\na字ˇef\nyˇ");
         assert!(edited(&t.run(Command::Undo)));
         t.assert(original);
@@ -2065,10 +2067,10 @@ mod tests {
         assert_eq!(t.run(Command::DeleteLine), Outcome::Nothing);
         assert_eq!(t.run(Command::ToggleComment), Outcome::Nothing);
         assert_eq!(
-            t.edit(|cx| cx.paste_selections("x", false, false)),
+            t.edit(|cx| cx.paste_selections("x", false)),
             Outcome::Nothing
         );
-        let (text, line_wise, outcome) = t.edit(|cx| cx.cut_selections(false));
+        let (text, line_wise, outcome) = t.edit(|cx| cx.cut_selections());
         assert_eq!(
             (text.as_str(), line_wise, outcome),
             ("ab\n", true, Outcome::Nothing)

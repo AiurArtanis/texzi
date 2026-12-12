@@ -96,6 +96,7 @@ impl Selection {
 pub(crate) struct Selections {
     all: Vec<Selection>,
     primary: usize,
+    rectangular: bool,
 }
 
 impl Default for Selections {
@@ -110,15 +111,33 @@ impl Selections {
         Selections {
             all: vec![selection],
             primary: 0,
+            rectangular: false,
         }
     }
 
     /// `all` (at least one) with `primary` the index of the one the view
     /// follows, sorted and merged.
     pub(crate) fn new(all: Vec<Selection>, primary: usize) -> Selections {
-        let mut selections = Selections { all, primary };
+        let mut selections = Selections {
+            all,
+            primary,
+            rectangular: false,
+        };
         selections.normalize();
         selections
+    }
+
+    pub(crate) fn with_rectangular(mut self, rectangular: bool) -> Self {
+        self.rectangular = rectangular;
+        self
+    }
+
+    pub(crate) fn is_rectangular(&self) -> bool {
+        self.rectangular
+    }
+
+    pub(crate) fn clear_rectangle(&mut self) {
+        self.rectangular = false;
     }
 
     /// Every selection, sorted by start.

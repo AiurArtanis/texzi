@@ -367,6 +367,7 @@ impl NativeView {
             revision: s.revision.0,
             view_epoch: v.epoch,
             rope: s.body.source().clone(),
+            rectangular: v.selection.rectangular,
             selections: ExternalSelections {
                 primary: v.selection.primary,
                 ranges: v
@@ -469,7 +470,7 @@ impl ExternalDocument for NativeView {
         epoch: u64,
         selections: ExternalSelections,
     ) -> Result<ExternalSnapshot, String> {
-        self.apply_selection(revision, epoch, selections, false)
+        self.apply_selection(revision, epoch, selections, false, false)
     }
     fn select_from_pointer(
         &self,
@@ -477,7 +478,16 @@ impl ExternalDocument for NativeView {
         epoch: u64,
         selections: ExternalSelections,
     ) -> Result<ExternalSnapshot, String> {
-        self.apply_selection(revision, epoch, selections, true)
+        self.apply_selection(revision, epoch, selections, true, false)
+    }
+    fn select_rectangle(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+        pointer: bool,
+    ) -> Result<ExternalSnapshot, String> {
+        self.apply_selection(revision, epoch, selections, pointer, true)
     }
     fn can_history(&self) -> (bool, bool) {
         let s = self.owner.store.borrow();
@@ -507,6 +517,7 @@ impl NativeView {
         epoch: u64,
         selections: ExternalSelections,
         pointer: bool,
+        rectangular: bool,
     ) -> Result<ExternalSnapshot, String> {
         let mut store = self.owner.store.borrow_mut();
         let v = store.view(self.view).map_err(err)?;
@@ -521,6 +532,7 @@ impl NativeView {
             &s,
             doc::SelectionSet {
                 primary: selections.primary,
+                rectangular,
                 selections: selections
                     .ranges
                     .into_iter()

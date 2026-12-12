@@ -212,6 +212,7 @@ fn normalize_overlap_duplicates_primary_and_multiselect_inverse() {
     let intent = SelectionSet {
         selections: vec![sel(4, 6), sel(0, 2), sel(1, 3), Selection::caret(&s, 5)],
         primary: 0,
+        rectangular: false,
     };
     let normalized = normalize_selections(&s, intent).unwrap();
     assert_eq!(normalized.primary, 1);
@@ -246,6 +247,7 @@ fn normalize_overlap_duplicates_primary_and_multiselect_inverse() {
         SelectionSet {
             selections: vec![Selection::caret(&s, 1), Selection::caret(&s, 1)],
             primary: 1,
+            rectangular: false,
         },
     )
     .unwrap();

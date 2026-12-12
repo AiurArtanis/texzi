@@ -88,6 +88,7 @@ fn selections(v: &Value, s: &Snapshot) -> Result<SelectionSet> {
     Ok(SelectionSet {
         selections,
         primary: offset(v.get("primary").and_then(Value::as_u64).unwrap_or(0))?,
+        rectangular: false,
     })
 }
 fn selection_json(set: &SelectionSet) -> Value {

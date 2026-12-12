@@ -639,7 +639,7 @@ impl Buffer {
         self.rope = update.snapshot.rope;
         self.version = update.snapshot.revision;
         self.external_epoch = update.snapshot.view_epoch;
-        self.external_selection = Some(update.snapshot.selections.internal());
+        self.external_selection = Some(update.snapshot.internal_selections());
         self.last_span = span;
         self.undo.clear();
         self.redo.clear();

@@ -103,8 +103,11 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
     core.mount_root(&Root::new::<SourceRectangleFixture>(|| ()));
 
     let mut rows = None;
+    let mut input = None;
+    let mut keys = None;
     let mut settle = |core: &mut Core<ApproxTextEngine>| {
         let mut scrolls = Vec::new();
+        let mut clipboard = Vec::new();
         for _ in 0..8 {
             core.run_component_tasks();
             if let Some(batch) = core.commit() {
@@ -116,12 +119,22 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
                         {
                             rows = Some(id);
                         }
+                        MountItem::Input { id, config }
+                            if config.multiline && config.caret_hidden =>
+                        {
+                            input = Some(id);
+                        }
+                        MountItem::Keymap(map) => keys = Some(map),
                         MountItem::Command {
                             command: Command::ScrollTo { x, y, .. },
                             ..
                         } => {
                             scrolls.push((x, y));
                         }
+                        MountItem::Command {
+                            command: Command::SetClipboard(text),
+                            ..
+                        } => clipboard.push(text),
                         _ => {}
                     }
                 }
@@ -149,10 +162,11 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
                 }
             }
         }
-        (rows, scrolls)
+        (rows, scrolls, input, keys.clone(), clipboard)
     };
-    let (rows, _) = settle(&mut core);
+    let (rows, _, input, ..) = settle(&mut core);
     let rows = rows.expect("the mounted source rows receive rectangle gestures");
+    let input = input.expect("the mounted source editor owns a keyboard sink");
     let origin = core.measure(rows).unwrap().page;
     let source = RECTANGLE_SOURCE.with(|slot| slot.borrow_mut().take().unwrap());
     let before = source.snapshot().unwrap();
@@ -180,13 +194,63 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
     for &(anchor, head) in [selected.selections.ranges[0], selected.selections.ranges[2]].iter() {
         assert!(anchor > head, "the input was dragged to the left");
     }
+    assert!(selected.rectangular);
+
+    // Route the three-row selection through the mounted editor's keymap and
+    // its real external Store, without attaching a system clipboard.
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    let press = |core: &mut Core<ApproxTextEngine>, keys: &Keymap, name: &str| {
+        let stroke = Keystroke::parse_with(name, false).unwrap();
+        let binding = keys.find(stroke, true, false).fired().unwrap();
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64)),
+        ));
+    };
+    let mut shortened = before.rope.to_string();
+    let mut copied = Vec::new();
+    for &(anchor, head) in &selected.selections.ranges {
+        let range = anchor.min(head)..anchor.max(head);
+        copied.push(before.rope.byte_slice(range).to_string());
+    }
+    assert!(copied[1].is_empty());
+    for &(anchor, head) in selected.selections.ranges.iter().rev() {
+        shortened.replace_range(anchor.min(head)..anchor.max(head), "");
+    }
+    assert!(shortened.contains("\nx\n"));
+
+    let keys = settle(&mut core).3.expect("focused editor keymap");
+    press(&mut core, &keys, "delete");
+    let keys = settle(&mut core).3.unwrap();
+    let deleted = source.snapshot().unwrap();
+    assert_eq!(deleted.rope.to_string(), shortened);
+    assert!(!deleted.rectangular);
+    press(&mut core, &keys, "ctrl+z");
+    let keys = settle(&mut core).3.unwrap();
+    let restored = source.snapshot().unwrap();
+    assert_eq!(restored.rope, before.rope);
+    assert_eq!(restored.selections, selected.selections);
+    assert!(restored.rectangular);
+    press(&mut core, &keys, "ctrl+c");
+    assert_eq!(settle(&mut core).4, [copied.join("\n")]);
+    press(&mut core, &keys, "delete");
+    let keys = settle(&mut core).3.unwrap();
+    assert_eq!(source.snapshot().unwrap().rope.to_string(), shortened);
+    press(&mut core, &keys, "ctrl+z");
+    let keys = settle(&mut core).3.unwrap();
+    press(&mut core, &keys, "escape");
     settle(&mut core);
+    let escaped = source.snapshot().unwrap();
+    assert_eq!(escaped.rope, before.rope);
+    assert_eq!(escaped.selections.ranges.len(), 1);
+    assert!(!escaped.rectangular);
 
     native(&mut core, "texziRectangleBegin", 18.0, 13.0);
     native(&mut core, "texziRectangleMove", 270.0, 145.0);
     settle(&mut core);
     clock.advance_to(now() + Duration::from_millis(16));
-    let (_, scrolls) = settle(&mut core);
+    let (_, scrolls, ..) = settle(&mut core);
     assert!(scrolls.iter().any(|(x, _)| x.0 > 0.0), "{scrolls:?}");
     assert!(scrolls.iter().any(|(_, y)| y.0 > 0.0), "{scrolls:?}");
     native(&mut core, "texziRectangleEnd", 270.0, 145.0);
@@ -195,7 +259,7 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
     clock.advance_to(now() + Duration::from_millis(16));
     assert!(settle(&mut core).1.is_empty());
     assert_eq!(source.snapshot().unwrap().selections, released.selections);
-    assert_eq!(released.revision, before.revision);
+    assert_eq!(released.revision, escaped.revision);
 }
 
 struct GuardedEditorFixture<C>(PhantomData<C>);

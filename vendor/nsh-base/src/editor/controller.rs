@@ -128,8 +128,6 @@ pub(crate) struct Ed {
     pub(crate) sink_value: Signal<String>,
     sink: Rc<RefCell<Sink>>,
     drag: Rc<Cell<Option<Drag>>>,
-    /// The current selections came from a rectangle, including its empty rows.
-    rectangle: Rc<Cell<bool>>,
     /// The last text copied from carets (whole lines), to paste it as
     /// lines again.
     line_copy: Rc<RefCell<Option<String>>>,
@@ -234,7 +232,6 @@ impl Ed {
             sink_value: signal(String::new()),
             sink: Rc::default(),
             drag: Rc::default(),
-            rectangle: Rc::default(),
             line_copy: Rc::default(),
             highlighting: Rc::default(),
             vscroll: element_ref(),
@@ -291,7 +288,7 @@ impl Ed {
                         st.changed(&changes);
                         st.selections = st.buffer.take_external_selection().unwrap();
                     } else {
-                        st.selections = snapshot.selections.internal();
+                        st.selections = snapshot.internal_selections();
                         st.buffer.external_epoch = snapshot.view_epoch;
                     }
                 }
@@ -301,7 +298,7 @@ impl Ed {
                     ed.marks_rev.update(|r| *r += 1);
                     ed.schedule_highlight();
                 }
-                ed.bump_selection();
+                ed.sel_rev.update(|r| *r += 1);
             });
         }
     }
@@ -504,7 +501,7 @@ impl Ed {
     }
 
     pub(crate) fn bump_selection(&self) {
-        self.rectangle.set(false);
+        self.st.borrow_mut().selections.clear_rectangle();
         self.sel_rev.update(|r| *r += 1);
     }
 
@@ -559,7 +556,7 @@ impl Ed {
                 ed.sel_rev.get();
                 let st = ed.st.borrow();
                 let all = st.selections.all();
-                ed.rectangle.get() || all.len() > 1 || all.iter().any(|s| !s.is_empty())
+                st.selections.is_rectangular() || all.len() > 1 || all.iter().any(|s| !s.is_empty())
             })
         };
         let ed = self.clone();
@@ -583,23 +580,15 @@ impl Ed {
         {
             self.release();
         }
-        let rectangle = self.rectangle.get();
+        let rectangle = self.st.borrow().selections.is_rectangular();
         let outcome = {
             let mut st = self.st.borrow_mut();
             let page = st.page_rows(self.viewport.get_untracked().height);
-            st.editing(page, |e| {
-                if rectangle && matches!(command, Command::Backspace | Command::Delete) {
-                    e.delete_rectangle()
-                } else {
-                    e.run(command)
-                }
-            })
+            st.editing(page, |e| e.run(command))
         };
-        if command == Command::SingleSelection
-            && self.rectangle.replace(false)
-            && outcome == Outcome::Nothing
-        {
+        if command == Command::SingleSelection && rectangle && outcome == Outcome::Nothing {
             self.bump_selection();
+            self.report_selections();
         }
         self.after(outcome);
     }
@@ -644,7 +633,7 @@ impl Ed {
                     self.sel_history.borrow_mut().reset(&st.selections);
                 }
                 self.bump_text();
-                self.bump_selection();
+                self.sel_rev.update(|r| *r += 1);
                 self.marks_rev.update(|r| *r += 1);
                 self.report_text();
                 self.report_selections();
@@ -1124,10 +1113,7 @@ impl Ed {
     // The clipboard.
 
     pub(crate) fn copy(&self) {
-        let (text, line_wise) = {
-            let mut st = self.st.borrow_mut();
-            st.editing(1, |e| e.copy_selections(self.rectangle.get()))
-        };
+        let (text, line_wise) = self.st.borrow_mut().editing(1, |e| e.copy_selections());
         if text.is_empty() {
             return;
         }
@@ -1136,10 +1122,7 @@ impl Ed {
     }
 
     pub(crate) fn cut(&self) {
-        let (text, line_wise, outcome) = {
-            let mut st = self.st.borrow_mut();
-            st.editing(1, |e| e.cut_selections(self.rectangle.get()))
-        };
+        let (text, line_wise, outcome) = self.st.borrow_mut().editing(1, |e| e.cut_selections());
         if !text.is_empty() {
             *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
             drop(set_clipboard(text));
@@ -1150,12 +1133,10 @@ impl Ed {
     /// Pastes `text` (what the sink reports a paste of).
     pub(crate) fn paste(&self, text: &str) {
         let line_wise = self.line_copy.borrow().as_deref() == Some(text);
-        let outcome = {
-            let mut st = self.st.borrow_mut();
-            st.editing(1, |e| {
-                e.paste_selections(text, line_wise, self.rectangle.get())
-            })
-        };
+        let outcome = self
+            .st
+            .borrow_mut()
+            .editing(1, |e| e.paste_selections(text, line_wise));
         self.after(outcome);
     }
 
@@ -1322,7 +1303,6 @@ impl Ed {
             let mut st = self.st.borrow_mut();
             st.selections = st.block_selection(from, at);
             drop(st);
-            self.rectangle.set(true);
             self.sel_rev.update(|r| *r += 1);
             self.report_selection(true);
             if let Some(mut middle) = drag.middle
@@ -1668,7 +1648,10 @@ impl Ed {
                 let revision = st.buffer.version();
                 let epoch = st.buffer.external_epoch;
                 let selections = super::ExternalSelections::from_internal(&st.selections);
-                let result = if pointer {
+                let rectangular = st.selections.is_rectangular();
+                let result = if rectangular {
+                    ext.0.select_rectangle(revision, epoch, selections, pointer)
+                } else if pointer {
                     ext.0.select_from_pointer(revision, epoch, selections)
                 } else {
                     ext.0.select(revision, epoch, selections)
@@ -1678,15 +1661,16 @@ impl Ed {
                         st.buffer.external_epoch = snapshot.view_epoch;
                         if super::ExternalSelections::from_internal(&st.selections)
                             != snapshot.selections
+                            || rectangular != snapshot.rectangular
                         {
-                            st.selections = snapshot.selections.internal();
+                            st.selections = snapshot.internal_selections();
                         }
                     }
                     Err(error) => {
                         log::error!("texzi selection rejected: {error}");
                         if let Ok(snapshot) = ext.0.snapshot() {
                             st.buffer.external_epoch = snapshot.view_epoch;
-                            st.selections = snapshot.selections.internal();
+                            st.selections = snapshot.internal_selections();
                         }
                     }
                 }
