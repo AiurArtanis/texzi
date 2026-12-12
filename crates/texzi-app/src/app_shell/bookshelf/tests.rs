@@ -1,12 +1,13 @@
 use super::*;
 use crate::app_shell::reading_column_tests::{inspect, settle_layout};
 use nsh_core::{
-    ApproxTextEngine, Core, MountItem, NodeId, PointerType, ROOT_ID, TouchEvent, TouchPhase,
-    TouchPoint,
+    ApproxTextEngine, Command, Core, MountItem, NodeId, PointerType, ROOT_ID, TouchEvent,
+    TouchPhase, TouchPoint,
     element::{Environment, Root},
     platform::{Idiom, InputModality, Os},
+    tailwind::state::FOCUSED,
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fs, time::SystemTime};
 
 thread_local! {
     static WORKBENCH: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
@@ -167,4 +168,155 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
         assert!(shell.settings_active());
         assert!(Rc::ptr_eq(&shell.primary().unwrap(), &doc));
     });
+}
+
+#[test]
+fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_row() {
+    const FOLDER: &str = "QA71-folder";
+    const NEIGHBOR: &str = "QA71-neighbor";
+    const CHILD: &str = "QA71-inside.md";
+    const CREATE: &str = "在 QA71-folder 中新建文件";
+    const NEIGHBOR_CREATE: &str = "在 QA71-neighbor 中新建文件";
+
+    struct Workspace(PathBuf);
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join(FOLDER).join(CHILD));
+            let _ = fs::remove_dir(self.0.join(FOLDER));
+            let _ = fs::remove_dir(self.0.join(NEIGHBOR));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "texzi-bookshelf-qa71-{}-{}",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let workspace = Workspace(root);
+    let folder = workspace.0.join(FOLDER);
+    let neighbor = workspace.0.join(NEIGHBOR);
+    let child = folder.join(CHILD);
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&neighbor).unwrap();
+    fs::write(&child, b"# QA71 child\n").unwrap();
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(960.0), px(640.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: size,
+        reduce_motion: true,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(
+        &Root::new::<BookshelfWorkbench>(|| ()).tokens(crate::origami::initial_tokens()),
+    );
+    settle_layout(&mut core, |_| {});
+    let shell = WORKBENCH.take().unwrap();
+    let doc = inspect(&mut core, {
+        let shell = shell.clone();
+        let root = workspace.0.clone();
+        move || {
+            shell.open_folder(&root);
+            shell.focus_active_page();
+            shell.primary().unwrap()
+        }
+    });
+
+    let mut nodes = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    let mut opacity = BTreeMap::new();
+    let mut observe = |core: &mut Core<ApproxTextEngine>| {
+        let mut focus = Vec::new();
+        let mut file_request = false;
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.role == AccessibilityRole::Button =>
+            {
+                if let Some(label) = [FOLDER, CREATE, NEIGHBOR_CREATE, CHILD]
+                    .into_iter()
+                    .find(|label| props.accessibility.label.as_deref() == Some(*label))
+                {
+                    nodes.insert(label, id);
+                }
+            }
+            MountItem::Insert { child, parent, .. } => {
+                parents.insert(child, parent);
+            }
+            MountItem::Remove { id } | MountItem::Delete { id } => {
+                parents.remove(&id);
+            }
+            MountItem::ViewStyle { id, style } => {
+                opacity.insert(id, style.opacity);
+            }
+            MountItem::Command {
+                id,
+                command: command @ (Command::Focus | Command::Blur),
+            } => {
+                focus.push((id, command));
+            }
+            MountItem::Command {
+                command: Command::FileRequest { .. },
+                ..
+            } => file_request = true,
+            _ => {}
+        });
+        let [disclosure, create, neighbor_create] =
+            [FOLDER, CREATE, NEIGHBOR_CREATE].map(|label| nodes[label]);
+        let row = parents[&disclosure];
+        assert_eq!(parents[&create], row);
+        assert_ne!(parents[&neighbor_create], row);
+        let child_mounted = nodes.get(CHILD).is_some_and(|id| parents.contains_key(id));
+        assert!(!file_request);
+        (
+            [row, disclosure, create, neighbor_create],
+            [opacity[&create], opacity[&neighbor_create]],
+            child_mounted,
+            focus,
+        )
+    };
+
+    let (ids, plus, child_mounted, focus) = observe(&mut core);
+    assert_eq!(plus, [0.0, 0.0]);
+    assert!(!child_mounted);
+    let [(editor, Command::Focus)] = focus.as_slice() else {
+        panic!("expected one focus request for the already open editor, got {focus:?}");
+    };
+    let [_, disclosure, _, _] = ids;
+    core.set_states(*editor, FOCUSED);
+    observe(&mut core);
+    for expanded in [true, false] {
+        assert!(core.component_event(disclosure, EventKind::Press, &EventPayload::None));
+        let (mounted, plus, child_mounted, focus) = observe(&mut core);
+        assert_eq!((mounted, plus, child_mounted), (ids, [0.0, 0.0], expanded));
+        assert!(focus.is_empty(), "directory press changed focus: {focus:?}");
+    }
+
+    // Report focus on the disclosure; Core derives focus-within for its row.
+    core.set_input_modality(InputModality::Keyboard);
+    core.set_states(*editor, 0);
+    core.set_states(disclosure, FOCUSED);
+    assert_eq!(observe(&mut core), (ids, [1.0, 0.0], false, vec![]));
+    core.set_states(disclosure, 0);
+    core.set_states(*editor, FOCUSED);
+    assert_eq!(observe(&mut core), (ids, [0.0, 0.0], false, vec![]));
+
+    inspect(&mut core, move || {
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc))
+    });
+    assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&neighbor).unwrap().count(), 0);
+    assert_eq!(fs::read(&child).unwrap(), b"# QA71 child\n");
 }
