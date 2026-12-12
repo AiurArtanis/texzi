@@ -337,6 +337,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
+    rich87=rec["case"] in ("single-small","single-rich")
     rich_tabs=rec["case"]=="rich-tabs"
     icons=rec["case"]=="icons-light"
     spotlight=rec["case"]=="spotlight-dark"
@@ -374,7 +375,7 @@ def observe(root, rec):
         require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
                 "private child not bound")
         env[k] = str(target)
-    if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or icons or spotlight or rich_tabs or rec["case"]=="settings-peer" or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
+    if rich87 or omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or icons or spotlight or rich_tabs or rec["case"]=="settings-peer" or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
         for key in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
             target=Path(env[key])/rec["case"]
             target.mkdir()
@@ -398,6 +399,11 @@ def observe(root, rec):
 
     rec["stage"] = "empty-application-inventory"
     require(inventory() == [], "owned name already present or inventory unknown")
+    if rich87:
+        import runpy
+        runner=runpy.run_path(str(Path(__file__).with_name("qa_v061_87_run.py")))
+        runner["run"](rec,private,app,env,desk,session,ad,inventory,require)
+        return
     if rec["case"]=="settings-peer":
         import runpy
         peer=runpy.run_path(str(Path(__file__).with_name("qa_v061_settings_peer.py")))
@@ -866,10 +872,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","omni-shelf","omni-single","scan-2000-split","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","single-small","single-rich","omni-shelf","omni-single","scan-2000-split","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"single-small":"single-small","single-rich":"single-rich","omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
