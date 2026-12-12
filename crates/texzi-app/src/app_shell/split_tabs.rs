@@ -188,9 +188,10 @@ fn side(
                 .into_element()
         }
     };
+    let word_doc = doc.clone();
     let word = text(move || {
         path.with(|path| path.as_deref().and_then(file_stem))
-            .unwrap_or_else(|| format!("未命名-{id}"))
+            .unwrap_or_else(|| word_doc.untitled_name())
     })
     .min_w(px(0.0))
     .flex_shrink(1.0)

@@ -306,7 +306,7 @@ async fn original_save_alias(
 
 struct Document {
     id: u64,
-    untitled_number: Option<u64>,
+    untitled_number: Cell<Option<u64>>,
     path: Signal<Option<PathBuf>>,
     language_mode: Signal<source_highlight::LanguageMode>,
     source: Rc<NativeView>,
@@ -409,8 +409,12 @@ impl Document {
             path.as_deref()
                 .and_then(Path::file_name)
                 .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("未命名-{}", self.id))
+                .unwrap_or_else(|| self.untitled_name())
         })
+    }
+
+    fn untitled_name(&self) -> String {
+        format!("未命名-{}", self.untitled_number.get().unwrap_or(self.id))
     }
 }
 
@@ -1658,7 +1662,7 @@ impl Shell {
         }
         Rc::new(Document {
             id,
-            untitled_number,
+            untitled_number: Cell::new(untitled_number),
             path,
             language_mode: self
                 .owner
@@ -3100,7 +3104,7 @@ impl Shell {
         let wrap = signal(doc.wrap.get());
         Ok(Rc::new(Document {
             id: doc.id,
-            untitled_number: doc.untitled_number,
+            untitled_number: Cell::new(doc.untitled_number.get()),
             path: doc.path,
             language_mode: doc.language_mode,
             source,

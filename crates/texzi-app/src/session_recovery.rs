@@ -1553,6 +1553,19 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
         }
     }
     shell.next.set(max_id.saturating_add(1));
+    // Legacy records store creation IDs but list tabs in strip order. Assign
+    // display numbers before mounting, without counting the startup placeholder.
+    let mut untitled = shell.docs.with(|docs| {
+        docs.iter()
+            .filter(|doc| doc.untitled_number.get().is_some())
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    untitled.sort_by_key(|doc| doc.id);
+    for (index, doc) in untitled.iter().enumerate() {
+        doc.untitled_number.set(Some(index as u64 + 1));
+    }
+    shell.next_untitled.set(untitled.len() as u64 + 1);
     if shell.docs.with(|docs| docs.is_empty()) {
         shell.add_blank();
     }

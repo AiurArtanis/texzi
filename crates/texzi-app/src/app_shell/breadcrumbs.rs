@@ -181,7 +181,7 @@ fn draft_title(document: &Document) -> String {
         .source
         .body_snapshot()
         .and_then(|snapshot| first_draft_line(snapshot.body.source()))
-        .unwrap_or_else(|| format!("未命名-{}", document.untitled_number.unwrap_or(document.id)))
+        .unwrap_or_else(|| document.untitled_name())
 }
 
 fn directory_entries(root: &Path, directory: &Path) -> Result<(Vec<Entry>, bool), &'static str> {
@@ -872,7 +872,7 @@ mod tests {
         });
         mounted.settle(&mut core);
         assert!(mounted.sees("真实标题"));
-        assert_eq!(third.untitled_number, Some(3));
+        assert_eq!(third.untitled_number.get(), Some(3));
         assert!(inspect(&mut core, move || third
             .path
             .get_untracked()
@@ -885,7 +885,7 @@ mod tests {
                     let secondary = shell.secondary_document_view(&second).unwrap();
                     shell.remove(first.id);
                     shell.activate_primary(second.id);
-                    secondary.untitled_number
+                    secondary.untitled_number.get()
                 })
             }
         });
