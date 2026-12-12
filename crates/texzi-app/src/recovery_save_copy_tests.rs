@@ -56,11 +56,11 @@ impl DraftCloseHarness {
         let mut target = recovery_tab(&source, b"original");
         if !named {
             target.path = None;
-            target.draft.as_mut().unwrap().disk_sha256 = None;
+            target.draft.as_mut().unwrap().metadata.disk_sha256 = None;
         }
         let draft = target.draft.as_mut().unwrap();
         draft.text = MIXED_DRAFT.into();
-        draft.format = FilePreference::capture(
+        draft.metadata.format = FilePreference::capture(
             Format {
                 encoding: Encoding::Utf16Le,
                 bom: true,
@@ -70,7 +70,7 @@ impl DraftCloseHarness {
         let mut neighbor = recovery_tab(&source, b"original");
         neighbor.id = 5;
         neighbor.path = None;
-        neighbor.draft.as_mut().unwrap().disk_sha256 = None;
+        neighbor.draft.as_mut().unwrap().metadata.disk_sha256 = None;
         let mut seed = record(target);
         seed.active = neighbor.id;
         seed.tabs.push(neighbor);

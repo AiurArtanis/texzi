@@ -393,6 +393,7 @@ impl SearchReport {
             counts,
             budget,
             detail,
+            limited: self.limited && !self.cancelled,
         }
     }
 }

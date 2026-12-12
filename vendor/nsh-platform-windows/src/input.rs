@@ -290,8 +290,10 @@ pub(crate) struct Input {
     pointers: RefCell<Vec<Pointer>>,
     /// The mouse buttons held as of the last mouse message
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
-    /// buttons hold no pointer.
+    /// buttons hold no ordinary pointer.
     mouse_buttons: Cell<u8>,
+    /// The workbench editor that captured a middle-button rectangle.
+    editor_rectangle: RefCell<Option<EditorRectangle>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A pinch by Ctrl + wheel (or a precision touchpad's pinch), with the
@@ -312,6 +314,8 @@ pub(crate) struct Input {
     mouse_tracked: RefCell<FxHashSet<NodeId>>,
     /// Views that are hovered now.
     hovered: RefCell<Vec<NshView>>,
+    /// Opted-in scroll viewports under the last real mouse position.
+    overlay_hovered: RefCell<Vec<NshView>>,
     /// The link of a text the mouse is over, with its text view
     /// ([`hover_link`]).
     link_hovered: RefCell<Option<(NshView, nsh_core::TextLink)>>,
@@ -348,6 +352,15 @@ pub(crate) struct Input {
     /// click or the window's move ([`crate::chrome::WindowPress`]).
     pub(crate) window_press: RefCell<Option<crate::chrome::WindowPress>>,
 }
+
+struct EditorRectangle {
+    rows: NshView,
+    window: NodeId,
+}
+
+const RECTANGLE_TARGET: &str = "texzi.source.rectangle-selection";
+const MIDDLE_BUTTON: u8 = 2;
+const VK_ESCAPE: u16 = 0x1b;
 
 /// What a pointer is doing.
 #[derive(Debug, Clone, PartialEq)]
@@ -574,6 +587,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.hover_tracked.borrow_mut().clear();
     input.mouse_tracked.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
+    input.overlay_hovered.borrow_mut().clear();
     input.link_hovered.borrow_mut().take();
     input.hover_item.borrow_mut().take();
     input.raw.borrow_mut().clear();
@@ -640,6 +654,14 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     for v in &left {
         set_state(surface, v, HOVERED, false);
     }
+    input.overlay_hovered.borrow_mut().retain(|v| {
+        if !holds(view, v) {
+            return true;
+        }
+        // A detached scrollbar should not start the usual pointer-leave fade.
+        crate::scroll::overlay::hover(v, None);
+        false
+    });
     let link_left = input
         .link_hovered
         .borrow()
@@ -1075,6 +1097,9 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
     let button = pressed_button(event.buttons);
     if key == Key::Mouse {
         surface.input.mouse_buttons.set(event.buttons);
+        if continue_editor_rectangle(surface, &event) {
+            return;
+        }
     }
     if raw_pointer(surface, key, &event) {
         // A drag in a web view still moves over the views around it.
@@ -1099,6 +1124,10 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
                 surface.input.last.set(Some((x, y)));
                 match event.button {
                     0 => {}
+                    MIDDLE_BUTTON => {
+                        begin_editor_rectangle(surface, &event);
+                        return;
+                    }
                     // The mouse's back button goes back, as in browsers.
                     3 => {
                         crate::navigation::go_back(surface);
@@ -1138,11 +1167,99 @@ pub(crate) fn pointer(surface: &Rc<Surface>, event: PointerEvent) {
             // Leaving the window has no position of its own: the views
             // hear where the mouse last was.
             let at = surface.input.last.take().unwrap_or((x, y));
+            update_overlay_hover(surface, Vec::new());
             set_hovered(surface, Vec::new(), at, event.modifiers, None);
             hover_link(surface, None, at, event.modifiers, None);
             set_hover_item(surface, None, (x, y), event.modifiers);
         }
     }
+}
+
+fn begin_editor_rectangle(surface: &Surface, event: &PointerEvent) {
+    if event.buttons != 1 << MIDDLE_BUTTON || !surface.input.pointers.borrow().is_empty() {
+        return;
+    }
+    let Some(hit) = pick(&surface.input_root(), event.x, event.y, true) else {
+        return;
+    };
+    if hit.item.is_some() || hit.view.kind() == ViewKind::Input {
+        return;
+    }
+    let Some(rows) = chain(&hit.view).into_iter().find(|view| {
+        let state = view.state();
+        state.props.test_id.as_deref() == Some(RECTANGLE_TARGET)
+            && state.events.contains(EventKind::NativeEvent)
+    }) else {
+        return;
+    };
+    let window = crate::app_window::window_of(surface, &rows);
+    surface
+        .input
+        .editor_rectangle
+        .replace(Some(EditorRectangle {
+            rows: rows.clone(),
+            window,
+        }));
+    editor_rectangle_event(
+        surface,
+        &rows,
+        "texziRectangleBegin",
+        Some((event.x, event.y)),
+    );
+}
+
+fn continue_editor_rectangle(surface: &Surface, event: &PointerEvent) -> bool {
+    let Some(drag) = surface.input.editor_rectangle.take() else {
+        return false;
+    };
+    if !drag.rows.attached() {
+        return false;
+    }
+    let same_window = drag.window == crate::app_window::window_of(surface, &surface.input_root())
+        && drag.window == crate::app_window::window_of(surface, &drag.rows)
+        && shown(&drag.rows);
+    let (name, handled) = match event.kind {
+        PointerKind::Move if same_window && event.buttons == 1 << MIDDLE_BUTTON => {
+            surface.input.last.set(Some((event.x, event.y)));
+            editor_rectangle_event(
+                surface,
+                &drag.rows,
+                "texziRectangleMove",
+                Some((event.x, event.y)),
+            );
+            surface.input.editor_rectangle.replace(Some(drag));
+            return true;
+        }
+        // Win32 capture keeps delivering moves, even when the pointer leaves the client.
+        PointerKind::Leave if same_window => {
+            surface.input.editor_rectangle.replace(Some(drag));
+            return false;
+        }
+        PointerKind::Up if same_window && event.button == MIDDLE_BUTTON => {
+            surface.input.last.set(Some((event.x, event.y)));
+            ("texziRectangleEnd", true)
+        }
+        PointerKind::Cancel => ("texziRectangleCancel", true),
+        _ => ("texziRectangleCancel", false),
+    };
+    let at = (name == "texziRectangleEnd").then_some((event.x, event.y));
+    editor_rectangle_event(surface, &drag.rows, name, at);
+    handled
+}
+
+fn editor_rectangle_event(surface: &Surface, rows: &NshView, name: &str, at: Option<(f32, f32)>) {
+    let data = at.map_or(serde_json::Value::Null, |(page_x, page_y)| {
+        let (x, y) = local(rows, page_x, page_y);
+        serde_json::json!([x, y, page_x, page_y])
+    });
+    surface.event(
+        rows.id(),
+        EventKind::NativeEvent,
+        EventPayload::Native {
+            name: name.into(),
+            data,
+        },
+    );
 }
 
 /// Gives `event` to the raw item (a web view) its pointer went down on, or
@@ -1398,6 +1515,14 @@ fn dispatch_key(surface: &Rc<Surface>, event: KeyEvent, from_menu: bool) -> bool
         return true;
     }
     let input = &surface.input;
+    if event.down
+        && event.vk == VK_ESCAPE
+        && let Some(drag) = input.editor_rectangle.take()
+        && drag.rows.attached()
+    {
+        // Still let the editor's Escape binding collapse its selection.
+        editor_rectangle_event(surface, &drag.rows, "texziRectangleCancel", None);
+    }
     if crate::scroll::key_move(&event).is_some() {
         crate::scroll::rich_thumb::supersede_input(surface);
     }
@@ -2611,16 +2736,21 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers, button: Op
     let tracking = !input.hover_tracked.borrow().is_empty() || !input.hovered.borrow().is_empty();
     let pressed = input.pointers.borrow().iter().any(|p| p.key == Key::Mouse);
     let hit = pick(&surface.input_root(), x, y, true);
-    // Reveal only the scroll thumb under the pointer, including in nested scroll views.
+    // Each opted-in viewport follows its own hover; untouched scroll views
+    // still reveal only the thumb under the pointer.
+    let mut overlay_hovered = Vec::new();
     if let Some(hit) = &hit {
         for v in chain(&hit.view)
             .iter()
             .filter(|v| v.kind() == ViewKind::Scroll)
         {
             let (lx, ly) = local(v, x, y);
-            crate::scroll::hovered(surface, v, lx, ly);
+            if crate::scroll::hovered(surface, v, lx, ly) {
+                overlay_hovered.push(v.clone());
+            }
         }
     }
+    update_overlay_hover(surface, overlay_hovered);
     if tracking {
         let views = match &hit {
             Some(hit) => chain(&hit.view).into_iter().filter(hoverable).collect(),
@@ -2639,6 +2769,18 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers, button: Op
         let item = hit.and_then(|h| h.item.map(|n| Item::Hosted(h.view, n)));
         set_hover_item(surface, item, (x, y), modifiers);
     }
+}
+
+fn update_overlay_hover(surface: &Rc<Surface>, current: Vec<NshView>) {
+    {
+        let previous = surface.input.overlay_hovered.borrow();
+        for view in previous.iter() {
+            if !current.contains(view) && view.attached() {
+                crate::scroll::hover_left(surface, view);
+            }
+        }
+    }
+    surface.input.overlay_hovered.replace(current);
 }
 
 /// The views under the mouse at `at` (root coordinates) are `views`
@@ -3162,6 +3304,98 @@ mod tests {
     /// A click on blank space (no stop of the keyboard focus) blurs the
     /// field that has the focus; a click on the field keeps it.
     #[test]
+    fn middle_rectangle_owns_moves_and_release_outside_its_rows() {
+        let surface = Surface::new(nsh_core::platform::Environment::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
+        surface.record_events();
+        let rows = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(20.0, 40.0, 120.0, 80.0),
+        );
+        rows.state_mut().props.test_id = Some(RECTANGLE_TARGET.into());
+        rows.state_mut().events.set(EventKind::NativeEvent, true);
+        let other = view(
+            &surface.root,
+            3,
+            ViewKind::View,
+            rect(240.0, 240.0, 100.0, 100.0),
+        );
+        other.state_mut().events.set(EventKind::Press, true);
+        let mouse = |kind, (x, y), buttons| {
+            pointer(
+                &surface,
+                PointerEvent {
+                    kind,
+                    x,
+                    y,
+                    button: MIDDLE_BUTTON,
+                    buttons,
+                    pointer: 1,
+                    touch: false,
+                    pen: false,
+                    time: 0.0,
+                    clicks: 1,
+                    modifiers: Modifiers::default(),
+                },
+            );
+        };
+        let held = 1 << MIDDLE_BUTTON;
+        mouse(PointerKind::Down, (260.0, 260.0), held);
+        mouse(PointerKind::Up, (260.0, 260.0), 0);
+        assert!(surface.take_events().is_empty());
+
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        mouse(PointerKind::Move, (260.0, 260.0), held);
+        mouse(PointerKind::Up, (270.0, 270.0), 0);
+        let trace = surface.take_events();
+        let native = |name: &str, coordinates: serde_json::Value| {
+            (
+                2,
+                EventKind::NativeEvent,
+                EventPayload::Native {
+                    name: name.into(),
+                    data: coordinates,
+                },
+            )
+        };
+        assert_eq!(
+            trace,
+            [
+                native(
+                    "texziRectangleBegin",
+                    serde_json::json!([40.0, 20.0, 60.0, 60.0])
+                ),
+                native(
+                    "texziRectangleMove",
+                    serde_json::json!([240.0, 220.0, 260.0, 260.0])
+                ),
+                native(
+                    "texziRectangleEnd",
+                    serde_json::json!([250.0, 230.0, 270.0, 270.0])
+                ),
+            ]
+        );
+
+        mouse(PointerKind::Down, (60.0, 60.0), held);
+        mouse(PointerKind::Cancel, (0.0, 0.0), 0);
+        mouse(PointerKind::Move, (70.0, 90.0), held);
+        mouse(PointerKind::Up, (70.0, 90.0), 0);
+        let trace = surface.take_events();
+        assert_eq!(
+            trace,
+            [
+                native(
+                    "texziRectangleBegin",
+                    serde_json::json!([40.0, 20.0, 60.0, 60.0])
+                ),
+                native("texziRectangleCancel", serde_json::Value::Null),
+            ]
+        );
+    }
+
+    #[test]
     fn a_click_on_blank_space_blurs_the_field() {
         let surface = Surface::new(nsh_core::platform::Environment::default());
         surface.root.state_mut().frame = rect(0.0, 0.0, 400.0, 400.0);
@@ -3314,6 +3548,73 @@ mod tests {
             .collect();
         assert_eq!(ids, [2]);
         assert!(!hovered(&views[0]) && !hovered(&views[1]) && hovered(&views[2]));
+    }
+
+    #[test]
+    fn a_removed_overlay_scrollbar_forgets_hover_before_reinsertion() {
+        use nsh_core::MountItem;
+        let surface = Surface::new(Default::default());
+        surface.without_shader_renderer();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 640.0, 400.0);
+        let apply = |item: MountItem| surface.mounter.borrow_mut().apply(&surface, &item);
+        for (id, parent, kind) in [
+            (2, ROOT_ID, ViewKind::View),
+            (4, 2, ViewKind::Scroll),
+            (6, ROOT_ID, ViewKind::Scroll),
+        ] {
+            apply(MountItem::Create { id, kind });
+            apply(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        surface.view(2).unwrap().state_mut().frame = rect(0.0, 0.0, 300.0, 400.0);
+        let inner = surface.view(4).unwrap();
+        let sibling = surface.view(6).unwrap();
+        for (view, x) in [(&inner, 0.0), (&sibling, 320.0)] {
+            {
+                let mut state = view.state_mut();
+                state.frame = rect(x, 0.0, 300.0, 400.0);
+                let scroll = state.scroll.as_mut().unwrap();
+                scroll.content = nsh_core::geometry::size(Points(300.0), Points(800.0));
+                scroll.indicator = true;
+            }
+            crate::scroll::overlay::configure(
+                view,
+                &serde_json::json!([
+                    false,
+                    false,
+                    0x5b50e6ff_u32,
+                    0x9b92ffff_u32,
+                    0x181b25ff_u32,
+                    0xe9edf6ff_u32
+                ]),
+            );
+            assert!(crate::scroll::grabs_thumb(view, 288.0, 50.0));
+            assert!(crate::scroll::hovered(&surface, view, 288.0, 50.0));
+            assert!(crate::scroll::indicates(&view.state()));
+        }
+        update_overlay_hover(&surface, vec![inner.clone(), sibling.clone()]);
+
+        apply(MountItem::Remove { id: 2 });
+        apply(MountItem::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        });
+        assert!(inner.attached());
+        assert!(!crate::scroll::indicates(&inner.state()));
+        assert!(crate::scroll::indicates(&sibling.state()));
+        assert_eq!(&*surface.input.overlay_hovered.borrow(), &[sibling.clone()]);
+
+        let weak = inner.downgrade();
+        assert!(crate::scroll::hovered(&surface, &inner, 288.0, 50.0));
+        update_overlay_hover(&surface, vec![inner.clone(), sibling.clone()]);
+        apply(MountItem::Delete { id: 4 });
+        drop(inner);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(&*surface.input.overlay_hovered.borrow(), &[sibling]);
     }
 
     #[test]

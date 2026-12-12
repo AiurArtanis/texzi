@@ -18,6 +18,9 @@ const VERBS: [&str; 2] = [
 ];
 const GUI_EXE: &str = "texzi-app.exe";
 const LABEL: &str = "在 Texzi 中打开";
+const ICON: &str = "Icon";
+const ICON_INDEX: &str = ",0";
+const VISIBILITY_FLAGS: [&str; 2] = ["ProgrammaticAccessOnly", "Extended"];
 // Appending the dot keeps the closing quote separate from the root's backslash.
 const WORKSPACE_ARGUMENTS: &str = r#" "--workspace" "%V\.""#;
 
@@ -44,6 +47,33 @@ pub enum MenuEntryState {
 pub struct MenuEntry {
     pub state: MenuEntryState,
     pub registered_exe: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub invalid_values: Vec<MenuValue>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MenuValue {
+    pub key: String,
+    pub name: Option<&'static str>,
+}
+
+impl MenuValue {
+    fn new(key: &str, name: Option<&'static str>) -> Self {
+        Self {
+            key: format!(r"HKCU\{key}"),
+            name,
+        }
+    }
+
+    fn error(&self, operation: &'static str, error: io::Error) -> MenuError {
+        MenuError::new(operation, self.to_string(), error)
+    }
+}
+
+impl fmt::Display for MenuValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} · {}", self.key, self.name.unwrap_or("(默认)"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -160,6 +190,15 @@ impl ExpectedExe {
         }
         Ok(path)
     }
+
+    fn matches(&self, path: &Path) -> bool {
+        path == self.path.as_path()
+            || path
+                .canonicalize()
+                .is_ok_and(|resolved| resolved == self.path)
+            // The ordinary spelling from our installer stays identifiable if the EXE is removed.
+            || (!self.is_file && ordinary_shell_path(&self.path).as_deref() == Some(path))
+    }
 }
 
 fn path_prefix(path: &Path) -> Option<Prefix<'_>> {
@@ -219,9 +258,9 @@ fn quoted_exe(path: &Path, suffix: &str) -> OsString {
     value
 }
 
-fn command_exe(command: &OsStr) -> Option<PathBuf> {
-    let code_units = command.encode_wide().collect::<Vec<_>>();
-    let suffix = WORKSPACE_ARGUMENTS.encode_utf16().collect::<Vec<_>>();
+fn registered_exe(value: &OsStr, suffix: &str) -> Option<PathBuf> {
+    let code_units = value.encode_wide().collect::<Vec<_>>();
+    let suffix = suffix.encode_utf16().collect::<Vec<_>>();
     let quote = u16::from(b'"');
     let path = code_units
         .strip_prefix(&[quote])?
@@ -265,36 +304,78 @@ impl Registry<'_> {
 
     fn entry(&self, verb: &str, expected: &ExpectedExe) -> Result<MenuEntry, MenuError> {
         let key = self.key(verb);
-        let read_error = |error| MenuError::new("无法读取右键入口", key.clone(), error);
-        if Key::open(&key).map_err(read_error)?.is_none() {
+        let verb_key = Key::open(&key)
+            .map_err(|error| MenuError::new("无法读取右键入口", format!(r"HKCU\{key}"), error))?;
+        let Some(verb_key) = verb_key else {
             return Ok(MenuEntry {
                 state: MenuEntryState::Missing,
                 registered_exe: None,
+                invalid_values: Vec::new(),
             });
-        }
-        let command = read_string(&format!(r"{key}\command"), None).map_err(read_error)?;
-        let Some(path) = command.as_deref().and_then(command_exe) else {
+        };
+        let command_key = format!(r"{key}\command");
+        let command_value = MenuValue::new(&command_key, None);
+        let command = read_string(&command_key, None)
+            .map_err(|error| command_value.error("无法读取右键入口", error))?;
+        let Some(path) = command
+            .as_deref()
+            .and_then(|value| registered_exe(value, WORKSPACE_ARGUMENTS))
+        else {
             return Ok(MenuEntry {
                 state: MenuEntryState::Invalid,
                 registered_exe: None,
+                invalid_values: vec![command_value],
             });
         };
-        let points_to_current = path == expected.path
-            || path
-                .canonicalize()
-                .is_ok_and(|resolved| resolved == expected.path)
-            // The ordinary spelling from our installer stays identifiable if the EXE is removed.
-            || (!expected.is_file && ordinary_shell_path(&expected.path).as_ref() == Some(&path));
-        let usable = expected.is_file && is_ordinary_shell_exe(&path);
-        let state = match (points_to_current, usable) {
-            (true, true) => MenuEntryState::Healthy,
-            (true, false) => MenuEntryState::Invalid,
-            (false, _) => MenuEntryState::PathMismatch,
-        };
-        Ok(MenuEntry {
-            state,
+        let mut entry = MenuEntry {
+            state: MenuEntryState::PathMismatch,
             registered_exe: Some(display_path(&path)),
-        })
+            invalid_values: Vec::new(),
+        };
+        if !expected.matches(&path) {
+            return Ok(entry);
+        }
+        entry.state = MenuEntryState::Invalid;
+        if !is_ordinary_shell_exe(&path) {
+            entry.invalid_values.push(command_value);
+            return Ok(entry);
+        }
+        if !expected.is_file {
+            return Ok(entry);
+        }
+
+        let label_value = MenuValue::new(&key, None);
+        let label = verb_key
+            .string(None)
+            .map_err(|error| label_value.error("无法读取右键入口", error))?;
+        if label.as_deref() != Some(OsStr::new(LABEL)) {
+            entry.invalid_values.push(label_value);
+        }
+        let icon_value = MenuValue::new(&key, Some(ICON));
+        let icon = verb_key
+            .string(Some(ICON))
+            .map_err(|error| icon_value.error("无法读取右键入口", error))?;
+        if !icon
+            .as_deref()
+            .and_then(|value| registered_exe(value, ICON_INDEX))
+            .is_some_and(|path| is_ordinary_shell_exe(&path) && expected.matches(&path))
+        {
+            entry.invalid_values.push(icon_value);
+        }
+        // Explorer uses these verb flags by presence, including empty values.
+        for name in VISIBILITY_FLAGS {
+            let value = MenuValue::new(&key, Some(name));
+            if verb_key
+                .has_value(name)
+                .map_err(|error| value.error("无法读取右键入口", error))?
+            {
+                entry.invalid_values.push(value);
+            }
+        }
+        if entry.invalid_values.is_empty() {
+            entry.state = MenuEntryState::Healthy;
+        }
+        Ok(entry)
     }
 
     fn install(&self, expected: &ExpectedExe) -> Result<MenuStatus, MenuError> {
@@ -306,14 +387,34 @@ impl Registry<'_> {
             ));
         }
         let shell_path = expected.shell_path()?;
-        let icon = quoted_exe(&shell_path, ",0");
+        let icon = quoted_exe(&shell_path, ICON_INDEX);
         let command = quoted_exe(&shell_path, WORKSPACE_ARGUMENTS);
         for verb in VERBS {
             let key = self.key(verb);
-            let write_error = |error| MenuError::new("无法写入右键入口", key.clone(), error);
-            set_string(&key, None, OsStr::new(LABEL)).map_err(write_error)?;
-            set_string(&key, Some("Icon"), &icon).map_err(write_error)?;
-            set_string(&format!(r"{key}\command"), None, &command).map_err(write_error)?;
+            let command_key = format!(r"{key}\command");
+            let write = |key: &str, name, value: &OsStr| {
+                set_string(key, name, value)
+                    .map_err(|error| MenuValue::new(key, name).error("无法写入右键入口", error))
+            };
+            write(&key, None, OsStr::new(LABEL))?;
+            write(&key, Some(ICON), &icon)?;
+            // Only remove visibility flags if the existing, ordinary command
+            // already points to this package before updating the command.
+            let previous = read_string(&command_key, None).map_err(|error| {
+                MenuValue::new(&command_key, None).error("无法读取右键入口", error)
+            })?;
+            if previous
+                .as_deref()
+                .and_then(|value| registered_exe(value, WORKSPACE_ARGUMENTS))
+                .is_some_and(|path| is_ordinary_shell_exe(&path) && expected.matches(&path))
+            {
+                for name in VISIBILITY_FLAGS {
+                    delete_value(&key, name).map_err(|error| {
+                        MenuValue::new(&key, Some(name)).error("无法修复右键入口", error)
+                    })?;
+                }
+            }
+            write(&command_key, None, &command)?;
         }
         self.status(expected)
     }
@@ -365,6 +466,7 @@ unsafe extern "system" {
         size: u32,
     ) -> i32;
     fn RegDeleteTreeW(root: Hkey, subkey: *const u16) -> i32;
+    fn RegDeleteKeyValueW(root: Hkey, subkey: *const u16, name: *const u16) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -391,6 +493,26 @@ impl Key {
         match code {
             0 => Ok(Some(Self(key))),
             code if missing(code) => Ok(None),
+            code => Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+
+    fn has_value(&self, name: &str) -> io::Result<bool> {
+        let name = wide_z(name);
+        // SAFETY: the key and terminated name are live; no output is requested.
+        let code = unsafe {
+            RegQueryValueExW(
+                self.0,
+                name.as_ptr(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        match code {
+            0 => Ok(true),
+            code if missing(code) => Ok(false),
             code => Err(io::Error::from_raw_os_error(code)),
         }
     }
@@ -441,7 +563,7 @@ impl Key {
                 code => return Err(io::Error::from_raw_os_error(code)),
             }
         }
-        Err(io::Error::other("右键入口正在变化，请重试"))
+        Err(io::Error::from_raw_os_error(ERROR_MORE_DATA))
     }
 }
 
@@ -468,7 +590,7 @@ fn set_string(path: &str, name: Option<&str>, value: &OsStr) -> io::Result<()> {
     if size > MAX_VALUE_BYTES as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "右键入口命令超过 Windows 长度上限",
+            "右键入口值超过 Windows 长度上限",
         ));
     }
     // SAFETY: path and optional name terminate in NUL, and size is data's byte length.
@@ -493,6 +615,18 @@ fn delete_tree(path: &str) -> io::Result<()> {
     let path = wide_z(path);
     // SAFETY: path is a NUL-terminated subkey below HKCU.
     let code = unsafe { RegDeleteTreeW(HKCU, path.as_ptr()) };
+    if code == 0 || missing(code) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+fn delete_value(path: &str, name: &str) -> io::Result<()> {
+    let path = wide_z(path);
+    let name = wide_z(name);
+    // SAFETY: path is a terminated subkey below HKCU and name is a terminated value name.
+    let code = unsafe { RegDeleteKeyValueW(HKCU, path.as_ptr(), name.as_ptr()) };
     if code == 0 || missing(code) {
         Ok(())
     } else {
@@ -548,6 +682,16 @@ mod tests {
         drive_path.to_owned()
     }
 
+    fn remove_value(key: &str, name: Option<&str>) {
+        let key = wide_z(key);
+        let name = wide_z(name.unwrap_or(""));
+        // SAFETY: the scratch key and value name are NUL-terminated.
+        assert_eq!(
+            unsafe { RegDeleteKeyValueW(HKCU, key.as_ptr(), name.as_ptr()) },
+            0
+        );
+    }
+
     #[test]
     fn repairs_both_explorer_verbs_and_removes_only_owned_entries() {
         let scratch = Scratch::new();
@@ -567,6 +711,10 @@ mod tests {
         );
         let installed = registry.install(&expected).unwrap();
         assert!(installed.healthy);
+        assert_eq!(
+            serde_json::to_value(&installed.folder).unwrap(),
+            serde_json::json!({"state": "healthy", "registeredExe": executable})
+        );
         for verb in VERBS {
             let key = registry.key(verb);
             assert_eq!(
@@ -594,6 +742,67 @@ mod tests {
             assert!(registry.install(&expected).unwrap().healthy);
         }
 
+        for (index, verb) in VERBS.into_iter().enumerate() {
+            let key = registry.key(verb);
+            let other = registry.key(VERBS[1 - index]);
+            let different_exe = scratch.directory.join("另一 安装位置").join(GUI_EXE);
+            let other_command = format!(r"{other}\command");
+            for (name, damaged) in [
+                (None, None),
+                (None, Some(OsString::from("不同菜单标题"))),
+                (Some(ICON), None),
+                (
+                    Some(ICON),
+                    Some(quoted_exe(&expected.shell_path().unwrap(), ",2")),
+                ),
+                (Some(ICON), Some(quoted_exe(&different_exe, ICON_INDEX))),
+                (Some(ICON), Some(quoted_exe(&expected.path, ICON_INDEX))),
+            ] {
+                if let Some(value) = damaged {
+                    set_string(&key, name, &value).unwrap();
+                } else {
+                    remove_value(&key, name);
+                }
+                let status = registry.status(&expected).unwrap();
+                assert_eq!(status.state, MenuState::Partial);
+                assert!(!status.healthy);
+                let entries = [status.folder, status.background];
+                let invalid = &entries[index];
+                assert_eq!(invalid.state, MenuEntryState::Invalid);
+                assert_eq!(invalid.invalid_values, vec![MenuValue::new(&key, name)]);
+                assert_eq!(
+                    serde_json::to_value(invalid).unwrap()["invalidValues"],
+                    serde_json::json!([{"key": format!(r"HKCU\{key}"), "name": name}])
+                );
+                assert_eq!(entries[1 - index].state, MenuEntryState::Healthy);
+                assert!(registry.install(&expected).unwrap().healthy);
+                assert_eq!(
+                    read_string(&key, None).unwrap().as_deref(),
+                    Some(OsStr::new(LABEL))
+                );
+                assert_eq!(
+                    read_string(&key, Some(ICON)).unwrap(),
+                    Some(expected_icon.clone())
+                );
+                assert_eq!(
+                    read_string(&other, None).unwrap().as_deref(),
+                    Some(OsStr::new(LABEL))
+                );
+                assert_eq!(
+                    read_string(&other, Some(ICON)).unwrap(),
+                    Some(expected_icon.clone())
+                );
+                assert_eq!(
+                    read_string(&other_command, None).unwrap(),
+                    Some(expected_command.clone())
+                );
+                assert_eq!(
+                    read_string(&sibling, None).unwrap().as_deref(),
+                    Some(OsStr::new("neighbor"))
+                );
+            }
+        }
+
         let changed = format!(r"{}\command", registry.key(VERBS[1]));
         set_string(
             &changed,
@@ -604,21 +813,45 @@ mod tests {
         let invalid = registry.status(&expected).unwrap();
         assert_eq!(invalid.state, MenuState::Partial);
         assert_eq!(invalid.background.state, MenuEntryState::Invalid);
+        assert_eq!(
+            invalid.background.invalid_values,
+            vec![MenuValue::new(&changed, None)]
+        );
 
         let old = scratch.directory.join("旧 安装位置").join(GUI_EXE);
+        let verb = registry.key(VERBS[1]);
+        assert!(registry.install(&expected).unwrap().healthy);
+        set_string(&verb, None, OsStr::new("同时损坏的菜单标题")).unwrap();
+        set_string(&verb, Some(ICON), OsStr::new("同时损坏的图标")).unwrap();
+        assert_eq!(
+            registry
+                .status(&expected)
+                .unwrap()
+                .background
+                .invalid_values,
+            vec![
+                MenuValue::new(&verb, None),
+                MenuValue::new(&verb, Some(ICON))
+            ]
+        );
         set_string(&changed, None, &quoted_exe(&old, WORKSPACE_ARGUMENTS)).unwrap();
         let outdated = registry.status(&expected).unwrap();
         assert_eq!(outdated.state, MenuState::PathMismatch);
         assert!(!outdated.healthy);
         assert_eq!(outdated.background.registered_exe, Some(display_path(&old)));
+        assert!(
+            serde_json::to_value(&outdated.background)
+                .unwrap()
+                .get("invalidValues")
+                .is_none()
+        );
         assert!(registry.install(&expected).unwrap().healthy);
 
         fs::remove_file(scratch.directory.join(GUI_EXE)).unwrap();
         let missing_exe = ExpectedExe::in_directory(&scratch.directory).unwrap();
-        assert_eq!(
-            registry.status(&missing_exe).unwrap().state,
-            MenuState::Partial
-        );
+        let missing = registry.status(&missing_exe).unwrap();
+        assert_eq!(missing.state, MenuState::Partial);
+        assert!(missing.folder.invalid_values.is_empty());
         assert!(registry.install(&missing_exe).is_err());
         for _ in 0..2 {
             assert_eq!(
@@ -635,6 +868,76 @@ mod tests {
         drop(scratch);
         assert!(Key::open(&key).unwrap().is_none());
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn detects_hidden_explorer_verbs_and_repairs_only_the_current_package() {
+        let scratch = Scratch::new();
+        let classes = format!(r"{}\Classes", scratch.key);
+        let registry = Registry { classes: &classes };
+        let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
+        let [folder, background] = VERBS.map(|verb| registry.key(verb));
+        let [hidden, extended] = VISIBILITY_FLAGS;
+        let sibling = format!(r"{classes}\Directory\shell\Other");
+        let empty = OsStr::new("");
+        assert!(registry.install(&expected).unwrap().healthy);
+        set_string(&folder, Some(hidden), empty).unwrap();
+        set_string(&background, Some(extended), empty).unwrap();
+        set_string(&folder, Some("OtherMetadata"), OsStr::new("owned neighbor")).unwrap();
+        set_string(&sibling, Some(hidden), empty).unwrap();
+
+        let status = registry.status(&expected).unwrap();
+        assert_eq!(status.state, MenuState::Partial);
+        assert!(!status.healthy);
+        for (key, name, entry) in [
+            (&folder, hidden, status.folder),
+            (&background, extended, status.background),
+        ] {
+            assert_eq!(entry.state, MenuEntryState::Invalid);
+            assert_eq!(entry.invalid_values, vec![MenuValue::new(key, Some(name))]);
+            assert_eq!(
+                read_string(key, Some(name)).unwrap().as_deref(),
+                Some(empty)
+            );
+        }
+
+        let other_package = scratch.directory.join("另一 安装位置").join(GUI_EXE);
+        set_string(
+            &format!(r"{background}\command"),
+            None,
+            &quoted_exe(&other_package, WORKSPACE_ARGUMENTS),
+        )
+        .unwrap();
+        assert_eq!(
+            registry.status(&expected).unwrap().state,
+            MenuState::PathMismatch
+        );
+
+        let repaired = registry.install(&expected).unwrap();
+        assert_eq!(repaired.state, MenuState::Partial);
+        assert_eq!(repaired.folder.state, MenuEntryState::Healthy);
+        assert_eq!(
+            repaired.background.invalid_values,
+            vec![MenuValue::new(&background, Some(extended))]
+        );
+        assert_eq!(read_string(&folder, Some(hidden)).unwrap(), None);
+        assert_eq!(
+            read_string(&background, Some(extended)).unwrap().as_deref(),
+            Some(empty)
+        );
+
+        assert!(registry.install(&expected).unwrap().healthy);
+        assert_eq!(read_string(&background, Some(extended)).unwrap(), None);
+        assert_eq!(
+            read_string(&sibling, Some(hidden)).unwrap().as_deref(),
+            Some(empty)
+        );
+        assert_eq!(
+            read_string(&folder, Some("OtherMetadata"))
+                .unwrap()
+                .as_deref(),
+            Some(OsStr::new("owned neighbor"))
+        );
     }
 
     #[test]
@@ -757,9 +1060,18 @@ mod tests {
         let registry = Registry { classes: &classes };
         let error = registry.install(&expected).unwrap_err();
         assert_eq!(error.operation, "无法写入右键入口");
-        assert!(error.target.starts_with(&scratch.key));
-        assert!(error.target.ends_with(VERBS[0]));
+        assert_eq!(
+            error.target,
+            format!(r"HKCU\{} · (默认)", registry.key(VERBS[0]))
+        );
         assert!(error.source.raw_os_error().is_some());
+        let icon = MenuValue::new(&format!(r"{}\{}", scratch.key, VERBS[1]), Some(ICON));
+        let error = icon.error("无法读取右键入口", io::Error::from_raw_os_error(5));
+        assert_eq!(
+            error.target,
+            format!(r"HKCU\{}\{} · Icon", scratch.key, VERBS[1])
+        );
+        assert_eq!(error.source.raw_os_error(), Some(5));
     }
 
     #[test]

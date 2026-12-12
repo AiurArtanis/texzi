@@ -23,8 +23,7 @@ fn marks(projection: &Projection) -> (u32, Vec<RichEditorLineNumber>) {
         let node = &block.node;
         match node.ty().name() {
             "orderedList" | "bulletList" | "taskList" => {
-                if let Some(raw) = source.get(block.source.clone())
-                    && let Some(items) = list_item_offsets(raw)
+                if let Some(items) = block.list_item_offsets(source, list_item_offsets)
                     && items.len() == node.child_count()
                 {
                     node.for_each(&mut |_, offset, index| {
@@ -65,7 +64,14 @@ fn has_text_row(node: &Node) -> bool {
     node.is_textblock() || node.content().iter().any(has_text_row)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LIST_MARK_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn list_item_offsets(source: &str) -> Option<Vec<usize>> {
+    #[cfg(test)]
+    LIST_MARK_PARSES.set(LIST_MARK_PARSES.get() + 1);
     let ast = markdown::to_mdast(source, &ParseOptions::gfm()).ok()?;
     let [mdast::Node::List(list)] = ast.children()?.as_slice() else {
         return None;
@@ -80,6 +86,188 @@ fn list_item_offsets(source: &str) -> Option<Vec<usize>> {
 mod tests {
     use super::*;
     use crate::rich_projection::manager;
+    use nsh_base::rich_editor::state::{EditorState, EditorStateConfig};
+    use std::fmt::Write;
+
+    fn mark_pairs(projection: &Projection) -> Vec<(u32, u32)> {
+        let (count, labels) = marks(projection);
+        assert_eq!(count as usize, labels.len());
+        labels
+            .into_iter()
+            .map(|mark| (mark.position, mark.line))
+            .collect()
+    }
+
+    #[test]
+    fn plain_roundtrip_reuses_list_marks() {
+        let m = manager();
+        let raw = "First paragraph\n\nDivider 0\n\n- Item 0\n- Tail 0";
+        let mut p = Projection::parse(m.schema(), raw.to_owned()).unwrap();
+        let mut calls = Vec::new();
+        use crate::rich_projection::FULL_PARSE_COUNT;
+        let mut full_calls = Vec::new();
+        let mut read = |p: &Projection| {
+            LIST_MARK_PARSES.set(0);
+            let pairs = mark_pairs(p);
+            calls.push(LIST_MARK_PARSES.replace(0));
+            pairs
+        };
+        let initial = read(&p);
+        assert_eq!(initial.len(), 4);
+        for (end, text) in [(8, "X"), (9, "")] {
+            let state =
+                EditorState::create(EditorStateConfig::new(m.schema().clone()).doc(p.doc.clone()))
+                    .unwrap();
+            let mut tr = state.tr();
+            let from = p.rich_position(8).unwrap();
+            if text.is_empty() {
+                tr.delete(from, p.rich_position(end).unwrap()).unwrap();
+            } else {
+                tr.insert_text(text, Some(from), Some(from));
+            }
+            let (next, applied) = state.apply_transaction(tr).unwrap();
+            FULL_PARSE_COUNT.set(0);
+            let (edits, verified) = p
+                .transaction_edits_with_projection(next.doc(), &applied)
+                .unwrap();
+            full_calls.push(FULL_PARSE_COUNT.replace(0));
+            assert_eq!(edits, vec![(8..end, text.to_owned())]);
+            p = verified.expect("closed plain text step");
+            let actual = read(&p);
+            let mut expected = raw.to_owned();
+            expected.insert_str(8, text);
+            assert_eq!(p.source, expected);
+            let full = Projection::parse(m.schema(), expected).unwrap();
+            assert_eq!(p.doc, full.doc);
+            assert_eq!(actual, mark_pairs(&full));
+            for (pos, _) in actual {
+                assert_eq!(
+                    p.source_position(pos as usize),
+                    full.source_position(pos as usize)
+                );
+            }
+        }
+        assert_eq!(read(&p), initial);
+        eprintln!("full parse: {full_calls:?}");
+        eprintln!("initial, insert, delete, reread = {calls:?}");
+        assert_eq!(calls, [1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn plain_typing_reuses_source_offsets_for_unchanged_lists() {
+        const ROWS: usize = 18;
+        const INSERTIONS: [&str; 4] = ["X", "汉", "🙂", "Y"];
+        let m = manager();
+        let run = |lists| {
+            let mut source = "First paragraph".to_owned();
+            for row in 0..ROWS {
+                write!(source, "\n\nDivider {row}\n\n").unwrap();
+                if lists {
+                    match row % 3 {
+                        0 => write!(source, "- Item {row}\n- Tail {row}").unwrap(),
+                        1 => write!(source, "1. Item {row}\n2. Tail {row}").unwrap(),
+                        _ => write!(source, "- [ ] Item {row}\n- [x] Tail {row}").unwrap(),
+                    }
+                } else {
+                    write!(source, "Item {row}\n\nTail {row}").unwrap();
+                }
+            }
+            let mut p = Projection::parse(m.schema(), source.clone()).unwrap();
+            LIST_MARK_PARSES.set(0);
+            let mut previous = mark_pairs(&p);
+            assert_eq!(previous.len(), 1 + ROWS * 3);
+            let initial = LIST_MARK_PARSES.replace(0);
+            let mut reparses = Vec::new();
+            let mut at = "First ".len();
+            for inserted in INSERTIONS {
+                let state = EditorState::create(
+                    EditorStateConfig::new(m.schema().clone()).doc(p.doc.clone()),
+                )
+                .unwrap();
+                let pos = p.rich_position(at).unwrap();
+                let mut tr = state.tr();
+                tr.insert_text(inserted, Some(pos), Some(pos));
+                let (next, applied) = state.apply_transaction(tr).unwrap();
+                let (edits, verified) = p
+                    .transaction_edits_with_projection(next.doc(), &applied)
+                    .unwrap();
+                assert_eq!(edits, vec![(at..at, inserted.to_owned())]);
+                p = verified.expect("literal input projects only the first paragraph");
+                source.insert_str(at, inserted);
+                at += inserted.len();
+
+                LIST_MARK_PARSES.set(0);
+                let current = mark_pairs(&p);
+                reparses.push(LIST_MARK_PARSES.replace(0));
+                let full = Projection::parse(m.schema(), source.clone()).unwrap();
+                assert_eq!(p.source, source);
+                assert_eq!(p.doc, full.doc);
+                assert_eq!(current, mark_pairs(&full));
+                let shift = inserted.encode_utf16().count() as u32;
+                assert_eq!(current[0], previous[0]);
+                for ((pos, line), (old_pos, old_line)) in current[1..].iter().zip(&previous[1..]) {
+                    assert_eq!((*pos, *line), (*old_pos + shift, *old_line));
+                    assert_eq!(
+                        p.source_position(*pos as usize),
+                        full.source_position(*pos as usize)
+                    );
+                }
+                previous = current;
+            }
+            (initial, reparses)
+        };
+        let paragraphs = run(false);
+        let lists = run(true);
+        eprintln!("list mark parser calls: paragraphs={paragraphs:?}, lists={lists:?}");
+        assert_eq!(paragraphs, (0, vec![0; INSERTIONS.len()]));
+        assert_eq!(lists, (ROWS, vec![0; INSERTIONS.len()]));
+    }
+
+    #[test]
+    fn editing_a_list_rebuilds_its_cached_source_offsets() {
+        let m = manager();
+        let raw = "Lead\n\n- one\n- two";
+        let original = Projection::parse(m.schema(), raw.to_owned()).unwrap();
+        assert_eq!(
+            original.blocks[1].list_item_offsets(raw, list_item_offsets),
+            Some([0, "- one\n".len()].as_slice())
+        );
+
+        let at = raw.find("one").unwrap() + "one".len();
+        let position = original.rich_position(at).unwrap();
+        let state = EditorState::create(
+            EditorStateConfig::new(m.schema().clone()).doc(original.doc.clone()),
+        )
+        .unwrap();
+        let mut tr = state.tr();
+        tr.insert_text("汉", Some(position), Some(position));
+        let (next, applied) = state.apply_transaction(tr).unwrap();
+        let (edits, verified) = original
+            .transaction_edits_with_projection(next.doc(), &applied)
+            .unwrap();
+        let mut source = raw.to_owned();
+        for (range, text) in edits.iter().rev() {
+            source.replace_range(range.clone(), text);
+        }
+        assert_eq!(source, "Lead\n\n- one汉\n- two");
+        let updated =
+            verified.unwrap_or_else(|| Projection::parse_live(next.doc(), source).unwrap());
+
+        LIST_MARK_PARSES.set(0);
+        assert_eq!(
+            updated.blocks[1].list_item_offsets(&updated.source, list_item_offsets),
+            Some([0, "- one汉\n".len()].as_slice())
+        );
+        assert_eq!(LIST_MARK_PARSES.replace(0), 1);
+        assert_eq!(
+            mark_pairs(&updated)
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert_eq!(LIST_MARK_PARSES.replace(0), 0);
+    }
 
     #[test]
     fn all_heading_levels_mark_an_empty_editable_row_and_keep_hidden_source_lines() {

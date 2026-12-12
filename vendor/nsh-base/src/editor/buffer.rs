@@ -636,10 +636,11 @@ impl Buffer {
             });
         }
         // Cache the owner's persistent root; it is never an independent source.
+        let selection = update.snapshot.internal_selections();
         self.rope = update.snapshot.rope;
         self.version = update.snapshot.revision;
         self.external_epoch = update.snapshot.view_epoch;
-        self.external_selection = Some(update.snapshot.selections.internal());
+        self.external_selection = Some(selection);
         self.last_span = span;
         self.undo.clear();
         self.redo.clear();

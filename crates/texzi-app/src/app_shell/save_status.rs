@@ -557,9 +557,9 @@ mod tests {
             r"最近已保存：C:\other-folder\previous-receipt.txt · 仍有较新的未保存修改";
         assert!(names.contains_key(&primary));
         let cursor = if multi_selection {
-            "3 个光标，共选中 15 个字符"
+            "3 个光标，共选中 15 个字符，快捷键 Ctrl+G"
         } else {
-            "转到行/列（当前：行 1，列 1）"
+            "转到行与列，当前第 1 行第 1 列，快捷键 Ctrl+G"
         };
         let language = "选择语言模式（当前：纯文本）";
         for label in ["未保存", cursor, "转换换行符（当前：CRLF）", language] {

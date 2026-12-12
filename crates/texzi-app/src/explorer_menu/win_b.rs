@@ -32,6 +32,7 @@ pub enum Status {
     Off,
     Existing,
     Managed,
+    Interrupted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -102,34 +103,59 @@ fn has_b(units: &[u16]) -> bool {
 }
 
 impl Ownership {
-    fn restore(&self, current: Option<&Value>) -> io::Result<bool> {
+    fn status(&self, current: Option<&Value>) -> io::Result<Option<Status>> {
         if self.applied != Value::append_b(self.before.as_ref())? {
             return Err(io::Error::other("Texzi 的 Win+B 恢复记录无效"));
         }
         if current == Some(&self.applied) {
-            return if self.confirmed {
-                Ok(true)
+            return Ok(Some(if self.confirmed {
+                Status::Managed
             } else {
-                Err(io::Error::other(
-                    "上次写入未能确认归属，现有 Windows 设置已保留",
-                ))
-            };
+                Status::Interrupted
+            }));
         }
         if current == self.before.as_ref() {
-            return Ok(false);
+            return Ok(None);
         }
         Err(io::Error::other(
             "Windows 快捷键设置已由其它程序更改，现有值已保留",
         ))
+    }
+
+    fn enable(
+        mut self,
+        mut save: impl FnMut(&Self) -> io::Result<()>,
+        apply: impl FnOnce(Option<&Value>, Option<&Value>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Keep the recovery information before changing the shared Windows value.
+        save(&self)?;
+        apply(self.before.as_ref(), Some(&self.applied))?;
+        self.confirmed = true;
+        save(&self)
+    }
+
+    fn restore(
+        &self,
+        current: Option<&Value>,
+        expected: Status,
+        apply: impl FnOnce(Option<&Value>, Option<&Value>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(status) = self.status(current)? else {
+            return Ok(());
+        };
+        if status != expected {
+            return Err(io::Error::other("Windows 快捷键恢复状态已变更，请重新读取"));
+        }
+        apply(Some(&self.applied), self.before.as_ref())
     }
 }
 
 pub fn status() -> io::Result<Status> {
     let current = read(EXPLORER, DISABLED)?;
     if let Some(own) = ownership()?
-        && own.restore(current.as_ref())?
+        && let Some(status) = own.status(current.as_ref())?
     {
-        return Ok(Status::Managed);
+        return Ok(status);
     }
     match current {
         Some(current) if has_b(&expand(&current)?) => Ok(Status::Existing),
@@ -141,35 +167,37 @@ pub fn enable() -> io::Result<Status> {
     let _lock = ChangeLock::new()?;
     let before = read(EXPLORER, DISABLED)?;
     if let Some(own) = ownership()?
-        && own.restore(before.as_ref())?
+        && let Some(status) = own.status(before.as_ref())?
     {
-        return Ok(Status::Managed);
+        return Ok(status);
     }
     let Some(applied) = plan_enable(before.as_ref(), expand)? else {
         return Ok(Status::Existing);
     };
-    let mut own = Ownership {
+    let own = Ownership {
         before,
         applied,
         confirmed: false,
     };
-    // Keep the recovery information before changing the shared Windows value.
-    save_ownership(&own)?;
-    apply(own.before.as_ref(), Some(&own.applied))?;
-    own.confirmed = true;
-    save_ownership(&own)?;
+    own.enable(save_ownership, apply)?;
     Ok(Status::Managed)
 }
 
 pub fn restore() -> io::Result<Status> {
+    restore_owned(Status::Managed)
+}
+
+pub fn restore_interrupted() -> io::Result<Status> {
+    restore_owned(Status::Interrupted)
+}
+
+fn restore_owned(expected: Status) -> io::Result<Status> {
     let _lock = ChangeLock::new()?;
     let Some(own) = ownership()? else {
         return status();
     };
     let current = read(EXPLORER, DISABLED)?;
-    if own.restore(current.as_ref())? {
-        apply(Some(&own.applied), own.before.as_ref())?;
-    }
+    own.restore(current.as_ref(), expected, apply)?;
     remove(OWNERSHIP, BACKUP)?;
     status()
 }
@@ -381,12 +409,17 @@ unsafe extern "system" {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn value(kind: u32, text: &str) -> Value {
         Value {
             kind,
             units: text.encode_utf16().collect(),
         }
+    }
+
+    fn refuse_write(_: Option<&Value>, _: Option<&Value>) -> io::Result<()> {
+        panic!("unexpected Windows value write")
     }
 
     #[test]
@@ -453,17 +486,126 @@ mod tests {
             Some(value(REG_SZ, "CV")),
         ] {
             let applied = Value::append_b(before.as_ref()).unwrap();
-            let mut own = Ownership {
+            let own = Ownership {
                 before,
                 applied,
-                confirmed: false,
+                confirmed: true,
             };
-            assert!(own.restore(Some(&own.applied)).is_err());
-            assert!(!own.restore(own.before.as_ref()).unwrap());
-            own.confirmed = true;
-            assert!(own.restore(Some(&own.applied)).unwrap());
-            assert!(!own.restore(own.before.as_ref()).unwrap());
-            assert!(own.restore(Some(&value(REG_SZ, "BX"))).is_err());
+            assert_eq!(
+                own.status(Some(&own.applied)).unwrap(),
+                Some(Status::Managed)
+            );
+            own.restore(Some(&own.applied), Status::Managed, |expected, restored| {
+                assert_eq!(expected, Some(&own.applied));
+                assert_eq!(restored, own.before.as_ref());
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                own.restore(own.before.as_ref(), Status::Managed, refuse_write)
+                    .is_ok()
+            );
+            assert!(
+                own.restore(Some(&own.applied), Status::Interrupted, refuse_write)
+                    .is_err()
+            );
+            assert!(
+                own.restore(Some(&value(REG_SZ, "BX")), Status::Managed, refuse_write)
+                    .is_err()
+            );
         }
+    }
+
+    #[test]
+    fn failed_confirmation_leaves_an_explicit_interrupted_restore() {
+        for before in [None, Some(value(REG_SZ, "CV"))] {
+            let applied = Value::append_b(before.as_ref()).unwrap();
+            let mut current = before.clone();
+            let mut journal = None;
+            let step = Cell::new(0);
+            let result = Ownership {
+                before: before.clone(),
+                applied: applied.clone(),
+                confirmed: false,
+            }
+            .enable(
+                |own| {
+                    if own.confirmed {
+                        assert_eq!(step.replace(3), 2);
+                        return Err(io::Error::other("simulated failure saving confirmation"));
+                    }
+                    assert_eq!(step.replace(1), 0);
+                    journal = Some(serde_json::to_string(own).unwrap());
+                    Ok(())
+                },
+                |expected, desired| {
+                    assert_eq!(step.replace(2), 1);
+                    assert_eq!(current.as_ref(), expected);
+                    current = desired.cloned();
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(step.get(), 3);
+            assert_eq!(current.as_ref(), Some(&applied));
+
+            let reopened: Ownership = serde_json::from_str(&journal.unwrap()).unwrap();
+            assert_eq!(
+                reopened.status(current.as_ref()).unwrap(),
+                Some(Status::Interrupted)
+            );
+            assert!(
+                reopened
+                    .restore(current.as_ref(), Status::Managed, refuse_write)
+                    .is_err()
+            );
+            let observed = current.clone();
+            reopened
+                .restore(
+                    observed.as_ref(),
+                    Status::Interrupted,
+                    |expected, desired| {
+                        assert_eq!(current.as_ref(), expected);
+                        current = desired.cloned();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(current, before);
+            assert_eq!(reopened.status(current.as_ref()).unwrap(), None);
+            assert!(
+                reopened
+                    .restore(current.as_ref(), Status::Interrupted, refuse_write)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn interrupted_restore_preserves_different_values_and_rejects_invalid_records() {
+        let mut pending = Ownership {
+            before: Some(value(REG_SZ, "CV")),
+            applied: value(REG_SZ, "CVB"),
+            confirmed: false,
+        };
+        for current in [
+            None,
+            Some(value(REG_SZ, "CVb")),
+            Some(value(REG_EXPAND_SZ, "CVB")),
+        ] {
+            assert!(pending.status(current.as_ref()).is_err());
+            assert!(
+                pending
+                    .restore(current.as_ref(), Status::Interrupted, refuse_write)
+                    .is_err()
+            );
+        }
+        pending.applied = value(REG_SZ, "XB");
+        assert!(pending.status(Some(&pending.applied)).is_err());
+        assert!(
+            pending
+                .restore(Some(&pending.applied), Status::Interrupted, refuse_write)
+                .is_err()
+        );
     }
 }

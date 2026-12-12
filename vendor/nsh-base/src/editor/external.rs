@@ -14,6 +14,14 @@ pub struct ExternalSnapshot {
     pub view_epoch: u64,
     pub rope: Rope,
     pub selections: ExternalSelections,
+    pub rectangular: bool,
+}
+impl ExternalSnapshot {
+    pub(crate) fn internal_selections(&self) -> super::types::Selections {
+        self.selections
+            .internal()
+            .with_rectangular(self.rectangular)
+    }
 }
 pub struct ExternalUpdate {
     pub snapshot: ExternalSnapshot,
@@ -59,6 +67,31 @@ pub trait ExternalDocument {
         epoch: u64,
         selections: ExternalSelections,
     ) -> Result<ExternalSnapshot, String>;
+    /// A selection made by pressing or dragging in the editor view.
+    fn select_from_pointer(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+    ) -> Result<ExternalSnapshot, String> {
+        self.select(revision, epoch, selections)
+    }
+    /// A rectangle has empty rows whose carets do not act like multiple carets.
+    fn select_rectangle(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+        pointer: bool,
+    ) -> Result<ExternalSnapshot, String> {
+        let mut snapshot = if pointer {
+            self.select_from_pointer(revision, epoch, selections)?
+        } else {
+            self.select(revision, epoch, selections)?
+        };
+        snapshot.rectangular = true;
+        Ok(snapshot)
+    }
     fn can_history(&self) -> (bool, bool);
     fn fence(&self);
     fn track(&self);

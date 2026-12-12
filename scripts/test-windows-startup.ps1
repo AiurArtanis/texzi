@@ -108,9 +108,13 @@ function Edit-AndWaitForSave([string]$Path) {
     } | Out-Null
 }
 
-function Assert-NoDisposedSignalPanic([string]$OutputText, [string]$ErrorText) {
-    $panic = 'a signal read or written after its owner was disposed'
-    if ($OutputText.Contains($panic) -or $ErrorText.Contains($panic)) {
+function Assert-NoWorkbenchPanic([string]$OutputText, [string]$ErrorText) {
+    $diagnostics = @($OutputText, $ErrorText) -join "`n"
+    $panicLine = '^(?:thread .+ panicked at |\[ERROR js\] a binding failed:)'
+    if ($diagnostics -match "(?m)$panicLine") {
+        throw "The workbench reported a panic or a failed binding during startup or shutdown: $($Matches[0])"
+    }
+    if ($diagnostics.Contains('a signal read or written after its owner was disposed')) {
         throw 'The workbench used a disposed editor signal during the startup or shutdown probe.'
     }
 }
@@ -120,6 +124,7 @@ $start.UseShellExecute = $false
 $start.WorkingDirectory = $folder
 $start.Environment['LOCALAPPDATA'] = $local
 $start.Environment['APPDATA'] = $roaming
+$start.Environment['RUST_BACKTRACE'] = '1'
 $start.RedirectStandardOutput = $true
 $start.RedirectStandardError = $true
 $proc = [Diagnostics.Process]::Start($start)
@@ -129,19 +134,21 @@ $phase = 'visible workbench'
 try {
     $mine = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty, $proc.Id)
     $editCondition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Edit)
+    $commandPanelButton = [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, '命令面板（Spotlight）'),
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button))
     $workbench = Wait-For 'a visible workbench' {
         $roots = [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $mine)
-        $searchName = [Windows.Automation.PropertyCondition]::new(
-            [Windows.Automation.AutomationElement]::NameProperty, '搜索文件、命令或设置'
-        )
         $visible = @($roots | Where-Object {
             [TexziStartup]::Visible($_.Current.NativeWindowHandle) -and
-            $_.FindFirst([Windows.Automation.TreeScope]::Descendants, $searchName)
+            $_.FindFirst([Windows.Automation.TreeScope]::Descendants, $commandPanelButton)
         })
         if ($visible.Count -eq 1) { $visible[0] }
     }
     $handle = [IntPtr]$workbench.Current.NativeWindowHandle
-    Wait-For 'the workbench search' { Find-Named '搜索文件、命令或设置' } | Out-Null
+    Wait-For 'the workbench command panel button' {
+        $workbench.FindFirst([Windows.Automation.TreeScope]::Descendants, $commandPanelButton)
+    } | Out-Null
     $phase = 'Markdown source and autosave'
     Invoke-Named '切换到纯文本'
     Wait-For 'Markdown source' { (Find-Named '切换到富文本') -and (Has-Text 'TEXZI-STARTUP-HEADING') } | Out-Null
@@ -171,7 +178,7 @@ try {
     if (![TexziStartup]::Close($handle)) { throw 'Failed to request close on the workbench.' }
     if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) { throw 'The workbench did not exit cleanly.' }
     if (!$stdout.Wait(5000) -or !$stderr.Wait(5000)) { throw 'Workbench diagnostics did not finish after exit.' }
-    Assert-NoDisposedSignalPanic $stdout.Result $stderr.Result
+    Assert-NoWorkbenchPanic $stdout.Result $stderr.Result
     Write-Host "Verified Windows workbench PID $($proc.Id), Markdown modes, on-disk edits to both fixtures and clean exit."
 } catch {
     Write-Host "Startup check failed during $phase."

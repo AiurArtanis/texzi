@@ -202,6 +202,37 @@ fn check_context(
     Ok(())
 }
 
+// Borrow only for the selected-text Bold check. Execution still rebuilds
+// its context, and a stale or noncanonical view takes the original path.
+fn selected_bold_availability(
+    gate: &ModeGate,
+    source: &NativeView,
+    state: &EditorState,
+) -> Option<Result<(), String>> {
+    if !gate.owns_source_view(source)
+        || state.selection().as_text().is_none()
+        || state.selection().empty()
+    {
+        return None;
+    }
+    let snapshot = source.snapshot().ok()?;
+    gate.with_visible_projection(snapshot.revision, |projection| {
+        if !projection.literal_footnotes.is_empty()
+            || !projection.generated_spaces.is_empty()
+            || snapshot.rope != projection.source.as_str()
+            || state.doc() != &projection.doc
+        {
+            return None;
+        }
+        Some(check_context(
+            gate,
+            state,
+            projection,
+            "texzi.markdown.bold",
+        ))
+    })?
+}
+
 /// Read-only context availability: no command is dispatched or run as a probe.
 pub(crate) fn availability(
     gate: &ModeGate,
@@ -214,6 +245,12 @@ pub(crate) fn availability(
     }
     if let Some(down) = move_direction(id) {
         return check_move(gate, source, down, writable);
+    }
+    if id == "texzi.markdown.bold"
+        && let Some(result) =
+            selected_bold_availability(gate, source, &current_state(gate, writable)?)
+    {
+        return result;
     }
     let (state, projection) = current(gate, source, id, writable)?;
     check_context(gate, &state, &projection, id)
@@ -551,6 +588,61 @@ mod tests {
         gate.session().dispatch(tr).unwrap();
         assert!(gate.status.get().is_empty(), "{}", gate.status.get());
     }
+    #[test]
+    fn selected_bold_checks_only_a_current_owned_projection_and_preserves_diagnostics() {
+        runtime(|| {
+            let id = "texzi.markdown.bold";
+            let (source, gate) = setup("apple");
+            select(&source, &gate, "apple", true);
+            let state = gate.session().state();
+            let original = audit(&source);
+            let full = |view: &NativeView, writable| {
+                current(&gate, view, id, writable)
+                    .and_then(|(state, p)| check_context(&gate, &state, &p, id))
+            };
+            assert_eq!(
+                selected_bold_availability(&gate, &source, &state),
+                Some(Ok(()))
+            );
+            for writable in [true, false] {
+                assert_eq!(
+                    availability(&gate, &source, id, writable),
+                    full(&source, writable)
+                );
+            }
+            assert!(availability(&gate, &source, id, false).is_err());
+            for text in ["apple", "other"] {
+                let (other, other_gate) = setup(text);
+                select(&other, &other_gate, text, true);
+                assert!(selected_bold_availability(&gate, &other, &state).is_none());
+                assert_eq!(availability(&gate, &other, id, true), full(&other, true));
+            }
+            assert_eq!(audit(&source), original);
+            select(&source, &gate, "apple", false);
+            assert!(selected_bold_availability(&gate, &source, &gate.session().state()).is_none());
+            select(&source, &gate, "apple", true);
+            let sibling = source.sibling_source().unwrap();
+            let old = sibling.snapshot().unwrap();
+            sibling
+                .edit(
+                    old.revision,
+                    old.view_epoch,
+                    vec![(0..5, "other".into())],
+                    old.selections,
+                    nsh_base::editor::ExternalEditKind::Other,
+                )
+                .unwrap();
+            // Store has advanced, but the Rich owner has not been notified yet.
+            assert!(selected_bold_availability(&gate, &source, &gate.session().state()).is_none());
+            assert_eq!(availability(&gate, &source, id, true), full(&source, true));
+            assert_eq!(
+                availability(&gate, &source, id, true).unwrap_err(),
+                "正文版本已变化，请重新执行命令"
+            );
+            sibling.notify();
+        });
+    }
+
     #[test]
     fn dispatcher_formats_share_owner_history_and_preserve_unknown_neighbor_and_eols() {
         runtime(|| {

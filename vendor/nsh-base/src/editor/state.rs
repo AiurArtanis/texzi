@@ -1203,6 +1203,10 @@ impl State {
         let space = self.display.space_width();
         for row in first_row.max(rows.start)..=last_row.min(rows.end.saturating_sub(1)) {
             let info = self.display.row(row);
+            // At a wrap, the caret belongs to this row but the range ends before it.
+            if range.end <= info.range.start {
+                break;
+            }
             let start = range.start.max(info.range.start);
             let end = range.end.min(info.range.end);
             let x0 = if start <= info.range.start {
@@ -1689,6 +1693,43 @@ mod tests {
         );
         assert_eq!(rects[1].origin.x, px(0.0));
         assert_eq!(rects[1].size.width, px(48.0));
+    }
+
+    #[test]
+    fn wrapped_rectangles_stop_before_unselected_continuation_indent() {
+        let mut st = state("    aaaa bbbb cccc dddd\n\nlast");
+        st.display.set_wrap_width(Some(px(80.0)));
+        st.relayout();
+        let first_end = st.display.row(0).range.end;
+        let first_width = st.display.x_in(&st.buffer, 0, first_end);
+        let continuation = st.display.row(1);
+        assert_eq!(continuation.range.start, first_end);
+        assert_eq!(continuation.indent, px(32.0));
+
+        st.selections = st.block_selection(
+            Pt::new(px(0.0), px(1.0)),
+            Pt::new(first_width + px(2.0), px(1.0)),
+        );
+        assert_eq!(st.selections.primary().range(), 0..first_end);
+        let rects = st.selection_rects(0..st.display.row_count());
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].origin, Pt::new(px(0.0), px(0.0)));
+        assert_eq!(rects[0].size.width, first_width);
+
+        let space = st.display.space_width();
+        st.selections = Selections::single(Selection::new(0, first_end + 2));
+        let rects = st.selection_rects(0..st.display.row_count());
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].size.width, first_width + space);
+        assert_eq!(rects[1].origin, Pt::new(px(0.0), st.line_height()));
+        assert_eq!(rects[1].size.width, px(48.0));
+
+        let empty_row = st.display.line_row(1);
+        let line_break = st.buffer.line_start(1)..st.buffer.line_start(2);
+        let rects = st.range_rects(line_break, 0..st.display.row_count(), true);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(rects[0].origin.y, st.line_height() * empty_row as f32);
+        assert_eq!(rects[0].size.width, space);
     }
 
     fn pairs(folds: &[FoldRange]) -> Vec<(usize, usize)> {

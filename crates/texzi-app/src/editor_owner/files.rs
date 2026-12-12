@@ -1,9 +1,14 @@
 use super::*;
+use crate::tab_transfer::Token;
 use doc::files::{
     BytePreview, Encoding, FileError, Format, LoadedBytes, is_binary_sample, is_binary_text, save,
 };
+use save::SaveFileIdentity;
 use sha2::{Digest, Sha256};
+mod shared_draft;
+mod shared_save;
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,6 +20,7 @@ pub(super) struct FileState {
     format: Format,
     disk: Option<DiskContents>,
     recovered: bool,
+    shared_draft: Option<Token>,
     pub(super) keep_dirty_revision: Option<doc::Revision>,
     #[cfg(test)]
     before_publish: Option<BeforePublish>,
@@ -23,6 +29,52 @@ pub(super) struct FileState {
 struct DiskContents {
     bytes: Arc<[u8]>,
     token: Option<doc::StateToken>,
+    identity: Option<SaveFileIdentity>,
+    canonical: Option<PathBuf>,
+}
+
+impl DiskContents {
+    fn bind(&mut self, canonical: &Path, identity: SaveFileIdentity) -> io::Result<()> {
+        if !canonical.is_absolute()
+            || self.identity.is_some_and(|previous| previous != identity)
+            || self
+                .canonical
+                .as_ref()
+                .is_some_and(|previous| previous.as_os_str() != canonical.as_os_str())
+        {
+            return Err(io::Error::other("保存基准与文件身份不一致。已保留草稿。"));
+        }
+        self.identity = Some(identity);
+        self.canonical = Some(canonical.to_owned());
+        Ok(())
+    }
+
+    fn shared_identity(&self, canonical: &Path) -> io::Result<SaveFileIdentity> {
+        if self
+            .canonical
+            .as_ref()
+            .is_some_and(|previous| previous.as_os_str() != canonical.as_os_str())
+        {
+            return Err(io::Error::other(
+                "共享保存目标与已打开文件不一致。已保留草稿。请另存为。",
+            ));
+        }
+        self.identity.ok_or_else(|| {
+            io::Error::other("无法核对共享文件的保存基准。已保留草稿。请另存为或重新打开。")
+        })
+    }
+}
+
+fn missing_disk() -> io::Error {
+    io::Error::other("缺少已打开文件的保存基准。")
+}
+
+struct WrittenSnapshot {
+    format: Format,
+    bytes: Arc<[u8]>,
+    identity: Option<SaveFileIdentity>,
+    canonical: Option<PathBuf>,
+    _save_lock: Option<shared_save::SaveLock>,
 }
 
 #[cfg(test)]
@@ -39,10 +91,32 @@ impl Default for FileState {
             format: UTF8,
             disk: None,
             recovered: false,
+            shared_draft: None,
             keep_dirty_revision: None,
             #[cfg(test)]
             before_publish: None,
         }
+    }
+}
+
+fn draft_profile() -> io::Result<PathBuf> {
+    shared_save::profile().ok_or_else(|| io::Error::other("无法定位共享草稿配置。"))
+}
+
+impl FileState {
+    fn bind_shared_draft(&mut self, id: Token) -> io::Result<()> {
+        if self.disk.is_some()
+            || self
+                .shared_draft
+                .as_ref()
+                .is_some_and(|previous| previous != &id)
+            || Token::parse(id.as_str()).is_none()
+        {
+            return Err(io::Error::other("共享草稿身份与文档不一致。"));
+        }
+        shared_draft::validate(&draft_profile()?, &id)?;
+        self.shared_draft = Some(id);
+        Ok(())
     }
 }
 
@@ -56,12 +130,54 @@ enum SaveTarget {
     Create,
     Replace,
     OriginalAlias(Arc<save::OriginalSaveAlias>),
-    ConfirmedOverwrite(Arc<save::ExistingSaveTarget>),
+    ConfirmedOverwrite {
+        destination: Arc<save::ExistingSaveTarget>,
+        original: Option<PathBuf>,
+    },
 }
 
 impl NativeView {
     pub(crate) fn has_disk_baseline(&self) -> bool {
         self.owner.files.borrow().disk.is_some()
+    }
+
+    pub(crate) fn shared_draft_id(&self) -> Option<Token> {
+        self.owner.files.borrow().shared_draft.clone()
+    }
+
+    pub(crate) async fn establish_shared_draft(&self) -> io::Result<Token> {
+        let profile = draft_profile()?;
+        let previous = self.shared_draft_id();
+        if self.has_disk_baseline() {
+            return Err(io::Error::other("已命名文档不能登记为共享草稿。"));
+        }
+        let known = previous.clone();
+        let id = blocking(move || {
+            if let Some(id) = known {
+                shared_draft::validate(&profile, &id)?;
+                Ok::<Token, io::Error>(id)
+            } else {
+                let id = Token::random()?;
+                shared_draft::register(&profile, &id)?;
+                Ok(id)
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let mut files = self.owner.files.borrow_mut();
+        if files.disk.is_some() || files.shared_draft != previous {
+            return Err(io::Error::other("登记期间草稿身份已改变。"));
+        }
+        files.shared_draft = Some(id.clone());
+        Ok(id)
+    }
+
+    pub(crate) fn bind_shared_draft(&self, id: Token) -> Result<(), String> {
+        self.owner
+            .files
+            .borrow_mut()
+            .bind_shared_draft(id)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn recovery_format(&self) -> (Format, Option<Arc<[u8]>>) {
@@ -72,6 +188,64 @@ impl NativeView {
         )
     }
 
+    pub(crate) fn save_baseline_identity(&self) -> Option<SaveFileIdentity> {
+        self.owner.files.borrow().disk.as_ref()?.identity
+    }
+
+    pub(crate) fn bind_save_baseline(
+        &self,
+        canonical: &Path,
+        identity: SaveFileIdentity,
+    ) -> io::Result<()> {
+        self.owner
+            .files
+            .borrow_mut()
+            .disk
+            .as_mut()
+            .ok_or_else(missing_disk)?
+            .bind(canonical, identity)
+    }
+
+    pub(crate) fn shared_save_active(canonical: &Path) -> io::Result<bool> {
+        shared_save::active(shared_save::profile().as_deref(), canonical)
+    }
+
+    pub(crate) fn shared_save_baseline(
+        &self,
+        canonical: &Path,
+    ) -> io::Result<Option<SaveFileIdentity>> {
+        if !Self::shared_save_active(canonical)? {
+            return Ok(None);
+        }
+        let files = self.owner.files.borrow();
+        files
+            .disk
+            .as_ref()
+            .ok_or_else(missing_disk)?
+            .shared_identity(canonical)
+            .map(Some)
+    }
+
+    pub(crate) async fn activate_shared_save(&self, canonical: &Path) -> io::Result<()> {
+        let (identity, original) = {
+            let files = self.owner.files.borrow();
+            let baseline = files.disk.as_ref().ok_or_else(missing_disk)?;
+            (baseline.shared_identity(canonical)?, baseline.bytes.clone())
+        };
+        let path = canonical.to_owned();
+        let bytes = original.clone();
+        let profile = shared_save::profile();
+        blocking(move || shared_save::activate(profile.as_deref(), &path, identity, &bytes))
+            .await
+            .map_err(io::Error::other)??;
+        let mut files = self.owner.files.borrow_mut();
+        let baseline = files.disk.as_mut().ok_or_else(missing_disk)?;
+        if !Arc::ptr_eq(&baseline.bytes, &original) {
+            return Err(io::Error::other("启用共享保存期间文件的保存基准已改变。"));
+        }
+        baseline.bind(canonical, identity)
+    }
+
     pub(crate) fn recover_file(
         raw: Arc<str>,
         format: Format,
@@ -79,6 +253,7 @@ impl NativeView {
         original: Option<Arc<[u8]>>,
         legacy_wire_sha256: Option<[u8; 32]>,
     ) -> Result<Rc<Self>, String> {
+        let raw = RecoveryText::new(raw)?;
         PreparedFile::from_recovery(
             raw,
             format,
@@ -89,6 +264,41 @@ impl NativeView {
         )
         .map_err(|error| error.to_string())?
         .attach()
+    }
+
+    pub(crate) fn receive_clean_file(
+        text: &str,
+        format: Format,
+        eol: doc::Eol,
+        original: Option<Arc<[u8]>>,
+    ) -> Result<Rc<Self>, String> {
+        let Some(bytes) = original else {
+            return if text.is_empty() {
+                Ok(Self::new_file(format, eol))
+            } else {
+                Err("交接的未命名文档缺少未保存状态".into())
+            };
+        };
+        let loaded = LoadedBytes::decode_exact(bytes.clone(), format)
+            .map_err(|error| format!("无法读取交接文档：{error:?}"))?;
+        if loaded.text() != text {
+            return Err("交接内容与原文件不一致".into());
+        }
+        let mut store = doc::Store::new(doc::HistoryBudget::default());
+        let snapshot = store
+            .open_loaded_with_default_eol(loaded, MAX_EDIT_LINES, Some(eol), || false)
+            .map_err(err)?;
+        let files = FileState {
+            format,
+            disk: Some(DiskContents {
+                bytes,
+                token: Some(snapshot.token),
+                identity: None,
+                canonical: None,
+            }),
+            ..FileState::default()
+        };
+        Self::from_store(store, snapshot, files)
     }
 
     pub(crate) fn disk_len(&self) -> u64 {
@@ -117,6 +327,18 @@ impl NativeView {
     }
 
     #[cfg(test)]
+    pub(crate) fn with_shared_save_profile<T>(root: &Path, run: impl FnOnce() -> T) -> T {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                shared_save::TEST_PROFILE.set(self.0.take());
+            }
+        }
+        let _restore = Restore(shared_save::TEST_PROFILE.replace(Some(root.to_owned())));
+        run()
+    }
+
+    #[cfg(test)]
     pub fn open_file(path: &Path) -> Result<Rc<Self>, String> {
         PreparedFile::read(path, u64::MAX, &AtomicBool::new(false))?.attach()
     }
@@ -136,6 +358,47 @@ pub(crate) enum SourcePreparation {
 }
 
 pub(crate) use texzi_document::{MAX_EDIT_BYTES, MAX_EDIT_LINES};
+
+const MAX_RECOVERY_CRLF_BYTES: u64 = (MAX_EDIT_LINES - 1) as u64;
+pub(crate) const MAX_RECOVERY_TEXT_BYTES: u64 = MAX_EDIT_BYTES + MAX_RECOVERY_CRLF_BYTES;
+
+fn recovery_byte_limit_message() -> String {
+    format!(
+        "草稿超过完整编辑上限（{} MiB）",
+        MAX_EDIT_BYTES / (1024 * 1024)
+    )
+}
+
+fn recovery_text_fits(text: &str, byte_limit: u64, crlf_budget: u64) -> bool {
+    let extra = (text.len() as u64).saturating_sub(byte_limit);
+    if extra == 0 {
+        return true;
+    }
+    // Import replaces each CRLF by one LF. A lone CR or LF takes the
+    // same space in the normalized text. The importer enforces the row limit.
+    extra <= crlf_budget
+        && text
+            .match_indices("\r\n")
+            .nth((extra - 1) as usize)
+            .is_some()
+}
+
+pub(crate) fn check_recovery_text_size(text: &str) -> Result<(), String> {
+    if recovery_text_fits(text, MAX_EDIT_BYTES, MAX_RECOVERY_CRLF_BYTES) {
+        Ok(())
+    } else {
+        Err(recovery_byte_limit_message())
+    }
+}
+
+pub(crate) struct RecoveryText(Arc<str>);
+
+impl RecoveryText {
+    pub(crate) fn new(raw: Arc<str>) -> Result<Self, String> {
+        check_recovery_text_size(&raw)?;
+        Ok(Self(raw))
+    }
+}
 
 pub(crate) fn line_limit_message() -> String {
     format!("文件超过完整编辑上限（{MAX_EDIT_LINES} 行），可继续只读分页查看。")
@@ -168,24 +431,20 @@ impl std::fmt::Display for PrepareError {
 impl PreparedFile {
     pub(crate) fn check_recovery_size(bytes: usize) -> Result<(), String> {
         if bytes as u64 > MAX_EDIT_BYTES {
-            Err(format!(
-                "草稿超过完整编辑上限（{} MiB）",
-                MAX_EDIT_BYTES / (1024 * 1024)
-            ))
+            Err(recovery_byte_limit_message())
         } else {
             Ok(())
         }
     }
 
     pub(crate) fn from_recovery(
-        raw: Arc<str>,
+        raw: RecoveryText,
         format: Format,
         eol: doc::Eol,
         original: Option<Arc<[u8]>>,
         legacy_wire_sha256: Option<[u8; 32]>,
         cancel: &AtomicBool,
     ) -> Result<Self, PrepareError> {
-        Self::check_recovery_size(raw.len()).map_err(PrepareError::RecoveryLimit)?;
         let mut store = doc::Store::new(doc::HistoryBudget::default());
         let cancelled = || cancel.load(Ordering::Relaxed);
         let legacy_baseline =
@@ -207,7 +466,7 @@ impl PreparedFile {
                 });
         let snapshot = store
             .open_recovered_with_baseline(
-                raw,
+                raw.0,
                 format,
                 eol,
                 MAX_EDIT_LINES,
@@ -220,7 +479,12 @@ impl PreparedFile {
                 )),
                 error => PrepareError::Other(err(error)),
             })?;
-        let disk = original.map(|bytes| DiskContents { bytes, token: None });
+        let disk = original.map(|bytes| DiskContents {
+            bytes,
+            token: None,
+            identity: None,
+            canonical: None,
+        });
         Ok(Self {
             store,
             snapshot,
@@ -231,6 +495,18 @@ impl PreparedFile {
                 ..FileState::default()
             },
         })
+    }
+
+    pub(crate) fn bind_save_baseline(
+        &mut self,
+        canonical: &Path,
+        identity: SaveFileIdentity,
+    ) -> io::Result<()> {
+        self.files
+            .disk
+            .as_mut()
+            .ok_or_else(missing_disk)?
+            .bind(canonical, identity)
     }
 
     pub(crate) fn detach_baseline(&mut self) {
@@ -318,6 +594,8 @@ impl PreparedFile {
             disk: Some(DiskContents {
                 bytes,
                 token: Some(snapshot.token),
+                identity: source.save_identity().ok(),
+                canonical: None,
             }),
             ..FileState::default()
         };
@@ -430,10 +708,18 @@ impl NativeView {
         &self,
         path: PathBuf,
         target: Arc<save::ExistingSaveTarget>,
+        original: Option<PathBuf>,
         use_utf8: bool,
     ) -> Result<SaveCompletion, SaveError> {
-        self.save_file_to(path, SaveTarget::ConfirmedOverwrite(target), use_utf8)
-            .await
+        self.save_file_to(
+            path,
+            SaveTarget::ConfirmedOverwrite {
+                destination: target,
+                original,
+            },
+            use_utf8,
+        )
+        .await
     }
 
     async fn save_file_to(
@@ -450,9 +736,18 @@ impl NativeView {
                 .map_err(save_state_error)?;
             store.snapshot(id).map_err(save_state_error)?
         };
-        let (format, bytes) = self
-            .write_snapshot(&snapshot, path, target, use_utf8)
+        let shared_draft = self.shared_draft_id();
+        let was_shared_draft = shared_draft.is_some();
+        let WrittenSnapshot {
+            format,
+            bytes,
+            identity,
+            canonical,
+            _save_lock,
+        } = self
+            .write_snapshot(&snapshot, path, target, use_utf8, shared_draft)
             .await?;
+        let shared_destination = was_shared_draft.then(|| canonical.clone()).flatten();
         let current = {
             let mut store = self.owner.store.borrow_mut();
             let current = store.snapshot(snapshot.doc).map_err(save_state_error)?;
@@ -470,15 +765,19 @@ impl NativeView {
             // Keep the dirty marker if an edit and undo arrived during this write.
             files.keep_dirty_revision =
                 (current.revision != snapshot.revision).then_some(current.revision);
+            files.shared_draft = None;
             files.disk = Some(DiskContents {
                 bytes,
                 token: Some(snapshot.token),
+                identity,
+                canonical,
             });
         }
         self.notify();
         Ok(SaveCompletion {
             revision: snapshot.revision.0,
             newer_edits: current.revision != snapshot.revision,
+            shared_destination,
         })
     }
 
@@ -498,7 +797,7 @@ impl NativeView {
         }
         // A detached copy must leave the draft's live save token and original binding
         // intact until its recovery record can be updated and the tab can close.
-        self.write_snapshot(&snapshot, path, SaveTarget::Create, use_utf8)
+        self.write_snapshot(&snapshot, path, SaveTarget::Create, use_utf8, None)
             .await?;
         Ok(Some(snapshot.revision.0))
     }
@@ -509,26 +808,28 @@ impl NativeView {
         path: PathBuf,
         target: SaveTarget,
         use_utf8: bool,
-    ) -> Result<(Format, Arc<[u8]>), SaveError> {
+        draft: Option<Token>,
+    ) -> Result<WrittenSnapshot, SaveError> {
         let replace = !matches!(target, SaveTarget::Create);
-        let (format, original, unchanged) = {
+        let (format, baseline, unchanged) = {
             let files = self.owner.files.borrow();
             let format = if use_utf8 { UTF8 } else { files.format };
             let original = files.disk.as_ref();
             let unchanged = original
                 .filter(|disk| disk.token == Some(snapshot.token) && format == files.format)
                 .map(|disk| disk.bytes.clone());
-            let expected = if matches!(target, SaveTarget::Replace | SaveTarget::OriginalAlias(_)) {
-                Some(
-                    original
-                        .ok_or_else(|| SaveError::Other("缺少已打开文件的保存基准。".into()))?
-                        .bytes
-                        .clone(),
-                )
-            } else {
-                None
-            };
-            (format, expected, unchanged)
+            if matches!(target, SaveTarget::Replace | SaveTarget::OriginalAlias(_))
+                && original.is_none()
+            {
+                return Err(SaveError::Other(missing_disk().to_string()));
+            }
+            let baseline = original.map(|disk| DiskContents {
+                bytes: disk.bytes.clone(),
+                token: disk.token,
+                identity: disk.identity,
+                canonical: disk.canonical.clone(),
+            });
+            (format, baseline, unchanged)
         };
         let body = snapshot.body.clone();
         #[cfg(test)]
@@ -536,7 +837,8 @@ impl NativeView {
             snapshot.clone(),
             self.owner.files.borrow_mut().before_publish.take(),
         );
-        let bytes = blocking(move || -> Result<Arc<[u8]>, SaveError> {
+        let profile = shared_save::profile();
+        blocking(move || -> Result<WrittenSnapshot, SaveError> {
             let bytes = match unchanged {
                 Some(bytes) => bytes,
                 None => {
@@ -548,40 +850,212 @@ impl NativeView {
                     Arc::from(bytes)
                 }
             };
+            let canonical = if replace {
+                Some(shared_save::canonical_target(&path).map_err(write_error)?)
+            } else if draft.is_some() {
+                let (parent, name) = path
+                    .parent()
+                    .zip(path.file_name())
+                    .ok_or_else(|| SaveError::Other("缺少草稿保存文件名。".into()))?;
+                Some(parent.canonicalize().map_err(write_error)?.join(name))
+            } else {
+                None
+            };
+            let lock = match (profile.as_deref(), canonical.as_deref()) {
+                (Some(profile), Some(canonical)) if replace => {
+                    let previous = baseline
+                        .as_ref()
+                        .and_then(|disk| disk.canonical.as_deref())
+                        .unwrap_or(&path);
+                    if matches!(target, SaveTarget::Replace | SaveTarget::OriginalAlias(_))
+                        && previous.is_absolute()
+                        && previous.as_os_str() != canonical.as_os_str()
+                        && shared_save::active(Some(profile), previous).map_err(write_error)?
+                    {
+                        // A replaced ancestor can redirect a completely regular leaf.
+                        return Err(SaveError::Other(
+                            "原共享文件已移到其他规范位置。已保留草稿。请另存为。".into(),
+                        ));
+                    }
+
+                    // A reparse point replacing the activated path must not
+                    // make the original marker disappear by resolving elsewhere.
+                    let entry = path.symlink_metadata().map_err(write_error)?;
+                    if !shared_save::ordinary(&entry) {
+                        let literal = path
+                            .parent()
+                            .zip(path.file_name())
+                            .ok_or_else(|| SaveError::Other("无法核对共享文件位置。".into()))?;
+                        let literal = literal
+                            .0
+                            .canonicalize()
+                            .map_err(write_error)?
+                            .join(literal.1);
+                        if literal.as_os_str() != canonical.as_os_str()
+                            && shared_save::active(Some(profile), &literal).map_err(write_error)?
+                        {
+                            return Err(SaveError::Other(
+                                "共享文件原位置已被重定向。已保留草稿。请另存为。".into(),
+                            ));
+                        }
+                    }
+                    let lock =
+                        shared_save::lock_for_save(profile, canonical).map_err(write_error)?;
+                    if shared_save::canonical_target(&path)
+                        .map_err(write_error)?
+                        .as_os_str()
+                        != canonical.as_os_str()
+                    {
+                        return Err(SaveError::Other(
+                            "等候保存期间目标已改变。已保留草稿。".into(),
+                        ));
+                    }
+                    Some(lock)
+                }
+                (Some(profile), Some(canonical)) => {
+                    Some(shared_save::lock_for_save(profile, canonical).map_err(write_error)?)
+                }
+                _ => None,
+            };
+            let claim = draft
+                .as_ref()
+                .map(|id| {
+                    let profile = profile
+                        .as_deref()
+                        .ok_or_else(|| io::Error::other("无法定位共享草稿配置。编辑内容仍在。"))?;
+                    shared_draft::SaveClaim::acquire(profile, id, &path)
+                })
+                .transpose()
+                .map_err(write_error)?;
+            if claim
+                .as_ref()
+                .is_some_and(|claim| canonical.as_deref() != Some(claim.identified_path()))
+            {
+                if let Some(claim) = claim {
+                    let _ = claim.abort();
+                }
+                return Err(SaveError::Other("共享草稿的保存目标已改变。".into()));
+            }
             #[cfg(test)]
             if let Some(hook) = before_publish {
                 hook(&test_snapshot);
             }
-            let write = match &target {
-                SaveTarget::OriginalAlias(alias) => save::write_original_alias(
-                    &path,
-                    &bytes,
-                    original
-                        .as_deref()
-                        .expect("original alias has a disk baseline"),
-                    alias,
-                ),
-                SaveTarget::ConfirmedOverwrite(target) => target.write(&path, &bytes),
-                _ => save::write(&path, &bytes, original.as_deref()),
-            };
-            write.map_err(|error| {
-                if !replace && error.kind() == std::io::ErrorKind::AlreadyExists {
-                    SaveError::Other("目标文件已存在。已有文件已保留，请改用新文件名。".into())
+            // A picker can supply a path through an alias. Write through the
+            // verified parent held by the claim, even if that alias is redirected.
+            let write_path = claim
+                .as_ref()
+                .map_or(path.as_path(), |claim| claim.identified_path());
+            let written = if replace
+                && let Some(canonical) = canonical.as_deref()
+                && lock.as_ref().is_some_and(shared_save::SaveLock::active)
+            {
+                let identity = if let SaveTarget::ConfirmedOverwrite {
+                    destination,
+                    original,
+                } = &target
+                    && match (&baseline, original) {
+                        (None, None) => true,
+                        (Some(disk), Some(original)) if disk.identity.is_some() => disk
+                            .canonical
+                            .as_ref()
+                            .cloned()
+                            .or_else(|| shared_save::canonical_target(original).ok())
+                            .is_some_and(|original| original.as_os_str() != canonical.as_os_str()),
+                        _ => false,
+                    } {
+                    let original = baseline.as_ref().and_then(|disk| disk.identity);
+                    destination.write_distinct_with_identity(write_path, &bytes, original)
                 } else {
-                    SaveError::Other(error.to_string())
+                    let baseline = baseline
+                        .as_ref()
+                        .ok_or_else(|| write_error(missing_disk()))?;
+                    let expected = baseline.shared_identity(canonical).map_err(write_error)?;
+                    let target = save::ExistingSaveTarget::pin(canonical)
+                        .map_err(write_error)?
+                        .ok_or_else(|| {
+                            SaveError::Other("共享文件已移除，已保留草稿。请另存为。".into())
+                        })?;
+                    target.write_expected(write_path, &bytes, expected, &baseline.bytes)
+                };
+                identity.map(Some)
+            } else {
+                let original = baseline.as_ref().map(|disk| disk.bytes.as_ref());
+                match &target {
+                    SaveTarget::OriginalAlias(alias) => save::write_original_alias_with_identity(
+                        write_path,
+                        &bytes,
+                        original.expect("original alias has a disk baseline"),
+                        alias,
+                    ),
+                    SaveTarget::ConfirmedOverwrite { destination, .. } => {
+                        destination.write_with_identity(write_path, &bytes)
+                    }
+                    SaveTarget::Replace => save::write_with_identity(write_path, &bytes, original),
+                    SaveTarget::Create => save::write_with_identity(write_path, &bytes, None),
                 }
-            })?;
-            Ok(bytes)
+            };
+            let identity = match written {
+                Ok(identity) => identity,
+                Err(error) => {
+                    if let Some(claim) = claim
+                        && !error
+                            .get_ref()
+                            .is_some_and(|error| error.is::<save::PostReplaceConflict>())
+                        && let Err(abort_error) = claim.abort()
+                    {
+                        log::warn!("无法撤销共享草稿保存预留：{abort_error}");
+                    }
+                    if !replace && error.kind() == io::ErrorKind::AlreadyExists {
+                        return Err(SaveError::Other(
+                            "目标文件已存在。已有文件已保留，请改用新文件名。".into(),
+                        ));
+                    }
+                    return Err(write_error(error));
+                }
+            };
+            if let Some(claim) = claim {
+                let first = claim.first();
+                if let Some(published) = identity {
+                    claim
+                        .finish(published)
+                        .map_err(shared_draft_publish_error)?;
+                } else if first {
+                    return Err(shared_draft_publish_error("没有取得新文件身份"));
+                }
+                if first {
+                    lock.as_ref()
+                        .ok_or_else(|| shared_draft_publish_error("没有取得共享文件锁"))?
+                        .publish()
+                        .map_err(shared_draft_publish_error)?;
+                }
+            }
+            Ok(WrittenSnapshot {
+                format,
+                bytes,
+                identity,
+                canonical,
+                _save_lock: lock,
+            })
         })
         .await
-        .map_err(|error| SaveError::Other(error.to_string()))??;
-        Ok((format, bytes))
+        .map_err(|error| SaveError::Other(error.to_string()))?
     }
 }
 
 pub(crate) struct SaveCompletion {
     pub(crate) revision: u64,
     pub(crate) newer_edits: bool,
+    pub(crate) shared_destination: Option<PathBuf>,
+}
+
+fn shared_draft_publish_error(error: impl std::fmt::Display) -> SaveError {
+    SaveError::Other(format!(
+        "文件已写入，未能确认共享草稿的保存记录：{error}。编辑内容仍在。"
+    ))
+}
+
+fn write_error(error: io::Error) -> SaveError {
+    SaveError::Other(error.to_string())
 }
 
 fn save_state_error(error: doc::Error) -> SaveError {
@@ -591,7 +1065,7 @@ fn save_state_error(error: doc::Error) -> SaveError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::fs::{self, File};
 
     fn with_file(name: &str, run: impl FnOnce(&Path, &tokio::runtime::Runtime)) {
         let nonce = std::time::SystemTime::now()
@@ -614,6 +1088,420 @@ mod tests {
                 .starts_with(".texzi-")
         }));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_untitled_first_save_keeps_the_other_buffers_and_protects_the_saved_file() {
+        with_file("shared-untitled", |root, worker| {
+            NativeView::with_shared_save_profile(root, || {
+                let first = NativeView::fixture("原草稿\n");
+                let second = NativeView::fixture("原草稿\n");
+                let id = worker.block_on(first.establish_shared_draft()).unwrap();
+                second.bind_shared_draft(id.clone()).unwrap();
+                append(&first, " A");
+                append(&second, " B");
+
+                let occupied = root.join("keep.md");
+                fs::write(&occupied, b"unrelated").unwrap();
+                assert!(
+                    worker
+                        .block_on(second.save_file(occupied.clone(), false, false))
+                        .is_err()
+                );
+                assert_eq!(fs::read(occupied).unwrap(), b"unrelated");
+
+                let recovery_copy = root.join("recovery-copy.md");
+                let revision = second.dirty_revision().unwrap();
+                assert_eq!(
+                    worker
+                        .block_on(second.write_draft_copy(recovery_copy, revision, false))
+                        .unwrap(),
+                    Some(revision)
+                );
+                assert_eq!(second.shared_draft_id(), Some(id.clone()));
+
+                let path = root.join("published.md");
+                let saved = worker
+                    .block_on(first.save_file(path.clone(), false, false))
+                    .unwrap();
+                let canonical = path.canonicalize().unwrap();
+                assert_eq!(
+                    saved.shared_destination.as_deref(),
+                    Some(canonical.as_path())
+                );
+                assert_eq!(first.shared_draft_id(), None);
+                assert!(NativeView::shared_save_active(&canonical).unwrap());
+                assert_eq!(fs::read(&canonical).unwrap(), "原草稿\n A".as_bytes());
+
+                append(&first, " updated");
+                worker
+                    .block_on(first.save_file(canonical.clone(), true, false))
+                    .unwrap();
+                let other_spelling = root.join("PUBLISHED.MD");
+                let picked = Arc::new(
+                    save::ExistingSaveTarget::pin(&other_spelling)
+                        .unwrap()
+                        .unwrap(),
+                );
+                assert!(
+                    worker
+                        .block_on(second.save_confirmed_overwrite(
+                            other_spelling,
+                            picked,
+                            None,
+                            false
+                        ))
+                        .is_err()
+                );
+                assert_eq!(
+                    fs::read(&canonical).unwrap(),
+                    "原草稿\n A updated".as_bytes()
+                );
+                assert_eq!(second.shared_draft_id(), Some(id));
+                assert!(second.is_dirty().unwrap());
+                assert_eq!(
+                    second.current_body().unwrap().to_utf8(),
+                    "原草稿\n B".as_bytes()
+                );
+
+                let new_path = root.join("explicit-save-as.md");
+                worker
+                    .block_on(second.save_file(new_path.clone(), false, false))
+                    .unwrap();
+                assert_eq!(second.shared_draft_id(), None);
+                assert_eq!(fs::read(new_path).unwrap(), "原草稿\n B".as_bytes());
+                assert_eq!(
+                    fs::read(canonical).unwrap(),
+                    "原草稿\n A updated".as_bytes()
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn shared_saves_keep_the_stale_draft_and_seed_a_fresh_open_from_the_real_publish() {
+        with_file("shared-save", |root, worker| {
+            let file = root.join("draft.md");
+            fs::write(&file, b"# Original\n").unwrap();
+            let canonical = file.canonicalize().unwrap();
+            NativeView::with_shared_save_profile(root, || {
+                let first = NativeView::open_file(&canonical).unwrap();
+                append(&first, "first");
+                worker
+                    .block_on(first.save_file(canonical.clone(), true, false))
+                    .unwrap();
+                assert!(
+                    !NativeView::shared_save_active(&canonical).unwrap(),
+                    "ordinary save only creates its stable lock"
+                );
+                let lock_folder = root.join("texzi/shared-saves-v1");
+                let entries: Vec<_> = fs::read_dir(lock_folder)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect();
+                assert_eq!(entries.len(), 1);
+                assert!(entries[0].extension().is_some_and(|ext| ext == "lock"));
+                let second = NativeView::open_file(&canonical).unwrap();
+                let before = fs::read(&canonical).unwrap();
+
+                worker
+                    .block_on(first.activate_shared_save(&canonical))
+                    .unwrap();
+                let initial = SaveFileIdentity::of(&File::open(&canonical).unwrap()).unwrap();
+                assert_eq!(
+                    second.shared_save_baseline(&canonical).unwrap(),
+                    Some(initial)
+                );
+                append(&first, " A");
+                append(&second, " B");
+                let held = shared_save::lock_for_save(root, &canonical).unwrap();
+                assert!(matches!(
+                    worker.block_on(first.save_file(canonical.clone(), true, false)),
+                    Err(SaveError::Other(message)) if message.contains("另一窗口正在保存同一文件")
+                ));
+                assert_eq!(fs::read(&canonical).unwrap(), before);
+                assert!(first.is_dirty().unwrap());
+                drop(held);
+                worker
+                    .block_on(first.save_file(canonical.clone(), true, false))
+                    .unwrap();
+                let winner = fs::read(&canonical).unwrap();
+                let published = SaveFileIdentity::of(&File::open(&canonical).unwrap()).unwrap();
+                assert_ne!(initial, published);
+                assert_eq!(winner, b"# Original\nfirst A");
+                assert_eq!(
+                    first.shared_save_baseline(&canonical).unwrap(),
+                    Some(published)
+                );
+                assert!(
+                    worker
+                        .block_on(second.save_file(canonical.clone(), true, false))
+                        .is_err()
+                );
+                assert_eq!(second.recovery_format().1.unwrap().as_ref(), before);
+                assert!(second.is_dirty().unwrap());
+                assert_eq!(
+                    second.current_body().unwrap().to_utf8(),
+                    b"# Original\nfirst B"
+                );
+                assert_eq!(fs::read(&canonical).unwrap(), winner);
+
+                // Pick the same protected destination through each Save As
+                // branch. A fresh picker proof cannot authorize stale bytes.
+                let alias = Arc::new(save::OriginalSaveAlias::pin(&canonical, &file).unwrap());
+                assert!(
+                    worker
+                        .block_on(second.save_original_alias(file.clone(), alias, false))
+                        .is_err()
+                );
+                let picked = Arc::new(save::ExistingSaveTarget::pin(&file).unwrap().unwrap());
+                assert!(
+                    worker
+                        .block_on(second.save_confirmed_overwrite(
+                            file.clone(),
+                            picked,
+                            Some(file.clone()),
+                            false,
+                        ))
+                        .is_err()
+                );
+                assert!(second.is_dirty().unwrap());
+                assert_eq!(fs::read(&canonical).unwrap(), winner);
+
+                let different = root.join("different.md");
+                fs::write(&different, b"unrelated old file").unwrap();
+                let picked = Arc::new(save::ExistingSaveTarget::pin(&different).unwrap().unwrap());
+                worker
+                    .block_on(second.save_confirmed_overwrite(
+                        different.clone(),
+                        picked,
+                        Some(file.clone()),
+                        false,
+                    ))
+                    .unwrap();
+                assert_eq!(fs::read(&different).unwrap(), b"# Original\nfirst B");
+                assert!(
+                    !NativeView::shared_save_active(&different.canonicalize().unwrap()).unwrap()
+                );
+
+                let copy = root.join("save-as.md");
+                worker
+                    .block_on(second.save_file(copy.clone(), false, false))
+                    .unwrap();
+                assert_eq!(fs::read(&copy).unwrap(), b"# Original\nfirst B");
+                assert!(!NativeView::shared_save_active(&copy.canonicalize().unwrap()).unwrap());
+                drop((first, second));
+                assert!(NativeView::shared_save_active(&canonical).unwrap());
+
+                let reopened = NativeView::open_file(&canonical).unwrap();
+                assert_eq!(
+                    reopened.shared_save_baseline(&canonical).unwrap(),
+                    Some(published)
+                );
+                append(&reopened, " new");
+                worker
+                    .block_on(reopened.save_file(canonical.clone(), true, false))
+                    .unwrap();
+                assert_eq!(fs::read(&canonical).unwrap(), b"# Original\nfirst A new");
+            });
+        });
+    }
+
+    #[test]
+    fn ordinary_replace_holds_the_path_lock_before_first_shared_activation() {
+        with_file("shared-save-first-activation", |root, worker| {
+            let file = root.join("draft.md");
+            fs::write(&file, b"# Original\n").unwrap();
+            let canonical = file.canonicalize().unwrap();
+            NativeView::with_shared_save_profile(root, || {
+                let writer = NativeView::open_file(&canonical).unwrap();
+                let sharing = NativeView::open_file(&canonical).unwrap();
+                append(&writer, "ordinary");
+                assert!(!NativeView::shared_save_active(&canonical).unwrap());
+
+                let (locked, ready) = tokio::sync::oneshot::channel();
+                let (resume, release) = std::sync::mpsc::channel();
+                writer.before_next_publication(Box::new(move |_| {
+                    locked.send(()).unwrap();
+                    release
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }));
+
+                let (saved, (activation, active_while_locked)) = worker.block_on(async {
+                    tokio::join!(writer.save_file(canonical.clone(), true, false), async {
+                        ready.await.unwrap();
+                        let activation = sharing.activate_shared_save(&canonical).await;
+                        let active = NativeView::shared_save_active(&canonical);
+                        resume.send(()).unwrap();
+                        (activation, active)
+                    })
+                });
+                assert_eq!(activation.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+                assert!(!active_while_locked.unwrap());
+                saved.unwrap();
+                assert_eq!(fs::read(&canonical).unwrap(), b"# Original\nordinary");
+
+                // The held ordinary publish became the new disk baseline.
+                // An old owner cannot activate against the pre-publish version.
+                assert!(
+                    worker
+                        .block_on(sharing.activate_shared_save(&canonical))
+                        .is_err()
+                );
+                assert!(!NativeView::shared_save_active(&canonical).unwrap());
+                let reopened = NativeView::open_file(&canonical).unwrap();
+                worker
+                    .block_on(reopened.activate_shared_save(&canonical))
+                    .unwrap();
+                assert!(NativeView::shared_save_active(&canonical).unwrap());
+            });
+        });
+    }
+
+    #[test]
+    fn shared_original_save_rejects_a_different_canonical_destination_even_with_equal_bytes() {
+        with_file("shared-save-location", |root, worker| {
+            let original = root.join("expected.md");
+            let redirected = root.join("different.md");
+            let disk = b"# Original\n";
+            fs::write(&original, disk).unwrap();
+            fs::write(&redirected, disk).unwrap();
+            let canonical = original.canonicalize().unwrap();
+            NativeView::with_shared_save_profile(root, || {
+                let source = NativeView::open_file(&canonical).unwrap();
+                worker
+                    .block_on(source.activate_shared_save(&canonical))
+                    .unwrap();
+                append(&source, "dirty");
+
+                // Inject the other resolved destination into the same original
+                // save entry; neither directory needs a junction for this guard.
+                assert!(matches!(
+                    worker.block_on(source.save_file(redirected.clone(), true, false)),
+                    Err(SaveError::Other(message)) if message.contains("其他规范位置")
+                ));
+                assert!(source.is_dirty().unwrap());
+                assert_eq!(
+                    source.current_body().unwrap().to_utf8(),
+                    b"# Original\ndirty"
+                );
+                assert_eq!(fs::read(&original).unwrap(), disk);
+                assert_eq!(fs::read(&redirected).unwrap(), disk);
+                assert!(NativeView::shared_save_active(&canonical).unwrap());
+                assert!(
+                    !NativeView::shared_save_active(&redirected.canonicalize().unwrap()).unwrap()
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn shared_save_as_honors_only_a_current_confirmation_for_a_different_file() {
+        with_file("shared-save-as", |root, worker| {
+            let original = root.join("source.md");
+            let other = root.join("other.md");
+            fs::write(&original, b"source\n").unwrap();
+            fs::write(&other, b"other\n").unwrap();
+            let original = original.canonicalize().unwrap();
+            let other = other.canonicalize().unwrap();
+            NativeView::with_shared_save_profile(root, || {
+                let source = NativeView::open_file(&original).unwrap();
+                let owner = NativeView::open_file(&other).unwrap();
+                worker.block_on(owner.activate_shared_save(&other)).unwrap();
+                let stale = Arc::new(save::ExistingSaveTarget::pin(&other).unwrap().unwrap());
+                append(&source, "separate draft");
+                append(&owner, "first writer");
+                worker
+                    .block_on(owner.save_file(other.clone(), true, false))
+                    .unwrap();
+                assert!(
+                    worker
+                        .block_on(source.save_confirmed_overwrite(
+                            other.clone(),
+                            stale,
+                            Some(original.clone()),
+                            false,
+                        ))
+                        .is_err()
+                );
+                assert!(source.is_dirty().unwrap());
+                assert_eq!(fs::read(&other).unwrap(), b"other\nfirst writer");
+
+                let confirmed = Arc::new(save::ExistingSaveTarget::pin(&other).unwrap().unwrap());
+                worker
+                    .block_on(source.save_confirmed_overwrite(
+                        other.clone(),
+                        confirmed,
+                        Some(original.clone()),
+                        false,
+                    ))
+                    .unwrap();
+                assert_eq!(fs::read(&other).unwrap(), b"source\nseparate draft");
+                assert_eq!(fs::read(&original).unwrap(), b"source\n");
+                assert_eq!(
+                    source.shared_save_baseline(&other).unwrap(),
+                    NativeView::open_file(&other)
+                        .unwrap()
+                        .save_baseline_identity()
+                );
+                append(&owner, "stale second write");
+                assert!(
+                    worker
+                        .block_on(owner.save_file(other.clone(), true, false))
+                        .is_err()
+                );
+                assert!(owner.is_dirty().unwrap());
+                assert_eq!(fs::read(&other).unwrap(), b"source\nseparate draft");
+            });
+        });
+    }
+
+    #[test]
+    fn shared_saves_reject_missing_baseline_and_invalid_marker_without_publishing() {
+        with_file("shared-save-reject", |root, worker| {
+            let file = root.join("draft.md");
+            let original: Arc<[u8]> = Arc::from(b"# Original\n".as_slice());
+            fs::write(&file, &original).unwrap();
+            let canonical = file.canonicalize().unwrap();
+            NativeView::with_shared_save_profile(root, || {
+                let opened = NativeView::open_file(&canonical).unwrap();
+                worker
+                    .block_on(opened.activate_shared_save(&canonical))
+                    .unwrap();
+                let stale = NativeView::receive_clean_file(
+                    "# Original\n",
+                    UTF8,
+                    doc::Eol::Lf,
+                    Some(original.clone()),
+                )
+                .unwrap();
+                append(&stale, "unknown identity");
+                assert!(
+                    worker
+                        .block_on(stale.save_file(canonical.clone(), true, false))
+                        .is_err()
+                );
+                assert!(stale.is_dirty().unwrap());
+                assert_eq!(fs::read(&canonical).unwrap(), original.as_ref());
+
+                let profile = root.join("texzi/shared-saves-v1");
+                let marker = fs::read_dir(profile)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "active"))
+                    .unwrap();
+                fs::write(marker, b"invalid marker").unwrap();
+                append(&opened, "known identity");
+                assert!(
+                    worker
+                        .block_on(opened.save_file(canonical.clone(), true, false))
+                        .is_err()
+                );
+                assert!(opened.is_dirty().unwrap());
+                assert_eq!(fs::read(&canonical).unwrap(), original.as_ref());
+            });
+        });
     }
 
     fn append(doc: &NativeView, text: &str) {
@@ -810,6 +1698,20 @@ mod tests {
                 assert_eq!(fs::read(&path).unwrap(), bytes);
             }
         });
+    }
+
+    #[test]
+    fn recovery_byte_limit_counts_only_the_extra_bytes_of_crlf() {
+        let fits = |text| recovery_text_fits(text, 8, 2);
+        assert!(fits("abcdefgh"));
+        assert!(fits("abc\r\nde\r\nf"));
+        assert!(fits("中\r\n🙂"));
+        assert!(!fits("abc\r\nde\r\nfg"));
+        assert!(!fits("abcd\r\nefgh"));
+        assert!(!fits("abc\rde\nfX"));
+        assert!(!fits("中\r🙂x"));
+
+        assert!(!recovery_text_fits("abc\r\nde\r\nf", 8, 1));
     }
 
     #[test]

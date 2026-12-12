@@ -229,14 +229,13 @@ pub(crate) fn expand_all(
 }
 
 /// A block selection: one selection per display row from `anchor`'s row to
-/// `head`'s, each from `anchor`'s x to `head`'s (less the row's `indent`),
+/// `head`'s, each from `anchor`'s x to `head`'s in display coordinates,
 /// so the block keeps its columns past the end of short rows, which select
 /// what they have. The selection on `head`'s row is primary.
 pub(crate) fn block(
     layout: &dyn RowLayout,
     anchor: (usize, Points),
     head: (usize, Points),
-    indent: &dyn Fn(usize) -> Points,
 ) -> Selections {
     let last = layout.row_count().saturating_sub(1);
     let (top, bottom) = (
@@ -245,12 +244,12 @@ pub(crate) fn block(
     );
     let all: Vec<Selection> = (top..=bottom)
         .map(|row| {
-            let at = |x: Points| layout.offset_at(row, (x - indent(row)).max(px(0.0)));
+            let at = |x: Points| layout.rectangle_offset_at(row, x.max(px(0.0)));
             Selection::new(at(anchor.1), at(head.1))
         })
         .collect();
     let primary = if head.0 >= anchor.0 { all.len() - 1 } else { 0 };
-    Selections::new(all, primary)
+    Selections::new(all, primary).with_rectangular(true)
 }
 
 impl State {
@@ -262,13 +261,7 @@ impl State {
         let row_of = |y: Points| ((y.0 / lh).floor().max(0.0) as usize).min(rows.saturating_sub(1));
         let before = self.buffer.snapshot();
         let layout = self.display.layout(&before);
-        let indent = |row: usize| self.display.row(row).indent;
-        block(
-            &layout,
-            (row_of(from.y), from.x),
-            (row_of(to.y), to.x),
-            &indent,
-        )
+        block(&layout, (row_of(from.y), from.x), (row_of(to.y), to.x))
     }
 
     /// Takes the app's `search`: a search `in_selection` keeps the scope it
@@ -432,23 +425,103 @@ mod tests {
         // Lines start at 0, 7, 9, 16.
         let buffer = Buffer::new("abcdef\nx\nabcdef\n日本語");
         let rows = Rows::new(&buffer);
-        let none = |_: usize| Points::ZERO;
-        let s = block(&rows, (0, px(10.0)), (2, px(40.0)), &none);
+        let s = block(&rows, (0, px(10.0)), (2, px(40.0)));
         assert_eq!(ranges(&s), vec![1..4, 8..8, 10..13]);
         assert_eq!(s.primary_index(), 2);
         assert!(s.all().iter().all(|s| !s.is_reversed()));
         // Dragged up and to the left: reversed, the top row primary.
-        let s = block(&rows, (3, px(30.0)), (2, px(10.0)), &none);
+        let s = block(&rows, (3, px(30.0)), (2, px(10.0)));
         assert_eq!(ranges(&s), vec![10..12, 19..25]);
         assert_eq!(s.primary_index(), 0);
         assert!(s.all().iter().all(Selection::is_reversed));
         // One row; rows past the last clamp.
-        let s = block(&rows, (1, px(0.0)), (9, px(0.0)), &none);
+        let s = block(&rows, (1, px(0.0)), (9, px(0.0)));
         assert_eq!(ranges(&s), vec![7..7, 9..9, 16..16]);
-        // A row's indent moves its columns.
-        let indent = |row: usize| if row == 1 { px(10.0) } else { Points::ZERO };
-        let s = block(&rows, (0, px(20.0)), (1, px(20.0)), &indent);
-        assert_eq!(ranges(&s), vec![2..2, 8..8]);
+    }
+
+    #[test]
+    fn blocks_use_real_tab_stops_graphemes_and_wrapped_indent() {
+        use super::super::{commands::EditOptions, state::Font};
+        use std::rc::Rc;
+
+        let state = |text| {
+            State::new(
+                text,
+                &PLAIN_TEXT,
+                EditOptions::default(),
+                Font {
+                    family: "monospace".into(),
+                    size: px(16.0),
+                    line_height: px(20.0),
+                },
+                Rc::new(|text| px(if text == "中" { 20.0 } else { 10.0 })),
+            )
+        };
+        let sentence = state("a\t中b\nx\naz中b");
+        let forward =
+            sentence.block_selection(Pt::new(px(28.0), px(1.0)), Pt::new(px(56.0), px(41.0)));
+        assert_eq!(ranges(&forward), [2..5, 8..8, 11..15]);
+        assert_eq!(forward.primary_index(), 2);
+        let reverse =
+            sentence.block_selection(Pt::new(px(56.0), px(41.0)), Pt::new(px(28.0), px(1.0)));
+        assert_eq!(ranges(&reverse), ranges(&forward));
+        assert_eq!(reverse.primary_index(), 0);
+        assert!(
+            reverse
+                .all()
+                .iter()
+                .filter(|s| !s.is_empty())
+                .all(Selection::is_reversed)
+        );
+
+        let mut wrapped = state("    aaaa bbbb");
+        wrapped.display.set_wrap_width(Some(px(80.0)));
+        wrapped.display.rebuild(&wrapped.buffer);
+        let continuation =
+            wrapped.block_selection(Pt::new(px(56.0), px(21.0)), Pt::new(px(66.0), px(21.0)));
+        assert_eq!(ranges(&continuation), [11..12]);
+    }
+
+    #[test]
+    fn blocks_include_wrapped_row_ends_without_changing_caret_hits() {
+        use super::super::{commands::EditOptions, state::Font};
+        use std::rc::Rc;
+
+        let mut wrapped = State::new(
+            "abcdefghij",
+            &PLAIN_TEXT,
+            EditOptions::default(),
+            Font {
+                family: "monospace".into(),
+                size: px(16.0),
+                line_height: px(20.0),
+            },
+            Rc::new(|_| px(10.0)),
+        );
+        wrapped.display.set_wrap_width(Some(px(50.0)));
+        wrapped.display.rebuild(&wrapped.buffer);
+        assert_eq!(wrapped.display.row(0).range, 0..5);
+        assert_eq!(wrapped.display.row(1).range, 5..10);
+
+        let at = |x, y| Pt::new(px(x), px(y));
+        let left = at(0.0, 1.0);
+        let beyond_right = at(52.0, 1.0);
+        assert_eq!(wrapped.offset_at(beyond_right), 4);
+        assert_eq!(
+            ranges(&wrapped.block_selection(left, at(44.0, 1.0))),
+            [0..4]
+        );
+        assert_eq!(
+            ranges(&wrapped.block_selection(left, at(46.0, 1.0))),
+            [0..5]
+        );
+        assert_eq!(ranges(&wrapped.block_selection(left, beyond_right)), [0..5]);
+
+        let reversed = wrapped.block_selection(beyond_right, left);
+        assert_eq!(reversed.all(), &[Selection::new(5, 0)]);
+        let across_rows = wrapped.block_selection(left, at(52.0, 21.0));
+        assert_eq!(ranges(&across_rows), [0..5, 5..10]);
+        assert_eq!(across_rows.primary_index(), 1);
     }
 
     #[test]

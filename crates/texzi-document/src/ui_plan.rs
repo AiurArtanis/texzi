@@ -62,6 +62,7 @@ impl Store {
             &preview,
             SelectionSet {
                 primary,
+                rectangular: false,
                 selections: after
                     .into_iter()
                     .map(|(a, h)| Selection {

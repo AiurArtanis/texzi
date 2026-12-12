@@ -267,14 +267,18 @@ impl RichOwner {
                 log::error!("rich dispatch outside its owning UI thread or after disposal");
             }
         })));
+        let seen = Cell::new(this.native.change_serial());
         let weak = Rc::downgrade(&this);
         effect(move || {
             let Some(owner) = weak.upgrade() else { return };
             owner.native.track();
+            // Effects can coalesce notifications or resume after composition.
+            let serial = owner.native.change_serial();
+            let adjacent = seen.replace(serial).checked_add(1) == Some(serial);
             if owner.native.is_composing() {
                 return;
             }
-            let result = owner.refresh_external();
+            let result = owner.refresh_from_store(false, adjacent && !owner.session.composing());
             if let Err(error) = result {
                 owner.status.set(error);
             }
@@ -287,6 +291,9 @@ impl RichOwner {
         self.refresh_projection(false)
     }
     fn refresh_projection(&self, changed_image_base: bool) -> Result<(), String> {
+        self.refresh_from_store(changed_image_base, false)
+    }
+    fn refresh_from_store(&self, changed_image_base: bool, can_follow: bool) -> Result<(), String> {
         let current = self.native.snapshot()?;
         if !changed_image_base
             && current.revision == self.revision.get_untracked()
@@ -299,19 +306,38 @@ impl RichOwner {
             return Ok(());
         }
         let previous = self.session.state();
-        let mut projected = Projection::parse_with_literal_notes(
-            previous.schema(),
-            current.rope.to_string(),
-            self.history_literal_notes(),
-        )?;
-        projected.generated_spaces = self.native.generated_heading_spaces(current.revision);
-        let selection = crate::rich_projection::table_alignment::restore(
-            &projected,
-            previous.selection(),
-            &current.selections,
-        )
-        .or_else(|| mode_selection(&projected, &current.selections))
-        .ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
+        let source = current.rope.to_string();
+        let notes = self.history_literal_notes();
+        let spaces = self.native.generated_heading_spaces(current.revision);
+        let mapped = |p: &Projection| {
+            crate::rich_projection::table_alignment::restore(
+                p,
+                previous.selection(),
+                &current.selections,
+            )
+            .or_else(|| mode_selection(p, &current.selections))
+        };
+        let local = if can_follow && !changed_image_base && notes.is_empty() && spaces.is_empty() {
+            self.native
+                .following_offset(self.revision.get_untracked(), current.revision)
+                .and_then(|at| {
+                    self.projection
+                        .borrow()
+                        .follow_word_insert(previous.doc(), &source, at)
+                })
+                .and_then(|p| mapped(&p).map(|selection| (p, selection)))
+        } else {
+            None
+        };
+        let (projected, selection) = if let Some(pair) = local {
+            pair
+        } else {
+            let mut p = Projection::parse_with_literal_notes(previous.schema(), source, notes)?;
+            p.generated_spaces = spaces;
+            let selection =
+                mapped(&p).ok_or("更新后的正文位置不能映射，仍可在纯文本视图查看原文")?;
+            (p, selection)
+        };
         let next = EditorState::create(
             EditorStateConfig::new(previous.schema().clone())
                 .doc(projected.doc.clone())
@@ -453,18 +479,41 @@ impl RichOwner {
         projection: Projection,
         next: EditorState,
         applied: &[Transaction],
+        insert: Option<usize>,
     ) {
         self.epoch.set(snapshot.view_epoch);
         *self.projection.borrow_mut() = projection;
         // Reactive commands read both the projection and the session's current document.
         batch(|| {
             self.revision.set(snapshot.revision);
+            let serial = self.native.change_serial();
             session.commit(next, applied);
-            self.native.notify();
+            self.native.publish_rich_change(serial, snapshot, insert);
         });
     }
 
-    fn dispatch(&self, session: &EditorSession, mut tr: Transaction) -> Result<(), String> {
+    fn dispatch(&self, session: &EditorSession, tr: Transaction) -> Result<(), String> {
+        // Read ProseMirror's pointer metadata before a selection can trigger a
+        // transaction rewrite, such as finalizing an inline equation.
+        if tr
+            .get_meta("pointer")
+            .is_some_and(|value| value.as_bool() == Some(true))
+        {
+            return batch(|| {
+                self.apply_transaction(session, tr)?;
+                self.native
+                    .note_pointer_selection(self.revision.get_untracked());
+                Ok(())
+            });
+        }
+        self.apply_transaction(session, tr)
+    }
+
+    fn apply_transaction(
+        &self,
+        session: &EditorSession,
+        mut tr: Transaction,
+    ) -> Result<(), String> {
         let mut current = self.native.snapshot()?;
         if current.revision != self.revision.get_untracked()
             || current.view_epoch != self.epoch.get()
@@ -516,6 +565,12 @@ impl RichOwner {
             if !selection_matches(&p, &old, &current.selections) {
                 return Err("当前选区尚未同步到原文，请切换到纯文本后编辑；原文未变".into());
             }
+            let plain_candidate = verified_projection.is_some()
+                && rule_input.is_none()
+                && empty_exit.is_none()
+                && arm.is_none()
+                && prefix.is_none()
+                && !finish;
             let mut projected = if let Some(verified) = verified_projection {
                 verified
             } else {
@@ -659,7 +714,13 @@ impl RichOwner {
                     typed_fallback = Some((typed_state, typed_applied, typed_projection));
                 }
             }
-            let update_result = if let Some(id) = self.field_session(&applied) {
+            let field = self.field_session(&applied);
+            let ordinary = plain_candidate
+                && field.is_none()
+                && matches!(kind, ExternalEditKind::Typing)
+                && !session.composing()
+                && !self.native.is_composing();
+            let update_result = if let Some(id) = field {
                 self.native.edit_scoped(
                     current.revision,
                     current.view_epoch,
@@ -682,6 +743,7 @@ impl RichOwner {
                             typed_projection,
                             typed_state,
                             &typed_applied,
+                            None,
                         );
                         return Err(format!("已保留文字输入；自动格式未执行：{error}"));
                     }
@@ -699,8 +761,13 @@ impl RichOwner {
             self.record_literal_notes(&projected.literal_footnotes);
             self.native
                 .record_heading_spaces(update.snapshot.revision, &projected.generated_spaces);
+            let insert = if ordinary {
+                committed_word_insert(&current, &update, &old, &applied)
+            } else {
+                None
+            };
             drop(p);
-            self.publish_edit(session, &update.snapshot, projected, next, &applied);
+            self.publish_edit(session, &update.snapshot, projected, next, &applied, insert);
         } else if !selection_matches(&p, &next, &current.selections) {
             let selection = next.selection();
             let ranges = source_selection(&p, selection, |pos| {
@@ -849,6 +916,46 @@ fn restored_selection(p: &Projection, s: &ExternalSelections) -> Option<Selectio
         p.nearest_rich_position(a)?,
         Some(p.nearest_rich_position(h)?),
     ))
+}
+
+// Only the Store receipt specifies which byte moved in a repeated word.
+fn committed_word_insert(
+    before: &ExternalSnapshot,
+    update: &nsh_base::editor::ExternalUpdate,
+    old: &EditorState,
+    applied: &[Transaction],
+) -> Option<usize> {
+    use nsh_base::rich_editor::transform::ReplaceStep;
+    let [tr] = applied else { return None };
+    let [step] = tr.steps.as_slice() else {
+        return None;
+    };
+    let step = step.as_any().downcast_ref::<ReplaceStep>()?;
+    let [(range, text)] = update.edits.as_deref()? else {
+        return None;
+    };
+    let at = range.start;
+    if !range.is_empty()
+        || text.len() != 1
+        || !(text == " " || text.as_bytes()[0].is_ascii_alphanumeric())
+        || before.revision.checked_add(1)? != update.snapshot.revision
+        || before.rectangular
+        || update.snapshot.rectangular
+        || before.selections.ranges.as_slice() != [(at, at)]
+        || update.snapshot.selections.ranges.as_slice() != [(at + 1, at + 1)]
+        || tr.get_meta("paste").is_some()
+        || !old.selection().empty()
+        || old.selection().head() != step.from
+        || step.from != step.to
+        || step.structure
+        || step.slice.open_start != 0
+        || step.slice.open_end != 0
+        || step.slice.content.child_count() != 1
+    {
+        return None;
+    }
+    let leaf = step.slice.content.child(0);
+    (leaf.marks().is_empty() && leaf.text() == Some(text.as_str())).then_some(at)
 }
 
 fn mode_selection(p: &Projection, source: &ExternalSelections) -> Option<Selection> {
@@ -1774,6 +1881,12 @@ impl ModeGate {
             .expect("mode published only after successful preparation")
             .session()
     }
+    pub(crate) fn visible_session(&self) -> Option<EditorSession> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        self.active.borrow().as_ref().map(|owner| owner.session())
+    }
     pub fn shell_history(&self, undo: bool) -> Result<(), String> {
         if self.busy() {
             return Err("请先完成或取消中文组合，再撤销或重做".into());
@@ -1836,6 +1949,9 @@ impl ModeGate {
         owner.open_link(&target)
     }
     pub fn source_mounted(&self) {
+        if self.rich_mode.get_untracked() {
+            return;
+        }
         self.active.borrow_mut().take();
         self.source_roundtrip.borrow_mut().take();
     }
@@ -1936,6 +2052,165 @@ mod tests {
             assert_eq!(exact_body(&source), original);
         });
     }
+    #[test]
+    fn follower_maps_both_reverse_endpoints_in_a_later_paragraph_through_history() {
+        run(|| {
+            let source = NativeView::fixture("word\n\nnext");
+            let active = RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            let follower =
+                RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            active.activate().unwrap();
+            follower.activate().unwrap();
+            select(&active, 3);
+            let state = follower.session.state();
+            let mut selection = state.tr();
+            selection.set_selection(TextSelection::create(state.doc(), 10, Some(8)));
+            follower.session.dispatch(selection).unwrap();
+
+            let verify = |text: &str, anchor: usize, head: usize| {
+                assert_eq!(bytes(&source), text.as_bytes());
+                let view = follower.native.snapshot().unwrap();
+                assert_eq!(view.selections.ranges, [(anchor, head)]);
+                let state = follower.session.state();
+                let full = Projection::parse(state.schema(), text.to_owned()).unwrap();
+                assert_eq!(state.doc(), &full.doc);
+                let selection = state.selection();
+                assert_eq!(
+                    (selection.anchor(), selection.head()),
+                    (anchor + 1, head + 1)
+                );
+                let p = follower.projection.borrow();
+                for (pos, byte) in [(selection.anchor(), anchor), (selection.head(), head)] {
+                    assert_eq!(p.source_position(pos), Some(byte));
+                    assert_eq!(p.rich_position(byte), full.rich_position(byte));
+                    assert_eq!(full.rich_position(byte), Some(pos));
+                }
+            };
+            verify("word\n\nnext", 9, 7);
+            let mut tr = active.session.state().tr();
+            tr.insert_text("X", None, None);
+            tr.set_origin(TransactionOrigin::Input);
+            active.session.dispatch(tr).unwrap();
+            verify("woXrd\n\nnext", 10, 8);
+            active.history(true);
+            verify("word\n\nnext", 9, 7);
+            active.history(false);
+            verify("woXrd\n\nnext", 10, 8);
+        });
+    }
+
+    #[test]
+    fn word_receipt_uses_the_committed_offset_only_for_siblings_of_this_store() {
+        run(|| {
+            let source = NativeView::fixture("aaaa");
+            let active = RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            active.activate().unwrap();
+            let other = NativeView::fixture("aaaa");
+            let _other_origin = other.sibling().unwrap();
+            let foreign = other.sibling().unwrap();
+            let left = RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            let right = RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            left.activate().unwrap();
+            right.activate().unwrap();
+            select(&left, 2);
+            select(&right, 4);
+            select(&active, 3);
+            let before = source.snapshot().unwrap().revision;
+            let mut tr = active.session.state().tr();
+            tr.insert_text("a", None, None);
+            tr.set_origin(TransactionOrigin::Input);
+            batch(|| active.session.dispatch(tr).unwrap());
+            let after = source.snapshot().unwrap();
+            assert_eq!(after.revision, before + 1);
+            assert_eq!(bytes(&source), b"aaaaa");
+            for (owner, pos) in [(&left, 2), (&right, 5)] {
+                assert_eq!(
+                    owner.native.following_offset(before, after.revision),
+                    Some(2)
+                );
+                assert_eq!(
+                    owner.native.following_offset(before, after.revision + 1),
+                    None
+                );
+                let state = owner.session.state();
+                assert_eq!(state.doc().text_content(), "aaaaa");
+                assert_eq!(state.selection().head(), pos);
+                assert_eq!(
+                    owner.native.snapshot().unwrap().selections.ranges,
+                    [(pos - 1, pos - 1)]
+                );
+            }
+            assert_eq!(active.native.following_offset(before, after.revision), None);
+            assert_eq!(foreign.following_offset(before, after.revision), None);
+            assert_eq!(
+                source.inspect(|s, id| s.history_depth(s.view(id).unwrap().doc).unwrap()),
+                (1, 0)
+            );
+            let serial = active.native.change_serial();
+            source.notify();
+            assert_eq!(left.native.following_offset(before, after.revision), None);
+            // Simulate the end of a superseded publish after a nested notification.
+            active
+                .native
+                .publish_rich_change(serial, &active.native.snapshot().unwrap(), Some(2));
+            assert_eq!(right.native.following_offset(before, after.revision), None);
+            active.history(true);
+            assert_eq!(bytes(&source), b"aaaa");
+            assert_eq!(left.session.state().doc().text_content(), "aaaa");
+            assert_eq!(right.session.state().doc().text_content(), "aaaa");
+        });
+    }
+
+    #[test]
+    fn deferred_follower_reconciles_missed_revisions_and_source_edits() {
+        run(|| {
+            let source = NativeView::fixture("word");
+            let active = RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            let follower =
+                RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            active.activate().unwrap();
+            follower.activate().unwrap();
+            select(&active, 3);
+            let before = source.snapshot().unwrap().revision;
+            follower.native.set_composing(true);
+            for text in ["X", "Y"] {
+                let mut tr = active.session.state().tr();
+                tr.insert_text(text, None, None);
+                tr.set_origin(TransactionOrigin::Input);
+                active.session.dispatch(tr).unwrap();
+            }
+            let after = source.snapshot().unwrap();
+            assert_eq!(after.revision, before + 2);
+            assert_eq!(
+                follower.native.following_offset(before, after.revision),
+                None
+            );
+            assert_eq!(follower.session.state().doc().text_content(), "word");
+            follower.native.set_composing(false);
+            assert_eq!(follower.session.state().doc().text_content(), "woXYrd");
+            let update = source
+                .edit(
+                    after.revision,
+                    after.view_epoch,
+                    vec![(2..2, "X".into())],
+                    ExternalSelections {
+                        primary: 0,
+                        ranges: vec![(3, 3)],
+                    },
+                    ExternalEditKind::Typing,
+                )
+                .unwrap();
+            source.notify();
+            assert_eq!(
+                follower
+                    .native
+                    .following_offset(after.revision, update.snapshot.revision),
+                None
+            );
+            assert_eq!(follower.session.state().doc().text_content(), "woXXYrd");
+        });
+    }
+
     #[test]
     fn external_source_view_updates_live_rich_projection_without_a_second_history() {
         run(|| {

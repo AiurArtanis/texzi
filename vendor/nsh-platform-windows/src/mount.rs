@@ -500,6 +500,11 @@ impl Mounter {
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
                 crate::input::command(surface, id, command);
             }
+            Command::Native { name, args } if name.as_ref() == "texziOverlayScrollbar" => {
+                if let Some(view) = view.filter(|view| view.kind() == ViewKind::Scroll) {
+                    crate::scroll::overlay::configure(view, args);
+                }
+            }
             Command::Native { name, args }
                 if matches!(
                     name.as_ref(),

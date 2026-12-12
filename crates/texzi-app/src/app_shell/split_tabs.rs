@@ -134,6 +134,8 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 current_color("tab-active-bg")
             }
         })
+        .transition_colors()
+        .duration(workbench_switch_motion::tab_duration)
         .child(side(shell.clone(), first, false, shelf, primary))
         .child(
             view()
@@ -144,10 +146,7 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 .pointer_events(PointerEvents::None),
         )
         .child(side(shell, second, true, shelf, primary))
-        .child(when(
-            move || !shelf && settings_tab.get() != SettingsTab::Active,
-            tab_ribbon,
-        ))
+        .child((!shelf).then(|| tab_ribbon(move || settings_tab.get() != SettingsTab::Active)))
 }
 
 fn side(
@@ -189,9 +188,10 @@ fn side(
                 .into_element()
         }
     };
+    let word_doc = doc.clone();
     let word = text(move || {
         path.with(|path| path.as_deref().and_then(file_stem))
-            .unwrap_or_else(|| format!("未命名-{id}"))
+            .unwrap_or_else(|| word_doc.untitled_name())
     })
     .min_w(px(0.0))
     .flex_shrink(1.0)
@@ -243,6 +243,8 @@ fn side(
             };
             color(foreground)
         })
+        .transition_colors()
+        .duration(workbench_switch_motion::tab_duration)
         .style_when(
             move || !shelf && selected(),
             |part| part.font_weight(FontWeight::MEDIUM),
@@ -323,6 +325,7 @@ fn side(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_shell::reading_column_tests::settle_layout;
     use nsh_core::{
         ApproxTextEngine, Core, EventKind, EventPayload, MountItem, NodeId, Size, ViewKind,
     };
@@ -360,6 +363,7 @@ mod tests {
     #[component]
     fn ShelfPairGeometryFixture() -> impl IntoElement {
         let shell = Shell::new();
+        let startup = shell.primary().expect("the starter tab").id;
         assert!(
             shell
                 .settings
@@ -372,6 +376,7 @@ mod tests {
                 Some(false),
             )
         });
+        shell.remove_tab(startup, CloseHistory::Forget);
         shell.activate_primary(first.id);
         let edge = if SHELF_DOWN.get() {
             tab_drag::Edge::Bottom
@@ -382,7 +387,7 @@ mod tests {
 
         let responsive = shell.clone();
         let inline = shell.clone();
-        view().relative().size_full().child(
+        view().relative().size_full().flex_row().child(
             when(
                 move || !window_metrics::sidebar_is_drawer(responsive.content_width()),
                 move || file_sidebar(inline.clone(), false),
@@ -604,35 +609,30 @@ mod tests {
         labels: &mut BTreeMap<String, NodeId>,
         mut geometry: Option<&mut ShelfGeometry>,
     ) {
-        for _ in 0..4 {
-            core.run_component_tasks();
-            if let Some(batch) = core.commit() {
-                for item in batch.items {
-                    if let Some(geometry) = geometry.as_deref_mut() {
-                        geometry.observe(&item);
-                    }
-                    match item {
-                        MountItem::ViewProps { id, props } => {
-                            if let Some(label) = props.accessibility.label {
-                                if label.as_ref() == OPEN_PAIR {
-                                    assert_eq!(props.focusable, Some(true));
-                                }
-                                labels.insert(label.to_string(), id);
-                            }
+        settle_layout(core, |item| {
+            if let Some(geometry) = geometry.as_deref_mut() {
+                geometry.observe(&item);
+            }
+            match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(label) = props.accessibility.label {
+                        if label.as_ref() == OPEN_PAIR {
+                            assert_eq!(props.focusable, Some(true));
                         }
-                        MountItem::AccessibilityLabel {
-                            id,
-                            label: Some(label),
-                        } => {
-                            labels.retain(|_, node| *node != id);
-                            labels.insert(label.to_string(), id);
-                        }
-                        MountItem::Delete { id } => labels.retain(|_, node| *node != id),
-                        _ => {}
+                        labels.insert(label.to_string(), id);
                     }
                 }
+                MountItem::AccessibilityLabel {
+                    id,
+                    label: Some(label),
+                } => {
+                    labels.retain(|_, node| *node != id);
+                    labels.insert(label.to_string(), id);
+                }
+                MountItem::Delete { id } => labels.retain(|_, node| *node != id),
+                _ => {}
             }
-        }
+        });
     }
 
     #[test]
@@ -757,8 +757,10 @@ mod tests {
                     .measure(pair_id)
                     .unwrap_or_else(|| panic!("{case}: pair {pair_id} was not laid out"));
                 assert!(contains(slot, pair), "{case} slot={slot:?} pair={pair:?}");
+                // The shelf gives the contents of this scroll slot a 1 DIP inset.
                 assert!(
-                    (slot.frame.size.width.0 - pair.frame.size.width.0).abs() <= 1.0,
+                    (pair.page.x.0 - slot.page.x.0 - 1.0).abs() <= 0.5
+                        && (slot.frame.size.width.0 - pair.frame.size.width.0 - 2.0).abs() <= 0.5,
                     "{case} slot={slot:?} pair={pair:?}"
                 );
                 widths.push(slot.frame.size.width.0);

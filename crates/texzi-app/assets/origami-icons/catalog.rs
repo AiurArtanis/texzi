@@ -1,4 +1,4 @@
-// Generated from the Origami Icon 61b05c0 manifest, ordered by ID.
+// Generated from the Origami Icon 50e3bf0 manifest, ordered by ID.
 #[rustfmt::skip]
 pub(super) const ASSETS: &[(&str, &str, &str)] = &[
     ("align-center", include_str!("outline/align-center.svg"), include_str!("duotone/align-center.svg")),
@@ -19,6 +19,7 @@ pub(super) const ASSETS: &[(&str, &str, &str)] = &[
     ("col-insert-left", include_str!("outline/col-insert-left.svg"), include_str!("duotone/col-insert-left.svg")),
     ("col-insert-right", include_str!("outline/col-insert-right.svg"), include_str!("duotone/col-insert-right.svg")),
     ("command", include_str!("outline/command.svg"), include_str!("duotone/command.svg")),
+    ("command-spotlight", include_str!("outline/command-spotlight.svg"), include_str!("duotone/command-spotlight.svg")),
     ("context-menu", include_str!("outline/context-menu.svg"), include_str!("duotone/context-menu.svg")),
     ("copy", include_str!("outline/copy.svg"), include_str!("duotone/copy.svg")),
     ("cut", include_str!("outline/cut.svg"), include_str!("duotone/cut.svg")),
@@ -70,6 +71,9 @@ pub(super) const ASSETS: &[(&str, &str, &str)] = &[
     ("select-all", include_str!("outline/select-all.svg"), include_str!("duotone/select-all.svg")),
     ("selection-filter", include_str!("outline/selection-filter.svg"), include_str!("duotone/selection-filter.svg")),
     ("settings", include_str!("outline/settings.svg"), include_str!("duotone/settings.svg")),
+    ("settings-editor", include_str!("outline/settings-editor.svg"), include_str!("duotone/settings-editor.svg")),
+    ("settings-files", include_str!("outline/settings-files.svg"), include_str!("duotone/settings-files.svg")),
+    ("settings-general", include_str!("outline/settings-general.svg"), include_str!("duotone/settings-general.svg")),
     ("sidebar-toggle", include_str!("outline/sidebar-toggle.svg"), include_str!("duotone/sidebar-toggle.svg")),
     ("source-mode", include_str!("outline/source-mode.svg"), include_str!("duotone/source-mode.svg")),
     ("split-vertical", include_str!("outline/split-vertical.svg"), include_str!("duotone/split-vertical.svg")),
@@ -84,6 +88,7 @@ pub(super) const ASSETS: &[(&str, &str, &str)] = &[
     ("toolbox", include_str!("outline/toolbox.svg"), include_str!("duotone/toolbox.svg")),
     ("trash", include_str!("outline/trash.svg"), include_str!("duotone/trash.svg")),
     ("typewriter-mode", include_str!("outline/typewriter-mode.svg"), include_str!("duotone/typewriter-mode.svg")),
+    ("ui-language", include_str!("outline/ui-language.svg"), include_str!("duotone/ui-language.svg")),
     ("undo", include_str!("outline/undo.svg"), include_str!("duotone/undo.svg")),
     ("update-download", include_str!("outline/update-download.svg"), include_str!("duotone/update-download.svg")),
     ("update-restart", include_str!("outline/update-restart.svg"), include_str!("duotone/update-restart.svg")),

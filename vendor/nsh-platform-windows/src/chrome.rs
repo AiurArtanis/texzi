@@ -13,11 +13,12 @@
 //!   style, following the app's appearance; non-client clicks on them are
 //!   handled here, never by `DefWindowProc`, which would draw Windows 95's.
 //! - **Drag regions** work with the system title bar too: a view marked
-//!   `windowDrag` answers `HTCAPTION` anywhere. A primary press there is
-//!   held with the mouse captured ([`WindowPress`]): moved past the
+//!   `windowDrag` answers `HTCAPTION` anywhere. A primary press there can
+//!   be held with the mouse captured ([`WindowPress`]): moved past the
 //!   system's drag rectangle, it becomes the system's move of the window;
 //!   released before that, it reaches the app as a click, so overlays see
-//!   a press outside them and close.
+//!   a press outside them and close. Texzi's passive title gap uses the
+//!   system's own move and double-click when nothing needs that release.
 //! - **Menus** are Win32 menus: the menu bar (`SetMenu`, not shown while
 //!   the title bar is hidden) and `TrackPopupMenuEx` for context menus,
 //!   both themed dark with the app (uxtheme's `SetPreferredAppMode` for the
@@ -1567,9 +1568,52 @@ pub(crate) struct WindowPress {
     view: crate::view::NshView,
 }
 
+/// The workbench's blank title leaf may act as the system caption. Its
+/// ContextMenu observes Touch for finger holds, with no mouse left action.
+fn passive_caption(surface: &Surface, hit: &crate::view::NshView) -> bool {
+    let title_gap = {
+        let state = hit.state();
+        state.kind == nsh_core::ViewKind::View
+            && state.props.test_id.as_deref() == Some("texzi.frame.title")
+            && state.props.window_drag == Some(true)
+            && state.events.contains(EventKind::ContextMenu)
+            && state.events.contains(EventKind::Touch)
+    };
+    if !title_gap || !hit.with_children(|children| children.is_empty()) {
+        return false;
+    }
+
+    // A shown PressOutside watcher adds Touch to its visual host. Walk
+    // through the drag boundary to the window root, even though the popup
+    // itself is a sibling of the title. Only the marked leaf's permanent
+    // ContextMenu Touch is exempt.
+    let root = surface.input_root();
+    let mut at = Some(hit.clone());
+    while let Some(view) = at {
+        let state = view.state();
+        let events = state.events;
+        if nsh_core::input::has_press(events)
+            || (view != *hit && events.contains(EventKind::Touch))
+            || events.contains(EventKind::PanStart)
+            || events.contains(EventKind::PanEnd)
+            || state.props.pan_activation.is_some()
+        {
+            return false;
+        }
+        drop(state);
+        if crate::keyboard::is_stop(&view) {
+            return false;
+        }
+        if view == root {
+            return true;
+        }
+        at = view.parent_view();
+    }
+    false
+}
+
 /// `WM_NCLBUTTONDOWN` on `HTCAPTION` at `pixels` / `at` (client pixels /
-/// points): held when a view of the app's that drags the window is there;
-/// `None` for the system's title bar, which moves the window at once.
+/// points). Return `None` when the system owns the caption gesture.
 fn hold_press(
     surface: &Surface,
     hwnd: HWND,
@@ -1578,6 +1622,9 @@ fn hold_press(
     screen: LPARAM,
 ) -> Option<LRESULT> {
     let view = crate::input::drag_view(surface, at.0, at.1)?;
+    if passive_caption(surface, &view) {
+        return None;
+    }
     // SAFETY: a plain call on this window.
     unsafe { SetCapture(hwnd) };
     *surface.input.window_press.borrow_mut() = Some(WindowPress {
@@ -2451,6 +2498,39 @@ pub struct TextMenuTarget {
     receiver: nsh_core::NodeId,
 }
 
+impl TextMenuTarget {
+    /// Only resume the saved editor if its window still owns the foreground
+    /// and no other control currently has focus.
+    pub fn restore_saved_editor(self, editor: nsh_core::NodeId) -> bool {
+        let Some(surface) = crate::surface::task_surface() else {
+            return false;
+        };
+        let Some(receiver) = surface.view(self.receiver) else {
+            return false;
+        };
+        let hwnd = crate::app_window::hwnd_showing(&surface, &receiver);
+        if hwnd == Default::default()
+            || crate::window::foreground() != hwnd
+            || crate::text_input::focused(&surface).is_some()
+            || crate::keyboard::focused_in(
+                &surface,
+                crate::app_window::window_of(&surface, &receiver),
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let mut node = Some(receiver);
+        while let Some(view) = node {
+            if view.id() == editor {
+                return finish_text_menu(self, None);
+            }
+            node = view.parent_view();
+        }
+        false
+    }
+}
+
 /// Captures the original field or key receiver on the engine's UI thread.
 pub fn focused_text_menu_target(host: nsh_core::NodeId) -> Option<TextMenuTarget> {
     let surface = crate::surface::task_surface()?;
@@ -3027,6 +3107,111 @@ mod tests {
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         reset_hover(&surface);
         assert!(!press_held(&surface, hwnd));
+    }
+
+    #[test]
+    fn only_passive_texzi_caption_passes_its_left_press_to_windows() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 240.0, 100.0);
+        let bar = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 240.0, 40.0),
+        );
+        bar.state_mut().props.window_drag = Some(true);
+        let blank = view(&bar, 3, ViewKind::View, rect(0.0, 0.0, 120.0, 40.0));
+        {
+            let mut state = blank.state_mut();
+            state.props.window_drag = Some(true);
+            state.props.test_id = Some("texzi.frame.title".into());
+            state.events.set(EventKind::ContextMenu, true);
+            // NSH's ContextMenu observes touch on its trigger, even while
+            // closed. Its mouse action is dispatched separately.
+            state.events.set(EventKind::Touch, true);
+        }
+        let control = view(&bar, 4, ViewKind::View, rect(120.0, 0.0, 40.0, 40.0));
+        control.state_mut().props.window_drag = Some(false);
+        control.state_mut().events.set(EventKind::Press, true);
+        let hwnd = HWND::default();
+        let left_press =
+            |x: i32| hold_press(&surface, hwnd, (x, 20), (x as f32, 20.0), pack(x, 20));
+        assert_eq!(
+            crate::input::drag_view(&surface, 20.0, 20.0),
+            Some(blank.clone())
+        );
+        assert!(crate::input::drag_context_menu(&surface, 20.0, 20.0));
+        assert!(crate::input::window_part(&surface, 140.0, 20.0).is_none());
+        let was_held = left_press(20).is_some();
+        let had_capture_state = press_held(&surface, hwnd);
+        press_cancelled(&surface, hwnd);
+        assert!(
+            !was_held && !had_capture_state,
+            "idle blank must defer to DefWindowProcW"
+        );
+
+        // Bookshelf paints the measured path above the same caption leaf.
+        let slot = view(&bar, 6, ViewKind::View, rect(0.0, 5.0, 120.0, 29.0));
+        let row = view(&slot, 7, ViewKind::View, rect(0.0, 0.0, 120.0, 29.0));
+        let crumb = view(&row, 8, ViewKind::View, rect(0.0, 0.0, 32.0, 26.0));
+        crumb.state_mut().props.window_drag = Some(false);
+        crumb.state_mut().events.set(EventKind::Press, true);
+        assert_eq!(
+            crate::input::drag_view(&surface, 90.0, 20.0),
+            Some(row.clone())
+        );
+        assert!(!crate::input::drag_context_menu(&surface, 90.0, 20.0));
+        assert!(left_press(90).is_some());
+        press_cancelled(&surface, hwnd);
+        row.state_mut().props.pointer_events = nsh_core::PointerEvents::BoxNone;
+        assert_eq!(
+            crate::input::drag_view(&surface, 90.0, 20.0),
+            Some(slot.clone())
+        );
+        slot.state_mut().props.pointer_events = nsh_core::PointerEvents::BoxNone;
+        assert_eq!(
+            crate::input::drag_view(&surface, 90.0, 20.0),
+            Some(blank.clone())
+        );
+        assert!(crate::input::drag_context_menu(&surface, 90.0, 20.0));
+        assert!(left_press(90).is_none() && !press_held(&surface, hwnd));
+        assert!(crate::input::window_part(&surface, 20.0, 20.0).is_none());
+        assert!(!crate::input::drag_context_menu(&surface, 20.0, 20.0));
+        slot.unparent();
+
+        // Core puts Touch on the watching overlay's visual host while it
+        // is mounted. The popup is a sibling of the bar, not a hit ancestor.
+        let popup = view(
+            &surface.root,
+            5,
+            ViewKind::View,
+            rect(24.0, 44.0, 150.0, 42.0),
+        );
+        popup.state_mut().events.set(EventKind::PressOutside, true);
+        surface.root.state_mut().events.set(EventKind::Touch, true);
+        assert!(left_press(20).is_some());
+        assert!(press_held(&surface, hwnd));
+        assert!(press_released(&surface, hwnd, (20.0, 20.0)));
+        assert!(!press_held(&surface, hwnd));
+        popup.unparent();
+        surface.root.state_mut().events.set(EventKind::Touch, false);
+        assert!(
+            left_press(20).is_none(),
+            "closing the popup restores native title handling"
+        );
+
+        // An ancestor can observe a primary press even when picking stopped
+        // at the nearer explicit drag marker. Keep arbitrary drag regions too.
+        bar.state_mut().events.set(EventKind::PressDown, true);
+        assert!(left_press(20).is_some());
+        press_cancelled(&surface, hwnd);
+        bar.state_mut().events.set(EventKind::PressDown, false);
+        blank.state_mut().events.set(EventKind::Press, true);
+        assert!(left_press(20).is_some());
+        press_cancelled(&surface, hwnd);
+        blank.state_mut().events.set(EventKind::Press, false);
+        assert!(left_press(180).is_some());
+        press_cancelled(&surface, hwnd);
     }
 
     /// A role-only item reads the translated label, else the English

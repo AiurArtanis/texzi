@@ -17,6 +17,7 @@
 //! [`ViewState::child_origin`] places each child at the mirror image of
 //! its frame, and keys are mirrored here.
 
+pub(crate) mod overlay;
 pub(crate) mod rich_thumb;
 
 use std::rc::Rc;
@@ -90,6 +91,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn moved(&self, offset: Point<Points>) {
+        overlay::activity(self.surface, self.view);
         self.view.moved();
         pin_sticky(self.surface, self.view);
         let scrolled =
@@ -385,7 +387,12 @@ pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) 
 /// True when [`draw_indicator`] may draw something for `state` (its
 /// indicator shows, or it is pulled down).
 pub(crate) fn indicates(state: &ViewState) -> bool {
-    state.scroll.as_ref().is_some_and(ScrollState::indicates)
+    state.scroll.as_ref().is_some_and(|scroll| {
+        state.overlay_scrollbar.as_ref().map_or_else(
+            || scroll.indicates(),
+            |overlay| (scroll.indicator && overlay.shown()) || scroll.y.0 < 0.0,
+        )
+    })
 }
 
 /// Whether a mouse press at `(x, y)` (view coordinates) grabs `view`'s
@@ -403,15 +410,25 @@ pub(crate) fn grabs_thumb(view: &NshView, x: f32, y: f32) -> bool {
 
 /// Reveal the indicator when the pointer reaches its draggable thumb.
 /// Moving over content must not restart the indicator's fade timer.
-pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
-    if !grabs_thumb(view, x, y) {
-        return;
+pub(crate) fn hovered(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) -> bool {
+    if view.state().overlay_scrollbar.is_some() {
+        overlay::hover(view, Some(point(Points(x), Points(y))));
+        return true;
     }
-    shared::hovered(&Host::new(surface, view));
+    if grabs_thumb(view, x, y) {
+        shared::hovered(&Host::new(surface, view));
+    }
+    false
+}
+
+pub(crate) fn hover_left(surface: &Rc<Surface>, view: &NshView) {
+    overlay::activity(surface, view);
+    overlay::hover(view, None);
 }
 
 /// The mouse grabbed `view`'s indicator ([`grabs_thumb`]).
 pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
+    overlay::dragging(view, true);
     shared::thumb_begin(&Host::new(surface, view));
 }
 
@@ -423,6 +440,8 @@ pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32
 
 /// The grabbed indicator was let go.
 pub(crate) fn thumb_end(surface: &Rc<Surface>, view: &NshView) {
+    overlay::activity(surface, view);
+    overlay::dragging(view, false);
     shared::thumb_end(&Host::new(surface, view));
 }
 
@@ -438,12 +457,20 @@ pub(crate) fn draw_indicator(cx: &mut DrawCx<'_>, view: &NshView, state: &ViewSt
     {
         draw_spinner(cx, center.x.0, center.y.0, progress, s.live.spin);
     }
-    if !s.indicator || s.live.alpha <= 0.0 {
+    if !s.indicator {
+        return;
+    }
+    let overlay = state.overlay_scrollbar.as_ref();
+    if !overlay.map_or(s.live.alpha > 0.0, overlay::Overlay::shown) {
         return;
     }
     let Some((rect, _)) = s.thumb_within(size, view.visible_bounds()) else {
         return;
     };
+    if overlay.is_some() {
+        overlay::draw(cx, state, rect, s.horizontal);
+        return;
+    }
     let (x, y, rw, rh) = (
         rect.origin.x.0,
         rect.origin.y.0,
@@ -743,6 +770,50 @@ mod tests {
             s.horizontal = horizontal;
         }
         view
+    }
+
+    #[test]
+    fn opt_in_changes_indicator_visibility_without_changing_native_grip() {
+        let vertical = scroll_view(300.0, 400.0, (300.0, 800.0), false);
+        let horizontal = scroll_view(300.0, 400.0, (600.0, 400.0), true);
+        vertical.state_mut().scroll.as_mut().unwrap().indicator = true;
+        horizontal.state_mut().scroll.as_mut().unwrap().indicator = true;
+        let native_thumb = || {
+            let state = vertical.state();
+            state
+                .scroll
+                .as_ref()
+                .unwrap()
+                .thumb(state.frame.size)
+                .unwrap()
+        };
+        let before = native_thumb();
+        let middle = before.0.origin.y.0 + before.0.size.height.0 / 2.0;
+        let grip = || {
+            (
+                grabs_thumb(&vertical, 288.0, middle),
+                grabs_thumb(&vertical, 287.0, middle),
+            )
+        };
+        assert_eq!(grip(), (true, false));
+        overlay::configure(
+            &vertical,
+            &serde_json::json!([
+                false,
+                false,
+                0x5b50e6ff_u32,
+                0x9b92ffff_u32,
+                0x181b25ff_u32,
+                0xe9edf6ff_u32,
+            ]),
+        );
+        assert_eq!(native_thumb(), before);
+        assert_eq!(grip(), (true, false));
+        assert!(!indicates(&vertical.state()));
+        overlay::hover(&vertical, Some(point(Points(288.0), Points(middle))));
+        assert!(indicates(&vertical.state()));
+        assert!(horizontal.state().overlay_scrollbar.is_none());
+        assert_eq!(grip(), (true, false));
     }
 
     #[test]

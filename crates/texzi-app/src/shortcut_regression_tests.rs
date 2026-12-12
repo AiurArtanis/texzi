@@ -54,6 +54,282 @@ fn SavePickerFixture() -> impl IntoElement {
 
 const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
 
+thread_local! {
+    static WRAPPED_RECTANGLE: Cell<bool> = const { Cell::new(false) };
+    static RECTANGLE_EDITOR: Cell<Option<ComponentRef<nsh_base::editor::Editor>>> = const { Cell::new(None) };
+    static RECTANGLE_SOURCE: RefCell<Option<Rc<NativeView>>> = const { RefCell::new(None) };
+}
+
+#[component]
+fn SourceRectangleFixture() -> impl IntoElement {
+    let text = format!(
+        "a\t中bcdef\nx\naz中bcdef\n{}",
+        format!("{}\n", "wide line ".repeat(20)).repeat(48)
+    );
+    let wrapped = WRAPPED_RECTANGLE.take();
+    let text = if wrapped {
+        format!("a\t中{}\ntail", "abcdef".repeat(10))
+    } else {
+        text
+    };
+    let reference = component_ref::<nsh_base::editor::Editor>();
+    RECTANGLE_EDITOR.set(Some(reference));
+    let source = NativeView::fixture(&text);
+    RECTANGLE_SOURCE.with(|slot| *slot.borrow_mut() = Some(source.clone()));
+    provide_context(source.buffer());
+    nsh_base::editor::editor()
+        .middle_button_rectangle(true)
+        .soft_wrap(wrapped)
+        .component_ref(&reference)
+        .font_family(Some(SharedString::from("monospace")))
+        .font_size(px(16.0))
+        .line_height(px(24.0))
+        .line_numbers(false)
+        .folding(false)
+        .size_full()
+}
+
+#[test]
+fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_release() {
+    rectangle_gesture(None);
+}
+
+#[test]
+fn wrapped_rectangle_includes_the_last_glyph_in_both_directions() {
+    rectangle_gesture(Some(false));
+    rectangle_gesture(Some(true));
+}
+
+fn rectangle_gesture(wrap_reverse: Option<bool>) {
+    use nsh_core::{
+        element::JsEvent,
+        time::{Clock, now},
+    };
+    use std::time::{Duration, SystemTime};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let viewport = Size::new(px(240.0), px(120.0));
+    let mut core = Core::new(ApproxTextEngine, viewport);
+    core.set_task_runtime(runtime.handle().clone());
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: viewport,
+        ..Default::default()
+    });
+    WRAPPED_RECTANGLE.set(wrap_reverse.is_some());
+    core.mount_root(&Root::new::<SourceRectangleFixture>(|| ()));
+
+    let mut rows = None;
+    let mut input = None;
+    let mut keys = None;
+    let mut settle = |core: &mut Core<ApproxTextEngine>| {
+        let mut scrolls = Vec::new();
+        let mut clipboard = Vec::new();
+        for _ in 0..8 {
+            core.run_component_tasks();
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::ViewProps { id, props }
+                            if props.test_id.as_deref()
+                                == Some("texzi.source.rectangle-selection") =>
+                        {
+                            rows = Some(id);
+                        }
+                        MountItem::Input { id, config }
+                            if config.multiline && config.caret_hidden =>
+                        {
+                            input = Some(id);
+                        }
+                        MountItem::Keymap(map) => keys = Some(map),
+                        MountItem::Command {
+                            command: Command::ScrollTo { x, y, .. },
+                            ..
+                        } => {
+                            scrolls.push((x, y));
+                        }
+                        MountItem::Command {
+                            command: Command::SetClipboard(text),
+                            ..
+                        } => clipboard.push(text),
+                        _ => {}
+                    }
+                }
+            }
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            for event in events {
+                match event {
+                    JsEvent::Event(
+                        id,
+                        kind @ (EventKind::Layout | EventKind::TextLayout),
+                        payload,
+                    ) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (rows, scrolls, input, keys.clone(), clipboard)
+    };
+    let (rows, _, input, ..) = settle(&mut core);
+    let rows = rows.expect("the mounted source rows receive rectangle gestures");
+    let input = input.expect("the mounted source editor owns a keyboard sink");
+    let origin = core.measure(rows).unwrap().page;
+    let source = RECTANGLE_SOURCE.with(|slot| slot.borrow_mut().take().unwrap());
+    let before = source.snapshot().unwrap();
+    let native = |core: &mut Core<ApproxTextEngine>, name: &str, x: f32, y: f32| {
+        assert!(core.component_event(
+            rows,
+            EventKind::NativeEvent,
+            &EventPayload::Native {
+                name: name.into(),
+                data: serde_json::json!([x, y, origin.x.0 + x, origin.y.0 + y]),
+            }
+        ));
+    };
+    let press = |core: &mut Core<ApproxTextEngine>, keys: &Keymap, name: &str| {
+        let stroke = Keystroke::parse_with(name, false).unwrap();
+        let binding = keys.find(stroke, true, false).fired().unwrap();
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64)),
+        ));
+    };
+    let reference = RECTANGLE_EDITOR.take().unwrap();
+    if let Some(reverse) = wrap_reverse {
+        use nsh_base::editor::{EditorApi, EditorPosition, EditorRange};
+        let (end, x) = super::reading_column_tests::inspect(&mut core, move || {
+            let api = reference.api::<EditorApi>().unwrap();
+            let start = EditorPosition::new(0, 0);
+            let span = |col| api.range_bounds(EditorRange::new(start, EditorPosition::new(0, col)));
+            let end = (1..63)
+                .find(|&col| span(col).len() > 1)
+                .expect("actual wrap")
+                - 1;
+            let first = span(end);
+            assert_eq!(first.len(), 1);
+            (
+                end as usize,
+                first[0].page_bounds.origin.x.0 + first[0].page_bounds.size.width.0 - origin.x.0
+                    + 1.0,
+            )
+        });
+        let raw = before.rope.to_string();
+        let byte = raw.char_indices().nth(end).unwrap().0;
+        let (from, to) = if reverse { (x, 0.0) } else { (0.0, x) };
+        native(&mut core, "texziRectangleBegin", from, 12.0);
+        native(&mut core, "texziRectangleMove", to, 12.0);
+        native(&mut core, "texziRectangleEnd", to, 12.0);
+        let sel = source.snapshot().unwrap();
+        assert!(sel.rectangular);
+        assert_eq!(
+            sel.selections.ranges,
+            vec![if reverse { (byte, 0) } else { (0, byte) }]
+        );
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        let keys = settle(&mut core).3.unwrap();
+        press(&mut core, &keys, "ctrl+c");
+        assert_eq!(settle(&mut core).4, [raw[..byte].to_string()]);
+        press(&mut core, &keys, "delete");
+        let keys = settle(&mut core).3.unwrap();
+        assert_eq!(source.snapshot().unwrap().rope.to_string(), raw[byte..]);
+        press(&mut core, &keys, "ctrl+z");
+        settle(&mut core);
+        let restored = source.snapshot().unwrap();
+        assert_eq!(restored.rope, before.rope);
+        assert_eq!(restored.selections, sel.selections);
+        return;
+    }
+    native(&mut core, "texziRectangleBegin", 50.0, 60.0);
+    native(&mut core, "texziRectangleMove", 18.0, 37.0);
+    let first = source.snapshot().unwrap();
+    assert!(first.view_epoch > before.view_epoch);
+    native(&mut core, "texziRectangleEnd", 18.0, 13.0);
+    let selected = source.snapshot().unwrap();
+    assert!(selected.view_epoch > first.view_epoch);
+    assert_eq!(selected.revision, before.revision);
+    assert_eq!(selected.selections.primary, 0);
+    assert_eq!(selected.selections.ranges.len(), 3);
+    assert_eq!(selected.selections.ranges[1], (12, 12));
+    for &(anchor, head) in [selected.selections.ranges[0], selected.selections.ranges[2]].iter() {
+        assert!(anchor > head, "the input was dragged to the left");
+    }
+    assert!(selected.rectangular);
+
+    // Route the three-row selection through the mounted editor's keymap and
+    // its real external Store, without attaching a system clipboard.
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    let mut shortened = before.rope.to_string();
+    let mut copied = Vec::new();
+    for &(anchor, head) in &selected.selections.ranges {
+        let range = anchor.min(head)..anchor.max(head);
+        copied.push(before.rope.byte_slice(range).to_string());
+    }
+    assert!(copied[1].is_empty());
+    for &(anchor, head) in selected.selections.ranges.iter().rev() {
+        shortened.replace_range(anchor.min(head)..anchor.max(head), "");
+    }
+    assert!(shortened.contains("\nx\n"));
+
+    let keys = settle(&mut core).3.expect("focused editor keymap");
+    press(&mut core, &keys, "delete");
+    let keys = settle(&mut core).3.unwrap();
+    let deleted = source.snapshot().unwrap();
+    assert_eq!(deleted.rope.to_string(), shortened);
+    assert!(!deleted.rectangular);
+    press(&mut core, &keys, "ctrl+z");
+    let keys = settle(&mut core).3.unwrap();
+    let restored = source.snapshot().unwrap();
+    assert_eq!(restored.rope, before.rope);
+    assert_eq!(restored.selections, selected.selections);
+    assert!(restored.rectangular);
+    press(&mut core, &keys, "ctrl+c");
+    assert_eq!(settle(&mut core).4, [copied.join("\n")]);
+    press(&mut core, &keys, "delete");
+    let keys = settle(&mut core).3.unwrap();
+    assert_eq!(source.snapshot().unwrap().rope.to_string(), shortened);
+    press(&mut core, &keys, "ctrl+z");
+    let keys = settle(&mut core).3.unwrap();
+    press(&mut core, &keys, "escape");
+    settle(&mut core);
+    let escaped = source.snapshot().unwrap();
+    assert_eq!(escaped.rope, before.rope);
+    assert_eq!(escaped.selections.ranges.len(), 1);
+    assert!(!escaped.rectangular);
+
+    native(&mut core, "texziRectangleBegin", 18.0, 13.0);
+    native(&mut core, "texziRectangleMove", 270.0, 145.0);
+    settle(&mut core);
+    clock.advance_to(now() + Duration::from_millis(16));
+    let (_, scrolls, ..) = settle(&mut core);
+    assert!(scrolls.iter().any(|(x, _)| x.0 > 0.0), "{scrolls:?}");
+    assert!(scrolls.iter().any(|(_, y)| y.0 > 0.0), "{scrolls:?}");
+    native(&mut core, "texziRectangleEnd", 270.0, 145.0);
+    settle(&mut core);
+    let released = source.snapshot().unwrap();
+    clock.advance_to(now() + Duration::from_millis(16));
+    assert!(settle(&mut core).1.is_empty());
+    assert_eq!(source.snapshot().unwrap().selections, released.selections);
+    assert_eq!(released.revision, escaped.revision);
+}
+
 struct GuardedEditorFixture<C>(PhantomData<C>);
 
 impl<C: Component<Props = ()>> Component for GuardedEditorFixture<C> {
@@ -492,6 +768,7 @@ fn large_import_status_follows_the_active_document_in_wide_and_compact_groups() 
 
 #[test]
 fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
+    use super::spotlight::{CARD_ID, SCRIM_ID};
     use nsh_core::{
         desktop::{WindowMode, WindowPlacement, WindowState},
         geometry::{Bounds, point},
@@ -519,6 +796,8 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     let title_menu = Cell::new(None);
     let workspace_menu = Cell::new(None);
     let sidebar = Cell::new(None);
+    let card = Cell::new(None);
+    let scrim = Cell::new(None);
     let search_nodes = |core: &mut Core<ApproxTextEngine>| {
         let mut nodes = Vec::new();
         for _ in 0..5 {
@@ -526,6 +805,11 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = item {
+                        match props.test_id.as_deref() {
+                            Some(CARD_ID) => card.set(Some(id)),
+                            Some(SCRIM_ID) => scrim.set(Some(id)),
+                            _ => {}
+                        }
                         match props.accessibility.label.as_deref() {
                             Some(super::SPOTLIGHT_LABEL) if !nodes.contains(&id) => nodes.push(id),
                             Some("菜单") => title_menu.set(Some(id)),
@@ -574,17 +858,16 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
         .filter_map(|id| core.measure(id).map(|rect| (id, rect)))
         .find(|(_, measure)| measure.page.y.0 >= 38.0)
         .expect("quick input below the title");
-    assert!(input.frame.size.width.0 > 280.0);
-    assert!(input.page.x.0 >= 8.0);
-    assert!(input.page.x.0 + input.frame.size.width.0 <= 321.0 - 8.0);
+    let card_box = core.measure(card.get().unwrap()).unwrap();
+    assert_eq!(card_box.page.x, px(14.0));
+    assert_eq!(card_box.frame.size.width, px(293.0));
+    assert!(input.frame.size.width.0 >= card_box.frame.size.width.0 - 40.0);
+    assert!(input.page.x.0 > card_box.page.x.0);
+    assert!(input.page.x.0 + input.frame.size.width.0 < 321.0 - 14.0);
     assert!(core.presses_on_native(input_id, input.page).is_empty());
 
     let at_trigger = point(button.page.x + px(3.0), button.page.y + px(3.0));
-    let outside = core.presses_on_native(trigger, at_trigger);
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    assert!(core.presses_on_native(trigger, at_trigger).is_empty());
     search_nodes(&mut core);
     assert!(
         core.measure(input_id).is_some(),
@@ -599,15 +882,15 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
         .into_iter()
         .find(|&id| id != trigger)
         .expect("the trigger reopens Spotlight");
-    let outside = core.presses_beyond_root(point(px(2.0), px(400.0)));
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    let scrim_id = scrim.get().unwrap();
+    let scrim_box = core.measure(scrim_id).unwrap();
+    assert_eq!(scrim_box.page, point(px(0.0), px(0.0)));
+    assert_eq!(scrim_box.frame.size, size);
+    assert!(core.component_event(scrim_id, EventKind::Press, &EventPayload::None));
     search_nodes(&mut core);
     assert!(
         core.measure(reopened).is_none(),
-        "outside press closed Spotlight"
+        "pressing the scrim closed Spotlight"
     );
 
     assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
@@ -618,11 +901,7 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     let menu = title_menu.get().unwrap();
     let frame = core.measure(menu).unwrap();
     let at_menu = point(frame.page.x + px(3.0), frame.page.y + px(3.0));
-    let outside = core.presses_on_native(menu, at_menu);
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    assert!(core.presses_on_native(menu, at_menu).is_empty());
     search_nodes(&mut core);
     assert!(core.measure(input).is_some());
     assert!(core.component_event(menu, EventKind::Press, &EventPayload::None));

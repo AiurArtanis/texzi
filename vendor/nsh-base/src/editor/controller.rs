@@ -23,7 +23,10 @@ use super::{
     state::{Font, State},
     types::{Selection, Selections},
 };
-use crate::sink_text::{sink_edit, utf16_to_byte};
+use crate::{
+    initial_scroll::InitialScroll,
+    sink_text::{sink_edit, utf16_to_byte},
+};
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
@@ -51,9 +54,17 @@ struct Drag {
     /// The scroll offsets at the press (the rows move under the pointer as
     /// they scroll).
     scroll: Point<Points>,
-    /// Where an Alt+Shift press was in the rows' box: the drag makes a block
-    /// selection from there.
+    /// Where the rectangle gesture began in the rows' box.
     block: Option<Point<Points>>,
+    middle: Option<MiddleRectangle>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MiddleRectangle {
+    revision: u64,
+    epoch: u64,
+    viewport: Size<Points>,
+    started: bool,
 }
 
 /// What the native input that takes typed text holds.
@@ -99,6 +110,8 @@ pub(crate) struct Ed {
     pub(crate) scroll_y: Signal<Points>,
     /// The horizontal scroll view's offset.
     pub(crate) scroll_x: Signal<Points>,
+    pub(crate) initial_x: Signal<InitialScroll>,
+    pub(crate) initial_y: Signal<InitialScroll>,
     /// The vertical scroll view's size.
     pub(crate) viewport: Signal<Size<Points>>,
     /// The width the text area shows (wrapping and horizontal scrolling).
@@ -188,6 +201,16 @@ impl Ed {
         state.set_language(language, syntax);
         state.reported = Some((state.buffer.version(), text));
         let sel_history = SelectionHistory::new(&state.selections);
+        let initial_scroll = props
+            .initial_scroll_offset
+            .get_untracked()
+            .unwrap_or_default();
+        let initial_x = if props.soft_wrap.get_untracked() {
+            InitialScroll::Settled
+        } else {
+            InitialScroll::new(initial_scroll.x)
+        };
+        let initial_y = InitialScroll::new(initial_scroll.y);
         let ed = Ed {
             st: Rc::new(RefCell::new(state)),
             props,
@@ -196,8 +219,10 @@ impl Ed {
             hl_rev: signal(0),
             sel_rev: signal(0),
             marks_rev: signal(0),
-            scroll_y: signal(px(0.0)),
-            scroll_x: signal(px(0.0)),
+            scroll_y: signal(initial_y.offset().unwrap_or_default()),
+            scroll_x: signal(initial_x.offset().unwrap_or_default()),
+            initial_x: signal(initial_x),
+            initial_y: signal(initial_y),
             viewport: signal(Size::default()),
             text_width: signal(px(0.0)),
             text_viewport_span: signal((0.0, 0.0)),
@@ -263,7 +288,7 @@ impl Ed {
                         st.changed(&changes);
                         st.selections = st.buffer.take_external_selection().unwrap();
                     } else {
-                        st.selections = snapshot.selections.internal();
+                        st.selections = snapshot.internal_selections();
                         st.buffer.external_epoch = snapshot.view_epoch;
                     }
                 }
@@ -273,7 +298,7 @@ impl Ed {
                     ed.marks_rev.update(|r| *r += 1);
                     ed.schedule_highlight();
                 }
-                ed.bump_selection();
+                ed.sel_rev.update(|r| *r += 1);
             });
         }
     }
@@ -476,6 +501,7 @@ impl Ed {
     }
 
     pub(crate) fn bump_selection(&self) {
+        self.st.borrow_mut().selections.clear_rectangle();
         self.sel_rev.update(|r| *r += 1);
     }
 
@@ -530,7 +556,7 @@ impl Ed {
                 ed.sel_rev.get();
                 let st = ed.st.borrow();
                 let all = st.selections.all();
-                all.len() > 1 || all.iter().any(|s| !s.is_empty())
+                st.selections.is_rectangular() || all.len() > 1 || all.iter().any(|s| !s.is_empty())
             })
         };
         let ed = self.clone();
@@ -549,17 +575,31 @@ impl Ed {
 
     /// Runs `command` at the selections.
     pub(crate) fn run(&self, command: Command) {
+        if command == Command::SingleSelection
+            && self.drag.get().is_some_and(|drag| drag.block.is_some())
+        {
+            self.release();
+        }
+        let rectangle = self.st.borrow().selections.is_rectangular();
         let outcome = {
             let mut st = self.st.borrow_mut();
             let page = st.page_rows(self.viewport.get_untracked().height);
             st.editing(page, |e| e.run(command))
         };
+        if command == Command::SingleSelection && rectangle && outcome == Outcome::Nothing {
+            self.bump_selection();
+            self.report_selections();
+        }
         self.after(outcome);
     }
 
     /// What follows a command: the state brought up to date, the view
     /// told, the app told, the caret shown.
     pub(crate) fn after(&self, outcome: Outcome) {
+        self.after_selection(outcome, false);
+    }
+
+    fn after_selection(&self, outcome: Outcome, pointer: bool) {
         match outcome {
             Outcome::Nothing => {}
             Outcome::Moved => {
@@ -578,7 +618,7 @@ impl Ed {
                     self.bump_text();
                 }
                 self.bump_selection();
-                self.report_selections();
+                self.report_selection(pointer);
                 self.report_search_position();
                 self.report_folds();
                 self.show_caret();
@@ -593,7 +633,7 @@ impl Ed {
                     self.sel_history.borrow_mut().reset(&st.selections);
                 }
                 self.bump_text();
-                self.bump_selection();
+                self.sel_rev.update(|r| *r += 1);
                 self.marks_rev.update(|r| *r += 1);
                 self.report_text();
                 self.report_selections();
@@ -1073,31 +1113,30 @@ impl Ed {
     // The clipboard.
 
     pub(crate) fn copy(&self) {
-        let (text, line_wise) = {
-            let mut st = self.st.borrow_mut();
-            st.editing(1, |e| e.copy())
-        };
+        let (text, line_wise) = self.st.borrow_mut().editing(1, |e| e.copy_selections());
+        if text.is_empty() {
+            return;
+        }
         *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
         drop(set_clipboard(text));
     }
 
     pub(crate) fn cut(&self) {
-        let (text, line_wise, outcome) = {
-            let mut st = self.st.borrow_mut();
-            st.editing(1, |e| e.cut())
-        };
-        *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        let (text, line_wise, outcome) = self.st.borrow_mut().editing(1, |e| e.cut_selections());
+        if !text.is_empty() {
+            *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
+            drop(set_clipboard(text));
+        }
         self.after(outcome);
     }
 
     /// Pastes `text` (what the sink reports a paste of).
     pub(crate) fn paste(&self, text: &str) {
         let line_wise = self.line_copy.borrow().as_deref() == Some(text);
-        let outcome = {
-            let mut st = self.st.borrow_mut();
-            st.editing(1, |e| e.paste(text, line_wise))
-        };
+        let outcome = self
+            .st
+            .borrow_mut()
+            .editing(1, |e| e.paste_selections(text, line_wise));
         self.after(outcome);
     }
 
@@ -1121,7 +1160,7 @@ impl Ed {
         clicks: u32,
     ) {
         self.focus();
-        let selection = {
+        {
             let mut st = self.st.borrow_mut();
             let offset = st.offset_at(at);
             let word_chars = st.language.word_chars;
@@ -1172,11 +1211,10 @@ impl Ed {
                 shift: at - page,
                 scroll: self.scroll_offset(),
                 block: block.then_some(at),
+                middle: None,
             }));
-            st.selections.primary()
-        };
-        let _ = selection;
-        self.after(Outcome::Moved);
+        }
+        self.after_selection(Outcome::Moved, true);
     }
 
     /// The scroll views' offsets.
@@ -1184,19 +1222,99 @@ impl Ed {
         Point::new(self.scroll_x.get_untracked(), self.scroll_y.get_untracked())
     }
 
+    pub(crate) fn begin_middle_rectangle(&self, at: Point<Points>, page: Point<Points>) {
+        let st = self.st.borrow();
+        let viewport = self.viewport.get_untracked();
+        if self.drag.get().is_some()
+            || st.composition.is_some()
+            || viewport.width <= Points::ZERO
+            || viewport.height <= Points::ZERO
+        {
+            return;
+        }
+        self.drag.set(Some(Drag {
+            origin: st.selections.primary(),
+            clicks: 1,
+            shift: at - page,
+            scroll: self.scroll_offset(),
+            block: Some(at),
+            middle: Some(MiddleRectangle {
+                revision: st.buffer.version(),
+                epoch: st.buffer.external_epoch,
+                viewport,
+                started: false,
+            }),
+        }));
+    }
+
+    pub(crate) fn move_middle_rectangle(&self, page: Point<Points>) {
+        if self.drag.get().is_some_and(|drag| drag.middle.is_some()) {
+            self.drag_to(page);
+        }
+    }
+
+    pub(crate) fn end_middle_rectangle(&self, page: Option<Point<Points>>) {
+        if let Some(page) = page {
+            self.move_middle_rectangle(page);
+        }
+        if let Some(drag) = self.drag.get()
+            && let Some(middle) = drag.middle
+        {
+            if middle.started {
+                self.release();
+            } else {
+                self.drag.set(None);
+            }
+        }
+    }
+
     /// The pointer moved to `page` (in the root view) while pressed.
     pub(crate) fn drag_to(&self, page: Point<Points>) {
-        let Some(drag) = self.drag.get() else { return };
+        let Some(mut drag) = self.drag.get() else {
+            return;
+        };
         let at = page + drag.shift + (self.scroll_offset() - drag.scroll);
         if let Some(from) = drag.block {
-            {
-                let mut st = self.st.borrow_mut();
-                let block = st.block_selection(from, at);
-                st.selections = block;
+            if let Some(mut middle) = drag.middle {
+                let current = {
+                    let st = self.st.borrow();
+                    st.composition.is_none()
+                        && st.buffer.version() == middle.revision
+                        && st.buffer.external_epoch == middle.epoch
+                        && self.viewport.get_untracked() == middle.viewport
+                };
+                if !current {
+                    self.autoscroll.borrow_mut().stop();
+                    self.drag.set(None);
+                    return;
+                }
+                if !middle.started {
+                    let motion = page + drag.shift - from;
+                    if motion.x.0.abs().max(motion.y.0.abs()) < 3.0 {
+                        return;
+                    }
+                    self.focus();
+                    self.st.borrow_mut().buffer.break_undo_group();
+                    middle.started = true;
+                    drag.middle = Some(middle);
+                    self.drag.set(Some(drag));
+                }
             }
-            self.bump_selection();
-            self.report_selections();
-            self.show_caret();
+            let mut st = self.st.borrow_mut();
+            st.selections = st.block_selection(from, at);
+            drop(st);
+            self.sel_rev.update(|r| *r += 1);
+            self.report_selection(true);
+            if let Some(mut middle) = drag.middle
+                && self.drag.get().is_some()
+            {
+                // Reporting a different selection advances the Store's view epoch.
+                middle.epoch = self.st.borrow().buffer.external_epoch;
+                drag.middle = Some(middle);
+                self.drag.set(Some(drag));
+            }
+            // Keep the physical pointer at its column as both scroll views move.
+            self.follow_drag_edge(page);
             return;
         }
         {
@@ -1227,7 +1345,7 @@ impl Ed {
             st.selections = Selections::new(all, index);
         }
         self.bump_selection();
-        self.report_selections();
+        self.report_selection(true);
         // Past the viewport's edge the view scrolls on its own, rather than
         // jumping to the caret.
         self.follow_drag_edge(page);
@@ -1291,6 +1409,7 @@ impl Ed {
         });
         if !focused {
             self.drag.set(None);
+            self.autoscroll.borrow_mut().stop();
             self.completion_blurred();
         }
         self.restart_blink();
@@ -1517,29 +1636,41 @@ impl Ed {
     }
 
     pub(crate) fn report_selections(&self) {
+        self.report_selection(false);
+    }
+
+    fn report_selection(&self, pointer: bool) {
         // The external document publishes its selection synchronously. Let
         // its observers read the editor after the selection is reconciled.
         batch(|| {
             let mut st = self.st.borrow_mut();
             if let Some(ext) = st.buffer.external.clone() {
-                match ext.0.select(
-                    st.buffer.version(),
-                    st.buffer.external_epoch,
-                    super::ExternalSelections::from_internal(&st.selections),
-                ) {
+                let revision = st.buffer.version();
+                let epoch = st.buffer.external_epoch;
+                let selections = super::ExternalSelections::from_internal(&st.selections);
+                let rectangular = st.selections.is_rectangular();
+                let result = if rectangular {
+                    ext.0.select_rectangle(revision, epoch, selections, pointer)
+                } else if pointer {
+                    ext.0.select_from_pointer(revision, epoch, selections)
+                } else {
+                    ext.0.select(revision, epoch, selections)
+                };
+                match result {
                     Ok(snapshot) => {
                         st.buffer.external_epoch = snapshot.view_epoch;
                         if super::ExternalSelections::from_internal(&st.selections)
                             != snapshot.selections
+                            || rectangular != snapshot.rectangular
                         {
-                            st.selections = snapshot.selections.internal();
+                            st.selections = snapshot.internal_selections();
                         }
                     }
                     Err(error) => {
                         log::error!("texzi selection rejected: {error}");
                         if let Ok(snapshot) = ext.0.snapshot() {
                             st.buffer.external_epoch = snapshot.view_epoch;
-                            st.selections = snapshot.selections.internal();
+                            st.selections = snapshot.internal_selections();
                         }
                     }
                 }
@@ -1645,7 +1776,12 @@ impl Ed {
     ) -> Option<Points> {
         let top = self.rows_top.get_untracked();
         let y = self.scroll_y.get_untracked();
-        let anchor = if self.props.anchor_wrap_reflow.get_untracked() && y > top {
+        // The saved offset already belongs to the incoming layout. Before the
+        // viewport acknowledges it, the old display can still have one empty row.
+        let anchor = if self.initial_y.get_untracked().offset().is_none()
+            && self.props.anchor_wrap_reflow.get_untracked()
+            && y > top
+        {
             let line_height = state.line_height().0.max(1.0);
             let caret = keep_visible_caret
                 .then(|| {

@@ -14,16 +14,27 @@ mod reorder;
 mod search;
 pub(crate) use files::SaveError;
 pub(crate) use files::{
-    MAX_EDIT_BYTES, PrepareError, PreparedFile, SourcePreparation, line_limit_message,
+    MAX_EDIT_BYTES, MAX_RECOVERY_TEXT_BYTES, PrepareError, PreparedFile, RecoveryText,
+    SourcePreparation, check_recovery_text_size, line_limit_message,
 };
 pub(crate) use search::SearchScope;
+
+// Only the latest notification on this Store can describe an insertion.
+// The receiving view reads the byte from its own committed snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RichInsert {
+    doc: doc::DocId,
+    origin: doc::ViewId,
+    revision: u64,
+    at: usize,
+}
 
 pub struct Owner {
     loading_history: std::cell::Cell<bool>,
     search_scopes: search::ScopeRegistry,
     heading_spaces: heading_spaces::History,
     store: RefCell<doc::Store>,
-    changed: Signal<u64>,
+    changed: Signal<(u64, Option<RichInsert>)>,
     clock: Instant,
     files: RefCell<files::FileState>,
 }
@@ -33,6 +44,8 @@ pub struct NativeView {
     view: doc::ViewId,
     composing: Signal<bool>,
     selection_changed: Signal<u64>,
+    // Scrolling can advance a Store view epoch without changing the selection.
+    pointer_selection_revision: Signal<Option<u64>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -71,10 +84,10 @@ impl CursorFeedback {
         let selected = self.selected;
         match self.position {
             CursorPosition::LineColumn { line, column } if selected == 0 => {
-                format!("转到行/列（当前：行 {line}，列 {column}）")
+                format!("转到行与列，当前第 {line} 行第 {column} 列")
             }
             CursorPosition::LineColumn { line, column } => {
-                format!("转到行/列（当前：行 {line}，列 {column}，已选中 {selected} 个字符）")
+                format!("转到行与列，当前第 {line} 行第 {column} 列，已选中 {selected} 个字符")
             }
             CursorPosition::Multiple(count) if selected == 0 => {
                 format!("{count} 个光标（无选中字符）")
@@ -107,6 +120,55 @@ fn grapheme_count(rope: &Rope, range: Range<usize>) -> usize {
 }
 
 impl NativeView {
+    pub(crate) fn change_serial(&self) -> u64 {
+        self.owner.changed.get_untracked().0
+    }
+
+    pub(crate) fn publish_rich_change(
+        &self,
+        serial: u64,
+        after: &ExternalSnapshot,
+        at: Option<usize>,
+    ) {
+        // A synchronous session subscriber may already have edited or saved.
+        let hint = at.and_then(|at| {
+            if serial != self.change_serial() {
+                return None;
+            }
+            self.inspect(|store, origin| {
+                let view = store.view(origin).ok()?;
+                let current = store.snapshot(view.doc).ok()?;
+                (current.revision.0 == after.revision && view.epoch == after.view_epoch).then_some(
+                    RichInsert {
+                        doc: view.doc,
+                        origin,
+                        revision: after.revision,
+                        at,
+                    },
+                )
+            })
+        });
+        self.changed(hint);
+    }
+
+    fn changed(&self, hint: Option<RichInsert>) {
+        self.owner.changed.update(|(seq, latest)| {
+            *seq = seq.wrapping_add(1);
+            *latest = hint;
+        });
+    }
+
+    pub(crate) fn following_offset(&self, previous: u64, current: u64) -> Option<usize> {
+        let hint = self.owner.changed.get_untracked().1?;
+        if hint.origin == self.view
+            || hint.revision != current
+            || previous.checked_add(1)? != current
+        {
+            return None;
+        }
+        self.inspect(|store, view| (store.view(view).ok()?.doc == hint.doc).then_some(hint.at))
+    }
+
     pub(crate) fn edit_scoped(
         &self,
         revision: u64,
@@ -176,7 +238,7 @@ impl NativeView {
                 search_scopes: RefCell::default(),
                 heading_spaces: RefCell::default(),
                 store: RefCell::new(store),
-                changed: signal(0),
+                changed: signal((0, None)),
                 clock: Instant::now(),
                 files: RefCell::new(file_state),
             }),
@@ -184,6 +246,7 @@ impl NativeView {
             history_target: RefCell::default(),
             composing: signal(false),
             selection_changed: signal(0),
+            pointer_selection_revision: signal(None),
         }))
     }
     pub fn buffer(self: &Rc<Self>) -> ExternalBuffer {
@@ -288,8 +351,23 @@ impl NativeView {
     }
 
     pub(crate) fn notify_cursor_selection(&self) {
-        self.selection_changed
-            .update(|value| *value = value.wrapping_add(1));
+        batch(|| {
+            self.clear_pointer_selection();
+            self.selection_changed
+                .update(|value| *value = value.wrapping_add(1));
+        });
+    }
+
+    pub(crate) fn note_pointer_selection(&self, revision: u64) {
+        self.pointer_selection_revision.set(Some(revision));
+    }
+
+    pub(crate) fn selection_from_pointer(&self, revision: u64) -> bool {
+        self.pointer_selection_revision.get() == Some(revision)
+    }
+
+    pub(crate) fn clear_pointer_selection(&self) {
+        self.pointer_selection_revision.set(None);
     }
     pub fn trace_state(&self, action: &str) {
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() != Some(std::ffi::OsStr::new("1")) {
@@ -339,6 +417,7 @@ impl NativeView {
             history_target: RefCell::default(),
             composing: signal(false),
             selection_changed: signal(0),
+            pointer_selection_revision: signal(None),
         }))
     }
     fn read(&self, store: &doc::Store) -> Result<ExternalSnapshot, String> {
@@ -348,6 +427,7 @@ impl NativeView {
             revision: s.revision.0,
             view_epoch: v.epoch,
             rope: s.body.source().clone(),
+            rectangular: v.selection.rectangular,
             selections: ExternalSelections {
                 primary: v.selection.primary,
                 ranges: v
@@ -450,6 +530,55 @@ impl ExternalDocument for NativeView {
         epoch: u64,
         selections: ExternalSelections,
     ) -> Result<ExternalSnapshot, String> {
+        self.apply_selection(revision, epoch, selections, false, false)
+    }
+    fn select_from_pointer(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+    ) -> Result<ExternalSnapshot, String> {
+        self.apply_selection(revision, epoch, selections, true, false)
+    }
+    fn select_rectangle(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+        pointer: bool,
+    ) -> Result<ExternalSnapshot, String> {
+        self.apply_selection(revision, epoch, selections, pointer, true)
+    }
+    fn can_history(&self) -> (bool, bool) {
+        let s = self.owner.store.borrow();
+        s.view(self.view)
+            .and_then(|v| s.history_depth(v.doc))
+            .map(|(u, r)| (u > 0, r > 0))
+            .unwrap_or_default()
+    }
+    fn fence(&self) {
+        let mut s = self.owner.store.borrow_mut();
+        if let Ok(v) = s.view(self.view) {
+            let _ = s.fence(v.doc, doc::FenceReason::Navigation);
+        }
+    }
+    fn track(&self) {
+        self.owner.changed.get();
+    }
+    fn notify(&self) {
+        self.changed(None);
+    }
+}
+
+impl NativeView {
+    fn apply_selection(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+        pointer: bool,
+        rectangular: bool,
+    ) -> Result<ExternalSnapshot, String> {
         let mut store = self.owner.store.borrow_mut();
         let v = store.view(self.view).map_err(err)?;
         let s = store.snapshot(v.doc).map_err(err)?;
@@ -463,6 +592,7 @@ impl ExternalDocument for NativeView {
             &s,
             doc::SelectionSet {
                 primary: selections.primary,
+                rectangular,
                 selections: selections
                     .ranges
                     .into_iter()
@@ -484,31 +614,17 @@ impl ExternalDocument for NativeView {
         if changed {
             store.set_selection(v.id, v.epoch, set).map_err(err)?;
         }
-        let snapshot = self.read(&store);
+        let snapshot = self.read(&store)?;
         drop(store);
-        if changed {
-            self.notify_cursor_selection();
-        }
-        snapshot
-    }
-    fn can_history(&self) -> (bool, bool) {
-        let s = self.owner.store.borrow();
-        s.view(self.view)
-            .and_then(|v| s.history_depth(v.doc))
-            .map(|(u, r)| (u > 0, r > 0))
-            .unwrap_or_default()
-    }
-    fn fence(&self) {
-        let mut s = self.owner.store.borrow_mut();
-        if let Ok(v) = s.view(self.view) {
-            let _ = s.fence(v.doc, doc::FenceReason::Navigation);
-        }
-    }
-    fn track(&self) {
-        self.owner.changed.get();
-    }
-    fn notify(&self) {
-        self.owner.changed.update(|x| *x = x.wrapping_add(1));
+        batch(|| {
+            if changed {
+                self.notify_cursor_selection();
+            }
+            if pointer {
+                self.note_pointer_selection(snapshot.revision);
+            }
+        });
+        Ok(snapshot)
     }
 }
 

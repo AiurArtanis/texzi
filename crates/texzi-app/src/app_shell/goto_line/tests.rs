@@ -20,7 +20,6 @@ mod list_continuation;
 
 const INPUT: &str = "目标行号或行:列";
 const ACCEPT: &str = "转到指定行列";
-const CANCEL: &str = "取消转到行列";
 const SELECT_FIRST: &str = "fixture group 1";
 const SELECT_SECOND: &str = "fixture group 2";
 const REMEMBER_FORM: &str = "fixture capture callback";
@@ -131,6 +130,7 @@ fn Fixture() -> impl IntoElement {
 struct Mounted {
     core: Core<ApproxTextEngine>,
     labels: BTreeMap<NodeId, String>,
+    dialog_grouping: BTreeMap<NodeId, Option<bool>>,
     gutter_descriptions: BTreeMap<NodeId, String>,
     drawn_text: BTreeMap<NodeId, String>,
     keys: Option<Arc<Keymap>>,
@@ -138,6 +138,7 @@ struct Mounted {
     autofocus: Vec<NodeId>,
     source: Option<Sources>,
     inputs: BTreeSet<NodeId>,
+    reading_columns: BTreeSet<NodeId>,
     native_view_events: bool,
 }
 
@@ -174,6 +175,7 @@ impl Mounted {
         let mut this = Self {
             core,
             labels: BTreeMap::new(),
+            dialog_grouping: BTreeMap::new(),
             gutter_descriptions: BTreeMap::new(),
             drawn_text: BTreeMap::new(),
             keys: None,
@@ -181,6 +183,7 @@ impl Mounted {
             autofocus: Vec::new(),
             source: None,
             inputs: BTreeSet::new(),
+            reading_columns: BTreeSet::new(),
             native_view_events,
         };
         this.pump();
@@ -207,6 +210,13 @@ impl Mounted {
                             self.inputs.insert(id);
                         }
                         MountItem::ViewProps { id, props } => {
+                            if props.accessibility.role == AccessibilityRole::Dialog {
+                                self.dialog_grouping
+                                    .insert(id, props.accessibility.accessible);
+                            }
+                            if props.test_id.as_deref() == Some("texzi.editor.reading-column") {
+                                self.reading_columns.insert(id);
+                            }
                             if props.test_id.as_deref() == Some("rich-editor-source-line") {
                                 self.gutter_descriptions.insert(
                                     id,
@@ -241,7 +251,9 @@ impl Mounted {
                             self.gutter_descriptions.remove(&id);
                             self.drawn_text.remove(&id);
                             self.labels.remove(&id);
+                            self.dialog_grouping.remove(&id);
                             self.inputs.remove(&id);
+                            self.reading_columns.remove(&id);
                         }
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::Command {
@@ -380,19 +392,29 @@ impl Mounted {
             head
         })
     }
+
+    fn editor_bounds(&self) -> Vec<Bounds<Points>> {
+        self.reading_columns
+            .iter()
+            .map(|id| {
+                let measure = self.core.measure(*id).expect("attached reading column");
+                Bounds::new(measure.page, measure.frame.size)
+            })
+            .collect()
+    }
 }
 
 #[test]
 fn narrow_cursor_feedback_follows_the_selected_editor_group() {
     let mut mounted = Mounted::new();
     mounted.click(PREPARE_SELECTIONS);
-    let first = "3 个光标，共选中 4 个字符";
+    let first = "3 个光标，共选中 4 个字符，快捷键 Ctrl+G";
     assert!(mounted.node(first).is_some());
     assert!(mounted.node("3 光标·选4").is_some());
 
     mounted.click(SELECT_SECOND);
     assert!(mounted.node(first).is_none());
-    let second = "转到行/列（当前：行 4，列 2，已选中 3 个字符）";
+    let second = "转到行与列，当前第 4 行第 2 列，已选中 3 个字符，快捷键 Ctrl+G";
     assert!(mounted.node(second).is_some());
     assert!(mounted.node("4:2 · 选3").is_some());
 
@@ -495,17 +517,25 @@ fn rich_cursor_feedback_counts_rendered_characters_and_hard_breaks() {
 #[test]
 fn delayed_panel_focus_does_not_override_a_control_focused_in_the_same_editor_group() {
     let mut mounted = Mounted::new();
-    for control in [ACCEPT, CANCEL] {
+    for accept in [true, false] {
         mounted.key("ctrl+g");
-        if control == ACCEPT {
+        if accept {
             mounted.input_event(EventKind::ChangeText, "4:9");
+            let button = mounted.node(ACCEPT).unwrap();
+            assert!(
+                mounted
+                    .core
+                    .component_event(button, EventKind::Press, &EventPayload::None)
+            );
+        } else {
+            let input = mounted.node(INPUT).unwrap();
+            let payload = EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]);
+            assert!(
+                mounted
+                    .core
+                    .component_event(input, EventKind::KeyPress, &payload)
+            );
         }
-        let button = mounted.node(control).unwrap();
-        assert!(
-            mounted
-                .core
-                .component_event(button, EventKind::Press, &EventPayload::None)
-        );
         mounted.settle(false);
         assert!(mounted.node(INPUT).is_none());
         let outside = mounted.node(REMEMBER_FORM).unwrap();
@@ -527,21 +557,23 @@ fn delayed_panel_focus_does_not_override_a_control_focused_in_the_same_editor_gr
 #[test]
 fn go_to_line_status_and_confirm_use_graphemes_and_keep_ime_and_errors_inline() {
     let mut mounted = Mounted::new();
-    let label = "转到行/列（当前：行 1，列 1）";
+    let label = "转到行与列，当前第 1 行第 1 列，快捷键 Ctrl+G";
     let button = mounted.core.measure(mounted.node(label).unwrap()).unwrap();
     assert!(button.page.x.0 >= 0.0);
     assert!(button.page.x.0 + button.frame.size.width.0 <= 335.0);
     mounted.click(label);
     assert!(mounted.node(ACCEPT).is_some());
-    assert!(mounted.node(CANCEL).is_some());
+    assert!(mounted.node("取消转到行列").is_none());
     let unchanged = mounted.carets();
 
     mounted.input_event(EventKind::SubmitEditing, "14");
     assert!(mounted.node("行号超出文档").is_some());
+    let dialog = mounted.node(CARD_TITLE).unwrap();
+    assert_eq!(mounted.dialog_grouping.get(&dialog), Some(&None));
     assert_eq!(mounted.carets(), unchanged);
     assert!(mounted.focus.contains(&mounted.node(INPUT).unwrap()));
 
-    mounted.input_event(EventKind::ChangeText, "1:3");
+    mounted.input_event(EventKind::ChangeText, "1：3");
     assert!(mounted.node("行号超出文档").is_none());
     mounted.composition(true);
     mounted.input_event(EventKind::SubmitEditing, "1:3");
@@ -551,17 +583,25 @@ fn go_to_line_status_and_confirm_use_graphemes_and_keep_ime_and_errors_inline() 
     mounted.click(ACCEPT);
     assert!(mounted.node(INPUT).is_none());
     assert_eq!(mounted.carets(), [BODY.find('b').unwrap(), unchanged[1]]);
-    assert!(mounted.node("转到行/列（当前：行 1，列 3）").is_some());
+    assert!(
+        mounted
+            .node("转到行与列，当前第 1 行第 3 列，快捷键 Ctrl+G")
+            .is_some()
+    );
 
     mounted.click(SELECT_SECOND);
     mounted.key("ctrl+g");
-    mounted.input_event(EventKind::SubmitEditing, "4:9");
+    mounted.input_event(EventKind::SubmitEditing, "4,9");
     assert!(mounted.node(INPUT).is_none());
     assert_eq!(
         mounted.carets(),
         [BODY.find('b').unwrap(), BODY.find("def").unwrap()]
     );
-    assert!(mounted.node("转到行/列（当前：行 4，列 9）").is_some());
+    assert!(
+        mounted
+            .node("转到行与列，当前第 4 行第 9 列，快捷键 Ctrl+G")
+            .is_some()
+    );
     mounted.key("ctrl+g");
     mounted.input_event(EventKind::SubmitEditing, "13");
     assert!(mounted.node(INPUT).is_none());
@@ -575,10 +615,16 @@ fn go_to_line_status_and_confirm_use_graphemes_and_keep_ime_and_errors_inline() 
 fn go_to_line_old_callbacks_do_not_refocus_a_returned_group_or_close_a_new_form() {
     let mut mounted = Mounted::new();
     mounted.key("ctrl+g");
+    let card = mounted.node(CARD_TITLE).unwrap();
+    let height = mounted.core.measure(card).unwrap().frame.size.height;
     mounted.click(REMEMBER_FORM);
     mounted.click(SELECT_SECOND);
     mounted.click(SELECT_FIRST);
     assert!(mounted.node(STALE_TARGET).is_some());
+    assert_eq!(
+        mounted.core.measure(card).unwrap().frame.size.height,
+        height
+    );
     let before = mounted.carets();
     mounted.focus.clear();
     mounted.click(STALE_SUBMIT);
@@ -587,16 +633,12 @@ fn go_to_line_old_callbacks_do_not_refocus_a_returned_group_or_close_a_new_form(
     assert_eq!(mounted.carets(), before);
 
     mounted.key("ctrl+g");
+    assert!(mounted.node(STALE_TARGET).is_none());
     mounted.click(STALE_SUBMIT);
     assert!(mounted.node(INPUT).is_some());
     assert_eq!(mounted.carets(), before);
 
     mounted.escape_from_button(ACCEPT);
-    assert!(mounted.node(INPUT).is_none());
-    assert_eq!(mounted.carets(), before);
-
-    mounted.key("ctrl+g");
-    mounted.escape_from_button(CANCEL);
     assert!(mounted.node(INPUT).is_none());
     assert_eq!(mounted.carets(), before);
 
@@ -609,4 +651,53 @@ fn go_to_line_old_callbacks_do_not_refocus_a_returned_group_or_close_a_new_form(
     );
     assert!(mounted.node(INPUT).is_none());
     assert_eq!(mounted.carets(), before);
+}
+
+#[test]
+fn go_to_line_floats_without_resizing_either_editor_and_only_expands_for_errors() {
+    for width in [335.0_f32, 960.0] {
+        let mut mounted = Mounted::with_width(width);
+        mounted.focus.clear();
+        mounted.click(SELECT_SECOND);
+        let origin = *mounted.focus.last().expect("second editor receives focus");
+        let before = mounted.editor_bounds();
+        assert_eq!(before.len(), 2);
+        let carets = mounted.carets();
+
+        mounted.key("ctrl+g");
+        let card = mounted.node(CARD_TITLE).expect("accessible floating card");
+        let frame = mounted.core.measure(card).unwrap();
+        let card_width = 368.0_f32.min(width - 24.0);
+        assert!((frame.frame.size.width.0 - card_width).abs() < 0.1);
+        assert!((frame.page.x.0 - (width - card_width) / 2.0).abs() < 0.1);
+        assert!((frame.page.y.0 - 44.0).abs() < 0.1);
+        let compact_height = frame.frame.size.height;
+        assert!(mounted.autofocus.contains(&mounted.node(INPUT).unwrap()));
+        assert!(mounted.node(INVALID_POSITION).is_none());
+        assert_eq!(mounted.editor_bounds(), before);
+
+        mounted.input_event(EventKind::ChangeText, "abc");
+        assert_eq!(
+            mounted.core.measure(card).unwrap().frame.size.height,
+            compact_height
+        );
+        mounted.click(ACCEPT);
+        assert!(mounted.node(INVALID_POSITION).is_some());
+        assert!(mounted.core.measure(card).unwrap().frame.size.height > compact_height);
+        assert_eq!(mounted.editor_bounds(), before);
+        assert_eq!(mounted.carets(), carets);
+
+        mounted.input_event(EventKind::ChangeText, "4:9");
+        assert!(mounted.node(INVALID_POSITION).is_none());
+        assert_eq!(
+            mounted.core.measure(card).unwrap().frame.size.height,
+            compact_height
+        );
+        mounted.focus.clear();
+        mounted.escape_from_button(ACCEPT);
+        assert!(mounted.node(CARD_TITLE).is_none());
+        assert!(mounted.focus.contains(&origin));
+        assert_eq!(mounted.editor_bounds(), before);
+        assert_eq!(mounted.carets(), carets);
+    }
 }

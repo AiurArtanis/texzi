@@ -1,7 +1,11 @@
 use super::*;
 use crate::origami::sticky_toolbar_paint;
 use nsh_base::rich_editor::{state::Selection, view::EditorSession};
+use nsh_core::{color::rgb, element::tokens};
 use std::{cell::RefCell, collections::BTreeMap};
+
+#[cfg(test)]
+mod press_tests;
 
 pub(super) const HEIGHT: f32 = 39.0;
 
@@ -236,16 +240,25 @@ fn format_tool(
 pub(super) struct SelectionTarget {
     session: EditorSession,
     revision: u64,
+    store_revision: Option<u64>,
     selection: Selection,
 }
 
 impl SelectionTarget {
+    // An external edit can rebuild EditorState at revision zero in the same
+    // session. Bind a delayed action to the Store version actually on screen.
+    fn store_revision(doc: &Document) -> Option<u64> {
+        let revision = doc.source.body_snapshot()?.revision.0;
+        doc.gate.with_visible_projection(revision, |_| revision)
+    }
+
     pub(super) fn capture(doc: &Document) -> Self {
         let session = doc.gate.session();
         let state = session.state();
         Self {
             session,
             revision: state.revision(),
+            store_revision: Self::store_revision(doc),
             selection: state.selection().clone(),
         }
     }
@@ -256,6 +269,9 @@ impl SelectionTarget {
         self.session == session
             && self.revision == state.revision()
             && &self.selection == state.selection()
+            && self
+                .store_revision
+                .is_some_and(|revision| Self::store_revision(doc) == Some(revision))
     }
 }
 
@@ -283,6 +299,73 @@ impl ToolbarPress {
     }
 }
 
+fn toolbar_icon_button(
+    tool: Tool,
+    active: impl Fn() -> bool + Clone + 'static,
+) -> nsh_base::ButtonElement {
+    icon_button_base(29.0)
+        .app_class("group")
+        .accessibility_label(tool.label)
+        .selected(active.clone())
+        .child(
+            // The painted face scales without changing the button's hit area.
+            view()
+                .test_id("texzi.rich.toolbar-action-face")
+                .accessible(false)
+                .size_full()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .app_class(concat!(
+                    "group-hover:bg-(--pill-hover) group-selected:bg-(--selected-bg) ",
+                    "group-selected:ring-1 group-selected:ring-(--iris-border) ",
+                    "group-focus-visible:ring-2 group-focus-visible:ring-(--iris) ring-inset ",
+                    "group-disabled:bg-(--control-face) ",
+                    "motion-safe:group-active:scale-95 motion-safe:transition-transform ",
+                    "motion-safe:duration-60",
+                ))
+                .group_active(|style| style.bg(toolbar_pressed_fill))
+                // System Highlight is shared by hover and press, even with motion disabled.
+                .style_when(
+                    || tokens().number("workbench-high-contrast") == Some(1.0),
+                    |style| {
+                        style.group_active(|s| {
+                            s.inset_ring(px(3.0))
+                                .inset_ring_color(|| color("selected-text"))
+                        })
+                    },
+                )
+                .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active)),
+        )
+}
+
+fn toolbar_pressed_fill() -> AdaptiveColor {
+    if tokens().number("workbench-high-contrast") == Some(1.0) {
+        color("sidebar-accent")
+    } else {
+        AdaptiveColor::new(
+            rgb(0x5b50e6).to_hsla().alpha(0.16),
+            rgb(0x9b92ff).to_hsla().alpha(0.22),
+        )
+    }
+}
+
+fn selected_format(gate: &ModeGate, source: &NativeView, glyph: &str) -> bool {
+    let mark = match glyph {
+        "bold" => "bold",
+        "italic" => "italic",
+        "strikethrough" => "strike",
+        "inline-code" => "code",
+        _ => return false,
+    };
+    let Some(session) = gate.visible_session() else {
+        return false;
+    };
+    gate.selection_view().track_selection();
+    let _ = source.body_snapshot();
+    session.is_active(Some(mark), None)
+}
+
 fn toolbar_action(
     shell: Rc<Shell>,
     doc: Rc<Document>,
@@ -298,20 +381,10 @@ fn toolbar_action(
     let down = doc.clone();
     let released = target.clone();
     let state = doc.clone();
-    let active = move || {
-        let mark = match tool.glyph {
-            "bold" => "bold",
-            "italic" => "italic",
-            "strikethrough" => "strike",
-            _ => return false,
-        };
-        state.gate.selection_view().track_selection();
-        let _ = state.source.body_snapshot();
-        state.gate.session().is_active(Some(mark), None)
-    };
-    icon_button_base(29.0)
-        .accessibility_label(tool.label)
-        .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active))
+    let active = computed(move || {
+        state.is_markdown() && selected_format(&state.gate, &state.source, tool.glyph)
+    });
+    toolbar_icon_button(tool, move || active.get())
         .disabled(move || unavailable.get().is_some())
         .accessibility_hint(move || unavailable.get())
         .on_press_down(move |_: &()| {
@@ -382,4 +455,33 @@ pub(super) fn format_availability<'a>(
     }
     let _ = doc.gate.selection_view().has_selection();
     crate::rich_commands::availability_all(&doc.gate, &doc.source, doc.editable_body_ready(), ids)
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn selected_format_binding_survives_source_mount_and_rich_reentry() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let source = NativeView::fixture("**bold** plain\n");
+        source.go_to_line_column(1, 5).unwrap();
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let bound_gate = gate.clone();
+        let selection = computed(move || selected_format(&bound_gate, &source, TOOLS[0].glyph));
+        assert!(selection.get());
+
+        gate.to_source();
+        assert!(!gate.rich_mode.get(), "{}", gate.status.get());
+        gate.source_mounted();
+        // A pending binding may still read once before the rich toolbar is removed.
+        assert!(!selection.get());
+
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert!(selection.get());
+    }
 }

@@ -187,9 +187,16 @@ impl Shell {
         }
         let modes = &self.writing_modes;
         match mode {
-            Mode::Typewriter => modes.typewriter.update(|state| {
-                state.enabled = !state.enabled;
-                state.generation = state.generation.wrapping_add(1);
+            Mode::Typewriter => batch(|| {
+                if !modes.typewriter.get_untracked().enabled
+                    && let Some(doc) = self.current()
+                {
+                    doc.gate.selection_view().clear_pointer_selection();
+                }
+                modes.typewriter.update(|state| {
+                    state.enabled = !state.enabled;
+                    state.generation = state.generation.wrapping_add(1);
+                });
             }),
             Mode::Spotlight => {
                 if !nsh_core::element::reduce_motion() {
@@ -437,6 +444,9 @@ pub(super) fn editor_layer(
         let native = target.gate.selection_view();
         let _ = native.has_selection();
         let snapshot = native.snapshot().ok()?;
+        if native.selection_from_pointer(snapshot.revision) {
+            return None;
+        }
         let footprint = viewport.get();
         (footprint.1 > 0.0).then_some((
             snapshot.revision,

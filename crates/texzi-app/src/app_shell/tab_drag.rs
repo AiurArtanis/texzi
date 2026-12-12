@@ -2,9 +2,10 @@ use super::*;
 use std::collections::BTreeMap;
 use tab_actions::{Row, Target};
 
-const DRAG_DISTANCE: f32 = 5.0;
-const EDGE_DISTANCE: f32 = 62.0;
-const DETACH_DISTANCE: f32 = 16.0;
+const DRAG_DISTANCE: f32 = 6.0;
+const EDGE_FRACTION: f32 = 0.25;
+const DETACH_DISTANCE: f32 = 36.0;
+const MARKER_WIDTH: f32 = 2.5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Edge {
@@ -113,11 +114,13 @@ fn joined(a: Bounds<Points>, b: Bounds<Points>) -> Bounds<Points> {
 
 fn preview_for(body: Bounds<Points>, edge: Edge) -> Bounds<Points> {
     let (x, y, width, height) = rect(body);
+    let side = width * EDGE_FRACTION;
+    let end = height * EDGE_FRACTION;
     match edge {
-        Edge::Left => rectangle(x, y, width * 0.5, height),
-        Edge::Right => rectangle(x + width * 0.5, y, width * 0.5, height),
-        Edge::Top => rectangle(x, y, width, height * 0.5),
-        Edge::Bottom => rectangle(x, y + height * 0.5, width, height * 0.5),
+        Edge::Left => rectangle(x, y, side, height),
+        Edge::Right => rectangle(x + width - side, y, side, height),
+        Edge::Top => rectangle(x, y, width, end),
+        Edge::Bottom => rectangle(x, y + height - end, width, end),
     }
 }
 
@@ -126,8 +129,8 @@ fn edge_at(body: Bounds<Points>, point: Point<Points>) -> Option<Edge> {
         return None;
     }
     let (x, y, width, height) = rect(body);
-    let x_distance = (width * 0.22).min(EDGE_DISTANCE);
-    let y_distance = (height * 0.22).min(EDGE_DISTANCE);
+    let x_distance = width * EDGE_FRACTION;
+    let y_distance = height * EDGE_FRACTION;
     [
         (Edge::Left, point.x.0 - x, x_distance),
         (Edge::Right, x + width - point.x.0, x_distance),
@@ -140,6 +143,19 @@ fn edge_at(body: Bounds<Points>, point: Point<Points>) -> Option<Edge> {
     .map(|(edge, _, _)| edge)
 }
 
+fn outside_client(window: Size<Points>, point: Point<Points>) -> bool {
+    window.width.0 > 0.0
+        && window.height.0 > 0.0
+        && (point.x.0 <= -DETACH_DISTANCE
+            || point.y.0 <= -DETACH_DISTANCE
+            || point.x.0 >= window.width.0 + DETACH_DISTANCE
+            || point.y.0 >= window.height.0 + DETACH_DISTANCE)
+}
+
+fn drag_started(delta: Point<Points>) -> bool {
+    delta.x.0.hypot(delta.y.0) >= DRAG_DISTANCE
+}
+
 fn resolve(
     zones: &Zones,
     source: Row,
@@ -147,11 +163,7 @@ fn resolve(
     point: Point<Points>,
     split_available: bool,
 ) -> Option<Drop> {
-    let outside = point.x.0 < -DETACH_DISTANCE
-        || point.y.0 < -DETACH_DISTANCE
-        || point.x.0 > window.width.0 + DETACH_DISTANCE
-        || point.y.0 > window.height.0 + DETACH_DISTANCE;
-    if outside {
+    if outside_client(window, point) {
         return Some(Drop::Detach);
     }
     if let Some(strip) = zones.strip.filter(|area| area.contains(&point)) {
@@ -191,15 +203,15 @@ fn resolve(
         let marker = if vertical {
             rectangle(
                 x + 4.0,
-                boundary.clamp(y, (y + height - 2.0).max(y)),
+                boundary.clamp(y, (y + height - MARKER_WIDTH).max(y)),
                 (width - 8.0).max(0.0),
-                2.0,
+                MARKER_WIDTH,
             )
         } else {
             rectangle(
-                boundary.clamp(x, (x + width - 2.0).max(x)),
+                boundary.clamp(x, (x + width - MARKER_WIDTH).max(x)),
                 y + 4.0,
-                2.0,
+                MARKER_WIDTH,
                 (height - 8.0).max(0.0),
             )
         };
@@ -220,6 +232,9 @@ fn resolve(
 fn start(shell: Rc<Shell>, source: Target, anchor: ElementRef, position: Point<Points>) {
     let state = &shell.tab_drag;
     cancel(&shell);
+    if source == Target::Settings {
+        shell.settings_view.begin_tab_drag();
+    }
     let vertical_tabs = shell.is_bookshelf();
     let sequence = state.sequence.get().wrapping_add(1);
     state.sequence.set(sequence);
@@ -279,19 +294,23 @@ fn moved(shell: &Shell, position: Point<Points>) {
     let Some(drag) = state.drag.get_untracked() else {
         return;
     };
-    let destination = state.zones.borrow().as_ref().and_then(|zones| {
-        (!tab_actions::interactions_blocked(shell) && tab_actions::exists(shell, drag.source))
-            .then(|| {
+    let window = nsh_core::element::window();
+    let destination =
+        if tab_actions::interactions_blocked(shell) || !tab_actions::exists(shell, drag.source) {
+            None
+        } else if outside_client(window, position) {
+            Some(Drop::Detach)
+        } else {
+            state.zones.borrow().as_ref().and_then(|zones| {
                 resolve(
                     zones,
                     tab_actions::visual_row(shell, drag.source),
-                    nsh_core::element::window(),
+                    window,
                     position,
                     tab_actions::split_available(shell, drag.source),
                 )
             })
-            .flatten()
-    });
+        };
     state.drag.set(Some(Drag {
         position,
         destination,
@@ -346,14 +365,33 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View 
     let begin = shell.clone();
     let next = shell.clone();
     let stop = shell.clone();
+    let paint = shell.clone();
+    let shift = computed(move || {
+        let Some(drag) = paint.tab_drag.drag.get() else {
+            return (0.0, 0.0);
+        };
+        let row = tab_actions::visual_row(&paint, target);
+        if row == tab_actions::visual_row(&paint, drag.source)
+            || !matches!(drag.destination, Some(Drop::Reorder { before: Some(before), .. }) if before == row)
+        {
+            return (0.0, 0.0);
+        }
+        if paint.is_bookshelf() {
+            (0.0, 6.0)
+        } else {
+            (6.0, 0.0)
+        }
+    });
     trigger
         .element_ref(&here)
+        .translate_x(move || DefiniteLength::from(px(shift.get().0)))
+        .translate_y(move || DefiniteLength::from(px(shift.get().1)))
+        .app_class("motion-safe:transition-transform motion-safe:duration-[110ms]")
         .claim_touches(TouchClaim::on_move().ask(move |request: &ClaimRequest| {
             if tab_actions::interactions_blocked(&ask) || !tab_actions::exists(&ask, target) {
                 return;
             }
-            let delta = request.event.gesture.delta;
-            if delta.x.0.hypot(delta.y.0) >= DRAG_DISTANCE {
+            if drag_started(request.event.gesture.delta) {
                 request.claim();
             }
         }))
@@ -374,10 +412,15 @@ pub(super) fn preview(shell: Rc<Shell>) -> impl IntoElement {
         let (area, split) = match drag.destination? {
             Drop::Reorder { marker, .. } => (marker, false),
             Drop::Split { area, .. } => (area, true),
-            Drop::Detach => return None,
+            Drop::Detach => return Some(detach_preview(&shell, drag).into_element()),
         };
         Some(
             view()
+                .test_id(if split {
+                    "texzi.tabs.drop-split"
+                } else {
+                    "texzi.tabs.drop-order"
+                })
                 .absolute()
                 .left(area.origin.x)
                 .top(area.origin.y)
@@ -391,14 +434,148 @@ pub(super) fn preview(shell: Rc<Shell>) -> impl IntoElement {
                     view.rounded(px(8.0))
                         .border(px(2.0))
                         .border_color(|| color("iris"))
-                }),
+                })
+                .child((!split).then(|| indicator_caps(area)))
+                .into_element(),
         )
     })
+}
+
+fn indicator_caps(area: Bounds<Points>) -> impl IntoElement {
+    let vertical = area.size.height >= area.size.width;
+    view()
+        .absolute()
+        .inset_0()
+        .children([false, true].map(|end| {
+            view()
+                .absolute()
+                .w(px(6.0))
+                .h(px(6.0))
+                .rounded_full()
+                .bg(|| color("iris"))
+                .when(vertical, |v| v.left(px((MARKER_WIDTH - 6.0) * 0.5)))
+                .when(!vertical, |v| v.top(px((MARKER_WIDTH - 6.0) * 0.5)))
+                .when(vertical && end, |v| v.bottom(px(-2.0)))
+                .when(vertical && !end, |v| v.top(px(-2.0)))
+                .when(!vertical && end, |v| v.right(px(-2.0)))
+                .when(!vertical && !end, |v| v.left(px(-2.0)))
+        }))
+}
+
+fn detach_preview(shell: &Shell, drag: Drag) -> impl IntoElement {
+    const WIDTH: f32 = 214.0;
+    const HEIGHT: f32 = 112.0;
+    let window = nsh_core::element::window();
+    let name = match drag.source {
+        Target::Settings => "设置".into(),
+        Target::Document(id) => shell.docs.with(|docs| {
+            docs.iter()
+                .find(|doc| doc.id == id)
+                .map_or_else(String::new, |doc| doc.name())
+        }),
+        Target::Secondary(id) => shell
+            .split
+            .get()
+            .filter(|doc| doc.id == id)
+            .map_or_else(String::new, |doc| doc.name()),
+    };
+    let left =
+        (drag.position.x.0 - WIDTH * 0.5).clamp(8.0, (window.width.0 - WIDTH - 8.0).max(8.0));
+    let top = (drag.position.y.0 - 16.0).clamp(8.0, (window.height.0 - HEIGHT - 8.0).max(8.0));
+    view()
+        .test_id("texzi.tabs.detach-preview")
+        .absolute()
+        .left(px(left))
+        .top(px(top))
+        .w(px(WIDTH))
+        .h(px(HEIGHT))
+        .z_index(15)
+        .p(px(12.0))
+        .gap(px(5.0))
+        .pointer_events(PointerEvents::None)
+        .accessible(false)
+        .rounded(px(10.0))
+        .border(px(1.5))
+        .border_color(|| color("iris"))
+        .bg(|| color("paper"))
+        .child(text("拖出为独立 Texzi 窗口").font_weight(FontWeight::SEMIBOLD))
+        .child(
+            text(name)
+                .min_w(px(0.0))
+                .number_of_lines(1)
+                .text_overflow(EllipsizeMode::Tail),
+        )
+        .child(
+            text("松手移动 · Esc 取消")
+                .text_size(px(font_size("meta")))
+                .text_color(secondary_foreground),
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static DRAG_SOURCE: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    #[component]
+    fn PreviewFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        shell.settings_tab.set(SettingsTab::Active);
+        shell.tab_drag.drag.set(Some(Drag {
+            sequence: 1,
+            source: Target::Settings,
+            anchor: shell.tab_drag.strip,
+            position: point(px(636.0), px(155.0)),
+            destination: Some(Drop::Detach),
+        }));
+        DRAG_SOURCE.set(Some(shell.clone()));
+        view().size_full().child(preview(shell))
+    }
+
+    #[test]
+    fn the_mounted_detach_preview_fits_the_client_and_escape_keeps_the_settings_tab() {
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem,
+            element::{Environment, Root},
+        };
+        let window = size(px(600.0), px(420.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_environment(Environment {
+            window,
+            os: nsh_core::platform::Os::Windows,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<PreviewFixture>(|| ()));
+        let mut ghost = None;
+        let mut has_title = false;
+        settle_layout(&mut core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("texzi.tabs.detach-preview") =>
+            {
+                ghost = Some(id)
+            }
+            MountItem::Text { text, .. } if text.visible_text() == "设置" => has_title = true,
+            _ => {}
+        });
+        let ghost = ghost.unwrap();
+        let frame = core.measure(ghost).unwrap();
+        assert_eq!(frame.frame.size, size(px(214.0), px(112.0)));
+        assert!(frame.page.x.0 >= 0.0 && frame.page.x.0 + frame.frame.size.width.0 <= 600.0);
+        assert!(has_title);
+        let shell = DRAG_SOURCE.with(|source| source.take().unwrap());
+        inspect(&mut core, move || {
+            shell.handle_escape();
+            release(&shell, point(px(636.0), px(155.0)));
+            assert!(shell.settings_active());
+            assert!(!shell.handoff_pending.get());
+        });
+        settle_layout(&mut core, |_| {});
+        assert!(core.measure(ghost).is_none());
+    }
 
     #[test]
     fn only_the_edge_previews_split_and_outside_client_detaches() {
@@ -412,10 +589,10 @@ mod tests {
         let window = Size::new(px(600.0), px(420.0));
         let source = Row::Document(1);
         for (position, edge) in [
-            ((46.0, 225.0), Edge::Left),
-            ((590.0, 225.0), Edge::Right),
-            ((320.0, 90.0), Edge::Top),
-            ((320.0, 384.0), Edge::Bottom),
+            ((181.5, 225.0), Edge::Left),
+            ((456.5, 225.0), Edge::Right),
+            ((320.0, 163.0), Edge::Top),
+            ((320.0, 313.0), Edge::Bottom),
         ] {
             let at = Point::new(px(position.0), px(position.1));
             assert_eq!(
@@ -442,7 +619,7 @@ mod tests {
                 &zones,
                 source,
                 window,
-                Point::new(px(-18.0), px(100.0)),
+                Point::new(px(-36.0), px(100.0)),
                 true
             ),
             Some(Drop::Detach)
@@ -452,10 +629,20 @@ mod tests {
                 &zones,
                 source,
                 window,
-                Point::new(px(-2.0), px(100.0)),
+                Point::new(px(-35.99), px(100.0)),
                 true
             ),
             None
+        );
+        assert!(!drag_started(point(px(5.99), px(0.0))));
+        assert!(drag_started(point(px(6.0), px(0.0))));
+        assert_eq!(
+            preview_for(body, Edge::Right),
+            rectangle(456.5, 88.0, 137.5, 300.0)
+        );
+        assert_eq!(
+            preview_for(body, Edge::Bottom),
+            rectangle(44.0, 313.0, 550.0, 75.0)
         );
     }
 
@@ -478,14 +665,14 @@ mod tests {
             resolve(&zones, a, window, Point::new(px(120.0), px(141.0)), false),
             Some(Drop::Reorder {
                 before: Some(b),
-                marker: rectangle(48.0, 128.0, 188.0, 2.0)
+                marker: rectangle(48.0, 128.0, 188.0, 2.5)
             }),
         );
         assert_eq!(
             resolve(&zones, a, window, Point::new(px(120.0), px(170.0)), false),
             Some(Drop::Reorder {
                 before: None,
-                marker: rectangle(48.0, 166.0, 188.0, 2.0)
+                marker: rectangle(48.0, 166.0, 188.0, 2.5)
             }),
         );
     }

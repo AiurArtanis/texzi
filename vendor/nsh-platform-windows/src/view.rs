@@ -171,6 +171,8 @@ pub(crate) struct ViewState {
     pub(crate) concealed: bool,
     /// Scroll state (scroll views).
     pub(crate) scroll: Option<ScrollState>,
+    /// Native overlay scrollbar style and interaction for an opted-in viewport.
+    pub(crate) overlay_scrollbar: Option<crate::scroll::overlay::Overlay>,
     /// Text content (text views).
     pub(crate) text: Option<crate::text::DrawnText>,
     /// Image content (image views).
@@ -218,6 +220,7 @@ impl ViewState {
                 s.can_zoom = true;
                 s
             }),
+            overlay_scrollbar: None,
             text: None,
             image: None,
             canvas: None,

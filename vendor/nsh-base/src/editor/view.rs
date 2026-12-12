@@ -15,7 +15,7 @@ use super::{
     controller::Ed,
     state::{GutterMark, GutterPlace, RowContent, RulerMark, SpanTags},
 };
-use crate::{input, theme};
+use crate::{initial_scroll::InitialScroll, input, theme};
 
 /// The width of a caret.
 pub(crate) const CARET_WIDTH: f32 = 2.0;
@@ -82,6 +82,16 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
         hover: signal(None),
         pressed: signal(None),
     };
+    let vertical = scroll();
+    let overlay = props
+        .native_overlay_scrollbar
+        .get_untracked()
+        .then(|| crate::native_overlay_scrollbar(ed.vscroll));
+    let vertical = if let Some(offset) = ed.initial_y.get_untracked().offset() {
+        vertical.content_offset(point(px(0.0), offset))
+    } else {
+        vertical
+    };
     view()
         .element_ref(&ed.hooks.outer)
         .on_layout(move |_: &Bounds<Points>| place_ed.measure_place())
@@ -100,17 +110,29 @@ pub(crate) fn render(ed: Ed) -> impl IntoElement {
             nsh_core::LineHeight::from(crate::terminal::row_height(props.line_height.get()))
         })
         .child(
-            scroll()
+            vertical
                 .element_ref(&ed.vscroll)
                 .absolute()
                 .inset_0()
                 .on_scroll(move |e: &ScrollEvent| {
+                    if !InitialScroll::feedback(vscroll_ed.initial_y, e.size.height) {
+                        return;
+                    }
                     vscroll_ed.scroll_y.set(e.offset.y);
                     vscroll_ed.viewport.set(e.size);
                     // Lines scrolled into view far past the parse are guessed.
                     vscroll_ed.schedule_highlight();
                 })
-                .on_layout(move |b: &Bounds<Points>| layout_ed.viewport.set(b.size))
+                .on_layout(move |b: &Bounds<Points>| {
+                    if let Some(overlay) = &overlay {
+                        overlay(b);
+                    }
+                    layout_ed.viewport.set(b.size);
+                    if let Some(offset) = InitialScroll::layout(layout_ed.initial_y, b.size.height)
+                    {
+                        layout_ed.vscroll.scroll_to(point(px(0.0), offset), false);
+                    }
+                })
                 .child(
                     view()
                         .flex_row()
@@ -805,7 +827,13 @@ fn text_area(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) ->
         let ed = a.clone();
         let area = part(view().flex_1().pl(px(4.0)), props, EditorPart::Content);
         let area = match layer {
-            Layer::Hit => area.on_layout(measure_text_viewport),
+            Layer::Hit => {
+                if ed.initial_x.get_untracked().offset().is_some() {
+                    ed.initial_x.set(InitialScroll::Settled);
+                    ed.scroll_x.set(px(0.0));
+                }
+                area.on_layout(measure_text_viewport)
+            }
             Layer::Paint => area,
         };
         area.child(rows_box(ed, c.clone(), layer))
@@ -837,14 +865,35 @@ fn text_area(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) ->
         }
         let scroll_ed = ed.clone();
         let layout_ed = ed.clone();
-        scroll()
+        let horizontal = scroll();
+        let overlay = props
+            .native_overlay_scrollbar
+            .get_untracked()
+            .then(|| crate::native_overlay_scrollbar(ed.hscroll));
+        let horizontal = if let Some(offset) = ed.initial_x.get_untracked().offset() {
+            horizontal.content_offset(point(offset, px(0.0)))
+        } else {
+            horizontal
+        };
+        horizontal
             .horizontal()
             .flex_1()
             .element_ref(&ed.hscroll)
-            .on_scroll(move |e: &ScrollEvent| scroll_ed.scroll_x.set(e.offset.x))
+            .on_scroll(move |e: &ScrollEvent| {
+                if InitialScroll::feedback(scroll_ed.initial_x, e.size.width) {
+                    scroll_ed.scroll_x.set(e.offset.x);
+                }
+            })
             .on_layout(move |bounds: &Bounds<Points>| {
+                if let Some(overlay) = &overlay {
+                    overlay(bounds);
+                }
                 layout_ed.text_width.set(bounds.size.width);
                 measure_text_viewport(bounds);
+                if let Some(offset) = InitialScroll::layout(layout_ed.initial_x, bounds.size.width)
+                {
+                    layout_ed.hscroll.scroll_to(point(offset, px(0.0)), false);
+                }
             })
             .child(
                 part(
@@ -912,6 +961,43 @@ fn rows_box(ed: Ed, lh: impl Fn() -> Points + Clone + 'static, layer: Layer) -> 
             }),
         Layer::Paint => el,
     };
+    let el = el.when(
+        layer == Layer::Hit
+            && desktop
+            && os() == nsh_core::platform::Os::Windows
+            && props.middle_button_rectangle.get_untracked(),
+        |rows| {
+            let editor = ed.clone();
+            rows.test_id("texzi.source.rectangle-selection").on(
+                EventKind::NativeEvent,
+                move |event: &EventPayload| {
+                    let EventPayload::Native { name, data } = event else {
+                        return;
+                    };
+                    let coordinate = |x: usize, y: usize| {
+                        let x = data[x].as_f64()? as f32;
+                        let y = data[y].as_f64()? as f32;
+                        (x.is_finite() && y.is_finite()).then(|| point(px(x), px(y)))
+                    };
+                    match name.as_ref() {
+                        "texziRectangleBegin" => {
+                            if let (Some(at), Some(page)) = (coordinate(0, 1), coordinate(2, 3)) {
+                                editor.begin_middle_rectangle(at, page);
+                            }
+                        }
+                        "texziRectangleMove" => {
+                            if let Some(page) = coordinate(2, 3) {
+                                editor.move_middle_rectangle(page);
+                            }
+                        }
+                        "texziRectangleEnd" => editor.end_middle_rectangle(coordinate(2, 3)),
+                        "texziRectangleCancel" => editor.end_middle_rectangle(None),
+                        _ => {}
+                    }
+                },
+            )
+        },
+    );
     // The rows take the pointer's presses; the keyboard's focus is the
     // editor's text input, so the rows are no Tab stop of their own.
     let mut el = el

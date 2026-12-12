@@ -83,6 +83,12 @@ pub struct NativeShortcutRegistration {
     modifiers: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeShortcutError {
+    Unavailable,
+    Windows(i32),
+}
+
 struct NativeDelivery {
     owner: Arc<NativeShortcutOwner>,
     on_press: Box<dyn Fn(NativeShortcutRegistration)>,
@@ -121,7 +127,7 @@ pub(crate) fn register(surface: &Rc<Surface>, id: u32, shortcut: &Shortcut) {
     // An id the app registers again replaces its earlier hot key.
     unregister(surface, id);
     let registered = match virtual_key(shortcut.key) {
-        Some(vk) => add(surface, Delivery::Menu(id), modifiers(shortcut), vk).is_some(),
+        Some(vk) => add(surface, Delivery::Menu(id), modifiers(shortcut), vk).is_ok(),
         None => {
             log::warn!("global shortcut: Windows has no key for {:?}", shortcut.key);
             false
@@ -136,7 +142,7 @@ pub fn register_native_shortcut(
     owner: Arc<NativeShortcutOwner>,
     shortcut: &Shortcut,
     on_press: impl Fn(NativeShortcutRegistration) + 'static,
-) -> Option<NativeShortcutRegistration> {
+) -> Result<NativeShortcutRegistration, NativeShortcutError> {
     if !owner.is_active()
         || HOT_KEYS.with(|keys| {
             keys.borrow().iter().any(|key| {
@@ -144,10 +150,10 @@ pub fn register_native_shortcut(
         })
         })
     {
-        return None;
+        return Err(NativeShortcutError::Unavailable);
     }
-    let surface = crate::surface::task_surface()?;
-    let vk = virtual_key(shortcut.key)?;
+    let surface = crate::surface::task_surface().ok_or(NativeShortcutError::Unavailable)?;
+    let vk = virtual_key(shortcut.key).ok_or(NativeShortcutError::Unavailable)?;
     let native = Rc::new(NativeDelivery {
         owner: owner.clone(),
         on_press: Box::new(on_press),
@@ -156,9 +162,9 @@ pub fn register_native_shortcut(
     let registration = add(&surface, Delivery::Native(native), modifiers(shortcut), vk)?;
     if !owner.is_active() {
         unregister_native_shortcut(&owner);
-        return None;
+        return Err(NativeShortcutError::Unavailable);
     }
-    Some(registration)
+    Ok(registration)
 }
 
 /// Releases only this owner, even if the same chord has a new owner.
@@ -187,20 +193,20 @@ fn add(
     delivery: Delivery,
     modifiers: HOT_KEY_MODIFIERS,
     vk: u16,
-) -> Option<NativeShortcutRegistration> {
+) -> Result<NativeShortcutRegistration, NativeShortcutError> {
     // SAFETY: a plain call.
     let hwnd = unsafe { GetAncestor(surface.hwnd(), GA_ROOT) };
     if hwnd.is_invalid() {
-        return None;
+        return Err(NativeShortcutError::Unavailable);
     }
     let Some(hot_key) = next_id() else {
         log::warn!("global shortcut: no hot key id left");
-        return None;
+        return Err(NativeShortcutError::Unavailable);
     };
     // SAFETY: a window of this thread.
     if let Err(err) = unsafe { RegisterHotKey(Some(hwnd), hot_key, modifiers, u32::from(vk)) } {
         log::info!("global shortcut: refused: {err}");
-        return None;
+        return Err(NativeShortcutError::Windows(err.code().0));
     }
     let registration = NativeShortcutRegistration {
         hwnd: hwnd.0 as usize,
@@ -215,7 +221,7 @@ fn add(
             surface: Rc::downgrade(surface),
         })
     });
-    Some(registration)
+    Ok(registration)
 }
 
 /// An id no hot key has: ids are not reused while the app has a hot key with
