@@ -25,18 +25,18 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Verify Rich edit and save single-small
+      - name: Verify direct primary and secondary ruler clicks outline-dual
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py single-small
-      - name: Verify Rich edit and save single-rich
+        run: python -I -B scripts/qa-v061-outline.py outline-dual
+      - name: Verify direct primary and secondary ruler clicks outline-wide-pair
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py single-rich
+        run: python -I -B scripts/qa-v061-outline.py outline-wide-pair
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -44,5 +44,6 @@ jobs:
           name: outline-proof-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/qa061-outline/evidence/*.json
+            ${{ runner.temp }}/qa061-outline/evidence/*-owned-window.png
           if-no-files-found: error
           retention-days: 5

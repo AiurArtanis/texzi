@@ -84,75 +84,62 @@ def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, p
             sum(n.get("name") == name and visible(n) for n in nodes) == 1 for name in NAMES)
 
     if rec["case"] in ("outline-dual","outline-wide-pair"):
+        secondary = RULER+".secondary"
         def keyed(ns,key):
             return sorted((n for n in ns if autoid(n)==key and visible(n)),key=lambda n:n["bounds"]["x"])
-        def groups(ns):
-            return sorted((n for n in ns if visible(n) and n.get("role")=="button" and (n.get("name") or "").startswith(("编辑组 1：","编辑组 2：")) and n["name"].endswith("QA120-outline.md（已保存）")),key=lambda n:n["name"])
-        switch = rec["case"] == "outline-wide-pair"
-        for phase in ("initial","opened","switched" if switch else "closed"):
-            rec["stage"] = phase
+        def open_rail(ns, key):
+            targets=[n for n in ns if autoid(n)==key]
+            require(len(targets)==1,"duplicate or absent AutomationId")
+            target,=targets
+            ref=target.get("ref_id")
+            require(visible(target) and target.get("role")=="button" and target.get("name")=="文档大纲"
+                    and not target.get("identity_unproven") and ref
+                    and sum(n.get("ref_id")==ref for n in ns)==1
+                    and all(a["ref"]!=ref for a in rec.get("actions",[]))
+                    and "Click" in target.get("available_actions",[]),"ruler not actionable")
+            rec.setdefault("direct",[]).append(dict(id=key,ref=ref,bounds=target["bounds"]))
+            invoke(targets,"文档大纲")
+        for phase in ("initial","left","right"):
+            rec["stage"]=phase
             for i in range(6):
-                ns = snap(phase+"-"+str(i))
-                rulers, bodies, cards = (keyed(ns, key) for key in (RULER, BODY, SURFACE))
-                headings = any(n.get("name")==NAMES[-1] and visible(n) for n in ns)
-                targets = [n for n in groups(ns) if n["name"].startswith("编辑组 2：")]
-                if (len(rulers)==len(bodies)==2 and len(cards)==int(phase=="opened")
-                        and headings==(phase=="opened") and (not switch or phase=="initial"
-                        or (len(targets)==1 and ("selected" in targets[0].get("states",[]))==(phase=="switched")))):
+                ns=snap(phase+"-"+str(i))
+                left_rail, right_rail = keyed(ns,RULER),keyed(ns,secondary)
+                bodies, cards = keyed(ns,BODY),keyed(ns,SURFACE)
+                ready=(len(left_rail)==len(right_rail)==1 and len(bodies)==2 and len(cards)==int(phase!="initial"))
+                if ready and (phase=="initial" or (any(n.get("name")==NAMES[-1] and visible(n) for n in ns)
+                   and (cards[0]["bounds"]["x"]>=bodies[1]["bounds"]["x"])==(phase=="right"))):
                     break
                 time.sleep(.2)
-            capture(phase, ns)
-            tree = rec["case"]+"-"+phase+"-owned-tree.json"
+            capture(phase,ns)
+            tree=rec["case"]+"-"+phase+"-owned-tree.json"
             (root/"evidence"/tree).write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
-            require(len(rulers)==len(bodies)==2 and len(cards)==int(phase=="opened"),"unexpected pane or card count")
-            left,right = [n["bounds"] for n in bodies]
-            rail,peer = [n["bounds"] for n in rulers]
-            require(all(q["width"]==40 for q in (rail,peer))
-                    and left["x"]+left["width"]==rail["x"]
-                    and rail["x"]+rail["width"]<=right["x"]
-                    and right["x"]+right["width"]==peer["x"],"unbound left ruler")
+            require(ready and not any(n.get("role") in ("alert","dialog") and visible(n) for n in ns),"unsafe surface")
+            rails=[left_rail[0],right_rail[0]]
+            require(len({t.get("ref_id") for t in rails})==2 and
+                    all(n.get("role")=="button" and n.get("name")=="文档大纲" for n in rails),"same or wrong rail")
+            left,right=[n["bounds"] for n in bodies]
+            a,b=[n["bounds"] for n in rails]
+            require(a["width"]==b["width"]==40 and left["x"]+left["width"]==a["x"] and
+                    a["x"]+40<=right["x"] and right["x"]+right["width"]==b["x"],"rail geometry")
             if phase=="initial":
-                selected = [n for n in ns if n.get("role")=="button" and
-                            (n.get("name") or "").startswith("编辑组 1：") and
-                            n["name"].endswith("QA120-outline.md（已保存）") and
-                            "selected" in (n.get("states") or [])]
-                focus = [n["bounds"] for n in ns if n.get("role")=="textfield" and
-                         visible(n) and "focused" in (n.get("states") or [])]
-                require(len(selected)==len(focus)==1 and left["x"]<=focus[0]["x"]<rail["x"]
-                        and left["y"]<=focus[0]["y"]<left["y"]+left["height"],"left Rich focus not established")
-                name="切换组内大纲或缩略图"
-                roles=("menuitem","menubutton","button")
-                def menu_nodes(tag,labels):
-                    rec["stage"]=tag
-                    for i in range(5):
-                        nodes=snap(tag+"-"+str(i))
-                        if any(n.get("role") in roles and n.get("name") in labels and visible(n) for n in nodes):
-                            break
-                        time.sleep(.16)
-                    filename=rec["case"]+"-"+tag+"-owned-tree.json"
-                    (root/"evidence"/filename).write_text(json.dumps(nodes[0],ensure_ascii=False),"utf8")
-                    return nodes
-                invoke(ns,"菜单",("menubutton",))
-                menu=menu_nodes("root-menu",(name,"外观"))
-                if not any(n.get("name")==name and n.get("role") in roles and visible(n) for n in menu):
-                    subs=[n for n in menu if n.get("name")=="外观" and n.get("role") in roles and visible(n)]
-                    require(len(subs)==1,"no distinct Appearance submenu")
-                    action="expand" if "Expand" in (subs[0].get("available_actions") or []) else "click"
-                    invoke(menu,"外观",roles,action)
-                    menu=menu_nodes("appearance-menu",(name,))
-                invoke(menu,name,roles)
-            elif phase=="opened":
-                card=cards[0]["bounds"]
-                require(left["x"]<=card["x"] and card["x"]+card["width"]<=right["x"],"card outside first pane")
-                if switch:
-                    require(len(targets)==1 and "selected" not in targets[0].get("states",[]),"second group unavailable")
-                    invoke(targets,targets[0]["name"])
-                else:
-                    invoke(ns,"收起编辑器辅助区")
-            elif switch:
-                require(len(targets)==1 and "selected" in targets[0].get("states",[]),"second group not selected")
-        rec["stage"]="two-rich-outline-frames"
+                focus=[n["bounds"] for n in ns if visible(n) and n.get("role")=="textfield" and "focused" in n.get("states",[])]
+                selected=[n for n in ns if n.get("role")=="button" and (n.get("name") or "").startswith("编辑组 1：") and
+                          n["name"].endswith("QA120-outline.md（已保存）") and "selected" in n.get("states",[])]
+                require(len(focus)==len(selected)==1 and left["x"]<=focus[0]["x"]<a["x"] and
+                        left["y"]<=focus[0]["y"]<left["y"]+left["height"],"initial editor mismatch")
+                open_rail(ns,RULER)
+            else:
+                panel=cards[0]["bounds"]
+                pane,rail=(left,a) if phase=="left" else (right,b)
+                require(pane["x"]<=panel["x"] and panel["x"]+panel["width"]<=rail["x"]+rail["width"] and
+                        panel["width"]<=rail["x"]+rail["width"]-pane["x"]-48 and panel["height"]<=pane["height"]-28 and
+                        pane["y"]<=panel["y"] and panel["y"]+panel["height"]<=pane["y"]+pane["height"] and
+                        all(sum(visible(n) and n.get("name")==label for n in ns)==1 for label in NAMES),"unconfirmed pane")
+                if phase=="left":
+                    open_rail(ns,secondary)
+        rec["stage"]="direct-rulers-both-sides"
         return
+
     nodes = ready("initial", not narrow)
     if narrow:
         require(unique(nodes,RULER) and not unique(nodes,SURFACE) and unique(nodes,BODY), "collapsed outline not established")

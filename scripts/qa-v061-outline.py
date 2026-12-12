@@ -1,4 +1,4 @@
-"""R22 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
+"""R23 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
@@ -17,14 +17,14 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "ce8773a332b14e549a3b42e83469530c600be020"
-TREE = "1cffb23ac92b68c6029f60935cc9698dec3ff2fb"
-COMMIT = "570bf528b6814ac76cf341e75c0e378ad202dcc4"
-RUN = 48940277775
-ARTIFACT = 16602119683
-OUTER = "4aae5766011df0dbcc9c4fdc7b77c568cbfc2bec7847e647e32a5b37c5a9fa05"
-PORTABLE = "c33dca2b9d629e38c2aa846e4113e6e9251dbcda75f88063a716360f90094a06"
-TEXZI = "feb7c16f018c88dbd458ad73f11e416fe2404bf726f7905acdc48f36b7c536be"
+HEAD = "584fc19b39d1adb32636949884b1b8371ac957a8"
+TREE = "12adbae782552c60ad531dae1e98ff011f6748e3"
+COMMIT = "685a632e3b091ac74f311448a3296441eeaa0ea4"
+RUN = 48948243179
+ARTIFACT = 16606307916
+OUTER = "05e0374dafc296e575cd8d8686e76ca2201bc3154ad0f68f2caac1b002541e2a"
+PORTABLE = "6caf4db57cb351e365c88928ef4fc938f37e5880b6c7e9a7d68dd86ea76ffdce"
+TEXZI = "479412d6a5c012a40c40c11d6d5c2b05fb9bb5621a4da776c83a2dc345ec8ef7"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
@@ -850,6 +850,7 @@ def observe(root, rec):
                 value=json.loads(item.read_bytes())
                 if value.get("folder")==seed["folder"] and isinstance(value.get("split"),dict):
                     peer=value["split"]
+                    rec["recoveredPrimary"]=[{"id":t["id"],"view":t["view"]} for t in value["tabs"] if t["id"]==peer["id"]]
                     rec["recoveredPeer"]={key:peer.get(key) for key in ("id","active","down","view")}
         if split_scan and rec["naturalExit"]:
             for file in recovery.glob("*.json"):
