@@ -337,7 +337,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
-    book = rec["case"] in ("bookshelf-71","draft-115")
+    book = rec["case"] in ("bookshelf-71","draft-115","scroll-121")
     desk = Session()
     session = desk.check()
     prep = json.loads((root / "evidence/prepare.json").read_bytes())
@@ -564,6 +564,18 @@ def observe(root, rec):
             require(all(rec["draftLabels"].values()),"draft title, badge or bookshelf layout unavailable")
             rec["stage"]="draft-title-read"
             scroll_evidence(ad,check,snap,rec,body_only=True)
+        elif rec["case"]=="scroll-121":
+            ns=snap("wide-owned-outline")
+            ids=("texzi.editor.outline.scroll","rich-editor-document-scroll")
+            if not any(autoid(n) in ("texzi.editor.accessory.surface",ids[0]) for n in ns):
+                invoke(ns,"文档大纲")
+            for i in range(8):
+                ns=snap("wide-scroll-ready-"+str(i))
+                if all(len([n for n in ns if autoid(n)==k and visible(n)])==1 for k in ids): break
+                time.sleep(.25)
+            require(all(len([n for n in ns if autoid(n)==k and visible(n)])==1 for k in ids),"two bound wide-document scroll surfaces unavailable")
+            rec["stage"]="outline-then-document-scroll"
+            scroll_evidence(ad,check,snap,rec)
         elif book:
             import runpy
             suite = runpy.run_path(str(Path(__file__).with_name("qa_v061_bookshelf.py")))
@@ -649,10 +661,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
