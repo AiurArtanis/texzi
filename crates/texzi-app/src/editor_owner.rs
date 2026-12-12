@@ -14,7 +14,8 @@ mod reorder;
 mod search;
 pub(crate) use files::SaveError;
 pub(crate) use files::{
-    MAX_EDIT_BYTES, PrepareError, PreparedFile, SourcePreparation, line_limit_message,
+    MAX_EDIT_BYTES, MAX_RECOVERY_TEXT_BYTES, PrepareError, PreparedFile, RecoveryText,
+    SourcePreparation, check_recovery_text_size, line_limit_message,
 };
 pub(crate) use search::SearchScope;
 

@@ -4,6 +4,7 @@
 //! mounts a read-only copy and then acknowledges the exact offer. A failed or
 //! missing acknowledgement leaves the originating editor as the owner.
 
+use crate::editor_owner::{MAX_RECOVERY_TEXT_BYTES, check_recovery_text_size};
 use std::{
     env, fmt,
     fs::{self, File, Metadata, OpenOptions},
@@ -28,7 +29,6 @@ use windows_sys::Win32::{
 
 pub(crate) const FLAG: &str = "--texzi-tab-transfer=";
 const MAX_METADATA: u64 = 96 * 1024 * 1024;
-const MAX_BODY: u64 = texzi_document::MAX_EDIT_BYTES;
 const CONTROL_LIMIT: u64 = 1024;
 const NEW_OFFER_LIFETIME: Duration = Duration::from_secs(60);
 // Version 5 stores UTF-8 document text apart from its JSON metadata.
@@ -247,12 +247,9 @@ fn write_frame<T: Serialize>(
     payload: &T,
     body: &str,
 ) -> io::Result<[u8; 32]> {
+    check_recovery_text_size(body)
+        .map_err(|_| invalid("transfer document exceeds its recovery byte budget"))?;
     let body = body.as_bytes();
-    if body.len() as u64 > MAX_BODY {
-        return Err(invalid(
-            "transfer document exceeds its recovery byte budget",
-        ));
-    }
     let mut metadata = MetadataBuffer::default();
     serde_json::to_writer(
         &mut metadata,
@@ -301,7 +298,10 @@ fn read_frame<T: DeserializeOwned>(
     let frame_len = (FRAME_HEADER_BYTES as u64)
         .checked_add(metadata_len)
         .and_then(|len| len.checked_add(body_len));
-    if metadata_len > MAX_METADATA || body_len > MAX_BODY || frame_len != Some(file_len) {
+    if metadata_len > MAX_METADATA
+        || body_len > MAX_RECOVERY_TEXT_BYTES
+        || frame_len != Some(file_len)
+    {
         return Err(invalid("transfer frame length is invalid"));
     }
     let metadata_len =
@@ -326,6 +326,8 @@ fn read_frame<T: DeserializeOwned>(
     if reader.read(&mut [0u8; 1])? != 0 {
         return Err(invalid("transfer frame has trailing bytes"));
     }
+    check_recovery_text_size(&body)
+        .map_err(|_| invalid("transfer document exceeds its recovery byte budget"))?;
     digest.update(body.as_bytes());
     Ok((payload, body, digest.finalize().into()))
 }

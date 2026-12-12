@@ -253,6 +253,7 @@ impl NativeView {
         original: Option<Arc<[u8]>>,
         legacy_wire_sha256: Option<[u8; 32]>,
     ) -> Result<Rc<Self>, String> {
+        let raw = RecoveryText::new(raw)?;
         PreparedFile::from_recovery(
             raw,
             format,
@@ -358,6 +359,47 @@ pub(crate) enum SourcePreparation {
 
 pub(crate) use texzi_document::{MAX_EDIT_BYTES, MAX_EDIT_LINES};
 
+const MAX_RECOVERY_CRLF_BYTES: u64 = (MAX_EDIT_LINES - 1) as u64;
+pub(crate) const MAX_RECOVERY_TEXT_BYTES: u64 = MAX_EDIT_BYTES + MAX_RECOVERY_CRLF_BYTES;
+
+fn recovery_byte_limit_message() -> String {
+    format!(
+        "草稿超过完整编辑上限（{} MiB）",
+        MAX_EDIT_BYTES / (1024 * 1024)
+    )
+}
+
+fn recovery_text_fits(text: &str, byte_limit: u64, crlf_budget: u64) -> bool {
+    let extra = (text.len() as u64).saturating_sub(byte_limit);
+    if extra == 0 {
+        return true;
+    }
+    // Import replaces each CRLF by one LF. A lone CR or LF takes the
+    // same space in the normalized text. The importer enforces the row limit.
+    extra <= crlf_budget
+        && text
+            .match_indices("\r\n")
+            .nth((extra - 1) as usize)
+            .is_some()
+}
+
+pub(crate) fn check_recovery_text_size(text: &str) -> Result<(), String> {
+    if recovery_text_fits(text, MAX_EDIT_BYTES, MAX_RECOVERY_CRLF_BYTES) {
+        Ok(())
+    } else {
+        Err(recovery_byte_limit_message())
+    }
+}
+
+pub(crate) struct RecoveryText(Arc<str>);
+
+impl RecoveryText {
+    pub(crate) fn new(raw: Arc<str>) -> Result<Self, String> {
+        check_recovery_text_size(&raw)?;
+        Ok(Self(raw))
+    }
+}
+
 pub(crate) fn line_limit_message() -> String {
     format!("文件超过完整编辑上限（{MAX_EDIT_LINES} 行），可继续只读分页查看。")
 }
@@ -389,24 +431,20 @@ impl std::fmt::Display for PrepareError {
 impl PreparedFile {
     pub(crate) fn check_recovery_size(bytes: usize) -> Result<(), String> {
         if bytes as u64 > MAX_EDIT_BYTES {
-            Err(format!(
-                "草稿超过完整编辑上限（{} MiB）",
-                MAX_EDIT_BYTES / (1024 * 1024)
-            ))
+            Err(recovery_byte_limit_message())
         } else {
             Ok(())
         }
     }
 
     pub(crate) fn from_recovery(
-        raw: Arc<str>,
+        raw: RecoveryText,
         format: Format,
         eol: doc::Eol,
         original: Option<Arc<[u8]>>,
         legacy_wire_sha256: Option<[u8; 32]>,
         cancel: &AtomicBool,
     ) -> Result<Self, PrepareError> {
-        Self::check_recovery_size(raw.len()).map_err(PrepareError::RecoveryLimit)?;
         let mut store = doc::Store::new(doc::HistoryBudget::default());
         let cancelled = || cancel.load(Ordering::Relaxed);
         let legacy_baseline =
@@ -428,7 +466,7 @@ impl PreparedFile {
                 });
         let snapshot = store
             .open_recovered_with_baseline(
-                raw,
+                raw.0,
                 format,
                 eol,
                 MAX_EDIT_LINES,
@@ -1660,6 +1698,20 @@ mod tests {
                 assert_eq!(fs::read(&path).unwrap(), bytes);
             }
         });
+    }
+
+    #[test]
+    fn recovery_byte_limit_counts_only_the_extra_bytes_of_crlf() {
+        let fits = |text| recovery_text_fits(text, 8, 2);
+        assert!(fits("abcdefgh"));
+        assert!(fits("abc\r\nde\r\nf"));
+        assert!(fits("中\r\n🙂"));
+        assert!(!fits("abc\r\nde\r\nfg"));
+        assert!(!fits("abcd\r\nefgh"));
+        assert!(!fits("abc\rde\nfX"));
+        assert!(!fits("中\r🙂x"));
+
+        assert!(!recovery_text_fits("abc\r\nde\r\nf", 8, 1));
     }
 
     #[test]

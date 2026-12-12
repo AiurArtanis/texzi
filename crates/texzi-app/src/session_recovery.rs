@@ -1,6 +1,9 @@
 use super::{Document, Shell, display_path};
 use crate::{
-    editor_owner::{MAX_EDIT_BYTES, NativeView, PrepareError, PreparedFile},
+    editor_owner::{
+        MAX_EDIT_BYTES, NativeView, PrepareError, PreparedFile, RecoveryText,
+        check_recovery_text_size,
+    },
     settings,
     tab_transfer::Token,
     workspace::{NEW_WINDOW, RESUME_WINDOW, StartupMode},
@@ -270,13 +273,13 @@ impl Draft {
         limit: u64,
         cancel: &AtomicBool,
     ) -> Result<(PreparedFile, bool), PrepareError> {
-        PreparedFile::check_recovery_size(self.text.len()).map_err(PrepareError::RecoveryLimit)?;
+        let raw = RecoveryText::new(self.text.clone()).map_err(PrepareError::RecoveryLimit)?;
         let original = self.metadata.verified_baseline(source, path, limit, cancel);
         let identity = self.metadata.verify_save_identity(source, path);
         let mut named = original.is_some() && identity.is_ok();
         let (format, eol) = self.metadata.format.restore();
         let mut prepared = PreparedFile::from_recovery(
-            self.text.clone(),
+            raw,
             format,
             eol,
             original,
@@ -1790,13 +1793,13 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab, defer_rich: bool) -> Result<bool, S
     let named = path.is_some();
     shell.next.set(tab.id);
     if let Some(draft) = &tab.draft {
-        PreparedFile::check_recovery_size(draft.text.len())?;
         let pinned = path.as_deref().and_then(|path| FileSource::open(path).ok());
         let (source, restored_named) = match (path.as_ref(), pinned) {
             (Some(path), Some(file))
                 if (super::large_file::LARGE_BYTES..=MAX_EDIT_BYTES).contains(&file.len)
                     && draft.metadata.disk_sha256.is_some() =>
             {
+                check_recovery_text_size(&draft.text)?;
                 shell.open_large(
                     path.clone(),
                     Arc::new(file),
@@ -2426,7 +2429,10 @@ mod tests {
             let snapshot = disk.read().unwrap();
             let dirty_tab = snapshot.tabs.iter().find(|tab| tab.id == dirty.id).unwrap();
             assert_eq!(dirty_tab.shared_draft_id.as_ref(), Some(&dirty_id));
-            assert!(dirty_tab.draft.is_some());
+            assert_eq!(
+                dirty_tab.draft.as_ref().map(|draft| draft.text.as_ref()),
+                Some("共享草稿\r\n未提交\n")
+            );
             let clean_tab = snapshot.tabs.iter().find(|tab| tab.id == clean.id).unwrap();
             assert_eq!(clean_tab.shared_draft_id.as_ref(), Some(&clean_id));
             assert!(clean_tab.draft.is_none() && clean_tab.blank.is_some());
