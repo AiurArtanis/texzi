@@ -23,8 +23,7 @@ fn marks(projection: &Projection) -> (u32, Vec<RichEditorLineNumber>) {
         let node = &block.node;
         match node.ty().name() {
             "orderedList" | "bulletList" | "taskList" => {
-                if let Some(raw) = source.get(block.source.clone())
-                    && let Some(items) = list_item_offsets(raw)
+                if let Some(items) = block.list_item_offsets(source, list_item_offsets)
                     && items.len() == node.child_count()
                 {
                     node.for_each(&mut |_, offset, index| {
@@ -167,6 +166,52 @@ mod tests {
         eprintln!("list mark parser calls: paragraphs={paragraphs:?}, lists={lists:?}");
         assert_eq!(paragraphs, (0, vec![0; INSERTIONS.len()]));
         assert_eq!(lists, (ROWS, vec![0; INSERTIONS.len()]));
+    }
+
+    #[test]
+    fn editing_a_list_rebuilds_its_cached_source_offsets() {
+        let m = manager();
+        let raw = "Lead\n\n- one\n- two";
+        let original = Projection::parse(m.schema(), raw.to_owned()).unwrap();
+        assert_eq!(
+            original.blocks[1].list_item_offsets(raw, list_item_offsets),
+            Some([0, "- one\n".len()].as_slice())
+        );
+
+        let at = raw.find("one").unwrap() + "one".len();
+        let position = original.rich_position(at).unwrap();
+        let state = EditorState::create(
+            EditorStateConfig::new(m.schema().clone()).doc(original.doc.clone()),
+        )
+        .unwrap();
+        let mut tr = state.tr();
+        tr.insert_text("汉", Some(position), Some(position));
+        let (next, applied) = state.apply_transaction(tr).unwrap();
+        let (edits, verified) = original
+            .transaction_edits_with_projection(next.doc(), &applied)
+            .unwrap();
+        let mut source = raw.to_owned();
+        for (range, text) in edits.iter().rev() {
+            source.replace_range(range.clone(), text);
+        }
+        assert_eq!(source, "Lead\n\n- one汉\n- two");
+        let updated =
+            verified.unwrap_or_else(|| Projection::parse_live(next.doc(), source).unwrap());
+
+        LIST_MARK_PARSES.set(0);
+        assert_eq!(
+            updated.blocks[1].list_item_offsets(&updated.source, list_item_offsets),
+            Some([0, "- one汉\n".len()].as_slice())
+        );
+        assert_eq!(LIST_MARK_PARSES.replace(0), 1);
+        assert_eq!(
+            mark_pairs(&updated)
+                .into_iter()
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert_eq!(LIST_MARK_PARSES.replace(0), 0);
     }
 
     #[test]

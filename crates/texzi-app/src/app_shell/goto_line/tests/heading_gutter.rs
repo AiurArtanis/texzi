@@ -233,3 +233,75 @@ fn heading_enter_has_one_rich_row_per_key_and_keeps_physical_goto_in_the_other_g
         changed.replace('\n', "\r\n").as_bytes()
     );
 }
+
+#[test]
+fn list_gutter_tracks_item_edits_paragraph_splits_and_reopening() {
+    const ORIGINAL: &str = "LeadTail\n\n- one\n- two\n\nmiddle\n\n1. before\n   - inner\n2. after\n\n- [ ] task\n- [x] done";
+    const ORIGINAL_LINES: [u32; 8] = [1, 3, 4, 6, 8, 10, 12, 13];
+    const SPLIT_LINES: [u32; 9] = [1, 3, 5, 6, 8, 10, 12, 14, 15];
+    fn live_marks(mounted: &mut Mounted, doc: &Rc<Document>) -> Vec<(u32, u32)> {
+        let doc = doc.clone();
+        observe(mounted, move || {
+            let (count, marks) = doc.gate.source_line_marks();
+            assert_eq!(count as usize, marks.len());
+            marks.into_iter().map(|m| (m.position, m.line)).collect()
+        })
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let file = FixtureFile::new(ORIGINAL);
+    let (mut mounted, shell, doc) = mount(&file.0, &runtime);
+    let item_end = ORIGINAL.find("one").unwrap() + "one".len();
+    jump(&mut mounted, &doc, "3:6", item_end);
+    let initial = live_marks(&mut mounted, &doc);
+    assert_eq!(
+        initial.iter().map(|m| m.1).collect::<Vec<_>>(),
+        ORIGINAL_LINES
+    );
+
+    mounted.key_in("backspace", true);
+    let edited = ORIGINAL.replacen("- one", "- on", 1);
+    assert_eq!(body_bytes(&mut mounted, &doc), edited.as_bytes());
+    let moved = live_marks(&mut mounted, &doc);
+    assert_eq!(&moved[..2], &initial[..2]);
+    assert_eq!(
+        moved[2..],
+        initial[2..]
+            .iter()
+            .map(|&(position, line)| (position - 1, line))
+            .collect::<Vec<_>>()
+    );
+    mounted.key_in("ctrl+z", true);
+    assert_eq!(body_bytes(&mut mounted, &doc), ORIGINAL.as_bytes());
+    assert_eq!(live_marks(&mut mounted, &doc), initial);
+
+    mounted.key_in("ctrl+home", true);
+    for _ in 0..4 {
+        mounted.key_in("right", true);
+    }
+    assert_caret(&mut mounted, &doc, 4, &["doc", "paragraph"]);
+    mounted.key_in("enter", true);
+    let split = ORIGINAL.replacen("LeadTail", "Lead\n\nTail", 1);
+    assert_eq!(body_bytes(&mut mounted, &doc), split.as_bytes());
+    let split_marks = live_marks(&mut mounted, &doc);
+    assert_eq!(
+        split_marks.iter().map(|m| m.1).collect::<Vec<_>>(),
+        SPLIT_LINES
+    );
+    mounted.key_in("ctrl+z", true);
+    assert_eq!(body_bytes(&mut mounted, &doc), ORIGINAL.as_bytes());
+    assert_eq!(live_marks(&mut mounted, &doc), initial);
+    mounted.key_in("ctrl+y", true);
+    assert_eq!(live_marks(&mut mounted, &doc), split_marks);
+    save(&mut mounted, &shell, &doc, &file.0, &split);
+    drop(mounted);
+
+    let (mut mounted, _, reopened) = mount(&file.0, &runtime);
+    jump(&mut mounted, &reopened, "6:3", split.find("two").unwrap());
+    assert_eq!(body_bytes(&mut mounted, &reopened), split.as_bytes());
+    assert_eq!(live_marks(&mut mounted, &reopened), split_marks);
+    assert_eq!(history(&reopened), (0, 0));
+}

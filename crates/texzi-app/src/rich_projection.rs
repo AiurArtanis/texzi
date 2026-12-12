@@ -8,7 +8,11 @@ use nsh_base::rich_editor::{
     transform::{ReplaceAroundStep, ReplaceStep},
 };
 use serde_json::json;
-use std::{cell::OnceCell, ops::Range};
+use std::{
+    cell::OnceCell,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
@@ -72,6 +76,8 @@ pub fn manager() -> ExtensionManager {
     .expect("fixed rich schema")
 }
 
+type ListItemOffsetCache = OnceLock<Arc<Option<Vec<usize>>>>;
+
 #[derive(Clone)]
 pub struct Block {
     pub source: Range<usize>,
@@ -79,8 +85,21 @@ pub struct Block {
     pub opaque: bool,
     pub(crate) frontmatter: Option<frontmatter::Properties>,
     text_map: text_map::TextMap,
+    // Once read, clones share source-relative offsets for the same list bytes.
+    list_item_offsets: ListItemOffsetCache,
 }
 impl Block {
+    pub(crate) fn list_item_offsets(
+        &self,
+        source: &str,
+        parse: impl FnOnce(&str) -> Option<Vec<usize>>,
+    ) -> Option<&[usize]> {
+        self.list_item_offsets
+            .get_or_init(|| Arc::new(source.get(self.source.clone()).and_then(parse)))
+            .as_ref()
+            .as_deref()
+    }
+
     /// Preserve whole-block source selection/deletion for a display equation
     /// even though its owned LaTeX field can now be edited in rich mode.
     pub(crate) fn has_source_action(&self) -> bool {
@@ -961,6 +980,7 @@ impl Projection {
                     opaque: true,
                     frontmatter: Some(header.properties),
                     text_map: text_map::TextMap::default(),
+                    list_item_offsets: Default::default(),
                 });
                 continue;
             }
@@ -1074,6 +1094,7 @@ impl Projection {
             blocks.push(Block {
                 source: block_source,
                 text_map,
+                list_item_offsets: Default::default(),
                 node,
                 opaque,
                 frontmatter: None,
@@ -1124,6 +1145,7 @@ impl Projection {
                 opaque: false,
                 frontmatter: None,
                 text_map: text_map::TextMap::default(),
+                list_item_offsets: Default::default(),
             });
         }
         let doc = root(schema, blocks.iter().map(|b| b.node.clone()).collect())?;
@@ -1328,6 +1350,7 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
         opaque: false,
         frontmatter: None,
         text_map: text_map::TextMap::default(),
+        list_item_offsets: Default::default(),
     })
 }
 
