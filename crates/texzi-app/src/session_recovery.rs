@@ -1639,8 +1639,8 @@ fn queue_restored_rich(shell: &Rc<Shell>) {
         return;
     }
     let first_body = shell.current().map(|doc| doc.body);
-    let shell = shell.clone();
     shell.owner.run(|| {
+        let shell = Rc::clone(shell);
         spawn(async move {
             if let Some(body) = first_body {
                 super::wait_for_editor_frame(body).await;
