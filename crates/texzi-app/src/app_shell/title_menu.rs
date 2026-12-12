@@ -229,7 +229,13 @@ fn select_save(shell: &Rc<Shell>, id: &str) {
         let (Some(path), Some(body)) = (doc.path.get(), doc.body.node()) else {
             return;
         };
-        if was_saving || !shell.panel.get().is_empty() {
+        // Folder search can remain beside a focused document. Preserve that
+        // exact layout, but never reclaim focus over a newly opened panel.
+        let panel = shell.panel.get();
+        if was_saving
+            || !matches!(panel.as_str(), "" | "folder")
+            || doc.pending_mode.get().is_some()
+        {
             return;
         }
         let receiver = match target {
@@ -247,7 +253,7 @@ fn select_save(shell: &Rc<Shell>, id: &str) {
             if shell.title_menu_generation.get() != generation
                 || shell.open_title_menu.get().is_some()
                 || shell.quick_generation.get() != quick
-                || !shell.panel.get().is_empty()
+                || shell.panel.get() != panel
                 || shell.modal.get()
                 || shell.handoff_pending.get()
                 || shell.window.state().is_some_and(|w| !w.focused)
@@ -256,6 +262,7 @@ fn select_save(shell: &Rc<Shell>, id: &str) {
                     .current()
                     .is_none_or(|current| !Rc::ptr_eq(&doc, &current))
                 || doc.body.node() != Some(body)
+                || doc.pending_mode.get().is_some()
                 || doc.displayed_rich() != rich
                 || doc.gate.busy()
                 || doc.controls.open()

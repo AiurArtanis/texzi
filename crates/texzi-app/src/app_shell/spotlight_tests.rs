@@ -111,6 +111,8 @@ struct Harness {
     keys: Option<Arc<Keymap>>,
     focus_request: Option<NodeId>,
     focus_log: Vec<NodeId>,
+    passive_menu: Option<NodeId>,
+    query_auto_focus: bool,
     control_labels: HashMap<NodeId, String>,
     drawer_close: Option<NodeId>,
     first_tab: Option<NodeId>,
@@ -164,6 +166,8 @@ impl Harness {
             keys: None,
             focus_request: None,
             focus_log: vec![],
+            passive_menu: None,
+            query_auto_focus: false,
             control_labels: HashMap::new(),
             drawer_close: None,
             first_tab: None,
@@ -230,6 +234,9 @@ impl Harness {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
+                        if a11y.label.as_deref() == Some("菜单") {
+                            self.passive_menu = (!props.focus_stop(true)).then_some(*id);
+                        }
                         if let Some(label) = a11y.label.as_deref() {
                             self.control_labels.insert(*id, label.to_owned());
                         } else {
@@ -349,6 +356,7 @@ impl Harness {
                             if config.placeholder == "搜索文件、命令或设置…" =>
                         {
                             self.input = Some(id);
+                            self.query_auto_focus = config.auto_focus;
                         }
                         MountItem::ViewProps { id, props }
                             if props.accessibility.role == AccessibilityRole::Listbox
