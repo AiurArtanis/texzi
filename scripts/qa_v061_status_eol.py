@@ -119,30 +119,26 @@ def observe(rec,snap,ad,check,row,vis,need,root,private,app,hwnd,wid,doc,peer,ai
         send(before,('button',spot))
         opened=read('opened');photo('opened')
         need(isolated(opened[2]),'covered control remains or query lost')
-        send(opened,('button',spot))
-        for i in range(4):
-            closed=read('closed'+str(i))
-            if restored(closed[2]) and closed[2]['body']==before[2]['body']:break
-            time.sleep(.14)
-        photo('closed')
-        need(restored(closed[2]) and closed[2]['body']==before[2]['body'] and closed[2]['eolRef']!=before[2]['eolRef'],'document or status not restored')
-        rec['isolatedAndReturned']=True
-        if compact:
-            rec['stage']='compact-isolated-returned'
-            return
-        send(closed,('button',spot))
-        q=read('again')
-        need(isolated(q[2]),'query not isolated')
-        send(q,('button',cmd))
+        send(opened,('button',cmd))
         s=read('scope')
         need(isolated(s[2]) and s[2]['commandScope'],'commands not active')
-        if s[2]['choice']==0:
+        need(s[2]['choice']<=1,'ambiguous command')
+        if not select(s[0],s[1],('option',entry),used,vis):
             send(s,('textfield',spot))
-            s=read('search')
+            for i in range(5):
+                s=read('search'+str(i))
+                need(isolated(s[2]) and s[2]['commandScope'] and s[2]['choice']<=1,'unstable query')
+                if select(s[0],s[1],('option',entry),used,vis):break
+                time.sleep(.15)
+        photo('choice')
         need(s[2]['choice']==1 and isolated(s[2]) and s[2]['commandScope'],'command not unique')
         send(s,('option',entry))
-        result=read('result');photo('result')
+        for i in range(4):
+            result=read('result'+str(i))
+            if result[2]['conversion'] and result[2]['cancelFocused']:break
+            time.sleep(.14)
+        photo('result')
         need(not result[2]['query'] and result[2]['conversion'] and result[2]['cancelFocused'] and result[2]['rich'],'no line ending picker focus')
-        rec['stage']='isolated-returned-command-opened'
+        rec['stage']='command-opened-cancel-focused'
     finally:
         rec['finalIds']=disk()

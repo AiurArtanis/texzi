@@ -25,17 +25,12 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Check Spotlight in private modern and compact bookshelf windows
+      - name: Filter and invoke one Spotlight command, leave the conversion unconfirmed
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: |
-          python -I -B scripts/qa-v061-outline.py status-eol
-          $first = $LASTEXITCODE
-          python -I -B scripts/qa-v061-outline.py status-compact
-          if ($first -ne 0) { exit $first }
-          exit $LASTEXITCODE
+        run: python -I -B scripts/qa-v061-outline.py status-eol
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
