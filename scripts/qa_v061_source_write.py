@@ -24,6 +24,19 @@ old_zip="b3b0c03815bb231f46fe7fef96113d83af986fd40f883d5a6b6e169e488dc3e8"
 def package(root, old):
     if not old:
         return root/"texzi",c["TEXZI"]
+    if old=="v055":
+        target=root/"v055-public"
+        if not target.exists():
+            name="texzi-78d5ca4-win-x64.zip"
+            zip_path=root/name
+            c["fetch"]("https://github.com/AiurArtanis/texzi/releases/download/v0.5.5/"+name,zip_path,expected="b230a79f7251fc0e6920639610f0cd9ad413a0d23be81f86d3d816f707b74e05")
+            require(zip_path.stat().st_size==22641154,"v055 archive size")
+            with zipfile.ZipFile(zip_path) as z:
+                require(len(z.namelist())==615 and all(c["safe_member"](n) for n in z.namelist()) and not z.testzip(),"v055 members")
+                meta=dict(line.split("=",1) for line in z.read("build-identity.txt").decode().splitlines() if "=" in line)
+                require(meta["commit"]=="78d5ca4d7b5db2c84003ca5954b4063b54439224" and meta["run"]=="47998518965" and meta["version"]=="0.5.5" and meta["attempt"]=="1","v055 identity")
+                target.mkdir();z.extractall(target)
+        return target,"1893da842f6103e50cdb9ae9c8ef5a7fa032808b18cc175149eb22811036b602"
     target=root/"v060-public"
     if not target.exists():
         name="texzi-04b0b2b-win-x64.zip"
@@ -39,7 +52,7 @@ def package(root, old):
 
 
 def collect(root,rec,mode):
-    old=mode.startswith("public-")
+    old="v055" if mode.startswith("public055-") else mode.startswith("public-")
     blank=mode=="blank"
     prep=json.loads((root/"evidence/prepare.json").read_bytes())
     acl=json.loads((root/"evidence/acl.json").read_bytes())
@@ -72,11 +85,11 @@ def collect(root,rec,mode):
         require("agent-desktop" in guide,"guide")
         rec.setdefault("guideDigests",{})[scope]=c["digest"](guide.encode())
     dist,pin=package(root,old)
-    app=dist/("texzi-own-"+rec["run"]+("-060" if old else "-061")+".exe")
+    app=dist/("texzi-own-"+rec["run"]+("-055" if old=="v055" else "-060" if old else "-061")+".exe")
     if not app.exists():
         shutil.copyfile(dist/"texzi-app.exe",app)
     require(c["file_id"](app)["sha256"]==pin,"product image")
-    rec.update(imageSHA256=pin,product="v060" if old else "R18",actions=[],reads=[],windows=[],session=session)
+    rec.update(imageSHA256=pin,product="v055" if old=="v055" else "v060" if old else "R18",actions=[],reads=[],windows=[],session=session)
     def rows():
         data=ad("list-windows","--app",app.name)
         return data["windows"] if isinstance(data,dict) else data
@@ -266,7 +279,7 @@ def collect(root,rec,mode):
 
 def main():
     mode=sys.argv[1]
-    require(mode in ("first","repeat","blank","public-first","public-repeat") and c["origin_guard"](os.environ),"scope")
+    require(mode in ("first","repeat","blank","public-first","public-repeat","public055-first","public055-repeat") and c["origin_guard"](os.environ),"scope")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     rec={"mode":mode,"run":os.environ["GITHUB_RUN_ID"],"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked"}
     try:
@@ -275,6 +288,10 @@ def main():
         complete=rec.get("written") and any(e["afterBody"] for e in rec["reads"])
         with open(os.environ["GITHUB_OUTPUT"],"a",encoding="utf8") as output:
             print("qualified="+str(bool(complete)).lower(),file=output)
+            safe = bool(rec.get("naturalExit") and rec.get("inventoryAfter") and rec.get("processExited")
+                and any(w.get("state")=="visible" for w in rec["windows"])
+                and (complete or (not rec["actions"] and all(rec["original"][k]==rec["afterExitDisk"][k] for k in ("a","b")))))
+            print("continued="+str(safe).lower(),file=output)
         return 0
     except Exception as exc:
         rec["stop"]=str(exc) if isinstance(exc,(ValueError,c["Halt"])) else type(exc).__name__
