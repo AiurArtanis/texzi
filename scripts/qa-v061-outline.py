@@ -338,7 +338,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 def observe(root, rec):
     rich87=rec["case"] in ("single-small","single-rich")
-    rich_tabs=rec["case"]=="rich-tabs"
+    rich_tabs=rec["case"] in ("rich-modern","rich-shelf")
     icons=rec["case"]=="icons-light"
     spotlight=rec["case"]=="spotlight-dark"
     savecase=rec["case"]=="bookshelf-save"
@@ -457,6 +457,7 @@ def observe(root, rec):
         import runpy
         suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_rich_tabs.py")))
         rec["anchors"]=suite["seed_views"](project,seed,wide)
+        seed["sidebar"]=rec["case"]=="rich-shelf"
         doc=project/"QA117-A.md"
         second_doc=project/"QA117-B.md"
     if r20:
@@ -532,7 +533,7 @@ def observe(root, rec):
         require(not any(recovery.iterdir()) and set(config.iterdir())=={recovery},"nonempty config")
         rec["noRecovery"]=True
     else:(recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
-    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"editor.lineNumbers":True,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"editor.lineNumbers":True,"workbench.layout":"bookshelf" if book or layout or rec["case"]=="rich-shelf" else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
     if face_case:
         path=config/"settings.json"
         base=json.loads(path.read_bytes())
@@ -543,6 +544,12 @@ def observe(root, rec):
         rec["settings"]=base
         rec["settingsBefore"]=file_id(path)
     files = [doc, guard] if (not omni or rec["case"]=="omni-single") and not rich_tabs and not split_scan and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
+    if rich_tabs:
+        rec["configuration"]=json.loads((config/"settings.json").read_bytes())
+        rec["seedSidebar"]=seed["sidebar"]
+        if rec["case"]=="rich-shelf":
+            prior=json.loads((root/"evidence/rich-modern.json").read_bytes())
+            require(prior["run"]==rec["run"] and prior["workflowCommit"]==rec["workflowCommit"] and prior["naturalExit"] and prior["inventoryEmpty"],"prior process not retired")
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
     if rec["case"]=="shortcut-default":
@@ -879,6 +886,7 @@ def observe(root, rec):
                     value=json.loads(item.read_bytes())
                     if value.get("folder")==seed["folder"]:
                         rec.setdefault("restored",[]).append({"active":value.get("active"),"tabs":[{"id":t["id"],"noPath":t.get("path") is None,"matchesFile":t.get("path")==wide(doc),"matchesOutput":savecase and t.get("path")==wide(out),"bodySHA":digest((t.get("draft") or {}).get("text","").encode("utf8")),"rich":t["view"]["rich"]} for t in value["tabs"]]})
+        if rich_tabs:rec["inventoryEmpty"]=inventory()==[]
         if rich_tabs and rec["naturalExit"]:
             for item in recovery.glob("*.json"):
                 value=json.loads(item.read_bytes())
@@ -1002,10 +1010,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","single-small","single-rich","omni-shelf","omni-single","scan-2000-split","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","shortcut-custom","shortcut-default","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","single-small","single-rich","omni-shelf","omni-single","scan-2000-split","icons-light","rich-modern","rich-shelf","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","shortcut-custom","shortcut-default","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"single-small":"single-small","single-rich":"single-rich","omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","shortcut-custom":"shortcut-custom","shortcut-default":"shortcut-default","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"single-small":"single-small","single-rich":"single-rich","omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-modern":"rich-modern","rich-shelf":"rich-shelf","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","shortcut-custom":"shortcut-custom","shortcut-default":"shortcut-default","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),

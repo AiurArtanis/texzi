@@ -1,4 +1,4 @@
-"""Only the private R22 rich document view and two named tabs."""
+"""Only the private R23 rich document view and two named tabs."""
 import hashlib
 import json
 import re
@@ -34,6 +34,9 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         focus=[n for n in ns if n.get("role")=="textfield" and "focused" in n.get("states",[]) and visible(n)]
         if len(bodies)!=1 or labels!=[title["file"]+"（已保存）"] or sum(n.get("name")==status for n in buttons)!=1 or sum(n.get("name")=="切换到纯文本" for n in buttons)!=1:
             return None
+        layout="切换到现代布局" if rec["case"]=="rich-shelf" else "切换到书架布局"
+        if ns[0].get("name")!=title["file"]+" — texzi" or not any(n.get("name")==layout for n in buttons):return None
+        if any(n.get("role") in ("dialog","alert") and visible(n) for n in ns):return None
         landmarks={n.get("name"):n["bounds"]["y"] for n in ss if visible(n) and autoid(n)=="rich-editor-leading-fold"}
         s=surface[0];view=s["bounds"]
         return {"tag":tag,"active":labels,"status":status,"viewport":view,"document":bodies[0]["bounds"],"offset":view["y"]-bodies[0]["bounds"]["y"],
@@ -45,6 +48,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
             ns=snap(label+str(i));state=inspect(ns,tag)
             if state and state["fieldInBody"] and state["landmarks"]:break
             time.sleep(.2)
+        label=rec["case"]+"-"+label
         tree=label+"-owned-tree.json";(root/"evidence"/tree).write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
         png=label+"-owned-window.png";dst=private/png
         require(not dst.exists(),"duplicate shot")
@@ -54,10 +58,11 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         raw=dst.read_bytes()
         require(info.get("format")=="png" and raw[:8]==bytes.fromhex("89504e470d0a1a0a"),"owned PNG unavailable")
         (root/"evidence"/png).write_bytes(raw)
-        rec.setdefault("frames",{})[label]={"tree":tree,"png":png,"sha256":hashlib.sha256(raw).hexdigest(),"state":state}
+        rec.setdefault("frames",{})[label.removeprefix(rec["case"]+"-")]={"tree":tree,"png":png,"sha256":hashlib.sha256(raw).hexdigest(),"state":state}
         require(state,"rich selection or mode not proven")
         ns=snap(label+"-confirmed");current=inspect(ns,tag)
         require(current and current["status"]==state["status"] and current["landmarks"]==state["landmarks"] and current["offset"]==state["offset"],"unstable rich readback")
+        require(current["fieldInBody"] and state["fieldInBody"],"no sole focused Rich editor")
         return ns,state
     ns,a=read("A","A-initial")
     surf,=[n for n in ns if autoid(n)=="rich-editor-document-scroll"]
@@ -76,12 +81,24 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         common=set(a["landmarks"])&set(b["landmarks"])
         rec["scroll"]["deltas"]={k:b["landmarks"][k]-a["landmarks"][k] for k in common}
         require(common and all(v<0 for v in rec["scroll"]["deltas"].values()),"no matching moved landmark")
-    else:b=a
+    else:require(False,"unique scroll capability missing")
+    require(b["offset"]>a["offset"]>0 and b["landmarks"],"no positive viewport movement")
+    def single(ns,label,selected):
+        hits=[n for n in ns if n.get("role")=="button" and n.get("name")==label]
+        require(len(hits)==1 and visible(hits[0]),"no unique visible tab")
+        n=hits[0]; ref=n.get("ref_id") or ""
+        require(("selected" in n.get("states",[]))==selected and {"Click","Select"}<=set(n.get("available_actions",[])) and not n.get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",ref) and sum(x.get("ref_id")==ref for x in ns)==1,"wrong tab state or ambiguous ref")
+        require(all(ref.split(":")[0]!=x["ref"].split(":")[0] for x in rec.get("actions",[])+[rec["scroll"]]),"expired tab snapshot")
+        invoke(ns,label)
+    rec["stage"]="selected-tab"
+    single(ns,"QA117-A.md（已保存）",True)
+    ns,again=read("A","A-clicked")
+    rec["sameActive"]={k:b[k]==again[k] for k in ("status","active","document","viewport","offset","landmarks","fieldInBody","focus")}
+    require(all(rec["sameActive"].values()),"changed A on reactivation")
+
     for tag,phase in (("B","B-active"),("A","A-return")):
         title=rec["anchors"][tag]["file"]+"（已保存）"
-        hits=[n for n in ns if n.get("role")=="button" and n.get("name")==title]
-        require(len(hits)==1 and visible(hits[0]) and "selected" not in hits[0].get("states",[]) and not hits[0].get("identity_unproven"),"tab not qualified")
-        invoke(ns,title)
+        single(ns,title,False)
         ns,state=read(tag,phase)
-    rec["samePosition"]=state["landmarks"]==b["landmarks"] and state["offset"]==b["offset"]
+    rec["sameReturn"]={k:b[k]==state[k] for k in ("status","active","document","viewport","offset","landmarks","fieldInBody","focus")}
     rec["stage"]="rich-return-observed"
