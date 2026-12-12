@@ -17,21 +17,18 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "85252e912e170dae02a5e6df841f0be46de113cf"
-TREE = "fd0062e69a6b85bd62f0a9c68b04dcc3a02b79c9"
-COMMIT = "b19c70b9e194360df7409df6bb32b0edc691819b"
-RUN = 48966793054
-ARTIFACT = 16613893780
-OUTER = "abce639b5de9c55f95501a33ec52917907b7ef5b873fcbdc0471e8babd31964e"
-PORTABLE = "91f996385342791aedfa2d17ef2550c54b3be1c98dcaf4f8d04f8b4f87f21e7a"
-TEXZI = "3eb4f0aa750077a1e7a3a101171df8d448059c0f9eed2f7f59a07c92234b11a7"
+HEAD = "d22b0fa5a508d95ad117d80eb8e29130e4a18c54"
+TREE = "83455297e2508bfd79b256d99eddcef81e57f790"
+COMMIT = "f2023ee2331ff862e8e31d668d012ae6a21b3438"
+RUN = 48971718632
+ARTIFACT = 16615623567
+OUTER = "856d3432f49c3a4a3676a19083989814c96ac18c6f93286d37360ac98e8d0d7f"
+PORTABLE = "df2c6a3216ff260469012a54002e41e66611ad0e279aa61bff35b769328eeeeb"
+TEXZI = "2670084d150ce79d1a678ee22259d9c59712e2b98de9bf947ec2211bf762b736"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
 
-OLD_ZIP="b3b0c03815bb231f46fe7fef96113d83af986fd40f883d5a6b6e169e488dc3e8"
-OLD_EXE="b1f5546160f1dd9c3e11a900580412b27981985d018f07cb17da06649cf6d9bc"
-ORDERS={"public-first":["v060-rich","r027-rich"],"r27-first":["r027-rich","v060-rich"]}
 class Halt(Exception):
     pass
 
@@ -266,21 +263,6 @@ def prepare(root, record):
     require(merge["tree"]["sha"] == TREE and merge["parents"][-1]["sha"] == HEAD, "candidate tree mismatch")
     record["stage"] = "official-archive"
     prepare_texzi(root, record, token)
-    record["stage"]="public-identity"
-    import zipfile
-    zpath=root/"texzi-04b0b2b-win-x64.zip"
-    require(not zpath.exists(),"nonempty archive")
-    fetch("https://github.com/AiurArtanis/texzi/releases/download/v0.6.0/"+zpath.name,zpath,expected=OLD_ZIP)
-    target=root/"v060-public"
-    target.mkdir()
-    with zipfile.ZipFile(zpath) as z:
-        require(len(z.namelist())==616 and len(set(n.casefold() for n in z.namelist()))==616 and all(safe_member(n) for n in z.namelist()) and not z.testzip(),"public zip")
-        meta=dict(line.split("=",1) for line in z.read("build-identity.txt").decode().splitlines() if "=" in line)
-        require(meta["commit"]=="04b0b2bb049516379dc36b86323de5b600a5e7ad" and meta["run"]=="48728207597" and meta["version"]=="0.6.0" and meta["attempt"]=="1","public source")
-        z.extractall(target)
-    public=target/"texzi-app.exe"
-    require(file_id(public)["sha256"]==OLD_EXE,"public GUI")
-    record["public"]={"commit":meta["commit"],"run":meta["run"],"zip":file_id(zpath),"exe":file_id(public)}
     record["stage"] = "tool-archive"
     unpack_agent(root, record)
     record["stage"] = "prepared"
@@ -355,12 +337,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
-    rich87=rec["case"] in ("v060-rich","r027-rich")
-    require(rich87,"only paired Rich studies")
-    order=rec["order"]=os.environ["QA_87_ORDER"]
-    arms=ORDERS[order]
-    old=rec["case"]=="v060-rich"
-    rec["version"]="v0.6.0" if old else "R27"
+    rich87=rec["case"] in ("single-small","single-rich")
     rich_tabs=rec["case"] in ("rich-modern","rich-shelf","rich-drawer")
     icons=rec["case"]=="icons-light"
     spotlight=rec["case"]=="spotlight-dark"
@@ -386,16 +363,10 @@ def observe(root, rec):
     private = (root/"private-observer").resolve(strict=True)
     require(private.parent == root.resolve(strict=True) and not (private.stat().st_file_attributes & 0x400),
             "private scratch changed")
-    if rec["case"]==arms[1]:
-        other=json.loads((root/"evidence"/(arms[0]+".json")).read_bytes())
-        require(other['run']==rec['run'] and other['attempt']==rec['attempt'] and other['workflowCommit']==rec['workflowCommit'] and other['order']==order and other.get('processExited') is True and other.get('naturalExit') is True and other.get('emptyAfterExit') is True and other.get('identity',{}).get('session')==session and other['status']=='passed' and other['stage'] in ('saved-confirmed','saved-no-editor-focus') and other['disk']['exit']==other['disk']['stable']==other['disk']['afterSave'],"first generation did not retire cleanly")
-    binroot=root/("v060-public" if old else "texzi")
-    app=binroot/("texzi-qa-"+uuid4().hex+".exe")
-    shutil.copyfile(binroot/"texzi-app.exe",app)
-    rec["executable"]=file_id(app)
-    expected=OLD_EXE if old else TEXZI
+    app = root / "texzi" / ("texzi-qa-" + uuid4().hex + ".exe")
+    shutil.copyfile(root / "texzi/texzi-app.exe", app)
     candidates = list((root / "agent").rglob("agent-desktop.exe"))
-    require(len(candidates) == 1 and file_id(candidates[0])["sha256"] == AGENT_EXE and file_id(app)["sha256"] == expected, "executable identity")
+    require(len(candidates) == 1 and file_id(candidates[0])["sha256"] == AGENT_EXE and file_id(app)["sha256"] == TEXZI, "executable identity")
     # No workflow tokens or runtime service credentials are passed to either child.
     keep = {"SYSTEMROOT","WINDIR","PATH","PATHEXT","COMSPEC","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROGRAMDATA","SYSTEMDRIVE","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","USERNAME","USERDOMAIN"}
     env = {k:v for k,v in os.environ.items() if k.upper() in keep}
@@ -429,6 +400,9 @@ def observe(root, rec):
 
     rec["stage"] = "empty-application-inventory"
     require(inventory() == [], "owned name already present or inventory unknown")
+    if rec['case']=='outline-narrow':
+        prev=json.loads((root/'evidence/outline-right.json').read_bytes())
+        require(prev['run']==rec['run'] and prev['workflowCommit']==rec['workflowCommit'] and prev['naturalExit'] and prev['inventoryEmpty'] and prev['processExited'] and prev['identity']['session']==session, "prior session not retired")
     if rich87:
         import runpy
         runner=runpy.run_path(str(Path(__file__).with_name("qa_v061_87_run.py")))
@@ -615,7 +589,9 @@ def observe(root, rec):
             r=row()
             if r and r.get("visible"):
                 actual=r.get("title","")
-                if split_scan:
+                if panel_case:
+                    if actual==doc.name+" — "+project.name+" — texzi":break
+                elif split_scan:
                     if actual==doc.name+" — "+zone.name+" — texzi":break
                 elif rich_tabs:
                     if actual==doc.name+" — texzi":break
@@ -663,6 +639,7 @@ def observe(root, rec):
             require(tid and pid.value==proc.pid and desk.object_name(desk.desktop(tid)).lower()=="default","window owner changed")
             if face_case:proof.update(nativeOwner=True,defaultDesktop=True)
         check();bound=True
+        require(desk.check()==desk.session_id(proc.pid)==session and row()["is_focused"],"changed session or inactive")
         rec["identity"]={"pid":proc.pid,"creationFiletime":tick,"window":wid,"session":session,"titleDigest":digest(title.encode()),"uniqueImage":app.name}
         readers = ((False, 48),)
         selected_reader = None
@@ -694,11 +671,14 @@ def observe(root, rec):
                 attempt.update(afterBound=True, complete=data.get("complete") is True,
                                sameWindow=(data.get("window") or {}).get("id")==wid,
                                sameTitle=title_matches((data.get("tree") or {}).get("name")))
-                require(attempt["complete"] and attempt["sameWindow"] and attempt["sameTitle"],
+                require(attempt["complete"] and attempt["sameWindow"] and attempt["sameTitle"] and data["app"].casefold()==app.name.casefold(),
                         "incomplete or different snapshot")
                 selected_reader = (include_app, depth)
                 break
             nodes=list(walk(data["tree"]))
+            sid=data["snapshot_id"]
+            require(isinstance(sid,str) and sid and all(re.fullmatch("@"+re.escape(sid)+r":e\d+",n["ref_id"]) for n in nodes if n.get("ref_id")),"mixed snapshot references")
+            attempt["snapshot"]=sid
             def safe(n):
                 name=n.get("name") or ""
                 return (name in ("#C","草稿","切换到现代布局","QA117-A.md（已保存）","QA117-B.md（已保存）") or "QA71-folder" in name or "neighbor.md" in name or "QA120-outline.md" in name or name in ("转到行与列","目标行号或行:列","转到指定行列","行号超出文档","设置","设置标签","关闭设置标签","切换到现代布局","切换到书架布局")) or name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
@@ -913,6 +893,7 @@ def observe(root, rec):
         if proc.poll() is None:
             proc.terminate();proc.wait(6)
         rec["processExited"]=proc.poll() is not None
+        rec["processExit"]=proc.returncode
         if layout:
             rec["onlyOriginalFiles"]=sorted(project.rglob("*"))==sorted([doc,folder,guard])
             if savecase:
@@ -952,7 +933,7 @@ def observe(root, rec):
         rec["exitCode"]=proc.poll()
         rec["inventoryEmpty"]=inventory()==[]
         require(rec["inventoryEmpty"] and rec["settingsBefore"]==rec["settingsAfter"],"settings or owner state changed")
-    require(rec["naturalExit"],"normal window close unconfirmed")
+    require(rec["naturalExit"] and rec["inventoryEmpty"],"normal window close unconfirmed")
     if savecase:require(rec["finalOutput"]["expectedOnly"] and rec["finalOutput"]["present"],"unexpected final files")
 
     if savecase and rec["stage"]=="saved-and-renamed":
@@ -1056,7 +1037,7 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","v060-rich","r027-rich"),"unknown case")
+    mode=sys.argv[1];require(mode in ("prepare","outline-right","outline-narrow"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
     rec={"case":mode,"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
