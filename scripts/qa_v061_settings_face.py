@@ -40,13 +40,27 @@ def observe(rec, snap, invoke, visible, check, ad, app, wid, root, private, row,
     def selected(ns,label):
         return sum(n.get("role")=="button" and n.get("name")==label and visible(n) and "selected" in n.get("states",[]) for n in ns)==1
     rec["stage"]="settings"
-    select(snap("initial"),"设置")
+    # Wait for a stable, fully restored document before opening settings.
+    def restored(ns):
+        return ns[0].get("name")=="QA120-outline.md — QA127 — texzi" and selected(ns,"QA120-outline.md（已保存）")
+    for step in range(6):
+        first=snap("initial-"+str(step))
+        if restored(first):break
+        time.sleep(.25)
+    require(restored(first),"no loaded document")
+    time.sleep(.6)
+    current=snap("stable")
+    require(restored(current),"changed active document")
+    select(current,"设置")
     for i in range(5):
         ns=snap("tab-"+str(i))
         if selected(ns,"设置标签") and any(n.get("name")=="快捷键" and visible(n) for n in ns):break
         time.sleep(.2)
     require(selected(ns,"设置标签"),"settings not active")
     rec["stage"]="shortcuts"
+    ns=snap("stable-settings")
+    require(ns[0].get("name")=="设置 — QA127 — texzi" and selected(ns,"设置标签"),"unsettled settings")
+    rec["stage"]="category"
     select(ns,"快捷键")
     rec["stage"]="read-only"
     for i in range(6):

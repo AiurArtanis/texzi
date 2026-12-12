@@ -574,7 +574,7 @@ def observe(root, rec):
                     if actual==doc.name+" — "+zone.name+" — texzi":break
                 elif rich_tabs:
                     if actual==doc.name+" — texzi":break
-                elif spotlight or icons:
+                elif spotlight or icons or face_case:
                     if actual==doc.name+" — "+project.name+" — texzi":break
                 elif layout:
                     if actual=="未命名-1 — texzi":break
@@ -593,6 +593,8 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
+            if face_case:
+                return actual==doc.name+" — "+project.name+" — texzi" or (allow_settings_title and actual=="设置 — "+project.name+" — texzi")
             if shelf_paths:return actual==title or (second_doc is not None and actual==title.replace(doc.name,second_doc.name,1))
             if rich_tabs:return actual in (title,"QA117-B.md — texzi")
             if savecase:return actual in (title,"● 未命名-1 — texzi","QA115-saved.txt — texzi")
@@ -601,9 +603,20 @@ def observe(root, rec):
         def check():
             r=row()
             pid=W.DWORD()
-            require(r and r["id"]==wid and title_matches(r["title"]) and desk.generation(proc)==tick and desk.check()==session,"owned generation changed")
+            if face_case:
+                # Never inspect a second image or expand the permitted title set.
+                proof={"stage":rec["stage"],"found":r is not None,"sameHWND":bool(r and r["id"]==wid),
+                    "sameFiletime":desk.generation(proc)==tick,"sameSession":desk.check()==session,
+                    "samePid":bool(r and r["pid"]==proc.pid),"sameInstance":bool(r and r["process_instance"]==instance)}
+                rec.setdefault("bindingChecks",[]).append(proof)
+                require(all(proof.values()),"missing or different owner")
+                proof.update(original=r["title"]==title,settings=r["title"]=="设置 — "+project.name+" — texzi",visible=r.get("visible") is True)
+                require(proof["visible"] and title_matches(r["title"]),"unexpected title or visibility")
+            else:
+                require(r and r["id"]==wid and title_matches(r["title"]) and desk.generation(proc)==tick and desk.check()==session,"owned generation changed")
             tid=desk.owner(hwnd,C.byref(pid))
             require(tid and pid.value==proc.pid and desk.object_name(desk.desktop(tid)).lower()=="default","window owner changed")
+            if face_case:proof.update(nativeOwner=True,defaultDesktop=True)
         check();bound=True
         rec["identity"]={"pid":proc.pid,"creationFiletime":tick,"window":wid,"session":session,"titleDigest":digest(title.encode()),"uniqueImage":app.name}
         readers = ((False, 48),)
@@ -660,6 +673,9 @@ def observe(root, rec):
                 rec["actions"][-1]["error"] = exc.report
                 raise
             rec["actions"][-1]["returned"]=True
+            if face_case and name=="设置":
+                rec["stage"]="await-tab"
+                time.sleep(.55)
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
@@ -881,6 +897,8 @@ def observe(root, rec):
                 if actual.get("folder")==seed["folder"]:
                     rec.setdefault("sessionEnd",[]).append({"active":actual["active"],"split":actual.get("split"),"tabs":[{"id":t["id"],"view":t["view"]} for t in actual["tabs"]]})
         if scan_case: rec["scanRootAfter"]=scan_files()
+        if face_case:
+            rec.update(exitObserved=proc.poll(),afterCloseEmpty=inventory()==[])
         rec["finalFiles"]=[file_id(p) for p in files]
         require(original==rec["finalFiles"],"fixture bytes changed")
     if face_case:
