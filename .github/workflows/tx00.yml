@@ -25,11 +25,17 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe independent outline and rich document scrolling
+      - name: Observe the modern Omnibar at 960 DIP
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py scroll
+        run: python -I -B scripts/qa-v061-outline.py omni-960
+      - name: Observe the modern Omnibar at 335 DIP
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa-v061-outline.py omni-335
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
