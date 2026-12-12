@@ -630,6 +630,8 @@ def observe(root, rec):
                 tid=desk.owner(int(key[2:]),C.byref(pid))
                 require(desk.generation(proc)==tick and desk.check()==session and tid and pid.value==proc.pid and
                         desk.object_name(desk.desktop(tid)).lower()=="default","native generation changed")
+                require(desk.session_id(proc.pid)==session,"process session changed")
+                return tid
             suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,lambda key:desk.owner_window(key,4),title)
         elif layout:
             import runpy
@@ -802,7 +804,7 @@ def observe(root, rec):
             if savecase:
                 out=folder/"QA115-saved.txt"
                 rec["finalOutput"]={"present":out.is_file(),"expectedOnly":set(project.rglob("*"))=={doc,folder,guard,out}}
-                if out.is_file() and out.resolve()==out:rec["finalOutput"].update(file_id(out))
+                if out.is_file() and not out.lstat().st_file_attributes&0x400 and out.resolve()==out:rec["finalOutput"].update(file_id(out))
             if rec["naturalExit"]:
                 for item in recovery.glob("*.json"):
                     value=json.loads(item.read_bytes())

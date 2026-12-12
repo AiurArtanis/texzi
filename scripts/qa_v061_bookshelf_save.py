@@ -8,6 +8,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     dest=folder/"QA115-saved.txt"
     expected=dest.name+" — "+project.name+" — texzi"
     def local():
+        require(private.is_dir() and not private.lstat().st_file_attributes&0x400 and private.resolve(strict=True)==private,"scratch alias")
         for child,parent in ((folder,project),(project,private)):
             require(child.is_dir() and child.resolve(strict=True)==child and child.parent==parent and not child.stat().st_file_attributes&0x400,"output directory alias")
         require(set(project.iterdir())=={folder,doc} and set(folder.iterdir())=={guard} and not dest.exists(),"target not fresh")
@@ -56,129 +57,157 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     ns=snap("file-menu")
     (root/"evidence"/"file-menu-tree.json").write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
     command=unique(ns,("另存为","另存为…"),("menuitem","button"),"Click")
+    # Only inspect identity metadata for HWNDs belonging to this private app.
+    import ctypes as C
+    from ctypes import wintypes as W
+    u=C.WinDLL("user32",use_last_error=True)
+    def api(name,ret,*args):
+        fn=getattr(u,name)
+        fn.restype,fn.argtypes=ret,args
+        return fn
+    cls=api("GetClassNameW",C.c_int,W.HWND,W.LPWSTR,C.c_int)
+    ancestor=api("GetAncestor",W.HWND,W.HWND,W.UINT)
+    foreground=api("GetForegroundWindow",W.HWND)
+    enabled=api("IsWindowEnabled",W.BOOL,W.HWND)
+    shown=api("IsWindowVisible",W.BOOL,W.HWND)
     known=None
+    pinned={}
+    def number(key):
+        require(re.fullmatch(r"w-[1-9]\d*",key or ""),"invalid owned key")
+        return int(key[2:])
+    def meta(key,kind):
+        tid=native(key)
+        hwnd=number(key)
+        c=C.create_unicode_buffer(257)
+        require(tid and cls(hwnd,c,len(c))>0,"missing thread or class")
+        data={"thread":tid,"class":c.value,"ownerMain":owner(hwnd)==number(wid),
+            "rootSelf":ancestor(hwnd,2)==hwnd,"rootOwnerMain":ancestor(hwnd,3)==number(wid),
+            "foreground":foreground()==hwnd}
+        if kind!="extra":
+            data.update(visibleNative=bool(shown(hwnd)),enabled=bool(enabled(hwnd)))
+            require(pinned.setdefault(key,(tid,c.value))==(tid,c.value),"class or thread changed")
+        require(native(key)==tid,"thread changed")
+        return data
     def listing():
         native(wid)
         rows=inventory()
-        event={"stage":rec["stage"],"count":len(rows) if isinstance(rows,list) else None}
+        event={"stage":rec["stage"],"count":len(rows) if isinstance(rows,list) else None,"rows":[]}
         rec.setdefault("inventoryCounts",[]).append(event)
         require(isinstance(rows,list),"invalid list")
-        event["rows"]=[]
+        seen=set()
         for r in rows:
-            kind="main" if r.get("id")==wid else "picker" if r.get("title")=="另存为新文件" else "extra"
-            match=lambda value,want:None if value is None else value==want
-            event["rows"].append({"kind":kind,"visible":r.get("visible"),"pidMatch":match(r.get("pid"),proc.pid),
-                "generationMatch":match(r.get("process_instance"),instance),"knownPicker":None if not known or kind!="picker" else r.get("id")==known})
-        require(all(x["pidMatch"] is True and x["generationMatch"] is True for x in event["rows"]),"missing or mismatched PID/creation")
-        require(not any(x["kind"]=="extra" for x in event["rows"]) and len(rows)<=2,"extra window or unrecognized title")
-        main=[r for r in rows if r.get("id")==wid]
-        require(len(main)==1 and main[0].get("visible") and main[0].get("title") in (title,expected),"missing or different main window")
+            key=r.get("id")
+            require(number(key) not in seen,"duplicate window")
+            seen.add(number(key))
+            kind="main" if key==wid else "picker" if r.get("title")=="另存为新文件" else "extra"
+            entry={"kind":kind,"pidMatch":r.get("pid")==proc.pid,"generationMatch":r.get("process_instance")==instance}
+            event["rows"].append(entry)
+            require(entry["pidMatch"] and entry["generationMatch"],"missing or mismatched PID/creation")
+            entry.update(meta(key,kind))
+            if kind=="main":
+                require(r.get("visible") and r.get("title") in (title,expected) and entry["visibleNative"],"missing or different main")
+            elif kind=="picker":
+                require(r.get("visible") and key!=wid and (known is None or known==key),"picker identity conflict")
+        require(number(wid) in seen,"main absent")
+        require(sum(x["kind"]=="picker" for x in event["rows"])<=1,"multiple exact pickers")
         return rows
     def modal():
         nonlocal known
-        other=[r for r in listing() if r["id"]!=wid]
-        if not other:return None
-        r,=other
-        require(r.get("visible") and r.get("title")=="另存为新文件" and re.fullmatch(r"w-\d+",r["id"]),"unrecognized picker")
-        native(r["id"])
-        same=owner(int(r["id"][2:]))==int(wid[2:])
-        rec["inventoryCounts"][-1]["sameOwner"]=same
-        require(same and (known is None or r["id"]==known),"picker generation or owner mismatch")
+        rs=listing()
+        matches=[r for r in rs if r.get("title")=="另存为新文件" and r["id"]!=wid]
+        if not matches:return None
+        r,=matches
         known=r["id"]
+        detail=meta(known,"picker")
+        rec["inventoryCounts"][-1]["bound"]=detail
+        require(detail["class"]=="#32770" and all(detail[k] for k in
+            ("ownerMain","rootSelf","rootOwnerMain","foreground","visibleNative","enabled")),
+            "picker class, owner, visibility or foreground failed")
+        require(next(x for x in rs if x["id"]==wid)["title"]==title,"draft title changed")
         return known
-    check()
-    send(command,"click")
-    rec["stage"]="bind-modal"
-    def wait_pair():
-        for _ in range(10):
-            if modal():return known
-            time.sleep(.25)
-        require(False,"no distinct owned Save As picker")
-    def fault(err):
-        return {"stage":rec["stage"],"reason":str(err) if type(err).__name__=="Halt" else getattr(err,"report",type(err).__name__)}
-    try:
-        mid=wait_pair()
-        rec["picker"]={"window":mid,"owner":wid,"sameGeneration":True}
-        time.sleep(.35)
-        require(modal()==mid,"second picker binding missing")
-    except Exception as err:
-        rec["firstFault"]=fault(err)
-        raise
     def bind():
-        require(modal()==mid,"missing picker before stable pair")
+        require(known is not None and modal()==known,"missing picker")
         time.sleep(.12)
-        require(modal()==mid,"missing consecutive picker")
+        require(modal()==known,"missing consecutive picker")
     def snapshot():
         bind()
-        rec["phase"]="picker-snapshot"
-        reply=ad("snapshot","--window-id",mid,"--include-bounds","--max-depth","36")
-        rec["phase"]="picker-snapshot-returned"
+        reply=ad("snapshot","--window-id",known,"--include-bounds","--max-depth","36")
         bind()
-        require(reply.get("complete") and reply["window"]["id"]==mid and reply["tree"]["name"]=="另存为新文件","incomplete picker")
+        require(reply.get("complete") is True and reply["window"]["id"]==known and reply["tree"]["name"]=="另存为新文件","incomplete picker")
         ns=list(walk(reply["tree"]))
-        rec.setdefault("pickerChecks",[]).append({"stage":rec["stage"],"complete":True,"fields":[{"id1001":autoid(n)=="1001","nameMatches":(n.get("name") or "").startswith(("File name","文件名")),"visible":visible(n),"actions":n.get("available_actions")} for n in ns if n.get("role") in ("textfield","textbox")],
+        # No Shell paths or unrelated dialog contents in the evidence.
+        rec.setdefault("pickerChecks",[]).append({"stage":rec["stage"],"complete":True,"window":known,
+            "rootBounds":ns[0].get("bounds"),"role":ns[0].get("role"),
+            "fields":[{"id1001":autoid(n)=="1001","nameMatches":(n.get("name") or "").startswith(("File name","文件名")),"visible":visible(n),"actions":n.get("available_actions")} for n in ns if n.get("role") in ("textfield","textbox")],
             "buttons":[n["name"] for n in ns if n.get("role")=="button" and n.get("name") in ("Save","保存","保存(S)","Save as","Cancel","取消")]})
         return ns
     def field(ns):
         hits=[n for n in ns if n.get("role") in ("textfield","textbox") and "SetValue" in n.get("available_actions",[]) and (autoid(n)=="1001" or (n.get("name") or "").startswith(("File name","文件名")))]
         require(len(hits)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"no unique filename field")
         return hits[0]
-    submitted=False
-    try:
-        rec["stage"]="filename"
-        n=field(snapshot())
-        require(local()==folder_id,"folder replaced")
+    def live(ns,n):
         bind()
+        data=ad("get",n["ref_id"],"--property","bounds")
+        bind()
+        b=data.get("value")
+        p=ns[0].get("bounds")
+        same=(data.get("ref")==n["ref_id"] and data.get("property")=="bounds" and data.get("live") is True)
+        within=(isinstance(b,dict) and isinstance(p,dict) and b==n.get("bounds") and all(
+            b[d]>0 and p[a]<=b[a] and b[a]+b[d]<=p[a]+p[d] for a,d in (("x","width"),("y","height"))))
+        rec["pickerChecks"][-1].update(live=same,inside=within,ref=n["ref_id"],bounds=b)
+        require(same and within,"no live in-picker bounds")
+    def fault(err):
+        return {"stage":rec["stage"],"reason":str(err) if type(err).__name__=="Halt" else getattr(err,"report",type(err).__name__)}
+    check()
+    meta(wid,"main")
+    require(local()==folder_id and dest.is_absolute(),"output not private")
+    send(command,"click")
+    rec["stage"]="bind-modal"
+    try:
+        for _ in range(12):
+            if modal():break
+            time.sleep(.22)
+        require(known is not None,"no exact owned picker")
+        time.sleep(.2)
+        require(modal()==known,"missing second binding")
+        rec["picker"]={"window":known,"owner":wid,"sameGeneration":True}
+        rec["stage"]="filename"
+        ns=snapshot()
+        n=field(ns)
+        live(ns,n)
+        require(local()==folder_id,"folder replaced")
+        require(modal()==known,"picker lost before SetValue")
         send(n,"set-value",str(dest))
         rec["stage"]="path-readback"
         ns=snapshot()
         f=field(ns)
         got=f.get("value")
-        if not isinstance(got,str) or not got:
-            bind()
-            data=ad("get",f["ref_id"],"--property","value")
-            bind()
-            require(data.get("property")=="value" and data.get("ref")==f["ref_id"],"wrong property")
-            got=data.get("value")
+        if isinstance(got,dict):got=got.get("text") or got.get("value")
         require(got==str(dest) and local()==folder_id,"unconfirmed path")
         rec["picker"].update(exactAbsolute=True,output=dest.name,privateDestination=True)
         rec["stage"]="submit"
         save=unique(ns,("Save","保存","保存(S)"),("button",),"Click")
-        bind()
+        require(save["ref_id"].split(":")[0]!=n["ref_id"].split(":")[0],"stale ref")
+        live(ns,save)
         require(local()==folder_id,"target changed")
-        submitted=True
+        require(modal()==known,"picker lost before Save")
         send(save,"click")
         rec["stage"]="read-saved-document"
         for _ in range(20):
             rows=listing()
-            if len(rows)==1 and rows[0].get("title")==expected and dest.is_file():break
+            if all(r["id"]!=known for r in rows) and any(r["id"]==wid and r["title"]==expected for r in rows) and dest.is_file():break
             time.sleep(.25)
-        require(len(rows)==1 and rows[0]["title"]==expected and dest.is_file() and not dest.stat().st_file_attributes&0x400,"did not obtain new document")
+        require(all(r["id"]!=known for r in rows) and any(r["id"]==wid and r["title"]==expected for r in rows),"picker remained or no updated title")
+        require(dest.is_file() and not dest.lstat().st_file_attributes&0x400 and dest.resolve(strict=True)==dest,"unexpected saved path")
         require(folder.stat().st_ino==folder_id and set(folder.iterdir())=={guard,dest} and set(project.iterdir())=={folder,doc},"unintended directory contents")
         rec["output"]={"title":expected,**file_id(dest),"exact":dest.read_bytes()==b"QA71draft"}
         ns=snap("saved")
         photo(ns,"saved")
+        rec["savedStatus"]={"named":[(n["role"],n["name"]) for n in ns if visible(n) and dest.name in (n.get("name") or "")],
+            "cleanLabel":any(n.get("name")=="已保存" and visible(n) for n in ns)}
         require(ns[0]["name"]==expected and rec["output"]["exact"],"unexpected bytes or title")
         rec["stage"]="saved-and-renamed"
     except Exception as err:
         rec["firstFault"]=fault(err)
+        rec["cleanupPolicy"]="No further picker actions. Only the already bound private process may be retired."
         raise
-    finally:
-        if not submitted:
-            rec["cleanupStage"]=rec["stage"]
-            rec["stage"]="cancel-owned-picker"
-            try:
-                if not rec.get("firstFault") or rec["firstFault"]["reason"] in ("no unique filename field","unconfirmed path","absent or ambiguous Click at submit"):
-                    buttons=snapshot()
-                    cancel=unique(buttons,("Cancel","取消"),("button",),"Click")
-                    bind()
-                    send(cancel,"click")
-                    for _ in range(8):
-                        if modal() is None:break
-                        time.sleep(.25)
-                else:
-                    modal()
-                    rec["cleanupFault"]="no modal input after identity or capability failure"
-            except Exception as err:
-                rec["cleanupFault"]=fault(err)
-            rec["stage"]=rec["cleanupStage"]
