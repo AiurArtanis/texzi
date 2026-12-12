@@ -50,6 +50,15 @@ def observe(ad, check, snap, invoke, visible, walk, require, rec, root, private,
         require(len(found)==1 and visible(found[0]) and not found[0].get("identity_unproven"), "ambiguous target")
         invoke(ns, name, (role,), verb)
 
+    roles = ("menuitem","menuitemradio","radiomenuitem")
+    def app_items(ns):
+        bars = [n for n in ns if n.get("role")=="menu" and n.get("name")=="System"
+                and n.get("native_id")=={"kind":"automation_id","value":"SystemMenuBar"}]
+        system = [c for b in bars for c in b.get("children",[]) if c.get("role")=="menuitem" and
+                  c.get("name")=="System" and "haspopup" in c.get("states",[]) and "expanded" not in c["states"]]
+        require(len(bars)<=1 and len(system)<=1, "multiple system bars")
+        return [n for n in ns if n.get("role") in roles and all(n is not x for x in system)],len(system)
+
     def capture(tag, active):
         rec["stage"] = "observe-"+tag
         relative = active == doc and not single
@@ -60,12 +69,15 @@ def observe(ad, check, snap, invoke, visible, walk, require, rec, root, private,
             ns = snap(tag+"-"+str(i))
             groups = [n for n in select(ns, expected, ("group",)) if visible(n)]
             named = ns[0].get("name")==header and row()["title"]==header
-            leaves = [n for n in select(ns, leaf, ("button",)) if visible(n)]
+            leaves = [n for n in select(ns, leaf, ("button","menubutton")) if visible(n)]
             if named and len(groups)==len(leaves)==1:
                 break
             time.sleep(.2)
         book = one(ns, "切换到现代布局", ("button",)) and one(ns, "打开的文件", ("menubutton",))
-        require(named and book and not any(visible(n) and n.get("role") in ("dialog","alert","menuitem") for n in ns), "unconfirmed active bookshelf")
+        app,system = app_items(ns)
+        clear = not any(visible(n) for n in app) and not any(visible(n) and n.get("role") in ("dialog","alert") for n in ns)
+        rec.setdefault("gates",[]).append(dict(tag=tag,named=named,book=book,systemChildren=system,clear=clear))
+        require(named and book and clear, "unconfirmed active bookshelf")
         group = groups[0] if len(groups)==1 else None
         children = list(walk(group)) if group else []
         body = "Omnibar "+active.stem
@@ -75,7 +87,7 @@ def observe(ad, check, snap, invoke, visible, walk, require, rec, root, private,
                      visibleBodyLabel=any(body in (n.get("name") or "") and visible(n) for n in ns),
                      externalBadge=any(n.get("name")=="外部" and visible(n) for n in ns),
                      exactLeafInGroup=any(n.get("name")==leaf and visible(n) for n in children),
-                     leaf=leaf if len(leaves)==1 else None, leafBounds=[n["bounds"] for n in leaves],
+                     leaf=leaf if len(leaves)==1 else None, leafRoles=[n["role"] for n in leaves], leafBounds=[n["bounds"] for n in leaves],
                      layoutControl=book, shot=owned_png(tag))
         if group:
             frame.update(actualSHA=sha256(group["name"].encode()).hexdigest(), groupBounds=group["bounds"],
@@ -90,16 +102,17 @@ def observe(ad, check, snap, invoke, visible, walk, require, rec, root, private,
         prev, target = [x.name+"（已保存）" for x in (start,dest)]
         for idx in range(5):
             menu = snap("files-"+start.stem+"-"+str(idx))
-            if all(one(menu, label, ("menuitem",)) for label in (prev,target)):
+            if all(one(menu, label, roles) for label in (prev,target)):
                 break
             time.sleep(.15)
         require(menu[0]["name"]==row()["title"]==start.name+title_end, "activity changed before switch")
-        entries = [n for n in menu if n.get("role")=="menuitem"]
-        rec["menus"].append([dict(name=n["name"],states=n.get("states",[]),ref=n.get("ref_id"),bounds=n.get("bounds"),
+        entries,system = app_items(menu)
+        require(not any(visible(n) and n.get("role") in ("dialog","alert") for n in menu),"modal present")
+        rec["menus"].append([dict(name=n["name"],role=n["role"],systemChildren=system,states=n.get("states",[]),ref=n.get("ref_id"),bounds=n.get("bounds"),
                                   visible=visible(n),actions=n.get("available_actions")) for n in entries if n.get("name") in (prev,target)])
-        require(len(entries)==2 and all(one(menu, x, ("menuitem",)) for x in (prev,target)), "file menu mismatch")
+        require(len(entries)==2 and all(one(menu, x, roles) for x in (prev,target)), "file menu mismatch")
         rec["stage"] = "activate-"+dest.stem
-        action(menu, target, "menuitem", "click")
+        action(menu, target, select(menu,target,roles)[0]["role"], "click")
 
     ns = capture("unrooted" if single else "inside", doc)
     if not single:
