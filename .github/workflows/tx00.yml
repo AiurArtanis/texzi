@@ -25,24 +25,41 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe owned outline-left geometry
+      - name: R18 first scoped Source workspace
+        id: first
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py outline-left
-      - name: Observe owned outline-right geometry
+        run: python -I -B scripts/qa_v061_source_write.py first
+      - name: R18 repeat on fresh profile
+        id: repeat
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.first.outputs.qualified == 'true' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa_v061_source_write.py repeat
+      - name: Public v0.6.0 same Source workspace
+        id: public_first
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.first.outputs.qualified == 'true' && steps.repeat.outputs.qualified == 'true' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa_v061_source_write.py public-first
+      - name: Public repeat on fresh profile
+        id: public_repeat
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.public_first.outputs.qualified == 'true' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa_v061_source_write.py public-repeat
+      - name: Observe untitled R18 only
+        id: blank
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py outline-right
-      - name: Observe owned outline-narrow geometry
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py outline-narrow
+        run: python -I -B scripts/qa_v061_source_write.py blank
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

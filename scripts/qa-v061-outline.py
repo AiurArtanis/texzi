@@ -204,7 +204,7 @@ class Refused(Halt):
 
 
 def guide_cli(exe, env, *args):
-    permitted = {"status", "skills", "list-windows", "snapshot", "click", "scroll", "set-value", "screenshot", "close-app"}
+    permitted = {"status", "skills", "list-windows", "snapshot", "get", "click", "scroll", "set-value", "screenshot", "close-app"}
     require(args[0] in permitted and "--headed" not in args, "command outside semantic scope")
     p = subprocess.run([str(exe), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=22)
     try:
