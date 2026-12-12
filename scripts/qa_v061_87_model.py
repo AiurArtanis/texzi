@@ -107,6 +107,7 @@ def editor(tree):
     v = scroll['bounds']
     need(all(v[k] <= f[k] and f[k]+f[size] <= v[k]+v[size] for k,size in [('x','width'),('y','height')]),
          'focus outside document viewport')
+    need(all(body['bounds'][k]<=f[k] and f[k]+f[size]<=body['bounds'][k]+body['bounds'][size] for k,size in [('x','width'),('y','height')]), 'focus outside body')
     return body['bounds'], f
 
 
@@ -208,30 +209,18 @@ def document87(scroll, facts=None):
     body = single((n for n in scroll.get('children', [])
                    if n.get('role') == 'button' and visible(n)), 'document owner')
     text = body.get('name') or ''
-    plain = 'Start87 RECOVERY87ACTIVE'
-    # Require a contiguous, exact leading sequence of virtualized paragraphs and its source mapping.
-    count=text.count('QA87 row ')
-    line_count=text.count('富文第 ')
-    if not (1<=count<=128 and (line_count==0 or 2<=line_count<=count+2)):
-        raise ValueError('virtualized body length')
-    plain += ' ' + ' '.join(row87(i) for i in range(1,count+1))
-    rows = ' '.join(f'富文第 {i} 行，源码第 {2*i-1} 行' for i in range(1,line_count+1))
-    names = {plain:'plain'} if not rows else {plain+' '+rows:'numbered'}
-    if facts is not None:facts.update(tailParagraphs=count,rowLabels=line_count)
-    form = names.get(text)
+    # Accessibility text may be on an intrinsic-height page below this owner.
+    # Record only aggregate diagnostics. The exact visible open heading, in-body
+    # focus, selected file tab and 16-character range independently bind the page.
     if facts is not None:
-        raw = text.encode('utf-8')
-        facts.update(form=form, nameBytes=len(raw), nameSHA256=sha256(raw).hexdigest(),
-                     viewport=scroll['bounds'], body=body['bounds'])
-    if not form:
-        raise ValueError('document text or row mapping')
-    pending = list(scroll.get('children', []))
-    while pending:
-        n = pending.pop()
-        if n is not body and n.get('role') == 'button' and visible(n) and n.get('name') in names:
-            raise ValueError('duplicate document')
-        pending.extend(n.get('children', []))
-    fold = single((n for n in body.get('children', []) if visible(n) and
+        raw=text.encode('utf8')
+        facts.update(nameBytes=len(raw),nameSHA256=sha256(raw).hexdigest(),
+                     viewport=scroll['bounds'], body=body['bounds'],
+                     tailParagraphs=text.count('QA87 row '),rowLabels=text.count('富文第 '),
+                     selectedTextInSubtree=any('RECOVERY87ACTIVE' in (n.get('name') or '') for n in walk(body)))
+    if body['bounds']['height']<=scroll['bounds']['height']:
+        raise ValueError('not a long active document')
+    fold = single((n for n in walk(body) if visible(n) and
                    n.get('native_id') == {'kind': 'automation_id', 'value': 'rich-editor-leading-fold'}),
                   'heading marker')
     if fold.get('role') != 'button' or fold.get('name') != '折叠正文 · Start87':

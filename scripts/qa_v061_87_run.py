@@ -18,7 +18,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         return sha((HERE/name).read_bytes().replace(b"\r\n",b"\n"))
     require(code("qa_v061_87_long_seed.py")=="0b722f920b2bf381e7cff0bab2278ca43ee6a91cfe75e6732ddc3e831d29ebcd" and
             code("qa_v061_source_fixture.py")=="31e6d2d5237b0fab783ae3425cd1ca4ede195b9eeed7d069f3818c532e83cc51","fixture changed")
-    require(code("qa_v061_87_model.py")=="0410de223289d527fa3ff9ade12dead5917f651991e6fcd6ba353fe0cc5c9da4","changed model")
+    require(code("qa_v061_87_model.py")=="ebdab76011b9174f8916e4db2ea6353f5add805cab71be0f0cb87b1f21a3e03e","changed model")
     rec["stage"]="seed"
     arm="single-rich"
     base=private/("edit-"+rec["case"])
