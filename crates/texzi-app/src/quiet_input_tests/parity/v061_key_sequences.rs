@@ -1,5 +1,7 @@
 //! #85 sequential keys on one mounted rich editor, followed by disk round-trips.
 
+mod task_indent;
+
 use super::super::run_case;
 use serde_json::json;
 
