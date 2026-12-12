@@ -346,6 +346,7 @@ def observe(root, rec):
     same_groups=rec["case"]=="same-groups"
     face_case=rec["case"] in ("settings-face-light","settings-face-dark")
     panel_case=rec["case"] in ("outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow")
+    split_scan=rec["case"]=="scan-2000-split"
     scan_case=rec["case"].startswith("scan-")
     settings_case=rec["case"] in ("settings-empty","settings-split")
     omni = rec["case"].startswith("omni-")
@@ -446,6 +447,9 @@ def observe(root, rec):
         import runpy
         scan_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scan.py")))
         doc,zone=scan_suite["stage"](private,project,seed,wide,int(rec["case"].split("-")[1]))
+        if split_scan:
+            split_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scan_split.py")))
+            second_doc=split_suite["split_stage"](doc,project,wide,seed,rec)
         def scan_files():
             leaves=list(zone.iterdir())
             require(all(f.is_file() and (f.stat().st_file_attributes & 0x400)==0 and f.read_bytes()==b"q\n" for f in leaves),"unexpected scratch member")
@@ -494,7 +498,7 @@ def observe(root, rec):
         env[key]=env["APPDATA"]
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
     (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark","spotlight-dark") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
-    files = [doc, guard] if not omni and not rich_tabs and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
+    files = [doc, guard] if not omni and not rich_tabs and not split_scan and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
     rec["stage"]="launch"
@@ -516,7 +520,9 @@ def observe(root, rec):
             r=row()
             if r and r.get("visible"):
                 actual=r.get("title","")
-                if rich_tabs:
+                if split_scan:
+                    if actual==doc.name+" — "+zone.name+" — texzi":break
+                elif rich_tabs:
                     if actual==doc.name+" — texzi":break
                 elif spotlight or icons:
                     if actual==doc.name+" — "+project.name+" — texzi":break
@@ -644,6 +650,8 @@ def observe(root, rec):
             faces["observe"](rec,snap,invoke,visible,check,ad,app,wid,root,private,row,require)
         elif panel_case:
             panel_suite["observe"](rec,snap,invoke,ad,check,row,visible,autoid,require,root,private,app,hwnd,wid)
+        elif split_scan:
+            split_suite["observe"](rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid,row,position)
         elif scan_case:
             scan_suite["observe"](rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid,zone)
         elif settings_case:
@@ -811,6 +819,11 @@ def observe(root, rec):
                 if value.get("folder")==seed["folder"] and isinstance(value.get("split"),dict):
                     peer=value["split"]
                     rec["recoveredPeer"]={key:peer.get(key) for key in ("id","active","down","view")}
+        if split_scan and rec["naturalExit"]:
+            for file in recovery.glob("*.json"):
+                actual=json.loads(file.read_bytes())
+                if actual.get("folder")==seed["folder"]:
+                    rec.setdefault("sessionEnd",[]).append({"active":actual["active"],"split":actual.get("split"),"tabs":[{"id":t["id"],"view":t["view"]} for t in actual["tabs"]]})
         if scan_case: rec["scanRootAfter"]=scan_files()
         rec["finalFiles"]=[file_id(p) for p in files]
         require(original==rec["finalFiles"],"fixture bytes changed")
@@ -819,10 +832,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","scan-2000-split","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),

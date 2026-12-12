@@ -1,0 +1,110 @@
+"""Observe the unmodified R22 scan card above two private source views."""
+import hashlib
+import json
+import re
+import time
+
+
+def split_stage(active, project, wide, seed, rec):
+    left = project/"QA94-left.md"
+    def draft(path, side, line, col, key):
+        lines = [f"{side}{i:02d}  {side}ow-{i:02d}" for i in range(1,49)]
+        data = ("\n".join(lines)+"\n").encode("ascii")
+        path.write_bytes(data)
+        offset = sum(len(t)+1 for t in lines[:line-1])+col-1
+        rec.setdefault("anchors", {})[side] = {"line":line, "column":col, "byte":offset,
+            "marker":lines[line-1], "sha256":hashlib.sha256(data).hexdigest()}
+        return dict(seed["tabs"][0],id=key,path=wide(path),view={
+            "rich":False, "wrap":False, "tabs":None, "scroll":[0.,0.], "selection":[[[offset,offset]],0]})
+    a = draft(left,"L",3,2,21)
+    b = draft(active,"R",13,6,22)
+    seed.update(active=21,tabs=[a,b],sidebar=False,split={"id":22,"active":True,"down":False,"view":b["view"]})
+    seed["placement"]["bounds"]["size"]["width"]=560
+    assert len({left.resolve(),active.resolve()})==2 and all(f.resolve().parent==project.resolve() for f in (left,active))
+    return left
+
+
+def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid,row,position):
+    warning="警告：目录扫描已达上限"
+    command="命令面板（Spotlight）"
+    scope="搜索范围：文件"
+    doc="QA94-active.md"
+    goal="转到行与列，当前第 13 行第 6 列，快捷键 Ctrl+G"
+    def exact(ns,name,roles):
+        return [n for n in ns if n.get("name")==name and n.get("role") in roles]
+    def cards(ns):
+        return [n for n in ns if autoid(n)=="texzi.notifications.card" or n.get("name")==warning]
+    def only(ns,name,roles):
+        hits=exact(ns,name,roles)
+        require(len(hits)==1 and visible(hits[0]) and "Click" in hits[0].get("available_actions",[]),"target not unique or clickable: "+name)
+    def capture(tag,ns):
+        label="scan-split-"+tag
+        raw=json.dumps(ns[0],ensure_ascii=False).encode()
+        (root/"evidence"/(label+"-owned-tree.json")).write_bytes(raw)
+        entry=rec.setdefault("frames",{})[tag]={"treeSHA":hashlib.sha256(raw).hexdigest(),"time":time.monotonic(),"status":position(ns),"cardCount":len(cards(ns)),"window":row()["bounds"]}
+        name=label+"-owned-window.png"
+        dest=private/name
+        require(not dest.exists(),"duplicate capture")
+        check()
+        info=ad("screenshot","--app",app.name,"--window-id",wid,str(dest))
+        check()
+        data=dest.read_bytes()
+        require(info.get("format")=="png" and data.startswith(b"\x89PNG\r\n\x1a\n"),"missing PNG")
+        (root/"evidence"/name).write_bytes(data)
+        entry.update(pngSHA=hashlib.sha256(data).hexdigest(),size=[info["width"],info["height"]],end=time.monotonic())
+    def ready(ns):
+        focus=[n for n in ns if n.get("role")=="textfield" and "focused" in n.get("states",[]) and visible(n)]
+        x=ns[0]["bounds"]["x"]+ns[0]["bounds"]["width"]/2
+        return (position(ns)==[goal] and len(focus)==1 and focus[0]["bounds"]["x"]>x
+                and all(any(n.get("role")=="button" and v["marker"] in (n.get("name") or "") for n in ns) for v in rec["anchors"].values())
+                and len([n for n in ns if n.get("role")=="slider" and n.get("name")=="左右编辑组分隔线"])==1)
+    rec["stage"]="initial-dual-source"
+    for i in range(5):
+        ns=snap("initial-"+str(i))
+        if ready(ns):break
+        time.sleep(.2)
+    capture("initial",ns)
+    require(ready(ns) and not cards(ns) and rec["frames"]["initial"]["size"]==[560,640],"right source, size or caret not confirmed")
+    rec["stage"]="open-command"
+    ns=snap("open")
+    require(ready(ns),"initial state changed")
+    only(ns,command,("button",));invoke(ns,command)
+    rec["stage"]="select-files"
+    ns=snap("file-scope")
+    only(ns,scope,("button",))
+    if "selected" not in exact(ns,scope,("button",))[0].get("states",[]):invoke(ns,scope)
+    def settled(ns):
+        opts=exact(ns,scope,("button",))
+        return (len(opts)==1 and "selected" in opts[0].get("states",[]) and not cards(ns)
+                and any("部分结果未列出" in (n.get("name") or "") and visible(n) for n in ns)
+                and any(n.get("name")=="2001 项结果" for n in ns))
+    rec["stage"]="wait-truncation"
+    for i in range(10):
+        ns=snap("files-"+str(i))
+        if settled(ns):break
+        time.sleep(.24)
+    capture("files",ns)
+    require(settled(ns),"files scope did not settle with two opened files and limit")
+    ns=snap("current-result")
+    require(settled(ns),"files scope changed")
+    rec["stage"]="click-current-only"
+    only(ns,doc,("option","listitem"))
+    invoke(ns,doc,("option","listitem"))
+    start=time.monotonic()
+    rec["stage"]="notice"
+    for i in range(4):
+        ns=snap("notice-"+str(i))
+        if cards(ns):break
+        time.sleep(.12)
+    capture("notice",ns)
+    require(len(cards(ns))==1 and cards(ns)[0].get("name")==warning and visible(cards(ns)[0]) and not exact(ns,scope,("button",)),"one real card after closing not confirmed")
+    rec["stage"]="expiry"
+    for delay in (3.1,5.5,8.1):
+        time.sleep(max(0,start+delay-time.monotonic()))
+        ns=snap("after-"+str(delay))
+        rec.setdefault("observedAfter",[]).append([time.monotonic()-start,len(cards(ns))])
+        if not cards(ns):break
+    capture("expired",ns)
+    require(not cards(ns),"card still present")
+    rec["stage"]="notice-observed-and-expired"
+
