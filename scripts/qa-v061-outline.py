@@ -1,0 +1,400 @@
+"""One read-only R15 document in a GitHub-hosted Windows desktop. No input injection."""
+import ctypes as C
+from ctypes import wintypes as W
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from urllib.request import Request, urlopen
+from uuid import uuid4
+import zipfile
+
+REF = "refs/heads/codex/v061-native-qualification"
+REPO = "AiurArtanis/texzi"
+HEAD = "8b97faabab446bf764d296a3a866e038709a0f75"
+TREE = "37e2c2ea43596ae725405c0397cccd9c8559fcf9"
+COMMIT = "db99d1d5395e25bb2553667edf4d6df3a3283f09"
+RUN = 48911991851
+ARTIFACT = 16590462027
+OUTER = "16479d875e45c85467fb4e1114ca67b20952e58644438db122591f6a94e973ac"
+PORTABLE = "fac9643d908b493c94721b8a1c22beb3820d8f255cd7cde43cceb602e02dc8b5"
+TEXZI = "fd4f6ab2dc057546172e9234d81003455d04df94cc4498cfbf4b3b0937de9163"
+AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
+AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
+AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
+
+class Halt(Exception):
+    pass
+
+def require(ok, reason):
+    if not ok:
+        raise Halt(reason)
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def file_id(path):
+    return {"bytes": path.stat().st_size, "sha256": digest(path.read_bytes())}
+
+def origin_guard(environment):
+    return (
+        environment.get("GITHUB_ACTIONS") == "true"
+        and environment.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        and environment.get("GITHUB_REF") == REF
+        and environment.get("GITHUB_REPOSITORY", "").casefold() == REPO.casefold()
+        and environment.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and environment.get("RUNNER_OS") == "Windows"
+        and environment.get("RUNNER_ARCH") == "X64"
+    )
+
+def fetch(url, target=None, token=None, expected=None):
+    request = Request(url, headers={"User-Agent": "texzi-v061-outline"})
+    if token:
+        # Do not forward the repository token on a signed artifact redirect.
+        request.add_unredirected_header("Authorization", "Bearer " + token)
+        request.add_unredirected_header("X-GitHub-Api-Version", "2022-11-28")
+    with urlopen(request, timeout=30) as source:
+        data = source.read(72 * 1024 * 1024 + 1)
+    require(len(data) <= 72 * 1024 * 1024, "asset size limit")
+    if expected:
+        require(digest(data) == expected, "unexpected asset SHA-256")
+    if target is not None:
+        target.write_bytes(data)
+    return data
+
+def safe_member(name):
+    parts = name.replace("\\", "/").rstrip("/").split("/")
+    return bool(parts) and all(p not in ("", ".", "..") and ":" not in p for p in parts)
+
+def unpack_agent(root, receipt):
+    archive = root / AGENT_NAME
+    url = "https://github.com/vercel-labs/agent-desktop/releases/download/v1.3.1/" + AGENT_NAME
+    fetch(url, archive, expected=AGENT_SHA)
+    target = root / "agent"
+    target.mkdir()
+    with tarfile.open(archive, "r:gz") as bundle:
+        entries = bundle.getmembers()
+        require(all(safe_member(m.name) and (m.isfile() or m.isdir()) for m in entries),
+                "unexpected Agent Desktop tar member")
+        require(sum(m.size for m in entries) <= 32 * 1024 * 1024, "Agent Desktop expanded size")
+        bundle.extractall(target, filter="data")
+    found = list(target.rglob("agent-desktop.exe"))
+    require(len(found) == 1, "Agent Desktop binary not unique")
+    require(file_id(found[0])["sha256"] == AGENT_EXE, "Agent Desktop CLI mismatch")
+    receipt["agent"] = {"archive": file_id(archive), "exe": file_id(found[0]),
+                        "adjacentDlls": {p.name: file_id(p) for p in found[0].parent.glob("*.dll")}}
+    return found[0]
+
+def prepare_texzi(root, receipt, token):
+    require(bool(token), "repository artifact token unavailable")
+    base = f"https://api.github.com/repos/{REPO}/actions/artifacts/{ARTIFACT}"
+    meta = json.loads(fetch(base, token=token))
+    require(meta.get("id") == ARTIFACT and meta.get("workflow_run", {}).get("id") == RUN
+            and meta.get("expired") is False, "fixed CI artifact unavailable or mismatched")
+    archive = root / "texzi-portable.zip"
+    wrapped = fetch(base + "/zip", token=token, expected=OUTER)
+    package_name = "texzi-db99d1d-win-x64.zip"
+    outer = root / "texzi-ci.zip"
+    outer.write_bytes(wrapped)
+    with zipfile.ZipFile(outer) as bundle:
+        require(sorted(bundle.namelist()) == sorted([package_name, "SHA256SUMS.txt"]), "outer members differ")
+        require(PORTABLE in bundle.read("SHA256SUMS.txt").decode().casefold(),
+                "outer checksum list mismatch")
+        archive.write_bytes(bundle.read(package_name))
+    require(file_id(archive)["sha256"] == PORTABLE, "portable archive mismatch")
+    target = root / "texzi"
+    target.mkdir()
+    with zipfile.ZipFile(archive) as bundle:
+        require(all(safe_member(m) for m in bundle.namelist()), "unexpected portable archive path")
+        identity = dict(line.split("=", 1) for line in
+                        bundle.read("build-identity.txt").decode().splitlines() if "=" in line)
+        require(identity.get("commit") == COMMIT and identity.get("run") == str(RUN)
+                and identity.get("attempt") == "1", "portable build identity mismatch")
+        bundle.extractall(target)
+    exe = target / "texzi-app.exe"
+    require(file_id(exe)["sha256"] == TEXZI, "Texzi GUI mismatch")
+    receipt["texzi"] = {"artifact": ARTIFACT, "run": RUN, "commit": COMMIT,
+                        "outer": file_id(outer), "portable": file_id(archive), "exe": file_id(exe)}
+    return exe
+
+
+def bind_api(lib, symbol, result, *args):
+    fn = getattr(lib, symbol)
+    fn.restype, fn.argtypes = result, args
+    return fn
+
+
+class Session:
+    """Only window ownership, creation time and process/window-station association."""
+    def __init__(self):
+        u, k = C.WinDLL("user32", use_last_error=True), C.WinDLL("kernel32", use_last_error=True)
+        self.station = bind_api(u, "GetProcessWindowStation", W.HANDLE)
+        self.desktop = bind_api(u, "GetThreadDesktop", W.HANDLE, W.DWORD)
+        self.input_desktop = bind_api(u, "OpenInputDesktop", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+        self.close_desktop = bind_api(u, "CloseDesktop", W.BOOL, W.HANDLE)
+        self.name = bind_api(u, "GetUserObjectInformationW", W.BOOL, W.HANDLE, C.c_int, W.LPVOID, W.DWORD, C.POINTER(W.DWORD))
+        self.tid = bind_api(k, "GetCurrentThreadId", W.DWORD)
+        self.sid = bind_api(k, "ProcessIdToSessionId", W.BOOL, W.DWORD, C.POINTER(W.DWORD))
+        self.times = bind_api(k, "GetProcessTimes", W.BOOL, W.HANDLE, *([C.POINTER(W.FILETIME)] * 4))
+        self.owner = bind_api(u, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
+
+    def object_name(self, handle):
+        b, n = C.create_unicode_buffer(256), W.DWORD()
+        require(handle and self.name(handle, 2, b, C.sizeof(b), C.byref(n)), "object name unavailable")
+        return b.value
+
+    def session_id(self, pid):
+        n = W.DWORD()
+        require(self.sid(pid, C.byref(n)) and n.value > 0, "noninteractive session")
+        return n.value
+
+    def check(self):
+        station = self.object_name(self.station())
+        active = self.input_desktop(0, False, 1)
+        try:
+            require(self.object_name(active).lower() == "default", "input desktop mismatch")
+        finally:
+            if active:
+                self.close_desktop(active)
+        desktop = self.object_name(self.desktop(self.tid()))
+        require((station.lower(), desktop.lower()) == ("winsta0", "default"), "runner desktop mismatch")
+        return self.session_id(os.getpid())
+
+    def generation(self, process):
+        ts = [W.FILETIME() for _ in range(4)]
+        require(process.poll() is None and self.times(int(process._handle), *map(C.byref, ts)), "process handle lost")
+        return (ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime
+
+
+def guide_cli(exe, env, *args):
+    permitted = {"status", "skills", "list-windows", "snapshot", "click", "close-app"}
+    require(args[0] in permitted and "--headed" not in args, "command outside semantic scope")
+    p = subprocess.run([str(exe), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=22)
+    try:
+        wire = json.loads(p.stdout)
+    except ValueError:
+        raise Halt("no JSON for " + args[0]) from None
+    if p.returncode or wire.get("ok") is not True:
+        code = str((wire.get("error") or {}).get("code", "unknown"))
+        raise Halt(args[0] + " refused (" + (code if re.fullmatch(r"[A-Za-z0-9_-]+", code) else "unknown") + ")")
+    require(wire.get("version") == "2.6", "wire version mismatch")
+    return wire["data"]
+
+
+def walk(node):
+    yield node
+    for child in node.get("children", []):
+        yield from walk(child)
+
+
+def autoid(node):
+    key = node.get("native_id")
+    if isinstance(key, dict):
+        return key.get("value") if key.get("kind") == "automation_id" else None
+    return key
+
+
+def visible(node):
+    b = node.get("bounds") or {}
+    return b.get("width", 0) > 0 and b.get("height", 0) > 0 and not {"disabled", "offscreen"}.intersection(node.get("states", []))
+
+
+def evidence(root, name, data):
+    (root / "evidence" / name).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def prepare(root, record):
+    import csv
+    account = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
+    sid = next(csv.reader(account.splitlines()))[-1]
+    require(re.fullmatch(r"S-1-5-21-(?:\d+-){3}\d+", sid), "unexpected runner account type")
+    record["runner"] = {"principalSHA256": digest(sid.encode()), "osBuild": sys.getwindowsversion().build,
+                       "image": os.environ.get("ImageOS"), "imageVersion": os.environ.get("ImageVersion"),
+                       "session": Session().check(), "station": "WinSta0", "desktop": "Default"}
+    token = os.environ.pop("QA_ARTIFACT_TOKEN")
+    api = "https://api.github.com/repos/" + REPO
+    record["stage"] = "official-source"
+    run = json.loads(fetch(f"{api}/actions/runs/{RUN}", token=token))
+    merge = json.loads(fetch(f"{api}/git/commits/{COMMIT}", token=token))
+    require((run["head_sha"], run["run_attempt"], run["conclusion"]) == (HEAD, 1, "success"), "R15 run mismatch")
+    require(merge["tree"]["sha"] == TREE and merge["parents"][-1]["sha"] == HEAD, "R15 tree mismatch")
+    record["stage"] = "official-archive"
+    prepare_texzi(root, record, token)
+    record["stage"] = "tool-archive"
+    unpack_agent(root, record)
+    record["stage"] = "prepared"
+
+
+def observe(root, rec):
+    desk = Session()
+    session = desk.check()
+    prep = json.loads((root / "evidence/prepare.json").read_bytes())
+    require(prep["stage"] == "prepared" and prep["runner"]["session"] == session, "different runner session")
+    app = root / "texzi" / ("texzi-qa-" + uuid4().hex + ".exe")
+    shutil.copyfile(root / "texzi/texzi-app.exe", app)
+    candidates = list((root / "agent").rglob("agent-desktop.exe"))
+    require(len(candidates) == 1 and file_id(candidates[0])["sha256"] == AGENT_EXE and file_id(app)["sha256"] == TEXZI, "executable identity")
+    # No workflow tokens or runtime service credentials are passed to either child.
+    keep = {"SYSTEMROOT","WINDIR","PATH","PATHEXT","COMSPEC","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROGRAMDATA","SYSTEMDRIVE","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","USERNAME","USERDOMAIN"}
+    env = {k:v for k,v in os.environ.items() if k.upper() in keep}
+    for k in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
+        target = root / k.lower()
+        target.mkdir()
+        env[k] = str(target)
+    env["TMP"] = env["TEMP"]
+    env["DO_NOT_TRACK"] = "1"
+    ad = lambda *cmd: guide_cli(candidates[0], env, *cmd)
+    rec["stage"] = "desktop-guides"
+    status = ad("status")
+    require(status.get("version") == "1.3.1" and status["platform"] == "windows" and Path(status["state_root"]).resolve() == Path(env["AGENT_DESKTOP_HOME"]).resolve(), "status binding mismatch")
+    require(status["permissions"]["accessibility"]["state"] == "granted" and "window" in status["supported_surfaces"], "accessibility unavailable")
+    rec["guideDigests"] = {}
+    for scope in ("desktop","platform"):
+        content = ad("skills","get",scope)["content"]
+        require("agent-desktop" in content, "guide missing")
+        rec["guideDigests"][scope] = digest(content.encode())
+
+    def inventory():
+        rows = ad("list-windows","--app", app.name)
+        return rows.get("windows") if isinstance(rows,dict) else rows
+
+    rec["stage"] = "empty-application-inventory"
+    require(inventory() == [], "owned name already present or inventory unknown")
+    project = root / "QA061";project.mkdir()
+    folder = project / "QA71-folder";folder.mkdir()
+    guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
+    doc = project / "QA120-outline.md"
+    # Target heading is visible near the top; footer has an independent source-coordinate label.
+    lines = ["# QA120 Alpha","","## QA120 Beta","","### QA120 Gamma","","QA body.",""]
+    doc.write_bytes(("\n".join(lines)+"\n"+"".join(f"# Chapter {i:02d}\n\nQA text.\n\n" for i in range(1,37))).encode())
+    def wide(path):
+        b = ("\\\\?\\"+str(path)).encode("utf-16-le")
+        return [int.from_bytes(b[i:i+2],"little") for i in range(0,len(b),2)]
+    config = Path(env["APPDATA"]) / "texzi";recovery = config / "recovery";recovery.mkdir(parents=True)
+    seed = {"version":1,"folder":wide(project),"sidebar":True,"sidebar_width":228,
+            "placement":{"mode":"normal","bounds":{"origin":{"x":32,"y":32},"size":{"width":960,"height":640}}},
+            "active":21,"tabs":[{"id":21,"path":wide(doc),"blank":None,"draft":None,
+            "view":{"rich":True,"wrap":None,"tabs":None,"selection":[[[0,0]],0],"scroll":None}}],"split":None}
+    # Same profile directory for all app resolution mechanisms as in the original fixture.
+    for key in ("LOCALAPPDATA","XDG_CONFIG_HOME"):
+        env[key]=env["APPDATA"]
+    (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"modern","appearance.theme":"light","editor.minimap":"right"},"folders":{}}),encoding="utf-8")
+    original = [file_id(p) for p in (doc,guard)]
+    rec["originalFiles"]=original
+    rec["stage"]="launch"
+    proc=subprocess.Popen([str(app)],cwd=app.parent,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    bound=False
+    try:
+        tick=desk.generation(proc)
+        instance=f"windows-proc-v1:{tick//10_000_000}:{tick%10_000_000}"
+        require(desk.session_id(proc.pid)==session,"guest process session mismatch")
+        rec["stage"]="window-binding"
+        def row():
+            matches=inventory()
+            require(isinstance(matches,list),"invalid inventory")
+            if not matches:return None
+            require(len(matches)==1 and matches[0].get("pid")==proc.pid and matches[0].get("process_instance")==instance,"nonunique generation")
+            return matches[0]
+        limit=time.monotonic()+28
+        while time.monotonic()<limit:
+            r=row()
+            if r and r.get("visible") and doc.name in r.get("title",""): break
+            time.sleep(.3)
+        else: raise Halt("no owned window with synthetic document title")
+        wid=r["id"];title=r["title"]
+        require(re.fullmatch(r"w-\d+",wid),"invalid window id")
+        hwnd=int(wid[2:])
+        def check():
+            r=row()
+            pid=W.DWORD()
+            require(r and r["id"]==wid and r["title"]==title and desk.generation(proc)==tick and desk.check()==session,"owned generation changed")
+            tid=desk.owner(hwnd,C.byref(pid))
+            require(tid and pid.value==proc.pid and desk.object_name(desk.desktop(tid)).lower()=="default","window owner changed")
+        check();bound=True
+        rec["identity"]={"pid":proc.pid,"creationFiletime":tick,"window":wid,"session":session,"titleDigest":digest(title.encode()),"uniqueImage":app.name}
+        def snap(label):
+            check()
+            data=ad("snapshot","--app",app.name,"--window-id",wid,"--max-depth","48","--include-bounds")
+            require(data.get("complete") is True and data["window"]["id"]==wid and data["tree"].get("name")==title,"incomplete or different snapshot")
+            nodes=list(walk(data["tree"]))
+            check()
+            def safe(n):
+                name=n.get("name") or ""
+                return name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
+            rec.setdefault("snapshots",{})[label]=[{"name":n.get("name") if safe(n) and not autoid(n) else None,"id":autoid(n),"role":n.get("role"),"actions":n.get("available_actions"),"states":n.get("states"),"bounds":n.get("bounds"),"ref":n.get("ref_id")} for n in nodes if safe(n)]
+            return nodes
+        def invoke(nodes,name):
+            found=[n for n in nodes if n.get("role")=="button" and n.get("name")==name and visible(n)]
+            require(len(found)==1,"missing or nonunique "+name)
+            n=found[0];ref=n.get("ref_id")
+            require("Invoke" in (n.get("available_actions") or []) and isinstance(ref,str) and re.fullmatch(r"@[^:]+:e\d+",ref),"no unique scoped Invoke for "+name)
+            check()
+            rec.setdefault("actions",[]).append({"name":name,"ref":ref,"attempts":1,"returned":False})
+            ad("click",ref)
+            rec["actions"][-1]["returned"]=True
+            check()
+        def position(nodes):
+            return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
+        rec["stage"]="outline-open"
+        nodes=snap("initial")
+        if not any(n.get("name")=="H3 QA120 Gamma" and visible(n) for n in nodes):
+            invoke(nodes,"文档大纲");time.sleep(.4);nodes=snap("outline-open")
+        require(all(len([n for n in nodes if n.get("name")==label and visible(n)])==1 for label in ("H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma")),"nested outline not visible and unique")
+        rec["stage"]="starting-caret"
+        old=position(nodes);require(len(old)==1,"initial caret not accessible")
+        rec["initialCaret"]=old[0]
+        goal="转到行与列，当前第 5 行第 5 列，快捷键 Ctrl+G"
+        require(old[0]!=goal,"caret already on target")
+        rec["stage"]="nested-heading-invoke"
+        invoke(nodes,"H3 QA120 Gamma")
+        rec["stage"]="source-caret-readback"
+        for i in range(4):
+            after=snap("after-"+str(i));pos=position(after)
+            if pos==[goal]:break
+            time.sleep(.35)
+        rec["finalCaret"]=pos
+        require(pos==[goal],"source caret differs from 5:5")
+        rec["stage"]="nested-heading-position-confirmed"
+    finally:
+        if bound and proc.poll() is None:
+            try:
+                check()
+                ad("close-app",app.name)
+                proc.wait(8)
+            except (Halt,subprocess.SubprocessError):
+                pass
+        rec["naturalExit"]=proc.poll()==0
+        if proc.poll() is None:
+            proc.terminate();proc.wait(6)
+        rec["processExited"]=proc.poll() is not None
+        rec["finalFiles"]=[file_id(p) for p in (doc,guard)]
+        require(original==rec["finalFiles"],"fixture bytes changed")
+    require(rec["naturalExit"],"normal window close unconfirmed")
+
+
+def main():
+    require(origin_guard(os.environ) and os.environ.get("ImageOS","").lower()=="win25" and sys.getwindowsversion().build==26100, "outside fixed hosted scope")
+    mode=sys.argv[1];require(mode in ("prepare","observe"),"unknown phase")
+    root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
+    if mode=="prepare": (root/"evidence").mkdir(parents=True)
+    rec={"case":"outline-120","run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    try:
+        (prepare if mode=="prepare" else observe)(root,rec)
+        rec["status"]="passed"
+        return 0
+    except Exception as exc:
+        rec["stop"]=str(exc) if isinstance(exc,Halt) else type(exc).__name__
+        return 2
+    finally:
+        evidence(root,mode+".json",rec)
+        print(mode,rec["stage"],rec["status"],rec.get("stop",""))
+
+if __name__=="__main__":
+    sys.exit(main())

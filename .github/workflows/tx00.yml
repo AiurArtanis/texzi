@@ -1,77 +1,31 @@
-name: TX-00 Windows Release candidate
-on:
-  push:
-    branches: ['cindy/**']
-  workflow_dispatch:
-    inputs:
-      oracle_only:
-        description: 'Build only the reviewed fixed 5a14645 independent oracle'
-        type: boolean
-        default: false
+name: v0.6.1 isolated outline qualification
+on: workflow_dispatch
 permissions:
   contents: read
+  actions: read
 jobs:
-  logging-contract:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.oracle_only }}
-    runs-on: windows-2022
+  outline:
+    if: github.repository == 'AiurArtanis/texzi' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/codex/v061-native-qualification'
+    runs-on: windows-2025
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify stdout stderr and failure propagation
+      - name: Verify hosted identity, prior artifact and Agent Desktop distribution
         shell: pwsh
-        run: ./scripts/test-native-logging.ps1
-      - name: Preserve injected failure evidence
+        env:
+          QA_ARTIFACT_TOKEN: ${{ github.token }}
+        run: python -I -B scripts/qa-v061-outline.py prepare
+      - name: Bind one synthetic document and invoke its outline
+        shell: pwsh
+        run: python -I -B scripts/qa-v061-outline.py observe
+      - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tx00-logging-contract-${{ github.run_id }}
-          path: logging-test-evidence/*
+          name: outline-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qa061-outline/evidence/*.json
           if-no-files-found: error
-  release:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.oracle_only }}
-    needs: logging-contract
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Build locked private test candidate
-        shell: pwsh
-        run: ./scripts/build-candidate.ps1
-      - name: Upload complete candidate
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: texzi-tx00-${{ github.sha }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 14
-      - name: Preserve failure evidence
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: tx00-failure-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build-evidence/*
-          if-no-files-found: error
-  steamy-oracle-5a14645:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.oracle_only }}
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Build and execute reviewed oracle against isolated fixed product
-        shell: pwsh
-        run: ./scripts/build-fixed-oracle.ps1
-      - name: Preserve oracle executable and all outcomes
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: steamy-oracle-5a14645-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: oracle-artifact/*
-          if-no-files-found: error
-          retention-days: 14
+          retention-days: 5
