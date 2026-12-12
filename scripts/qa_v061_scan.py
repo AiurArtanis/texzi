@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import hashlib
 import time
 import re
@@ -41,69 +42,69 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
                 if len(info["numbered"])<6:info["numbered"].append(simple(n))
         rec.setdefault("observations",{})[tag]=info
         return ns,info
-    ns,b=read("workbench-initial")
-    rec["stage"]="open-spotlight"
-    invoke(ns,"命令面板（Spotlight）")
-    ns,b=read("panel-open");photo("panel-open")
-    # Refresh after capture; the original scope may have been remounted by the scanner.
-    ns,b=read("before-files-scope")
-    require(len(b["scope"])==1,"scope not bound")
-    if "selected" not in (b["scope"][0]["states"] or []):invoke(ns,scope)
-    rec["stage"]="observe-file-results"
-    for i in range(9):
-        ns,b=read(f"files-{i}")
-        if len(b["scope"])==1 and "selected" in (b["scope"][0]["states"] or []) and (b["resultCounts"]==["2000 项结果"] or (i>=2 and b["numbered"])): break
-        time.sleep(.3)
-    photo("file-results")
-    ns,b=read("before-commands")
-    require(len(b["commandsScope"])==1 and b["resultCounts"]==["2000 项结果"],"settled file and command scope unavailable")
-    invoke(ns,"搜索范围：命令")
-    ns,b=read("command-results")
-    require(len(b["commandsScope"])==1 and "selected" in (b["commandsScope"][0]["states"] or []),"command scope not selected")
-    photo("command-results")
-    ns,b=read("before-files-again")
-    invoke(ns,scope)
+    def freeze(ns,tag):
+        (root/"evidence"/(tag+"-owned-tree.json")).write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
+    def single(ns,name,roles):
+        require(not any(n.get("role") in ("dialog","alert") and visible(n) and autoid(n)!="texzi.notifications.card" for n in ns),"modal present")
+        eligible=[n for n in ns if n.get("name")==name and n.get("role") in roles]
+        require(len(eligible)==1,"nonunique exact control")
+        n,=eligible
+        require(visible(n) and "Click" in n.get("available_actions",[]) and not n.get("identity_unproven")
+                and n.get("ref_id") and sum(q.get("ref_id")==n["ref_id"] for q in ns)==1
+                and all(a["ref"]!=n["ref_id"] for a in rec.get("actions",[])),"unusable control")
+        return n
+    require(phase=="scan-2000" and rec["scanRootBefore"]["count"]==2000,"only one limit arm")
+    rec["stage"]="workbench-initial"
     for i in range(6):
-        ns,b=read("restored-files-"+str(i))
-        if b["resultCounts"]==["2000 项结果"] and len(b["scope"])==1 and "selected" in (b["scope"][0]["states"] or []):break
-        time.sleep(.25)
+        ns,b=read("initial-"+str(i))
+        if len([n for n in ns if n.get("role")=="textfield" and "focused" in n.get("states",[]) and visible(n)])==1 and any(autoid(n)=="rich-editor-document-scroll" and visible(n) for n in ns):break
+        time.sleep(.18)
+    freeze(ns,"initial")
+    require(not b["cards"] and sum(n.get("name")==target+"（已保存）" and "selected" in n.get("states",[]) for n in ns)==1,"initial guard")
+    rec["stage"]="open-spotlight"
+    single(ns,"命令面板（Spotlight）",("button",))
+    invoke(ns,"命令面板（Spotlight）")
+    for i in range(5):
+        ns,b=read("before-files-"+str(i))
+        if len(b["scope"])==1:break
+        time.sleep(.2)
+    require(len(b["scope"])==1,"scope not bound")
+    if "selected" not in (b["scope"][0]["states"] or []):
+        single(ns,scope,("button",))
+        invoke(ns,scope)
+    rec["stage"]="observe-file-results"
+    def settled(b):
+        return (len(b["scope"])==1 and "selected" in (b["scope"][0]["states"] or []) and b["resultCounts"]==["2000 项结果"] and len(b["limitFooter"])==1 and not b["cards"])
+    for i in range(10):
+        ns,b=read("files-"+str(i))
+        if settled(b):break
+        time.sleep(.3)
+    freeze(ns,"file-results");photo("file-results")
+    require(settled(b),"settled file and warning footer unavailable")
     ns,b=read("before-return")
-    hits=[n for n in b["active"] if n["role"] in ("listitem","option") and (n["name"]==target or n["name"].startswith(target+" "))]
-    rec["stage"]="unique-open-file-result"
-    require(len(hits)==1 and "Click" in (hits[0]["available_actions"] or []) and re.fullmatch(r"@[^:]+:e\d+",hits[0]["ref_id"] or ""),"no unambiguous invokable open-file result")
-    require(b["numbered"] or b["resultCounts"]==["2000 项结果"],"no completed or populated scan")
-    rec["resultAction"]={"ref":hits[0]["ref_id"],"name":hits[0]["name"],"returned":False}
-    check();event=ad("click",hits[0]["ref_id"]);check()
-    rec["resultAction"].update(returned=True,disposition=event.get("disposition"))
-    ns,b=read("return-first")
-    require(not b["scope"],"panel remained open")
-    photo("returned")
-    ns,b=read("return-second")
-    rec["stage"]="returned-after-own-file"
-
-    if phase=="scan-2000" and len(b["cards"])==1 and b["cards"][0]["name"]==warning:
-        first_seen=rec["observations"]["return-first"]["time"]
-        time.sleep(max(0,first_seen+2.6-time.monotonic()))
-        ns,b=read("before-repeat")
-        if len(b["cards"])!=1:
-            rec["repeatStop"]="first card no longer uniquely observable"
-            return
-        invoke(ns,"命令面板（Spotlight）")
-        ns,b=read("second-panel")
-        require(len(b["scope"])==1,"repeat scope unavailable")
-        if "selected" not in (b["scope"][0]["states"] or []):invoke(ns,scope)
-        ns,b=read("second-files")
-        if b["resultCounts"]!=["2000 项结果"]:
-            time.sleep(.35);ns,b=read("second-files-settled")
-        require(b["resultCounts"]==["2000 项结果"],"second file count not available")
-        hits=[n for n in b["active"] if n["role"] in ("option","listitem") and n["name"]==target and "Click" in (n["available_actions"] or [])]
-        require(len(hits)==1 and re.fullmatch(r"@[^:]+:e\d+",hits[0]["ref_id"] or ""),"second result not addressable")
-        check();rec["secondResultAction"]={"ref":hits[0]["ref_id"],"returned":False}
-        ad("click",hits[0]["ref_id"]);check();rec["secondResultAction"]["returned"]=True
-        ns,b=read("second-return");require(not b["scope"],"second panel remained open")
-        photo("second-return")
-        start=b["time"]
-        for delay in (3,5.3,8):
-            time.sleep(max(0,start+delay-time.monotonic()))
-            ns,b=read("elapsed-"+str(delay))
-        rec["stage"]="same-root-repeat-observed"
+    freeze(ns,"target")
+    require(settled(b),"result changed")
+    hit=single(ns,target,("option","listitem"))
+    rec["stage"]="unique-active-result"
+    invoke(ns,target,(hit["role"],))
+    rec["returnAt"]=time.monotonic()
+    for i in range(8):
+        ns,b=read("returned-"+str(i))
+        if not b["scope"] and len(b["cards"])==1:break
+        time.sleep(.15)
+    if len(b["cards"])==1:
+        time.sleep(.28)
+        ns,b=read("card")
+    freeze(ns,"card");photo("card")
+    require(not b["scope"] and len(b["cards"])==1 and b["cards"][0]["name"]==warning,"unique visible warning not observed")
+    rec["stage"]="expiry"
+    for delay in (2.8,5.4,8.0):
+        time.sleep(max(0,rec["returnAt"]+delay-time.monotonic()))
+        ns,b=read("elapsed-"+str(delay))
+        if not b["cards"]:
+            time.sleep(.3)
+            break
+    ns,b=read("final")
+    freeze(ns,"final");photo("final")
+    require(not b["cards"] and not b["scope"],"expiry not confirmed")
+    rec["stage"]="dark-limit-card-expired"
