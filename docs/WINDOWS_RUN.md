@@ -6,6 +6,12 @@
 
 包内的 `build-identity.txt` 记录完整 Git 提交和构建运行。运行 `Get-FileHash -LiteralPath ./texzi-app.exe, ./texzi.exe`，与包内 `SHA256SUMS.txt` 核对两份 EXE。下载页的外部 `SHA256SUMS.txt` 校验整个 ZIP。
 
+## 矩形选区与标签脱离
+
+在纯文本和代码视图中，按住鼠标中键拖动可创建矩形选区。Markdown 富文本使用普通选区。要在 Markdown 中按列编辑，先切换到纯文本。
+
+同一未命名稿在两个编辑组打开时，可以把其中一个标签拖到窗口外。新实例承接该标签的草稿、光标和滚动位置。脱离后两个窗口可各自编辑。首次成功保存会关联目标文件，另一窗口的未保存内容继续保留，可以另存为不同文件。
+
 ## PowerShell
 
 在解压目录打开 PowerShell，将示例中的路径替换为自己的目录。
