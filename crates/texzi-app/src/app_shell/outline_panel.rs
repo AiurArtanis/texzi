@@ -584,6 +584,11 @@ fn outline_dock(
             let hover = rail.clone();
             let open = rail.clone();
             outline_ruler(outline, active_byte, pane)
+                .test_id(if rail.second {
+                    "texzi.editor.outline.ruler.secondary"
+                } else {
+                    "texzi.editor.outline.ruler"
+                })
                 .on_mouse_enter(move |_: &MouseEvent| {
                     if hover.live() && !hover.shell.escape_blocked() && !hover.doc.gate.busy() {
                         pane.outline_hovered.set(true);
@@ -632,7 +637,6 @@ fn outline_ruler(
     pane: PaneState,
 ) -> View {
     view()
-        .test_id("texzi.editor.outline.ruler")
         .role(AccessibilityRole::Button)
         .label(Kind::Outline.title())
         .focusable(true)
