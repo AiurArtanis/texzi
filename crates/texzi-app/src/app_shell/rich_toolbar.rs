@@ -264,7 +264,10 @@ impl SelectionTarget {
     }
 
     pub(super) fn still_matches(&self, doc: &Document) -> bool {
-        let session = doc.gate.session();
+        // A native menu selection can arrive after Source retired the Rich owner.
+        let Some(session) = doc.gate.visible_session() else {
+            return false;
+        };
         let state = session.state();
         self.session == session
             && self.revision == state.revision()
