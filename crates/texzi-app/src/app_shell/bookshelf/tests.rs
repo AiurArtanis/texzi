@@ -287,22 +287,26 @@ fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_ro
         )
     };
 
-    let (ids, plus, child_mounted, focus) = observe(&mut core);
+    let (mut ids, plus, child_mounted, focus) = observe(&mut core);
     assert_eq!(plus, [0.0, 0.0]);
     assert!(!child_mounted);
     let [(editor, Command::Focus)] = focus.as_slice() else {
         panic!("expected one focus request for the already open editor, got {focus:?}");
     };
-    let [_, disclosure, _, _] = ids;
     core.set_states(*editor, FOCUSED);
-    observe(&mut core);
+    assert_eq!(observe(&mut core), (ids, [0.0, 0.0], false, vec![]));
     for expanded in [true, false] {
+        let [_, disclosure, _, _] = ids;
         assert!(core.component_event(disclosure, EventKind::Press, &EventPayload::None));
+        // Expansion rebuilds the folder region. Resolve the same directory
+        // by its label and row ancestry before addressing it again.
         let (mounted, plus, child_mounted, focus) = observe(&mut core);
-        assert_eq!((mounted, plus, child_mounted), (ids, [0.0, 0.0], expanded));
+        ids = mounted;
+        assert_eq!((plus, child_mounted), ([0.0, 0.0], expanded));
         assert!(focus.is_empty(), "directory press changed focus: {focus:?}");
     }
 
+    let [_, disclosure, _, _] = ids;
     // Report focus on the disclosure; Core derives focus-within for its row.
     core.set_input_modality(InputModality::Keyboard);
     core.set_states(*editor, 0);
