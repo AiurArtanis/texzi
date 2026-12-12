@@ -1184,3 +1184,24 @@ fn blocked_switches_keep_multi_atomic_and_raw_source_entry_never_revives_it() {
         assert_eq!(body(&rich), before);
     });
 }
+
+#[test]
+fn late_source_mount_retains_the_published_rich_session() {
+    runtime(|| {
+        let (source, rich, gate, multi) = fixture();
+        enter(&gate);
+        let original = gate.session();
+        let before = (body(&source), view_state(&rich));
+
+        gate.source_mounted();
+        assert!(gate.rich_mode.get());
+        assert!(gate.session() == original);
+        assert_eq!((body(&source), view_state(&rich)), before);
+
+        gate.to_source();
+        assert!(!gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(source.snapshot().unwrap().selections, multi);
+        gate.source_mounted();
+        assert!(gate.active.borrow().is_none());
+    });
+}

@@ -328,6 +328,22 @@ fn toolbar_pressed_fill() -> AdaptiveColor {
     }
 }
 
+fn selected_format(gate: &ModeGate, source: &NativeView, glyph: &str) -> bool {
+    let mark = match glyph {
+        "bold" => "bold",
+        "italic" => "italic",
+        "strikethrough" => "strike",
+        "inline-code" => "code",
+        _ => return false,
+    };
+    let Some(session) = gate.visible_session() else {
+        return false;
+    };
+    gate.selection_view().track_selection();
+    let _ = source.body_snapshot();
+    session.is_active(Some(mark), None)
+}
+
 fn toolbar_action(
     shell: Rc<Shell>,
     doc: Rc<Document>,
@@ -344,16 +360,7 @@ fn toolbar_action(
     let released = target.clone();
     let state = doc.clone();
     let active = computed(move || {
-        let mark = match tool.glyph {
-            "bold" => "bold",
-            "italic" => "italic",
-            "strikethrough" => "strike",
-            "inline-code" => "code",
-            _ => return false,
-        };
-        state.gate.selection_view().track_selection();
-        let _ = state.source.body_snapshot();
-        state.gate.session().is_active(Some(mark), None)
+        state.is_markdown() && selected_format(&state.gate, &state.source, tool.glyph)
     });
     toolbar_icon_button(tool, move || active.get())
         .disabled(move || unavailable.get().is_some())
@@ -426,4 +433,33 @@ pub(super) fn format_availability<'a>(
     }
     let _ = doc.gate.selection_view().has_selection();
     crate::rich_commands::availability_all(&doc.gate, &doc.source, doc.editable_body_ready(), ids)
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+
+    #[test]
+    fn selected_format_binding_survives_source_mount_and_rich_reentry() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let source = NativeView::fixture("**bold** plain\n");
+        source.go_to_line_column(1, 5).unwrap();
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        let bound_gate = gate.clone();
+        let selection = computed(move || selected_format(&bound_gate, &source, TOOLS[0].glyph));
+        assert!(selection.get());
+
+        gate.to_source();
+        assert!(!gate.rich_mode.get(), "{}", gate.status.get());
+        gate.source_mounted();
+        // A pending binding may still read once before the rich toolbar is removed.
+        assert!(!selection.get());
+
+        gate.to_rich();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert!(selection.get());
+    }
 }

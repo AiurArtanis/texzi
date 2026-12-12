@@ -1795,6 +1795,12 @@ impl ModeGate {
             .expect("mode published only after successful preparation")
             .session()
     }
+    pub(crate) fn visible_session(&self) -> Option<EditorSession> {
+        if !self.rich_mode.get() {
+            return None;
+        }
+        self.active.borrow().as_ref().map(|owner| owner.session())
+    }
     pub fn shell_history(&self, undo: bool) -> Result<(), String> {
         if self.busy() {
             return Err("请先完成或取消中文组合，再撤销或重做".into());
@@ -1857,6 +1863,9 @@ impl ModeGate {
         owner.open_link(&target)
     }
     pub fn source_mounted(&self) {
+        if self.rich_mode.get_untracked() {
+            return;
+        }
         self.active.borrow_mut().take();
         self.source_roundtrip.borrow_mut().take();
     }
