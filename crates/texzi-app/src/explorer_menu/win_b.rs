@@ -138,15 +138,27 @@ impl Ownership {
         &self,
         current: Option<&Value>,
         expected: Status,
+        persist: impl FnOnce(&Self) -> io::Result<()>,
         apply: impl FnOnce(Option<&Value>, Option<&Value>) -> io::Result<()>,
+        clear: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        let Some(status) = self.status(current)? else {
-            return Ok(());
-        };
-        if status != expected {
+        let status = self.status(current)?;
+        if status.is_some_and(|actual| actual != expected) {
             return Err(io::Error::other("Windows 快捷键恢复状态已变更，请重新读取"));
         }
-        apply(Some(&self.applied), self.before.as_ref())
+        // Even if Explorer is already restored, cleanup can fail and another
+        // writer may later recreate the exact same B entry.
+        if self.confirmed {
+            persist(&Self {
+                confirmed: false,
+                before: self.before.clone(),
+                applied: self.applied.clone(),
+            })?;
+        }
+        if status.is_some() {
+            apply(Some(&self.applied), self.before.as_ref())?;
+        }
+        clear()
     }
 }
 
@@ -197,8 +209,9 @@ fn restore_owned(expected: Status) -> io::Result<Status> {
         return status();
     };
     let current = read(EXPLORER, DISABLED)?;
-    own.restore(current.as_ref(), expected, apply)?;
-    remove(OWNERSHIP, BACKUP)?;
+    own.restore(current.as_ref(), expected, save_ownership, apply, || {
+        remove(OWNERSHIP, BACKUP)
+    })?;
     status()
 }
 
@@ -495,23 +508,47 @@ mod tests {
                 own.status(Some(&own.applied)).unwrap(),
                 Some(Status::Managed)
             );
-            own.restore(Some(&own.applied), Status::Managed, |expected, restored| {
-                assert_eq!(expected, Some(&own.applied));
-                assert_eq!(restored, own.before.as_ref());
-                Ok(())
-            })
+            own.restore(
+                Some(&own.applied),
+                Status::Managed,
+                |_| Ok(()),
+                |expected, restored| {
+                    assert_eq!(expected, Some(&own.applied));
+                    assert_eq!(restored, own.before.as_ref());
+                    Ok(())
+                },
+                || Ok(()),
+            )
             .unwrap();
             assert!(
-                own.restore(own.before.as_ref(), Status::Managed, refuse_write)
-                    .is_ok()
+                own.restore(
+                    own.before.as_ref(),
+                    Status::Managed,
+                    |_| Ok(()),
+                    refuse_write,
+                    || Ok(())
+                )
+                .is_ok()
             );
             assert!(
-                own.restore(Some(&own.applied), Status::Interrupted, refuse_write)
-                    .is_err()
+                own.restore(
+                    Some(&own.applied),
+                    Status::Interrupted,
+                    |_| Ok(()),
+                    refuse_write,
+                    || Ok(())
+                )
+                .is_err()
             );
             assert!(
-                own.restore(Some(&value(REG_SZ, "BX")), Status::Managed, refuse_write)
-                    .is_err()
+                own.restore(
+                    Some(&value(REG_SZ, "BX")),
+                    Status::Managed,
+                    |_| Ok(()),
+                    refuse_write,
+                    || Ok(())
+                )
+                .is_err()
             );
         }
     }
@@ -556,7 +593,13 @@ mod tests {
             );
             assert!(
                 reopened
-                    .restore(current.as_ref(), Status::Managed, refuse_write)
+                    .restore(
+                        current.as_ref(),
+                        Status::Managed,
+                        |_| Ok(()),
+                        refuse_write,
+                        || Ok(())
+                    )
                     .is_err()
             );
             let observed = current.clone();
@@ -564,18 +607,26 @@ mod tests {
                 .restore(
                     observed.as_ref(),
                     Status::Interrupted,
+                    |_| Ok(()),
                     |expected, desired| {
                         assert_eq!(current.as_ref(), expected);
                         current = desired.cloned();
                         Ok(())
                     },
+                    || Ok(()),
                 )
                 .unwrap();
             assert_eq!(current, before);
             assert_eq!(reopened.status(current.as_ref()).unwrap(), None);
             assert!(
                 reopened
-                    .restore(current.as_ref(), Status::Interrupted, refuse_write)
+                    .restore(
+                        current.as_ref(),
+                        Status::Interrupted,
+                        |_| Ok(()),
+                        refuse_write,
+                        || Ok(())
+                    )
                     .is_ok()
             );
         }
@@ -596,7 +647,13 @@ mod tests {
             assert!(pending.status(current.as_ref()).is_err());
             assert!(
                 pending
-                    .restore(current.as_ref(), Status::Interrupted, refuse_write)
+                    .restore(
+                        current.as_ref(),
+                        Status::Interrupted,
+                        |_| Ok(()),
+                        refuse_write,
+                        || Ok(())
+                    )
                     .is_err()
             );
         }
@@ -604,24 +661,15 @@ mod tests {
         assert!(pending.status(Some(&pending.applied)).is_err());
         assert!(
             pending
-                .restore(Some(&pending.applied), Status::Interrupted, refuse_write)
+                .restore(
+                    Some(&pending.applied),
+                    Status::Interrupted,
+                    |_| Ok(()),
+                    refuse_write,
+                    || Ok(())
+                )
                 .is_err()
         );
-    }
-
-    // R40 baseline adapter only. The two operations below match restore_owned:200-201.
-    // For the fix, remove this shim and import the actual pure production transition
-    // under this name. Do not implement a second restore algorithm in the tests.
-    fn restore_with_io(
-        own: &Ownership,
-        current: Option<&Value>,
-        expected: Status,
-        _persist: impl FnOnce(&Ownership) -> io::Result<()>,
-        apply: impl FnOnce(Option<&Value>, Option<&Value>) -> io::Result<()>,
-        clear: impl FnOnce() -> io::Result<()>,
-    ) -> io::Result<()> {
-        own.restore(current, expected, apply)?;
-        clear()
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -657,8 +705,7 @@ mod tests {
                 serde_json::from_str::<Ownership>(bytes.as_deref().expect("missing journal"))
                     .unwrap()
             };
-            let result = restore_with_io(
-                &own,
+            let result = own.restore(
                 snapshot.as_ref(),
                 Status::Managed,
                 |next| {
@@ -719,7 +766,13 @@ mod tests {
             );
             assert!(
                 reopened
-                    .restore(current.as_ref(), Status::Managed, refuse_write)
+                    .restore(
+                        current.as_ref(),
+                        Status::Managed,
+                        |_| Ok(()),
+                        refuse_write,
+                        || Ok(())
+                    )
                     .is_err()
             );
             assert_eq!(current, Some(applied));
