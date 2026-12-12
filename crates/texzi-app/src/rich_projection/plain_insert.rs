@@ -157,10 +157,111 @@ pub(super) fn project(
     ))
 }
 
+impl Projection {
+    /// Rebuild in this view's schema. Never dispatch the step or share nodes
+    /// with the originating session. The notification carries no text.
+    pub(crate) fn follow_word_insert(
+        &self,
+        previous: &Node,
+        source: &str,
+        at: usize,
+    ) -> Option<Self> {
+        use nsh_base::rich_editor::{
+            model::{Fragment, Slice},
+            transform::Step,
+        };
+        if previous != &self.doc
+            || !self.literal_footnotes.is_empty()
+            || !self.generated_spaces.is_empty()
+            || source.len() != self.source.len().checked_add(1)?
+            || !matches!(*source.as_bytes().get(at)?, b' ' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9')
+            || !source
+                .as_bytes()
+                .get(at.checked_sub(1)?)?
+                .is_ascii_alphanumeric()
+            || !source.as_bytes().get(at + 1)?.is_ascii_alphanumeric()
+        {
+            return None;
+        }
+        // Limit this path to simple text documents. In particular no hidden
+        // definitions, references, authored marks or changes of block syntax.
+        if !self
+            .source
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'\n'))
+            || self.blocks.iter().any(|b| {
+                b.opaque
+                    || b.node.ty().name() != "paragraph"
+                    || b.node.child_count() != 1
+                    || b.node.child(0).text().is_none()
+                    || !b.node.child(0).marks().is_empty()
+                    || self
+                        .source
+                        .get(b.source.clone())
+                        .is_none_or(|line| line.contains('\n'))
+            })
+        {
+            return None;
+        }
+        let pos = self.rich_position(at)?;
+        let text = source.get(at..at + 1)?;
+        let slice = Slice::new(
+            Fragment::from(previous.ty().schema().text(text, vec![])),
+            0,
+            0,
+        );
+        let step = ReplaceStep::new(pos, pos, slice, false);
+        let next = step.apply(previous).ok()?;
+        let ((range, inserted), projected) = project(self, &next, &step)?;
+        (range == (at..at) && inserted == text && projected.source == source).then_some(projected)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nsh_base::rich_editor::state::{EditorState, EditorStateConfig};
+
+    #[test]
+    fn following_one_word_byte_requires_exact_text_and_plain_blocks() {
+        let schema = super::super::manager().schema().clone();
+        let original = "First paragraph\n\nSecond word";
+        let p = Projection::parse(&schema, original.into()).unwrap();
+        let expected = "First paragraph\n\nSecXond word";
+        let at = expected.find('X').unwrap();
+        let followed = p.follow_word_insert(&p.doc, expected, at).unwrap();
+        let full = Projection::parse(&schema, expected.into()).unwrap();
+        assert_eq!(followed.source, full.source);
+        assert_eq!(followed.doc, full.doc);
+        for i in 0..=expected.len() {
+            assert_eq!(followed.rich_position(i), full.rich_position(i));
+        }
+        assert!(p.follow_word_insert(&full.doc, expected, at).is_none());
+        assert!(p.follow_word_insert(&p.doc, expected, at - 1).is_none());
+        assert!(
+            p.follow_word_insert(&p.doc, &expected.replace("First", "Other"), at)
+                .is_none()
+        );
+        assert!(
+            p.follow_word_insert(&p.doc, &expected.replace('X', " "), at)
+                .is_some()
+        );
+        for suffix in [
+            "> quote",
+            "__bold__",
+            "A &amp; B",
+            "[^n]: note",
+            "first\nsecond",
+            "![alt](pic.png)",
+        ] {
+            let p = Projection::parse(&schema, format!("word\n\n{suffix}")).unwrap();
+            assert!(
+                p.follow_word_insert(&p.doc, &format!("woXrd\n\n{suffix}"), 2)
+                    .is_none(),
+                "{suffix}"
+            );
+        }
+    }
 
     #[test]
     fn literal_insert_matches_full_projection_at_chinese_and_emoji_boundaries() {

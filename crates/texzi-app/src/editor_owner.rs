@@ -19,12 +19,22 @@ pub(crate) use files::{
 };
 pub(crate) use search::SearchScope;
 
+// Only the latest notification on this Store can describe an insertion.
+// The receiving view reads the byte from its own committed snapshot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RichInsert {
+    doc: doc::DocId,
+    origin: doc::ViewId,
+    revision: u64,
+    at: usize,
+}
+
 pub struct Owner {
     loading_history: std::cell::Cell<bool>,
     search_scopes: search::ScopeRegistry,
     heading_spaces: heading_spaces::History,
     store: RefCell<doc::Store>,
-    changed: Signal<u64>,
+    changed: Signal<(u64, Option<RichInsert>)>,
     clock: Instant,
     files: RefCell<files::FileState>,
 }
@@ -110,6 +120,55 @@ fn grapheme_count(rope: &Rope, range: Range<usize>) -> usize {
 }
 
 impl NativeView {
+    pub(crate) fn change_serial(&self) -> u64 {
+        self.owner.changed.get_untracked().0
+    }
+
+    pub(crate) fn publish_rich_change(
+        &self,
+        serial: u64,
+        after: &ExternalSnapshot,
+        at: Option<usize>,
+    ) {
+        // A synchronous session subscriber may already have edited or saved.
+        let hint = at.and_then(|at| {
+            if serial != self.change_serial() {
+                return None;
+            }
+            self.inspect(|store, origin| {
+                let view = store.view(origin).ok()?;
+                let current = store.snapshot(view.doc).ok()?;
+                (current.revision.0 == after.revision && view.epoch == after.view_epoch).then_some(
+                    RichInsert {
+                        doc: view.doc,
+                        origin,
+                        revision: after.revision,
+                        at,
+                    },
+                )
+            })
+        });
+        self.changed(hint);
+    }
+
+    fn changed(&self, hint: Option<RichInsert>) {
+        self.owner.changed.update(|(seq, latest)| {
+            *seq = seq.wrapping_add(1);
+            *latest = hint;
+        });
+    }
+
+    pub(crate) fn following_offset(&self, previous: u64, current: u64) -> Option<usize> {
+        let hint = self.owner.changed.get_untracked().1?;
+        if hint.origin == self.view
+            || hint.revision != current
+            || previous.checked_add(1)? != current
+        {
+            return None;
+        }
+        self.inspect(|store, view| (store.view(view).ok()?.doc == hint.doc).then_some(hint.at))
+    }
+
     pub(crate) fn edit_scoped(
         &self,
         revision: u64,
@@ -179,7 +238,7 @@ impl NativeView {
                 search_scopes: RefCell::default(),
                 heading_spaces: RefCell::default(),
                 store: RefCell::new(store),
-                changed: signal(0),
+                changed: signal((0, None)),
                 clock: Instant::now(),
                 files: RefCell::new(file_state),
             }),
@@ -507,7 +566,7 @@ impl ExternalDocument for NativeView {
         self.owner.changed.get();
     }
     fn notify(&self) {
-        self.owner.changed.update(|x| *x = x.wrapping_add(1));
+        self.changed(None);
     }
 }
 
