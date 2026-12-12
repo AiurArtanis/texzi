@@ -25,12 +25,11 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Read Spotlight focus after one status bar invocation in a private Rich document
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
+      - name: Observe the notification from one owned new-window child
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py status-eol
+        run: python -I -B scripts/qa-v061-outline.py success-94
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
