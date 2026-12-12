@@ -127,7 +127,13 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
             .child(
                 scroller
                     .element_ref(&rv.scroll)
-                    .test_id("rich-editor-document-scroll")
+                    .test_id(
+                        props
+                            .document_scroll_id
+                            .get_untracked()
+                            .as_deref()
+                            .unwrap_or("rich-editor-document-scroll"),
+                    )
                     .flex_auto()
                     .scrollbar_inset(move || EdgeInsets {
                         top: props.viewport_top_inset.get(),

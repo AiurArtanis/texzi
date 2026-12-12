@@ -157,6 +157,9 @@ pub(super) fn text_step(
                     if let Ok(mut projected) = Projection::parse_live(next, raw)
                         && &projected.doc == next
                     {
+                        if replacement.is_empty() && !range.is_empty() {
+                            reuse_list_offsets_after_delete(p, &mut projected, &range);
+                        }
                         if !generated.is_empty() {
                             projected
                                 .generated_spaces
@@ -169,6 +172,48 @@ pub(super) fn text_step(
         }
     }
     fenced_line_start(p, next, step, &text)
+}
+
+// The full parse above remains authoritative. Only transfer already computed
+// source-relative item offsets, never the old nodes, text maps or line numbers.
+fn reuse_list_offsets_after_delete(old: &Projection, new: &mut Projection, deleted: &Range<usize>) {
+    if old.blocks.len() != new.blocks.len() {
+        return;
+    }
+    let plain = old.blocks.iter().any(|block| {
+        block.source.start < deleted.start
+            && deleted.end < block.source.end
+            && !block.opaque
+            && block.node.ty().name() == "paragraph"
+            && block.node.child_count() == 1
+            && block.node.child(0).marks().is_empty()
+            && block
+                .node
+                .child(0)
+                .text()
+                .is_some_and(|text| Some(text) == old.source.get(block.source.clone()))
+    });
+    if !plain {
+        return;
+    }
+    for (before, after) in old.blocks.iter().zip(&mut new.blocks) {
+        let Some(offsets) = before.list_item_offsets.get() else {
+            continue;
+        };
+        let shift = if before.source.end <= deleted.start {
+            0
+        } else if before.source.start >= deleted.end {
+            deleted.len()
+        } else {
+            continue;
+        };
+        if after.source == (before.source.start - shift..before.source.end - shift)
+            && before.node.ty().name() == after.node.ty().name()
+            && old.source[before.source.clone()] == new.source[after.source.clone()]
+        {
+            let _ = after.list_item_offsets.set(offsets.clone());
+        }
+    }
 }
 
 /// A code line may have less indentation than its opening fence. Typing a

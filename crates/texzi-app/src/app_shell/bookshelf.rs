@@ -458,15 +458,7 @@ pub(super) fn card(shell: Rc<Shell>, doc: Rc<Document>) -> View {
                     )))
                 })
                 .selected(selected)
-                .on_press(move |_: &()| {
-                    if !open.handoff_pending.get() {
-                        let from_settings = open.settings_active();
-                        open.activate_primary(doc.id);
-                        if from_settings {
-                            open.restore_editor_focus();
-                        }
-                    }
-                })
+                .on_press(move |_: &()| open.press_primary_tab(doc.id))
                 .child(
                     view()
                         .flex_row()

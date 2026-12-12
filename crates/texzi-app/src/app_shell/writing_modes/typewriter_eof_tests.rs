@@ -85,7 +85,13 @@ impl Mounted {
                             self.pointer_targets.remove(&id);
                         }
                         MountItem::ViewProps { id, props }
-                            if props.test_id.as_deref() == Some("rich-editor-document-scroll") =>
+                            if matches!(
+                                props.test_id.as_deref(),
+                                Some(
+                                    "rich-editor-document-scroll"
+                                        | "rich-editor-document-scroll.secondary"
+                                )
+                            ) =>
                         {
                             self.rich_scrollers.insert(id);
                         }

@@ -878,6 +878,22 @@ impl Shell {
         }
     }
 
+    fn press_primary_tab(self: &Rc<Self>, id: u64) {
+        if self.handoff_pending.get() {
+            return;
+        }
+        // Re-selecting the visible tab leaves its editor mounted, so no mount
+        // callback will take focus back from the tab button.
+        let from_settings = self.settings_active();
+        let reselect = self.active.get() == id && !self.second_active.get();
+        self.activate_primary(id);
+        if from_settings {
+            self.restore_editor_focus();
+        } else if reselect {
+            self.focus_active_page();
+        }
+    }
+
     fn activate_primary(&self, id: u64) {
         self.close_navigation_drawer();
         self.leave_editor_document(Some(id));
@@ -4384,6 +4400,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             .min_h(px(0.0))
                             .child(
                                 nsh_base::rich_editor::view::rich_editor()
+                                    .document_scroll_id(second.then(|| SharedString::from("rich-editor-document-scroll.secondary")))
                                     .native_overlay_scrollbar(true)
                                     .initial_scroll_offset(initial_scroll)
                                     .component_ref(&rich_reference)
@@ -6020,16 +6037,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                             .bg(|| color("apricot"))
                     },
                 ))
-                .on_press(move |_: &()| {
-                    if tab.handoff_pending.get() {
-                        return;
-                    }
-                    let from_settings = tab.settings_active();
-                    tab.activate_primary(id);
-                    if from_settings {
-                        tab.restore_editor_focus();
-                    }
-                }),
+                .on_press(move |_: &()| tab.press_primary_tab(id)),
         )
         .child(when(locked, tab_actions::lock_badge))
         .child(when(

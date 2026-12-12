@@ -128,6 +128,8 @@ pub struct RichEditorProps {
     pub auto_focus: Prop<bool>,
     /// Optional automation ID of the native input used for keys and IME.
     pub keyboard_input_id: Prop<Option<SharedString>>,
+    /// Optional automation ID for the document scroll view in a multi-editor window.
+    pub document_scroll_id: Prop<Option<SharedString>>,
     /// Classes of the editor's parts and of the document's nodes and marks
     /// (by type name), after their own styles.
     #[prop(default)]
