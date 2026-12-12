@@ -107,24 +107,63 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
             if kind=="main":
                 require(r.get("visible") and r.get("title") in (title,expected) and entry["visibleNative"],"missing or different main")
             elif kind=="picker":
-                require(r.get("visible") and key!=wid and (known is None or known==key),"picker identity conflict")
+                require(key!=wid and (known is None or known==key),"picker identity conflict")
         require(number(wid) in seen,"main absent")
         require(sum(x["kind"]=="picker" for x in event["rows"])<=1,"multiple exact pickers")
         return rows
-    def modal():
+    def modal(waiting=False):
         nonlocal known
         rs=listing()
         matches=[r for r in rs if r.get("title")=="另存为新文件" and r["id"]!=wid]
-        if not matches:return None
+        if not matches:
+            require(known is None,"locked picker disappeared")
+            return None
         r,=matches
         known=r["id"]
+        sample=rec["inventoryCounts"][-1]
+        entry,=[x for x in sample["rows"] if x["kind"]=="picker"]
         detail=meta(known,"picker")
-        rec["inventoryCounts"][-1]["bound"]=detail
-        require(detail["class"]=="#32770" and all(detail[k] for k in
-            ("ownerMain","rootSelf","rootOwnerMain","foreground","visibleNative","enabled")),
-            "picker class, owner, visibility or foreground failed")
+        sample["bound"]=detail
+        for x in (entry,detail):
+            require(x["class"]=="#32770" and x["thread"] and x["ownerMain"] and
+                x["rootSelf"] and x["rootOwnerMain"],"picker structural mismatch")
         require(next(x for x in rs if x["id"]==wid)["title"]==title,"draft title changed")
+        ready=bool(r.get("visible")) and all(x["foreground"] and x["visibleNative"] and x["enabled"] for x in (entry,detail))
+        sample["ready"]=ready
+        require(waiting or ready,"picker no longer actionable")
         return known
+    def wait_ready():
+        # Inventory is read-only. Once observed, even a single missed picker ends this attempt.
+        discovery=time.monotonic()
+        lock=None
+        rounds=0
+        streak=0
+        log=rec["readiness"]={"samples":[],"accepted":False}
+        for _ in range(12):
+            require(time.monotonic()-discovery<5,"picker discovery deadline")
+            if modal(waiting=True):
+                lock=time.monotonic()
+                log.update(window=known,discoverySeconds=lock-discovery)
+                require(lock-discovery<=5,"picker discovery deadline")
+                break
+            time.sleep(.22)
+        require(lock is not None,"no exact owned picker")
+        while rounds<12:
+            if rounds:
+                require(time.monotonic()-lock+.32<=5,"picker readiness deadline")
+                time.sleep(.32)
+                require(time.monotonic()-lock<=5,"picker readiness deadline")
+                require(modal(waiting=True)==known,"locked picker changed")
+            rounds+=1
+            sample=rec["inventoryCounts"][-1]
+            elapsed=time.monotonic()-lock
+            streak=streak+1 if sample["ready"] else 0
+            log["samples"].append({"index":len(rec["inventoryCounts"])-1,"elapsed":elapsed,"streak":streak})
+            require(elapsed<=5,"picker readiness deadline")
+            if streak==2:
+                log["accepted"]=True
+                return
+        require(False,"picker not ready in 12 samples")
     def bind():
         require(known is not None and modal()==known,"missing picker")
         time.sleep(.12)
@@ -164,12 +203,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     send(command,"click")
     rec["stage"]="bind-modal"
     try:
-        for _ in range(12):
-            if modal():break
-            time.sleep(.22)
-        require(known is not None,"no exact owned picker")
-        time.sleep(.2)
-        require(modal()==known,"missing second binding")
+        wait_ready()
         rec["picker"]={"window":known,"owner":wid,"sameGeneration":True}
         rec["stage"]="filename"
         ns=snapshot()
