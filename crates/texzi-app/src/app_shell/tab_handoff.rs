@@ -735,11 +735,14 @@ mod tests {
             None,
         )
         .unwrap();
-        let doc = shell.add_with_mode(
-            source,
-            Some(r"C:\texzi-test\receiving.md".into()),
-            Some(rich),
-        );
+        use super::super::source_highlight::{LanguageMode, MARKDOWN};
+        // The receiver below has no file pin. Carry Markdown as a language
+        // choice instead of relying on a fictitious path's extension.
+        let doc = shell.add_with_mode(source, None, Some(false));
+        doc.language_mode.set(LanguageMode::Override(MARKDOWN));
+        if rich {
+            doc.gate.to_rich();
+        }
         assert!(!mounted(&shell, Some(&doc)));
         MOUNT_PROBE.with(|probe| probe.replace(Some((shell.clone(), doc))));
         super::super::groups(shell)
@@ -801,11 +804,11 @@ mod tests {
             core.apply(Op::Rust(RustOp {
                 call: 1,
                 run: RustCall::Op(Box::new(move |_| {
-                    readback.set(Some((
+                    let ready = (
                         doc.displayed_rich(),
                         doc.body.node().is_some(),
                         mounted(&shell, Some(&doc)),
-                    )));
+                    );
                     if rich {
                         let editor = doc.rich_reference.api::<RichEditorApi>().unwrap();
                         editor.set_selection(3, 8);
@@ -830,10 +833,19 @@ mod tests {
                         attached.source.current_body().unwrap().to_utf8(),
                         doc.source.current_body().unwrap().to_utf8()
                     );
+                    readback.set(Some(ready));
                     Ok(Box::new(()) as Box<dyn ToJs>)
                 })),
             }))
             .unwrap();
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            let mut replies = events.into_iter().filter_map(|event| match event {
+                JsEvent::Reply { call: 1, result } => Some(result),
+                _ => None,
+            });
+            assert!(replies.next().is_some_and(|reply| reply.is_ok()));
+            assert!(replies.next().is_none());
             assert_eq!(result.get(), Some((rich, true, true)));
         }
     }
