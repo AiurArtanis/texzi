@@ -94,8 +94,7 @@ def toolbar(tree, sid):
 
 def editor(tree):
     scroll = surface(tree, 'rich-editor-document-scroll')
-    body = one((n for n in walk(scroll) if n['role'] == 'button' and visible(n)
-                and ' '.join(n.get('name', '').split()) == 'Start87 RECOVERY87ACTIVE'), 'document')
+    body = document87(scroll)
     field = one((n for n in walk(tree) if n['role'] == 'textfield' and 'focused' in n.get('states', [])),
                 'editor focus')
     need(visible(field) and not field.get('identity_unproven') and 'SetValue' in field.get('available_actions', [])
@@ -175,3 +174,52 @@ def window_ms(origin, first, hz, *, negative=None, causal=None):
         need(valid(negative) and negative[1] <= first[0], 'observation order')
         start = max(start, negative[0])
     return [round(max(0, start-origin[1])*1000/hz, 4), round((first[1]-origin[0])*1000/hz, 4)]
+
+
+def document87(scroll, facts=None):
+    """Return the document node or fail closed. A diagnostic dict never grants a click."""
+    def visible(n):
+        b = n.get('bounds') or {}
+        return (b.get('width', 0) > 0 and b.get('height', 0) > 0
+                and 'offscreen' not in n.get('states', []))
+
+    def single(items, reason):
+        found = list(items)
+        if len(found) != 1 or found[0].get('identity_unproven'):
+            raise ValueError(reason)
+        return found[0]
+
+    if (scroll.get('native_id') != {'kind': 'automation_id', 'value': 'rich-editor-document-scroll'}
+            or scroll.get('identity_unproven') or not visible(scroll)):
+        raise ValueError('document viewport')
+    body = single((n for n in scroll.get('children', [])
+                   if n.get('role') == 'button' and visible(n)), 'document owner')
+    text = body.get('name') or ''
+    plain = 'Start87 RECOVERY87ACTIVE'
+    rows = '富文第 1 行，源码第 1 行 富文第 2 行，源码第 3 行'
+    names = {plain: 'plain', plain + ' ' + rows: 'numbered'}
+    form = names.get(text)
+    if facts is not None:
+        raw = text.encode('utf-8')
+        facts.update(form=form, nameBytes=len(raw), nameSHA256=sha256(raw).hexdigest(),
+                     viewport=scroll['bounds'], body=body['bounds'])
+    if not form:
+        raise ValueError('document text or row mapping')
+    pending = list(scroll.get('children', []))
+    while pending:
+        n = pending.pop()
+        if n is not body and n.get('role') == 'button' and visible(n) and n.get('name') in names:
+            raise ValueError('duplicate document')
+        pending.extend(n.get('children', []))
+    fold = single((n for n in body.get('children', []) if visible(n) and
+                   n.get('native_id') == {'kind': 'automation_id', 'value': 'rich-editor-leading-fold'}),
+                  'heading marker')
+    if fold.get('role') != 'button' or fold.get('name') != '折叠正文 · Start87':
+        raise ValueError('wrong or closed heading')
+    for axis, size in [('x', 'width'), ('y', 'height')]:
+        pos = fold['bounds'][axis] + fold['bounds'][size] / 2
+        if not all(b[axis] <= pos < b[axis] + b[size] for b in (scroll['bounds'], body['bounds'])):
+            raise ValueError('heading outside document viewport')
+    if facts is not None:
+        facts.update(fold=fold['bounds'], openStart87=True)
+    return body

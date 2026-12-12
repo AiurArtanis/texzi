@@ -148,6 +148,13 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                       "boldStates":[n.get('states',[]) for n in ns if n.get("name")=="粗体"],
                       "mode":[n.get('states',[]) for n in ns if n.get("name")=="富文本模式"],
                       "menu":[[n.get("name"),n.get("role"),n.get("states",[])] for n in ns if n.get("name") in ("文件","菜单","保存")]}
+                info["document"]={}
+                try:
+                    m.document87(m.surface(tree,'rich-editor-document-scroll'),info['document'])
+                    info['hasBody']=True
+                except ValueError as reason:
+                    info['document']['stop']=str(reason)
+                    info['hasBody']=False
                 rec["reads"].append(info)
                 try:
                     got=m.reading(data,app.name,wid,phase)
