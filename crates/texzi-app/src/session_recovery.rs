@@ -1862,6 +1862,7 @@ mod tests {
     thread_local! {
         static RECOVERY_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static STARTUP_ROOT_DONE: Cell<bool> = const { Cell::new(false) };
+        static UNTITLED_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
     }
 
     #[test]
@@ -2075,6 +2076,151 @@ mod tests {
             tabs: vec![tab],
             split: None,
         }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct UntitledRecoveryProps {
+        layout: String,
+        named_path: String,
+        mixed: bool,
+    }
+
+    #[component]
+    fn UntitledRecoveryFixture(props: UntitledRecoveryProps) -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some(props.layout.into()))
+        );
+        let mut named = recovery_tab(Path::new(&props.named_path), b"named text");
+        named.draft = None;
+        let mut saved = record(named.clone());
+        if props.mixed {
+            let blank = |id| Tab {
+                id,
+                path: None,
+                blank: Some(FilePreference::capture(
+                    Format {
+                        encoding: Encoding::Utf8,
+                        bom: false,
+                    },
+                    Eol::Lf,
+                )),
+                view: EditorView {
+                    selection: None,
+                    ..named.view.clone()
+                },
+                ..named.clone()
+            };
+            // The tab strip was reordered independently of creation.
+            saved.tabs = vec![blank(9), named.clone(), blank(2)];
+            saved.active = 2;
+        } else {
+            saved.tabs.clear();
+            saved.active = 0;
+        }
+        restore(&shell, saved);
+        UNTITLED_SHELL.set(Some(shell.clone()));
+        super::super::render_shell(shell)
+    }
+
+    #[test]
+    fn restored_untitled_names_share_the_creation_order_in_both_layouts() {
+        use super::super::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{AccessibilityRole, MountItem, element::Environment};
+        use std::collections::BTreeMap;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("texzi-untitled-recovery-{nonce}"));
+        fs::create_dir(&directory).unwrap();
+        let named = directory.join("named.txt");
+        fs::write(&named, b"named text").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        for layout in ["modern", "bookshelf"] {
+            for mixed in [false, true] {
+                let size = Size::new(px(960.0), px(640.0));
+                let mut core = Core::new(ApproxTextEngine, size);
+                core.set_task_runtime(runtime.handle().clone());
+                core.set_environment(Environment {
+                    os: nsh_core::platform::Os::Windows,
+                    window: size,
+                    ..Default::default()
+                });
+                let props = UntitledRecoveryProps {
+                    layout: layout.into(),
+                    named_path: named.to_str().unwrap().into(),
+                    mixed,
+                };
+                core.mount_root(&Root::new::<UntitledRecoveryFixture>(move || props.clone()));
+                let mut labels = BTreeMap::new();
+                settle_layout(&mut core, |item| match item {
+                    MountItem::ViewProps { id, props } => {
+                        labels.insert(id, (props.accessibility.role, props.accessibility.label));
+                    }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        if let Some((_, current)) = labels.get_mut(&id) {
+                            *current = label;
+                        }
+                    }
+                    MountItem::Delete { id } => {
+                        labels.remove(&id);
+                    }
+                    _ => {}
+                });
+                let mut expected = vec![(AccessibilityRole::Text, "未命名-1")];
+                if layout == "modern" {
+                    expected.push((AccessibilityRole::Button, "未命名-1（未落盘）"));
+                }
+                for (role, label) in expected {
+                    assert!(
+                        labels.iter().any(|(&id, (found_role, found_label))| {
+                            *found_role == role
+                                && found_label.as_deref() == Some(label)
+                                && core.measure(id).is_some()
+                        }),
+                        "{layout} {mixed}: missing mounted {label}"
+                    );
+                }
+                let shell = UNTITLED_SHELL.take().unwrap();
+                inspect(&mut core, move || {
+                    let current = shell.primary().unwrap();
+                    assert_eq!(current.id, if mixed { 2 } else { 1 });
+                    assert!(current.path.get().is_none());
+                    assert_eq!(current.name(), "未命名-1");
+                    assert!(
+                        super::super::save_status::window_title(&shell).starts_with("未命名-1")
+                    );
+                    if mixed {
+                        assert_eq!(
+                            shell.docs.with(|docs| docs
+                                .iter()
+                                .map(|doc| (doc.id, doc.name()))
+                                .collect::<Vec<_>>()),
+                            [
+                                (9, "未命名-2".to_owned()),
+                                (4, "named.txt".to_owned()),
+                                (2, "未命名-1".to_owned())
+                            ]
+                        );
+                    }
+                    shell.add_blank();
+                    let new = shell.primary().unwrap();
+                    assert_eq!(new.id, if mixed { 10 } else { 2 });
+                    assert_eq!(new.name(), if mixed { "未命名-3" } else { "未命名-2" });
+                });
+            }
+        }
+        assert_eq!(fs::read(&named).unwrap().as_slice(), b"named text");
+        fs::remove_file(named).unwrap();
+        fs::remove_dir(directory).unwrap();
     }
 
     #[component]
