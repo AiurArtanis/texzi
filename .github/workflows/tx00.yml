@@ -25,12 +25,24 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe Spotlight with a private root over the entry budget
+      - name: Observe owned outline-left geometry
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py scan-2000
+        run: python -I -B scripts/qa-v061-outline.py outline-left
+      - name: Observe owned outline-right geometry
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa-v061-outline.py outline-right
+      - name: Observe owned outline-narrow geometry
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa-v061-outline.py outline-narrow
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
