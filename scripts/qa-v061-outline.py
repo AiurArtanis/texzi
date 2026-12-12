@@ -1,4 +1,4 @@
-"""R25 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
+"""R26 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
@@ -17,14 +17,14 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "f26db170842f31e5e2e76100e12e610c2dcba550"
-TREE = "4d45507469b8cf63d4a1f3352bd094b29e065c39"
-COMMIT = "6a9aee1eb2d1dd4bab1a8c94923ed1c487eac0ea"
-RUN = 48959616584
-ARTIFACT = 16611765139
-OUTER = "dc08bf7c0ec8e2082b518e2a5f54b868333a55317a3238175323055447dfc93a"
-PORTABLE = "3945c9829455bb3d66a901ffaf3ec86b84cf19f01e766242f8f84982e2371700"
-TEXZI = "096d6d56255ce837d80a9fd061ef9ef9a27283911e1c937fb69fa4803d1fe879"
+HEAD = "81fd2f8d50b632f336a9837a4320a514fa44ec1d"
+TREE = "5419530bfb66d3645fe709ff6fe6e8dd0a757f0f"
+COMMIT = "113ed70435223f1601bcb51a40bfd18fc586bbc6"
+RUN = 48963193332
+ARTIFACT = 16612427979
+OUTER = "5ae572966cb5299944e420838b8855ff1e584732ed5548aece8aa294e3be89b8"
+PORTABLE = "99d56169ee2f3e440d39c7197856f1eaa6cee54248f7dc946a64d2cd25f27b1d"
+TEXZI = "291274d5ef1b5da81566d0ff0cb4b02d2991aff48fed3bb67a03c11762d9b76b"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
@@ -338,7 +338,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 def observe(root, rec):
     rich87=rec["case"] in ("single-small","single-rich")
-    rich_tabs=rec["case"] in ("rich-modern","rich-shelf")
+    rich_tabs=rec["case"] in ("rich-modern","rich-shelf","rich-drawer")
     icons=rec["case"]=="icons-light"
     spotlight=rec["case"]=="spotlight-dark"
     savecase=rec["case"]=="bookshelf-save"
@@ -458,6 +458,7 @@ def observe(root, rec):
         suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_rich_tabs.py")))
         rec["anchors"]=suite["seed_views"](project,seed,wide)
         seed["sidebar"]=rec["case"]=="rich-shelf"
+        if rec["case"]=="rich-drawer":seed["placement"]["bounds"]["size"]["width"]=422
         doc=project/"QA117-A.md"
         second_doc=project/"QA117-B.md"
     if r20:
@@ -533,7 +534,7 @@ def observe(root, rec):
         require(not any(recovery.iterdir()) and set(config.iterdir())=={recovery},"nonempty config")
         rec["noRecovery"]=True
     else:(recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
-    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"editor.lineNumbers":True,"workbench.layout":"bookshelf" if book or layout or rec["case"]=="rich-shelf" else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"editor.lineNumbers":True,"workbench.layout":"bookshelf" if book or layout or rec["case"] in ("rich-shelf","rich-drawer") else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
     if face_case:
         path=config/"settings.json"
         base=json.loads(path.read_bytes())
@@ -556,7 +557,7 @@ def observe(root, rec):
         prior=json.loads((root/"evidence/shortcut-custom.json").read_bytes())
         require(prior["workflowCommit"]==rec["workflowCommit"] and prior["run"]==rec["run"] and prior["attempt"]==rec["attempt"] and prior["naturalExit"] and prior["processExited"] and prior["inventoryEmpty"] and prior["exitCode"]==0,"prior owner not retired")
         require(prior["baseSHA"]==rec["baseSHA"] and prior["originalFiles"]==original and prior["identity"]["session"]==session,"pair changed")
-    if rec["case"]=="outline-wide-pair":
+    if rec["case"]=="rich-drawer":
         for k in ("rich-modern","rich-shelf"):
             sibling=json.loads((root/"evidence"/(k+".json")).read_bytes())
             require(sibling["run"]==rec["run"] and sibling["workflowCommit"]==rec["workflowCommit"] and sibling["naturalExit"] and sibling["processExited"] and sibling["inventoryEmpty"],"previous owner retained")
@@ -691,7 +692,7 @@ def observe(root, rec):
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
         if rich_tabs:
-            suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,Refused)
+            suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,Refused,hwnd)
         elif icons:
             import runpy
             suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_icons_light.py")))
@@ -1014,10 +1015,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","single-small","single-rich","omni-shelf","omni-single","scan-2000-split","icons-light","rich-modern","rich-shelf","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","shortcut-custom","shortcut-default","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","single-small","single-rich","omni-shelf","omni-single","scan-2000-split","icons-light","rich-modern","rich-shelf","rich-drawer","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","shortcut-custom","shortcut-default","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"single-small":"single-small","single-rich":"single-rich","omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-modern":"rich-modern","rich-shelf":"rich-shelf","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","shortcut-custom":"shortcut-custom","shortcut-default":"shortcut-default","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"single-small":"single-small","single-rich":"single-rich","omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-modern":"rich-modern","rich-shelf":"rich-shelf","rich-drawer":"rich-drawer","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","shortcut-custom":"shortcut-custom","shortcut-default":"shortcut-default","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),

@@ -25,7 +25,7 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Check R25 tab focus, Spotlight and independently addressed Rich viewports
+      - name: Observe R26 Spotlight coverage and drawer focus in private windows
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
@@ -35,7 +35,7 @@ jobs:
           $first = $LASTEXITCODE
           python -I -B scripts/qa-v061-outline.py rich-shelf
           $second = $LASTEXITCODE
-          python -I -B scripts/qa-v061-outline.py outline-wide-pair
+          python -I -B scripts/qa-v061-outline.py rich-drawer
           if ($first -ne 0) { exit $first }
           if ($second -ne 0) { exit $second }
           exit $LASTEXITCODE
