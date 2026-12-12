@@ -781,13 +781,44 @@ fn indent_candidates(
         candidates.push(edits);
         return;
     }
-    let mut adapted = edits.clone();
-    // Keep indentation and marker in one edit if they share an offset.
-    let (prefix, replacement) = &mut adapted[0];
-    replacement.push_str(&source[prefix.end..item.marker.start]);
-    replacement.push_str(&marker);
-    prefix.end = item.marker.end;
+    let adapted = with_indented_marker(source, item, edits.clone(), &marker);
     candidates.extend([edits, adapted]);
+}
+
+fn with_indented_marker(
+    source: &str,
+    item: &ItemSource,
+    mut edits: Vec<Edit>,
+    marker: &str,
+) -> Vec<Edit> {
+    // Keep indentation and marker in one edit if they share an offset.
+    let (prefix, replacement) = &mut edits[0];
+    replacement.push_str(&source[prefix.end..item.marker.start]);
+    replacement.push_str(marker);
+    prefix.end = item.marker.end;
+    edits
+}
+
+fn separate_empty_task_marker(
+    source: &str,
+    item: &ItemSource,
+    last_child: &ItemSource,
+) -> Option<&'static str> {
+    let marker = source.get(item.marker.clone())?;
+    if !item.paragraph.is_empty()
+        || !item.body.is_empty()
+        || item.paragraph.end + 2 != item.rich.end
+        || source.as_bytes().get(item.checked?) != Some(&b' ')
+        || last_child.checked.is_some()
+        || source.get(last_child.marker.clone())? != marker
+    {
+        return None;
+    }
+    match marker {
+        "-" => Some("*"),
+        "+" | "*" => Some("-"),
+        _ => None,
+    }
 }
 
 fn hoist_branching_list(
@@ -1087,10 +1118,11 @@ pub(super) fn transaction_edits(
                 let parent = &items[previous];
                 // Only the last nested list can be joined by sink_list_item.
                 // Its last item's end precedes the list and parent closers.
-                let existing = items.iter().rev().find(|child| {
-                    child.parent == Some(previous)
-                        && child.rich.end + 2 == parent.rich.end
-                        && child.checked.is_some() == item.checked.is_some()
+                let last_child = items.iter().rev().find(|child| {
+                    child.parent == Some(previous) && child.rich.end + 2 == parent.rich.end
+                });
+                let existing = last_child.filter(|child| {
+                    child.checked.is_some() == item.checked.is_some()
                         && projection.source.as_bytes()[child.marker.start].is_ascii_digit()
                             == projection.source.as_bytes()[item.marker.start].is_ascii_digit()
                 });
@@ -1110,6 +1142,22 @@ pub(super) fn transaction_edits(
                             existing,
                             &mut candidates,
                         );
+                        // A different bullet keeps the empty task out of the ordinary
+                        // list. Try it after preserving the original spelling.
+                        if moves_this_item
+                            && existing.is_none()
+                            && parent.checked.is_some()
+                            && let Some(marker) = last_child.and_then(|child| {
+                                separate_empty_task_marker(&projection.source, item, child)
+                            })
+                        {
+                            candidates.push(with_indented_marker(
+                                &projection.source,
+                                item,
+                                candidates[first].clone(),
+                                marker,
+                            ));
+                        }
                         // An empty list item cannot interrupt its parent's paragraph.
                         // Try a blank separator only when creating the first child
                         // list of a plain item directly above the empty item.

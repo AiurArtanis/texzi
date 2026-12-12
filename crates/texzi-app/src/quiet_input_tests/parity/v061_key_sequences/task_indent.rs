@@ -77,14 +77,18 @@ fn projected_task_indent_requires_separate_marker_when_bullet_child_exists() {
 }
 
 fn mixed(eol: &str) {
+    mixed_case(MIXED, MIXED_SEPARATE_MARKER, eol);
+}
+
+fn mixed_case(source: &str, after: &str, eol: &str) {
     let manager = manager();
-    let initial = Projection::parse(manager.schema(), format!("{MIXED}{TAIL}")).unwrap();
-    assert_caret(&initial, MIXED.len(), 1, "");
-    let after_tab = format!("{MIXED_SEPARATE_MARKER}{TAIL}");
+    let initial = Projection::parse(manager.schema(), format!("{source}{TAIL}")).unwrap();
+    assert_caret(&initial, source.len(), 1, "");
+    let after_tab = format!("{after}{TAIL}");
     run_case(
         &json!({
             "id": "v061-85-task-indent-after-bullet",
-            "source": format!("{MIXED}{TAIL}"), "caretByte": MIXED.len(),
+            "source": format!("{source}{TAIL}"), "caretByte": source.len(),
             "bom": true, "exactKeySequence": true, "requiresEdit": true,
             "untouchedSuffix": TAIL,
             "steps": [{"key": "tab", "raw": &after_tab, "offset": 0, "textContent": "",
@@ -137,4 +141,18 @@ fn same_family_lf() {
 #[test]
 fn same_family_crlf() {
     same_family("\r\n");
+}
+
+#[test]
+fn mixed_keeps_an_already_distinct_task_marker() {
+    mixed_case(
+        "* [x] 甲
+  - 子
+* [ ] ",
+        "* [x] 甲
+  - 子
+  * [ ] ",
+        "
+",
+    );
 }
