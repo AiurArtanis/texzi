@@ -181,7 +181,7 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
     Ok(SelectionSet {
         selections: groups.into_iter().map(|(s, _)| s).collect(),
         primary,
-        rectangular: set.rectangular,
+        rectangular: input.rectangular,
     })
 }
 pub(crate) fn validate_selection(s: &Snapshot, set: &SelectionSet) -> Result<(), Error> {
