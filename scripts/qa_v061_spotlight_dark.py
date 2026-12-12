@@ -1,4 +1,4 @@
-"""R22, current synthetic Rich document only. All controls are semantic references."""
+"""R23, current synthetic Rich document only. All controls are semantic references."""
 import hashlib
 import json
 import re
@@ -45,46 +45,40 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,au
         hits=exact(ns,name,role)
         require(len(hits)==1 and not hits[0].get("identity_unproven") and "Click" in hits[0].get("available_actions",[]),"unqualified "+name)
         invoke(ns,name,(role,))
-    def results(ns):
-        return [n for n in ns if n.get("role") in ("listitem","option") and (n.get("name")==target or (n.get("name") or "").startswith(target+" ")) and visible(n)]
-    rec["stage"]="read-single-rich"
-    ns=poll("before",book)
+    def body_focus(ns):
+        scopes=[n for n in ns if autoid(n)=="rich-editor-document-scroll" and visible(n)]
+        fields=[n for n in ns if n.get("role")=="textfield" and visible(n) and "focused" in n.get("states",[])]
+        if len(scopes)!=1 or len(fields)!=1 or any(n.get("role")=="textfield" and n.get("name")==trigger for n in ns):return False
+        vp=scopes[0]["bounds"]; b=fields[0]["bounds"]
+        return all(vp[k]<=b[k] and b[k]+b[d]<=vp[k]+vp[d] for k,d in (("x","width"),("y","height")))
+    def editor(ns):
+        return book(ns) and body_focus(ns)
+    def invoke_top(ns):
+        btns=[n for n in ns if n.get("role")=="button" and n.get("name")==trigger]
+        require(len(btns)==1 and visible(btns[0]),"no unique visible button")
+        ref=btns[0].get("ref_id")
+        require(ref and sum(n.get("ref_id")==ref for n in ns)==1 and
+                not any(a["ref"]==ref for a in rec.get("actions",[])) and
+                not any(n.get("role") in ("alert","dialog") and visible(n) for n in ns),"ineligible or stale")
+        action(ns,trigger)
+    rec["stage"]="initial"
+    ns=poll("before",editor)
     save(ns,"before")
-    require(book(ns),"active Rich file, chapter, position or trigger unavailable")
-    rec["stage"]="open-spotlight"
-    action(ns,trigger)
-    ns=poll("panel",lambda a:len(exact(a,scope))==1 and bool(results(a)))
+    require(editor(ns),"initial focus missing")
+    rect=exact(ns,trigger)[0]["bounds"]
+    rec["stage"]="open"
+    invoke_top(ns)
+    def opened(ns):
+        fields=exact(ns,trigger,"textfield")
+        return len(fields)==1 and "focused" in fields[0].get("states",[]) and len(exact(ns,scope))==1 and len(exact(ns,trigger))==1
+    ns=poll("open",opened)
     save(ns,"open")
-    require(len(exact(ns,scope))==1,"file scope not bound")
-    if "selected" not in exact(ns,scope)[0].get("states",[]):
-        action(ns,scope)
-        ns=poll("results",lambda a:len(exact(a,scope))==1 and "selected" in exact(a,scope)[0].get("states",[]) and bool(results(a)))
-        save(ns,"files")
-    rec["stage"]="return-via-current-result"
-    ns=snap("current-file-action")
-    items=results(ns)
-    require(len(exact(ns,scope))==1 and "selected" in exact(ns,scope)[0].get("states",[]) and len(items)==1 and sum(n.get("role")==items[0]["role"] and n.get("name")==items[0]["name"] for n in ns)==1,"open-file result unavailable")
-    action(ns,items[0]["name"],items[0]["role"])
-    ns=poll("after",book)
+    require(opened(ns) and exact(ns,trigger)[0]["bounds"]==rect,"open dialog or button not proven")
+    rec["stage"]="close-via-title-bar"
+    invoke_top(ns)
+    ns=poll("after",editor)
     save(ns,"after")
-    require(book(ns),"selected file, first chapter or 1:3 did not return")
-    rec["stage"]="spotlight-returned"
-    # File-tree evidence is optional. Never act on a result inside Spotlight.
-    folder="QA71-folder"
-    rec["folder"]="unavailable"
-    for label,expected in (("expanded",1),("collapsed",0)):
-        ns=snap("before-"+label)
-        rows=exact(ns,folder)
-        if not (book(ns) and len(rows)==1 and "Click" in rows[0].get("available_actions",[]) and
-                not rows[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",rows[0].get("ref_id","")) and
-                len(exact(ns,"neighbor.md"))==1-expected):
-            break
-        try:action(ns,folder)
-        except Refused as exc:
-            rec["folderRefused"]=exc.report
-            break
-        ns=poll(label,lambda a:book(a) and len(exact(a,"neighbor.md"))==expected)
-        save(ns,label)
-        if not book(ns) or len(exact(ns,"neighbor.md"))!=expected:break
-        rec["folder"]=label
-
+    rec.update(textfieldGone=not any(n.get("role")=="textfield" and n.get("name")==trigger for n in ns),
+               bookActive=book(ns),bodyFocused=body_focus(ns))
+    require(editor(ns),"close or focus not confirmed")
+    rec["stage"]="title-toggle-returned"
