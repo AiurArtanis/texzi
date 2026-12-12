@@ -1864,6 +1864,139 @@ mod tests {
     }
 
     #[derive(Clone, PartialEq, Props)]
+    struct SettingsEscapeProps {
+        path: String,
+    }
+
+    #[component]
+    fn SettingsEscapeFixture(props: SettingsEscapeProps) -> impl IntoElement {
+        let preferences = Rc::new(settings::Settings::update_fixture(PathBuf::from(
+            props.path,
+        )));
+        let view = Rc::new(SettingsView::new());
+        TRANSFERRED_SETTINGS.set(Some((preferences.clone(), view.clone())));
+        control(preferences, settings::FONT_SIZE, view, signal(None))
+    }
+
+    #[test]
+    fn escape_cancels_a_mounted_number_draft_before_its_native_blur() {
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{
+            ApproxTextEngine, Core, EventKind, EventPayload, MountItem, PayloadValue,
+            element::{Environment, Root},
+        };
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+
+        let run = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("texzi-settings-escape-{run}"));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let original: &[u8] = br#"{"version":1,"user":{"editor.fontSize":16},"folders":{}}"#;
+        fs::write(&path, original).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let window = size(px(400.0), px(200.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            window,
+            os: nsh_core::platform::Os::Windows,
+            ..Default::default()
+        });
+        let props = SettingsEscapeProps {
+            path: path.to_str().unwrap().into(),
+        };
+        core.mount_root(&Root::new::<SettingsEscapeFixture>(move || props.clone()));
+        settle_layout(&mut core, |_| {});
+        let (preferences, view) = TRANSFERRED_SETTINGS.take().unwrap();
+        let draft = view.drafts[settings::FONT_SIZE].draft;
+        let field = inspect(&mut core, move || {
+            view.drafts[settings::FONT_SIZE].input.node().unwrap()
+        });
+        let path_for_peer = path.clone();
+        let peer = inspect(&mut core, move || {
+            Rc::new(settings::Settings::update_fixture(path_for_peer))
+        });
+        let read_sizes = move |core: &mut Core<ApproxTextEngine>| {
+            let (preferences, peer) = (preferences.clone(), peer.clone());
+            inspect(core, move || {
+                peer.refresh();
+                [preferences, peer].map(|prefs| prefs.effective(settings::FONT_SIZE, None).0)
+            })
+        };
+        let value = |text: &str, count| EventPayload::Text {
+            text: text.into(),
+            count,
+        };
+
+        assert!(core.component_event(field, EventKind::ChangeText, &value("24", 1)));
+        for composing in [true, false] {
+            // The first Escape during composition only ends IME composition.
+            assert!(core.component_event(
+                field,
+                EventKind::CompositionChange,
+                &EventPayload::Map(vec![("composing", PayloadValue::Bool(composing))])
+            ));
+        }
+        settle_layout(&mut core, |_| {});
+        assert_eq!(inspect(&mut core, move || draft.get().unwrap().text), "24");
+        assert_eq!(fs::read(&path).unwrap().as_slice(), original);
+
+        // With no composition, Windows enqueues the focused field's key and then Blur.
+        let _ = core.component_event(
+            field,
+            EventKind::KeyPress,
+            &EventPayload::Map(vec![("key", PayloadValue::Str("Escape".into()))]),
+        );
+        assert!(core.component_event(field, EventKind::Blur, &EventPayload::None));
+        let mut restored_value = false;
+        settle_layout(&mut core, |item| {
+            restored_value |= matches!(item, MountItem::InputValue { id, text, .. }
+                if id == field && text == "16");
+        });
+        assert_eq!(
+            fs::read(&path).unwrap().as_slice(),
+            original,
+            "Escape must not write the draft"
+        );
+        assert_eq!(read_sizes(&mut core), [Value::from(16), Value::from(16)]);
+        assert!(inspect(&mut core, move || draft.get().is_none()));
+        assert!(
+            restored_value,
+            "cancelled input must show the committed size"
+        );
+
+        for (count, number, event) in [(2, 20, EventKind::SubmitEditing), (3, 22, EventKind::Blur)]
+        {
+            let payload = value(&number.to_string(), count);
+            assert!(core.component_event(field, EventKind::ChangeText, &payload));
+            let submit = if event == EventKind::Blur {
+                EventPayload::None
+            } else {
+                payload
+            };
+            assert!(core.component_event(field, event, &submit));
+            settle_layout(&mut core, |_| {});
+            assert_eq!(
+                read_sizes(&mut core),
+                [Value::from(number), Value::from(number)]
+            );
+        }
+        drop(core);
+        fs::remove_file(path).unwrap();
+        fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[derive(Clone, PartialEq, Props)]
     struct SettingsLayoutProps {
         narrow: bool,
     }

@@ -850,6 +850,109 @@ fn right(node: &Measurement) -> f32 {
 }
 
 #[test]
+fn spotlight_shows_the_current_scan_limit_only_with_file_results() {
+    use crate::quick_open::{ScanLimits, ScanReport};
+    use std::sync::atomic::AtomicBool;
+
+    const LIMITED: &str = "部分结果未列出";
+    let mut harness = Harness::new_at(Size::new(px(335.0), px(240.0)));
+    let has_limit = |harness: &Harness| {
+        let (count, _) = harness.results.expect("result count in the footer");
+        let footer = harness.parents[&count];
+        harness.texts.iter().any(|(&id, label)| {
+            label == LIMITED
+                && harness.is_exposed_within(id, footer)
+                && harness.core.measure(id).is_some()
+        })
+    };
+    assert!(!has_limit(&harness));
+
+    let root = std::env::temp_dir().join(format!("texzi-spotlight-limit-{}", std::process::id()));
+    let scope = root.clone();
+    harness.with_shell(move |shell| shell.root.set(Some(scope)));
+    let first = Arc::new(AtomicBool::new(false));
+    let scan = first.clone();
+    let scope = root.clone();
+    harness.with_shell(move |shell| {
+        shell.quick_cancel.replace(Some(scan.clone()));
+        shell.finish_quick_scan(
+            scope,
+            &scan,
+            ScanLimits::default(),
+            Ok(ScanReport {
+                limited: true,
+                ..Default::default()
+            }),
+        );
+    });
+    assert!(has_limit(&harness));
+    let (count, _) = harness.results.unwrap();
+    let footer = harness.parents[&count];
+    let count = harness.core.measure(count).unwrap();
+    let footer_box = harness.core.measure(footer).unwrap();
+    let warning = harness.result_text(footer, LIMITED);
+    assert!(right(&count) <= warning.page.x.0 && right(&warning) <= right(&footer_box));
+    assert!(warning.page.y.0 >= footer_box.page.y.0);
+    assert!(warning.page.y.0 + warning.frame.size.height.0 <= 240.0);
+
+    harness.query(QUERY);
+    assert!(
+        has_limit(&harness),
+        "typing only filters the same incomplete index"
+    );
+    for (scope, label, visible) in [
+        (QuickScope::Files, "文件", true),
+        (QuickScope::History, "历史", false),
+        (QuickScope::Commands, "命令", false),
+        (QuickScope::All, "全部", true),
+    ] {
+        let id = harness.scope_buttons[&format!("搜索范围：{label}")];
+        assert!(
+            harness
+                .core
+                .component_event(id, EventKind::Press, &EventPayload::None)
+        );
+        harness.settle();
+        assert_eq!(harness.state().scope, scope);
+        assert_eq!(has_limit(&harness), visible, "{scope:?}");
+    }
+    let scope = root.clone();
+    harness.with_shell(move |shell| {
+        shell.start_quick(Some(scope.clone()));
+        shell.finish_quick_scan(
+            scope,
+            &first,
+            ScanLimits::default(),
+            Ok(ScanReport {
+                limited: true,
+                ..Default::default()
+            }),
+        );
+        assert!(
+            shell.quick_scanning.get_untracked(),
+            "the replaced scan cannot complete the new job"
+        );
+    });
+    assert!(
+        !has_limit(&harness),
+        "restarting the same folder clears the old limit"
+    );
+    harness.with_shell(move |shell| {
+        let scan = shell.quick_cancel.borrow().as_ref().unwrap().clone();
+        shell.finish_quick_scan(
+            root,
+            &scan,
+            ScanLimits::default(),
+            Ok(ScanReport::default()),
+        );
+    });
+    assert!(
+        !has_limit(&harness),
+        "complete scans leave only the usual footer"
+    );
+}
+
+#[test]
 fn spotlight_aligns_command_titles_keycaps_and_its_two_footer_items_in_both_layouts() {
     for layout in ["modern", "bookshelf"] {
         let mut harness = Harness::new_at(Size::new(px(960.0), px(640.0)));
