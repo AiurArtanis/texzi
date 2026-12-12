@@ -373,7 +373,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     .transpose()
                     .map_err(|error| error.to_string())?;
                 let snapshot = doc.gate.selection_view().snapshot()?;
-                let state = EditorHandoff::capture(doc)?;
+                let (state, body) = EditorHandoff::capture(doc)?;
                 let stamp = DocumentStamp {
                     revision: snapshot.revision,
                     view_epoch: snapshot.view_epoch,
@@ -383,7 +383,12 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     view: state.view.clone(),
                     shared_draft_id: state.shared_draft_id.clone(),
                 };
-                Ok((Payload::Document { file: disk, state }, Some(stamp), None))
+                Ok((
+                    Payload::Document { file: disk, state },
+                    body,
+                    Some(stamp),
+                    None,
+                ))
             }
             None if target == Target::Settings => {
                 let (state, scope) = shell.settings_view.handoff(shell.root.get().as_deref())?;
@@ -396,12 +401,17 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     Some((workspace, pin)) => (Some(workspace), Some(pin)),
                     None => (None, None),
                 };
-                Ok((Payload::Settings { state, workspace }, None, pin))
+                Ok((
+                    Payload::Settings { state, workspace },
+                    String::new(),
+                    None,
+                    pin,
+                ))
             }
             _ => Err("请先载入全文并完成当前编辑。".into()),
         }
     };
-    let (mut payload, mut stamp, workspace_pin) = match capture() {
+    let (mut payload, body, mut stamp, workspace_pin) = match capture() {
         Ok(capture) => capture,
         Err(error) => {
             failure(shell, error);
@@ -466,7 +476,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     }
                 }
                 blocking(move || {
-                    let offer = Offer::create(&payload)?;
+                    let offer = Offer::create(&payload, &body)?;
                     let child = Command::new(std::env::current_exe()?)
                         .arg(format!("{FLAG}{}", offer.token()))
                         .spawn()?;
@@ -595,6 +605,7 @@ pub(super) fn receive(shell: &Rc<Shell>, token: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tab_transfer::roundtrip;
 
     thread_local! {
         static WORKSPACE_SCOPE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -632,8 +643,8 @@ mod tests {
             state: settings,
             workspace: Some(binding),
         };
-        let wire = serde_json::to_vec(&payload).unwrap();
-        let payload = serde_json::from_slice::<Payload>(&wire).unwrap();
+        let (payload, body) = roundtrip(&payload, "");
+        assert!(body.is_empty());
         let Payload::Settings { state, workspace } = &payload else {
             unreachable!()
         };
@@ -808,11 +819,10 @@ mod tests {
                         editor.set_scroll_offset(point(px(0.0), px(96.0)));
                     }
                     let selection = doc.gate.recovery_selection().unwrap();
-                    let moved = EditorHandoff::capture(&doc).unwrap();
+                    let (moved, body) = EditorHandoff::capture(&doc).unwrap();
                     assert!(moved.view.has_scroll());
-                    let wire = serde_json::to_vec(&moved).unwrap();
-                    let moved = serde_json::from_slice::<EditorHandoff>(&wire).unwrap();
-                    let attached = moved.attach(&Shell::new(), None, None).unwrap();
+                    let (moved, body) = roundtrip(&moved, &body);
+                    let attached = moved.attach(&Shell::new(), None, None, body).unwrap();
                     assert!(attached.needs_close_confirmation());
                     assert_eq!(attached.retained_scroll.get(), Some((rich, 0.0, 96.0)));
                     assert_eq!(attached.gate.recovery_selection().unwrap(), selection);
@@ -945,28 +955,32 @@ mod tests {
             paired.retained_scroll.set(Some((false, 14.0, 96.0)));
             let selection = paired.gate.recovery_selection().unwrap();
             let body = origin.source.current_body().unwrap().to_utf8();
-            let mut payload = Payload::Document {
-                file: None,
-                state: EditorHandoff::capture(&paired).unwrap(),
-            };
+            let (state, offered_body) = EditorHandoff::capture(&paired).unwrap();
+            let mut payload = Payload::Document { file: None, state };
             worker
                 .block_on(prepare_peer(&paired, &origin, &mut payload))
                 .unwrap();
             let id = origin.source.shared_draft_id().unwrap();
             assert_eq!(paired.source.shared_draft_id().as_ref(), Some(&id));
-            let wire = serde_json::to_vec(&payload).unwrap();
+            let (payload, received_body) = roundtrip(&payload, &offered_body);
             let Payload::Document {
                 file: None,
                 state: moved,
-            } = serde_json::from_slice::<Payload>(&wire).unwrap()
+            } = payload
             else {
                 panic!("untitled handoff must have no named file");
             };
             let mut unregistered = moved.clone();
             unregistered.shared_draft_id = Token::parse(&"0".repeat(64));
-            assert!(unregistered.attach(&Shell::new(), None, None).is_err());
+            assert!(
+                unregistered
+                    .attach(&Shell::new(), None, None, received_body.clone())
+                    .is_err()
+            );
             let destination = Shell::new();
-            let attached = moved.attach(&destination, None, None).unwrap();
+            let attached = moved
+                .attach(&destination, None, None, received_body)
+                .unwrap();
             assert_eq!(attached.source.shared_draft_id().as_ref(), Some(&id));
             assert!(!same_local_document(&origin, &attached));
             assert!(attached.path.get().is_none() && attached.needs_close_confirmation());
@@ -994,9 +1008,11 @@ mod tests {
             assert!(shell.split.get().is_none());
             assert!(shell.primary().is_some_and(|doc| Rc::ptr_eq(&doc, &origin)));
 
-            let reoffered = EditorHandoff::capture(&attached).unwrap();
+            let (reoffered, reoffered_body) = EditorHandoff::capture(&attached).unwrap();
             assert_eq!(reoffered.shared_draft_id.as_ref(), Some(&id));
-            let reattached = reoffered.attach(&Shell::new(), None, None).unwrap();
+            let reattached = reoffered
+                .attach(&Shell::new(), None, None, reoffered_body)
+                .unwrap();
             assert_eq!(reattached.source.shared_draft_id().as_ref(), Some(&id));
             assert!(
                 reattached
@@ -1040,14 +1056,14 @@ mod tests {
         doc.gate.to_source();
         let destination = Shell::new();
         let alias = path.canonicalize().unwrap();
-        let clean = EditorHandoff::capture(&doc).unwrap();
-        let clean: EditorHandoff =
-            serde_json::from_slice(&serde_json::to_vec(&clean).unwrap()).unwrap();
+        let (clean, clean_body) = EditorHandoff::capture(&doc).unwrap();
+        let (clean, clean_body) = roundtrip(&clean, &clean_body);
         let clean = clean
             .attach(
                 &destination,
                 Some(alias.clone()),
                 Some(FileSource::open(&alias).unwrap()),
+                clean_body,
             )
             .unwrap();
         assert!(!clean.needs_close_confirmation());
@@ -1065,8 +1081,9 @@ mod tests {
             None,
             Some(false),
         );
-        let blank = EditorHandoff::capture(&blank).unwrap();
-        let blank = blank.attach(&destination, None, None).unwrap();
+        let (blank, blank_body) = EditorHandoff::capture(&blank).unwrap();
+        let (blank, blank_body) = roundtrip(&blank, &blank_body);
+        let blank = blank.attach(&destination, None, None, blank_body).unwrap();
         assert!(!blank.needs_close_confirmation());
         assert_eq!(
             blank.source.current_body().unwrap().default_eol(),
@@ -1090,9 +1107,8 @@ mod tests {
         doc.tab_size.set(Some(6));
         doc.page_zoom.restore_percent(150);
         let expected = doc.source.current_body().unwrap().to_utf8();
-        let state = EditorHandoff::capture(&doc).unwrap();
-        let moved =
-            serde_json::from_slice::<EditorHandoff>(&serde_json::to_vec(&state).unwrap()).unwrap();
+        let (state, body) = EditorHandoff::capture(&doc).unwrap();
+        let (moved, body) = roundtrip(&state, &body);
         let reopened = source_shell
             .open_canonical_with_view(alias.clone(), None)
             .unwrap();
@@ -1102,6 +1118,7 @@ mod tests {
                 &destination,
                 Some(alias.clone()),
                 Some(FileSource::open(&alias).unwrap()),
+                body,
             )
             .unwrap();
         assert_eq!(child.source.current_body().unwrap().to_utf8(), expected);
@@ -1152,6 +1169,104 @@ mod tests {
         assert!(attached);
     }
 
+    #[component]
+    fn LargeSourceHandoffFixture() -> impl IntoElement {
+        let path = DOCUMENT.with(|document| document.borrow_mut().take().unwrap());
+        let source = Shell::new();
+        let doc = source.open_canonical_with_view(path.clone(), None).unwrap();
+        assert!(doc.editable_body_ready());
+        assert!(!doc.displayed_rich());
+        let before = doc.source.snapshot().unwrap();
+        let edit = doc
+            .source
+            .edit(
+                before.revision,
+                before.view_epoch,
+                vec![(0..0, "!".into())],
+                ExternalSelections {
+                    ranges: vec![(1, 1)],
+                    primary: 0,
+                },
+                nsh_base::editor::ExternalEditKind::Typing,
+            )
+            .unwrap();
+
+        let (state, body) = EditorHandoff::capture(&doc).unwrap();
+        assert_eq!(body.len(), 16_793_600);
+        let file = NamedFile::capture(&path).unwrap();
+        file.verify_original(doc.source.save_baseline_identity())
+            .unwrap();
+        let payload = Payload::Document {
+            file: Some(file),
+            state,
+        };
+        let (decoded, received_body) = roundtrip(&payload, &body);
+        assert!(received_body == body, "offered body changed on the wire");
+        let Payload::Document {
+            file: Some(file),
+            state,
+        } = decoded
+        else {
+            panic!("named source offer became a different payload");
+        };
+        let (path, pinned) = file.open().unwrap();
+        let destination = Shell::new();
+        let child = state
+            .attach(
+                &destination,
+                Some(path.clone()),
+                Some(pinned),
+                received_body,
+            )
+            .unwrap();
+        assert!(child.needs_close_confirmation());
+        assert_eq!(child.path.get(), Some(path));
+        assert!(
+            child.source.current_body().unwrap().to_utf8().as_slice() == body.as_bytes(),
+            "received document changed"
+        );
+        assert_eq!(
+            child.source.snapshot().unwrap().selections.ranges,
+            edit.snapshot.selections.ranges
+        );
+        ATTACHED.set(true);
+        view()
+    }
+
+    #[test]
+    fn source_handoff_accepts_text_whose_json_escapes_exceed_the_old_offer_limit() {
+        const ROWS: usize = 16_384;
+        const ROW_BYTES: usize = 1_024;
+        let dir = handoff_test_directory();
+        let path = dir.join("large-source.txt");
+        // U+0001 is valid Source text. Its six-byte JSON escape took the old
+        // offer beyond 96 MiB even for this file under the normal open cutoff.
+        let mut original = vec![1; ROWS * (ROW_BYTES + 1) - 1];
+        for byte in original[ROW_BYTES..].iter_mut().step_by(ROW_BYTES + 1) {
+            *byte = b'\n';
+        }
+        std::fs::write(&path, &original).unwrap();
+        DOCUMENT.with(|document| document.replace(Some(path.clone())));
+        ATTACHED.set(false);
+        let mut core =
+            nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(335.0), px(240.0)));
+        core.mount_root(&nsh_core::element::Root::new::<LargeSourceHandoffFixture>(
+            || (),
+        ));
+        core.run_component_tasks();
+        let _ = core.commit();
+        let attached = ATTACHED.get();
+        drop(core);
+        DOCUMENT.with(|document| document.borrow_mut().take());
+        assert!(
+            std::fs::read(&path).unwrap() == original,
+            "handoff changed the original file"
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(attached);
+    }
+
     #[test]
     fn named_handoff_rejects_a_replacement_even_with_identical_bytes() {
         let nonce = std::time::SystemTime::now()
@@ -1190,7 +1305,7 @@ mod tests {
 }
 
 async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
-    let claim = Claim::<Payload>::open(token).map_err(|error| error.to_string())?;
+    let (claim, body) = Claim::<Payload>::open(token).map_err(|error| error.to_string())?;
     let (expected, _workspace_pin) = match claim.payload() {
         Payload::Document { file, state } => {
             let (path, pinned) = match file {
@@ -1200,12 +1315,15 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
                 }
                 None => (None, None),
             };
-            let doc = state.attach(shell, path, pinned)?;
+            let doc = state.attach(shell, path, pinned, body)?;
             shell.docs.set(vec![doc.clone()]);
             shell.active.set(doc.id);
             (Some(doc), None)
         }
         Payload::Settings { state, workspace } => {
+            if !body.is_empty() {
+                return Err("设置标签交接包含意外的文档正文。".into());
+            }
             (None, attach_settings(shell, state, workspace.as_ref())?)
         }
     };

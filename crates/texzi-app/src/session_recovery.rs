@@ -207,6 +207,12 @@ pub(super) fn keep_scroll(doc: &Document) {
 pub(super) struct Draft {
     text: Arc<str>,
     #[serde(flatten)]
+    metadata: DraftMetadata,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct DraftMetadata {
+    #[serde(flatten)]
     format: FilePreference,
     disk_sha256: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,7 +221,7 @@ pub(super) struct Draft {
     shared_save_identity: Option<(u64, [u8; 16])>,
 }
 
-impl Draft {
+impl DraftMetadata {
     fn verified_baseline(
         &self,
         source: &FileSource,
@@ -254,7 +260,9 @@ impl Draft {
             _ => Err(io::Error::other("无法确认共享保存的原文件身份")),
         }
     }
+}
 
+impl Draft {
     pub(super) fn prepare(
         &self,
         source: &FileSource,
@@ -263,16 +271,16 @@ impl Draft {
         cancel: &AtomicBool,
     ) -> Result<(PreparedFile, bool), PrepareError> {
         PreparedFile::check_recovery_size(self.text.len()).map_err(PrepareError::RecoveryLimit)?;
-        let original = self.verified_baseline(source, path, limit, cancel);
-        let identity = self.verify_save_identity(source, path);
+        let original = self.metadata.verified_baseline(source, path, limit, cancel);
+        let identity = self.metadata.verify_save_identity(source, path);
         let mut named = original.is_some() && identity.is_ok();
-        let (format, eol) = self.format.restore();
+        let (format, eol) = self.metadata.format.restore();
         let mut prepared = PreparedFile::from_recovery(
             self.text.clone(),
             format,
             eol,
             original,
-            self.legacy_wire_sha256,
+            self.metadata.legacy_wire_sha256,
             cancel,
         )?;
         if named
@@ -306,6 +314,14 @@ struct DraftCapture {
 
 impl DraftCapture {
     fn materialize(self) -> Draft {
+        let (text, metadata) = self.into_parts();
+        Draft {
+            text: text.into(),
+            metadata,
+        }
+    }
+
+    fn into_parts(self) -> (String, DraftMetadata) {
         let legacy_wire_sha256 = if self.baseline.is_some() && self.body.has_legacy_spelling() {
             texzi_document::files::encode_body(&self.body, self.format)
                 .ok()
@@ -313,24 +329,24 @@ impl DraftCapture {
         } else {
             None
         };
-        Draft {
-            text: String::from_utf8(self.body.to_utf8())
-                .expect("document recovery bytes are UTF-8")
-                .into(),
-            format: FilePreference::capture(self.format, self.body.default_eol()),
-            disk_sha256: self.baseline.as_deref().map(digest),
-            legacy_wire_sha256,
-            shared_save_identity: self.shared_save_identity.map(|id| (id.volume, id.file)),
-        }
+        (
+            String::from_utf8(self.body.to_utf8()).expect("document recovery bytes are UTF-8"),
+            DraftMetadata {
+                format: FilePreference::capture(self.format, self.body.default_eol()),
+                disk_sha256: self.baseline.as_deref().map(digest),
+                legacy_wire_sha256,
+                shared_save_identity: self.shared_save_identity.map(|id| (id.volume, id.file)),
+            },
+        )
     }
 }
 
 /// The state handed to a new editor process. Path and disk identity are checked
-/// separately before the receiver mounts this body.
+/// separately before the receiver mounts the text from the offer frame.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct EditorHandoff {
     pub(super) view: EditorView,
-    body: Draft,
+    draft: DraftMetadata,
     language: String,
     pub(super) dirty: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,11 +359,11 @@ impl EditorHandoff {
             .source
             .shared_save_baseline(path)?
             .ok_or_else(|| io::Error::other("共享保存未完成准备"))?;
-        self.body.shared_save_identity = Some((identity.volume, identity.file));
+        self.draft.shared_save_identity = Some((identity.volume, identity.file));
         Ok(())
     }
 
-    pub(super) fn capture(doc: &Document) -> Result<Self, String> {
+    pub(super) fn capture(doc: &Document) -> Result<(Self, String), String> {
         let body = doc.source.current_body().ok_or("文档内容尚未载入")?;
         PreparedFile::check_recovery_size(body.source().len_bytes())?;
         let (format, baseline) = doc.source.recovery_format();
@@ -359,19 +375,23 @@ impl EditorHandoff {
             .transpose()
             .map_err(|error| error.to_string())?
             .flatten();
-        Ok(Self {
-            view: EditorView::capture(doc),
-            body: DraftCapture {
-                body,
-                format,
-                baseline,
-                shared_save_identity,
-            }
-            .materialize(),
-            language: doc.language_mode.get().id().to_owned(),
-            dirty: doc.source.is_dirty()?,
-            shared_draft_id: doc.source.shared_draft_id(),
-        })
+        let (text, metadata) = DraftCapture {
+            body,
+            format,
+            baseline,
+            shared_save_identity,
+        }
+        .into_parts();
+        Ok((
+            Self {
+                view: EditorView::capture(doc),
+                draft: metadata,
+                language: doc.language_mode.get().id().to_owned(),
+                dirty: doc.source.is_dirty()?,
+                shared_draft_id: doc.source.shared_draft_id(),
+            },
+            text,
+        ))
     }
 
     pub(super) fn attach(
@@ -379,6 +399,7 @@ impl EditorHandoff {
         shell: &Rc<Shell>,
         path: Option<PathBuf>,
         pinned: Option<FileSource>,
+        text: String,
     ) -> Result<Rc<Document>, String> {
         if self.shared_draft_id.is_some() && path.is_some() {
             return Err("命名文件不能附有共享草稿身份".into());
@@ -386,34 +407,35 @@ impl EditorHandoff {
         let (original, save_identity) = match (path.as_deref(), pinned) {
             (Some(path), Some(file)) => {
                 let original = self
-                    .body
+                    .draft
                     .verified_baseline(&file, path, MAX_EDIT_BYTES, &AtomicBool::new(false))
                     .ok_or("原文件已在磁盘上更改，请保留原标签后重试")?;
                 let shared = self
-                    .body
+                    .draft
                     .verify_save_identity(&file, path)
                     .map_err(|error| error.to_string())?;
                 (Some(original), shared)
             }
             (None, None)
-                if self.body.disk_sha256.is_none() && self.body.shared_save_identity.is_none() =>
+                if self.draft.disk_sha256.is_none()
+                    && self.draft.shared_save_identity.is_none() =>
             {
                 (None, None)
             }
             _ => return Err("无法确认原文件身份".into()),
         };
-        let (format, eol) = self.body.format.restore();
+        let (format, eol) = self.draft.format.restore();
         let source = shell.owner.run(|| {
             if self.dirty {
                 NativeView::recover_file(
-                    self.body.text.clone(),
+                    text.into(),
                     format,
                     eol,
                     original,
-                    self.body.legacy_wire_sha256,
+                    self.draft.legacy_wire_sha256,
                 )
             } else {
-                NativeView::receive_clean_file(&self.body.text, format, eol, original)
+                NativeView::receive_clean_file(&text, format, eol, original)
             }
         })?;
         if let Some((canonical, identity)) = save_identity {
@@ -1752,7 +1774,8 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab, defer_rich: bool) -> Result<bool, S
     if tab.shared_draft_id.is_some()
         && (tab.path.is_some()
             || tab.draft.as_ref().is_some_and(|draft| {
-                draft.disk_sha256.is_some() || draft.shared_save_identity.is_some()
+                draft.metadata.disk_sha256.is_some()
+                    || draft.metadata.shared_save_identity.is_some()
             })
             || tab.draft.is_none() && tab.blank.is_none())
     {
@@ -1772,7 +1795,7 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab, defer_rich: bool) -> Result<bool, S
         let (source, restored_named) = match (path.as_ref(), pinned) {
             (Some(path), Some(file))
                 if (super::large_file::LARGE_BYTES..=MAX_EDIT_BYTES).contains(&file.len)
-                    && draft.disk_sha256.is_some() =>
+                    && draft.metadata.disk_sha256.is_some() =>
             {
                 shell.open_large(
                     path.clone(),
@@ -1795,13 +1818,13 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab, defer_rich: bool) -> Result<bool, S
                 (prepared.attach()?, matched)
             }
             _ => {
-                let (format, eol) = draft.format.restore();
+                let (format, eol) = draft.metadata.format.restore();
                 let source = NativeView::recover_file(
                     draft.text.clone(),
                     format,
                     eol,
                     None,
-                    draft.legacy_wire_sha256,
+                    draft.metadata.legacy_wire_sha256,
                 )?;
                 (source, false)
             }
@@ -1876,6 +1899,33 @@ mod tests {
         static RECOVERY_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static STARTUP_ROOT_DONE: Cell<bool> = const { Cell::new(false) };
         static UNTITLED_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn persisted_draft_metadata_keeps_the_previous_json_shape() {
+        let utf8 = serde_json::json!({
+            "text": "甲\r\n乙\n",
+            "encoding": "utf-8",
+            "bom": true,
+            "eol": "CRLF",
+            "disk_sha256": null
+        });
+        let legacy_wire_sha256 = digest(b"\x80\r\n");
+        let legacy = serde_json::json!({
+            "text": "\u{20ac}\r\n",
+            "encoding": "gb18030",
+            "bom": false,
+            "eol": "CRLF",
+            "disk_sha256": digest(b"\xa2\xe3\r\n"),
+            "legacy_wire_sha256": legacy_wire_sha256,
+            "shared_save_identity": (7u64, [12u8; 16])
+        });
+        for (old, spelling) in [(utf8, None), (legacy, Some(legacy_wire_sha256))] {
+            let draft: Draft = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(draft.text.as_ref(), old["text"].as_str().unwrap());
+            assert_eq!(draft.metadata.legacy_wire_sha256, spelling);
+            assert_eq!(serde_json::to_value(draft).unwrap(), old);
+        }
     }
 
     #[test]
@@ -2062,14 +2112,16 @@ mod tests {
             },
             draft: Some(Draft {
                 text: "private draft\r\nsecond\n".into(),
-                format: FilePreference {
-                    encoding: "utf-8".into(),
-                    bom: false,
-                    eol: "LF".into(),
+                metadata: DraftMetadata {
+                    format: FilePreference {
+                        encoding: "utf-8".into(),
+                        bom: false,
+                        eol: "LF".into(),
+                    },
+                    disk_sha256: Some(digest(bytes)),
+                    legacy_wire_sha256: None,
+                    shared_save_identity: None,
                 },
-                disk_sha256: Some(digest(bytes)),
-                legacy_wire_sha256: None,
-                shared_save_identity: None,
             }),
             blank: None,
             shared_draft_id: None,
@@ -2639,7 +2691,7 @@ mod tests {
                 .block_on(original_view.activate_shared_save(&path))
                 .unwrap();
             let guard = original_view.shared_save_baseline(&path).unwrap().unwrap();
-            draft.shared_save_identity = Some((guard.volume, guard.file));
+            draft.metadata.shared_save_identity = Some((guard.volume, guard.file));
             let tab: Tab = serde_json::from_slice(&serde_json::to_vec(&tab).unwrap()).unwrap();
             drop(original_view);
 

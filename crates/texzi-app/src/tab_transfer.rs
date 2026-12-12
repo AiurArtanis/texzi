@@ -27,11 +27,14 @@ use windows_sys::Win32::{
 };
 
 pub(crate) const FLAG: &str = "--texzi-tab-transfer=";
-const MAX_WIRE: u64 = 96 * 1024 * 1024;
+const MAX_METADATA: u64 = 96 * 1024 * 1024;
+const MAX_BODY: u64 = texzi_document::MAX_EDIT_BYTES;
 const CONTROL_LIMIT: u64 = 1024;
 const NEW_OFFER_LIFETIME: Duration = Duration::from_secs(60);
-// Settings and shared draft offers carry identities that the receiver must preserve.
-const PROTOCOL: u8 = 4;
+// Version 5 stores UTF-8 document text apart from its JSON metadata.
+const FRAME_MAGIC: &[u8; 8] = b"TEXZITF\x05";
+const FRAME_HEADER_BYTES: usize = FRAME_MAGIC.len() + 2 * size_of::<u64>();
+// Keep the existing leaf so old exchanges still use the same cleanup rules.
 const REQUEST: &str = "offer.json";
 const CLAIMED: &str = "claim";
 const ACK: &str = "ack.json";
@@ -98,7 +101,6 @@ pub(crate) enum Decision {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope<T> {
-    protocol: u8,
     token: Token,
     payload: T,
 }
@@ -221,45 +223,124 @@ fn remove_entry(directory: &Path, name: &str) -> io::Result<()> {
     }
 }
 
-struct OfferWriter {
-    file: io::BufWriter<File>,
-    written: u64,
-    digest: Sha256,
-}
+#[derive(Default)]
+struct MetadataBuffer(Vec<u8>);
 
-impl Write for OfferWriter {
+impl Write for MetadataBuffer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.written.saturating_add(bytes.len() as u64) > MAX_WIRE {
-            return Err(invalid("transfer exceeds its byte budget"));
+        if bytes.len() as u64 > MAX_METADATA.saturating_sub(self.0.len() as u64) {
+            return Err(invalid("transfer metadata exceeds its byte budget"));
         }
-        let count = self.file.write(bytes)?;
-        self.written += count as u64;
-        self.digest.update(&bytes[..count]);
-        Ok(count)
+        self.0.try_reserve(bytes.len()).map_err(io::Error::other)?;
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        Ok(())
     }
 }
 
-fn write_offer<T: Serialize>(directory: &Path, token: &Token, payload: &T) -> io::Result<[u8; 32]> {
-    let mut writer = OfferWriter {
-        file: io::BufWriter::new(new_file(directory, REQUEST)?),
-        written: 0,
-        digest: Sha256::new(),
-    };
+fn write_frame<T: Serialize>(
+    writer: &mut impl Write,
+    token: &Token,
+    payload: &T,
+    body: &str,
+) -> io::Result<[u8; 32]> {
+    let body = body.as_bytes();
+    if body.len() as u64 > MAX_BODY {
+        return Err(invalid(
+            "transfer document exceeds its recovery byte budget",
+        ));
+    }
+    let mut metadata = MetadataBuffer::default();
     serde_json::to_writer(
-        &mut writer,
+        &mut metadata,
         &Envelope {
-            protocol: PROTOCOL,
             token: token.clone(),
             payload,
         },
     )?;
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    let (magic, lengths) = header.split_at_mut(FRAME_MAGIC.len());
+    let (metadata_len, body_len) = lengths.split_at_mut(size_of::<u64>());
+    magic.copy_from_slice(FRAME_MAGIC);
+    metadata_len.copy_from_slice(&(metadata.0.len() as u64).to_le_bytes());
+    body_len.copy_from_slice(&(body.len() as u64).to_le_bytes());
+
+    let mut digest = Sha256::new();
+    for chunk in [header.as_slice(), metadata.0.as_slice(), body] {
+        writer.write_all(chunk)?;
+        digest.update(chunk);
+    }
+    Ok(digest.finalize().into())
+}
+
+fn read_exact_bytes(reader: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(io::Error::other)?;
+    bytes.resize(len, 0);
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn read_frame<T: DeserializeOwned>(
+    reader: &mut impl Read,
+    file_len: u64,
+    token: &Token,
+) -> io::Result<(T, String, [u8; 32])> {
+    let mut header = [0u8; FRAME_HEADER_BYTES];
+    reader.read_exact(&mut header)?;
+    let (magic, lengths) = header.split_at(FRAME_MAGIC.len());
+    if magic != FRAME_MAGIC {
+        return Err(invalid("transfer protocol does not match"));
+    }
+    let (metadata_len, body_len) = lengths.split_at(size_of::<u64>());
+    let metadata_len = u64::from_le_bytes(metadata_len.try_into().unwrap());
+    let body_len = u64::from_le_bytes(body_len.try_into().unwrap());
+    let frame_len = (FRAME_HEADER_BYTES as u64)
+        .checked_add(metadata_len)
+        .and_then(|len| len.checked_add(body_len));
+    if metadata_len > MAX_METADATA || body_len > MAX_BODY || frame_len != Some(file_len) {
+        return Err(invalid("transfer frame length is invalid"));
+    }
+    let metadata_len =
+        usize::try_from(metadata_len).map_err(|_| invalid("transfer metadata is too large"))?;
+    let body_len =
+        usize::try_from(body_len).map_err(|_| invalid("transfer document is too large"))?;
+
+    let mut digest = Sha256::new();
+    digest.update(header);
+    let metadata = read_exact_bytes(reader, metadata_len)?;
+    digest.update(&metadata);
+    let Envelope {
+        token: offered,
+        payload,
+    } = serde_json::from_slice(&metadata)?;
+    if &offered != token {
+        return Err(invalid("transfer token does not match"));
+    }
+    drop(metadata);
+    let body = String::from_utf8(read_exact_bytes(reader, body_len)?)
+        .map_err(|_| invalid("transfer document is not UTF-8"))?;
+    if reader.read(&mut [0u8; 1])? != 0 {
+        return Err(invalid("transfer frame has trailing bytes"));
+    }
+    digest.update(body.as_bytes());
+    Ok((payload, body, digest.finalize().into()))
+}
+
+fn write_offer<T: Serialize>(
+    directory: &Path,
+    token: &Token,
+    payload: &T,
+    body: &str,
+) -> io::Result<[u8; 32]> {
+    let mut writer = io::BufWriter::new(new_file(directory, REQUEST)?);
+    let fingerprint = write_frame(&mut writer, token, payload, body)?;
     writer.flush()?;
-    writer.file.get_ref().sync_all()?;
-    Ok(writer.digest.finalize().into())
+    writer.get_ref().sync_all()?;
+    Ok(fingerprint)
 }
 
 struct Exchange {
@@ -347,14 +428,14 @@ impl Exchange {
 pub(crate) struct Offer(Exchange, AtomicBool);
 
 impl Offer {
-    pub(crate) fn create<T: Serialize>(payload: &T) -> io::Result<Self> {
-        Self::create_in(&profile_root()?, payload)
+    pub(crate) fn create<T: Serialize>(payload: &T, body: &str) -> io::Result<Self> {
+        Self::create_in(&profile_root()?, payload, body)
     }
 
-    fn create_in<T: Serialize>(root: &Path, payload: &T) -> io::Result<Self> {
+    fn create_in<T: Serialize>(root: &Path, payload: &T, body: &str) -> io::Result<Self> {
         let token = Token::random()?;
         let directory = child_directory(root, token.as_str(), true, true)?;
-        let fingerprint = match write_offer(&directory, &token, payload) {
+        let fingerprint = match write_offer(&directory, &token, payload, body) {
             Ok(hash) => hash,
             Err(error) => {
                 let _ = fs::remove_file(directory.join(REQUEST));
@@ -460,48 +541,42 @@ pub(crate) struct Claim<T> {
 }
 
 impl<T: DeserializeOwned> Claim<T> {
-    pub(crate) fn open(token: Token) -> io::Result<Self> {
+    pub(crate) fn open(token: Token) -> io::Result<(Self, String)> {
         Self::open_in(&profile_root()?, token)
     }
 
-    fn open_in(root: &Path, token: Token) -> io::Result<Self> {
+    fn open_in(root: &Path, token: Token) -> io::Result<(Self, String)> {
         if Token::parse(token.as_str()).is_none() {
             return Err(invalid("transfer token is malformed"));
         }
         let directory = child_directory(root, token.as_str(), false, false)?;
-        let age = open_file(&directory, REQUEST)?
-            .metadata()?
-            .modified()?
-            .elapsed();
-        if age.map_or(true, |elapsed| elapsed > NEW_OFFER_LIFETIME) {
-            return Err(invalid("transfer offer has expired"));
-        }
-        new_file(&directory, CLAIMED)?;
+        let claim_file = new_file(&directory, CLAIMED)?;
         let claim = Self::read_claim(&directory, token);
+        drop(claim_file);
         if claim.is_err() {
             let _ = remove_entry(&directory, CLAIMED);
         }
         claim
     }
 
-    fn read_claim(directory: &Path, token: Token) -> io::Result<Self> {
-        let bytes = bounded_read(directory, REQUEST, MAX_WIRE)?;
-        let envelope: Envelope<T> = serde_json::from_slice(&bytes)?;
-        if envelope.protocol != PROTOCOL || envelope.token != token {
-            return Err(invalid("transfer token or protocol does not match"));
+    fn read_claim(directory: &Path, token: Token) -> io::Result<(Self, String)> {
+        let mut file = open_file(directory, REQUEST)?;
+        let metadata = file.metadata()?;
+        let age = metadata.modified()?.elapsed();
+        if age.map_or(true, |elapsed| elapsed > NEW_OFFER_LIFETIME) {
+            return Err(invalid("transfer offer has expired"));
         }
+        let (payload, body, fingerprint) = read_frame(&mut file, metadata.len(), &token)?;
+        drop(file);
         let exchange = Exchange {
-            fingerprint: Sha256::digest(&bytes).into(),
+            fingerprint,
             directory: directory.to_path_buf(),
             token,
         };
         if exchange.decision()? != Decision::Pending {
             return Err(invalid("transfer offer has already ended"));
         }
-        Ok(Self {
-            exchange,
-            payload: envelope.payload,
-        })
+        Ok((Self { exchange, payload }, body))
     }
 
     pub(crate) fn payload(&self) -> &T {
@@ -555,12 +630,14 @@ impl<T: DeserializeOwned> Claim<T> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::roundtrip;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Tab {
-        text: String,
         caret: (usize, usize),
         scroll: (f32, f32),
     }
@@ -568,6 +645,20 @@ mod tests {
     fn directory() -> PathBuf {
         let parent = env::temp_dir().canonicalize().unwrap();
         child_directory(&parent, Token::random().unwrap().as_str(), true, true).unwrap()
+    }
+
+    pub(crate) fn roundtrip<T: Serialize + DeserializeOwned + Clone>(
+        payload: &T,
+        body: &str,
+    ) -> (T, String) {
+        let root = directory();
+        let offer = Offer::create_in(&root, payload, body).unwrap();
+        let (claim, text) = Claim::<T>::open_in(&root, offer.token().clone()).unwrap();
+        let decoded = claim.payload().clone();
+        offer.abort().unwrap();
+        claim.finish().unwrap();
+        fs::remove_dir(root).unwrap();
+        (decoded, text)
     }
 
     #[test]
@@ -585,15 +676,17 @@ mod tests {
     fn acknowledgement_requires_the_unique_mounted_offer() {
         let root = directory();
         let draft = Tab {
-            text: "尚未保存\n".into(),
             caret: (3, 4),
             scroll: (0.0, 320.0),
         };
-        let origin = Offer::create_in(&root, &draft).unwrap();
+        let body = "尚未保存\r\n下一行\n\u{1f642}";
+        let origin = Offer::create_in(&root, &draft, body).unwrap();
         assert!(!origin.acknowledged().unwrap());
         assert!(origin.commit().is_err());
-        let receiver = Claim::<Tab>::open_in(&root, origin.token().clone()).unwrap();
+        let (receiver, received_body) =
+            Claim::<Tab>::open_in(&root, origin.token().clone()).unwrap();
         assert_eq!(receiver.payload(), &draft);
+        assert_eq!(received_body, body);
         assert!(Claim::<Tab>::open_in(&root, origin.token().clone()).is_err());
         assert_eq!(receiver.decision().unwrap(), Decision::Pending);
         receiver.acknowledge().unwrap();
@@ -620,11 +713,9 @@ mod tests {
     #[test]
     fn the_previous_wire_version_cannot_claim_or_acknowledge_an_offer() {
         let root = directory();
-        let offer = Offer::create_in(&root, &17u64).unwrap();
+        let offer = Offer::create_in(&root, &17u64, "").unwrap();
         let directory = root.join(offer.token().as_str());
-        let mut old: Envelope<u64> =
-            serde_json::from_slice(&fs::read(directory.join(REQUEST)).unwrap()).unwrap();
-        old.protocol = 2;
+        let old = serde_json::json!({"protocol": 4, "token": offer.token(), "payload": 17});
         fs::write(directory.join(REQUEST), serde_json::to_vec(&old).unwrap()).unwrap();
         assert!(Claim::<u64>::open_in(&root, offer.token().clone()).is_err());
         assert!(!directory.join(CLAIMED).exists());
@@ -634,15 +725,111 @@ mod tests {
     }
 
     #[test]
+    fn invalid_frames_release_the_claim_without_an_acknowledgement() {
+        let root = directory();
+        let offer = Offer::create_in(&root, &17u64, "body").unwrap();
+        let directory = root.join(offer.token().as_str());
+        let request = directory.join(REQUEST);
+        let framed = fs::read(&request).unwrap();
+        let mut bad_magic = framed.clone();
+        bad_magic[FRAME_MAGIC.len() - 1] ^= 1;
+        let mut bad_body_len = framed.clone();
+        bad_body_len[FRAME_MAGIC.len() + size_of::<u64>()..FRAME_HEADER_BYTES]
+            .copy_from_slice(&u64::MAX.to_le_bytes());
+        let mut bad_metadata_len = framed.clone();
+        bad_metadata_len[FRAME_MAGIC.len()..FRAME_MAGIC.len() + size_of::<u64>()]
+            .copy_from_slice(&(MAX_METADATA + 1).to_le_bytes());
+        let mut bad_json = framed.clone();
+        bad_json[FRAME_HEADER_BYTES] = b'!';
+        let mut bad_utf8 = framed.clone();
+        *bad_utf8.last_mut().unwrap() = 0xff;
+        let mut trailing = framed.clone();
+        trailing.push(0);
+        let mut wrong_token = Vec::new();
+        let mut wrong = offer.token().as_str().to_owned();
+        let different_digit = if wrong.starts_with('0') { "1" } else { "0" };
+        wrong.replace_range(..1, different_digit);
+        let wrong = Token::parse(&wrong).unwrap();
+        write_frame(&mut wrong_token, &wrong, &17u64, "body").unwrap();
+        for (case, bytes) in [
+            ("version", bad_magic.as_slice()),
+            ("truncated header", &framed[..FRAME_HEADER_BYTES - 1]),
+            ("truncated metadata", &framed[..FRAME_HEADER_BYTES + 1]),
+            ("metadata budget", bad_metadata_len.as_slice()),
+            ("overflowing body length", bad_body_len.as_slice()),
+            ("invalid metadata", bad_json.as_slice()),
+            ("truncated body", &framed[..framed.len() - 1]),
+            ("invalid UTF-8", bad_utf8.as_slice()),
+            ("trailing byte", trailing.as_slice()),
+            ("different nonce", wrong_token.as_slice()),
+        ] {
+            fs::write(&request, bytes).unwrap();
+            assert!(
+                Claim::<u64>::open_in(&root, offer.token().clone()).is_err(),
+                "{case}"
+            );
+            assert!(!directory.join(CLAIMED).exists(), "{case}");
+            assert!(!directory.join(ACK).exists(), "{case}");
+        }
+        offer.abort().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn expired_offer_releases_the_claim_without_an_acknowledgement() {
+        let root = directory();
+        let offer = Offer::create_in(&root, &17u64, "").unwrap();
+        let directory = root.join(offer.token().as_str());
+        let stale = std::time::SystemTime::now()
+            .checked_sub(NEW_OFFER_LIFETIME * 2)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(directory.join(REQUEST))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(stale))
+            .unwrap();
+        let error = Claim::<u64>::open_in(&root, offer.token().clone())
+            .err()
+            .expect("an expired offer must not be claimed");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "transfer offer has expired");
+        assert!(!directory.join(CLAIMED).exists());
+        assert!(!directory.join(ACK).exists());
+        offer.abort().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn same_length_body_change_cannot_acknowledge_the_original_offer() {
+        let root = directory();
+        let offer = Offer::create_in(&root, &17u64, "body").unwrap();
+        let directory = root.join(offer.token().as_str());
+        let request = directory.join(REQUEST);
+        let mut framed = fs::read(&request).unwrap();
+        *framed.last_mut().unwrap() = b'!';
+        fs::write(&request, framed).unwrap();
+        let (receiver, body) = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
+        assert_eq!(body, "bod!");
+        receiver.acknowledge().unwrap();
+        assert!(offer.acknowledged().is_err());
+        assert!(offer.commit().is_err());
+        drop(receiver);
+        offer.reclaim_after_receiver_exit().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn relinquished_or_dead_receiver_cannot_keep_sensitive_temporary_content() {
         let root = directory();
-        let unclaimed = Offer::create_in(&root, &17u64).unwrap();
+        let unclaimed = Offer::create_in(&root, &17u64, "").unwrap();
         let token = unclaimed.token().clone();
         unclaimed.abort().unwrap();
         assert!(Claim::<u64>::open_in(&root, token.clone()).is_err());
         assert!(!root.join(token.as_str()).exists());
-        let claimed = Offer::create_in(&root, &19u64).unwrap();
-        let receiver = Claim::<u64>::open_in(&root, claimed.token().clone()).unwrap();
+        let claimed = Offer::create_in(&root, &19u64, "").unwrap();
+        let (receiver, body) = Claim::<u64>::open_in(&root, claimed.token().clone()).unwrap();
+        assert_eq!(body, "");
         drop(receiver);
         claimed.reclaim_after_receiver_exit().unwrap();
         assert!(fs::read_dir(&root).unwrap().next().is_none());
@@ -652,8 +839,8 @@ mod tests {
     #[test]
     fn fixed_commit_cannot_be_overwritten_by_concurrent_abort() {
         let root = directory();
-        let offer = Offer::create_in(&root, &21u64).unwrap();
-        let receiver = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
+        let offer = Offer::create_in(&root, &21u64, "").unwrap();
+        let (receiver, _) = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
         receiver.acknowledge().unwrap();
         std::thread::scope(|scope| {
             let commit = scope.spawn(|| offer.commit());
@@ -677,8 +864,8 @@ mod tests {
     #[test]
     fn abort_and_final_receipt_cannot_both_finish_the_durable_receiver() {
         let root = directory();
-        let offer = Offer::create_in(&root, &23u64).unwrap();
-        let receiver = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
+        let offer = Offer::create_in(&root, &23u64, "").unwrap();
+        let (receiver, _) = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
         receiver.acknowledge().unwrap();
         offer.commit().unwrap();
         receiver.accept().unwrap();
@@ -710,8 +897,8 @@ mod tests {
     #[test]
     fn receiver_can_observe_abort_after_initial_commit() {
         let root = directory();
-        let offer = Offer::create_in(&root, &31u64).unwrap();
-        let receiver = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
+        let offer = Offer::create_in(&root, &31u64, "").unwrap();
+        let (receiver, _) = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
         receiver.acknowledge().unwrap();
         offer.commit().unwrap();
         receiver.accept().unwrap();
@@ -726,8 +913,8 @@ mod tests {
     #[test]
     fn abort_keeps_a_claim_from_reporting_completed() {
         let root = directory();
-        let offer = Offer::create_in(&root, &17u64).unwrap();
-        let claim = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
+        let offer = Offer::create_in(&root, &17u64, "").unwrap();
+        let (claim, _) = Claim::<u64>::open_in(&root, offer.token().clone()).unwrap();
         offer.abort().unwrap();
         assert!(claim.acknowledge().is_err());
         assert!(offer.commit().is_err());
