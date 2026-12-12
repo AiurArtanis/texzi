@@ -29,6 +29,9 @@ AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
 
+OLD_ZIP="b3b0c03815bb231f46fe7fef96113d83af986fd40f883d5a6b6e169e488dc3e8"
+OLD_EXE="b1f5546160f1dd9c3e11a900580412b27981985d018f07cb17da06649cf6d9bc"
+ORDERS={"public-first":["v060-rich","r027-rich"],"r27-first":["r027-rich","v060-rich"]}
 class Halt(Exception):
     pass
 
@@ -263,6 +266,21 @@ def prepare(root, record):
     require(merge["tree"]["sha"] == TREE and merge["parents"][-1]["sha"] == HEAD, "candidate tree mismatch")
     record["stage"] = "official-archive"
     prepare_texzi(root, record, token)
+    record["stage"]="public-identity"
+    import zipfile
+    zpath=root/"texzi-04b0b2b-win-x64.zip"
+    require(not zpath.exists(),"nonempty archive")
+    fetch("https://github.com/AiurArtanis/texzi/releases/download/v0.6.0/"+zpath.name,zpath,expected=OLD_ZIP)
+    target=root/"v060-public"
+    target.mkdir()
+    with zipfile.ZipFile(zpath) as z:
+        require(len(z.namelist())==616 and len(set(n.casefold() for n in z.namelist()))==616 and all(safe_member(n) for n in z.namelist()) and not z.testzip(),"public zip")
+        meta=dict(line.split("=",1) for line in z.read("build-identity.txt").decode().splitlines() if "=" in line)
+        require(meta["commit"]=="04b0b2bb049516379dc36b86323de5b600a5e7ad" and meta["run"]=="48728207597" and meta["version"]=="0.6.0" and meta["attempt"]=="1","public source")
+        z.extractall(target)
+    public=target/"texzi-app.exe"
+    require(file_id(public)["sha256"]==OLD_EXE,"public GUI")
+    record["public"]={"commit":meta["commit"],"run":meta["run"],"zip":file_id(zpath),"exe":file_id(public)}
     record["stage"] = "tool-archive"
     unpack_agent(root, record)
     record["stage"] = "prepared"
@@ -337,7 +355,12 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
-    rich87=rec["case"] in ("single-small","single-rich")
+    rich87=rec["case"] in ("v060-rich","r027-rich")
+    require(rich87,"only paired Rich studies")
+    order=rec["order"]=os.environ["QA_87_ORDER"]
+    arms=ORDERS[order]
+    old=rec["case"]=="v060-rich"
+    rec["version"]="v0.6.0" if old else "R27"
     rich_tabs=rec["case"] in ("rich-modern","rich-shelf","rich-drawer")
     icons=rec["case"]=="icons-light"
     spotlight=rec["case"]=="spotlight-dark"
@@ -363,10 +386,16 @@ def observe(root, rec):
     private = (root/"private-observer").resolve(strict=True)
     require(private.parent == root.resolve(strict=True) and not (private.stat().st_file_attributes & 0x400),
             "private scratch changed")
-    app = root / "texzi" / ("texzi-qa-" + uuid4().hex + ".exe")
-    shutil.copyfile(root / "texzi/texzi-app.exe", app)
+    if rec["case"]==arms[1]:
+        other=json.loads((root/"evidence"/(arms[0]+".json")).read_bytes())
+        require(other['run']==rec['run'] and other['attempt']==rec['attempt'] and other['workflowCommit']==rec['workflowCommit'] and other['order']==order and other['identity']['session']==session and other['processExited'] and other['naturalExit'] and other['emptyAfterExit'] and other['disk']['exit']==other['disk']['stable'],"first generation did not retire cleanly")
+    binroot=root/("v060-public" if old else "texzi")
+    app=binroot/("texzi-qa-"+uuid4().hex+".exe")
+    shutil.copyfile(binroot/"texzi-app.exe",app)
+    rec["executable"]=file_id(app)
+    expected=OLD_EXE if old else TEXZI
     candidates = list((root / "agent").rglob("agent-desktop.exe"))
-    require(len(candidates) == 1 and file_id(candidates[0])["sha256"] == AGENT_EXE and file_id(app)["sha256"] == TEXZI, "executable identity")
+    require(len(candidates) == 1 and file_id(candidates[0])["sha256"] == AGENT_EXE and file_id(app)["sha256"] == expected, "executable identity")
     # No workflow tokens or runtime service credentials are passed to either child.
     keep = {"SYSTEMROOT","WINDIR","PATH","PATHEXT","COMSPEC","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROGRAMDATA","SYSTEMDRIVE","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","USERNAME","USERDOMAIN"}
     env = {k:v for k,v in os.environ.items() if k.upper() in keep}
@@ -1027,10 +1056,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","single-small","single-rich","omni-shelf","omni-single","scan-2000-split","icons-light","rich-modern","rich-shelf","rich-drawer","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","shortcut-custom","shortcut-default","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","v060-rich","r027-rich"),"unknown case")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"single-small":"single-small","single-rich":"single-rich","omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-modern":"rich-modern","rich-shelf":"rich-shelf","rich-drawer":"rich-drawer","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","shortcut-custom":"shortcut-custom","shortcut-default":"shortcut-default","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":mode,"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),

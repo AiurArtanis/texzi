@@ -18,9 +18,10 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         return sha((HERE/name).read_bytes().replace(b"\r\n",b"\n"))
     require(code("qa-v061-recovery-seed.py")=="bc4f35a56bc66fd4b2b8f010f9c0a700045ad3fab1bda4a07924504ed5bcc653" and
             code("qa_v061_source_fixture.py")=="31e6d2d5237b0fab783ae3425cd1ca4ede195b9eeed7d069f3818c532e83cc51","fixture changed")
+    require(code("qa_v061_87_model.py")=="d222f16f2ba8245fa29e94e0ef12acfda7a153c077254126a4b735de18ce41cf","changed model")
     rec["stage"]="seed"
-    arm=rec["case"]
-    base=private/("edit-"+arm)
+    arm="single-rich"
+    base=private/("edit-"+rec["case"])
     seed.seed(base,arm)
     plan=json.loads((base/"seed.json").read_bytes())
     env.update(plan["env"])
@@ -35,6 +36,9 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
     require(plan["expectedMainTabFiles"]==[m.A,*m.ARMS[arm]] and not plan["restoreAllArgs"],"seed order")
     settings=record.parent.parent/"settings.json"
     require(json.loads(settings.read_bytes())["user"]["files.autoSave"]=="off","autosave")
+    normalized=json.loads(record.read_bytes())
+    for t,n in zip(normalized["tabs"],plan["expectedMainTabFiles"],strict=True): t["path"]=n
+    rec["normalizedSeedSHA"]=sha(seed.json_bytes(normalized))
     rec.update(recoverySHA=sha(record.read_bytes()),selection=recovery["tabs"][0]["view"]["selection"],
                modelSHA=code("qa_v061_87_model.py"),settingsSHA=sha(settings.read_bytes()),files=names)
     kernel=C.WinDLL("kernel32",use_last_error=True)
@@ -74,6 +78,9 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         rec.setdefault("disk",{})[tag]={"ids":keys,"digests":m.files(arm,samples,saved)}
         return keys[m.A]
     disk("original")
+    if rec["case"]=={"public-first":"r027-rich","r27-first":"v060-rich"}[rec["order"]]:
+        other=json.loads((private.parent/"evidence"/(("v060-rich" if rec["case"]=="r027-rich" else "r027-rich")+".json")).read_bytes())
+        require(all(rec[k]==other[k] for k in ("settingsSHA","normalizedSeedSHA","files","selection")) and rec['disk']['original']['digests']==other['disk']['original']['digests'],"mismatched datasets")
     require(not inventory() and desk.check()==session,"unexpected initial app")
     rec["stage"]="launch"
     rec["clock"]=[clock.clock_sample()]
@@ -85,6 +92,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
     saved_id=None
     try:
         rec["launch"]=[start,point()]
+        rec["returnCode"]=None
         born=desk.generation(proc)
         rec["clock"].append(clock.clock_sample())
         rec["process"]={"pid":proc.pid,"creationFiletime":born}
@@ -143,7 +151,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                 require(not any(n["role"] in ("dialog","alert") for n in ns),"modal present")
                 info={"phase":phase,"qpc":[lo,hi],"snapshot":data["snapshot_id"],"dirty":row["title"]!=title,
                       "focusedFields":sum(n["role"]=="textfield" and "focused" in n.get("states",[]) for n in ns),
-                      "status":[n["name"] for n in ns if re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，(已选中 \d+ 个字符，)?快捷键 Ctrl\+G",n.get("name") or "")],
+                      "status":[n["name"] for n in ns if re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，(已选中 \d+ 个字符，)?快捷键 Ctrl\+G|转到行/列（当前：行 \d+，列 \d+(，已选中 \d+ 个字符)?）",n.get("name") or "")],
                       "hasBody":any(' '.join((n.get('name') or '').split())=='Start87 RECOVERY87ACTIVE' for n in ns),
                       "boldStates":[n.get('states',[]) for n in ns if n.get("name")=="粗体"],
                       "mode":[n.get('states',[]) for n in ns if n.get("name")=="富文本模式"],
@@ -157,7 +165,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                     info['hasBody']=False
                 rec["reads"].append(info)
                 try:
-                    got=m.reading(data,app.name,wid,phase)
+                    got=m.reading(data,app.name,wid,phase,rec["version"])
                 except ValueError as e:
                     info["guard"]=str(e)
                     time.sleep(.15)
@@ -181,7 +189,12 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                 raise
             finally:item["qpc"]=[lo,point()]
             check()
-        bold=frame("before")
+        try:
+            bold=frame("before")
+        except Exception:
+            if rec.get("reads") and not rec["actions"] and check()["title"]==title and disk("stable")==ident[m.A]:
+                clean=True
+            raise
         disk("qualified")
         send("bold",bold)
         menu=frame("edited")
@@ -204,10 +217,16 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                 break
             time.sleep(.05)
         require(saved_id and disk("afterSave",True)==saved_id,"unstable save")
-        frame("saved")
-        require(disk("stable",True)==saved_id,"different stable bytes")
+        try:
+            frame("saved")
+            rec["postSaveFocus"]=True
+        except Exception:
+            recent=[x for x in rec["reads"] if x["phase"]=="saved"]
+            if len(recent)!=5 or any(x.get("guard")!="editor focus" or x["dirty"] or x["focusedFields"] or not x["hasBody"] for x in recent):raise
+            rec["postSaveFocus"]=False
+        require(check()["title"]==title and disk("stable",True)==saved_id,"different stable bytes")
         clean=True
-        rec["stage"]="saved-confirmed"
+        rec["stage"]="saved-confirmed" if rec["postSaveFocus"] else "saved-no-editor-focus"
     finally:
         if clean and proc.poll() is None:
             try:
@@ -218,7 +237,8 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         if proc.poll() is None:
             proc.terminate();proc.wait(8)
         rec["processExited"]=proc.poll() is not None
-        rec["naturalExit"]=proc.returncode==0
+        rec["returnCode"]=proc.returncode
+        rec["naturalExit"]=proc.returncode==0 and clean and "closeError" not in rec
         rec["emptyAfterExit"]=inventory()==[]
         final_id=disk("exit",saved_id is not None)
         if saved_id:require(saved_id==final_id,"final save identity drift")

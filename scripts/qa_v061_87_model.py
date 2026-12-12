@@ -121,7 +121,7 @@ def menu_item(tree, sid, stage):
     return checked_ref(tree, named(tree, 'menuitem', '保存'), sid, 'Click')
 
 
-def reading(data, app, wid, phase):
+def reading(data, app, wid, phase, version):
     """Expected order: before, edited, file, save, saved. No action is sent here."""
     need(phase in ('before', 'edited', 'file', 'save', 'saved'), 'wrong phase')
     tree, sid = data['tree'], data['snapshot_id']
@@ -137,13 +137,22 @@ def reading(data, app, wid, phase):
     need(one(selected_tabs, 'active tab count') is named(tree, 'button', tab), 'inactive tab')
     if phase in ('file', 'save'):
         return {'phase': phase, 'ref': menu_item(tree, sid, phase)}
-    named(tree, 'button', '命令面板（Spotlight）')
+    need(version in ('v0.6.0','R27'),'product version')
+    old = version=='v0.6.0'
+    named(tree, 'button', '搜索文件、命令或设置' if old else '命令面板（Spotlight）')
     ref, selected = toolbar(tree, sid)
-    need(selected == (phase != 'before'), 'unexpected bold state')
+    # 04b0b2b paints state_glyph, with no selected binding on its button.
+    # Keep the pre-edit guard. The legacy edited state still needs the dirty
+    # title/tab, exact 3:19/16, owner and focused field. Only GOLD proves bytes.
+    need(selected == (not old and phase != 'before'), 'unexpected bold state')
+    if old:
+        selected = None
     col = 17 if phase == 'before' else 19
     status = f'转到行与列，当前第 3 行第 {col} 列，已选中 16 个字符，快捷键 Ctrl+G'
+    if old:
+        status=f'转到行/列（当前：行 3，列 {col}，已选中 16 个字符）'
     positions = [n.get('name') for n in walk(tree) if n['role'] == 'button' and visible(n)
-                 and (n.get('name') or '').endswith('快捷键 Ctrl+G')]
+                 and (n.get('name') or '').startswith(('转到行/列（当前：','转到行与列，当前第 '))]
     need(positions == [status], 'wrong selection or cursor')
     body, field = editor(tree)
     return {'phase': phase, 'ref': ref if phase == 'before' else
