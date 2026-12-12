@@ -1,4 +1,4 @@
-"""R23, current synthetic Rich document only. All controls are semantic references."""
+"""R23 dark Explorer selection only, using the same owned dark profile. All controls are semantic references."""
 import hashlib
 import json
 import re
@@ -45,40 +45,24 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,au
         hits=exact(ns,name,role)
         require(len(hits)==1 and not hits[0].get("identity_unproven") and "Click" in hits[0].get("available_actions",[]),"unqualified "+name)
         invoke(ns,name,(role,))
-    def body_focus(ns):
-        scopes=[n for n in ns if autoid(n)=="rich-editor-document-scroll" and visible(n)]
-        fields=[n for n in ns if n.get("role")=="textfield" and visible(n) and "focused" in n.get("states",[])]
-        if len(scopes)!=1 or len(fields)!=1 or any(n.get("role")=="textfield" and n.get("name")==trigger for n in ns):return False
-        vp=scopes[0]["bounds"]; b=fields[0]["bounds"]
-        return all(vp[k]<=b[k] and b[k]+b[d]<=vp[k]+vp[d] for k,d in (("x","width"),("y","height")))
-    def editor(ns):
-        return book(ns) and body_focus(ns)
-    def invoke_top(ns):
-        btns=[n for n in ns if n.get("role")=="button" and n.get("name")==trigger]
-        require(len(btns)==1 and visible(btns[0]),"no unique visible button")
-        ref=btns[0].get("ref_id")
-        require(ref and sum(n.get("ref_id")==ref for n in ns)==1 and
-                not any(a["ref"]==ref for a in rec.get("actions",[])) and
-                not any(n.get("role") in ("alert","dialog") and visible(n) for n in ns),"ineligible or stale")
-        action(ns,trigger)
-    rec["stage"]="initial"
-    ns=poll("before",editor)
-    save(ns,"before")
-    require(editor(ns),"initial focus missing")
-    rect=exact(ns,trigger)[0]["bounds"]
-    rec["stage"]="open"
-    invoke_top(ns)
-    def opened(ns):
-        fields=exact(ns,trigger,"textfield")
-        return len(fields)==1 and "focused" in fields[0].get("states",[]) and len(exact(ns,scope))==1 and len(exact(ns,trigger))==1
-    ns=poll("open",opened)
-    save(ns,"open")
-    require(opened(ns) and exact(ns,trigger)[0]["bounds"]==rect,"open dialog or button not proven")
-    rec["stage"]="close-via-title-bar"
-    invoke_top(ns)
-    ns=poll("after",editor)
-    save(ns,"after")
-    rec.update(textfieldGone=not any(n.get("role")=="textfield" and n.get("name")==trigger for n in ns),
-               bookActive=book(ns),bodyFocused=body_focus(ns))
-    require(editor(ns),"close or focus not confirmed")
-    rec["stage"]="title-toggle-returned"
+    explorer="资源管理器"
+    folder="QA71-folder"
+    def match(ns,expanded,selected):
+        controls=exact(ns,explorer)
+        return (book(ns) and len(controls)==1 and ("selected" in controls[0].get("states",[]))==selected and
+            len(exact(ns,folder))==int(selected) and len(exact(ns,"neighbor.md"))==int(expanded) and
+            len(exact(ns,target))==int(selected))
+    for tag,expanded,selected,name in (("selected",False,True,explorer),("inactive",False,False,None)):
+        rec["stage"]=tag
+        ns=poll(tag,lambda nodes:match(nodes,expanded,selected))
+        save(ns,tag)
+        require(match(ns,expanded,selected),"missing Explorer or tree evidence at "+tag)
+        if name:
+            ns=snap("target-"+tag)
+            require(match(ns,expanded,selected) and len([n for n in ns if n.get("name")==name and n.get("role")=="button"])==1,"nonunique scoped control")
+            button=exact(ns,name)[0]
+            require(button.get("ref_id") and sum(n.get("ref_id")==button["ref_id"] for n in ns)==1 and
+                    not any(n.get("role") in ("dialog","alert") and visible(n) for n in ns),"unsafe target")
+            action(ns,name)
+            time.sleep(.35)
+    rec["stage"]="dark-explorer-deselected"
