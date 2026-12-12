@@ -30,9 +30,8 @@ pub(crate) const FLAG: &str = "--texzi-tab-transfer=";
 const MAX_WIRE: u64 = 96 * 1024 * 1024;
 const CONTROL_LIMIT: u64 = 1024;
 const NEW_OFFER_LIFETIME: Duration = Duration::from_secs(60);
-// Settings offers bind a verified workspace separately from the UI state.
-// An older receiver cannot acknowledge a draft without preserving its scope.
-const PROTOCOL: u8 = 3;
+// Settings and shared draft offers carry identities that the receiver must preserve.
+const PROTOCOL: u8 = 4;
 const REQUEST: &str = "offer.json";
 const CLAIMED: &str = "claim";
 const ACK: &str = "ack.json";
@@ -60,7 +59,7 @@ impl Token {
         &self.0
     }
 
-    fn random() -> io::Result<Self> {
+    pub(crate) fn random() -> io::Result<Self> {
         let mut bytes = [0u8; 32];
         // SAFETY: BCrypt receives a writable 32 byte buffer for the duration of
         // the call. A null handle with this flag selects the Windows system RNG.

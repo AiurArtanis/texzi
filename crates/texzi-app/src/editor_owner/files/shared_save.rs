@@ -36,7 +36,7 @@ pub(super) fn canonical_target(path: &Path) -> io::Result<PathBuf> {
     Ok(canonical)
 }
 
-fn checked_directory(path: &Path) -> io::Result<PathBuf> {
+pub(super) fn checked_directory(path: &Path) -> io::Result<PathBuf> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_dir() || !ordinary(&metadata) {
         return Err(invalid("共享保存目录不是普通目录。"));
@@ -44,7 +44,11 @@ fn checked_directory(path: &Path) -> io::Result<PathBuf> {
     path.canonicalize()
 }
 
-fn profile_directory(parent: &Path, leaf: &str, create: bool) -> io::Result<Option<PathBuf>> {
+pub(super) fn profile_directory(
+    parent: &Path,
+    leaf: &str,
+    create: bool,
+) -> io::Result<Option<PathBuf>> {
     let path = parent.join(leaf);
     if create {
         match fs::create_dir(&path) {
@@ -230,11 +234,19 @@ pub(super) fn active(profile: Option<&Path>, canonical: &Path) -> io::Result<boo
 pub(super) struct SaveLock {
     active: bool,
     _file: File,
+    slot: Slot,
 }
 
 impl SaveLock {
     pub(super) fn active(&self) -> bool {
         self.active
+    }
+
+    pub(super) fn publish(&self) -> io::Result<()> {
+        if !self.active {
+            self.slot.publish()?;
+        }
+        Ok(())
     }
 }
 
@@ -253,6 +265,7 @@ pub(super) fn lock_for_save(profile: &Path, canonical: &Path) -> io::Result<Save
     Ok(SaveLock {
         active,
         _file: file,
+        slot,
     })
 }
 

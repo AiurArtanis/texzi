@@ -2,6 +2,7 @@ use super::{Document, Shell, display_path};
 use crate::{
     editor_owner::{MAX_EDIT_BYTES, NativeView, PrepareError, PreparedFile},
     settings,
+    tab_transfer::Token,
     workspace::{NEW_WINDOW, RESUME_WINDOW, StartupMode},
 };
 use nsh_base::{
@@ -318,6 +319,8 @@ pub(super) struct EditorHandoff {
     body: Draft,
     language: String,
     pub(super) dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) shared_draft_id: Option<Token>,
 }
 
 impl EditorHandoff {
@@ -353,6 +356,7 @@ impl EditorHandoff {
             .materialize(),
             language: doc.language_mode.get().id().to_owned(),
             dirty: doc.source.is_dirty()?,
+            shared_draft_id: doc.source.shared_draft_id(),
         })
     }
 
@@ -362,6 +366,9 @@ impl EditorHandoff {
         path: Option<PathBuf>,
         pinned: Option<FileSource>,
     ) -> Result<Rc<Document>, String> {
+        if self.shared_draft_id.is_some() && path.is_some() {
+            return Err("命名文件不能附有共享草稿身份".into());
+        }
         let (original, save_identity) = match (path.as_deref(), pinned) {
             (Some(path), Some(file)) => {
                 let original = self
@@ -399,6 +406,9 @@ impl EditorHandoff {
             source
                 .bind_save_baseline(&canonical, identity)
                 .map_err(|error| error.to_string())?;
+        }
+        if let Some(id) = self.shared_draft_id.clone() {
+            source.bind_shared_draft(id)?;
         }
         self.view.restore_source(&source);
         let language = super::source_highlight::LanguageMode::choices()
@@ -473,6 +483,8 @@ struct Tab {
     view: EditorView,
     draft: Option<Draft>,
     blank: Option<FilePreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_draft_id: Option<Token>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived: Option<ArchivedDraft>,
 }
@@ -791,6 +803,7 @@ pub(super) fn retain_limited_draft(shell: &Rc<Shell>, doc: &Document, reason: &s
         view: reader.recovery_view(),
         draft: Some(draft),
         blank: None,
+        shared_draft_id: None,
         archived: Some(ArchivedDraft {
             preview_id: doc.id,
             reason: reason.into(),
@@ -1055,11 +1068,13 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
                         view: large.recovery_view(),
                         draft,
                         blank: None,
+                        shared_draft_id: None,
                         archived: None,
                     });
                 }
                 let revision = doc.source.dirty_revision();
                 let view = EditorView::capture(doc);
+                let shared_draft_id = doc.source.shared_draft_id();
                 let mut blank = None;
                 if drafts
                     && let Some(revision) = revision
@@ -1084,7 +1099,7 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
                 } else if revision.is_some() {
                     return None;
                 } else if path.is_none() {
-                    if view.wrap.is_none() && view.tabs.is_none() {
+                    if shared_draft_id.is_none() && view.wrap.is_none() && view.tabs.is_none() {
                         return None;
                     }
                     let (format, _) = doc.source.recovery_format();
@@ -1097,6 +1112,7 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
                     view,
                     draft: None,
                     blank,
+                    shared_draft_id,
                     archived: None,
                 })
             })
@@ -1282,13 +1298,21 @@ pub(super) async fn retain_closed_tab(shell: &Shell, doc: &Rc<Document>) -> io::
 }
 
 pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
+    finish_recovery(shell, true).await
+}
+
+pub(super) async fn finish_shared_handoff(shell: &Shell) -> io::Result<()> {
+    finish_recovery(shell, false).await
+}
+
+async fn finish_recovery(shell: &Shell, require_dirty_draft: bool) -> io::Result<()> {
     let session = shell
         .session
         .borrow()
         .clone()
         .filter(|_| enabled(shell))
         .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
-    finish_with_snapshot(shell, &session, true)
+    finish_with_snapshot(shell, &session, require_dirty_draft)
         .await
         .map(|_| ())
 }
@@ -1395,6 +1419,7 @@ pub(super) fn saved(shell: &Rc<Shell>, doc: &Document) {
         if let Some(tab) = record.tabs.iter_mut().find(|tab| tab.id == doc.id) {
             tab.draft = None;
             tab.path = path;
+            tab.shared_draft_id = doc.source.shared_draft_id();
         }
         Ok(Some(record))
     });
@@ -1600,6 +1625,15 @@ pub(super) fn restore_waiting_split(shell: &Rc<Shell>, doc: &Rc<Document>) {
 }
 
 fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
+    if tab.shared_draft_id.is_some()
+        && (tab.path.is_some()
+            || tab.draft.as_ref().is_some_and(|draft| {
+                draft.disk_sha256.is_some() || draft.shared_save_identity.is_some()
+            })
+            || tab.draft.is_none() && tab.blank.is_none())
+    {
+        return Err("恢复记录中的共享草稿身份与文件状态不一致".into());
+    }
     let mut path = tab.path.as_ref().map(LocalPath::to_path);
     if let Some(path) = &mut path {
         if let Ok(canonical) = path.canonicalize() {
@@ -1651,6 +1685,9 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
         if !restored_named {
             path = None;
         }
+        if let Some(id) = tab.shared_draft_id.clone() {
+            source.bind_shared_draft(id)?;
+        }
         tab.view.restore_source(&source);
         let detached = named && path.is_none();
         shell.add_with_mode(source, path, Some(tab.view.rich && !detached));
@@ -1666,6 +1703,9 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
     } else if let Some(blank) = &tab.blank {
         let (format, eol) = blank.restore();
         let source = shell.owner.run(|| NativeView::new_file(format, eol));
+        if let Some(id) = tab.shared_draft_id.clone() {
+            source.bind_shared_draft(id)?;
+        }
         tab.view.restore_source(&source);
         shell.add_with_mode(source, None, Some(false));
         if let Some(doc) = shell.primary() {
@@ -1907,6 +1947,7 @@ mod tests {
                 shared_save_identity: None,
             }),
             blank: None,
+            shared_draft_id: None,
             archived: None,
         }
     }
@@ -1923,6 +1964,120 @@ mod tests {
             tabs: vec![tab],
             split: None,
         }
+    }
+
+    #[component]
+    fn SharedUntitledRecoveryFixture() -> impl IntoElement {
+        let directory = RECOVERY_PATH.with(|slot| slot.take().unwrap());
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        NativeView::with_shared_save_profile(&directory, || {
+            let before = Shell::new();
+            let format = Format {
+                encoding: Encoding::Utf8,
+                bom: true,
+            };
+            let dirty = before.add_with_mode(
+                NativeView::recover_file(
+                    "共享草稿\r\n未提交\n".into(),
+                    format,
+                    Eol::Lf,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                None,
+                Some(false),
+            );
+            dirty.source.go_to_line_column(2, 2).unwrap();
+            let dirty_id = worker
+                .block_on(dirty.source.establish_shared_draft())
+                .unwrap();
+            let clean =
+                before.add_with_mode(NativeView::new_file(format, Eol::CrLf), None, Some(false));
+            let clean_id = worker
+                .block_on(clean.source.establish_shared_draft())
+                .unwrap();
+            let ((snapshot, _), bodies) = collect(&before, true);
+            let disk = Disk::claim(&directory, "51").unwrap().unwrap();
+            write_snapshot(&disk, 1, snapshot, bodies, true).unwrap();
+            let snapshot = disk.read().unwrap();
+            let dirty_tab = snapshot.tabs.iter().find(|tab| tab.id == dirty.id).unwrap();
+            assert_eq!(dirty_tab.shared_draft_id.as_ref(), Some(&dirty_id));
+            assert!(dirty_tab.draft.is_some());
+            let clean_tab = snapshot.tabs.iter().find(|tab| tab.id == clean.id).unwrap();
+            assert_eq!(clean_tab.shared_draft_id.as_ref(), Some(&clean_id));
+            assert!(clean_tab.draft.is_none() && clean_tab.blank.is_some());
+
+            let after = Shell::new();
+            restore(&after, snapshot.clone());
+            let restored = after.docs.get();
+            let restored_dirty = restored.iter().find(|doc| doc.id == dirty.id).unwrap();
+            assert_eq!(
+                restored_dirty.source.shared_draft_id().as_ref(),
+                Some(&dirty_id)
+            );
+            assert!(
+                restored_dirty.path.get().is_none() && restored_dirty.needs_close_confirmation()
+            );
+            assert_eq!(restored_dirty.source.recovery_format().0, format);
+            assert_eq!(
+                restored_dirty.source.current_body().unwrap().to_utf8(),
+                dirty.source.current_body().unwrap().to_utf8()
+            );
+            assert_eq!(
+                restored_dirty.gate.recovery_selection(),
+                dirty.gate.recovery_selection()
+            );
+            let restored_clean = restored.iter().find(|doc| doc.id == clean.id).unwrap();
+            assert_eq!(
+                restored_clean.source.shared_draft_id().as_ref(),
+                Some(&clean_id)
+            );
+            assert!(
+                restored_clean.path.get().is_none() && !restored_clean.needs_close_confirmation()
+            );
+            assert_eq!(
+                restored_clean.source.current_body().unwrap().default_eol(),
+                Eol::CrLf
+            );
+
+            let unavailable = Shell::new();
+            let session = Rc::new(Session::new(disk.clone()));
+            *unavailable.session.borrow_mut() = Some(session.clone());
+            let mut unregistered = dirty_tab.clone();
+            unregistered.shared_draft_id = Token::parse(&"0".repeat(64));
+            restore(&unavailable, record(unregistered.clone()));
+            assert!(
+                unavailable
+                    .docs
+                    .with(|docs| docs.iter().all(|doc| !doc.needs_close_confirmation()))
+            );
+            assert!(*session.retained.borrow() == vec![unregistered]);
+            assert_eq!(disk.read().unwrap().tabs.len(), 2);
+        });
+        STARTUP_ROOT_DONE.set(true);
+        text("")
+    }
+
+    #[test]
+    fn recovery_preserves_dirty_and_clean_shared_untitled_identities() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-shared-untitled-recovery-{nonce}"));
+        fs::create_dir(&directory).unwrap();
+        RECOVERY_PATH.with(|slot| slot.replace(Some(directory.clone())));
+        STARTUP_ROOT_DONE.set(false);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<SharedUntitledRecoveryFixture>(|| ()));
+        let _ = core.commit();
+        assert!(STARTUP_ROOT_DONE.get());
+        drop(core);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[component]

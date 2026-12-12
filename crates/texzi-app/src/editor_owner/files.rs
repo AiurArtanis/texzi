@@ -1,9 +1,11 @@
 use super::*;
+use crate::tab_transfer::Token;
 use doc::files::{
     BytePreview, Encoding, FileError, Format, LoadedBytes, is_binary_sample, is_binary_text, save,
 };
 use save::SaveFileIdentity;
 use sha2::{Digest, Sha256};
+mod shared_draft;
 mod shared_save;
 use std::{
     io,
@@ -18,6 +20,7 @@ pub(super) struct FileState {
     format: Format,
     disk: Option<DiskContents>,
     recovered: bool,
+    shared_draft: Option<Token>,
     pub(super) keep_dirty_revision: Option<doc::Revision>,
     #[cfg(test)]
     before_publish: Option<BeforePublish>,
@@ -88,10 +91,32 @@ impl Default for FileState {
             format: UTF8,
             disk: None,
             recovered: false,
+            shared_draft: None,
             keep_dirty_revision: None,
             #[cfg(test)]
             before_publish: None,
         }
+    }
+}
+
+fn draft_profile() -> io::Result<PathBuf> {
+    shared_save::profile().ok_or_else(|| io::Error::other("无法定位共享草稿配置。"))
+}
+
+impl FileState {
+    fn bind_shared_draft(&mut self, id: Token) -> io::Result<()> {
+        if self.disk.is_some()
+            || self
+                .shared_draft
+                .as_ref()
+                .is_some_and(|previous| previous != &id)
+            || Token::parse(id.as_str()).is_none()
+        {
+            return Err(io::Error::other("共享草稿身份与文档不一致。"));
+        }
+        shared_draft::validate(&draft_profile()?, &id)?;
+        self.shared_draft = Some(id);
+        Ok(())
     }
 }
 
@@ -114,6 +139,45 @@ enum SaveTarget {
 impl NativeView {
     pub(crate) fn has_disk_baseline(&self) -> bool {
         self.owner.files.borrow().disk.is_some()
+    }
+
+    pub(crate) fn shared_draft_id(&self) -> Option<Token> {
+        self.owner.files.borrow().shared_draft.clone()
+    }
+
+    pub(crate) async fn establish_shared_draft(&self) -> io::Result<Token> {
+        let profile = draft_profile()?;
+        let previous = self.shared_draft_id();
+        if self.has_disk_baseline() {
+            return Err(io::Error::other("已命名文档不能登记为共享草稿。"));
+        }
+        let known = previous.clone();
+        let id = blocking(move || {
+            if let Some(id) = known {
+                shared_draft::validate(&profile, &id)?;
+                Ok::<Token, io::Error>(id)
+            } else {
+                let id = Token::random()?;
+                shared_draft::register(&profile, &id)?;
+                Ok(id)
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let mut files = self.owner.files.borrow_mut();
+        if files.disk.is_some() || files.shared_draft != previous {
+            return Err(io::Error::other("登记期间草稿身份已改变。"));
+        }
+        files.shared_draft = Some(id.clone());
+        Ok(id)
+    }
+
+    pub(crate) fn bind_shared_draft(&self, id: Token) -> Result<(), String> {
+        self.owner
+            .files
+            .borrow_mut()
+            .bind_shared_draft(id)
+            .map_err(|error| error.to_string())
     }
 
     pub(crate) fn recovery_format(&self) -> (Format, Option<Arc<[u8]>>) {
@@ -641,7 +705,7 @@ impl NativeView {
             canonical,
             _save_lock,
         } = self
-            .write_snapshot(&snapshot, path, target, use_utf8)
+            .write_snapshot(&snapshot, path, target, use_utf8, self.shared_draft_id())
             .await?;
         let current = {
             let mut store = self.owner.store.borrow_mut();
@@ -660,6 +724,7 @@ impl NativeView {
             // Keep the dirty marker if an edit and undo arrived during this write.
             files.keep_dirty_revision =
                 (current.revision != snapshot.revision).then_some(current.revision);
+            files.shared_draft = None;
             files.disk = Some(DiskContents {
                 bytes,
                 token: Some(snapshot.token),
@@ -690,7 +755,7 @@ impl NativeView {
         }
         // A detached copy must leave the draft's live save token and original binding
         // intact until its recovery record can be updated and the tab can close.
-        self.write_snapshot(&snapshot, path, SaveTarget::Create, use_utf8)
+        self.write_snapshot(&snapshot, path, SaveTarget::Create, use_utf8, None)
             .await?;
         Ok(Some(snapshot.revision.0))
     }
@@ -701,6 +766,7 @@ impl NativeView {
         path: PathBuf,
         target: SaveTarget,
         use_utf8: bool,
+        draft: Option<Token>,
     ) -> Result<WrittenSnapshot, SaveError> {
         let replace = !matches!(target, SaveTarget::Create);
         let (format, baseline, unchanged) = {
@@ -744,11 +810,17 @@ impl NativeView {
             };
             let canonical = if replace {
                 Some(shared_save::canonical_target(&path).map_err(write_error)?)
+            } else if draft.is_some() {
+                let (parent, name) = path
+                    .parent()
+                    .zip(path.file_name())
+                    .ok_or_else(|| SaveError::Other("缺少草稿保存文件名。".into()))?;
+                Some(parent.canonicalize().map_err(write_error)?.join(name))
             } else {
                 None
             };
             let lock = match (profile.as_deref(), canonical.as_deref()) {
-                (Some(profile), Some(canonical)) => {
+                (Some(profile), Some(canonical)) if replace => {
                     let previous = baseline
                         .as_ref()
                         .and_then(|disk| disk.canonical.as_deref())
@@ -798,13 +870,36 @@ impl NativeView {
                     }
                     Some(lock)
                 }
+                (Some(profile), Some(canonical)) => {
+                    Some(shared_save::lock_for_save(profile, canonical).map_err(write_error)?)
+                }
                 _ => None,
             };
+            let claim = draft
+                .as_ref()
+                .map(|id| {
+                    let profile = profile
+                        .as_deref()
+                        .ok_or_else(|| io::Error::other("无法定位共享草稿配置。编辑内容仍在。"))?;
+                    shared_draft::SaveClaim::acquire(profile, id, &path)
+                })
+                .transpose()
+                .map_err(write_error)?;
+            if claim
+                .as_ref()
+                .is_some_and(|claim| canonical.as_deref() != Some(claim.identified_path()))
+            {
+                if let Some(claim) = claim {
+                    let _ = claim.abort();
+                }
+                return Err(SaveError::Other("共享草稿的保存目标已改变。".into()));
+            }
             #[cfg(test)]
             if let Some(hook) = before_publish {
                 hook(&test_snapshot);
             }
-            let identity = if let Some(canonical) = canonical.as_deref()
+            let written = if replace
+                && let Some(canonical) = canonical.as_deref()
                 && lock.as_ref().is_some_and(shared_save::SaveLock::active)
             {
                 let identity = if let SaveTarget::ConfirmedOverwrite {
@@ -835,7 +930,7 @@ impl NativeView {
                         })?;
                     target.write_expected(&path, &bytes, expected, &baseline.bytes)
                 };
-                Some(identity.map_err(write_error)?)
+                identity.map(Some)
             } else {
                 let original = baseline.as_ref().map(|disk| disk.bytes.as_ref());
                 match &target {
@@ -851,14 +946,42 @@ impl NativeView {
                     SaveTarget::Replace => save::write_with_identity(&path, &bytes, original),
                     SaveTarget::Create => save::write_with_identity(&path, &bytes, None),
                 }
-                .map_err(|error| {
-                    if !replace && error.kind() == io::ErrorKind::AlreadyExists {
-                        SaveError::Other("目标文件已存在。已有文件已保留，请改用新文件名。".into())
-                    } else {
-                        write_error(error)
-                    }
-                })?
             };
+            let identity = match written {
+                Ok(identity) => identity,
+                Err(error) => {
+                    if let Some(claim) = claim
+                        && !error
+                            .get_ref()
+                            .is_some_and(|error| error.is::<save::PostReplaceConflict>())
+                        && let Err(abort_error) = claim.abort()
+                    {
+                        log::warn!("无法撤销共享草稿保存预留：{abort_error}");
+                    }
+                    if !replace && error.kind() == io::ErrorKind::AlreadyExists {
+                        return Err(SaveError::Other(
+                            "目标文件已存在。已有文件已保留，请改用新文件名。".into(),
+                        ));
+                    }
+                    return Err(write_error(error));
+                }
+            };
+            if let Some(claim) = claim {
+                let first = claim.first();
+                if let Some(published) = identity {
+                    claim
+                        .finish(published)
+                        .map_err(shared_draft_publish_error)?;
+                } else if first {
+                    return Err(shared_draft_publish_error("没有取得新文件身份"));
+                }
+                if first {
+                    lock.as_ref()
+                        .ok_or_else(|| shared_draft_publish_error("没有取得共享文件锁"))?
+                        .publish()
+                        .map_err(shared_draft_publish_error)?;
+                }
+            }
             Ok(WrittenSnapshot {
                 format,
                 bytes,
@@ -875,6 +998,12 @@ impl NativeView {
 pub(crate) struct SaveCompletion {
     pub(crate) revision: u64,
     pub(crate) newer_edits: bool,
+}
+
+fn shared_draft_publish_error(error: impl std::fmt::Display) -> SaveError {
+    SaveError::Other(format!(
+        "文件已写入，未能确认共享草稿的保存记录：{error}。编辑内容仍在。"
+    ))
 }
 
 fn write_error(error: io::Error) -> SaveError {
@@ -911,6 +1040,90 @@ mod tests {
                 .starts_with(".texzi-")
         }));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_untitled_first_save_keeps_the_other_buffers_and_protects_the_saved_file() {
+        with_file("shared-untitled", |root, worker| {
+            NativeView::with_shared_save_profile(root, || {
+                let first = NativeView::fixture("原草稿\n");
+                let second = NativeView::fixture("原草稿\n");
+                let id = worker.block_on(first.establish_shared_draft()).unwrap();
+                second.bind_shared_draft(id.clone()).unwrap();
+                append(&first, " A");
+                append(&second, " B");
+
+                let occupied = root.join("keep.md");
+                fs::write(&occupied, b"unrelated").unwrap();
+                assert!(
+                    worker
+                        .block_on(second.save_file(occupied.clone(), false, false))
+                        .is_err()
+                );
+                assert_eq!(fs::read(occupied).unwrap(), b"unrelated");
+
+                let recovery_copy = root.join("recovery-copy.md");
+                let revision = second.dirty_revision().unwrap();
+                assert_eq!(
+                    worker
+                        .block_on(second.write_draft_copy(recovery_copy, revision, false))
+                        .unwrap(),
+                    Some(revision)
+                );
+                assert_eq!(second.shared_draft_id(), Some(id.clone()));
+
+                let path = root.join("published.md");
+                worker
+                    .block_on(first.save_file(path.clone(), false, false))
+                    .unwrap();
+                let canonical = path.canonicalize().unwrap();
+                assert_eq!(first.shared_draft_id(), None);
+                assert!(NativeView::shared_save_active(&canonical).unwrap());
+                assert_eq!(fs::read(&canonical).unwrap(), "原草稿\n A".as_bytes());
+
+                append(&first, " updated");
+                worker
+                    .block_on(first.save_file(canonical.clone(), true, false))
+                    .unwrap();
+                let other_spelling = root.join("PUBLISHED.MD");
+                let picked = Arc::new(
+                    save::ExistingSaveTarget::pin(&other_spelling)
+                        .unwrap()
+                        .unwrap(),
+                );
+                assert!(
+                    worker
+                        .block_on(second.save_confirmed_overwrite(
+                            other_spelling,
+                            picked,
+                            None,
+                            false
+                        ))
+                        .is_err()
+                );
+                assert_eq!(
+                    fs::read(&canonical).unwrap(),
+                    "原草稿\n A updated".as_bytes()
+                );
+                assert_eq!(second.shared_draft_id(), Some(id));
+                assert!(second.is_dirty().unwrap());
+                assert_eq!(
+                    second.current_body().unwrap().to_utf8(),
+                    "原草稿\n B".as_bytes()
+                );
+
+                let new_path = root.join("explicit-save-as.md");
+                worker
+                    .block_on(second.save_file(new_path.clone(), false, false))
+                    .unwrap();
+                assert_eq!(second.shared_draft_id(), None);
+                assert_eq!(fs::read(new_path).unwrap(), "原草稿\n B".as_bytes());
+                assert_eq!(
+                    fs::read(canonical).unwrap(),
+                    "原草稿\n A updated".as_bytes()
+                );
+            });
+        });
     }
 
     #[test]

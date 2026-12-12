@@ -142,6 +142,7 @@ struct DocumentStamp {
     path: Option<PathBuf>,
     language: source_highlight::LanguageMode,
     view: session_recovery::EditorView,
+    shared_draft_id: Option<Token>,
 }
 
 fn document(shell: &Shell, target: Target) -> Option<Rc<Document>> {
@@ -191,6 +192,18 @@ fn other_document_view(
             .with(|docs| docs.iter().find(|doc| is_peer(doc)).cloned()),
         Target::Settings => None,
     }
+}
+
+fn same_local_document(left: &Document, right: &Document) -> bool {
+    let identify = |source: &crate::editor_owner::NativeView| {
+        source.inspect(|store, view| {
+            store
+                .view(view)
+                .ok()
+                .map(|view| (std::ptr::from_ref(store), view.doc))
+        })
+    };
+    identify(&left.source).is_some_and(|identity| identify(&right.source) == Some(identity))
 }
 
 fn failure(shell: &Shell, error: impl std::fmt::Display) {
@@ -299,6 +312,26 @@ async fn wait_for(
     }
 }
 
+async fn prepare_peer(origin: &Document, peer: &Document, payload: &mut Payload) -> io::Result<()> {
+    let Payload::Document { file, state } = payload else {
+        return Err(io::Error::other("无法确认共享保存的源标签"));
+    };
+    if let Some(file) = file {
+        let path = file.path();
+        origin.source.activate_shared_save(&path).await?;
+        return state.bind_shared_save(origin, &path);
+    }
+    if origin.source.shared_draft_id() != state.shared_draft_id {
+        return Err(io::Error::other("原标签的共享草稿身份已改变，请重试"));
+    }
+    let id = origin.source.establish_shared_draft().await?;
+    if peer.source.shared_draft_id().as_ref() != Some(&id) {
+        return Err(io::Error::other("无法确认拆分视图的共享草稿身份"));
+    }
+    state.shared_draft_id = Some(id);
+    Ok(())
+}
+
 pub(super) fn send(shell: &Rc<Shell>, target: Target) {
     if !valid_shell(shell) || !tab_actions::exists(shell, target) {
         return;
@@ -308,14 +341,16 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
         .as_ref()
         .and_then(|doc| other_document_view(shell, target, doc));
     if has_other_view(shell, target)
-        && (peer.is_none()
-            || !document
-                .as_ref()
-                .is_some_and(|doc| doc.path.with(Option::is_some)))
+        && !document
+            .as_ref()
+            .zip(peer.as_ref())
+            .is_some_and(|(doc, peer)| {
+                doc.path.with(Option::is_some) || same_local_document(doc, peer)
+            })
     {
         failure(
             shell,
-            "此文档仍在拆分组中打开。请先合并为单组，再拖出标签。",
+            "无法确认拆分组中的两个视图属于同一文档，请重新打开后重试。",
         );
         return;
     }
@@ -346,6 +381,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     path: doc.path.get(),
                     language: doc.language_mode.get(),
                     view: state.view.clone(),
+                    shared_draft_id: state.shared_draft_id.clone(),
                 };
                 Ok((Payload::Document { file: disk, state }, Some(stamp), None))
             }
@@ -365,7 +401,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
             _ => Err("请先载入全文并完成当前编辑。".into()),
         }
     };
-    let (mut payload, stamp, workspace_pin) = match capture() {
+    let (mut payload, mut stamp, workspace_pin) = match capture() {
         Ok(capture) => capture,
         Err(error) => {
             failure(shell, error);
@@ -386,6 +422,14 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
         let shell = shell.clone();
         spawn(async move {
             let _workspace_pin = workspace_pin;
+            let protection = if let Some((origin, peer)) = document.as_ref().zip(peer.as_ref()) {
+                prepare_peer(origin, peer, &mut payload).await
+            } else {
+                Ok(())
+            };
+            if let (Some(stamp), Payload::Document { state, .. }) = (&mut stamp, &payload) {
+                stamp.shared_draft_id.clone_from(&state.shared_draft_id);
+            }
             let is_unchanged = || {
                 if let Some(origin) = &document {
                     document_in_shell(&shell, target, origin, stamp.as_ref(), peer.as_ref())
@@ -407,23 +451,19 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                 }
             };
             let started = async {
-                if peer.is_some() {
-                    let (
-                        Some(origin),
-                        Payload::Document {
-                            file: Some(file),
-                            state,
-                        },
-                    ) = (&document, &mut payload)
-                    else {
-                        return Err(io::Error::other("无法确认共享保存的原文件"));
-                    };
-                    let path = file.path();
-                    origin.source.activate_shared_save(&path).await?;
-                    state.bind_shared_save(origin, &path)?;
-                }
+                protection?;
                 if !is_unchanged() {
                     return Err(io::Error::other("原标签已更改，请重试"));
+                }
+                if stamp
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.shared_draft_id.is_some())
+                    && session_recovery::can_keep_drafts(&shell)
+                {
+                    session_recovery::finish_shared_handoff(&shell).await?;
+                    if !is_unchanged() {
+                        return Err(io::Error::other("原标签已更改，请重试"));
+                    }
                 }
                 blocking(move || {
                     let offer = Offer::create(&payload)?;
@@ -506,6 +546,7 @@ fn document_in_shell(
         && document(shell, target).is_some_and(|active| Rc::ptr_eq(&active, origin))
         && stamp.path == origin.path.get()
         && stamp.language == origin.language_mode.get()
+        && stamp.shared_draft_id == origin.source.shared_draft_id()
         && stamp.view == session_recovery::EditorView::capture(origin)
         && origin
             .source
@@ -793,11 +834,21 @@ mod tests {
         let doc = shell.add_with_mode(NativeView::fixture("# 保持原样\n"), None, Some(false));
         let paired = shell.mount_split(&doc, false).unwrap();
         assert_eq!(doc.id, paired.id);
+        assert!(same_local_document(&doc, &paired));
+        let mismatched = shell.make_document(
+            doc.id,
+            NativeView::fixture("# 独立文档\n"),
+            None,
+            None,
+            false,
+        );
+        shell.split.set(Some(mismatched.clone()));
+        assert!(!same_local_document(&doc, &mismatched));
         for target in [Target::Document(doc.id), Target::Secondary(doc.id)] {
             assert!(has_other_view(&shell, target));
             send(&shell, target);
             assert!(!shell.handoff_pending.get());
-            assert!(shell.notice.get().contains("先合并为单组"));
+            assert!(shell.notice.get().contains("属于同一文档"));
             assert!(
                 shell
                     .primary()
@@ -807,13 +858,14 @@ mod tests {
                 shell
                     .split
                     .get()
-                    .is_some_and(|current| Rc::ptr_eq(&current, &paired))
+                    .is_some_and(|current| Rc::ptr_eq(&current, &mismatched))
             );
             assert_eq!(
                 doc.source.snapshot().unwrap().rope.to_string(),
                 "# 保持原样\n"
             );
         }
+        shell.split.set(Some(paired.clone()));
 
         let other = shell.add_with_mode(NativeView::fixture("# 另一个标签\n"), None, Some(false));
         shell.activate_primary(other.id);
@@ -826,9 +878,6 @@ mod tests {
         let before = paired.gate.recovery_selection().unwrap();
         let target = Target::Secondary(doc.id);
         assert!(has_other_view(&shell, target));
-        send(&shell, target);
-        assert!(!shell.handoff_pending.get());
-        assert!(shell.notice.get().contains("先合并为单组"));
         assert!(
             shell
                 .docs
@@ -842,8 +891,7 @@ mod tests {
         );
         assert_eq!(paired.gate.recovery_selection().unwrap(), before);
 
-        // When a transfer is eventually allowed, finalizing the right view
-        // must remove its exact instance, leaving the original document tab.
+        // Success removes the exact transferred view without touching the active tab.
         retire_source(&shell, target);
         assert!(shell.split.get().is_none());
         assert!(
@@ -861,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn same_document_in_two_panes_refuses_detach_without_retiring_either_view() {
+    fn a_mismatched_untitled_split_refuses_to_retire_either_view() {
         let window = size(px(800.0), px(600.0));
         let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, window);
         core.set_environment(nsh_core::element::Environment {
@@ -873,6 +921,113 @@ mod tests {
         core.mount_root(&nsh_core::element::Root::new::<PairedHandoffFixture>(|| ()));
         let _ = core.commit();
         assert!(ATTACHED.get());
+    }
+
+    #[component]
+    fn SharedUntitledHandoffFixture() -> impl IntoElement {
+        let profile = WORKSPACE_SCOPE.with(|slot| slot.take().unwrap());
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        NativeView::with_shared_save_profile(&profile, || {
+            let shell = Shell::new();
+            let source = NativeView::recover_file(
+                "# 同一未命名稿\r\n第二行\n".into(),
+                settings::new_document_format("utf-8", "LF").0,
+                texzi_document::Eol::Lf,
+                None,
+                None,
+            )
+            .unwrap();
+            let origin = shell.add_with_mode(source, None, Some(false));
+            let paired = shell.mount_split(&origin, false).unwrap();
+            paired.source.go_to_line_column(2, 2).unwrap();
+            paired.retained_scroll.set(Some((false, 14.0, 96.0)));
+            let selection = paired.gate.recovery_selection().unwrap();
+            let body = origin.source.current_body().unwrap().to_utf8();
+            let mut payload = Payload::Document {
+                file: None,
+                state: EditorHandoff::capture(&paired).unwrap(),
+            };
+            worker
+                .block_on(prepare_peer(&paired, &origin, &mut payload))
+                .unwrap();
+            let id = origin.source.shared_draft_id().unwrap();
+            assert_eq!(paired.source.shared_draft_id().as_ref(), Some(&id));
+            let wire = serde_json::to_vec(&payload).unwrap();
+            let Payload::Document {
+                file: None,
+                state: moved,
+            } = serde_json::from_slice::<Payload>(&wire).unwrap()
+            else {
+                panic!("untitled handoff must have no named file");
+            };
+            let mut unregistered = moved.clone();
+            unregistered.shared_draft_id = Token::parse(&"0".repeat(64));
+            assert!(unregistered.attach(&Shell::new(), None, None).is_err());
+            let destination = Shell::new();
+            let attached = moved.attach(&destination, None, None).unwrap();
+            assert_eq!(attached.source.shared_draft_id().as_ref(), Some(&id));
+            assert!(!same_local_document(&origin, &attached));
+            assert!(attached.path.get().is_none() && attached.needs_close_confirmation());
+            assert_eq!(attached.gate.recovery_selection().unwrap(), selection);
+            assert_eq!(attached.retained_scroll.get(), Some((false, 14.0, 96.0)));
+            assert_eq!(attached.source.current_body().unwrap().to_utf8(), body);
+
+            let view = attached.source.snapshot().unwrap();
+            attached
+                .source
+                .edit(
+                    view.revision,
+                    view.view_epoch,
+                    vec![(0..0, "B ".into())],
+                    ExternalSelections {
+                        ranges: vec![(2, 2)],
+                        primary: 0,
+                    },
+                    nsh_base::editor::ExternalEditKind::Typing,
+                )
+                .unwrap();
+            assert_eq!(origin.source.current_body().unwrap().to_utf8(), body);
+            assert_eq!(paired.source.current_body().unwrap().to_utf8(), body);
+            retire_source(&shell, Target::Secondary(paired.id));
+            assert!(shell.split.get().is_none());
+            assert!(shell.primary().is_some_and(|doc| Rc::ptr_eq(&doc, &origin)));
+
+            let reoffered = EditorHandoff::capture(&attached).unwrap();
+            assert_eq!(reoffered.shared_draft_id.as_ref(), Some(&id));
+            let reattached = reoffered.attach(&Shell::new(), None, None).unwrap();
+            assert_eq!(reattached.source.shared_draft_id().as_ref(), Some(&id));
+            assert!(
+                reattached
+                    .source
+                    .current_body()
+                    .unwrap()
+                    .to_utf8()
+                    .starts_with(b"B ")
+            );
+        });
+        ATTACHED.set(true);
+        view()
+    }
+
+    #[test]
+    fn shared_untitled_handoff_preserves_the_local_peer_and_the_wire_identity() {
+        let profile = handoff_test_directory();
+        WORKSPACE_SCOPE.set(Some(profile.clone()));
+        ATTACHED.set(false);
+        let window = size(px(800.0), px(600.0));
+        let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, window);
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&nsh_core::element::Root::of::<SharedUntitledHandoffFixture>());
+        let _ = core.commit();
+        assert!(ATTACHED.get());
+        drop(core);
+        std::fs::remove_dir_all(profile).unwrap();
     }
 
     #[component]
@@ -1089,14 +1244,18 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
                 if !completed && claim.released().map_err(|error| error.to_string())? =>
             {
                 verify_settings_workspace(shell, claim.payload())?;
-                if expected
-                    .as_ref()
-                    .is_some_and(|doc| doc.needs_close_confirmation())
+                if let Some(doc) = &expected
                     && session_recovery::can_keep_drafts(shell)
                 {
-                    session_recovery::finish_retaining_drafts(shell)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                    if doc.source.shared_draft_id().is_some() {
+                        session_recovery::finish_shared_handoff(shell)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    } else if doc.needs_close_confirmation() {
+                        session_recovery::finish_retaining_drafts(shell)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
                 }
                 claim.complete().map_err(|error| error.to_string())?;
                 completed = true;
