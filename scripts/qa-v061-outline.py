@@ -1,4 +1,4 @@
-"""One read-only R15 document in a GitHub-hosted Windows desktop. No input injection."""
+"""R18 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
@@ -17,14 +17,14 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "b33dd076f66f4b8a2b5035e3c9f7ff1fb12c0865"
-TREE = "6a489a0926019800d3d4a7212a1e3bdcda57d8ce"
-COMMIT = "b15f8b2dba862a2f047e576cf0707355d5c76b19"
-RUN = 48919551217
-ARTIFACT = 16592884632
-OUTER = "7c173fb69c7cbc9600fb346586b347f9b72bbca6083d5e7e1cc8f42fa0a63dc5"
-PORTABLE = "3b8d7a0727e3a633f5205af803832b1ff6df40af41df23708c88c144df13171c"
-TEXZI = "2a9efad4110fc1582af71f3dbb528ebec4a8583ceedd17cec517d082b5b5f1fb"
+HEAD = "49eeacc20549ef5a0b9029e0af19f081bce77383"
+TREE = "350abbe1af14f2e56413e221dcf6d96983747a9f"
+COMMIT = "54ec20b5d5fc9eb53926e5c027b952697a9c08a1"
+RUN = 48925594606
+ARTIFACT = 16596053659
+OUTER = "c5cec4b3f6c0415775122c3ad92709ae50fedf4737ecf6efd43ccdded8c62943"
+PORTABLE = "a7f0055b12c5cd9c07f9c53ba656cc4410a6f69a4a21267b5e5a5ccec6b5feaf"
+TEXZI = "0d668ee200580aea8e977042d11e95b9de87a2af960043005ce60ca6f5010543"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
@@ -337,7 +337,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
-    book = rec["case"] == "bookshelf-71"
+    book = rec["case"] in ("bookshelf-71","draft-115")
     desk = Session()
     session = desk.check()
     prep = json.loads((root / "evidence/prepare.json").read_bytes())
@@ -360,6 +360,11 @@ def observe(root, rec):
         require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
                 "private child not bound")
         env[k] = str(target)
+    if rec["case"].startswith("blitz-") or rec["case"]=="draft-115":
+        for key in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
+            target=Path(env[key])/rec["case"]
+            target.mkdir()
+            env[key]=str(target)
     env["TMP"] = env["TEMP"]
     env["DO_NOT_TRACK"] = "1"
     ad = lambda *cmd: guide_cli(candidates[0], env, *cmd)
@@ -379,7 +384,7 @@ def observe(root, rec):
 
     rec["stage"] = "empty-application-inventory"
     require(inventory() == [], "owned name already present or inventory unknown")
-    project = private / "QA061";project.mkdir()
+    project = private / ("QA061-"+rec["case"] if rec["case"].startswith("blitz-") or rec["case"]=="draft-115" else "QA061");project.mkdir()
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
     doc = project / "QA120-outline.md"
@@ -394,12 +399,28 @@ def observe(root, rec):
             "placement":{"mode":"normal","bounds":{"origin":{"x":32,"y":32},"size":{"width":960,"height":640}}},
             "active":21,"tabs":[{"id":21,"path":wide(doc),"blank":None,"draft":None,
             "view":{"rich":True,"wrap":None,"tabs":None,"selection":[[[0,0]],0],"scroll":None}}],"split":None}
+    if rec["case"]=="tabs-117":
+        import runpy
+        seed_root=private/"qa117-sources"
+        seed_module=runpy.run_path(str(Path(__file__).with_name("qa_v061_tabs_seed.py")))
+        rec["sourceGoldens"]=seed_module["stage"](seed_root)
+        seed=json.loads((seed_root/"recovery-input.json").read_bytes())
+        seed["tabs"][0]["view"]["selection"]=[[[2,2]],0]
+        rec["sourceInitialOffsets"]={"A":2,"B":0}
+        doc=seed_root/rec["sourceGoldens"]["A"]["file"]
+        second_doc=seed_root/rec["sourceGoldens"]["B"]["file"]
+    if rec["case"]=="draft-115":
+        body="#C\n\n"+doc.read_text("utf8")
+        seed["active"]=1
+        seed["tabs"]=[dict(seed["tabs"][0],id=1,path=None,draft={"text":body,"encoding":"utf-8","bom":False,"eol":"LF","disk_sha256":None})]
+        rec["draftFixture"]={"sha256":digest(body.encode()),"firstLine":"#C","expectedBadge":"草稿"}
     # Same profile directory for all app resolution mechanisms as in the original fixture.
     for key in ("LOCALAPPDATA","XDG_CONFIG_HOME"):
         env[key]=env["APPDATA"]
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
-    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book else "modern","appearance.theme":"light","editor.minimap":"right"},"folders":{}}),encoding="utf-8")
-    original = [file_id(p) for p in (doc,guard)]
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book else "modern","appearance.theme":"dark" if rec["case"]=="blitz-dark" else "light","editor.minimap":"right"},"folders":{}}),encoding="utf-8")
+    files = [doc, guard] if rec["case"]!="tabs-117" else [doc, second_doc, guard]
+    original = [file_id(p) for p in files]
     rec["originalFiles"]=original
     rec["stage"]="launch"
     proc=subprocess.Popen([str(app)],cwd=app.parent,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
@@ -418,7 +439,11 @@ def observe(root, rec):
         limit=time.monotonic()+28
         while time.monotonic()<limit:
             r=row()
-            if r and r.get("visible") and doc.name in r.get("title",""): break
+            if r and r.get("visible"):
+                actual=r.get("title","")
+                if rec["case"]=="draft-115":
+                    if actual in ("未命名-1 — QA061-draft-115 — texzi","● 未命名-1 — QA061-draft-115 — texzi"): break
+                elif doc.name in actual: break
             time.sleep(.3)
         else: raise Halt("no owned window with synthetic document title")
         wid=r["id"];title=r["title"]
@@ -426,7 +451,7 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
-            return actual==title or (allow_settings_title and actual=="设置 — QA061 — texzi")
+            return actual==title or (rec["case"]=="tabs-117" and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
             r=row()
             pid=W.DWORD()
@@ -472,7 +497,7 @@ def observe(root, rec):
             nodes=list(walk(data["tree"]))
             def safe(n):
                 name=n.get("name") or ""
-                return ("QA71-folder" in name or "neighbor.md" in name or "QA120-outline.md" in name or name in ("转到行与列","目标行号或行:列","转到指定行列","行号超出文档","设置","设置标签","关闭设置标签","切换到现代布局","切换到书架布局")) or name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
+                return (name in ("#C","草稿","切换到现代布局","QA117-A.md（已保存）","QA117-B.md（已保存）") or "QA71-folder" in name or "neighbor.md" in name or "QA120-outline.md" in name or name in ("转到行与列","目标行号或行:列","转到指定行列","行号超出文档","设置","设置标签","关闭设置标签","切换到现代布局","切换到书架布局")) or name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
             rec.setdefault("snapshots",{})[label]=[{"name":n.get("name") if safe(n) else None,"id":autoid(n),"role":n.get("role"),"actions":n.get("available_actions"),"states":n.get("states"),"bounds":n.get("bounds"),"ref":n.get("ref_id")} for n in nodes if safe(n)]
             return nodes
         def invoke(nodes,name):
@@ -491,15 +516,21 @@ def observe(root, rec):
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
-        if rec["case"]=="goto-23":
+        if rec["case"].startswith("blitz-"):
+            import runpy
+            module=runpy.run_path(str(Path(__file__).with_name("qa_v061_inner_modes.py")))
+            module["run"](ad,check,snap,inventory,walk,visible,autoid,require,desk,proc,app,root,private,wid,title,instance,tick,session,rec)
+        elif rec["case"] in ("goto-23","tabs-117"):
             import runpy
             module=runpy.run_path(str(Path(__file__).with_name("qa_v061_goto.py")))
-            def capture_owned_dialog(bounds):
+            def capture_frame(label,bounds):
+                require(label in ("invalid","A-before","B-before","A-after","B-after"),"unknown frame")
+                filename=label+"-owned-window.png"
                 import struct
                 check()
                 binding = row()
                 require(binding["id"]==wid and binding["process_instance"]==instance, "capture binding changed")
-                target = private/"invalid-owned-window.png"
+                target = private/filename
                 require(not target.exists(), "capture destination not fresh")
                 record={"window":wid,"dialogBounds":bounds,"windowBounds":binding.get("bounds")}
                 try:
@@ -515,9 +546,21 @@ def observe(root, rec):
                         "owned screenshot metadata mismatch")
                 record.update(bytes=len(raw),sha256=digest(raw),width=data["width"],height=data["height"],
                               scale=data.get("scale_factor"))
-                (root/"evidence"/"invalid-owned-window.png").write_bytes(raw)
+                (root/"evidence"/filename).write_bytes(raw)
                 return record
-            module["observe_goto"](ad,check,snap,invoke,position,walk,visible,require,doc,rec,capture_owned_dialog)
+            if rec["case"]=="tabs-117":
+                suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_tabs.py")))
+                suite["run"](ad,snap,check,invoke,position,walk,visible,require,capture_frame,rec)
+            else:
+                module["observe_goto"](ad,check,snap,invoke,position,walk,visible,require,doc,rec,lambda b:capture_frame("invalid",b))
+        elif rec["case"]=="draft-115":
+            ns=snap("draft-title")
+            rec["draftLabels"]={}
+            for name in ("#C","草稿","切换到现代布局"):
+                rec["draftLabels"][name]=[{"role":n["role"],"bounds":n["bounds"]} for n in ns if n.get("name")==name and visible(n)]
+            require(all(rec["draftLabels"].values()),"draft title, badge or bookshelf layout unavailable")
+            rec["stage"]="draft-title-read"
+            scroll_evidence(ad,check,snap,rec,body_only=True)
         elif book:
             import runpy
             suite = runpy.run_path(str(Path(__file__).with_name("qa_v061_bookshelf.py")))
@@ -596,17 +639,17 @@ def observe(root, rec):
         if proc.poll() is None:
             proc.terminate();proc.wait(6)
         rec["processExited"]=proc.poll() is not None
-        rec["finalFiles"]=[file_id(p) for p in (doc,guard)]
+        rec["finalFiles"]=[file_id(p) for p in files]
         require(original==rec["finalFiles"],"fixture bytes changed")
     require(rec["naturalExit"],"normal window close unconfirmed")
 
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
