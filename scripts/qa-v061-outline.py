@@ -350,7 +350,8 @@ def observe(root, rec):
     scan_case=rec["case"].startswith("scan-")
     settings_case=rec["case"] in ("settings-empty","settings-split")
     omni = rec["case"].startswith("omni-")
-    book = rec["case"] in ("bookshelf-71","draft-115","scroll-121")
+    shelf_paths = rec["case"] in ("omni-shelf","omni-single")
+    book = shelf_paths or rec["case"] in ("bookshelf-71","draft-115","scroll-121")
     desk = Session()
     session = desk.check()
     prep = json.loads((root / "evidence/prepare.json").read_bytes())
@@ -473,8 +474,12 @@ def observe(root, rec):
     if omni:
         import runpy
         omni_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_omnibar.py")))
-        rec["requestedWidth"]=int(rec["case"].split("-")[1])
-        doc,second_doc=omni_suite["stage"](private,project,seed,wide,rec["requestedWidth"])
+        if shelf_paths:
+            shelf_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_bookshelf_path.py")))
+            doc,second_doc=shelf_suite["stage"](private,project,seed,wide,omni_suite["stage"],rec["case"]=="omni-single")
+        else:
+            rec["requestedWidth"]=int(rec["case"].split("-")[1])
+            doc,second_doc=omni_suite["stage"](private,project,seed,wide,rec["requestedWidth"])
     if rec["case"]=="tabs-117":
         import runpy
         seed_root=private/"qa117-sources"
@@ -498,7 +503,7 @@ def observe(root, rec):
         env[key]=env["APPDATA"]
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
     (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark","spotlight-dark") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
-    files = [doc, guard] if not omni and not rich_tabs and not split_scan and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
+    files = [doc, guard] if (not omni or rec["case"]=="omni-single") and not rich_tabs and not split_scan and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
     rec["stage"]="launch"
@@ -543,6 +548,7 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
+            if shelf_paths:return actual==title or (second_doc is not None and actual==title.replace(doc.name,second_doc.name,1))
             if rich_tabs:return actual in (title,"QA117-B.md — texzi")
             if savecase:return actual in (title,"QA115-saved.txt — "+project.name+" — texzi")
             if layout:return actual==title
@@ -661,6 +667,8 @@ def observe(root, rec):
             allow_settings_title=True
             suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_settings_scopes.py")))
             suite["observe"](rec,snap,invoke,visible,require,walk,ad,check,root,private,app,wid)
+        elif shelf_paths:
+            shelf_suite["observe"](ad,check,snap,invoke,visible,walk,require,rec,root,private,project,doc,second_doc,wid,app,row)
         elif omni:
             rec["stage"]="omnibar-client-and-snapshots"
             omni_suite["observe"](ad,check,snap,invoke,visible,autoid,walk,require,rec,root,private,project,doc,second_doc,hwnd,wid,app,row)
@@ -834,10 +842,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","scan-2000-split","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","omni-shelf","omni-single","scan-2000-split","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
