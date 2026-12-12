@@ -698,6 +698,8 @@ impl NativeView {
                 .map_err(save_state_error)?;
             store.snapshot(id).map_err(save_state_error)?
         };
+        let shared_draft = self.shared_draft_id();
+        let was_shared_draft = shared_draft.is_some();
         let WrittenSnapshot {
             format,
             bytes,
@@ -705,8 +707,9 @@ impl NativeView {
             canonical,
             _save_lock,
         } = self
-            .write_snapshot(&snapshot, path, target, use_utf8, self.shared_draft_id())
+            .write_snapshot(&snapshot, path, target, use_utf8, shared_draft)
             .await?;
+        let shared_destination = was_shared_draft.then(|| canonical.clone()).flatten();
         let current = {
             let mut store = self.owner.store.borrow_mut();
             let current = store.snapshot(snapshot.doc).map_err(save_state_error)?;
@@ -736,6 +739,7 @@ impl NativeView {
         Ok(SaveCompletion {
             revision: snapshot.revision.0,
             newer_edits: current.revision != snapshot.revision,
+            shared_destination,
         })
     }
 
@@ -898,6 +902,11 @@ impl NativeView {
             if let Some(hook) = before_publish {
                 hook(&test_snapshot);
             }
+            // A picker can supply a path through an alias. Write through the
+            // verified parent held by the claim, even if that alias is redirected.
+            let write_path = claim
+                .as_ref()
+                .map_or(path.as_path(), |claim| claim.identified_path());
             let written = if replace
                 && let Some(canonical) = canonical.as_deref()
                 && lock.as_ref().is_some_and(shared_save::SaveLock::active)
@@ -917,7 +926,7 @@ impl NativeView {
                         _ => false,
                     } {
                     let original = baseline.as_ref().and_then(|disk| disk.identity);
-                    destination.write_distinct_with_identity(&path, &bytes, original)
+                    destination.write_distinct_with_identity(write_path, &bytes, original)
                 } else {
                     let baseline = baseline
                         .as_ref()
@@ -928,23 +937,23 @@ impl NativeView {
                         .ok_or_else(|| {
                             SaveError::Other("共享文件已移除，已保留草稿。请另存为。".into())
                         })?;
-                    target.write_expected(&path, &bytes, expected, &baseline.bytes)
+                    target.write_expected(write_path, &bytes, expected, &baseline.bytes)
                 };
                 identity.map(Some)
             } else {
                 let original = baseline.as_ref().map(|disk| disk.bytes.as_ref());
                 match &target {
                     SaveTarget::OriginalAlias(alias) => save::write_original_alias_with_identity(
-                        &path,
+                        write_path,
                         &bytes,
                         original.expect("original alias has a disk baseline"),
                         alias,
                     ),
                     SaveTarget::ConfirmedOverwrite { destination, .. } => {
-                        destination.write_with_identity(&path, &bytes)
+                        destination.write_with_identity(write_path, &bytes)
                     }
-                    SaveTarget::Replace => save::write_with_identity(&path, &bytes, original),
-                    SaveTarget::Create => save::write_with_identity(&path, &bytes, None),
+                    SaveTarget::Replace => save::write_with_identity(write_path, &bytes, original),
+                    SaveTarget::Create => save::write_with_identity(write_path, &bytes, None),
                 }
             };
             let identity = match written {
@@ -998,6 +1007,7 @@ impl NativeView {
 pub(crate) struct SaveCompletion {
     pub(crate) revision: u64,
     pub(crate) newer_edits: bool,
+    pub(crate) shared_destination: Option<PathBuf>,
 }
 
 fn shared_draft_publish_error(error: impl std::fmt::Display) -> SaveError {
@@ -1073,10 +1083,14 @@ mod tests {
                 assert_eq!(second.shared_draft_id(), Some(id.clone()));
 
                 let path = root.join("published.md");
-                worker
+                let saved = worker
                     .block_on(first.save_file(path.clone(), false, false))
                     .unwrap();
                 let canonical = path.canonicalize().unwrap();
+                assert_eq!(
+                    saved.shared_destination.as_deref(),
+                    Some(canonical.as_path())
+                );
                 assert_eq!(first.shared_draft_id(), None);
                 assert!(NativeView::shared_save_active(&canonical).unwrap());
                 assert_eq!(fs::read(&canonical).unwrap(), "原草稿\n A".as_bytes());

@@ -2463,6 +2463,7 @@ impl Shell {
                 };
                 match result {
                     Ok(completion) => {
+                        let path = completion.shared_destination.as_deref().unwrap_or(path);
                         self.remember(path);
                         self.bind_saved_path(&doc, path);
                         doc.auto_save.after_explicit_save();
