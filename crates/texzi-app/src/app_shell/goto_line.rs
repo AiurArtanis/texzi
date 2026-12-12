@@ -326,9 +326,9 @@ fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
     view()
         .relative()
         .w_full()
+        // A dialog already exposes its role. Explicit grouping folds away the live error text.
         .role(AccessibilityRole::Dialog)
         .label(CARD_TITLE)
-        .accessible(true)
         .child(local_glass_surface(px(11.0)))
         .child(
             view()

@@ -130,6 +130,7 @@ fn Fixture() -> impl IntoElement {
 struct Mounted {
     core: Core<ApproxTextEngine>,
     labels: BTreeMap<NodeId, String>,
+    dialog_grouping: BTreeMap<NodeId, Option<bool>>,
     gutter_descriptions: BTreeMap<NodeId, String>,
     drawn_text: BTreeMap<NodeId, String>,
     keys: Option<Arc<Keymap>>,
@@ -174,6 +175,7 @@ impl Mounted {
         let mut this = Self {
             core,
             labels: BTreeMap::new(),
+            dialog_grouping: BTreeMap::new(),
             gutter_descriptions: BTreeMap::new(),
             drawn_text: BTreeMap::new(),
             keys: None,
@@ -208,6 +210,10 @@ impl Mounted {
                             self.inputs.insert(id);
                         }
                         MountItem::ViewProps { id, props } => {
+                            if props.accessibility.role == AccessibilityRole::Dialog {
+                                self.dialog_grouping
+                                    .insert(id, props.accessibility.accessible);
+                            }
                             if props.test_id.as_deref() == Some("texzi.editor.reading-column") {
                                 self.reading_columns.insert(id);
                             }
@@ -245,6 +251,7 @@ impl Mounted {
                             self.gutter_descriptions.remove(&id);
                             self.drawn_text.remove(&id);
                             self.labels.remove(&id);
+                            self.dialog_grouping.remove(&id);
                             self.inputs.remove(&id);
                             self.reading_columns.remove(&id);
                         }
@@ -561,6 +568,8 @@ fn go_to_line_status_and_confirm_use_graphemes_and_keep_ime_and_errors_inline() 
 
     mounted.input_event(EventKind::SubmitEditing, "14");
     assert!(mounted.node("行号超出文档").is_some());
+    let dialog = mounted.node(CARD_TITLE).unwrap();
+    assert_eq!(mounted.dialog_grouping.get(&dialog), Some(&None));
     assert_eq!(mounted.carets(), unchanged);
     assert!(mounted.focus.contains(&mounted.node(INPUT).unwrap()));
 

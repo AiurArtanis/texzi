@@ -1744,6 +1744,113 @@ mod tests {
     }
 
     #[test]
+    fn named_dialog_provider_exposes_live_error_without_grouping() {
+        use std::sync::Arc;
+
+        let surface = Surface::new(Default::default());
+        let properties = |accessible| Accessibility {
+            role: AccessibilityRole::Dialog,
+            label: Some("转到行与列".into()),
+            accessible,
+            ..Default::default()
+        };
+        let dialog = mount_control(&surface, 2, ROOT_ID, ViewKind::View, properties(Some(true)));
+        mount_control(
+            &surface,
+            4,
+            dialog.id(),
+            ViewKind::Input,
+            Accessibility {
+                label: Some("目标行号或行:列".into()),
+                ..Default::default()
+            },
+        );
+        mount_control(
+            &surface,
+            6,
+            dialog.id(),
+            ViewKind::View,
+            Accessibility {
+                role: AccessibilityRole::Button,
+                label: Some("转到指定行列".into()),
+                ..Default::default()
+            },
+        );
+        let error = mount_control(
+            &surface,
+            8,
+            dialog.id(),
+            ViewKind::Text,
+            Accessibility {
+                live_region: nsh_core::LiveRegion::Polite,
+                ..Default::default()
+            },
+        );
+        crate::text::set(
+            &error,
+            &Arc::new(nsh_core::AttributedText {
+                text: "行号超出文档".into(),
+                ..Default::default()
+            }),
+            &nsh_core::TextLayout(Arc::new(())),
+            Default::default(),
+        );
+
+        let name = |provider: &IRawElementProviderSimple| {
+            // SAFETY: the test reads the name from an in-process provider.
+            unsafe {
+                let value = Var(provider.GetPropertyValue(UIA_NamePropertyId).unwrap());
+                let value = &*value.0.Anonymous.Anonymous;
+                assert_eq!(value.vt, VT_BSTR);
+                value.Anonymous.bstrVal.to_string()
+            }
+        };
+        let provider = element(surface.key(), &dialog);
+        let error_provider = simple(surface.key(), Some(&error));
+        for grouping in [Some(true), None] {
+            surface.mounter.borrow_mut().apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: dialog.id(),
+                    props: Box::new(ViewProps {
+                        accessibility: properties(grouping),
+                        ..Default::default()
+                    }),
+                },
+            );
+            // SAFETY: all fragments and properties belong to the windowless test surface.
+            unsafe {
+                let dialog_simple = provider.cast::<IRawElementProviderSimple>().unwrap();
+                assert_eq!(name(&dialog_simple), "转到行与列");
+                let is_dialog = Var(dialog_simple
+                    .GetPropertyValue(UIA_IsDialogPropertyId)
+                    .unwrap());
+                let is_dialog = &*is_dialog.0.Anonymous.Anonymous;
+                assert_eq!(is_dialog.vt, VT_BOOL);
+                assert_eq!(is_dialog.Anonymous.boolVal, VARIANT_TRUE);
+                let first = provider.Navigate(NavigateDirection_FirstChild).unwrap();
+                let second = first.Navigate(NavigateDirection_NextSibling).unwrap();
+                assert_eq!(name(&first.cast().unwrap()), "目标行号或行:列");
+                assert_eq!(name(&second.cast().unwrap()), "转到指定行列");
+                if grouping.is_some() {
+                    assert!(second.Navigate(NavigateDirection_NextSibling).is_err());
+                    assert!(error_provider.GetPropertyValue(UIA_NamePropertyId).is_err());
+                } else {
+                    let error_fragment = second.Navigate(NavigateDirection_NextSibling).unwrap();
+                    let error_simple = error_fragment.cast::<IRawElementProviderSimple>().unwrap();
+                    assert_eq!(name(&error_simple), "行号超出文档");
+                    let live = Var(error_simple
+                        .GetPropertyValue(UIA_LiveSettingPropertyId)
+                        .unwrap());
+                    let live = &*live.0.Anonymous.Anonymous;
+                    assert_eq!(live.vt, VT_I4);
+                    assert_eq!(live.Anonymous.lVal, Polite.0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn radio_menu_providers_expose_both_choices_and_keep_invoke_separate() {
         let surface = Surface::new(Default::default());
         surface.record_events();
