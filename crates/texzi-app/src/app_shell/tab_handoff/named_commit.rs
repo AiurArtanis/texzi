@@ -97,12 +97,6 @@ fn NamedWindow() -> impl IntoElement {
             for _ in 0..12 {
                 let _ = next_frame().await;
             }
-            if std::env::var_os("TEXZI_TEST_NAMED_BACKGROUND").is_some() {
-                s.add_blank();
-                for _ in 0..8 {
-                    let _ = next_frame().await;
-                }
-            }
             let typed = doc.source.snapshot().unwrap();
             assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
             assert!(doc.needs_close_confirmation());
@@ -128,6 +122,7 @@ fn NamedWindow() -> impl IntoElement {
                     after.view_epoch,
                     serde_json::to_string(&session_recovery::EditorView::capture(&doc)).unwrap()
                 );
+                assert!(s.current().is_some_and(|active| Rc::ptr_eq(&active, &doc)));
                 assert_eq!(after.revision, typed.revision);
                 assert_eq!(after.selections.ranges, typed.selections.ranges);
                 assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);

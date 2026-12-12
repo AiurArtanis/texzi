@@ -418,6 +418,10 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
             return;
         }
     };
+    let expected_file = match &payload {
+        Payload::Document { file, .. } => file.clone(),
+        Payload::Settings { .. } => None,
+    };
     let expected_settings = match &payload {
         Payload::Settings { state, workspace } => Some((state.clone(), workspace.clone())),
         _ => None,
@@ -503,6 +507,11 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                         wait_for(deadline, &mut child, is_unchanged, || offer.completed()).await?;
                         if let Some((_, Some(workspace))) = &expected_settings {
                             workspace.open()?;
+                        }
+                        // The receiver opened the file before ACCEPTED. Its path
+                        // may now denote a different file with identical bytes.
+                        if let Some(file) = &expected_file {
+                            file.open()?;
                         }
                         publishing_final = true;
                         offer.acknowledge_completion()
