@@ -79,7 +79,7 @@ def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, p
                 body=find(ns,BODY)
                 panel=find(ns,SURFACE)
                 scroll=find(ns,SCROLL)
-                if body and ruler and ((not opened and not panel) or (opened and panel and scroll and
+                if body and ruler and ((not opened and not panel) or (panel and scroll and
                    any(n.get("name")=="H1 QA120 Alpha" for n in ns))):break
                 time.sleep(.2)
             capture(tag,ns)
@@ -87,8 +87,7 @@ def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, p
             require(body and ruler and ruler.get("role")=="button" and ruler.get("name")=="文档大纲" and ruler["bounds"]["width"]==40 and
                     not any(n.get("role") in ("alert","dialog") and visible(n) for n in ns),"unqualified single pane")
             require(sum(n.get("name")=="QA120-outline.md（已保存）" and "selected" in n.get("states",[]) for n in ns)==1,"active tab")
-            if not opened:
-                require(not any(autoid(n) in (SCROLL,SURFACE) for n in ns),"already open")
+            if not opened and not any(autoid(n) in (SCROLL,SURFACE) for n in ns):
                 admit(ns,ruler,"Click")
                 return ns,ruler,None,None
             require(scroll and panel and scroll in list(descend(panel)) and len([n for n in body.get("children",[]) if n.get("role")=="button" and visible(n)])==1,"fixture viewport missing")
@@ -107,14 +106,15 @@ def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, p
                         data[kind][label]=y
             rec["views"][tag]["position"]=data
             return ns,scroll,body,data
-        ns,ruler,_,_=observe_frame("collapsed",False)
-        invoke([ruler],"文档大纲")
+        ns,first_node,body,observed=observe_frame("initial",False)
+        rec["alreadyOpen"]=observed is not None
+        if not rec["alreadyOpen"]:invoke([first_node],"文档大纲")
         ns,outline,body,first=observe_frame("opened",True)
         for kind,label in (("outline","after-outline"),("content","after-body")):
             require(first["content"] and first["outline"],"missing positive landmarks")
             ref=admit(ns,outline if kind=="outline" else body,"Scroll")
             item={"action":"scroll","target":kind,"attempts":1,"ref":ref}
-            rec["actions"].append(item)
+            rec.setdefault("actions",[]).append(item)
             check()
             try:
                 result=ad("scroll",ref,"--direction","down","--amount","2")
