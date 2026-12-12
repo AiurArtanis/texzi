@@ -562,15 +562,16 @@ def observe(root, rec):
                 return (name in ("#C","草稿","切换到现代布局","QA117-A.md（已保存）","QA117-B.md（已保存）") or "QA71-folder" in name or "neighbor.md" in name or "QA120-outline.md" in name or name in ("转到行与列","目标行号或行:列","转到指定行列","行号超出文档","设置","设置标签","关闭设置标签","切换到现代布局","切换到书架布局")) or name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
             rec.setdefault("snapshots",{})[label]=[{"name":n.get("name") if safe(n) else None,"id":autoid(n),"role":n.get("role"),"actions":n.get("available_actions"),"states":n.get("states"),"bounds":n.get("bounds"),"ref":n.get("ref_id")} for n in nodes if safe(n)]
             return nodes
-        def invoke(nodes,name):
-            found=[n for n in nodes if n.get("role")=="button" and n.get("name")==name and visible(n)]
+        def invoke(nodes,name,roles=("button",),action="click"):
+            found=[n for n in nodes if n.get("role") in roles and n.get("name")==name and visible(n)]
             require(len(found)==1,"missing or nonunique "+name)
             n=found[0];ref=n.get("ref_id")
-            require("Click" in (n.get("available_actions") or []) and isinstance(ref,str) and re.fullmatch(r"@[^:]+:e\d+",ref),"no unique scoped click for "+name)
+            require(action in ("click","expand") and action.title() in (n.get("available_actions") or []) and isinstance(ref,str) and re.fullmatch(r"@[^:]+:e\d+",ref),"no unique scoped click for "+name)
             check()
-            rec.setdefault("actions",[]).append({"name":name,"ref":ref,"attempts":1,"returned":False})
+            rec.setdefault("actions",[]).append({"name":name,"role":n["role"],"action":action,"ref":ref,"attempts":1,"returned":False})
             try:
-                ad("click",ref)
+                reply=ad(action,ref)
+                rec["actions"][-1]["disposition"]=reply.get("disposition")
             except Refused as exc:
                 rec["actions"][-1]["error"] = exc.report
                 raise

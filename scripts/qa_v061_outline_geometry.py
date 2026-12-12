@@ -112,7 +112,35 @@ def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, p
                     and rail["x"]+rail["width"]<=right["x"]
                     and right["x"]+right["width"]==peer["x"],"unbound left ruler")
             if phase=="initial":
-                invoke([rulers[0]],"文档大纲")
+                selected = [n for n in ns if n.get("role")=="button" and
+                            (n.get("name") or "").startswith("编辑组 1：") and
+                            n["name"].endswith("QA120-outline.md（已保存）") and
+                            "selected" in (n.get("states") or [])]
+                focus = [n["bounds"] for n in ns if n.get("role")=="textfield" and
+                         visible(n) and "focused" in (n.get("states") or [])]
+                require(len(selected)==len(focus)==1 and left["x"]<=focus[0]["x"]<rail["x"]
+                        and left["y"]<=focus[0]["y"]<left["y"]+left["height"],"left Rich focus not established")
+                name="切换组内大纲或缩略图"
+                roles=("menuitem","menubutton","button")
+                def menu_nodes(tag,labels):
+                    rec["stage"]=tag
+                    for i in range(5):
+                        nodes=snap(tag+"-"+str(i))
+                        if any(n.get("role") in roles and n.get("name") in labels and visible(n) for n in nodes):
+                            break
+                        time.sleep(.16)
+                    filename=rec["case"]+"-"+tag+"-owned-tree.json"
+                    (root/"evidence"/filename).write_text(json.dumps(nodes[0],ensure_ascii=False),"utf8")
+                    return nodes
+                invoke(ns,"菜单",("menubutton",))
+                menu=menu_nodes("root-menu",(name,"外观"))
+                if not any(n.get("name")==name and n.get("role") in roles and visible(n) for n in menu):
+                    subs=[n for n in menu if n.get("name")=="外观" and n.get("role") in roles and visible(n)]
+                    require(len(subs)==1,"no distinct Appearance submenu")
+                    action="expand" if "Expand" in (subs[0].get("available_actions") or []) else "click"
+                    invoke(menu,"外观",roles,action)
+                    menu=menu_nodes("appearance-menu",(name,))
+                invoke(menu,name,roles)
             elif phase=="opened":
                 card=cards[0]["bounds"]
                 require(left["x"]<=card["x"] and card["x"]+card["width"]<=right["x"],"card outside first pane")

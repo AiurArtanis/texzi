@@ -25,13 +25,13 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe the scoped outline inside two Rich views
+      - name: Open the pane outline from the title menu in two narrow Rich views
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python -I -B scripts/qa-v061-outline.py outline-dual
-      - name: Switch Rich groups with the left outline open
+      - name: Select the second group after opening the outline via the title menu
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
