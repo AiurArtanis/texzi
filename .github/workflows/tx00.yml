@@ -31,6 +31,12 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python -I -B scripts/qa-v061-outline.py outline-dual
+      - name: Switch Rich groups with the left outline open
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa-v061-outline.py outline-wide-pair
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

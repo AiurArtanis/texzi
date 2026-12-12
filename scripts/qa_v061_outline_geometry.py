@@ -23,14 +23,15 @@ def stage(doc, seed, rec):
     doc.write_bytes("\n".join(lines).encode())
     seed["sidebar"] = False
     seed["placement"]["bounds"]["size"]["width"] = 335 if narrow else 962
-    if rec["case"]=="outline-dual":
-        seed["placement"]["bounds"]["size"]={"width":502,"height":640}
+    if rec["case"] in ("outline-dual","outline-wide-pair"):
+        frame_width = 502 if rec["case"]=="outline-dual" else 962
+        seed["placement"]["bounds"]["size"]={"width":frame_width,"height":640}
         t,=seed["tabs"]
         offset=doc.read_bytes().index(b"Stable body line 12.")+1
         seed["split"]={"id":t["id"],"down":False,"active":False,"view":{**t["view"],"selection":[[[offset,offset]],0],"scroll":[0.,170.]}}
-        rec["splitSeed"]={"id":t["id"],"right":seed["split"]["view"],"left":t["view"],"width":502,"bytes":doc.stat().st_size,"sha256":hashlib.sha256(doc.read_bytes()).hexdigest()}
+        rec["splitSeed"]={"id":t["id"],"right":seed["split"]["view"],"left":t["view"],"width":frame_width,"bytes":doc.stat().st_size,"sha256":hashlib.sha256(doc.read_bytes()).hexdigest()}
     rec["outlineLabels"] = NAMES
-    rec["configuredSide"] = "left" if rec["case"] in ("outline-left","outline-dual") else "right"
+    rec["configuredSide"] = "left" if rec["case"] in ("outline-left","outline-dual","outline-wide-pair") else "right"
 
 
 def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, private, app, hwnd, wid):
@@ -82,28 +83,46 @@ def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, p
         return all(unique(nodes, ident) for ident in (SURFACE, SCROLL, BODY)) and all(
             sum(n.get("name") == name and visible(n) for n in nodes) == 1 for name in NAMES)
 
-    if rec["case"]=="outline-dual":
+    if rec["case"] in ("outline-dual","outline-wide-pair"):
         def keyed(ns,key):
             return sorted((n for n in ns if autoid(n)==key and visible(n)),key=lambda n:n["bounds"]["x"])
         def groups(ns):
             return sorted((n for n in ns if visible(n) and n.get("role")=="button" and (n.get("name") or "").startswith(("编辑组 1：","编辑组 2：")) and n["name"].endswith("QA120-outline.md（已保存）")),key=lambda n:n["name"])
-        for phase in ("initial","opened","switched"):
+        switch = rec["case"] == "outline-wide-pair"
+        for phase in ("initial","opened","switched" if switch else "closed"):
+            rec["stage"] = phase
             for i in range(6):
-                ns=snap(phase+"-"+str(i));rulers=keyed(ns,RULER);bodies=keyed(ns,BODY);cards=keyed(ns,SURFACE);gs=groups(ns)
-                if len(rulers)==len(bodies)==len(gs)==2 and len(cards)==int(phase=="opened") and any(n.get("name")==NAMES[-1] and visible(n) for n in ns)==(phase=="opened") and "selected" in gs[int(phase=="switched")].get("states",[]):break
+                ns = snap(phase+"-"+str(i))
+                rulers, bodies, cards = (keyed(ns, key) for key in (RULER, BODY, SURFACE))
+                headings = any(n.get("name")==NAMES[-1] and visible(n) for n in ns)
+                targets = [n for n in groups(ns) if n["name"].startswith("编辑组 2：")]
+                if (len(rulers)==len(bodies)==2 and len(cards)==int(phase=="opened")
+                        and headings==(phase=="opened") and (not switch or phase=="initial"
+                        or (len(targets)==1 and ("selected" in targets[0].get("states",[]))==(phase=="switched")))):
+                    break
                 time.sleep(.2)
-            capture(phase,ns)
-            (root/"evidence"/("outline-dual-"+phase+"-owned-tree.json")).write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
-            require(len(rulers)==len(bodies)==len(gs)==2 and len(cards)==int(phase=="opened"),"dual Rich controls or panel state unconfirmed")
-            selected=[i for i,n in enumerate(gs) if "selected" in (n.get("states") or [])]
-            require(selected==[int(phase=="switched")],"group selection differs")
-            left,right=[n["bounds"] for n in bodies];rail,peer=[n["bounds"] for n in rulers]
-            require(all(q["width"]==40 for q in (rail,peer)) and left["x"]<rail["x"]<right["x"]<peer["x"],"scoped right-hand rulers or body geometry unavailable")
-            if phase=="initial":invoke([rulers[0]],"文档大纲")
+            capture(phase, ns)
+            tree = rec["case"]+"-"+phase+"-owned-tree.json"
+            (root/"evidence"/tree).write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
+            require(len(rulers)==len(bodies)==2 and len(cards)==int(phase=="opened"),"unexpected pane or card count")
+            left,right = [n["bounds"] for n in bodies]
+            rail,peer = [n["bounds"] for n in rulers]
+            require(all(q["width"]==40 for q in (rail,peer))
+                    and left["x"]+left["width"]==rail["x"]
+                    and rail["x"]+rail["width"]<=right["x"]
+                    and right["x"]+right["width"]==peer["x"],"unbound left ruler")
+            if phase=="initial":
+                invoke([rulers[0]],"文档大纲")
             elif phase=="opened":
                 card=cards[0]["bounds"]
-                require(left["x"]<=card["x"] and card["x"]+card["width"]<=rail["x"] and any(n.get("name")==NAMES[-1] and visible(n) for n in ns),"card or contents outside first pane")
-                invoke([gs[1]],gs[1]["name"])
+                require(left["x"]<=card["x"] and card["x"]+card["width"]<=right["x"],"card outside first pane")
+                if switch:
+                    require(len(targets)==1 and "selected" not in targets[0].get("states",[]),"second group unavailable")
+                    invoke(targets,targets[0]["name"])
+                else:
+                    invoke(ns,"收起编辑器辅助区")
+            elif switch:
+                require(len(targets)==1 and "selected" in targets[0].get("states",[]),"second group not selected")
         rec["stage"]="two-rich-outline-frames"
         return
     nodes = ready("initial", not narrow)
