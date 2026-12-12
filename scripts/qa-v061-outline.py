@@ -337,6 +337,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
+    settings_case=rec["case"] in ("settings-empty","settings-split")
     omni = rec["case"].startswith("omni-")
     book = rec["case"] in ("bookshelf-71","draft-115","scroll-121")
     desk = Session()
@@ -361,7 +362,7 @@ def observe(root, rec):
         require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
                 "private child not bound")
         env[k] = str(target)
-    if omni or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
+    if omni or settings_case or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
         for key in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
             target=Path(env[key])/rec["case"]
             target.mkdir()
@@ -385,7 +386,7 @@ def observe(root, rec):
 
     rec["stage"] = "empty-application-inventory"
     require(inventory() == [], "owned name already present or inventory unknown")
-    project = private / ("QA061-"+rec["case"] if omni or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
+    project = private / ("QA061-"+rec["case"] if omni or settings_case or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
     doc = project / "QA120-outline.md"
@@ -400,6 +401,20 @@ def observe(root, rec):
             "placement":{"mode":"normal","bounds":{"origin":{"x":32,"y":32},"size":{"width":960,"height":640}}},
             "active":21,"tabs":[{"id":21,"path":wide(doc),"blank":None,"draft":None,
             "view":{"rich":True,"wrap":None,"tabs":None,"selection":[[[0,0]],0],"scroll":None}}],"split":None}
+    if settings_case:
+        if rec["case"]=="settings-empty":
+            seed.update(tabs=[],active=0,split=None)
+        else:
+            import runpy
+            seed_root=project/"source-pair"
+            seed_module=runpy.run_path(str(Path(__file__).with_name("qa_v061_tabs_seed.py")))
+            rec["sourceGoldens"]=seed_module["stage"](seed_root)
+            seed=json.loads((seed_root/"recovery-input.json").read_bytes())
+            for tab,tag,y in zip(seed["tabs"],"AB",(1080,565)):
+                offset=rec["sourceGoldens"][tag]["sourceByte"]
+                tab["view"].update(selection=[[[offset,offset]],0],scroll=[0.0,float(y)])
+            seed.update(folder=wide(project),active=21,split={"id":22,"down":False,"active":True,"view":seed["tabs"][1]["view"]})
+            doc=seed_root/"QA117-A.md";second_doc=seed_root/"QA117-B.md"
     if omni:
         import runpy
         omni_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_omnibar.py")))
@@ -428,7 +443,7 @@ def observe(root, rec):
         env[key]=env["APPDATA"]
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
     (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book else "modern","appearance.theme":"dark" if rec["case"]=="blitz-dark" else "light","editor.minimap":"right"},"folders":{}}),encoding="utf-8")
-    files = [doc, guard] if not omni and rec["case"]!="tabs-117" else [doc, second_doc, guard]
+    files = [doc, guard] if not omni and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
     rec["stage"]="launch"
@@ -450,7 +465,10 @@ def observe(root, rec):
             r=row()
             if r and r.get("visible"):
                 actual=r.get("title","")
-                if rec["case"]=="draft-115":
+                if settings_case:
+                    label="未命名-1" if rec["case"]=="settings-empty" else "QA117-B.md"
+                    if actual==label+" — "+project.name+" — texzi": break
+                elif rec["case"]=="draft-115":
                     if actual in ("未命名-1 — QA061-draft-115 — texzi","● 未命名-1 — QA061-draft-115 — texzi"): break
                 elif doc.name in actual: break
             time.sleep(.3)
@@ -460,7 +478,7 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
-            return actual==title or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
+            return actual==title or (settings_case and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
             r=row()
             pid=W.DWORD()
@@ -525,7 +543,12 @@ def observe(root, rec):
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
-        if omni:
+        if settings_case:
+            import runpy
+            allow_settings_title=True
+            suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_settings_scopes.py")))
+            suite["observe"](rec,snap,invoke,visible,require,walk,ad,check,root,private,app,wid)
+        elif omni:
             rec["stage"]="omnibar-client-and-snapshots"
             omni_suite["observe"](ad,check,snap,invoke,visible,autoid,walk,require,rec,root,private,project,doc,second_doc,hwnd,wid,app,row)
         elif rec["case"].startswith("blitz-"):
@@ -670,10 +693,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
