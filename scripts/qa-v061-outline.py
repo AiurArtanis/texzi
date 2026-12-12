@@ -48,7 +48,7 @@ def origin_guard(environment):
         and environment.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
         and environment.get("GITHUB_REF") == REF
         and environment.get("GITHUB_REPOSITORY", "").casefold() == REPO.casefold()
-        and environment.get("RUNNER_ENVIRONMENT") == "github-hosted"
+        and environment.get("QA_RUNNER_ENVIRONMENT") == "github-hosted"
         and environment.get("RUNNER_OS") == "Windows"
         and environment.get("RUNNER_ARCH") == "X64"
     )
@@ -219,6 +219,11 @@ def prepare(root, record):
                        "session": Session().check(), "station": "WinSta0", "desktop": "Default"}
     token = os.environ.pop("QA_ARTIFACT_TOKEN")
     api = "https://api.github.com/repos/" + REPO
+    record["stage"] = "job-identity"
+    jobs = json.loads(fetch(f"{api}/actions/runs/{os.environ['GITHUB_RUN_ID']}/jobs", token=token))["jobs"]
+    require(len(jobs)==1 and jobs[0]["name"]=="outline" and jobs[0]["labels"]==["windows-2025"] and jobs[0]["head_sha"]==os.environ["GITHUB_SHA"], "GitHub job label or commit mismatch")
+    record["runner"]["jobId"] = jobs[0]["id"]
+    record["runner"]["labels"] = jobs[0]["labels"]
     record["stage"] = "official-source"
     run = json.loads(fetch(f"{api}/actions/runs/{RUN}", token=token))
     merge = json.loads(fetch(f"{api}/git/commits/{COMMIT}", token=token))
@@ -380,12 +385,18 @@ def observe(root, rec):
 
 
 def main():
-    require(origin_guard(os.environ) and os.environ.get("ImageOS","").lower()=="win25" and sys.getwindowsversion().build==26100, "outside fixed hosted scope")
+    require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
     mode=sys.argv[1];require(mode in ("prepare","observe"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
     rec={"case":"outline-120","run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
+        rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
+                        "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
+                        "imageOS":os.environ.get("ImageOS"),"imageVersion":os.environ.get("ImageVersion"),"build":sys.getwindowsversion().build}
+        require(origin_guard(os.environ),"repo, event or hosted runner identity mismatch")
+        require(sys.getwindowsversion().build==26100,"Windows build differs from Server 2025")
+        require(os.environ.get("ImageVersion")=="20261207.335.1","image release differs from observed windows-2025-vs2026")
         (prepare if mode=="prepare" else observe)(root,rec)
         rec["status"]="passed"
         return 0

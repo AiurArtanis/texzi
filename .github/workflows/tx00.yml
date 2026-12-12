@@ -16,10 +16,13 @@ jobs:
       - name: Verify hosted identity, prior artifact and Agent Desktop distribution
         shell: pwsh
         env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           QA_ARTIFACT_TOKEN: ${{ github.token }}
         run: python -I -B scripts/qa-v061-outline.py prepare
       - name: Bind one synthetic document and invoke its outline
         shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python -I -B scripts/qa-v061-outline.py observe
       - name: Keep scoped receipts
         if: always()
