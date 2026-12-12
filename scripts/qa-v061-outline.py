@@ -172,6 +172,32 @@ class Session:
         return (ts[0].dwHighDateTime << 32) | ts[0].dwLowDateTime
 
 
+class Refused(Halt):
+    def __init__(self, command, error, exit_code):
+        def tag(value):
+            return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value) else None
+        message = error.get("message")
+        text = message.lower() if isinstance(message, str) else ""
+        categories = (("enumwindows", "enumeration"), ("element not available", "element_unavailable"),
+                      ("access is denied", "access_denied"), ("max-depth", "depth_option"),
+                      ("depth", "depth"), ("scope", "scope"), ("timeout", "timeout"),
+                      ("timed out", "timeout"), ("not found", "not_found"),
+                      ("automation", "automation"), ("serialize", "serialization"))
+        detail = error.get("details") or {}
+        disposition = error.get("disposition") or {}
+        self.report = {
+            "code": tag(error.get("code")), "exit": exit_code,
+            "messageType": type(message).__name__, "messageClass": next((v for k,v in categories if k in text),"unclassified"),
+            "messageDigest": digest(text.encode()), "detailKind": tag(detail.get("kind")),
+            "hresult": re.findall(r"0x[0-9a-f]{8}\b", text)[:2],
+            "delivery": tag(disposition.get("delivery")), "retry": tag(disposition.get("retry")),
+        }
+        super().__init__(command + " refused (" + (self.report["code"] or "unknown") + ")")
+
+    def safe_read_retry(self):
+        return self.report["delivery"] == "not_delivered" and self.report["retry"] == "safe"
+
+
 def guide_cli(exe, env, *args):
     permitted = {"status", "skills", "list-windows", "snapshot", "click", "close-app"}
     require(args[0] in permitted and "--headed" not in args, "command outside semantic scope")
@@ -180,10 +206,11 @@ def guide_cli(exe, env, *args):
         wire = json.loads(p.stdout)
     except ValueError:
         raise Halt("no JSON for " + args[0]) from None
-    if p.returncode or wire.get("ok") is not True:
-        code = str((wire.get("error") or {}).get("code", "unknown"))
-        raise Halt(args[0] + " refused (" + (code if re.fullmatch(r"[A-Za-z0-9_-]+", code) else "unknown") + ")")
     require(wire.get("version") == "2.6", "wire version mismatch")
+    if args[0] == "snapshot":
+        require(wire.get("command") == "snapshot", "snapshot wire mismatch")
+    if p.returncode or wire.get("ok") is not True:
+        raise Refused(args[0], wire.get("error") or {}, p.returncode)
     return wire["data"]
 
 
@@ -324,12 +351,38 @@ def observe(root, rec):
             require(tid and pid.value==proc.pid and desk.object_name(desk.desktop(tid)).lower()=="default","window owner changed")
         check();bound=True
         rec["identity"]={"pid":proc.pid,"creationFiletime":tick,"window":wid,"session":session,"titleDigest":digest(title.encode()),"uniqueImage":app.name}
+        readers = ((True, 48), (False, 48), (False, 22))
+        selected_reader = None
+
         def snap(label):
-            check()
-            data=ad("snapshot","--app",app.name,"--window-id",wid,"--max-depth","48","--include-bounds")
-            require(data.get("complete") is True and data["window"]["id"]==wid and data["tree"].get("name")==title,"incomplete or different snapshot")
+            nonlocal selected_reader
+            modes = readers if selected_reader is None else (selected_reader,)
+            for index, (include_app, depth) in enumerate(modes):
+                check()
+                attempt = {"label": label, "appFilter": include_app, "depth": depth, "beforeBound": True}
+                rec.setdefault("reads", []).append(attempt)
+                args = ["snapshot"]
+                if include_app:
+                    args += ["--app", app.name]
+                args += ["--window-id", wid, "--include-bounds", "--max-depth", str(depth)]
+                try:
+                    data = ad(*args)
+                except Refused as exc:
+                    attempt["error"] = exc.report
+                    check()
+                    attempt["afterBound"] = True
+                    if index+1 < len(modes) and exc.safe_read_retry():
+                        continue
+                    raise
+                check()
+                attempt.update(afterBound=True, complete=data.get("complete") is True,
+                               sameWindow=(data.get("window") or {}).get("id")==wid,
+                               sameTitle=(data.get("tree") or {}).get("name")==title)
+                require(attempt["complete"] and attempt["sameWindow"] and attempt["sameTitle"],
+                        "incomplete or different snapshot")
+                selected_reader = (include_app, depth)
+                break
             nodes=list(walk(data["tree"]))
-            check()
             def safe(n):
                 name=n.get("name") or ""
                 return name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
