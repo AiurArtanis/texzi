@@ -1031,7 +1031,9 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
                 }])
             },
         )
-        .style_when(unavailable, |style| style.opacity(0.45))
+        .style_when(unavailable, |style| {
+            style.opacity(0.45).cursor(nsh_core::Cursor::NotAllowed)
+        })
         .on_press(move |_: &()| blitz.set_mode(rich))
         .child(crate::origami_icons::glyph(
             if rich { "rich-mode" } else { "source-mode" },
@@ -1123,6 +1125,7 @@ mod tests {
 
     #[derive(Clone, PartialEq, Props)]
     struct ModeFaceProps {
+        sending: bool,
         rich: bool,
         selected: bool,
         contrast: bool,
@@ -1140,11 +1143,40 @@ mod tests {
         }
         let blitz = Blitz::new();
         blitz.gate.rich_mode.set(props.rich == props.selected);
+        blitz.sending.set(props.sending);
         mode_button(
             blitz,
             if props.rich { "富文本" } else { "纯文本" },
             props.rich,
         )
+    }
+
+    #[test]
+    fn unavailable_blitz_mode_buttons_keep_the_disabled_cursor_and_opacity() {
+        for rich in [true, false] {
+            let mut core = Core::new(ApproxTextEngine, Size::new(px(120.0), px(48.0)));
+            core.mount_root(&Root::new::<ModeFace>(move || ModeFaceProps {
+                sending: true,
+                rich,
+                selected: rich,
+                contrast: false,
+            }));
+            let items = settle_blitz_layout(&mut core);
+            let id = items
+                .iter()
+                .find_map(|item| label(item, if rich { "富文本" } else { "纯文本" }))
+                .unwrap();
+            let style = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    MountItem::ViewStyle { id: node, style } if *node == id => Some(style),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(style.cursor, nsh_core::Cursor::NotAllowed);
+            assert_eq!(style.opacity, 0.45);
+        }
     }
 
     #[test]
@@ -1180,6 +1212,7 @@ mod tests {
                 }
                 core.set_tokens(tokens);
                 core.mount_root(&Root::new::<ModeFace>(move || ModeFaceProps {
+                    sending: false,
                     rich,
                     selected,
                     contrast,
