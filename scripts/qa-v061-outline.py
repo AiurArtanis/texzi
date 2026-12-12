@@ -17,14 +17,14 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "88634d7d75abbe48166416cac3b71f8da35c0b30"
-TREE = "68e25cbeaf715ed0bbebd3bbf6463dbbd5029540"
-COMMIT = "174079aca9fa673614c0293014f4070fbac4057f"
-RUN = 48934421375
-ARTIFACT = 16600001745
-OUTER = "f860fb5a09c2c345cc205e658e0e2bdf5294c4268e28533aed629bd0d17951bd"
-PORTABLE = "11e0fea92a69d36f6b355e12121a877834879dc5c0915ef2c672d87f285e1173"
-TEXZI = "ec63b12e5db280b6e78cbe505b74a79af6a9680b0f5431399e7b3132c2707389"
+HEAD = "a619b0ef2bda34e99f408b0a1cc95995be9b6707"
+TREE = "ce4815b5b46cd34bbae581b6f9744e3b9719366e"
+COMMIT = "74ae02dc22db99a92866bd02463faedb386df1f6"
+RUN = 48936668555
+ARTIFACT = 16601725784
+OUTER = "96ade42c7e0581bb9dfbde28de6cda98f51fa003cbce42431375a05af14ebc0e"
+PORTABLE = "6d8f2a25751543c8b305b65a62b47eee97f1eb5b02e3015d55d85c06f8fbd9ce"
+TEXZI = "5170b04e9415ffcb814f2071d859db624a86b37994700be4d6f17135c2c6d72c"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
@@ -337,14 +337,14 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
-    r20=rec["case"] in ("drafts-modern","drafts-bookshelf")
+    r20=rec["case"] in ("r20-untitled","r20-split")
     same_groups=rec["case"]=="same-groups"
     face_case=rec["case"] in ("settings-face-light","settings-face-dark")
-    panel_case=rec["case"] in ("outline-left","outline-right","outline-narrow")
+    panel_case=rec["case"] in ("outline-dual","outline-left","outline-right","outline-narrow")
     scan_case=rec["case"].startswith("scan-")
     settings_case=rec["case"] in ("settings-empty","settings-split")
     omni = rec["case"].startswith("omni-")
-    book = rec["case"] in ("drafts-bookshelf","bookshelf-71","draft-115","scroll-121")
+    book = rec["case"] in ("bookshelf-71","draft-115","scroll-121")
     desk = Session()
     session = desk.check()
     prep = json.loads((root / "evidence/prepare.json").read_bytes())
@@ -414,7 +414,7 @@ def observe(root, rec):
             "view":{"rich":True,"wrap":None,"tabs":None,"selection":[[[0,0]],0],"scroll":None}}],"split":None}
     if r20:
         seed.update(sidebar=False)
-        if r20:seed.update(tabs=[],active=0,split=None,sidebar=book)
+        if rec["case"]=="r20-untitled":seed.update(tabs=[],active=0,split=None)
         else:seed["placement"]["bounds"]["size"]["width"]=702
     if same_groups:
         import runpy
@@ -498,8 +498,8 @@ def observe(root, rec):
             r=row()
             if r and r.get("visible"):
                 actual=r.get("title","")
-                if r20:
-                    if actual=="未命名-1 — "+project.name+" — texzi":break
+                if rec["case"]=="r20-untitled":
+                    if actual in ("未命名-1 — "+project.name+" — texzi","未命名-2 — "+project.name+" — texzi"):break
                 elif settings_case:
                     label="未命名-1" if rec["case"]=="settings-empty" else "QA117-B.md"
                     if actual==label+" — "+project.name+" — texzi": break
@@ -513,7 +513,6 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
-            if r20:return actual in {f"未命名-{i} — {project.name} — texzi" for i in (1,2,3)}
             return actual==title or ((settings_case or face_case or same_groups or r20) and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
             r=row()
@@ -739,12 +738,6 @@ def observe(root, rec):
         if proc.poll() is None:
             proc.terminate();proc.wait(6)
         rec["processExited"]=proc.poll() is not None
-        if r20 and rec["naturalExit"]:
-            rec["recoveryTabs"]=[]
-            for item in recovery.glob("*.json"):
-                data=json.loads(item.read_bytes())
-                if data.get("folder")==seed["folder"] and isinstance(data.get("tabs"),list):
-                    rec["recoveryTabs"].append({"active":data.get("active"),"tabs":[{"id":t.get("id"),"blank":t.get("blank") is not None,"hasPath":t.get("path") is not None} for t in data["tabs"]]})
         if scan_case: rec["scanRootAfter"]=scan_files()
         rec["finalFiles"]=[file_id(p) for p in files]
         require(original==rec["finalFiles"],"fixture bytes changed")
@@ -753,10 +746,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","drafts-modern","drafts-bookshelf"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","drafts-modern":"drafts-modern","drafts-bookshelf":"drafts-bookshelf"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
