@@ -292,7 +292,14 @@ pub(crate) fn availability_all<'a>(
             }
             Ok(ids
                 .iter()
-                .map(|&id| (id, check_context(gate, &state, projection, id)))
+                .map(|&id| {
+                    let ready = if id == "texzi.markdown.insertLink" {
+                        projection.link_available(&state)
+                    } else {
+                        check_context(gate, &state, projection, id)
+                    };
+                    (id, ready)
+                })
                 .collect())
         })
         .ok_or_else(|| STALE.to_owned())?
@@ -640,6 +647,65 @@ mod tests {
                 "正文版本已变化，请重新执行命令"
             );
             sibling.notify();
+        });
+    }
+
+    #[test]
+    fn batch_link_checks_skip_both_asts_after_typing_selection_and_bold() {
+        runtime(|| {
+            let (source, gate) = setup("# Start87\n\nRECOVERY87ACTIVE\n");
+            let id = "texzi.markdown.insertLink";
+            let check = |selected: bool, cold: bool| {
+                let before = audit(&source);
+                let (resources, widen) = Projection::link_parse_counts();
+                let state = gate.session().state();
+                assert_eq!(!state.selection().empty(), selected);
+                assert_eq!(availability_all(&gate, &source, true, &[id])[id], Ok(()));
+                assert_eq!(Projection::link_parse_counts(), (resources, widen));
+                // Replay the old batch check on the very same projection.
+                let revision = source.snapshot().unwrap().revision;
+                gate.with_visible_projection(revision, |p| check_context(&gate, &state, p, id))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    Projection::link_parse_counts(),
+                    (resources + usize::from(cold), widen + usize::from(selected))
+                );
+                assert_eq!(audit(&source), before);
+            };
+
+            select(&source, &gate, "87ACTIVE", false);
+            let session = gate.session();
+            let mut tr = session.state().tr();
+            tr.insert_text("X", None, None);
+            tr.set_origin(TransactionOrigin::Input);
+            session.dispatch(tr).unwrap();
+            assert_eq!(bytes(&source), b"# Start87\n\nRECOVERYX87ACTIVE\n");
+            check(false, true);
+            select(&source, &gate, "RECOVERYX87ACTIVE", true);
+            check(true, false);
+            run(&gate, &source, "texzi.markdown.bold", true).unwrap();
+            let bold = b"# Start87\n\n**RECOVERYX87ACTIVE**\n";
+            assert_eq!(bytes(&source), bold);
+            check(true, true);
+
+            let controls =
+                crate::rich_controls::ResourceControls::new(gate.clone(), source.clone());
+            let (resources, widen) = Projection::link_parse_counts();
+            controls
+                .begin(crate::rich_projection::ResourceKind::Link)
+                .unwrap();
+            assert_eq!(Projection::link_parse_counts(), (resources + 1, widen + 1));
+            assert!(controls.creating.get());
+            assert_eq!(controls.text.get(), "RECOVERYX87ACTIVE");
+            controls.url.set("./new".into());
+            controls.apply().unwrap();
+            let linked = b"# Start87\n\n[**RECOVERYX87ACTIVE**](<./new>)\n";
+            assert_eq!(bytes(&source), linked);
+            gate.shell_history(true).unwrap();
+            assert_eq!(bytes(&source), bold);
+            gate.shell_history(false).unwrap();
+            assert_eq!(bytes(&source), linked);
         });
     }
 
