@@ -110,6 +110,7 @@ struct Harness {
     shell: Option<Rc<Shell>>,
     keys: Option<Arc<Keymap>>,
     focus_request: Option<NodeId>,
+    drawer_close: Option<NodeId>,
     first_tab: Option<NodeId>,
     second_tab: Option<NodeId>,
     trigger: Option<NodeId>,
@@ -160,6 +161,7 @@ impl Harness {
             shell: None,
             keys: None,
             focus_request: None,
+            drawer_close: None,
             first_tab: None,
             second_tab: None,
             trigger: None,
@@ -224,6 +226,11 @@ impl Harness {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
+                        if a11y.role == AccessibilityRole::Button
+                            && a11y.label.as_deref() == Some("关闭资源管理器")
+                        {
+                            self.drawer_close = Some(*id);
+                        }
                         if a11y.role == AccessibilityRole::Button
                             && let Some((name, _)) = a11y
                                 .label
@@ -367,6 +374,9 @@ impl Harness {
                             self.parents.remove(&id);
                         }
                         MountItem::Delete { id } => {
+                            if self.drawer_close == Some(id) {
+                                self.drawer_close = None;
+                            }
                             self.format_buttons.remove(&id);
                             if self.list == Some(id) {
                                 self.list = None;
@@ -686,6 +696,61 @@ fn spotlight_hides_only_the_tab_strip_and_restores_both_tabs_on_close() {
         harness.settle();
         assert_eq!(harness.state().current.as_deref(), Some(SECOND));
     }
+}
+
+#[test]
+fn spotlight_isolates_the_compact_drawer_and_returns_focus_to_the_same_rich_input() {
+    let mut harness = Harness::new_at(Size::new(px(420.0), px(640.0)));
+    assert!(harness.press("escape").consumed());
+    rich_origin::checked(&mut harness, |shell| {
+        assert!(shell.settings.apply(
+            crate::settings::WORKBENCH_LAYOUT,
+            None,
+            Some("bookshelf".into()),
+        ));
+        shell.add_with_mode(
+            NativeView::fixture("# drawer proof\n"),
+            Some("A.md".into()),
+            Some(true),
+        );
+    });
+    harness.focus_request = None;
+    rich_origin::checked(&mut harness, |shell| {
+        assert!(shell.current().unwrap().displayed_rich());
+        shell.focus_active_page();
+    });
+    let editor = harness.focus_request.expect("mounted Rich input");
+    harness.run("texzi.sidebar.toggle");
+    let close = harness.drawer_close.expect("compact Explorer close button");
+    assert!(harness.is_exposed_within(close, ROOT_ID));
+
+    harness.reopen();
+    harness.query(QUERY);
+    let trigger = harness.trigger.unwrap();
+    let input = harness.input.unwrap();
+    assert!(harness.is_exposed_within(trigger, ROOT_ID));
+    assert!(harness.is_exposed_within(input, ROOT_ID));
+    assert!(harness.press("tab").consumed());
+    assert_eq!(harness.state().scope, QuickScope::Files);
+    assert_eq!(harness.input, Some(input));
+    assert_eq!(harness.drawer_close, Some(close));
+    assert!(harness.parents.contains_key(&close));
+    assert!(!harness.is_exposed_within(close, ROOT_ID));
+
+    harness.focus_request = None;
+    assert!(
+        harness
+            .core
+            .component_event(trigger, EventKind::Press, &EventPayload::None)
+    );
+    harness.settle();
+    assert!(harness.state().panel.is_empty());
+    assert_eq!(harness.focus_request, Some(editor));
+    assert_eq!(harness.drawer_close, Some(close));
+    assert!(harness.is_exposed_within(close, ROOT_ID));
+    rich_origin::checked(&mut harness, |shell| {
+        assert!(shell.navigation_drawer_open())
+    });
 }
 
 #[test]
