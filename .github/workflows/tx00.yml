@@ -25,34 +25,34 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe public055-first synthetic Source session
+      - name: Observe first synthetic Source session
         id: arm0
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py public055-first
-      - name: Observe public055-repeat synthetic Source session
+        run: python -I -B scripts/qa_v061_source_write.py first
+      - name: Observe repeat synthetic Source session
         id: arm1
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.arm0.outputs.continued == 'true' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py public055-repeat
-      - name: Observe first synthetic Source session
+        run: python -I -B scripts/qa_v061_source_write.py repeat
+      - name: Observe public055-first synthetic Source session
         id: arm2
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.arm1.outputs.continued == 'true' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py first
-      - name: Observe repeat synthetic Source session
+        run: python -I -B scripts/qa_v061_source_write.py public055-first
+      - name: Observe public055-repeat synthetic Source session
         id: arm3
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.arm2.outputs.continued == 'true' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py repeat
+        run: python -I -B scripts/qa_v061_source_write.py public055-repeat
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
