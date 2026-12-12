@@ -14,3 +14,4 @@ crates/texzi-app/assets/origami-icons/LICENSE text eol=lf
 
 # The build verifies the exact bytes of the current v1 scope.
 /docs/V1-SCOPE.md text eol=lf
+/scripts/qa-v061-recovery-seed.py -text

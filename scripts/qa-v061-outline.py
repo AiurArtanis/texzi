@@ -185,9 +185,12 @@ class Refused(Halt):
                       ("automation", "automation"), ("serialize", "serialization"))
         detail = error.get("details") or {}
         disposition = error.get("disposition") or {}
+        category = next((v for k,v in categories if k in text), "unclassified")
+        if text == "private file dacl grants an untrusted principal":
+            category = "private_file_dacl_rejected"
         self.report = {
             "code": tag(error.get("code")), "exit": exit_code,
-            "messageType": type(message).__name__, "messageClass": next((v for k,v in categories if k in text),"unclassified"),
+            "messageType": type(message).__name__, "messageClass": category,
             "messageDigest": digest(text.encode()), "detailKind": tag(detail.get("kind")),
             "hresult": re.findall(r"0x[0-9a-f]{8}\b", text)[:2],
             "delivery": tag(disposition.get("delivery")), "retry": tag(disposition.get("retry")),
@@ -195,7 +198,8 @@ class Refused(Halt):
         super().__init__(command + " refused (" + (self.report["code"] or "unknown") + ")")
 
     def safe_read_retry(self):
-        return self.report["delivery"] == "not_delivered" and self.report["retry"] == "safe"
+        return (self.report["delivery"] == "not_delivered" and self.report["retry"] == "safe"
+                and self.report["messageClass"] != "private_file_dacl_rejected")
 
 
 def guide_cli(exe, env, *args):
