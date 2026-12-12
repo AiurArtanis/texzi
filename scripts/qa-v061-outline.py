@@ -338,7 +338,8 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 def observe(root, rec):
     spotlight=rec["case"]=="spotlight-dark"
-    layout=rec["case"]=="layout-draft"
+    savecase=rec["case"]=="bookshelf-save"
+    layout=rec["case"]=="layout-draft" or savecase
     r20=rec["case"] in ("r20-untitled","r20-split")
     same_groups=rec["case"]=="same-groups"
     face_case=rec["case"] in ("settings-face-light","settings-face-dark")
@@ -526,6 +527,7 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
+            if savecase:return actual in (title,"QA115-saved.txt — "+project.name+" — texzi")
             if layout:return actual==title
             return actual==title or ((settings_case or face_case or same_groups or r20) and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
@@ -597,6 +599,15 @@ def observe(root, rec):
             import runpy
             suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_spotlight_dark.py")))
             suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,autoid,doc,files,file_id,Refused)
+        elif savecase:
+            import runpy
+            suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_bookshelf_save.py")))
+            def native(key):
+                pid=W.DWORD()
+                tid=desk.owner(int(key[2:]),C.byref(pid))
+                require(desk.generation(proc)==tick and desk.check()==session and tid and pid.value==proc.pid and
+                        desk.object_name(desk.desktop(tid)).lower()=="default","native generation changed")
+            suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,lambda key:desk.owner_window(key,4),title)
         elif layout:
             import runpy
             suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_layout_draft.py")))
@@ -763,11 +774,15 @@ def observe(root, rec):
         rec["processExited"]=proc.poll() is not None
         if layout:
             rec["onlyOriginalFiles"]=sorted(project.rglob("*"))==sorted([doc,folder,guard])
+            if savecase:
+                out=folder/"QA115-saved.txt"
+                rec["finalOutput"]={"present":out.is_file(),"expectedOnly":set(project.rglob("*"))=={doc,folder,guard,out}}
+                if out.is_file() and out.resolve()==out:rec["finalOutput"].update(file_id(out))
             if rec["naturalExit"]:
                 for item in recovery.glob("*.json"):
                     value=json.loads(item.read_bytes())
                     if value.get("folder")==seed["folder"]:
-                        rec.setdefault("restored",[]).append({"active":value.get("active"),"tabs":[{"id":t["id"],"noPath":t.get("path") is None,"matchesFile":t.get("path")==wide(doc),"bodySHA":digest((t.get("draft") or {}).get("text","").encode("utf8")),"rich":t["view"]["rich"]} for t in value["tabs"]]})
+                        rec.setdefault("restored",[]).append({"active":value.get("active"),"tabs":[{"id":t["id"],"noPath":t.get("path") is None,"matchesFile":t.get("path")==wide(doc),"matchesOutput":savecase and t.get("path")==wide(out),"bodySHA":digest((t.get("draft") or {}).get("text","").encode("utf8")),"rich":t["view"]["rich"]} for t in value["tabs"]]})
         if panel_case and rec["naturalExit"]:
             for item in recovery.glob("*.json"):
                 value=json.loads(item.read_bytes())
@@ -782,10 +797,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
