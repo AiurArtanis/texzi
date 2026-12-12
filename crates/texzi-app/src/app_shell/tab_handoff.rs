@@ -489,6 +489,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
             let result = match started {
                 Ok((offer, mut child)) => {
                     let deadline = Instant::now() + HANDOFF_DEADLINE;
+                    let mut publishing_final = false;
                     let sent = async {
                         wait_for(deadline, &mut child, is_unchanged, || offer.acknowledged())
                             .await?;
@@ -499,11 +500,17 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                         if let Some((_, Some(workspace))) = &expected_settings {
                             workspace.open()?;
                         }
+                        publishing_final = true;
                         offer.acknowledge_completion()
                     }
                     .await;
                     if sent.is_err() {
-                        let _ = offer.abort();
+                        if let Err(error) = offer.abort()
+                            && publishing_final
+                        {
+                            hold_unresolved(&shell, &error.to_string());
+                            return;
+                        }
                         let _ = std::thread::Builder::new()
                             .name("tab-handoff-cleanup".into())
                             .spawn(move || {
@@ -567,6 +574,38 @@ fn document_in_shell(
         })
 }
 
+// Neither a failed write nor an unreadable receipt authorizes thawing
+// this editor or deleting the recovery state captured before COMPLETED.
+fn hold_unresolved(shell: &Shell, error: &str) {
+    log::warn!("tab handoff final decision unavailable: {error}");
+    shell
+        .notice
+        .set("无法确认标签归属，已保留内容并暂停编辑。".into());
+}
+
+enum Received {
+    Confirmed,
+    Uncertain(String),
+}
+
+fn receiver_confirmed(shell: &Shell, result: Result<Received, String>) -> bool {
+    match result {
+        Ok(Received::Confirmed) => true,
+        Ok(Received::Uncertain(error)) => {
+            hold_unresolved(shell, &error);
+            false
+        }
+        Err(error) => {
+            log::warn!("tab handoff receiver: {error}");
+            if let Some(doc) = shell.current() {
+                let _ = session_recovery::remove_closed_tab(shell, doc.id);
+            }
+            shell.window.close();
+            false
+        }
+    }
+}
+
 pub(super) fn receive(shell: &Rc<Shell>, token: &str) {
     let Some(token) = Token::parse(token) else {
         return;
@@ -577,27 +616,20 @@ pub(super) fn receive(shell: &Rc<Shell>, token: &str) {
         let shell = shell.clone();
         spawn(async move {
             let result = receive_inner(&shell, token).await;
-            if result.is_ok() {
-                shell.handoff_pending.set(false);
-                shell.settings_view.set_transfer_pending(false);
-                if shell.settings_active() {
-                    let _ = next_frame().await;
-                    if shell.settings_active() && !shell.handoff_pending.get_untracked() {
-                        shell.settings_view.focus_after_handoff();
-                    }
-                } else {
-                    shell.restore_editor_focus();
-                }
-                session_recovery::checkpoint(&shell, true);
+            if !receiver_confirmed(&shell, result) {
                 return;
             }
-            if let Err(error) = result {
-                log::warn!("tab handoff receiver: {error}");
-                if let Some(doc) = shell.current() {
-                    let _ = session_recovery::remove_closed_tab(&shell, doc.id);
+            shell.handoff_pending.set(false);
+            shell.settings_view.set_transfer_pending(false);
+            if shell.settings_active() {
+                let _ = next_frame().await;
+                if shell.settings_active() && !shell.handoff_pending.get_untracked() {
+                    shell.settings_view.focus_after_handoff();
                 }
+            } else {
+                shell.restore_editor_focus();
             }
-            shell.window.close();
+            session_recovery::checkpoint(&shell, true);
         });
     });
 }
@@ -943,6 +975,73 @@ mod tests {
         core.mount_root(&nsh_core::element::Root::new::<PairedHandoffFixture>(|| ()));
         let _ = core.commit();
         assert!(ATTACHED.get());
+    }
+
+    #[component]
+    fn UnknownReceiptFixture() -> impl IntoElement {
+        let profile = WORKSPACE_SCOPE.with(|slot| slot.take().unwrap());
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for restore in [false, true] {
+            let shell = Shell::new();
+            assert!(
+                shell
+                    .settings
+                    .apply(settings::RESTORE, None, Some(restore.into()))
+            );
+            let path = session_recovery::claim_update_fixture(&shell, &profile).unwrap();
+            let text = "unconfirmed draft";
+            let source = NativeView::recover_file(
+                text.into(),
+                settings::new_document_format("utf-8", "LF").0,
+                texzi_document::Eol::Lf,
+                None,
+                None,
+            )
+            .unwrap();
+            let doc = shell.add_with_mode(source, None, Some(false));
+            assert!(doc.needs_close_confirmation());
+            shell.handoff_pending.set(true);
+            assert_eq!(session_recovery::can_keep_drafts(&shell), restore);
+            if restore {
+                worker
+                    .block_on(session_recovery::finish_retaining_drafts(&shell))
+                    .unwrap();
+            }
+            let saved = std::fs::read(&path).ok();
+            assert_eq!(saved.is_some(), restore);
+            assert!(!receiver_confirmed(
+                &shell,
+                Ok(Received::Uncertain("unreadable FINAL".into()))
+            ));
+            assert!(shell.handoff_pending.get());
+            assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc));
+            assert!(doc.needs_close_confirmation());
+            assert_eq!(
+                doc.source.current_body().unwrap().to_utf8(),
+                text.as_bytes()
+            );
+            assert_eq!(std::fs::read(&path).ok(), saved);
+        }
+        ATTACHED.set(true);
+        view()
+    }
+
+    #[test]
+    fn unresolved_final_preserves_the_protected_draft_with_or_without_recovery() {
+        let profile = handoff_test_directory();
+        WORKSPACE_SCOPE.with(|slot| slot.replace(Some(profile.clone())));
+        ATTACHED.set(false);
+        let mut core =
+            nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(800.), px(600.)));
+        core.mount_root(&nsh_core::element::Root::new::<UnknownReceiptFixture>(
+            || (),
+        ));
+        let _ = core.commit();
+        assert!(ATTACHED.get());
+        drop(core);
+        std::fs::remove_dir_all(profile).unwrap();
     }
 
     #[component]
@@ -1316,7 +1415,7 @@ mod tests {
     }
 }
 
-async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
+async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, String> {
     let (claim, body) = Claim::<Payload>::open(token).map_err(|error| error.to_string())?;
     let (expected, _workspace_pin) = match claim.payload() {
         Payload::Document { file, state } => {
@@ -1352,13 +1451,9 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
     verify_settings_workspace(shell, claim.payload())?;
     claim.acknowledge().map_err(|error| error.to_string())?;
     let mut accepted = false;
-    let mut completed = false;
     loop {
         match claim.decision().map_err(|error| error.to_string())? {
             Decision::Abort => {
-                if completed && let Some(doc) = &expected {
-                    let _ = session_recovery::remove_closed_tab(shell, doc.id);
-                }
                 let _ = claim.finish();
                 return Err("原窗口已取消交接".into());
             }
@@ -1370,9 +1465,7 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
                 claim.accept().map_err(|error| error.to_string())?;
                 accepted = true;
             }
-            Decision::Commit
-                if !completed && claim.released().map_err(|error| error.to_string())? =>
-            {
+            Decision::Commit if claim.released().map_err(|error| error.to_string())? => {
                 verify_settings_workspace(shell, claim.payload())?;
                 if let Some(doc) = &expected
                     && session_recovery::can_keep_drafts(shell)
@@ -1387,20 +1480,21 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
                             .map_err(|error| error.to_string())?;
                     }
                 }
-                claim.complete().map_err(|error| error.to_string())?;
-                completed = true;
-            }
-            Decision::Commit if completed => {
-                match claim
-                    .poll_final(Instant::now() >= deadline)
-                    .map_err(|e| e.to_string())?
-                {
-                    Decision::Commit => {
-                        let _ = claim.finish();
-                        return Ok(());
+                // Even an ambiguous COMPLETED write must go through FINAL:
+                // the sender could already have observed the durable receipt.
+                let failed = claim.complete().is_err();
+                loop {
+                    match claim.poll_final(failed || Instant::now() >= deadline) {
+                        Ok(Decision::Commit) => {
+                            let _ = claim.finish();
+                            return Ok(Received::Confirmed);
+                        }
+                        Ok(Decision::Abort) => return Err("标签交接已取消".into()),
+                        Ok(Decision::Pending) => {
+                            let _ = next_frame().await;
+                        }
+                        Err(error) => return Ok(Received::Uncertain(error.to_string())),
                     }
-                    Decision::Abort => return Err("原窗口未完成交接".into()),
-                    Decision::Pending => {}
                 }
             }
             _ => {}

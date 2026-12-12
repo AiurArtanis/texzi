@@ -1,8 +1,8 @@
 //! A local, one-shot offer between two Texzi workbench processes.
 //!
-//! Only the originating process makes the final decision. The receiver first
-//! mounts a read-only copy and then acknowledges the exact offer. A failed or
-//! missing acknowledgement leaves the originating editor as the owner.
+//! Only the origin can commit ownership. After durable receipt, a timed-out
+//! receiver competes for the same write-once final marker with an abort.
+//! It must not discard the received document unless that abort is certain.
 
 use crate::editor_owner::{MAX_RECOVERY_TEXT_BYTES, check_recovery_text_size};
 use std::{
@@ -43,6 +43,8 @@ const ACCEPTED: &str = "accepted.json";
 const RELEASED: &str = "released.json";
 const COMPLETED: &str = "completed.json";
 const FINAL: &str = "final.json";
+const ABORT_STAGING: &str = "final.abort.tmp";
+const ORIGIN_ABORT_STAGING: &str = "final.origin-abort.tmp";
 const MARKERS: [&str; 6] = [ACK, DECISION, ACCEPTED, RELEASED, COMPLETED, FINAL];
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -371,13 +373,16 @@ impl Exchange {
     }
 
     fn mark(&self, name: &str, decision: Decision) -> io::Result<()> {
+        self.mark_via(name, decision, staged_marker(name))
+    }
+
+    fn mark_via(&self, name: &str, decision: Decision, staging: String) -> io::Result<()> {
         let marker = Marker {
             token: self.token.clone(),
             fingerprint: self.fingerprint,
             decision,
         };
         let bytes = serde_json::to_vec(&marker)?;
-        let staging = staged_marker(name);
         let mut writer = new_file(&self.directory, &staging)?;
         let written = writer.write_all(&bytes).and_then(|()| writer.sync_all());
         drop(writer);
@@ -421,6 +426,18 @@ impl Exchange {
         Ok(self.read_marker(COMPLETED)? == Some(Decision::Commit))
     }
 
+    // A failed move alone says nothing about which side owns the handoff.
+    // Re-read the exact token and payload digest before accepting a winner.
+    fn publish_final(&self, decision: Decision, staging: String) -> io::Result<Decision> {
+        match self.mark_via(FINAL, decision, staging) {
+            Ok(()) => Ok(decision),
+            Err(error) => match self.read_marker(FINAL)? {
+                Some(winner @ (Decision::Commit | Decision::Abort)) => Ok(winner),
+                _ => Err(error),
+            },
+        }
+    }
+
     fn completion_acknowledged(&self) -> io::Result<bool> {
         Ok(self.read_marker(FINAL)? == Some(Decision::Commit))
     }
@@ -430,6 +447,8 @@ impl Exchange {
             return Err(invalid("transfer directory changed"));
         }
         // Keep the claim in place through the last control-file removal.
+        remove_entry(&self.directory, ABORT_STAGING)?;
+        remove_entry(&self.directory, ORIGIN_ABORT_STAGING)?;
         for name in MARKERS {
             remove_entry(&self.directory, &staged_marker(name))?;
             remove_entry(&self.directory, name)?;
@@ -488,7 +507,13 @@ impl Offer {
         match initial {
             Decision::Pending => self.0.mark(DECISION, Decision::Abort)?,
             Decision::Commit if self.0.released()? => {
-                self.0.mark(FINAL, Decision::Abort)?;
+                if self
+                    .0
+                    .publish_final(Decision::Abort, ORIGIN_ABORT_STAGING.into())?
+                    != Decision::Abort
+                {
+                    return Err(invalid("transfer already committed"));
+                }
             }
             Decision::Commit => self.0.mark(RELEASED, Decision::Abort)?,
             Decision::Abort => {}
@@ -528,7 +553,13 @@ impl Offer {
         if self.0.decision()? != Decision::Commit || !self.0.completed()? {
             return Err(invalid("destination has not durably received the tab"));
         }
-        self.0.mark(FINAL, Decision::Commit)?;
+        if self
+            .0
+            .publish_final(Decision::Commit, staged_marker(FINAL))?
+            != Decision::Commit
+        {
+            return Err(invalid("receiver cancelled the transfer"));
+        }
         self.1.store(true, Ordering::Release);
         Ok(())
     }
@@ -634,22 +665,25 @@ impl<T: DeserializeOwned> Claim<T> {
         self.exchange.completion_acknowledged()
     }
 
-    // Map the post-COMPLETED action: timeout currently closes the receiver.
+    /// After publishing COMPLETED never infer ownership from an expired timer.
     pub(crate) fn poll_final(&self, expired: bool) -> io::Result<Decision> {
-        if self.completion_acknowledged()? {
-            Ok(Decision::Commit)
-        } else if expired {
-            Ok(Decision::Abort)
-        } else {
-            Ok(Decision::Pending)
+        match self.exchange.read_marker(FINAL)? {
+            Some(Decision::Pending) => Err(invalid("invalid final decision")),
+            Some(decision) => Ok(decision),
+            None if expired => self
+                .exchange
+                .publish_final(Decision::Abort, ABORT_STAGING.into()),
+            None => Ok(Decision::Pending),
         }
     }
 
-    /// Only the receiver reclaims a completed exchange. A pending offer still
-    /// belongs to its originating window.
     pub(crate) fn finish(self) -> io::Result<()> {
-        if self.decision()? != Decision::Abort && !self.completion_acknowledged()? {
-            return Err(invalid("cannot remove a pending transfer"));
+        // The sender might already have staged a commit. Keep FINAL Abort
+        // until that sender has observed its exact child's exit and reclaimed.
+        if !self.completion_acknowledged()?
+            && (self.exchange.completed()? || self.decision()? != Decision::Abort)
+        {
+            return Err(invalid("cannot remove an unsettled transfer"));
         }
         self.exchange.reclaim()
     }
@@ -734,6 +768,67 @@ mod tests {
         );
         assert!(closed.get() && sent.is_err());
         assert_eq!(marker, Some(Decision::Abort));
+    }
+
+    #[test]
+    fn commit_wins_even_if_timeout_already_started_and_origin_rechecks() {
+        let root = directory();
+        let (origin, receiver) = completed_pair(&root);
+        assert_eq!(receiver.poll_final(false).unwrap(), Decision::Pending);
+        origin.acknowledge_completion().unwrap();
+        // The losing writer must resolve an AlreadyExists against the bound receipt.
+        assert_eq!(
+            receiver
+                .exchange
+                .publish_final(Decision::Abort, ABORT_STAGING.into())
+                .unwrap(),
+            Decision::Commit
+        );
+        assert_eq!(receiver.poll_final(true).unwrap(), Decision::Commit);
+        origin.acknowledge_completion().unwrap();
+        assert!(origin.abort().is_err());
+        receiver.finish().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn receiver_abort_survives_finish_and_repeated_source_decisions() {
+        let root = directory();
+        let (offer, receiver) = completed_pair(&root);
+        drop(new_file(&offer.0.directory, ORIGIN_ABORT_STAGING).unwrap());
+        assert_eq!(receiver.poll_final(true).unwrap(), Decision::Abort);
+        assert!(receiver.finish().is_err());
+        assert!(offer.acknowledge_completion().is_err());
+        offer.abort().unwrap();
+        assert_eq!(offer.0.read_marker(FINAL).unwrap(), Some(Decision::Abort));
+        assert!(offer.acknowledge_completion().is_err());
+        offer.reclaim_after_receiver_exit().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn failed_abort_and_foreign_final_do_not_authorize_retirement() {
+        let root = directory();
+        let (offer, receiver) = completed_pair(&root);
+        drop(new_file(&offer.0.directory, ABORT_STAGING).unwrap());
+        assert!(receiver.poll_final(true).is_err());
+        assert_eq!(offer.0.read_marker(FINAL).unwrap(), None);
+        let wrong = Marker {
+            token: offer.token().clone(),
+            fingerprint: [0; 32],
+            decision: Decision::Commit,
+        };
+        fs::write(
+            offer.0.directory.join(FINAL),
+            serde_json::to_vec(&wrong).unwrap(),
+        )
+        .unwrap();
+        assert!(receiver.poll_final(true).is_err());
+        assert!(offer.acknowledge_completion().is_err());
+        assert!(receiver.finish().is_err());
+        assert!(offer.0.directory.join(REQUEST).exists());
+        offer.reclaim_after_receiver_exit().unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]
@@ -965,7 +1060,13 @@ mod tests {
                 },
             );
         });
-        receiver.finish().unwrap();
+        if receiver.completion_acknowledged().unwrap() {
+            receiver.finish().unwrap();
+        } else {
+            assert!(receiver.finish().is_err());
+            assert_eq!(offer.0.read_marker(FINAL).unwrap(), Some(Decision::Abort));
+            offer.reclaim_after_receiver_exit().unwrap();
+        }
         fs::remove_dir(root).unwrap();
     }
 
