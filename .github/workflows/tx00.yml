@@ -25,23 +25,9 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: R18 first scoped Source workspace
-        id: first
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py first
-      - name: R18 repeat on fresh profile
-        id: repeat
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.first.outputs.qualified == 'true' }}
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py repeat
       - name: Public v0.6.0 same Source workspace
         id: public_first
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.first.outputs.qualified == 'true' && steps.repeat.outputs.qualified == 'true' }}
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -53,6 +39,20 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python -I -B scripts/qa_v061_source_write.py public-repeat
+      - name: R18 first scoped Source workspace
+        id: first
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.public_repeat.outputs.qualified == 'true' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa_v061_source_write.py first
+      - name: R18 repeat on fresh profile
+        id: repeat
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.first.outputs.qualified == 'true' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa_v061_source_write.py repeat
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
