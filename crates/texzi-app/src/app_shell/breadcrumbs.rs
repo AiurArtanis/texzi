@@ -417,18 +417,16 @@ pub(super) fn render(shell: Rc<Shell>) -> impl IntoElement {
 
 pub(super) fn render_title(shell: Rc<Shell>) -> impl IntoElement {
     // Spare width belongs to the caption underneath. Keep child links and tooltips interactive.
+    let panel = shell.panel;
     render_for(shell, None, PointerEvents::BoxNone)
+        .accessibility_elements_hidden(super::spotlight_covers_controls(panel))
 }
 
 pub(super) fn render_document(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
     render_for(shell, Some(doc), PointerEvents::Auto)
 }
 
-fn render_for(
-    shell: Rc<Shell>,
-    document: Option<Rc<Document>>,
-    hit: PointerEvents,
-) -> impl IntoElement {
+fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>, hit: PointerEvents) -> View {
     let source = shell.clone();
     let resolved = computed(move || {
         let doc = document.clone().or_else(|| source.current())?;

@@ -5262,7 +5262,11 @@ fn title_bar(
                     let shell = shelf_switch.clone();
                     move || shell.is_bookshelf() && !shell.compact_menu()
                 },
-                move || bookshelf_controls(shelf_switch.clone()),
+                move || {
+                    bookshelf_controls(shelf_switch.clone()).accessibility_elements_hidden(
+                        spotlight_covers_controls(shelf_switch.panel),
+                    )
+                },
             )),
     )
     .child(when(
@@ -5271,7 +5275,7 @@ fn title_bar(
     ))
 }
 
-fn bookshelf_controls(shell: Rc<Shell>) -> impl IntoElement {
+fn bookshelf_controls(shell: Rc<Shell>) -> View {
     let width = shell.clone();
     view()
         .flex_row()
@@ -6057,9 +6061,9 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         }))
 }
 
-// A scrim blocks pointer hits, but UI Automation can still focus a tab
-// through a retained provider. Hide the tab rows, never the title trigger.
-fn spotlight_covers_tabs(panel: Signal<String>) -> impl Fn() -> bool {
+// A pointer scrim alone leaves underlying controls reachable by retained UIA
+// providers. Keep the title toggle and Spotlight itself outside these subtrees.
+fn spotlight_covers_controls(panel: Signal<String>) -> impl Fn() -> bool {
     move || panel.with(|mode| mode == SPOTLIGHT_PANEL)
 }
 
@@ -6075,6 +6079,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
     let right = s.window.clone();
     view()
         .element_ref(&s.goto_line.chrome_focus())
+        .accessibility_elements_hidden(spotlight_covers_controls(s.panel))
         .h(px(metric("tabTrack")))
         .flex_shrink_0()
         .items_center()
@@ -6094,23 +6099,14 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                     .h(px(metric("title")))
             },
         )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .h_full()
-                .child(frame_context::region(
-                    s.clone(),
-                    view()
-                        .size_full()
-                        .test_id("texzi.frame.tabs")
-                        .accessibility_elements_hidden(spotlight_covers_tabs(s.panel))
-                        .child(tab_actions::modern_tab_strip(
-                            s.tab_drag.strip,
-                            workbench_tabs(s, false),
-                        )),
-                )),
-        )
+        .child(view().flex_1().min_w(px(0.0)).h_full().child(
+            frame_context::region(
+                s.clone(),
+                view().size_full().test_id("texzi.frame.tabs").child(
+                    tab_actions::modern_tab_strip(s.tab_drag.strip, workbench_tabs(s, false)),
+                ),
+            ),
+        ))
         .child(
             icon_button(ADD_ICON, "新建标签", 32.0, 16.0)
                 .ml(px(4.0))
@@ -6246,6 +6242,7 @@ fn compact_bookshelf_row(shell: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> im
     view()
         .flex_row()
         .items_center()
+        .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
         .h(px(COMPACT_BOOKSHELF_HEIGHT))
         .flex_shrink_0()
         .pl(move || px(8.0 + rail.get().header_inset()))
@@ -6571,10 +6568,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                 .flex_row()
                 .flex_1()
                 // Include the compact drawer header, which is outside the tab list.
-                .accessibility_elements_hidden({
-                    let mode = s.panel;
-                    move || mode.with(|name| name == SPOTLIGHT_PANEL)
-                })
+                .accessibility_elements_hidden(spotlight_covers_controls(s.panel))
                 // The second header row keeps its own layout and reserves the
                 // left gutter. Only the activity rail occupies that gutter.
                 .mt(move || px(-rail_overlap.get()))
@@ -6822,6 +6816,7 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
     fullscreen_zen::animate_chrome(
         view()
             .element_ref(&shell.goto_line.chrome_focus())
+            .accessibility_elements_hidden(spotlight_covers_controls(shell.panel))
             .h(px(metric("status")))
             .flex_shrink_0()
             .flex_row()
