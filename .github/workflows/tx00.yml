@@ -25,34 +25,30 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Public v0.6.0 same Source workspace
-        id: public_first
+      - name: Observe below-budget file and command scopes
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py public-first
-      - name: Public repeat on fresh profile
-        id: public_repeat
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.public_first.outputs.qualified == 'true' }}
+        run: python -I -B scripts/qa-v061-outline.py scan-1999
+      - name: Observe at-limit file scope and deferred warning
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py public-repeat
-      - name: R18 first scoped Source workspace
-        id: first
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.public_repeat.outputs.qualified == 'true' }}
+        run: python -I -B scripts/qa-v061-outline.py scan-2000
+      - name: Observe light settings category faces
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py first
-      - name: R18 repeat on fresh profile
-        id: repeat
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' && steps.first.outputs.qualified == 'true' }}
+        run: python -I -B scripts/qa-v061-outline.py settings-face-light
+      - name: Observe dark settings category faces
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa_v061_source_write.py repeat
+        run: python -I -B scripts/qa-v061-outline.py settings-face-dark
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

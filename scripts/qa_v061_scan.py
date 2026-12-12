@@ -26,13 +26,15 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
         (root/"evidence"/name).write_bytes(raw)
         rec.setdefault("images",{})[tag]={"file":name,"sha256":hashlib.sha256(raw).hexdigest()}
     def read(tag):
-        ns=snap(tag);info={"time":time.monotonic(),"cards":[],"resultCounts":[],"active":[],"numbered":[],"hints":[],"scope":[]}
+        ns=snap(tag);info={"time":time.monotonic(),"cards":[],"resultCounts":[],"active":[],"numbered":[],"hints":[],"scope":[],"commandsScope":[],"limitFooter":[]}
         for n in ns:
             name=n.get("name") or "";role=n.get("role") or ""
             if name==warning or autoid(n)=="texzi.notifications.card":info["cards"].append(simple(n))
             if re.fullmatch(r"\d+ 项结果",name):info["resultCounts"].append(name)
-            if re.search(r"上限|不全|截断|不完整|仅显示|未显示|扫描|正在搜索",name):info["hints"].append(simple(n))
+            if re.search(r"上限|不全|截断|不完整|仅显示|未显示|未列出|扫描|正在搜索",name):info["hints"].append(simple(n))
             if not visible(n):continue
+            if "部分结果未列出" in name:info["limitFooter"].append(simple(n))
+            if name=="搜索范围：命令":info["commandsScope"].append(simple(n))
             if name==scope:info["scope"].append(simple(n))
             if target in name and role in ("listitem","option","button"):info["active"].append(simple(n))
             if re.search(r"qa-\d{4}\.md",name) and role in ("option","listitem","button"):
@@ -53,6 +55,18 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
         if len(b["scope"])==1 and "selected" in (b["scope"][0]["states"] or []) and (b["resultCounts"]==["2000 项结果"] or (i>=2 and b["numbered"])): break
         time.sleep(.3)
     photo("file-results")
+    ns,b=read("before-commands")
+    require(len(b["commandsScope"])==1 and b["resultCounts"]==["2000 项结果"],"settled file and command scope unavailable")
+    invoke(ns,"搜索范围：命令")
+    ns,b=read("command-results")
+    require(len(b["commandsScope"])==1 and "selected" in (b["commandsScope"][0]["states"] or []),"command scope not selected")
+    photo("command-results")
+    ns,b=read("before-files-again")
+    invoke(ns,scope)
+    for i in range(6):
+        ns,b=read("restored-files-"+str(i))
+        if b["resultCounts"]==["2000 项结果"] and len(b["scope"])==1 and "selected" in (b["scope"][0]["states"] or []):break
+        time.sleep(.25)
     ns,b=read("before-return")
     hits=[n for n in b["active"] if n["role"] in ("listitem","option") and (n["name"]==target or n["name"].startswith(target+" "))]
     rec["stage"]="unique-open-file-result"

@@ -17,14 +17,14 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "49eeacc20549ef5a0b9029e0af19f081bce77383"
-TREE = "350abbe1af14f2e56413e221dcf6d96983747a9f"
-COMMIT = "54ec20b5d5fc9eb53926e5c027b952697a9c08a1"
-RUN = 48925594606
-ARTIFACT = 16596053659
-OUTER = "c5cec4b3f6c0415775122c3ad92709ae50fedf4737ecf6efd43ccdded8c62943"
-PORTABLE = "a7f0055b12c5cd9c07f9c53ba656cc4410a6f69a4a21267b5e5a5ccec6b5feaf"
-TEXZI = "0d668ee200580aea8e977042d11e95b9de87a2af960043005ce60ca6f5010543"
+HEAD = "a1edac1438f33f3952ce48a6154aa48d9c80a9d9"
+TREE = "7549e0e19d634796e08bded4d3de0ff77fd7fff2"
+COMMIT = "dc7f9c03dffeecbb5d688bfad6a45d7860ce2058"
+RUN = 48931531124
+ARTIFACT = 16598947124
+OUTER = "75db4fb858bd6639d791dfa366b9aeb6b785a8ade3b96c329c896247f346f91a"
+PORTABLE = "ac77fa50d573faff08ec9dc439d618c1455265d582b032b96dd796c69e30170d"
+TEXZI = "41d2e782310d971bc3193ef6b83fd78f8dcb5fa267053dd9e7c0287dd19fdf74"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
@@ -337,6 +337,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
+    face_case=rec["case"] in ("settings-face-light","settings-face-dark")
     panel_case=rec["case"] in ("outline-left","outline-right","outline-narrow")
     scan_case=rec["case"].startswith("scan-")
     settings_case=rec["case"] in ("settings-empty","settings-split")
@@ -364,7 +365,7 @@ def observe(root, rec):
         require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
                 "private child not bound")
         env[k] = str(target)
-    if omni or scan_case or settings_case or panel_case or rec["case"]=="settings-peer" or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
+    if omni or scan_case or settings_case or panel_case or face_case or rec["case"]=="settings-peer" or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
         for key in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
             target=Path(env[key])/rec["case"]
             target.mkdir()
@@ -394,7 +395,7 @@ def observe(root, rec):
         peer["run"](rec,root,private,env,app,session,desk,ad,require,walk,visible,autoid)
         require(all(x["natural"] and x["empty"] and x["fileUnchanged"] for x in rec["cleanup"].values()),"peer cleanup")
         return
-    project = private / ("QA061-"+rec["case"] if omni or scan_case or settings_case or panel_case or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
+    project = private / ("QA061-"+rec["case"] if omni or scan_case or settings_case or panel_case or face_case or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
     doc = project / "QA120-outline.md"
@@ -464,7 +465,7 @@ def observe(root, rec):
     for key in ("LOCALAPPDATA","XDG_CONFIG_HOME"):
         env[key]=env["APPDATA"]
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
-    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book else "modern","appearance.theme":"dark" if rec["case"]=="blitz-dark" else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
     files = [doc, guard] if not omni and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
@@ -500,7 +501,7 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
-            return actual==title or (settings_case and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
+            return actual==title or ((settings_case or face_case) and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
             r=row()
             pid=W.DWORD()
@@ -565,7 +566,12 @@ def observe(root, rec):
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
-        if panel_case:
+        if face_case:
+            import runpy
+            allow_settings_title=True
+            faces=runpy.run_path(str(Path(__file__).with_name("qa_v061_settings_face.py")))
+            faces["observe"](rec,snap,invoke,visible,check,ad,app,wid,root,private,row,require)
+        elif panel_case:
             panel_suite["observe"](rec,snap,invoke,ad,check,row,visible,autoid,require,root,private,app,hwnd,wid)
         elif scan_case:
             scan_suite["observe"](rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid,zone)
@@ -720,10 +726,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-left","outline-right","outline-narrow","settings-peer"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
