@@ -25,13 +25,13 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Verify title menu Save restores the Rich selection and input focus
+      - name: Compare fresh blank startup, New tab and first one-byte Save As
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
-          foreach ($arm in 'save-direct','save-folder') {
+          foreach ($arm in 'empty-r32','empty-public') {
             python -I -B scripts/qa-v061-outline.py $arm
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

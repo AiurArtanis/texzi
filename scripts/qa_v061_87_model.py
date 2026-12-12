@@ -1,296 +1,300 @@
-"""Post-R31 Save focus offline predicates only. No GUI, process, file or desktop operations.
-
-The caller owns generation/desktop checks before and after every AD command.
-Consume a complete 1.3.1 snapshot (wire 2.6 data), never a cached ref or label.
-"""
-from copy import deepcopy
-from hashlib import sha256
-from pathlib import PureWindowsPath
-import re
-
-
-A = 'active-87.md'
-NEIGHBOR = 'neighbor.md'
-SEED = b'# Start87\n\nRECOVERY87ACTIVE\n'
-GOLD = b'# Start87\n\n**RECOVERY87ACTIVE**\n'
-GUARD = b'QA87 GUARD 271828\n'
-ARMS = {'single-small': (), 'single-rich': ('inactive-02.md', 'inactive-03.md', 'inactive-04.md')}
-BACKGROUND = {
-    'inactive-02.md': (524288, '88519df8371efaecff50e96f5c3b34db7e960913b98f9f7214c21ce859b7b595'),
-    'inactive-03.md': (1048576, '1bce60e5d6b868d04db1c1317c81d436c935d0e72a5d3bc7b7c2f9f21e2a847a'),
-    'inactive-04.md': (2097152, 'dae3f559854bcf806e9a0ed56456f1950b6973c7eff87a7a5877cdc985bb334a'),
-}
-
-
-def need(ok, why):
-    if not ok:
-        raise ValueError(why)
-
-
-def with_selection(record, arm, fixtures):
-    """Copy the original seed's 900000010.json in memory, before its final serialization."""
-    rec = deepcopy(record)
-    names = (A, *ARMS[arm])
-    need(rec['version'] == rec['active'] == 1 and rec['split'] is rec['folder'] is None
-         and not rec['sidebar'] and rec['placement'] is None, 'wrong workspace')
-    root = PureWindowsPath(fixtures)
-    need(root.is_absolute() and root.name == 'fixtures' and '..' not in root.parts, 'wrong root')
-    for i, (tab, name) in enumerate(zip(rec['tabs'], names, strict=True), 1):
-        raw = str(root / name).encode('utf-16le')
-        need(tab['id'] == i and tab['draft'] is tab['blank'] is None
-             and tab['view'] == {'rich': True, 'zoom_percent': 100}
-             and tab['path'] == [int.from_bytes(raw[j:j+2], 'little') for j in range(0, len(raw), 2)],
-             'wrong tab')
-    rec['tabs'][0]['view']['selection'] = [[[11, 27]], 0]
-    return rec
-
-
-def walk(n):
-    yield n
-    for child in n.get('children', []):
-        yield from walk(child)
-
-
-def visible(n):
-    b = n.get('bounds') or {}
-    return b.get('width', 0) > 0 and b.get('height', 0) > 0 and 'offscreen' not in n.get('states', [])
-
-
-def one(it, label):
-    matches = list(it)
-    need(len(matches) == 1, label)
-    return matches[0]
-
-
-def named(tree, role, name):
-    return one((n for n in walk(tree) if n.get('role') == role and n.get('name') == name
-                and visible(n)), name)
-
-
-def surface(tree, key):
-    return one((n for n in walk(tree) if n.get('native_id') == {'kind': 'automation_id', 'value': key}
-                and visible(n)), key)
-
-
-def checked_ref(tree, n, sid, capability):
-    ref = n.get('ref_id') or ''
-    need(isinstance(sid, str) and sid and re.fullmatch('@' + re.escape(sid) + r':e[0-9]+', ref)
-         and sum(m.get('ref_id') == ref for m in walk(tree)) == 1
-         and not n.get('identity_unproven') and visible(n) and 'disabled' not in n.get('states', [])
-         and capability in n.get('available_actions', []), 'stale or ineligible reference')
-    return ref
-
-
-def toolbar(tree, sid):
-    bar = surface(tree, 'texzi.rich.sticky-toolbar')
-    mode = named(bar, 'button', '富文本模式')
-    need('selected' in mode.get('states', []), 'not Rich')
-    named(bar, 'button', '切换到纯文本')
-    bold = named(tree, 'button', '粗体')
-    need(bold is named(bar, 'button', '粗体') and bold['bounds']['width'] == bold['bounds']['height'] == 29,
-         'wrong toolbar or geometry')
-    return checked_ref(tree, bold, sid, 'Click'), 'selected' in bold.get('states', [])
-
-
-def editor(tree):
-    scroll = surface(tree, 'rich-editor-document-scroll')
-    body = document87(scroll)
-    field = one((n for n in walk(tree) if n['role'] == 'textfield' and 'focused' in n.get('states', [])),
-                'editor focus')
-    need(visible(field) and not field.get('identity_unproven') and 'SetValue' in field.get('available_actions', [])
-         and not {'disabled', 'readonly', 'read_only', 'protected'}.intersection(field['states']), 'blocked field')
-    f = field['bounds']
-    v = scroll['bounds']
-    need(all(v[k] <= f[k] and f[k]+f[size] <= v[k]+v[size] for k,size in [('x','width'),('y','height')]),
-         'focus outside document viewport')
-    return body['bounds'], f
-
-
-def menu_item(tree, sid, stage):
-    root = named(tree, 'menubutton', '菜单')
-    if stage == 'menu':
-        need('expanded' not in root.get('states', []), 'menu already open')
-        return checked_ref(tree, root, sid, 'Click')
-    need('expanded' in root.get('states', []), 'menu not open')
-    need(stage in ('file', 'save'), 'unknown menu phase')
-    file = named(tree, 'menuitem', '文件')
-    if stage == 'file':
-        need('expanded' not in file.get('states', []), 'already expanded')
-        return checked_ref(tree, file, sid, 'Expand')
-    need('expanded' in file.get('states', []), 'file menu not open')
-    return checked_ref(tree, named(tree, 'menuitem', '保存'), sid, 'Click')
-
-
-def qualified(data, app, wid, phase, folder, search):
-    """Expected order: before, edited, file, save, saved. No action is sent here."""
-    need(phase in ('before', 'edited', 'file', 'save', 'saved'), 'wrong phase')
-    tree, sid = data['tree'], data['snapshot_id']
-    dirty = phase in ('edited', 'file', 'save')
-    title = ('● ' if dirty else '') + A + (' — fixtures' if folder else '') + ' — texzi'
-    need(data['complete'] is True and data['app'].casefold() == app.casefold()
-         and data['window']['id'] == wid and tree['role'] == 'window' and tree['name'] == title
-         and not any(n['role'] in ('dialog', 'alert') and visible(n) for n in walk(tree)), 'scope or title')
-    tab = A + ('（未保存）' if dirty else '（已保存）')
-    selected_tabs = [n for n in walk(tree) if n.get('role') == 'button' and visible(n)
-                     and 'selected' in n.get('states', [])
-                     and (n.get('name') or '').endswith(('（未保存）', '（已保存）', '（未落盘）'))]
-    need(one(selected_tabs, 'active tab count') is named(tree, 'button', tab), 'inactive tab')
-    if phase in ('file', 'save'):
-        return {'phase': phase, 'ref': menu_item(tree, sid, phase)}
-    named(tree, 'button', '命令面板（Spotlight）')
-    ref, selected = toolbar(tree, sid)
-    need(selected == (phase != 'before'), 'unexpected bold state')
-    col = 17 if phase == 'before' else 19
-    status = f'转到行与列，当前第 3 行第 {col} 列，已选中 16 个字符，快捷键 Ctrl+G'
-    positions = [n.get('name') for n in walk(tree) if n['role'] == 'button' and visible(n)
-                 and (n.get('name') or '').startswith(('转到行/列（当前：','转到行与列，当前第 '))]
-    need(positions == [status], 'wrong selection or cursor')
-    if search:
-        document87(surface(tree,'rich-editor-document-scroll'))
-        return {'phase':'search'}
-    body, field = editor(tree)
-    need(only_focus(tree)['role']=='textfield' and not application_popup(tree), 'focus outside Rich or menu open')
-    need(not any(n.get('native_id',{}).get('value')=='rich-editor-document-scroll.secondary' for n in walk(tree) if n.get('native_id')), 'second editor')
-    return {'phase': phase, 'ref': ref if phase == 'before' else
-            menu_item(tree, sid, 'menu') if phase == 'edited' else None,
-            'bold': selected, 'status': status, 'body': body, 'field': field}
-
-
-def files(arm, samples, saved):
-    """Caller supplies exact bytes from same-handle reads and independently verifies NTFS identities."""
-    need(type(saved) is bool and set(samples) == {A, NEIGHBOR, *ARMS[arm]}, 'wrong file set')
-    need(samples[A] == (GOLD if saved else SEED) and samples[NEIGHBOR] == GUARD, 'active or neighbor changed')
-    for name in ARMS[arm]:
-        raw = samples[name]
-        need((len(raw), sha256(raw).hexdigest()) == BACKGROUND[name], 'inactive changed')
-    return {name: (len(raw), sha256(raw).hexdigest()) for name,raw in samples.items()}
-
-
-def window_ms(origin, first, hz, *, negative=None, causal=None):
-    """Bound a transition. A negative is usable only for a known monotone condition."""
-    def valid(v):
-        return len(v) == 2 and all(type(i) is int for i in v) and 0 <= v[0] <= v[1]
-    need(type(hz) is int and hz > 0 and valid(origin) and valid(first) and first[0] >= origin[1], 'clock')
-    start = origin[0]
-    if causal is not None:
-        need(type(causal) is int and origin[1] <= causal <= first[0], 'causal order')
-        start = causal
-    if negative is not None:
-        need(valid(negative) and negative[1] <= first[0], 'observation order')
-        start = max(start, negative[0])
-    return [round(max(0, start-origin[1])*1000/hz, 4), round((first[1]-origin[0])*1000/hz, 4)]
-
-
-def document87(scroll, facts=None):
-    """Return the document node or fail closed. A diagnostic dict never grants a click."""
-    def visible(n):
-        b = n.get('bounds') or {}
-        return (b.get('width', 0) > 0 and b.get('height', 0) > 0
-                and 'offscreen' not in n.get('states', []))
-
-    def single(items, reason):
-        found = list(items)
-        if len(found) != 1 or found[0].get('identity_unproven'):
-            raise ValueError(reason)
-        return found[0]
-
-    if (scroll.get('native_id') != {'kind': 'automation_id', 'value': 'rich-editor-document-scroll'}
-            or scroll.get('identity_unproven') or not visible(scroll)):
-        raise ValueError('document viewport')
-    body = single((n for n in scroll.get('children', [])
-                   if n.get('role') == 'button' and visible(n)), 'document owner')
-    text = body.get('name') or ''
-    plain = 'Start87 RECOVERY87ACTIVE'
-    rows = '富文第 1 行，源码第 1 行 富文第 2 行，源码第 3 行'
-    names = {plain: 'plain', plain + ' ' + rows: 'numbered'}
-    form = names.get(text)
-    if facts is not None:
-        raw = text.encode('utf-8')
-        facts.update(form=form, nameBytes=len(raw), nameSHA256=sha256(raw).hexdigest(),
-                     viewport=scroll['bounds'], body=body['bounds'])
-    if not form:
-        raise ValueError('document text or row mapping')
-    pending = list(scroll.get('children', []))
-    while pending:
-        n = pending.pop()
-        if n is not body and n.get('role') == 'button' and visible(n) and n.get('name') in names:
-            raise ValueError('duplicate document')
-        pending.extend(n.get('children', []))
-    fold = single((n for n in body.get('children', []) if visible(n) and
-                   n.get('native_id') == {'kind': 'automation_id', 'value': 'rich-editor-leading-fold'}),
-                  'heading marker')
-    if fold.get('role') != 'button' or fold.get('name') != '折叠正文 · Start87':
-        raise ValueError('wrong or closed heading')
-    for axis, size in [('x', 'width'), ('y', 'height')]:
-        pos = fold['bounds'][axis] + fold['bounds'][size] / 2
-        if not all(b[axis] <= pos < b[axis] + b[size] for b in (scroll['bounds'], body['bounds'])):
-            raise ValueError('heading outside document viewport')
-    if facts is not None:
-        facts.update(fold=fold['bounds'], openStart87=True)
-    return body
-
-def only_focus(tree):
-    return one((n for n in walk(tree) if n['role']!='window' and 'focused' in n.get('states',[])),'no unique focus')
-
-def strict_action(tree,node,sid):
-    need(one((n for n in walk(tree) if n.get('role')==node['role'] and n.get('name')==node['name']),'duplicate action') is node,'wrong action')
-    return checked_ref(tree,node,sid,'Click')
-
-def sidebar(tree):
-    btn=named(tree,'button','在文件夹中搜索')
-    query=named(tree,'textfield','文件夹搜索文字')
-    need(visible(named(tree,'button','关闭文件夹搜索')) and 'selected' in btn.get('states',[]),'folder search not active')
-    need(not {'disabled','readonly','read_only','protected'}.intersection(query.get('states',[])) and
-         not query.get('identity_unproven'),'disabled folder search')
-    need(query['bounds']['x']+query['bounds']['width']<=surface(tree,'rich-editor-document-scroll')['bounds']['x'],'query outside sidebar')
-    return query
-
-def saved_check(row,edited):
-    need(not row['dirty'] and row['hasBody'] and row['focusedFields']==1,'saved focus missing')
-    need(row['menu']==[['菜单','menubutton',[]]] or
-         (len(row['menu'])==1 and row['menu'][0][:2]==['菜单','menubutton'] and
-          'expanded' not in row['menu'][0][2]),'menu not dismissed')
-    need(row['status']==[edited['status']]==['转到行与列，当前第 3 行第 19 列，已选中 16 个字符，快捷键 Ctrl+G'],'wrong saved cursor')
-    need(row['document']['openStart87'] and row['document']['body']==edited['body'],'not the original document')
-
-def reading(data,app,wid,phase,folder,edited=None):
-    need(phase in ('start','search','before','edited','file','save','saved'),'unknown phase')
-    need(folder or phase not in ('start','search'),'unexpected sidebar action')
-    tree=data['tree'];sid=data['snapshot_id']
-    checkphase='before' if phase in ('start','search') else phase
-    got=qualified(data,app,wid,checkphase,folder,phase=='search')
-    if phase=='start':
-        trigger=named(tree,'button','在文件夹中搜索')
-        need('selected' not in trigger.get('states',[]) and not any(v.get('name')=='文件夹搜索文字' and visible(v) for v in walk(tree)),'already open')
-        return dict(phase=phase,ref=strict_action(tree,trigger,sid),body=got['body'],field=got['field'])
-    if folder and phase in ('search','before','edited','saved'):
-        q=sidebar(tree)
-        if phase=='search':
-            need(only_focus(tree) is q,'folder query not exclusively focused')
-            active=named(tree,'button',A+'（已保存）')
-            need('selected' in active['states'],'not current tab')
-            return dict(phase=phase,ref=strict_action(tree,active,sid),sidebar=q['bounds'])
-        need(only_focus(tree) is not q,'focus in folder query')
-        got['sidebar']=q['bounds']
-    if phase=='saved':
-        need(edited and all(got.get(k)==edited.get(k) for k in ('field','body','status','bold','sidebar')),
-             'different document, selection, caret or sidebar')
-        need(not application_popup(tree),'menu still open')
-        need('expanded' not in named(tree,'menubutton','菜单').get('states',[]),'menu still expanded')
-        got['caret']=got['field']
-    return got
-
-def application_popup(tree):
-    # The native title bar owns its passive System item even with all app menus closed.
-    ignore=set()
-    def aid(value):return {'kind':'automation_id','value':value}
-    for bar in tree.get('children',[]):
-        if bar.get('role')!='group' or bar.get('native_id')!=aid('TitleBar'):continue
-        for sys in bar.get('children',[]):
-            if sys.get('role')!='menu' or sys.get('native_id')!=aid('SystemMenuBar') or sys.get('name')!='System':continue
-            options=sys.get('children',[])
-            if len(options)!=1:continue
-            item=options[0]
-            if item.get('name')=='System' and item.get('role')=='menuitem' and item.get('states')==['haspopup'] and not item.get('children'):
-                ignore.update((id(item),id(sys)))
-    return any(visible(n) and id(n) not in ignore and n.get('role') in ('menu','menuitem','menuitemradio','radiomenuitem','dialog') for n in walk(tree))
+"""Two owned, no-recovery startup cases. No alternate input or fallback actions."""
+import re,time
+def source_guard(ns,num,text,old,visible,autoid,require,rec,tag):
+    label='未命名-'+str(num)
+    expected=('● ' if text else '')+label+' — texzi'
+    def hits(label,role):return [n for n in ns if n.get('name')==label and n['role']==role and visible(n)]
+    def single(label,role):return len(hits(label,role))==1
+    col=len(text)+1
+    caret=(f'转到行/列（当前：行 1，列 {col}）' if old else f'转到行与列，当前第 1 行第 {col} 列，快捷键 Ctrl+G')
+    state='未保存' if text else '未落盘'
+    selected=[n for n in ns if n['role']=='button' and 'selected' in n.get('states',[]) and visible(n) and re.fullmatch(r'未命名-[0-9]+（(?:未落盘|未保存)）', n.get('name') or '')]
+    tab=label+'（'+state+'）'
+    fs=[n for n in ns if n['role']=='textfield' and visible(n)]
+    facts=rec.setdefault('source',{})[tag]=dict(fields=len(fs),title=ns[0]['name']==expected,
+        noPath=single(label+' · '+state,'group'),caret=single(caret,'button'),modern=single('切换到书架布局','button'),
+        active=single(tab,'button') and selected==hits(tab,'button'),first=single('未命名-1（未落盘）','button'),
+        noModal=not any(n['role'] in ('dialog','alert') or autoid(n)=='rich-editor-document-scroll' for n in ns if visible(n)))
+    require(len(fs)==1 and all(facts.values()),'not unique active blank Source')
+    f=fs[0]; states=f.get('states',[]);x=f['bounds']
+    box=[n for n in ns if visible(n) and n['role']=='button' and (n.get('name') or '')==text and
+          autoid(n)!='texzi.source.rectangle-selection' and n['bounds']['height']>100 and
+          all(n['bounds'][k]<=x[k] and x[k]+x[z]<=n['bounds'][k]+n['bounds'][z] for k,z in [('x','width'),('y','height')])]
+    facts.update(body=len(box)==1 and (old or len([outer for outer in ns if autoid(outer)=='texzi.source.rectangle-selection' and visible(outer) and outer.get('bounds')==box[0]['bounds']])==1),focused=[n for n in ns if n['role']!='window' and 'focused' in n.get('states',[])]==[f],
+          writable='SetValue' in f.get('available_actions',[]) and not set(states)&{'disabled','protected','readonly','read_only'},
+          name=(f.get('name') or '')==text,ref=not f.get('identity_unproven') and bool(re.fullmatch(r'@[^:]+:e[0-9]+',f.get('ref_id') or '')) and sum(n.get('ref_id')==f['ref_id'] for n in ns)==1)
+    require(all(facts.values()),'unqualified Source')
+    facts.update(bounds=x,viewport=box[0]['bounds'],caretName=caret,activeTab=tab,inputRef=f['ref_id'])
+    return f
+def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,owner,title,point,baseline):
+    dest=folder/"QA115-saved.txt"
+    expected=dest.name+" — texzi"
+    def local():
+        require(private.is_dir() and not private.lstat().st_file_attributes&0x400 and private.resolve(strict=True)==private,"scratch alias")
+        for child,parent in ((folder,project),(project,private)):
+            require(child.is_dir() and child.resolve(strict=True)==child and child.parent==parent and not child.stat().st_file_attributes&0x400,"output directory alias")
+        require(set(project.iterdir())=={folder,doc} and set(folder.iterdir())=={guard} and not dest.exists(),"target not fresh")
+        require([file_id(doc),file_id(guard)]==rec["originalFiles"],"neighbor changed")
+        require(baseline(),"neighbor identity")
+        return folder.stat().st_ino
+    folder_id=local()
+    require(folder_id>0,"unbound directory")
+    def unique(ns,names,roles,cap):
+        hits=[n for n in ns if n.get("name") in names and n.get("role") in roles and cap in n.get("available_actions",[])]
+        require(len(hits)==1 and sum(t.get("ref_id")==hits[0].get("ref_id") for t in ns)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"absent or ambiguous "+cap+" at "+rec["stage"])
+        return hits[0]
+    def send(n,action,*args):
+        item={"ref":n["ref_id"],"attempts":1,"stage":rec["stage"],"action":action,"returned":False}
+        rec.setdefault("actions",[]).append(item)
+        require(sum(a['ref']==n['ref_id'] for a in rec['actions'])==1,'ref reuse')
+        item["qpc"]=[point()]
+        try:reply=ad(action,n["ref_id"],*args)
+        except Exception as err:
+            item["refused"]=getattr(err,"report",type(err).__name__)
+            raise
+        item["qpc"].append(point())
+        item.update(returned=True,disposition=reply.get("disposition"))
+    old=rec["version"]=="public"
+    rec["stage"]="initial"
+    require(rec["noRecovery"] and title=="未命名-1 — texzi","not a fresh workbench")
+    ns=snap("initial")
+    initial=source_guard(ns,1,"",old,visible,autoid,require,rec,'initial')
+    new=unique(ns,("新建标签",),("button",),"Click")
+    require(local()==folder_id and check()['title']==title,'initial changed')
+    rec['stage']='new'
+    send(new,'click')
+    for i in range(5):
+        ns=snap('new-'+str(i))
+        if ns[0].get('name')=='未命名-2 — texzi' and any(n.get('role')=='textfield' and 'focused' in n.get('states',[]) for n in ns):break
+        time.sleep(.15)
+    f=source_guard(ns,2,"",old,visible,autoid,require,rec,'new')
+    rec["stage"]="confirm-empty"
+    check()
+    v=ad("get",f["ref_id"],"--property","value")
+    check()
+    rec["emptyGet"]=bool(v.get("ref")==f["ref_id"] and v.get("property")=="value" and v.get("value")=="" )
+    b=ad("get",f["ref_id"],"--property","bounds")
+    check()
+    rec["sourceBoundsLive"]=b.get("live") is True and b.get("ref")==f["ref_id"] and b.get("property")=="bounds" and b.get("value")==f["bounds"]
+    require(rec["sourceBoundsLive"] and rec["emptyGet"] and local()==folder_id,"live bounds or empty Value not confirmed")
+    rec["emptyConfirmed"]=point()
+    rec["stage"]="one-source-insertion"
+    send(f,"set-value","~")
+    check()
+    for i in range(5):
+        ns=snap("dirty-"+str(i))
+        if ns[0].get("name")=="● 未命名-2 — texzi" and any(n.get("role")=="textfield" and n.get("name")=="~" for n in ns):break
+        time.sleep(.16)
+    source_guard(ns,2,"~",old,visible,autoid,require,rec,"dirty")
+    require(local()==folder_id,"disk mutation before save")
+    title=ns[0]["name"]
+    rec["stage"]="root-menu"
+    invoke(ns,"菜单",("menubutton",))
+    rec["stage"]="file-menu"
+    ns=snap("root-menu")
+    roles=("menuitem","menubutton","button")
+    sub=unique(ns,("文件",),roles,"Expand")
+    invoke(ns,sub["name"],roles,"expand")
+    rec["stage"]="save-as"
+    ns=snap("file-menu")
+    command=unique(ns,("另存为","另存为…"),("menuitem","button"),"Click")
+    rec["command"]=command["name"]
+    # Only inspect identity metadata for HWNDs belonging to this private app.
+    import ctypes as C
+    from ctypes import wintypes as W
+    u=C.WinDLL("user32",use_last_error=True)
+    def api(name,ret,*args):
+        fn=getattr(u,name)
+        fn.restype,fn.argtypes=ret,args
+        return fn
+    cls=api("GetClassNameW",C.c_int,W.HWND,W.LPWSTR,C.c_int)
+    ancestor=api("GetAncestor",W.HWND,W.HWND,W.UINT)
+    foreground=api("GetForegroundWindow",W.HWND)
+    enabled=api("IsWindowEnabled",W.BOOL,W.HWND)
+    shown=api("IsWindowVisible",W.BOOL,W.HWND)
+    window_ids={}
+    def number(key):
+        require(re.fullmatch(r"w-[1-9]\d*",key or ""),"missing owned key")
+        return int(key[2:])
+    def inspect(key):
+        hwnd=number(key)
+        tid=native(key)
+        c=C.create_unicode_buffer(257)
+        require(tid and cls(hwnd,c,len(c))>0,"missing thread or class")
+        require(window_ids.setdefault(key,(tid,c.value))==(tid,c.value),"class or thread changed")
+        data={"thread":tid,"class":c.value if c.value in ("#32770","NshWindow") else "other",
+              "rootSelf":ancestor(hwnd,2)==hwnd,"rootOwnerMain":ancestor(hwnd,3)==number(wid),
+              "foreground":foreground()==hwnd,"visible":bool(shown(hwnd))}
+        require(native(key)==tid,"thread changed")
+        return data
+    def read_bound(key):
+        rs=inventory()
+        require(isinstance(rs,list),"inventory absent")
+        sample={"count":len(rs)}
+        rec.setdefault("checks",[]).append(sample)
+        keys=set()
+        for r in rs:
+            require(r.get("pid")==proc.pid and r.get("process_instance")==instance,"PID or generation mismatch")
+            require(number(r.get("id")) not in keys,"duplicate HWND")
+            keys.add(number(r["id"]))
+            require(isinstance(r.get("title"),str) and isinstance(r.get("visible"),bool),"missing window metadata")
+        main=[r for r in rs if r["id"]==wid and r["title"]==title and r["visible"]]
+        require(len(main)==1,"main lost")
+        sample["main"]=inspect(wid)
+        require(sample["main"]["class"]=="NshWindow" and sample["main"]["rootSelf"] and sample["main"]["visible"],"main changed")
+        pick=[r for r in rs if r["id"]!=wid and r["title"]=="另存为新文件"]
+        if not pick and not rec.get("lockedPicker"):
+            return None
+        require(len(pick)==1 and pick[0]["visible"],"missing or conflicting picker")
+        mid=pick[0]["id"]
+        require(rec.setdefault("lockedPicker",mid)==mid,"picker switched")
+        sample["picker"]=p=inspect(mid)
+        p.update(ownerMain=owner(number(mid))==number(wid),enabled=bool(enabled(number(mid))))
+        require(p["class"]=="#32770" and all(p[k] for k in ("ownerMain","rootSelf","rootOwnerMain","visible")),"picker ownership changed")
+        candidates=[]
+        for r in rs:
+            if r["id"] in (wid,mid) or not r["visible"]:continue
+            m=inspect(r["id"])
+            require(m["class"]!="#32770" or m["foreground"],"additional owned dialog not ready")
+            if m["foreground"] and m["class"]=="#32770":
+                candidates.append((r,m))
+        if not candidates:
+            require(len(rs)==2,"unexpected additional visible window")
+            require(key is None or key==mid,"auxiliary lost")
+            if p["enabled"] and p["foreground"] and not sample["main"]["foreground"] and foreground()==number(mid):
+                require(native(mid)==p["thread"] and native(wid)==sample["main"]["thread"],"changed picker")
+                return mid,pick[0]["title"]
+            return None
+        require(len(candidates)==1,"auxiliary lost or ambiguous")
+        r,m=candidates[0]
+        uid=r["id"]
+        require(key is None or uid==key,"auxiliary changed")
+        sample["auxiliary"]=m
+        m.update(ownerPicker=owner(number(uid))==number(mid),
+                 sameThreadPicker=m["thread"]==p["thread"],sameThreadMain=m["thread"]==sample["main"]["thread"])
+        require(m["rootSelf"] and m["rootOwnerMain"] and m["visible"] and m["ownerPicker"],"unproven auxiliary owner chain")
+        require(not sample["main"]["foreground"] and not p["foreground"] and foreground()==number(uid),"foreground lost")
+        require(native(uid)==m["thread"] and native(mid)==p["thread"] and native(wid)==sample["main"]["thread"],"live thread mismatch")
+        return uid,r["title"]
+    check()
+    inspect(wid)
+    require(local()==folder_id and dest.is_absolute(),"output not private")
+    send(command,"click")
+    rec["stage"]="bind-modal"
+    start=time.monotonic()
+    first=None
+    for _ in range(12):
+        was_aux=first and first[0]!=rec["lockedPicker"]
+        current=read_bound(first[0] if was_aux else None)
+        require(time.monotonic()-start<=5,"modal readiness timeout")
+        if current and current==first:break
+        if was_aux:require(current==first,"changed foreground or modal")
+        first=current
+        time.sleep(.23)
+    else:require(False,"no stable foreground modal")
+    key,expected_title=first
+    picker=key==rec["lockedPicker"]
+    if not picker:rec["lockedAuxiliary"]=key
+    require(local()==folder_id,"target changed")
+    rec["stage"]="read-exact-picker" if picker else "read-exact-auxiliary"
+    if not picker:
+        require(False,"auxiliary window blocked save")
+    known=key
+    rec["picker"]={"title":expected_title,"window":known,"owner":wid,"sameGeneration":True}
+    def bind():
+        require(read_bound(known)==first,"locked picker no longer ready")
+    def modal():
+        bind()
+        return known
+    def snapshot():
+        bind()
+        reply=ad("snapshot","--window-id",known,"--include-bounds","--max-depth","36")
+        bind()
+        require(reply.get("complete") is True and reply["window"]["id"]==known and reply["tree"]["name"]=="另存为新文件","incomplete picker")
+        ns=list(walk(reply["tree"]))
+        # No Shell paths or unrelated dialog contents in the evidence.
+        rec.setdefault("pickerChecks",[]).append({"stage":rec["stage"],"complete":True,"window":known,
+            "rootBounds":ns[0].get("bounds"),"role":ns[0].get("role"),
+            "fields":[{"id1001":autoid(n)=="1001","nameMatches":(n.get("name") or "").startswith(("File name","文件名")),"visible":visible(n),"actions":n.get("available_actions")} for n in ns if n.get("role") in ("textfield","textbox")],
+            "buttons":[n["name"] for n in ns if n.get("role")=="button" and n.get("name") in ("Save","保存","保存(S)","Save as","Cancel","取消")]})
+        return ns
+    def field(ns):
+        hits=[n for n in ns if n.get("role") in ("textfield","textbox") and "SetValue" in n.get("available_actions",[]) and (autoid(n)=="1001" or (n.get("name") or "").startswith(("File name","文件名")))]
+        require(len(hits)==1 and sum(t.get("ref_id")==hits[0].get("ref_id") for t in ns)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"no unique filename field")
+        return hits[0]
+    def live(ns,n):
+        bind()
+        data=ad("get",n["ref_id"],"--property","bounds")
+        bind()
+        b=data.get("value")
+        p=ns[0].get("bounds")
+        same=(data.get("ref")==n["ref_id"] and data.get("property")=="bounds" and data.get("live") is True)
+        within=(isinstance(b,dict) and isinstance(p,dict) and b==n.get("bounds") and all(
+            b[d]>0 and p[a]<=b[a] and b[a]+b[d]<=p[a]+p[d] for a,d in (("x","width"),("y","height"))))
+        rec["pickerChecks"][-1].update(live=same,inside=within,ref=n["ref_id"],bounds=b)
+        require(same and within,"no live in-picker bounds")
+    try:
+        rec["stage"]="filename"
+        ns=snapshot()
+        n=field(ns)
+        save0=unique(ns,("Save","保存","保存(S)"),("button",),"Click")
+        live(ns,save0)
+        rec["initialSaveLive"]=True
+        live(ns,n)
+        require(local()==folder_id,"folder replaced")
+        require(modal()==known,"picker lost before SetValue")
+        send(n,"set-value",str(dest))
+        rec["stage"]="path-readback"
+        ns=snapshot()
+        f=field(ns)
+        got=f.get("value")
+        if got is None:
+            bind()
+            value=ad("get",f["ref_id"],"--property","value")
+            bind()
+            require(value.get("ref")==f["ref_id"] and value.get("property")=="value" and value.get("live") is True,"field value unavailable")
+            got=value.get("value")
+        if isinstance(got,dict):got=got.get("text") or got.get("value")
+        require(got==str(dest) and local()==folder_id,"unconfirmed path")
+        rec["picker"].update(exactAbsolute=True,output=dest.name,privateDestination=True)
+        rec["stage"]="submit"
+        save=unique(ns,("Save","保存","保存(S)"),("button",),"Click")
+        require(save["ref_id"].split(":")[0]!=n["ref_id"].split(":")[0],"stale ref")
+        live(ns,save)
+        require(local()==folder_id,"target changed")
+        require(modal()==known,"picker lost before Save")
+        rec["lastAbsent"]=point()
+        send(save,"click")
+        rec["stage"]="read-saved-document"
+        rec["diskSamples"]=[]
+        for _ in range(20):
+            t=point()
+            try:
+                st=dest.lstat()
+                require(not st.st_file_attributes&0x400 and st.st_nlink==1 and dest.is_file() and dest.resolve(strict=True)==dest and st.st_size<=1,'unexpected file')
+                flag='one' if dest.read_bytes()==b'~' else 'pending'
+            except FileNotFoundError:flag='missing'
+            except PermissionError:flag='pending'
+            rec["diskSamples"].append(dict(qpc=[t,point()],value=flag))
+            rows=inventory()
+            require(isinstance(rows,list) and all(r.get("pid")==proc.pid and r.get("process_instance")==instance for r in rows),"changed generation")
+            require(all(r["id"] in (known,wid) for r in rows),"unexpected extra window")
+            if all(r["id"]!=known for r in rows) and any(r["id"]==wid and r["title"]==expected for r in rows) and flag=="one":break
+            time.sleep(.15)
+        require(all(r["id"]!=known for r in rows) and any(r["id"]==wid and r["title"]==expected for r in rows),"picker remained or no updated title")
+        require(dest.is_file() and not dest.lstat().st_file_attributes&0x400 and dest.resolve(strict=True)==dest,"unexpected saved path")
+        require(folder.stat().st_ino==folder_id and set(folder.iterdir())=={guard,dest} and set(project.iterdir())=={folder,doc},"unintended directory contents")
+        rec["output"]={"title":expected,**file_id(dest),"exact":dest.read_bytes()==b"~"}
+        ns=snap("saved")
+        rec["absolutePath"]=any(n.get("role")=="group" and n.get("name")==str(dest)+" · 已保存" and visible(n) for n in ns)
+        rec["leaf"]=any(n.get("name")=="浏览："+dest.name and visible(n) for n in ns)
+        rec["sameBody"]=any(n.get("role")=="textfield" and n.get("name")=="~" and visible(n) for n in ns)
+        rec["savedStatus"]={"cleanLabel":any(n.get("name")=="已保存" and visible(n) for n in ns)}
+        require(ns[0]["name"]==expected and rec["output"]["exact"],"unexpected bytes or title")
+        rec["cleanGroup"]=any(n.get("role")=="group" and n.get("name")==str(dest)+" · 已保存" and visible(n) for n in ns)
+        require(rec['cleanGroup'] and rec['sameBody'] and baseline() and rec["diskSamples"][-1]['value']=='one','saved state missing')
+        rec["stage"]="saved-and-renamed"
+    except Exception as err:
+        rec["firstFault"]=dict(stage=rec["stage"],kind=type(err).__name__)
+        rec["cleanupPolicy"]="No further picker actions. Only the already bound private process may be retired."
+        raise
