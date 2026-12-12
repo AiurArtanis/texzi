@@ -25,18 +25,12 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Verify direct primary and secondary ruler clicks outline-dual
+      - name: Observe two independent owned narrow scroll surfaces
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py outline-dual
-      - name: Verify direct primary and secondary ruler clicks outline-wide-pair
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py outline-wide-pair
+        run: python -I -B scripts/qa-v061-outline.py outline-narrow
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

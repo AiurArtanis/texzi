@@ -17,21 +17,12 @@ BODY = "rich-editor-document-scroll"
 
 def stage(doc, seed, rec):
     narrow = rec["case"] == "outline-narrow"
-    lines = ["# QA120 Root", "", "QA120 Visible body landmark.", "", "## QA120 Parent", ""]
-    lines.extend(f"Stable body line {i:02d}.\n" for i in range(1, 27))
-    lines.extend(["###### " + LONG, "", "Last paragraph.", ""])
-    doc.write_bytes("\n".join(lines).encode())
-    seed["sidebar"] = False
-    seed["placement"]["bounds"]["size"]["width"] = 335 if narrow else 962
-    if rec["case"] in ("outline-dual","outline-wide-pair"):
-        frame_width = 502 if rec["case"]=="outline-dual" else 962
-        seed["placement"]["bounds"]["size"]={"width":frame_width,"height":640}
-        t,=seed["tabs"]
-        offset=doc.read_bytes().index(b"Stable body line 12.")+1
-        seed["split"]={"id":t["id"],"down":False,"active":False,"view":{**t["view"],"selection":[[[offset,offset]],0],"scroll":[0.,170.]}}
-        rec["splitSeed"]={"id":t["id"],"right":seed["split"]["view"],"left":t["view"],"width":frame_width,"bytes":doc.stat().st_size,"sha256":hashlib.sha256(doc.read_bytes()).hexdigest()}
-    rec["outlineLabels"] = NAMES
-    rec["configuredSide"] = "left" if rec["case"] in ("outline-left","outline-dual","outline-wide-pair") else "right"
+    assert narrow and len(seed["tabs"])==1 and seed["tabs"][0]["view"]["rich"] and seed["split"] is None
+    assert doc.read_bytes().startswith(b"# QA120 Alpha") and doc.read_bytes().count(b"# Chapter ")==36
+    seed["sidebar"]=False
+    seed["placement"]["bounds"]["size"]={"width":502,"height":640}
+    rec["configuredSide"]="right"
+    rec["sourceSHA"]=hashlib.sha256(doc.read_bytes()).hexdigest()
 
 
 def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, private, app, hwnd, wid):
@@ -43,7 +34,7 @@ def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, p
     require(u.GetClientRect(hwnd, ctypes.byref(rect)), "client rect inaccessible")
     dpi = u.GetDpiForWindow(hwnd)
     narrow = rec["case"] == "outline-narrow"
-    width = 500 if rec["case"]=="outline-dual" else (335 if narrow else 960)
+    width = 500 if rec["case"]=="outline-dual" else (500 if narrow else 960)
     rec["client"] = {"size":[rect.right, rect.bottom], "dpi":dpi}
     require(dpi == 96 and ((498 <= rect.right <= 502 and 636 <= rect.bottom <= 642) if rec["case"]=="outline-dual" else rect.right == width), "width or DPI outside paired geometry")
 
@@ -65,90 +56,88 @@ def observe(rec, snap, invoke, ad, check, row, visible, autoid, require, root, p
                 found.append({"name":text,"role":n.get("role"),"id":autoid(n),"bounds":n.get("bounds"),"states":n.get("states"),"visible":visible(n)})
         rec.setdefault("views", {})[label] = {"nodes":found,"windowBounds":bounds,"size":[info["width"],info["height"]],"png":name,"sha256":hashlib.sha256(raw).hexdigest()}
 
-    def ready(label, expect_panel):
-        for i in range(6):
-            nodes = snap(label + "-" + str(i))
-            if expect_panel and any(n.get("name") == NAMES[-1] and visible(n) for n in nodes):
-                break
-            if not expect_panel and any(autoid(n) == RULER and visible(n) for n in nodes):
-                break
-            time.sleep(.25)
-        capture(label, nodes)
-        return nodes
-
-    def unique(nodes, ident):
-        return len([n for n in nodes if autoid(n) == ident and visible(n)]) == 1
-
-    def has_panel(nodes):
-        return all(unique(nodes, ident) for ident in (SURFACE, SCROLL, BODY)) and all(
-            sum(n.get("name") == name and visible(n) for n in nodes) == 1 for name in NAMES)
-
-    if rec["case"] in ("outline-dual","outline-wide-pair"):
-        secondary = RULER+".secondary"
-        def keyed(ns,key):
-            return sorted((n for n in ns if autoid(n)==key and visible(n)),key=lambda n:n["bounds"]["x"])
-        def open_rail(ns, key):
-            targets=[n for n in ns if autoid(n)==key]
-            require(len(targets)==1,"duplicate or absent AutomationId")
-            target,=targets
-            ref=target.get("ref_id")
-            require(visible(target) and target.get("role")=="button" and target.get("name")=="文档大纲"
-                    and not target.get("identity_unproven") and ref
-                    and sum(n.get("ref_id")==ref for n in ns)==1
-                    and all(a["ref"]!=ref for a in rec.get("actions",[]))
-                    and "Click" in target.get("available_actions",[]),"ruler not actionable")
-            rec.setdefault("direct",[]).append(dict(id=key,ref=ref,bounds=target["bounds"]))
-            invoke(targets,"文档大纲")
-        for phase in ("initial","left","right"):
-            rec["stage"]=phase
-            for i in range(6):
-                ns=snap(phase+"-"+str(i))
-                left_rail, right_rail = keyed(ns,RULER),keyed(ns,secondary)
-                bodies, cards = keyed(ns,BODY),keyed(ns,SURFACE)
-                ready=(len(left_rail)==len(right_rail)==1 and len(bodies)==2 and len(cards)==int(phase!="initial"))
-                if ready and (phase=="initial" or (any(n.get("name")==NAMES[-1] and visible(n) for n in ns)
-                   and (cards[0]["bounds"]["x"]>=bodies[1]["bounds"]["x"])==(phase=="right"))):
-                    break
-                time.sleep(.2)
-            capture(phase,ns)
-            tree=rec["case"]+"-"+phase+"-owned-tree.json"
-            (root/"evidence"/tree).write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
-            require(ready and not any(n.get("role") in ("alert","dialog") and visible(n) for n in ns),"unsafe surface")
-            rails=[left_rail[0],right_rail[0]]
-            require(len({t.get("ref_id") for t in rails})==2 and
-                    all(n.get("role")=="button" and n.get("name")=="文档大纲" for n in rails),"same or wrong rail")
-            left,right=[n["bounds"] for n in bodies]
-            a,b=[n["bounds"] for n in rails]
-            require(a["width"]==b["width"]==40 and left["x"]+left["width"]==a["x"] and
-                    a["x"]+40<=right["x"] and right["x"]+right["width"]==b["x"],"rail geometry")
-            if phase=="initial":
-                focus=[n["bounds"] for n in ns if visible(n) and n.get("role")=="textfield" and "focused" in n.get("states",[])]
-                selected=[n for n in ns if n.get("role")=="button" and (n.get("name") or "").startswith("编辑组 1：") and
-                          n["name"].endswith("QA120-outline.md（已保存）") and "selected" in n.get("states",[])]
-                require(len(focus)==len(selected)==1 and left["x"]<=focus[0]["x"]<a["x"] and
-                        left["y"]<=focus[0]["y"]<left["y"]+left["height"],"initial editor mismatch")
-                open_rail(ns,RULER)
-            else:
-                panel=cards[0]["bounds"]
-                pane,rail=(left,a) if phase=="left" else (right,b)
-                require(pane["x"]<=panel["x"] and panel["x"]+panel["width"]<=rail["x"]+rail["width"] and
-                        panel["width"]<=rail["x"]+rail["width"]-pane["x"]-48 and panel["height"]<=pane["height"]-28 and
-                        pane["y"]<=panel["y"] and panel["y"]+panel["height"]<=pane["y"]+pane["height"] and
-                        all(sum(visible(n) and n.get("name")==label for n in ns)==1 for label in NAMES),"unconfirmed pane")
-                if phase=="left":
-                    open_rail(ns,secondary)
-        rec["stage"]="direct-rulers-both-sides"
-        return
-
-    nodes = ready("initial", not narrow)
     if narrow:
-        require(unique(nodes,RULER) and not unique(nodes,SURFACE) and unique(nodes,BODY), "collapsed outline not established")
-        invoke(nodes, "文档大纲")
-        nodes = ready("opened", True)
-        require(has_panel(nodes), "expanded headings not established")
-        invoke(nodes, "收起编辑器辅助区")
-        nodes = ready("closed", False)
-        require(unique(nodes,RULER) and not unique(nodes,SURFACE) and unique(nodes,BODY), "returned outline not established")
-    else:
-        require(has_panel(nodes), "full outline labels or geometry missing")
-    rec["stage"] = "owned-outline-geometry-observed"
+        import re
+        def descend(n):
+            yield n
+            for child in n.get("children",[]):yield from descend(child)
+        def find(nodes,ident):
+            ns=[n for n in nodes if autoid(n)==ident]
+            if len(ns)==1 and visible(ns[0]) and not ns[0].get("identity_unproven"):
+                return ns[0]
+        def admit(ns,n,action):
+            ref=n.get("ref_id") or ""
+            require(re.fullmatch(r"@[^:]+:e\d+",ref) and sum(t.get("ref_id")==ref for t in ns)==1
+                    and action in n.get("available_actions",[]) and not n.get("identity_unproven")
+                    and all(a.get("ref")!=ref for a in rec.get("actions",[])),"ineligible live control")
+            return ref
+        def observe_frame(tag,opened):
+            rec["stage"]=tag
+            for attempt in range(6):
+                ns=snap(tag+"-"+str(attempt))
+                ruler=find(ns,RULER)
+                body=find(ns,BODY)
+                panel=find(ns,SURFACE)
+                scroll=find(ns,SCROLL)
+                if body and ruler and ((not opened and not panel) or (opened and panel and scroll and
+                   any(n.get("name")=="H1 QA120 Alpha" for n in ns))):break
+                time.sleep(.2)
+            capture(tag,ns)
+            (root/"evidence"/(tag+"-owned-tree.json")).write_text(json.dumps(ns[0],ensure_ascii=False),"utf8")
+            require(body and ruler and ruler.get("role")=="button" and ruler.get("name")=="文档大纲" and ruler["bounds"]["width"]==40 and
+                    not any(n.get("role") in ("alert","dialog") and visible(n) for n in ns),"unqualified single pane")
+            require(sum(n.get("name")=="QA120-outline.md（已保存）" and "selected" in n.get("states",[]) for n in ns)==1,"active tab")
+            if not opened:
+                require(not any(autoid(n) in (SCROLL,SURFACE) for n in ns),"already open")
+                admit(ns,ruler,"Click")
+                return ns,ruler,None,None
+            require(scroll and panel and scroll in list(descend(panel)) and len([n for n in body.get("children",[]) if n.get("role")=="button" and visible(n)])==1,"fixture viewport missing")
+            document,=[n for n in body.get("children",[]) if n.get("role")=="button" and visible(n)]
+            require((document.get("name") or "").startswith("QA120 Alpha QA120 Beta QA120 Gamma QA body."),"different document")
+            data={"offset":body["bounds"]["y"]-document["bounds"]["y"],"outline":{},"content":{}}
+            for scope,kind in [(scroll,"outline"),(body,"content")]:
+                for n in descend(scope):
+                    label=n.get("name") or ""
+                    if not visible(n):continue
+                    if kind=="outline" and not re.fullmatch(r"H[123] (QA120 (Alpha|Beta|Gamma)|Chapter \d{2})",label):continue
+                    if kind=="content" and autoid(n)!="rich-editor-leading-fold":continue
+                    y=n["bounds"]["y"]-scope["bounds"]["y"]
+                    if 0<=y<scope["bounds"]["height"]:
+                        require(label and label not in data[kind],"ambiguous landmark")
+                        data[kind][label]=y
+            rec["views"][tag]["position"]=data
+            return ns,scroll,body,data
+        ns,ruler,_,_=observe_frame("collapsed",False)
+        invoke([ruler],"文档大纲")
+        ns,outline,body,first=observe_frame("opened",True)
+        for kind,label in (("outline","after-outline"),("content","after-body")):
+            require(first["content"] and first["outline"],"missing positive landmarks")
+            ref=admit(ns,outline if kind=="outline" else body,"Scroll")
+            item={"action":"scroll","target":kind,"attempts":1,"ref":ref}
+            rec["actions"].append(item)
+            check()
+            try:
+                result=ad("scroll",ref,"--direction","down","--amount","2")
+            except Exception as ex:
+                item["error"]=getattr(ex,"report",type(ex).__name__)
+                raise
+            check()
+            def collect(x):
+                if not isinstance(x,dict):return
+                if x.get("disposition"):item["disposition"]={k:x["disposition"].get(k) for k in ("delivery","retry")}
+                for st in x.get("steps") or []:
+                    if st.get("label")=="ScrollPattern.Scroll":item.setdefault("steps",[]).append({k:st.get(k) for k in ("label","verified","mechanism","outcome")})
+                for k in ("result","action_result","action"):collect(x.get(k))
+            collect(result)
+            time.sleep(.28)
+            ns,outline,body,after=observe_frame(label,True)
+            common=set(first[kind])&set(after[kind])
+            item["deltas"]={k:after[kind][k]-first[kind][k] for k in sorted(common)}
+            item["offsetChange"]=after["offset"]-first["offset"]
+            peer="content" if kind=="outline" else "outline"
+            item["peerStable"]=first[peer]==after[peer]
+            require(common and all(y<0 for y in item["deltas"].values()) and item["peerStable"] and
+                    (item["offsetChange"]==0 if kind=="outline" else item["offsetChange"]>0),"scroll result unverified")
+            first=after
+        rec["stage"]="narrow-two-scrolls-confirmed"
+        return
