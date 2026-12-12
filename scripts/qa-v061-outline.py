@@ -345,7 +345,7 @@ def observe(root, rec):
     layout=rec["case"]=="layout-draft" or savecase
     r20=rec["case"] in ("r20-untitled","r20-split")
     same_groups=rec["case"]=="same-groups"
-    face_case=rec["case"] in ("settings-face-light","settings-face-dark")
+    face_case=rec["case"] in ("shortcut-custom","shortcut-default")
     panel_case=rec["case"] in ("outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow")
     split_scan=rec["case"]=="scan-2000-split"
     scan_case=rec["case"].startswith("scan-")
@@ -412,6 +412,9 @@ def observe(root, rec):
         require(all(x["natural"] and x["empty"] and x["fileUnchanged"] for x in rec["cleanup"].values()),"peer cleanup")
         return
     project = private / ("QA061-"+rec["case"] if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or icons or spotlight or rich_tabs or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
+    if face_case:
+        project=project/"QA127";project.mkdir()
+        require(project.resolve(strict=True)==project and not project.lstat().st_file_attributes&0x400,"project alias")
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
     doc = project / ("QA71.md" if layout else "QA118.md" if spotlight or icons else "QA120-outline.md")
@@ -426,6 +429,9 @@ def observe(root, rec):
             "placement":{"mode":"normal","bounds":{"origin":{"x":32,"y":32},"size":{"width":960,"height":640}}},
             "active":21,"tabs":[{"id":21,"path":wide(doc),"blank":None,"draft":None,
             "view":{"rich":True,"wrap":None,"tabs":None,"selection":[[[0,0]],0],"scroll":None}}],"split":None}
+    if face_case:
+        doc.write_bytes(b"# QA127\n\nShortcut registration only.\n")
+        seed["sidebar"]=False
     if rec["case"]=="goto-23":
         doc.write_bytes(b"# A\n\nchild\n\n# B\n\nend\n")
         seed["sidebar"]=False
@@ -526,10 +532,23 @@ def observe(root, rec):
         require(not any(recovery.iterdir()) and set(config.iterdir())=={recovery},"nonempty config")
         rec["noRecovery"]=True
     else:(recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
-    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"editor.lineNumbers":True,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"editor.lineNumbers":True,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
+    if face_case:
+        path=config/"settings.json"
+        base=json.loads(path.read_bytes())
+        rec["baseSHA"]=digest(path.read_bytes())
+        base["user"]["blitz.globalShortcut"]={"shortcut-custom":"Ctrl+Alt+F9","shortcut-default":"meta+b"}[rec["case"]]
+        path.write_text(json.dumps(base),encoding="utf-8")
+        require(json.loads(path.read_bytes())==base,"wrong private settings")
+        rec["settings"]=base
+        rec["settingsBefore"]=file_id(path)
     files = [doc, guard] if (not omni or rec["case"]=="omni-single") and not rich_tabs and not split_scan and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
+    if rec["case"]=="shortcut-default":
+        prior=json.loads((root/"evidence/shortcut-custom.json").read_bytes())
+        require(prior["workflowCommit"]==rec["workflowCommit"] and prior["run"]==rec["run"] and prior["attempt"]==rec["attempt"] and prior["naturalExit"] and prior["processExited"] and prior["inventoryEmpty"] and prior["exitCode"]==0,"prior owner not retired")
+        require(prior["baseSHA"]==rec["baseSHA"] and prior["originalFiles"]==original and prior["identity"]["session"]==session,"pair changed")
     rec["stage"]="launch"
     proc=subprocess.Popen([str(app)],cwd=app.parent,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     bound=False
@@ -537,6 +556,8 @@ def observe(root, rec):
         tick=desk.generation(proc)
         instance=f"windows-proc-v1:{tick//10_000_000}:{tick%10_000_000}"
         require(desk.session_id(proc.pid)==session,"guest process session mismatch")
+        if rec["case"]=="shortcut-default":
+            require(tick>prior["identity"]["creationFiletime"] and proc.pid!=prior["identity"]["pid"],"not two distinct instances")
         rec["stage"]="window-binding"
         def row():
             matches=inventory()
@@ -862,6 +883,11 @@ def observe(root, rec):
         if scan_case: rec["scanRootAfter"]=scan_files()
         rec["finalFiles"]=[file_id(p) for p in files]
         require(original==rec["finalFiles"],"fixture bytes changed")
+    if face_case:
+        rec["settingsAfter"]=file_id(config/"settings.json")
+        rec["exitCode"]=proc.poll()
+        rec["inventoryEmpty"]=inventory()==[]
+        require(rec["inventoryEmpty"] and rec["settingsBefore"]==rec["settingsAfter"],"settings or owner state changed")
     require(rec["naturalExit"],"normal window close unconfirmed")
     if savecase:require(rec["finalOutput"]["expectedOnly"] and rec["finalOutput"]["present"],"unexpected final files")
 
@@ -958,10 +984,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","single-small","single-rich","omni-shelf","omni-single","scan-2000-split","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","single-small","single-rich","omni-shelf","omni-single","scan-2000-split","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","shortcut-custom","shortcut-default","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"single-small":"single-small","single-rich":"single-rich","omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"single-small":"single-small","single-rich":"single-rich","omni-shelf":"omni-shelf","omni-single":"omni-single","scan-2000-split":"scan-2000-split","icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","shortcut-custom":"shortcut-custom","shortcut-default":"shortcut-default","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),

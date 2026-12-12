@@ -4,7 +4,7 @@ import time
 
 
 def observe(rec, snap, invoke, visible, check, ad, app, wid, root, private, row, require):
-    names = ("常用", "编辑器", "文件与恢复")
+    names = ("快捷键", "为闪写启用 Win+B 设置", "恢复之前的 Windows 设置", "按恢复记录还原 Windows 设置")
     evidence = root / "evidence"
 
     def capture(nodes, suffix):
@@ -29,23 +29,30 @@ def observe(rec, snap, invoke, visible, check, ad, app, wid, root, private, row,
         return {"labels": labels, "tree": tree, "photo": {"file": file, "sha256": hashlib.sha256(raw).hexdigest(),
                 "size": [info["width"], info["height"]], "windowBounds": binding["bounds"]}}
 
-    invoke(snap("initial"), "设置")
-    for i in range(4):
-        nodes = snap("settings-" + str(i))
-        selected = [n for n in nodes if n.get("name") == "设置标签" and n.get("role") == "button" and visible(n)
-                    and "selected" in (n.get("states") or [])]
-        if len(selected) == 1:
-            break
+    def select(nodes,label):
+        require(label in ("设置","快捷键"),"not a read-only navigation command")
+        hits=[n for n in nodes if n.get("role")=="button" and n.get("name")==label]
+        require(len(hits)==1 and visible(hits[0]) and "Click" in hits[0].get("available_actions",[]) and not hits[0].get("identity_unproven"),"ambiguous control")
+        ref=hits[0].get("ref_id")
+        require(ref and sum(n.get("ref_id")==ref for n in nodes)==1 and not any(a.get("ref","").split(":")[0]==ref.split(":")[0] for a in rec.get("actions",[])),"stale or duplicate reference")
+        require(not any(visible(n) and n.get("role") in ("dialog","alert") for n in nodes),"unexpected modal")
+        invoke(nodes,label)
+    def selected(ns,label):
+        return sum(n.get("role")=="button" and n.get("name")==label and visible(n) and "selected" in n.get("states",[]) for n in ns)==1
+    rec["stage"]="settings"
+    select(snap("initial"),"设置")
+    for i in range(5):
+        ns=snap("tab-"+str(i))
+        if selected(ns,"设置标签") and any(n.get("name")=="快捷键" and visible(n) for n in ns):break
         time.sleep(.2)
-    require(len(selected) == 1, "settings not active")
-    rec.update(capture(nodes, ""))
-    rec["pages"] = {}
-    for key, name in (("editor", "编辑器"), ("files", "文件与恢复")):
-        nodes = snap("before-" + key)
-        invoke(nodes, name)
-        nodes = snap("after-" + key)
-        page = capture(nodes, "-" + key)
-        rec["pages"][key] = page
-        hits = page["labels"][name]
-        require(len(hits) == 1 and "selected" in (hits[0]["states"] or []), "category selection unavailable")
-    rec["stage"] = "settings-category-surfaces-observed"
+    require(selected(ns,"设置标签"),"settings not active")
+    rec["stage"]="shortcuts"
+    select(ns,"快捷键")
+    rec["stage"]="read-only"
+    for i in range(6):
+        ns=snap("registration-"+str(i))
+        if selected(ns,"快捷键") and any("注册当前快捷键" in (n.get("name") or "") and "等待" not in n.get("name","") and visible(n) for n in ns):break
+        time.sleep(.28)
+    rec.update(capture(ns,""))
+    require(selected(ns,"快捷键") and selected(ns,"设置标签"),"shortcuts not selected")
+    rec["stage"]="observed"
