@@ -20,8 +20,34 @@ def byname(ns,role,name):
     return [n for n in ns if (n.get('role'),n.get('name'))==(role,name)]
 def focus(ns,vis):
     return [n for n in ns if n.get('role')!='window' and vis(n) and 'focused' in n.get('states',[])]
+def cards(ns,aid,vis):
+    children=ns[0]['children']
+    surfaces=[n for n in ns if aid(n)=='texzi.editor.accessory.surface' and vis(n)]
+    panes=paired(ns,aid,walk,vis)
+    found={}
+    for side,key in enumerate(IDS):
+        rail=unique(ns,lambda n:aid(n)==prop+('ruler.secondary' if side else 'ruler'))
+        actionable(ns,rail,vis,'Click')
+        b=panes[key]['viewport'];r=rail['bounds']
+        if rail.get('name')!='文档大纲' or rail['role']!='button' or r['x']!=b['x']+b['width'] or r['width']!=40:raise ValueError('rail')
+        i,=[i for i,v in enumerate(children) if v is rail]
+        if i+1>=len(children) or not any(children[i+1] is n for n in surfaces):continue
+        sf=children[i+1];sb=sf['bounds']
+        sc=unique(sf['children'],lambda n:aid(n)==prop+'scroll' and vis(n))
+        c=sc['bounds']
+        if not (inside(c,b) and inside(c,sb) and sb['x']>=b['x'] and sb['x']+sb['width']==r['x']+1 and sb['y']==r['y'] and c['x']+c['width']==r['x'] and sc['role']=='group'):
+            raise ValueError('surface containment')
+        if 'Scroll' in sc.get('available_actions',[]):actionable(ns,sc,vis,'Scroll')
+        found[side]=sc
+    if len(found)!=len(surfaces) or len(found)!=sum(aid(n)==prop+'scroll' and vis(n) for n in ns):raise ValueError('unbound card')
+    return found
 def card(ns,aid,vis):
-    return unique(ns,lambda n:aid(n)==prop+'scroll' and vis(n))
+    c=cards(ns,aid,vis)
+    if 1 not in c:raise ValueError('no right card')
+    return c[1]
+def left(ns,aid,vis):
+    c=cards(ns,aid,vis).get(0)
+    if c:return dict(bounds=c['bounds'],marks=marks(c,vis))
 def marks(n,vis):
     box=n['bounds']
     return {v['name']:v['bounds']['y']-box['y'] for v in walk(n) if v['role']=='button' and vis(v) and
@@ -40,7 +66,7 @@ def target(ns,n,vis,source,right):
         if not (v.get('role')=='button' and vis(v) and re.fullmatch('H1 Chapter [0-9]{2}',label) and inside(v['bounds'],n['bounds'])):continue
         chapter=label[3:]
         if 'selected' in v.get('states',[]) or chapter=='Chapter 03' or '折叠正文 · '+chapter in right['headings']:continue
-        if len(byname(ns,'button',label))!=1:continue
+        if len(byname(walk(n),'button',label))!=1 or sum(vis(vv) for vv in byname(ns,'button',label))!=1:continue
         indicator=('# '+chapter+'\n').encode()
         if source.count(indicator)!=1:continue
         at=source.index(indicator)+2
@@ -52,6 +78,7 @@ def target(ns,n,vis,source,right):
     return candidates[-1]
 def stage(doc,seed,rec):
     base['stage'](doc,seed,rec)
+    seed['placement']['bounds']['origin']['x']=4
     assert rec['splitSeed']['sha256']=='f1ff8ec10e13e5053b802605bf0b8e43544a3ee6db3b441b3719c390916c0731'
     assert seed['split']['view']['selection']==[[[109,109]],0]
 def filekeys(paths):
@@ -100,7 +127,8 @@ def observe(rec,snap,invoke,ad,check,row,vis,aid,need,root,private,app,hwnd,wid,
         sid=ref.split(':')[0]
         need(sid not in used and not any((v.get('ref_id') or '').split(':')[0]!=sid for v in ns if v.get('ref_id')),'stale/cross snapshot')
         if op=='set-value':need(n.get('name')==spot and focus(ns,vis)==[n],'query not focused')
-        if op=='scroll':need(aid(n)==prop+'scroll','wrong scroll')
+        if op=='scroll':need(n is card(ns,aid,vis),'wrong scroll')
+        if tag=='jump':need(any(t is n for t in walk(card(ns,aid,vis))),'wrong heading scope')
         if op=='click':need(n.get('name') in ('文档大纲',spot,command,entry,cancel,rec.get('target',{}).get('label','FORBIDDEN')),'unexpected click')
         check();used.add(sid)
         rec['stage']='send-'+tag
@@ -118,13 +146,13 @@ def observe(rec,snap,invoke,ad,check,row,vis,aid,need,root,private,app,hwnd,wid,
     def inright(ns):
         box=pair(ns)[IDS[1]]['viewport']
         n=card(ns,aid,vis);b=n['bounds']
-        return box['x']<=b['x'] and b['x']+b['width']<=box['x']+box['width']+40 and len(marks(n,vis))>4
+        return left(ns,aid,vis)==rec['peerCard'] and box['x']<=b['x'] and b['x']+b['width']<=box['x']+box['width']+40 and len(marks(n,vis))>4
     def rfocus(ns):
         f=focus(ns,vis)
         if len(f)!=1 or f[0]['role']!='textfield' or 'SetValue' not in f[0].get('available_actions',[]):return False
         return inside(f[0]['bounds'],pair(ns)[IDS[1]]['viewport']) and bool([n for n in ns if (n.get('name') or '').startswith('组 2 · ') and vis(n)])
     ns=read('before',lambda ns:bool(pair(ns)) and bool(ruler(ns,aid,vis)))
-    init=pair(ns);rec['before']=stable(init)
+    init=pair(ns);rec['before']=stable(init);rec['peerCard']=left(ns,aid,vis)
     need(not any(aid(n)==prop+'scroll' and vis(n) and n['bounds']['x']>=init[IDS[1]]['viewport']['x'] for n in ns),'right card already open')
     send(ns,ruler(ns,aid,vis),'right-ruler')
     ns=read('card',inright)
@@ -151,9 +179,9 @@ def observe(rec,snap,invoke,ad,check,row,vis,aid,need,root,private,app,hwnd,wid,
     def reached(ns):
         a=stable(pair(ns))
         return (a[0]==rec['before'][0] and a[1]['offset']!=rec['before'][1]['offset'] and goal['fold'] in a[1]['headings']
-            and status(ns)==expected and rfocus(ns) and not any(aid(n)==prop+'scroll' and vis(n) for n in ns))
+            and status(ns)==expected and rfocus(ns) and 1 not in cards(ns,aid,vis) and left(ns,aid,vis)==rec['peerCard'])
     ns=read('jumped',reached)
-    rec.update(jumped=stable(pair(ns)),cursorAfter=status(ns),rightFocus=rfocus(ns))
+    rec.update(jumped=stable(pair(ns)),cursorAfter=status(ns),rightFocus=rfocus(ns),peerAfter=left(ns,aid,vis))
     need(reached(ns) and filekeys(files)==rec['originalKeys'],'jump not confirmed')
     rec['jumpVerified']=True
     def one(ns,role,name):return unique(ns,lambda n:n['role']==role and n.get('name')==name)
