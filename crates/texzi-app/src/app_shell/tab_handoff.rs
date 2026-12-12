@@ -477,6 +477,10 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                 }
                 blocking(move || {
                     let offer = Offer::create(&payload, &body)?;
+                    #[cfg(test)]
+                    if let Some(child) = named_commit::launch_receiver(offer.token())? {
+                        return Ok((offer, child));
+                    }
                     let child = Command::new(std::env::current_exe()?)
                         .arg(format!("{FLAG}{}", offer.token()))
                         .spawn()?;
@@ -1598,6 +1602,8 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
                 }
                 // Even an ambiguous COMPLETED write must go through FINAL:
                 // the sender could already have observed the durable receipt.
+                #[cfg(test)]
+                named_commit::after_release(&claim);
                 let failed = claim.complete().is_err();
                 return match resolve_final(shell, expected.as_ref(), || {
                     claim.poll_final(failed || Instant::now() >= deadline)
@@ -1671,3 +1677,6 @@ fn verify_settings_workspace(shell: &Shell, payload: &Payload) -> Result<(), Str
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod named_commit;
