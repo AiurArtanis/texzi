@@ -1,4 +1,4 @@
-"""R22: only classify an owned foreground auxiliary with a validated picker owner."""
+"""R22: observe one owned named-file picker OR a validated foreground prompt."""
 import json
 import re
 import time
@@ -55,18 +55,59 @@ def classify(title,tree):
         "fixedPhrases":sorted(found),"fixedButtons":sorted(labels)}
 
 
-def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,owner,title):
-    dest=folder/"QA115-saved.txt"
-    expected=dest.name+" — "+project.name+" — texzi"
+
+def location_class(tree, project, profile):
+    # Lexical only. Do not resolve, list, hash or store any text from the prompt.
+    def classify_line(s):
+        if not isinstance(s,str) or not s.strip():return None
+        line=s.strip().splitlines()[0]
+        hit=re.match(r'^(.+?) (?:is unavailable|refers to a location that is unavailable)(?=[.\s]|$)',line,re.I)
+        if not hit:return None
+        value=hit[1].strip().strip('"').replace('/','\\').casefold()
+        if value.startswith(('\\\\?\\','\\\\.\\')):return 'unknown'
+        if re.fullmatch(r'\\\\[^\\:<>|?*"]+\\[^\\:<>|?*"]+(?:\\[^:<>|?*"]*)?',value):return 'network'
+        if not re.fullmatch(r'[a-z]:\\[^:<>|?*"\x00-\x1f]*',value):return 'unknown'
+        if any(c.endswith(('.', ' ')) or not c for c in value.rstrip('\\').split('\\')[1:]):return 'unknown'
+        for root,label in ((project,'private-parent'),(profile,'private-userprofile')):
+            base=str(root).casefold().rstrip('\\')
+            if value==base or value.startswith(base+'\\'):return label
+        return 'other-drive-path'
+    def scan(n):
+        if n.get('role') in ('statictext','text','label','alert','dialog','window','group','paragraph'):
+            for key in ('name','description','help_text'):
+                token=classify_line(n.get(key))
+                if token:yield token
+        for c in n.get('children',[]):yield from scan(c)
+    kinds=set(scan(tree))
+    return next(iter(kinds)) if len(kinds)==1 else 'unknown'
+
+
+def picker_evidence(tree, project, marker, active, visible, walk):
+    # Exact comparisons with pre-existing synthetic strings only.
+    paths = [str(project),str(project).removeprefix("\\\\?\\")]
+    addresses = {(prefix+x).casefold() for x in paths for prefix in ("","Address: ","地址: ","地址：")}
+    listing = {'listitem','dataitem','treeitem','row'}
+    found=set()
+    for n in walk(tree):
+        if not visible(n):continue
+        name=n.get("name") or ""
+        if n.get('role') in listing:
+            for label,target in (('uniqueNeighbor',marker),('inputListed',active)):
+                if name in (target.name,target.stem):found.add(label)
+        for key in ("name","value","description"):
+            text=n.get(key)
+            if not isinstance(text,str):continue
+            if text.strip().rstrip("\\").casefold() in addresses:found.add("exactAddress")
+            if text in (active.stem+"-副本.txt",active.stem+"-副本"):found.add("suggestion")
+    return {key:key in found for key in ('uniqueNeighbor','inputListed','exactAddress','suggestion')}
+
+
+
+def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,owner,title,active,marker,pinned,profile):
     def local():
-        require(private.is_dir() and not private.lstat().st_file_attributes&0x400 and private.resolve(strict=True)==private,"scratch alias")
-        for child,parent in ((folder,project),(project,private)):
-            require(child.is_dir() and child.resolve(strict=True)==child and child.parent==parent and not child.stat().st_file_attributes&0x400,"output directory alias")
-        require(set(project.iterdir())=={folder,doc} and set(folder.iterdir())=={guard} and not dest.exists(),"target not fresh")
-        require([file_id(doc),file_id(guard)]==rec["originalFiles"],"neighbor changed")
-        return folder.stat().st_ino
-    folder_id=local()
-    require(folder_id>0,"unbound directory")
+        require(pinned()==rec["startIdentity"] and active.read_bytes()==b"QA71draft","input identity changed")
+        require([file_id(p) for p in (doc,guard,active,marker)]==rec["originalFiles"],"original bytes changed")
+    local()
     def unique(ns,names,roles,cap):
         hits=[n for n in ns if n.get("name") in names and n.get("role") in roles and cap in n.get("available_actions",[])]
         require(len(hits)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"absent or ambiguous "+cap+" at "+rec["stage"])
@@ -83,8 +124,8 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     ns=snap("before")
     require(ns[0]["name"]==title and
         len([n for n in ns if n.get("role")=="textfield" and n.get("name")=="QA71draft" and visible(n)])==1 and
-        any(n.get("name")=="QA71draft" and n["role"]=="statictext" and visible(n) for n in ns) and
-        any(n.get("name")=="切换到现代布局" and visible(n) for n in ns),"unexpected draft, heading or layout")
+        title==active.name+" — "+project.name+" — texzi" and
+        any(n.get("name")=="切换到现代布局" and visible(n) for n in ns),"unexpected named source or layout")
     invoke(ns,"菜单",("menubutton",))
     rec["stage"]="file-menu"
     ns=snap("root-menu")
@@ -153,7 +194,12 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
             m=inspect(r["id"])
             if m["foreground"] and m["class"]=="#32770":
                 candidates.append((r,m))
-        if not candidates and key is None:return None
+        if not candidates:
+            require(key is None or key==mid,"auxiliary lost")
+            if p["enabled"] and p["foreground"] and not sample["main"]["foreground"] and foreground()==number(mid):
+                require(native(mid)==p["thread"] and native(wid)==sample["main"]["thread"],"changed picker")
+                return mid,pick[0]["title"]
+            return None
         require(len(candidates)==1,"auxiliary lost or ambiguous")
         r,m=candidates[0]
         uid=r["id"]
@@ -167,27 +213,38 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         return uid,r["title"]
     check()
     inspect(wid)
-    require(local()==folder_id and dest.is_absolute(),"output not private")
+    local()
     send(command,"click")
-    rec["stage"]="bind-auxiliary"
+    rec["stage"]="bind-modal"
     start=time.monotonic()
+    first=None
     for _ in range(12):
-        first=read_bound(None)
-        if first or time.monotonic()-start>=5:break
-        time.sleep(.22)
-    require(first and time.monotonic()-start<=5,"no qualifying auxiliary observed")
+        was_aux=first and first[0]!=rec["lockedPicker"]
+        current=read_bound(first[0] if was_aux else None)
+        require(time.monotonic()-start<=5,"modal readiness timeout")
+        if current and current==first:break
+        if was_aux:require(current==first,"changed foreground or modal")
+        first=current
+        time.sleep(.23)
+    else:require(False,"no stable foreground modal")
     key,expected_title=first
-    rec["lockedAuxiliary"]=key
-    time.sleep(.23)
-    require(read_bound(key)==first,"auxiliary changed before snapshot")
-    rec["stage"]="read-exact-auxiliary"
-    rec["auxiliaryReads"]=1
+    picker=key==rec["lockedPicker"]
+    if not picker:rec["lockedAuxiliary"]=key
+    local()
+    rec["stage"]="read-exact-picker" if picker else "read-exact-auxiliary"
+    rec["pickerReads"]=int(picker)
+    rec["auxiliaryReads"]=int(not picker)
     try:
         answer=ad("snapshot","--window-id",key)
     finally:
-        require(read_bound(key)==first,"auxiliary changed after snapshot")
+        require(read_bound(key)==first,"foreground modal changed after snapshot")
     window=answer.get("window") or {}
     require(answer.get("complete") is True and window.get("id")==key and window.get("title")==expected_title,"incomplete or mismatched answer")
-    rec["stage"]="classify"
-    rec["classification"]=classify(expected_title,answer["tree"])
-    rec["stage"]="auxiliary-scoped-observation"
+    if picker:
+        rec["listing"]=picker_evidence(answer["tree"],project,marker,active,visible,walk)
+        rec["stage"]="picker-scoped-observation"
+    else:
+        rec["classification"]=classify(expected_title,answer["tree"])
+        rec["location"]=location_class(answer["tree"],project,profile)
+        rec["stage"]="auxiliary-scoped-observation"
+    local()
