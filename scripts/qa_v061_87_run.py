@@ -10,15 +10,18 @@ def load(name):
     return SimpleNamespace(**runpy.run_path(str(HERE/name)))
 
 def run(rec,private,app,env,desk,session,ad,inventory,require):
-    seed=load("qa_v061_87_long_seed.py")
+    frozen_artifact=16626105937  # Bound only from the next independent official seal.
+    require(frozen_artifact is not None and rec["case"] in ("save-direct","save-folder") and rec["version"]=="successor" and rec["workflowCommit"] and rec["officialArtifact"]==frozen_artifact,"not a qualified successor")
+    folder=rec["case"]=="save-folder"
+    seed=load("qa-v061-recovery-seed.py")
     clock=load("qa_v061_source_fixture.py")
     m=load("qa_v061_87_model.py")
     def sha(b): return hashlib.sha256(b).hexdigest()
     def code(name):
         return sha((HERE/name).read_bytes().replace(b"\r\n",b"\n"))
-    require(code("qa_v061_87_long_seed.py")=="0b722f920b2bf381e7cff0bab2278ca43ee6a91cfe75e6732ddc3e831d29ebcd" and
+    require(code("qa-v061-recovery-seed.py")=="bc4f35a56bc66fd4b2b8f010f9c0a700045ad3fab1bda4a07924504ed5bcc653" and
             code("qa_v061_source_fixture.py")=="31e6d2d5237b0fab783ae3425cd1ca4ede195b9eeed7d069f3818c532e83cc51","fixture changed")
-    require(code("qa_v061_87_model.py")=="ebdab76011b9174f8916e4db2ea6353f5add805cab71be0f0cb87b1f21a3e03e","changed model")
+    require(code("qa_v061_87_model.py")=="210fee50e1813c2ce5e313e17d03e40ff63488576b4ad2f4d899a96d1d6b96ff","changed model")
     rec["stage"]="seed"
     arm="single-rich"
     base=private/("edit-"+rec["case"])
@@ -29,6 +32,10 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
     fixtures=base/"fixtures"
     record=Path(env["LOCALAPPDATA"])/"texzi"/"recovery"/"900000010.json"
     recovery=m.with_selection(json.loads(record.read_bytes()),arm,fixtures)
+    if folder:
+        clock.plain(fixtures)
+        require(fixtures.parent==base and fixtures.name=="fixtures" and fixtures.resolve(strict=True)==fixtures,"private folder")
+        recovery['folder']=seed.units(fixtures)
     record.write_bytes(seed.json_bytes(recovery))
     os.utime(record,(seed.RECORD_EPOCH+120,)*2)
     with (fixtures/m.NEIGHBOR).open("xb") as out:out.write(m.GUARD)
@@ -38,6 +45,9 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
     require(json.loads(settings.read_bytes())["user"]["files.autoSave"]=="off","autosave")
     normalized=json.loads(record.read_bytes())
     for t,n in zip(normalized["tabs"],plan["expectedMainTabFiles"],strict=True): t["path"]=n
+    require(normalized['folder']==(seed.units(fixtures) if folder else None),'workspace changed')
+    rec['sharedSeedSHA']=sha(seed.json_bytes(dict(normalized,folder=None)))
+    if folder:normalized['folder']='fixtures'
     rec["normalizedSeedSHA"]=sha(seed.json_bytes(normalized))
     rec.update(recoverySHA=sha(record.read_bytes()),selection=recovery["tabs"][0]["view"]["selection"],
                modelSHA=code("qa_v061_87_model.py"),settingsSHA=sha(settings.read_bytes()),files=names)
@@ -82,7 +92,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
     disk("original")
     if rec["ordinal"]>1:
         other=json.loads((private.parent/"evidence"/(rec["order"][0]+".json")).read_bytes())
-        require(all(rec[k]==other[k] for k in ("settingsSHA","normalizedSeedSHA","files","selection")) and {n:list(v) for n,v in rec['disk']['original']['digests'].items()}==other['disk']['original']['digests'],"mismatched datasets")
+        require(rec["sharedSeedSHA"]==other["normalizedSeedSHA"]!=rec["normalizedSeedSHA"] and all(rec[k]==other[k] for k in ("settingsSHA","sharedSeedSHA","files","selection")) and {n:list(v) for n,v in rec['disk']['original']['digests'].items()}==other['disk']['original']['digests'],"mismatched datasets")
     require(not inventory() and desk.check()==session,"unexpected initial app")
     rec["stage"]="launch"
     rec["clock"]=[clock.clock_sample()]
@@ -121,7 +131,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
             rec["failedBridges"]=limits
             birth=rec["launch"]
         rec.update(birth=birth,windows=[],reads=[],actions=[])
-        title=m.A+" — texzi"
+        title=m.A+(" — fixtures" if folder else "")+" — texzi"
         def bind(r):
             require(r["pid"]==proc.pid and r["process_instance"]==generation and re.fullmatch(r"w-[1-9]\d*",r["id"]),"window owner changed")
             require(wid is None or wid==r["id"],"different HWND")
@@ -158,24 +168,23 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         rec["client"]=[client.right,client.bottom,user.GetDpiForWindow(int(wid[2:]))]
         rec["identity"]=dict(pid=proc.pid,creationFiletime=born,window=wid,session=session,instance=generation)
         require(rec["client"]==[960,640,96],"different geometry")
+        last={};used=set()
         def frame(phase):
             rec["stage"]="read-"+phase
-            end=time.monotonic()+8
-            for i in range(32 if phase=="edited" else 5):
-                if phase=="edited" and time.monotonic()>=end:break
+            for i in range(8 if phase=="saved" else 5):
                 check()
                 lo=point()
                 data=ad("snapshot","--window-id",wid,"--include-bounds","--max-depth","48")
                 hi=point()
                 row=check()
                 tree=data["tree"]
-                binding=dict(phase=phase,qpc=[lo,hi],complete=data["complete"] is True,
-                             sameWindow=data["window"]["id"]==wid,sameApp=data["app"].casefold()==app.name.casefold(),
-                             sameTitle=tree["name"]==row["title"],treeClean=tree["name"]==title,inventoryDirty=row["title"]=="● "+title)
-                rec.setdefault("scopeReads",[]).append(binding)
+                binding=dict(phase=phase,qpc=[lo,hi],sameTitle=tree["name"]==row["title"],sameApp=data["app"].casefold()==app.name.casefold(),
+                    sameWindow=data["window"]["id"]==wid,complete=data["complete"] is True,
+                    oldClean=tree["name"]==title,newDirty=row["title"]=="● "+title)
+                rec.setdefault("bindings",[]).append(binding)
                 require(binding["complete"] and binding["sameWindow"] and binding["sameApp"],"snapshot scope")
-                if phase=="edited" and binding["treeClean"] and binding["inventoryDirty"]:
-                    # Discard the old clean tree, never use its refs. Read the same exact window anew.
+                if ((phase=="edited" and tree["name"]==title and row["title"]=="● "+title)
+                        or (phase=="saved" and tree["name"]=="● "+title and row["title"]==title)):
                     binding["discarded"]=True
                     time.sleep(.15)
                     continue
@@ -189,13 +198,6 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                       "boldStates":[n.get('states',[]) for n in ns if n.get("name")=="粗体"],
                       "mode":[n.get('states',[]) for n in ns if n.get("name")=="富文本模式"],
                       "menu":[[n.get("name"),n.get("role"),n.get("states",[])] for n in ns if n.get("name") in ("文件","菜单","保存")]}
-                info["feedback"]=[]
-                for n in ns:
-                    text=n.get("name") or ""
-                    notify=(n.get("native_id") or {}).get("value")=="texzi.notifications.card"
-                    if notify or ("focused" in n.get("states",[]) and n.get("role")!="window") or (n.get("role") in ("group","button","statictext","alert","statusbar") and re.search("保存|更改|只读|拒绝|保真|切换到纯文本|格式|错误|失败|不可|无法|未变|未完成|警告|不能|选区|请先|超出|限制|过大|处理中|等待",text)):
-                        safe=text if re.fullmatch(r"[\u3400-\u9fff0-9\s：，。！？、；（）《》·…—–【】‘’“”+-]{1,180}",text) or text in ("active-87.md（已保存）","active-87.md（未保存）") else None
-                        info["feedback"].append(dict(role=n["role"],focused="focused" in n.get("states",[]),card=notify,label=safe,sha=sha(text.encode())))
                 info["document"]={}
                 try:
                     m.document87(m.surface(tree,'rich-editor-document-scroll'),info['document'])
@@ -203,19 +205,39 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                 except ValueError as reason:
                     info['document']['stop']=str(reason)
                     info['hasBody']=False
+                info['applicationPopup']=m.application_popup(tree)
+                if folder:
+                    info['sidebar']={key:[(n['role'],n.get('states',[]),n.get('bounds')) for n in ns if n.get('name')==label]
+                         for key,label in [('trigger','在文件夹中搜索'),('close','关闭文件夹搜索'),('query','文件夹搜索文字')]}
+                info['focusBounds']=[n['bounds'] for n in ns if 'focused' in n.get('states',[]) and n['role']!='window']
+                info['selectedTab']=[n['name'] for n in ns if n['role']=='button' and 'selected' in n.get('states',[]) and n.get('name') in (m.A+'（已保存）',m.A+'（未保存）')]
                 rec["reads"].append(info)
                 try:
-                    got=m.reading(data,app.name,wid,phase,rec["version"])
+                    info["focusRoles"]=[n["role"] for n in m.walk(tree) if n["role"]!="window" and "focused" in n.get("states",[])]
+                    info["folderQuery"]=[dict(bounds=n["bounds"],focused="focused" in n.get("states",[])) for n in ns if n["role"]=="textfield" and n.get("name")=="文件夹搜索文字"]
+                    if phase=="saved":m.saved_check(info,last["edited"])
+                    got=m.reading(data,app.name,wid,phase,folder,last.get("edited"))
+                    require(data["snapshot_id"] not in used,"stale snapshot")
+                    used.add(data["snapshot_id"])
+                    last[phase]=got
                 except ValueError as e:
                     info["guard"]=str(e)
                     time.sleep(.15)
                     continue
+                if phase=="saved":
+                    # No command on the first good sample. Require a second independent stable reading.
+                    if not rec["reads"][:-1] or rec["reads"][-2].get("provisional")!=got:
+                        info["provisional"]=got
+                        time.sleep(.18)
+                        continue
                 info["accepted"]=got
                 info["observedMs"]=m.window_ms(birth,[lo,hi],hz)
                 return got["ref"]
             require(False,"predicate not observed: "+phase)
         def send(label,ref,action="click"):
             rec["stage"]="invoke-"+label
+            actions=([("open-folder-search","click"),("reselect-tab","click")] if folder else [])+[("bold","click"),("menu","click"),("file","expand"),("save","click")]
+            require(len(rec["actions"])<len(actions) and actions[len(rec["actions"])]==(label,action),"unauthorized action")
             require(ref and ref not in [item["ref"] for item in rec["actions"]],"stale reference")
             check()
             item={"label":label,"ref":ref,"action":action,"attempts":1}
@@ -226,13 +248,21 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                 item["disposition"]=result.get("disposition")
             except Exception as err:
                 item["error"]=type(err).__name__
+                item["response"]=getattr(err,"report",{})
                 raise
             finally:item["qpc"]=[lo,point()]
             check()
         try:
+            if folder:
+                search=frame("start")
+                disk("preSearch")
+                send("open-folder-search",search)
+                tab=frame("search")
+                disk("preReselect")
+                send("reselect-tab",tab)
             bold=frame("before")
         except Exception:
-            if rec.get("reads") and not rec["actions"] and check()["title"]==title and disk("stable")==ident[m.A]:
+            if rec.get("reads") and not any(a["label"]=="bold" for a in rec["actions"]) and check()["title"]==title and disk("stable")==ident[m.A]:
                 clean=True
             raise
         disk("qualified")
@@ -257,16 +287,16 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                 break
             time.sleep(.05)
         require(saved_id and disk("afterSave",True)==saved_id,"unstable save")
+        rec["postSaveFocus"]=False
+        # Preserve the independently confirmed disk result and clean exit even on focus failure.
         try:
             frame("saved")
             rec["postSaveFocus"]=True
-        except Exception:
-            recent=[x for x in rec["reads"] if x["phase"]=="saved"]
-            if len(recent)!=5 or any(x.get("guard")!="editor focus" or x["dirty"] or x["focusedFields"] or not x["hasBody"] for x in recent):raise
-            rec["postSaveFocus"]=False
-        require(check()["title"]==title and disk("stable",True)==saved_id,"different stable bytes")
-        clean=True
-        rec["stage"]="saved-confirmed" if rec["postSaveFocus"] else "saved-no-editor-focus"
+        finally:
+            require(check()["title"]==title and disk("stable",True)==saved_id,"different stable bytes")
+            clean=True
+        require(rec["postSaveFocus"],"no focused saved editor")
+        rec["stage"]="saved-confirmed"
     finally:
         if clean and proc.poll() is None:
             try:
@@ -282,4 +312,16 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         rec["emptyAfterExit"]=inventory()==[]
         final_id=disk("exit",saved_id is not None)
         if saved_id:require(saved_id==final_id,"final save identity drift")
+        if saved_id and rec["naturalExit"]:
+            # Only read regular recovery records inside this own private profile, never follow recorded paths.
+            found=[]
+            clock.plain(record.parent)
+            for f in record.parent.glob("*.json"):
+                require(not f.lstat().st_file_attributes&0x400 and f.is_file() and f.stat().st_nlink==1,"recovery file")
+                state=json.loads(f.read_bytes())
+                if state.get("split") is not None:continue
+                for tab in state.get("tabs",[]):
+                    if tab.get("path") in [seed.units(fixtures/m.A),seed.units(chr(92)*2+"?"+chr(92)+str(fixtures/m.A))] and tab.get("id")==state.get("active"):
+                        found.append(dict(rich=tab["view"].get("rich"),selection=tab["view"].get("selection"),draft=bool(tab.get("draft"))))
+            rec["activeRecovery"]=found
     require(rec["processExited"] and rec["naturalExit"] and rec["emptyAfterExit"],"unclean exit")
