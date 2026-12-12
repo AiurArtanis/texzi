@@ -36,50 +36,18 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row):
         require(info.get("format")=="png" and raw.startswith(b"\x89PNG\r\n\x1a\n"),"missing window frame")
         (root/"evidence"/png).write_bytes(raw)
         rec.setdefault("images",{})[tag]={"file":png,"tree":tree,"sha256":hashlib.sha256(raw).hexdigest(),"size":[info["width"],info["height"]],"windowBounds":bound}
-    def act(node,command):
-        ref=node.get("ref_id") or ""
-        require(command.title() in (node.get("available_actions") or []) and re.fullmatch(r"@[^:]+:e\d+",ref),"scoped "+command+" unavailable")
-        check()
-        event={"command":command,"ref":ref,"role":node["role"],"name":node["name"],"returned":False}
-        rec.setdefault("menuDelivery",[]).append(event)
-        try: result=ad(command,ref)
-        except Exception as exc:
-            event["error"]=getattr(exc,"report",None)
-            raise
-        event.update(returned=True,disposition=result.get("disposition"),steps=result.get("steps"))
-        check()
-    def trigger(s):
-        require(len(s["trigger"])==1,"unbound split trigger")
-        node=s["trigger"][0];bounds=node["bounds"]
-        require(bounds["width"]==24 and bounds["height"]==24 and node["name"]==right,"unexpected split control")
-        return node
-
-    if rec["case"]=="r20-untitled":
-        for phase in ("initial","returned"):
-            ns,s=read(phase)
-            preserve(ns,phase)
-            tabs=[n for n in s["untitled"] if n["role"]=="button" and n["name"]=="未命名-1（未落盘）" and "selected" in (n["states"] or [])]
-            crumb=[n for n in s["untitled"] if n["role"]=="statictext" and n["name"]=="未命名-1"]
-            require(len(tabs)==len(crumb)==1 and not any("未命名-2" in n["name"] for n in s["untitled"]),"untitled tab and displayed name differ")
-            if phase=="initial":
-                invoke(snap("before-settings"),"设置")
-                nodes,state=read("settings")
-                require(len(state["settings"])==1 and "selected" in (state["settings"][0]["states"] or []),"settings did not open")
-                invoke(nodes,"关闭设置标签")
-        rec["stage"]="untitled-number-confirmed"
-        return
-    for phase,cmd in (("initial","expand"),("expanded","collapse"),("collapsed","expand"),("expanded-again","click")):
-        ns,s=read(phase);preserve(ns,phase)
-        ns,s=read("action-"+phase)
-        header=trigger(s)
-        require(not s["groups"],"split already present")
-        expected=2 if phase.startswith("expanded") else 0
-        require(len(s["items"])==expected and (not expected or set(n["name"] for n in s["items"])==set(names)),"direction menu count mismatch")
-        act(next(n for n in s["items"] if n["name"]==down) if cmd=="click" else header,cmd)
-    for i in range(5):
-        ns,s=read("after-choice-"+str(i))
-        if len(s["groups"])==2 and not s["items"]:break
-        time.sleep(.15)
-    preserve(ns,"final")
-    require(len(s["groups"])==2 and not s["items"],"two resulting groups unavailable")
-    rec["stage"]="expand-collapse-choice-bound"
+    for number in range(1,4):
+        phase=f"draft-{number}"
+        ns,state=read(phase)
+        preserve(ns,phase)
+        names={f"未命名-{i}（未落盘）" for i in range(1,number+1)}
+        tabs=[n for n in state["untitled"] if n["role"]=="button" and re.fullmatch(r"未命名-\d+（未落盘）",n.get("name") or "")]
+        selected=[n["name"] for n in tabs if "selected" in (n.get("states") or [])]
+        active=f"未命名-{number}"
+        title=row()["title"]
+        layout="切换到现代布局" if rec["case"]=="drafts-bookshelf" else "切换到书架布局"
+        rec.setdefault("observed",[]).append({"active":active,"title":title,"tabs":tabs,"layoutSwitch":sum(n.get("name")==layout and visible(n) for n in ns),"activeLabel":sum(n.get("name")==active and n.get("role")=="statictext" and visible(n) for n in ns)})
+        require(len(tabs)==number and len({n["ref_id"] for n in tabs})==number and {n["name"] for n in tabs}==names and selected==[active+"（未落盘）"],"draft identities or selection differ")
+        require(title.startswith(active+" — ") and rec["observed"][-1]["layoutSwitch"]==1,"active window title or layout differs")
+        if number<3:invoke(snap("new-action-"+str(number)),"新建标签")
+    rec["stage"]="three-distinct-unsaved-tabs"
