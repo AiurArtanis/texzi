@@ -204,7 +204,7 @@ class Refused(Halt):
 
 
 def guide_cli(exe, env, *args):
-    permitted = {"status", "skills", "list-windows", "snapshot", "click", "scroll", "set-value", "close-app"}
+    permitted = {"status", "skills", "list-windows", "snapshot", "click", "scroll", "set-value", "screenshot", "close-app"}
     require(args[0] in permitted and "--headed" not in args, "command outside semantic scope")
     p = subprocess.run([str(exe), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=22)
     try:
@@ -494,7 +494,30 @@ def observe(root, rec):
         if rec["case"]=="goto-23":
             import runpy
             module=runpy.run_path(str(Path(__file__).with_name("qa_v061_goto.py")))
-            module["observe_goto"](ad,check,snap,invoke,position,walk,visible,require,doc,rec)
+            def capture_owned_dialog(bounds):
+                import struct
+                check()
+                binding = row()
+                require(binding["id"]==wid and binding["process_instance"]==instance, "capture binding changed")
+                target = private/"invalid-owned-window.png"
+                require(not target.exists(), "capture destination not fresh")
+                record={"window":wid,"dialogBounds":bounds,"windowBounds":binding.get("bounds")}
+                try:
+                    data=ad("screenshot","--app",app.name,"--window-id",wid,str(target))
+                except (Halt,subprocess.SubprocessError) as exc:
+                    record["error"]=getattr(exc,"report",{"class":type(exc).__name__})
+                    check()
+                    return record
+                check()
+                raw=target.read_bytes()
+                require(data.get("format")=="png" and raw[:8]==b"\x89PNG\r\n\x1a\n" and
+                        tuple(struct.unpack(">II",raw[16:24]))==(data.get("width"),data.get("height")),
+                        "owned screenshot metadata mismatch")
+                record.update(bytes=len(raw),sha256=digest(raw),width=data["width"],height=data["height"],
+                              scale=data.get("scale_factor"))
+                (root/"evidence"/"invalid-owned-window.png").write_bytes(raw)
+                return record
+            module["observe_goto"](ad,check,snap,invoke,position,walk,visible,require,doc,rec,capture_owned_dialog)
         elif book:
             import runpy
             suite = runpy.run_path(str(Path(__file__).with_name("qa_v061_bookshelf.py")))

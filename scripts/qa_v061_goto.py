@@ -3,7 +3,7 @@ import re
 import time
 
 
-def observe_goto(ad, check, snap, invoke, position, walk, visible, require, document, rec):
+def observe_goto(ad, check, snap, invoke, position, walk, visible, require, document, rec, capture):
     caption = "转到行与列"
     label = "目标行号或行:列"
     accept = "转到指定行列"
@@ -70,11 +70,22 @@ def observe_goto(ad, check, snap, invoke, position, walk, visible, require, docu
     require(not has_warning(nodes),"unexpected initial warning")
     rec["stage"]="invalid-line-value"
     after=set_target(nodes,"9999:1")
+    initial_bounds=dialogs(after)[0]["bounds"]
     rec["stage"]="invalid-line-confirm"
     invoke(field_nodes(after),accept)
     rec["stage"]="invalid-warning-readback"
-    after=refresh("out-of-range",has_warning)
-    rec["outOfRange"]={"warning":warning,"dialogCount":len(dialogs(after)),"status":position(after)}
+    for i in range(5):
+        after=snap("out-of-range-"+str(i))
+        if len(dialogs(after))==1 and (has_warning(after) or dialogs(after)[0]["bounds"]["height"]>initial_bounds["height"]):
+            break
+        time.sleep(.22)
+    require(len(dialogs(after))==1 and len(fields(field_nodes(after)))==1, "dialog no longer available")
+    expanded_bounds=dialogs(after)[0]["bounds"]
+    rec["outOfRange"]={"warningInTree":has_warning(after),"dialogCount":1,"before":initial_bounds,
+                       "after":expanded_bounds,"status":position(after)}
+    rec["capture"]=capture(expanded_bounds)
+    after=snap("before-valid")
+
     rec["stage"]="valid-line-value"
     after=set_target(after,"7:2")
     rec["stage"]="valid-line-confirm"
