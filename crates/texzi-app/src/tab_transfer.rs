@@ -345,6 +345,11 @@ fn write_offer<T: Serialize>(
     Ok(fingerprint)
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMMIT_STAGED: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const {std::cell::Cell::new(None)};
+}
+
 struct Exchange {
     directory: PathBuf,
     token: Token,
@@ -376,6 +381,14 @@ impl Exchange {
         let mut writer = new_file(&self.directory, &staging)?;
         let written = writer.write_all(&bytes).and_then(|()| writer.sync_all());
         drop(writer);
+        #[cfg(test)]
+        if name == FINAL
+            && decision == Decision::Commit
+            && written.is_ok()
+            && let Some(run) = COMMIT_STAGED.take()
+        {
+            run();
+        }
         let result = written
             .and_then(|()| publish(&self.directory.join(&staging), &self.directory.join(name)));
         if result.is_err() {
@@ -621,6 +634,17 @@ impl<T: DeserializeOwned> Claim<T> {
         self.exchange.completion_acknowledged()
     }
 
+    // Map the post-COMPLETED action: timeout currently closes the receiver.
+    pub(crate) fn poll_final(&self, expired: bool) -> io::Result<Decision> {
+        if self.completion_acknowledged()? {
+            Ok(Decision::Commit)
+        } else if expired {
+            Ok(Decision::Abort)
+        } else {
+            Ok(Decision::Pending)
+        }
+    }
+
     /// Only the receiver reclaims a completed exchange. A pending offer still
     /// belongs to its originating window.
     pub(crate) fn finish(self) -> io::Result<()> {
@@ -661,6 +685,55 @@ mod tests {
         claim.finish().unwrap();
         fs::remove_dir(root).unwrap();
         (decoded, text)
+    }
+
+    fn completed_pair(root: &Path) -> (Offer, Claim<u64>) {
+        let offer = Offer::create_in(root, &23u64, "unsaved").unwrap();
+        let (receiver, body) = Claim::<u64>::open_in(root, offer.token().clone()).unwrap();
+        assert_eq!(body, "unsaved");
+        receiver.acknowledge().unwrap();
+        offer.commit().unwrap();
+        receiver.accept().unwrap();
+        offer.release().unwrap();
+        receiver.complete().unwrap();
+        (offer, receiver)
+    }
+
+    #[test]
+    fn receiver_deadline_before_staged_commit_cannot_retire_both_sides() {
+        let root = directory();
+        let (offer, receiver) = completed_pair(&root);
+        let closed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = closed.clone();
+        COMMIT_STAGED.set(Some(Box::new(move || {
+            assert!(
+                receiver
+                    .exchange
+                    .directory
+                    .join(staged_marker(FINAL))
+                    .is_file()
+            );
+            assert!(receiver.exchange.completed().unwrap());
+            assert!(!receiver.completion_acknowledged().unwrap());
+            let decision = receiver.poll_final(true);
+            eprintln!("receiver deadline after COMPLETED, before Commit publication: {decision:?}");
+            observed.set(matches!(decision, Ok(Decision::Abort)));
+        })));
+        let sent = offer.acknowledge_completion();
+        eprintln!(
+            "source acknowledgement={sent:?}, receiver_cleanup={}",
+            closed.get()
+        );
+        assert!(COMMIT_STAGED.take().is_none());
+        let marker = offer.0.read_marker(FINAL).unwrap();
+        offer.reclaim_after_receiver_exit().unwrap();
+        fs::remove_dir(root).unwrap();
+        assert!(
+            !(closed.get() && sent.is_ok()),
+            "source and receiver both retired"
+        );
+        assert!(closed.get() && sent.is_err());
+        assert_eq!(marker, Some(Decision::Abort));
     }
 
     #[test]

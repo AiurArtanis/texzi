@@ -1390,14 +1390,18 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<(), String> {
                 claim.complete().map_err(|error| error.to_string())?;
                 completed = true;
             }
-            Decision::Commit
-                if completed
-                    && claim
-                        .completion_acknowledged()
-                        .map_err(|error| error.to_string())? =>
-            {
-                let _ = claim.finish();
-                return Ok(());
+            Decision::Commit if completed => {
+                match claim
+                    .poll_final(Instant::now() >= deadline)
+                    .map_err(|e| e.to_string())?
+                {
+                    Decision::Commit => {
+                        let _ = claim.finish();
+                        return Ok(());
+                    }
+                    Decision::Abort => return Err("原窗口未完成交接".into()),
+                    Decision::Pending => {}
+                }
             }
             _ => {}
         }
