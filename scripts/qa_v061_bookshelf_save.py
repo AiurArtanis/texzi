@@ -1,4 +1,4 @@
-"""R23: fresh private blank, one semantic Source insertion, Save As only."""
+"""R27: one existing private untitled draft, Save As only."""
 import json
 import re
 import time
@@ -88,7 +88,7 @@ def location_class(tree, project, profile):
 
 def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,owner,title,profile,dirs):
     dest=folder/"QA115-saved.txt"
-    expected=dest.name+" — texzi"
+    expected=dest.name+" — "+project.name+" — texzi"
     def local():
         require(private.is_dir() and not private.lstat().st_file_attributes&0x400 and private.resolve(strict=True)==private,"scratch alias")
         for child,parent in ((folder,project),(project,private)):
@@ -110,48 +110,12 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
             item["refused"]=getattr(err,"report",type(err).__name__)
             raise
         item.update(returned=True,disposition=reply.get("disposition"))
-    rec["stage"]="empty-source"
-    def qualify(ns,text):
-        tag="dirty" if text else "blank"
-        expected=("● " if text else "")+"未命名-1 — texzi"
-        def role(label,kind):
-            return sum(n.get("role")==kind and n.get("name")==label and visible(n) for n in ns)==1
-        fs=[n for n in ns if n.get("role")=="textfield" and visible(n)]
-        bs=[n for n in ns if n.get("role")=="button" and autoid(n)=="texzi.source.rectangle-selection" and visible(n)]
-        current=rec.setdefault("source",{})[tag]=dict(fields=len(fs),rectangles=len(bs),title=ns[0].get("name")==expected,
-           noPath=role("未命名-1 · "+("未保存" if text else "未落盘"),"group"),shelf=role("切换到现代布局","button"),
-           caret=role(f"转到行与列，当前第 1 行第 {len(text)+1} 列，快捷键 Ctrl+G","button"),
-           unobstructed=not any(visible(n) and (n.get("role") in ("dialog","alert") or autoid(n)=="rich-editor-document-scroll") for n in ns))
-        require(all(current.values()) and len(fs)==len(bs)==1 and local()==folder_id,"missing sole private Source")
-        f=fs[0]; b=bs[0]["bounds"]; x=f["bounds"]
-        states=set(f.get("states") or [])
-        current.update(inside=all(b[k]<=x[k] and x[k]+x[z]<=b[k]+b[z] for k,z in (("x","width"),("y","height"))),
-             focused="focused" in states, writable=not states.intersection({"readonly","read_only","disabled","protected"}) and "SetValue" in f.get("available_actions",[]),
-             correctName=(f.get("name") or "")==text,exactRef=not f.get("identity_unproven") and bool(re.fullmatch(r"@[^:]+:e\d+",f.get("ref_id",""))) and sum(n.get("ref_id")==f.get("ref_id") for n in ns)==1)
-        require(all(current.values()),"wrong editor")
-        current["ref"]=f["ref_id"]
-        return f
-    require(rec["noRecovery"] and title=="未命名-1 — texzi","not the new untitled window")
-    ns=snap("empty")
-    f=qualify(ns,"")
-    check()
-    v=ad("get",f["ref_id"],"--property","value")
-    check()
-    rec["emptyGet"]=bool(v.get("ref")==f["ref_id"] and v.get("property")=="value" and v.get("value")=="" )
-    b=ad("get",f["ref_id"],"--property","bounds")
-    check()
-    rec["sourceBoundsLive"]=b.get("live") is True and b.get("ref")==f["ref_id"] and b.get("property")=="bounds" and b.get("value")==f["bounds"]
-    require(rec["sourceBoundsLive"] and rec["emptyGet"] and local()==folder_id,"live bounds or empty Value not confirmed")
-    rec["stage"]="one-source-insertion"
-    send(f,"set-value","~")
-    check()
-    for i in range(5):
-        ns=snap("dirty-"+str(i))
-        if ns[0].get("name")=="● 未命名-1 — texzi" and any(n.get("role")=="textfield" and n.get("name")=="~" for n in ns):break
-        time.sleep(.16)
-    qualify(ns,"~")
-    title=ns[0]["name"]
-    rec["stage"]="root-menu"
+    rec["stage"]="verify-restored"
+    ns=snap("before")
+    require(ns[0]["name"]==title and
+        len([n for n in ns if n.get("role")=="textfield" and n.get("name")=="QA71draft" and visible(n)])==1 and
+        any(n.get("name")=="QA71draft" and n["role"]=="statictext" and visible(n) for n in ns) and
+        any(n.get("name")=="切换到现代布局" and visible(n) for n in ns),"unexpected named source or layout")
     invoke(ns,"菜单",("menubutton",))
     rec["stage"]="file-menu"
     ns=snap("root-menu")
@@ -261,19 +225,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     require(local()==folder_id,"target changed")
     rec["stage"]="read-exact-picker" if picker else "read-exact-auxiliary"
     if not picker:
-        rec["auxiliaryReads"]=1
-        try:
-            answer=ad("snapshot","--window-id",key)
-        finally:
-            require(read_bound(key)==first,"auxiliary changed")
-        require(answer.get("complete") is True and answer["window"]["id"]==key and answer["window"]["title"]==expected_title,"different prompt")
-        rec["classification"]=classify(expected_title,answer["tree"])
-        token=location_class(answer["tree"],project,profile)
-        rec["location"]=token
-        if token in dirs:
-            child=profile/token
-            rec["sameChild"]=child.is_dir() and not child.lstat().st_file_attributes&0x400 and child.stat().st_ino==dirs[token]
-        require(False,"blocked by owned prompt")
+        require(False,"blocked by owned prompt: no field action")
     known=key
     rec["picker"]={"title":expected_title,"window":known,"owner":wid,"sameGeneration":True}
     def bind():
@@ -349,12 +301,15 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         require(all(r["id"]!=known for r in rows) and any(r["id"]==wid and r["title"]==expected for r in rows),"picker remained or no updated title")
         require(dest.is_file() and not dest.lstat().st_file_attributes&0x400 and dest.resolve(strict=True)==dest,"unexpected saved path")
         require(folder.stat().st_ino==folder_id and set(folder.iterdir())=={guard,dest} and set(project.iterdir())=={folder,doc},"unintended directory contents")
-        rec["output"]={"title":expected,**file_id(dest),"exact":dest.read_bytes()==b"~"}
+        rec["output"]={"title":expected,**file_id(dest),"exact":dest.read_bytes()==b"QA71draft"}
+        rec["publishedId"]=__import__("hashlib").sha256(str((dest.stat().st_dev,dest.stat().st_ino)).encode("ascii")).hexdigest()
         ns=snap("saved")
-        rec["absolutePath"]=any(n.get("role")=="group" and n.get("name")==str(dest)+" · 已保存" and visible(n) for n in ns)
+        trail=" › ".join((project.name,folder.name,dest.name))
+        rec["relativePath"]=any(n.get("role")=="group" and n.get("name")==trail and visible(n) for n in ns)
         rec["leaf"]=any(n.get("name")=="浏览："+dest.name and visible(n) for n in ns)
-        rec["sameBody"]=any(n.get("role")=="textfield" and n.get("name")=="~" and visible(n) for n in ns)
-        rec["savedStatus"]={"cleanLabel":any(n.get("name")=="已保存" and visible(n) for n in ns)}
+        rec["sameBody"]=any(n.get("role")=="textfield" and n.get("name")=="QA71draft" and visible(n) for n in ns)
+        rec["savedStatus"]={"named":[(n["role"],n["name"]) for n in ns if visible(n) and dest.name in (n.get("name") or "")],
+            "cleanLabel":any(n.get("name")=="已保存" and visible(n) for n in ns)}
         require(ns[0]["name"]==expected and rec["output"]["exact"],"unexpected bytes or title")
         rec["cleanGroup"]=any(n.get("role")=="group" and n.get("name")==str(dest)+" · 已保存" and visible(n) for n in ns)
         rec["stage"]="saved-and-renamed"

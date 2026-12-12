@@ -436,7 +436,12 @@ def observe(root, rec):
         doc.write_bytes(b"# A\n\nchild\n\n# B\n\nend\n")
         seed["sidebar"]=False
     if layout:
-        if not savecase:raise Halt("this arm is restricted to a fresh profile")
+        first,=seed["tabs"]
+        first["id"]=1
+        first["view"]["rich"]=False
+        draft=dict(first,id=2,path=None,draft={"text":"QA71draft","encoding":"utf-8","bom":False,"eol":"LF","disk_sha256":None},
+                   view=dict(first["view"],selection=[[[9,9]],0]))
+        seed.update(active=2,sidebar=False,tabs=[first,draft])
         if savecase:
             profile=Path(env["USERPROFILE"])
             names=("Desktop","Documents","Downloads","Pictures","Music","Videos")
@@ -532,8 +537,7 @@ def observe(root, rec):
         env[key]=env["APPDATA"]
     if savecase:
         require(not any(recovery.iterdir()) and set(config.iterdir())=={recovery},"nonempty config")
-        rec["noRecovery"]=True
-    else:(recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
+    (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
     (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"editor.lineNumbers":True,"workbench.layout":"bookshelf" if book or layout or rec["case"] in ("rich-shelf","rich-drawer") else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
     if face_case:
         path=config/"settings.json"
@@ -589,7 +593,7 @@ def observe(root, rec):
                 elif spotlight or icons or face_case:
                     if actual==doc.name+" — "+project.name+" — texzi":break
                 elif layout:
-                    if actual=="未命名-1 — texzi":break
+                    if actual=="● 未命名-1 — "+project.name+" — texzi":break
                 elif rec["case"]=="r20-untitled":
                     if actual in ("未命名-1 — "+project.name+" — texzi","未命名-2 — "+project.name+" — texzi"):break
                 elif settings_case:
@@ -609,7 +613,7 @@ def observe(root, rec):
                 return actual==doc.name+" — "+project.name+" — texzi" or (allow_settings_title and actual=="设置 — "+project.name+" — texzi")
             if shelf_paths:return actual==title or (second_doc is not None and actual==title.replace(doc.name,second_doc.name,1))
             if rich_tabs:return actual in (title,"QA117-B.md — texzi")
-            if savecase:return actual in (title,"● 未命名-1 — texzi","QA115-saved.txt — texzi")
+            if savecase:return actual in (title,"QA115-saved.txt — "+project.name+" — texzi")
             if layout:return actual==title
             return actual==title or ((settings_case or face_case or same_groups or r20) and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
@@ -934,13 +938,16 @@ def observe(root, rec):
             require(out.is_file() and out.resolve(strict=True)==out and out.parent==folder and folder.resolve(strict=True)==folder
                     and not any(q.lstat().st_file_attributes&0x400 for q in (private,project,folder,doc,guard,out))
                     and out.stat().st_nlink==1 and set(project.rglob("*"))=={doc,folder,guard,out}
-                    and out.read_bytes()==b"~" and [file_id(p) for p in files]==original,"unexpected private bytes")
+                    and out.read_bytes()==b"QA71draft" and [file_id(p) for p in files]==original,"unexpected private bytes")
             return [out.stat().st_dev,out.stat().st_ino]
-        if not (rec.get("leaf") and rec.get("sameBody") and rec.get("absolutePath") and rec.get("output",{}).get("exact")
+        if not (rec.get("leaf") and rec.get("sameBody") and rec.get("relativePath") and rec.get("output",{}).get("exact")
                 and rec.get("cleanGroup") and inventory()==[] and desk.check()==session and proc.poll()==0):
             aux["reason"]="main window result or retirement not proven"
             return
+        def idtoken(pair):return digest(str(tuple(pair)).encode("ascii"))
         first_id=owned_bytes()
+        aux["fileIdAfterFirstExit"]=idtoken(first_id)
+        require(rec["publishedId"]==aux["fileIdAfterFirstExit"],"published file changed")
         aux["stage"]="recovery-identity"
         recovery_files=list(recovery.glob("*.json"))
         if len(recovery_files)!=1 or any(x.is_symlink() or not x.is_file() or x.lstat().st_file_attributes&0x400 for x in recovery_files):
@@ -948,12 +955,12 @@ def observe(root, rec):
             return
         saved_record=json.loads(recovery_files[0].read_bytes())
         opened=saved_record.get("tabs") or []
-        if (len(opened)!=1 or saved_record.get("active")!=opened[0].get("id") or not isinstance(opened[0].get("id"),int)
-            or saved_record.get("folder") is not None or saved_record.get("split") is not None
-            or opened[0].get("draft") is not None or opened[0].get("view",{}).get("rich") is not False):
-            aux["reason"]="different views"
+        if (saved_record.get("active")!=2 or not exact_path(saved_record.get("folder"),project)
+            or saved_record.get("split") is not None or [x.get("id") for x in opened]!=[1,2]
+            or any(x.get("draft") is not None or x.get("view",{}).get("rich") is not False for x in opened)):
+            aux["reason"]="different restored views"
             return
-        aux["pathEncodings"]=[exact_path(opened[0].get("path"),out)]
+        aux["pathEncodings"]=[exact_path(t.get("path"),f) for t,f in zip(opened,(doc,out))]
         if not all(aux["pathEncodings"]):
             aux["reason"]="not exact owned paths"
             return
@@ -989,14 +996,16 @@ def observe(root, rec):
             for i in range(6):
                 ns=snap("reopened-"+str(i))
                 require(ns[0]["name"]==title and not any(visible(n) and n.get("role") in ("alert","dialog") for n in ns),"unexpected modal or title")
-                fields=[n for n in ns if n.get("role")=="textfield" and n.get("name")=="~" and visible(n)]
+                fields=[n for n in ns if n.get("role")=="textfield" and n.get("name")=="QA71draft" and visible(n)]
                 aux.update(sameBody=len(fields)==1,focused=len(fields)==1 and "focused" in fields[0].get("states",[]),
                     writable=len(fields)==1 and "SetValue" in fields[0].get("available_actions",[]) and not set(fields[0].get("states",[]))&{"disabled","protected","readonly","read_only"},
-                    absolutePath=any(n.get("role")=="group" and n.get("name")==str(out)+" · 已保存" and visible(n) for n in ns),
+                    relativePath=any(n.get("role")=="group" and n.get("name")==" › ".join((project.name,folder.name,out.name)) and visible(n) for n in ns),
                     clean=any(n.get("role")=="group" and n.get("name")==str(out)+" · 已保存" and visible(n) for n in ns),
                     shelf=any(n.get("name")=="切换到现代布局" and visible(n) for n in ns))
-                if all(aux[k] for k in ("sameBody","absolutePath","clean","shelf","focused","writable")):break
+                if all(aux[k] for k in ("sameBody","relativePath","clean","shelf","focused","writable")):break
                 time.sleep(.22)
+            aux["fileIdDuring"]=idtoken(owned_bytes())
+            aux["readOnlyObservation"]=True
             aux["stage"]="observed"
         except Exception as exc:
             aux.update(stop=type(exc).__name__,errno=getattr(exc,"errno",None),winerror=getattr(exc,"winerror",None))
@@ -1010,7 +1019,10 @@ def observe(root, rec):
             if proc.poll() is None:
                 proc.terminate();proc.wait(6)
             aux.update(naturalExit=proc.poll()==0,exited=proc.poll() is not None,empty=inventory()==[],stable=owned_bytes()==first_id,final=file_id(out))
-            require(aux["exited"] and aux["empty"] and aux["stable"],"reopened process or file cleanup failed")
+            aux["fileIdAfterSecondExit"]=idtoken(owned_bytes())
+            aux["originalFilesAfterSecondExit"]=[file_id(f) for f in files]
+            require(aux["exited"] and aux["naturalExit"] and aux["empty"] and aux["stable"],"reopened process or file cleanup failed")
+        require(aux.get("stage")=="observed" and aux.get("fileIdDuring")==rec["publishedId"] and all(aux.get(k) for k in ("sameBody","relativePath","clean","shelf","focused","writable")),"reopen not confirmed")
 
 
 def main():
