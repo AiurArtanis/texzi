@@ -360,7 +360,7 @@ def observe(root, rec):
         require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
                 "private child not bound")
         env[k] = str(target)
-    if rec["case"].startswith("blitz-") or rec["case"]=="draft-115":
+    if rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
         for key in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
             target=Path(env[key])/rec["case"]
             target.mkdir()
@@ -384,7 +384,7 @@ def observe(root, rec):
 
     rec["stage"] = "empty-application-inventory"
     require(inventory() == [], "owned name already present or inventory unknown")
-    project = private / ("QA061-"+rec["case"] if rec["case"].startswith("blitz-") or rec["case"]=="draft-115" else "QA061");project.mkdir()
+    project = private / ("QA061-"+rec["case"] if rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
     doc = project / "QA120-outline.md"
@@ -405,8 +405,11 @@ def observe(root, rec):
         seed_module=runpy.run_path(str(Path(__file__).with_name("qa_v061_tabs_seed.py")))
         rec["sourceGoldens"]=seed_module["stage"](seed_root)
         seed=json.loads((seed_root/"recovery-input.json").read_bytes())
-        seed["tabs"][0]["view"]["selection"]=[[[2,2]],0]
-        rec["sourceInitialOffsets"]={"A":2,"B":0}
+        rec["storedSourceViews"]={}
+        for tab,tag,y in zip(seed["tabs"],"AB",(1080,565)):
+            offset=rec["sourceGoldens"][tag]["sourceByte"]
+            tab["view"].update(selection=[[[offset,offset]],0],scroll=[0.0,float(y)])
+            rec["storedSourceViews"][tag]={"sourceByte":offset,"requestedScrollY":y}
         doc=seed_root/rec["sourceGoldens"]["A"]["file"]
         second_doc=seed_root/rec["sourceGoldens"]["B"]["file"]
     if rec["case"]=="draft-115":

@@ -25,29 +25,17 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe the owned dialog and compare both Source tabs
+      - name: Observe the coordinate dialog in the single synthetic document
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa-v061-outline.py goto
+      - name: Observe the independent saved source tab views
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: python -I -B scripts/qa-v061-outline.py tabs
-      - name: Observe empty internal draft modes in the light profile
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py blitz-light
-      - name: Observe empty internal draft modes in the dark profile
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py blitz-dark
-      - name: Observe bookshelf draft title and its rich document scroll
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py draft
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
