@@ -346,7 +346,7 @@ def observe(root, rec):
     r20=rec["case"] in ("r20-untitled","r20-split")
     same_groups=rec["case"]=="same-groups"
     face_case=rec["case"] in ("shortcut-custom","shortcut-default")
-    panel_case=rec["case"] in ("status-eol","status-compact")
+    panel_case=rec["case"]=="line-only"
     split_scan=rec["case"]=="scan-2000-split"
     scan_case=rec["case"].startswith("scan-")
     settings_case=rec["case"] in ("settings-empty","settings-split")
@@ -420,7 +420,7 @@ def observe(root, rec):
         require(project.resolve(strict=True)==project and not project.lstat().st_file_attributes&0x400,"project alias")
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
-    doc = project / ("QA71.md" if layout else "QA118.md" if spotlight or icons else "QA120-outline.md")
+    doc = project / ("QA71.md" if layout else "QA118.md" if spotlight or icons else "QA23-right.md")
     # Target heading is visible near the top; footer has an independent source-coordinate label.
     lines = ["# QA120 Alpha","","## QA120 Beta","","### QA120 Gamma","","QA body.",""]
     doc.write_bytes(("\n".join(lines)+"\n"+"".join(f"# Chapter {i:02d}\n\nQA text.\n\n" for i in range(1,37))).encode())
@@ -479,8 +479,8 @@ def observe(root, rec):
         group_suite["stage"](doc,seed,rec)
     if panel_case:
         import runpy
-        panel_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scoped_views.py" if rec["case"]=="outline-wide-pair" else "qa_v061_status_eol.py")))
-        panel_suite["stage"](doc,seed,rec)
+        panel_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scoped_views.py" if rec["case"]=="outline-wide-pair" else "qa_v061_lineonly.py")))
+        second_doc=panel_suite["stage"](doc,seed,rec,wide)
     if scan_case:
         import runpy
         scan_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scan.py")))
@@ -551,7 +551,7 @@ def observe(root, rec):
         require(json.loads(path.read_bytes())==base,"wrong private settings")
         rec["settings"]=base
         rec["settingsBefore"]=file_id(path)
-    files = [doc, guard] if (not omni or rec["case"]=="omni-single") and not rich_tabs and not split_scan and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
+    files = [doc, guard] if (not omni or rec["case"]=="omni-single") and not rich_tabs and not split_scan and not panel_case and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
     if rich_tabs:
         rec["configuration"]=json.loads((config/"settings.json").read_bytes())
         rec["seedSidebar"]=seed["sidebar"]
@@ -560,6 +560,7 @@ def observe(root, rec):
             require(prior["run"]==rec["run"] and prior["workflowCommit"]==rec["workflowCommit"] and prior["naturalExit"] and prior["inventoryEmpty"],"prior process not retired")
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
+    if panel_case:rec["firstIDs"]=panel_suite["files"](files)
     if rec["case"]=="shortcut-default":
         prior=json.loads((root/"evidence/shortcut-custom.json").read_bytes())
         require(prior["workflowCommit"]==rec["workflowCommit"] and prior["run"]==rec["run"] and prior["attempt"]==rec["attempt"] and prior["naturalExit"] and prior["processExited"] and prior["inventoryEmpty"] and prior["exitCode"]==0,"prior owner not retired")
@@ -743,7 +744,7 @@ def observe(root, rec):
             faces=runpy.run_path(str(Path(__file__).with_name("qa_v061_settings_face.py")))
             faces["observe"](rec,snap,invoke,visible,check,ad,app,wid,root,private,row,require)
         elif panel_case:
-            panel_suite["observe"](rec,snap,ad,check,row,visible,require,root,private,app,hwnd,wid,doc,guard,autoid)
+            panel_suite["observe"](rec,snap,ad,check,row,visible,require,root,private,app,hwnd,wid,files,walk)
         elif split_scan:
             split_suite["observe"](rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid,row,position)
         elif scan_case:
@@ -911,13 +912,15 @@ def observe(root, rec):
                 value=json.loads(item.read_bytes())
                 if [t.get("path") for t in value.get("tabs",[])]==[wide(doc),wide(second_doc)]:
                     rec.setdefault("restored",[]).append({"active":value["active"],"tabs":[{"id":t["id"],"view":t["view"]} for t in value["tabs"]]})
-        if panel_case and rec["naturalExit"]:
-            for item in recovery.glob("*.json"):
-                value=json.loads(item.read_bytes())
-                if value.get("folder")==seed["folder"] and isinstance(value.get("split"),dict):
-                    peer=value["split"]
-                    rec["recoveredPrimary"]=[{"id":t["id"],"view":t["view"]} for t in value["tabs"] if t["id"]==peer["id"]]
-                    rec["recoveredPeer"]={key:peer.get(key) for key in ("id","active","down","view")}
+        if panel_case:
+            rec["lastIDs"]=panel_suite["files"](files)
+            require(rec["lastIDs"]==rec["firstIDs"] and sorted(project.rglob("*"))==sorted([doc,second_doc,folder,guard]),"fixture identity or contents changed")
+            if rec["naturalExit"]:
+                for item in recovery.glob("*.json"):
+                    val=json.loads(item.read_bytes())
+                    if val.get("folder")!=seed["folder"]:continue
+                    sp=val.get("split") or {}
+                    rec.setdefault("recoveries",[]).append(dict(active=val.get("active"),split={k:sp.get(k) for k in ("id","active","down","view")},tabs=[dict(id=t["id"],pathBound=t["path"]==wide(second_doc if t["id"]==21 else doc),view=t["view"]) for t in val.get("tabs",[])]))
         if split_scan and rec["naturalExit"]:
             for file in recovery.glob("*.json"):
                 actual=json.loads(file.read_bytes())
@@ -1037,7 +1040,7 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","status-eol"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","line-only"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
     rec={"case":mode,"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
