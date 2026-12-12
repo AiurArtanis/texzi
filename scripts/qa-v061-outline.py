@@ -425,6 +425,9 @@ def observe(root, rec):
             "placement":{"mode":"normal","bounds":{"origin":{"x":32,"y":32},"size":{"width":960,"height":640}}},
             "active":21,"tabs":[{"id":21,"path":wide(doc),"blank":None,"draft":None,
             "view":{"rich":True,"wrap":None,"tabs":None,"selection":[[[0,0]],0],"scroll":None}}],"split":None}
+    if rec["case"]=="goto-23":
+        doc.write_bytes(b"# A\n\nchild\n\n# B\n\nend\n")
+        seed["sidebar"]=False
     if layout:
         first,=seed["tabs"]
         first["id"]=1
@@ -524,7 +527,7 @@ def observe(root, rec):
     for key in ("LOCALAPPDATA","XDG_CONFIG_HOME"):
         env[key]=env["APPDATA"]
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
-    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"editor.lineNumbers":True,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark","spotlight-dark","scan-2000") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
     files = [doc, guard] if (not omni or rec["case"]=="omni-single") and not rich_tabs and not split_scan and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
@@ -702,7 +705,7 @@ def observe(root, rec):
             import runpy
             module=runpy.run_path(str(Path(__file__).with_name("qa_v061_goto.py")))
             def capture_frame(label,bounds):
-                require(label in ("invalid","A-before","B-before","A-after","B-after"),"unknown frame")
+                require(label in ("before","folded","expanded","source","invalid","A-before","B-before","A-after","B-after"),"unknown frame")
                 filename=label+"-owned-window.png"
                 import struct
                 check()
@@ -730,7 +733,7 @@ def observe(root, rec):
                 suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_tabs.py")))
                 suite["run"](ad,snap,check,invoke,position,walk,visible,require,capture_frame,rec)
             else:
-                module["observe_goto"](ad,check,snap,invoke,position,walk,visible,require,doc,rec,lambda b:capture_frame("invalid",b))
+                module["observe_goto"](ad,check,snap,invoke,position,walk,visible,require,doc,rec,capture_frame,autoid,root)
         elif rec["case"]=="draft-115":
             ns=snap("draft-title")
             rec["draftLabels"]={}
