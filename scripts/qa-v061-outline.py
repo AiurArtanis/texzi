@@ -268,7 +268,7 @@ def prepare(root, record):
     record["stage"] = "prepared"
 
 
-def scroll_evidence(ad,check,snap,rec):
+def scroll_evidence(ad,check,snap,rec,body_only=False):
     ids = ("texzi.editor.outline.scroll","rich-editor-document-scroll")
     def surface(nodes, key):
         found = [n for n in nodes if autoid(n)==key and visible(n)]
@@ -288,7 +288,7 @@ def scroll_evidence(ad,check,snap,rec):
         return {" ".join(k):v[0] for k,v in result.items() if len(v)==1}
 
     attempts=rec["independentScroll"]=[]
-    for key,other in (ids,ids[::-1]):
+    for key,other in ([ids[::-1]] if body_only else [ids,ids[::-1]]):
         row={"target":key,"delivered":False,"targetMoved":None,"peerStable":None}
         attempts.append(row)
         nodes=snap("before-scroll-"+key)
@@ -301,7 +301,7 @@ def scroll_evidence(ad,check,snap,rec):
             row["stop"]="scoped scroll capability unavailable"
             break
         before,peer_before=landmarks(n),landmarks(peer)
-        row.update(ref=ref,before=before,peerBefore=peer_before)
+        row.update(ref=ref,before=before,peerBefore=peer_before, beforeBounds=n.get("bounds"))
         check()
         try:
             outcome=ad("scroll",ref,"--direction","down","--amount","2")
@@ -310,10 +310,23 @@ def scroll_evidence(ad,check,snap,rec):
             break
         row["delivered"]=True
         if isinstance(outcome,dict):
-            row["providerVerified"]=outcome.get("verified") if isinstance(outcome.get("verified"),bool) else None
+            def extract(result):
+                if not isinstance(result,dict): return
+                disp=result.get("disposition")
+                if isinstance(disp,dict):
+                    row["disposition"]={k:v for k,v in disp.items() if k in ("delivery","retry","recovery") and isinstance(v,str)}
+                for step in result.get("steps") or []:
+                    if isinstance(step,dict) and step.get("label")=="ScrollPattern.Scroll":
+                        row.setdefault("scrollSteps",[]).append({k:step.get(k) for k in ("label","outcome","verified","mechanism")})
+                for k in ("result","action_result","action"):
+                    if isinstance(result.get(k),dict): extract(result[k])
+            extract(outcome)
+            row["wireKeys"]=sorted(outcome)
         check()
         after=snap("after-scroll-"+key)
-        a,pa=landmarks(surface(after,key)),landmarks(surface(after,other))
+        current=surface(after,key)
+        row["afterBounds"]=current.get("bounds") if current else None
+        a,pa=landmarks(current),landmarks(surface(after,other))
         row.update(after=a,peerAfter=pa)
         common=a.keys() & before.keys()
         if common:
@@ -411,10 +424,13 @@ def observe(root, rec):
         wid=r["id"];title=r["title"]
         require(re.fullmatch(r"w-\d+",wid),"invalid window id")
         hwnd=int(wid[2:])
+        allow_settings_title=False
+        def title_matches(actual):
+            return actual==title or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
             r=row()
             pid=W.DWORD()
-            require(r and r["id"]==wid and r["title"]==title and desk.generation(proc)==tick and desk.check()==session,"owned generation changed")
+            require(r and r["id"]==wid and title_matches(r["title"]) and desk.generation(proc)==tick and desk.check()==session,"owned generation changed")
             tid=desk.owner(hwnd,C.byref(pid))
             require(tid and pid.value==proc.pid and desk.object_name(desk.desktop(tid)).lower()=="default","window owner changed")
         check();bound=True
@@ -448,7 +464,7 @@ def observe(root, rec):
                 check()
                 attempt.update(afterBound=True, complete=data.get("complete") is True,
                                sameWindow=(data.get("window") or {}).get("id")==wid,
-                               sameTitle=(data.get("tree") or {}).get("name")==title)
+                               sameTitle=title_matches((data.get("tree") or {}).get("name")))
                 require(attempt["complete"] and attempt["sameWindow"] and attempt["sameTitle"],
                         "incomplete or different snapshot")
                 selected_reader = (include_app, depth)
@@ -456,7 +472,7 @@ def observe(root, rec):
             nodes=list(walk(data["tree"]))
             def safe(n):
                 name=n.get("name") or ""
-                return name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
+                return ("QA71-folder" in name or "neighbor.md" in name or "QA120-outline.md" in name or name in ("设置","设置标签","关闭设置标签","切换到现代布局","切换到书架布局")) or name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
             rec.setdefault("snapshots",{})[label]=[{"name":n.get("name") if safe(n) else None,"id":autoid(n),"role":n.get("role"),"actions":n.get("available_actions"),"states":n.get("states"),"bounds":n.get("bounds"),"ref":n.get("ref_id")} for n in nodes if safe(n)]
             return nodes
         def invoke(nodes,name):
@@ -485,6 +501,35 @@ def observe(root, rec):
                         desk.object_name(desk.desktop(tid)).lower()=="default", "native generation changed")
             title = suite["bookshelf"](ad, snap, inventory, check, native_check, lambda hwnd:desk.owner_window(hwnd,4),
                                        proc, instance, wid, title, folder, guard, rec, walk, autoid, visible, require, file_id)
+            if not rec.get("created"):
+                rec["stage"]="body-scroll-readback"
+                scroll_evidence(ad,check,snap,rec,body_only=True)
+                allow_settings_title=True
+                def buttons(nodes,label):
+                    return [n for n in nodes if n.get("role")=="button" and n.get("name")==label and visible(n)]
+                rec["settingsLayouts"]=[]
+                for layout, switch in (("bookshelf","切换到现代布局"),("modern","切换到书架布局")):
+                    rec["stage"]=layout+"-settings"
+                    nodes=snap(layout+"-frame")
+                    state={"layout":layout,"layoutControl":len(buttons(nodes,switch)), "opened":False}
+                    rec["settingsLayouts"].append(state)
+                    if len(buttons(nodes,switch))!=1 or len(buttons(nodes,"设置"))!=1 or buttons(nodes,"设置标签"):
+                        state["stop"]="missing unique layout, settings launcher or initial tab state"
+                        break
+                    invoke(nodes,"设置")
+                    nodes=snap(layout+"-open")
+                    state["opened"]=len(buttons(nodes,"设置标签"))==len(buttons(nodes,"关闭设置标签"))==len(buttons(nodes,switch))==1
+                    if not state["opened"]: break
+                    invoke(nodes,"设置")
+                    nodes=snap(layout+"-repeat")
+                    state["afterRepeat"]=len(buttons(nodes,"设置标签"))
+                    if state["afterRepeat"]!=1 or len(buttons(nodes,"关闭设置标签"))!=1: break
+                    invoke(nodes,"关闭设置标签")
+                    nodes=snap(layout+"-closed")
+                    state["closed"]=not buttons(nodes,"设置标签") and len(buttons(nodes,switch))==1
+                    if not state["closed"]: break
+                    if layout=="bookshelf": invoke(nodes,switch)
+                rec["stage"]="scoped-followup-complete"
         else:
             rec["stage"]="outline-open"
             nodes=snap("initial")

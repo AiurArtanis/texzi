@@ -23,7 +23,12 @@ def bookshelf(ad, snap, inventory, root_check, native_check, owner_of, proc, ins
     def record_action(name, command, node, *values):
         row = {"name": name, "command": command, "ref": bound_ref(node), "attempts": 1}
         rec.setdefault("actions", []).append(row)
-        result = ad(command, row["ref"], *values)
+        row["stage"] = rec["stage"]
+        try:
+            result = ad(command, row["ref"], *values)
+        except Exception as exc:
+            row["error"] = getattr(exc, "report", {"type":type(exc).__name__})
+            raise
         row["returned"] = True
         if isinstance(result, dict):
             row["verified"] = result.get("verified") if isinstance(result.get("verified"), bool) else None
@@ -36,8 +41,33 @@ def bookshelf(ad, snap, inventory, root_check, native_check, owner_of, proc, ins
         time.sleep(.35)
     require(len(plus) == 1 and capable(plus[0], "Click") and
             "disabled" not in (plus[0].get("states") or []), "unique folder create control unavailable")
-    rec["plus"] = {"ref":bound_ref(plus[0]), "bounds":plus[0].get("bounds"),
-                   "states":plus[0].get("states"), "actions":plus[0].get("available_actions")}
+    row_name = "QA71-folder"
+    def compact(n):
+        return {k:n.get(k) for k in ("name","role","bounds","states","available_actions","ref_id")}
+    def matches(nodes, name):
+        return [n for n in nodes if n.get("role") == "button" and n.get("name") == name]
+    rec["folderBefore"] = {"plus":compact(plus[0]),"neighbors":len(matches(nodes,"neighbor.md"))}
+    rows = matches(nodes,row_name)
+    if not (len(rows)==1 and visible(rows[0]) and capable(rows[0],"Click") and
+            rec["folderBefore"]["neighbors"]==0):
+        rec["folderStop"]="no unique collapsed visible disclosure"
+        return title
+    rec["stage"]="expand-synthetic-directory"
+    root_check()
+    record_action("expand-folder", "click", rows[0])
+    for i in range(4):
+        nodes=snap("expanded-folder-"+str(i))
+        if len(matches(nodes,"neighbor.md"))==1: break
+        time.sleep(.25)
+    neighbors=matches(nodes,"neighbor.md")
+    after=matches(nodes,plus_name)
+    rec["folderAfter"]={"rows":len(matches(nodes,row_name)), "neighbors":[compact(n) for n in neighbors],
+                        "plus":[compact(n) for n in after]}
+    if not (len(neighbors)==1 and visible(neighbors[0]) and len(after)==1 and
+            visible(after[0]) and capable(after[0],"Click")):
+        rec["folderStop"]="expanded-state readback does not qualify visible folder plus"
+        return title
+    plus=after
     root_check()
     rec["stage"] = "folder-create-click"
     record_action("folder-plus", "click", plus[0])
