@@ -257,6 +257,11 @@ pub(crate) trait RowLayout {
     /// soft-wrapped row is the last offset before the wrap).
     fn offset_at(&self, row: usize, x: Points) -> usize;
 
+    /// Like `offset_at`, but a rectangle may include a soft-wrapped row's end.
+    fn rectangle_offset_at(&self, row: usize, x: Points) -> usize {
+        self.offset_at(row, x)
+    }
+
     /// The text display row `row` shows, without its line break: byte
     /// offsets of the text.
     fn row_range(&self, row: usize) -> Range<usize>;

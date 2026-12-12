@@ -244,7 +244,7 @@ pub(crate) fn block(
     );
     let all: Vec<Selection> = (top..=bottom)
         .map(|row| {
-            let at = |x: Points| layout.offset_at(row, x.max(px(0.0)));
+            let at = |x: Points| layout.rectangle_offset_at(row, x.max(px(0.0)));
             Selection::new(at(anchor.1), at(head.1))
         })
         .collect();
@@ -480,6 +480,48 @@ mod tests {
         let continuation =
             wrapped.block_selection(Pt::new(px(56.0), px(21.0)), Pt::new(px(66.0), px(21.0)));
         assert_eq!(ranges(&continuation), [11..12]);
+    }
+
+    #[test]
+    fn blocks_include_wrapped_row_ends_without_changing_caret_hits() {
+        use super::super::{commands::EditOptions, state::Font};
+        use std::rc::Rc;
+
+        let mut wrapped = State::new(
+            "abcdefghij",
+            &PLAIN_TEXT,
+            EditOptions::default(),
+            Font {
+                family: "monospace".into(),
+                size: px(16.0),
+                line_height: px(20.0),
+            },
+            Rc::new(|_| px(10.0)),
+        );
+        wrapped.display.set_wrap_width(Some(px(50.0)));
+        wrapped.display.rebuild(&wrapped.buffer);
+        assert_eq!(wrapped.display.row(0).range, 0..5);
+        assert_eq!(wrapped.display.row(1).range, 5..10);
+
+        let at = |x, y| Pt::new(px(x), px(y));
+        let left = at(0.0, 1.0);
+        let beyond_right = at(52.0, 1.0);
+        assert_eq!(wrapped.offset_at(beyond_right), 4);
+        assert_eq!(
+            ranges(&wrapped.block_selection(left, at(44.0, 1.0))),
+            [0..4]
+        );
+        assert_eq!(
+            ranges(&wrapped.block_selection(left, at(46.0, 1.0))),
+            [0..5]
+        );
+        assert_eq!(ranges(&wrapped.block_selection(left, beyond_right)), [0..5]);
+
+        let reversed = wrapped.block_selection(beyond_right, left);
+        assert_eq!(reversed.all(), &[Selection::new(5, 0)]);
+        let across_rows = wrapped.block_selection(left, at(52.0, 21.0));
+        assert_eq!(ranges(&across_rows), [0..5, 5..10]);
+        assert_eq!(across_rows.primary_index(), 1);
     }
 
     #[test]
