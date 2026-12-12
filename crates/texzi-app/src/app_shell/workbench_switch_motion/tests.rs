@@ -51,6 +51,7 @@ fn SwitchWorkbench() -> impl IntoElement {
 
 #[derive(Default)]
 struct MountedMotion {
+    focus: Vec<NodeId>,
     nodes: BTreeMap<NodeId, String>,
     labels: BTreeMap<NodeId, String>,
     durations: BTreeMap<NodeId, f32>,
@@ -60,8 +61,13 @@ struct MountedMotion {
 
 impl MountedMotion {
     fn collect(&mut self, core: &mut Core<ApproxTextEngine>) {
+        self.focus.clear();
         self.starts.clear();
         settle_layout(core, |item| match item {
+            MountItem::Command {
+                id,
+                command: nsh_core::Command::Focus,
+            } => self.focus.push(id),
             MountItem::ViewProps { id, props } => {
                 if let Some(name) = props.test_id {
                     self.nodes.insert(id, name.to_string());
@@ -253,4 +259,131 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             assert!(!mounted.starts.iter().any(|(node, _, _, _)| *node == rail));
         }
     }
+}
+
+#[component]
+fn ReselectWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    let startup = shell.primary().unwrap().id;
+    let layout = if BOOKSHELF.get() {
+        "bookshelf"
+    } else {
+        "modern"
+    };
+    assert!(
+        shell
+            .settings
+            .apply(settings::WORKBENCH_LAYOUT, None, Some(layout.into()))
+    );
+    shell.add_with_mode(NativeView::fixture("peer"), Some("B.md".into()), Some(true));
+    shell.add_with_mode(
+        NativeView::fixture(&"A paragraph.\n\n".repeat(100)),
+        Some("A.md".into()),
+        Some(true),
+    );
+    shell.remove_tab(startup, CloseHistory::Forget);
+    SHELL.set(Some(shell.clone()));
+    render_shell(shell)
+}
+
+fn reselect_rich(bookshelf: bool) {
+    use nsh_core::tailwind::state::FOCUSED;
+    BOOKSHELF.set(bookshelf);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let window = Size::new(px(960.0), px(640.0));
+    let mut core = Core::new(ApproxTextEngine, window);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(
+        &Root::new::<ReselectWorkbench>(|| ()).tokens(crate::origami::initial_tokens()),
+    );
+    let mut mounted = MountedMotion::default();
+    mounted.collect(&mut core);
+    let shell = SHELL.take().unwrap();
+    let doc = inspect(&mut core, {
+        let shell = shell.clone();
+        move || {
+            let doc = shell.current().unwrap();
+            assert_eq!(doc.name(), "A.md");
+            let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+            api.set_selection(211, 211);
+            api.focus();
+            doc
+        }
+    });
+    mounted.collect(&mut core);
+    let sink = *mounted.focus.last().expect("Rich requested focus");
+    core.set_states(sink, FOCUSED);
+    assert!(core.component_event(sink, EventKind::Focus, &EventPayload::None));
+    mounted.collect(&mut core);
+    inspect(&mut core, {
+        let doc = doc.clone();
+        move || {
+            doc.rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .set_scroll_top(480.0)
+        }
+    });
+    mounted.collect(&mut core);
+    let snapshot = |core: &mut Core<ApproxTextEngine>, focused: bool| {
+        let doc = doc.clone();
+        let shell = shell.clone();
+        inspect(core, move || {
+            assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc));
+            assert_eq!(doc.gate.visible_session().unwrap().is_focused(), focused);
+            let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+            let body = doc.source.snapshot().unwrap();
+            assert!(api.scroll_top() > 0.0);
+            (
+                doc.body.node().unwrap(),
+                body.revision,
+                body.rope.to_string(),
+                api.selection().head,
+                api.scroll_top(),
+            )
+        })
+    };
+    let before = snapshot(&mut core, true);
+    let tab = mounted
+        .labels
+        .iter()
+        .find_map(|(&id, name)| name.starts_with("A.md（").then_some(id))
+        .unwrap();
+    core.set_states(sink, 0);
+    assert!(core.component_event(sink, EventKind::Blur, &EventPayload::None));
+    core.set_states(tab, FOCUSED);
+    core.component_event(tab, EventKind::Focus, &EventPayload::None);
+    mounted.collect(&mut core);
+    assert_eq!(snapshot(&mut core, false), before);
+    assert!(core.component_event(tab, EventKind::Press, &EventPayload::None));
+    mounted.collect(&mut core);
+    assert_eq!(
+        mounted.focus.last(),
+        Some(&sink),
+        "reselecting the active tab must request its own editor"
+    );
+    core.set_states(tab, 0);
+    core.set_states(sink, FOCUSED);
+    assert!(core.component_event(sink, EventKind::Focus, &EventPayload::None));
+    mounted.collect(&mut core);
+    assert_eq!(snapshot(&mut core, true), before);
+}
+
+#[test]
+fn modern_reselect_returns_focus_to_the_same_rich_view() {
+    reselect_rich(false);
+}
+
+#[test]
+fn bookshelf_reselect_returns_focus_to_the_same_rich_view() {
+    reselect_rich(true);
 }

@@ -928,6 +928,8 @@ impl Projection {
         Ok(edits)
     }
     pub fn parse(schema: &Schema, source: String) -> Result<Self, String> {
+        #[cfg(test)]
+        FULL_PARSE_COUNT.set(FULL_PARSE_COUNT.get() + 1);
         Self::parse_with_literal_notes(schema, source, Vec::new())
     }
     pub(crate) fn parse_with_literal_notes(
@@ -2159,4 +2161,9 @@ fn task_selection_edits(
         return Err(mismatch.into());
     }
     Ok((edits, verified))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FULL_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -99,6 +99,61 @@ mod tests {
     }
 
     #[test]
+    fn plain_roundtrip_reuses_list_marks() {
+        let m = manager();
+        let raw = "First paragraph\n\nDivider 0\n\n- Item 0\n- Tail 0";
+        let mut p = Projection::parse(m.schema(), raw.to_owned()).unwrap();
+        let mut calls = Vec::new();
+        use crate::rich_projection::FULL_PARSE_COUNT;
+        let mut full_calls = Vec::new();
+        let mut read = |p: &Projection| {
+            LIST_MARK_PARSES.set(0);
+            let pairs = mark_pairs(p);
+            calls.push(LIST_MARK_PARSES.replace(0));
+            pairs
+        };
+        let initial = read(&p);
+        assert_eq!(initial.len(), 4);
+        for (end, text) in [(8, "X"), (9, "")] {
+            let state =
+                EditorState::create(EditorStateConfig::new(m.schema().clone()).doc(p.doc.clone()))
+                    .unwrap();
+            let mut tr = state.tr();
+            let from = p.rich_position(8).unwrap();
+            if text.is_empty() {
+                tr.delete(from, p.rich_position(end).unwrap()).unwrap();
+            } else {
+                tr.insert_text(text, Some(from), Some(from));
+            }
+            let (next, applied) = state.apply_transaction(tr).unwrap();
+            FULL_PARSE_COUNT.set(0);
+            let (edits, verified) = p
+                .transaction_edits_with_projection(next.doc(), &applied)
+                .unwrap();
+            full_calls.push(FULL_PARSE_COUNT.replace(0));
+            assert_eq!(edits, vec![(8..end, text.to_owned())]);
+            p = verified.expect("closed plain text step");
+            let actual = read(&p);
+            let mut expected = raw.to_owned();
+            expected.insert_str(8, text);
+            assert_eq!(p.source, expected);
+            let full = Projection::parse(m.schema(), expected).unwrap();
+            assert_eq!(p.doc, full.doc);
+            assert_eq!(actual, mark_pairs(&full));
+            for (pos, _) in actual {
+                assert_eq!(
+                    p.source_position(pos as usize),
+                    full.source_position(pos as usize)
+                );
+            }
+        }
+        assert_eq!(read(&p), initial);
+        eprintln!("full parse: {full_calls:?}");
+        eprintln!("initial, insert, delete, reread = {calls:?}");
+        assert_eq!(calls, [1, 0, 0, 0]);
+    }
+
+    #[test]
     fn plain_typing_reuses_source_offsets_for_unchanged_lists() {
         const ROWS: usize = 18;
         const INSERTIONS: [&str; 4] = ["X", "汉", "🙂", "Y"];

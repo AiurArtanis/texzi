@@ -55,6 +55,8 @@ fn SavePickerFixture() -> impl IntoElement {
 const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
 
 thread_local! {
+    static WRAPPED_RECTANGLE: Cell<bool> = const { Cell::new(false) };
+    static RECTANGLE_EDITOR: Cell<Option<ComponentRef<nsh_base::editor::Editor>>> = const { Cell::new(None) };
     static RECTANGLE_SOURCE: RefCell<Option<Rc<NativeView>>> = const { RefCell::new(None) };
 }
 
@@ -64,11 +66,21 @@ fn SourceRectangleFixture() -> impl IntoElement {
         "a\t中bcdef\nx\naz中bcdef\n{}",
         format!("{}\n", "wide line ".repeat(20)).repeat(48)
     );
+    let wrapped = WRAPPED_RECTANGLE.take();
+    let text = if wrapped {
+        format!("a\t中{}\ntail", "abcdef".repeat(10))
+    } else {
+        text
+    };
+    let reference = component_ref::<nsh_base::editor::Editor>();
+    RECTANGLE_EDITOR.set(Some(reference));
     let source = NativeView::fixture(&text);
     RECTANGLE_SOURCE.with(|slot| *slot.borrow_mut() = Some(source.clone()));
     provide_context(source.buffer());
     nsh_base::editor::editor()
         .middle_button_rectangle(true)
+        .soft_wrap(wrapped)
+        .component_ref(&reference)
         .font_family(Some(SharedString::from("monospace")))
         .font_size(px(16.0))
         .line_height(px(24.0))
@@ -79,6 +91,16 @@ fn SourceRectangleFixture() -> impl IntoElement {
 
 #[test]
 fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_release() {
+    rectangle_gesture(None);
+}
+
+#[test]
+fn wrapped_rectangle_includes_the_last_glyph_in_both_directions() {
+    rectangle_gesture(Some(false));
+    rectangle_gesture(Some(true));
+}
+
+fn rectangle_gesture(wrap_reverse: Option<bool>) {
     use nsh_core::{
         element::JsEvent,
         time::{Clock, now},
@@ -100,6 +122,7 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
         window: viewport,
         ..Default::default()
     });
+    WRAPPED_RECTANGLE.set(wrap_reverse.is_some());
     core.mount_root(&Root::new::<SourceRectangleFixture>(|| ()));
 
     let mut rows = None;
@@ -180,6 +203,60 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
             }
         ));
     };
+    let press = |core: &mut Core<ApproxTextEngine>, keys: &Keymap, name: &str| {
+        let stroke = Keystroke::parse_with(name, false).unwrap();
+        let binding = keys.find(stroke, true, false).fired().unwrap();
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64)),
+        ));
+    };
+    let reference = RECTANGLE_EDITOR.take().unwrap();
+    if let Some(reverse) = wrap_reverse {
+        use nsh_base::editor::{EditorApi, EditorPosition, EditorRange};
+        let (end, x) = super::reading_column_tests::inspect(&mut core, move || {
+            let api = reference.api::<EditorApi>().unwrap();
+            let start = EditorPosition::new(0, 0);
+            let span = |col| api.range_bounds(EditorRange::new(start, EditorPosition::new(0, col)));
+            let end = (1..63)
+                .find(|&col| span(col).len() > 1)
+                .expect("actual wrap")
+                - 1;
+            let first = span(end);
+            assert_eq!(first.len(), 1);
+            (
+                end as usize,
+                first[0].page_bounds.origin.x.0 + first[0].page_bounds.size.width.0 - origin.x.0
+                    + 1.0,
+            )
+        });
+        let raw = before.rope.to_string();
+        let byte = raw.char_indices().nth(end).unwrap().0;
+        let (from, to) = if reverse { (x, 0.0) } else { (0.0, x) };
+        native(&mut core, "texziRectangleBegin", from, 12.0);
+        native(&mut core, "texziRectangleMove", to, 12.0);
+        native(&mut core, "texziRectangleEnd", to, 12.0);
+        let sel = source.snapshot().unwrap();
+        assert!(sel.rectangular);
+        assert_eq!(
+            sel.selections.ranges,
+            vec![if reverse { (byte, 0) } else { (0, byte) }]
+        );
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        let keys = settle(&mut core).3.unwrap();
+        press(&mut core, &keys, "ctrl+c");
+        assert_eq!(settle(&mut core).4, [raw[..byte].to_string()]);
+        press(&mut core, &keys, "delete");
+        let keys = settle(&mut core).3.unwrap();
+        assert_eq!(source.snapshot().unwrap().rope.to_string(), raw[byte..]);
+        press(&mut core, &keys, "ctrl+z");
+        settle(&mut core);
+        let restored = source.snapshot().unwrap();
+        assert_eq!(restored.rope, before.rope);
+        assert_eq!(restored.selections, sel.selections);
+        return;
+    }
     native(&mut core, "texziRectangleBegin", 50.0, 60.0);
     native(&mut core, "texziRectangleMove", 18.0, 37.0);
     let first = source.snapshot().unwrap();
@@ -199,15 +276,6 @@ fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_rele
     // Route the three-row selection through the mounted editor's keymap and
     // its real external Store, without attaching a system clipboard.
     assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
-    let press = |core: &mut Core<ApproxTextEngine>, keys: &Keymap, name: &str| {
-        let stroke = Keystroke::parse_with(name, false).unwrap();
-        let binding = keys.find(stroke, true, false).fired().unwrap();
-        assert!(core.component_event(
-            ROOT_ID,
-            EventKind::KeyCommand,
-            &EventPayload::Value(PayloadValue::Number(binding as f64)),
-        ));
-    };
     let mut shortened = before.rope.to_string();
     let mut copied = Vec::new();
     for &(anchor, head) in &selected.selections.ranges {

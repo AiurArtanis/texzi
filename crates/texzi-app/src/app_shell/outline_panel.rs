@@ -1717,6 +1717,37 @@ mod tests {
     }
 
     #[test]
+    fn split_rich_scrolls_address_each_view_of_the_same_document() {
+        const PRIMARY: &str = "rich-editor-document-scroll";
+        const SECONDARY: &str = "rich-editor-document-scroll.secondary";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let window = size(px(1100.0), px(420.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<SplitOutlineFixture>(|| ()));
+        let mut mounted = Mounted::default();
+        mounted.settle(&mut core);
+        let docs = SPLIT_DOCS.take().unwrap();
+        assert_eq!(docs[0].id, docs[1].id);
+        assert_eq!((mounted.count(PRIMARY), mounted.count(SECONDARY)), (1, 1));
+        let left = core.measure(mounted.anchor(PRIMARY)).unwrap();
+        let right = core.measure(mounted.anchor(SECONDARY)).unwrap();
+        assert!(
+            left.page.x < right.page.x
+                && left.frame.size.width.0 > 0.0
+                && right.frame.size.width.0 > 0.0
+        );
+    }
+
+    #[test]
     fn split_rich_outline_rulers_address_each_view_of_the_same_document() {
         const PRIMARY: &str = "texzi.editor.outline.ruler";
         const SECONDARY: &str = "texzi.editor.outline.ruler.secondary";
