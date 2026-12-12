@@ -68,9 +68,9 @@ impl EditorView {
             tabs: doc.tab_size.get(),
             selection: doc.gate.recovery_selection().map(|s| (s.ranges, s.primary)),
             zoom_percent: (doc.page_zoom.percent() != 100).then(|| doc.page_zoom.percent()),
-            reading_anchor: super::workspace_motion::PortableReadingAnchor::capture_for_recovery(
-                doc,
-            ),
+            reading_anchor: (!doc.restoring_rich.get() || displayed == rich)
+                .then(|| super::workspace_motion::PortableReadingAnchor::capture_for_recovery(doc))
+                .flatten(),
             scroll: (displayed == rich)
                 .then(|| recovery_scroll_position(doc))
                 .flatten()
@@ -117,6 +117,11 @@ impl EditorView {
 
     pub(super) fn restore_view(&self, doc: &Document) {
         self.restore_in_mode(doc, doc.displayed_rich());
+    }
+
+    pub(super) fn can_defer_rich(&self) -> bool {
+        // Preserve the ordinary restore path for records with a rich layout anchor.
+        self.rich && self.reading_anchor.is_none()
     }
 
     pub(super) fn restore_in_mode(&self, doc: &Document, rich: bool) {
@@ -182,6 +187,15 @@ pub(super) fn initial_scroll(doc: &Document, rich: bool) -> Option<Point<Points>
 }
 
 pub(super) fn keep_scroll(doc: &Document) {
+    if doc.restoring_rich.get()
+        && !doc.displayed_rich()
+        && doc
+            .retained_scroll
+            .get_untracked()
+            .is_some_and(|(rich, _, _)| rich)
+    {
+        return;
+    }
     // A newly mounted editor's seeded offset is provisional until layout and
     // scroll feedback. A rapid second switch keeps the last detached position.
     if let Some((x, y)) = recovery_scroll_position(doc) {
@@ -1522,12 +1536,14 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
     let mut retained = Vec::new();
     let mut first_error = None;
     let max_id = record.tabs.iter().map(|tab| tab.id).max().unwrap_or(0);
+    let split_id = record.split.as_ref().map(|split| split.id);
     for tab in record.tabs {
         if tab.archived.is_some() {
             retained.push(tab);
             continue;
         }
-        match restore_tab(shell, &tab) {
+        let defer_rich = tab.id != record.active && Some(tab.id) != split_id;
+        match restore_tab(shell, &tab, defer_rich) {
             Ok(true) => {}
             Ok(false) => unavailable += 1,
             Err(error) => {
@@ -1545,6 +1561,11 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
         .with(|docs| docs.iter().any(|doc| doc.id == record.active))
     {
         shell.active.set(record.active);
+    }
+    if let Some(doc) = shell.primary().filter(|doc| doc.restoring_rich.get()) {
+        // If the saved active tab could not reopen, keep its fallback eager too.
+        shell.owner.run(|| doc.gate.to_rich());
+        finish_rich_restore(&doc);
     }
     if let Some(split) = record.split
         && let Some(primary) = shell
@@ -1588,6 +1609,96 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
             "会话已恢复 · {unavailable} 个文件无法重新关联，未覆盖现有文件"
         ));
     }
+    queue_restored_rich(shell);
+}
+
+fn finish_rich_restore(doc: &Document) {
+    if !doc.displayed_rich() {
+        doc.retained_scroll.set(None);
+    }
+    doc.restoring_rich.set(false);
+    doc.pending_mode.set(None);
+}
+
+fn queue_restored_rich(shell: &Rc<Shell>) {
+    let pending = shell.docs.with(|docs| {
+        docs.iter()
+            .filter(|doc| doc.restoring_rich.get())
+            .filter_map(|doc| {
+                let Some((path, snapshot)) =
+                    doc.path.get_untracked().zip(doc.source.body_snapshot())
+                else {
+                    finish_rich_restore(doc);
+                    return None;
+                };
+                Some((Rc::downgrade(doc), path, snapshot.revision))
+            })
+            .collect::<Vec<_>>()
+    });
+    if pending.is_empty() {
+        return;
+    }
+    let first_body = shell.current().map(|doc| doc.body);
+    let shell = shell.clone();
+    shell.owner.run(|| {
+        spawn(async move {
+            if let Some(body) = first_body {
+                super::wait_for_editor_frame(body).await;
+            }
+            for (doc, path, revision) in pending {
+                if !shell.owner.is_live() {
+                    return;
+                }
+                let Some(doc) = doc.upgrade() else {
+                    continue;
+                };
+                let still_current = || {
+                    shell.owner.is_live()
+                        && shell.contains_view(&doc)
+                        && doc.is_markdown()
+                        && doc.path.with(|current| current.as_ref() == Some(&path))
+                        && doc.restoring_rich.get()
+                        && doc
+                            .source
+                            .body_snapshot()
+                            .is_some_and(|snapshot| snapshot.revision == revision)
+                };
+                let is_active = || {
+                    shell
+                        .current()
+                        .is_some_and(|active| Rc::ptr_eq(&active, &doc))
+                        && !shell.modal.get()
+                        && shell.panel.get().is_empty()
+                };
+                let focus_epoch = Cell::new(None);
+                doc.gate
+                    .to_rich_in_background(|| {
+                        let valid = still_current();
+                        focus_epoch.set(
+                            (valid && is_active() && doc.editing_focus.get() == Some(false))
+                                .then(|| shell.goto_line.focus_epoch()),
+                        );
+                        valid
+                    })
+                    .await;
+                if let Some(epoch) = focus_epoch.get()
+                    && doc.displayed_rich()
+                {
+                    super::wait_for_editor_frame(doc.body).await;
+                    if still_current()
+                        && is_active()
+                        && shell.goto_line.focus_epoch() == epoch
+                        && let Some(editor) = doc.rich_reference.api::<RichEditorApi>()
+                    {
+                        editor.focus();
+                    }
+                }
+                if shell.owner.is_live() && shell.contains_view(&doc) {
+                    finish_rich_restore(&doc);
+                }
+            }
+        });
+    });
 }
 
 fn restore_split(shell: &Rc<Shell>, primary: &Rc<Document>, expected_active: u64, split: Split) {
@@ -1624,7 +1735,7 @@ pub(super) fn restore_waiting_split(shell: &Rc<Shell>, doc: &Rc<Document>) {
     }
 }
 
-fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
+fn restore_tab(shell: &Rc<Shell>, tab: &Tab, defer_rich: bool) -> Result<bool, String> {
     if tab.shared_draft_id.is_some()
         && (tab.path.is_some()
             || tab.draft.as_ref().is_some_and(|draft| {
@@ -1698,7 +1809,7 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
         Ok(!detached)
     } else if let Some(path) = path {
         Ok(shell
-            .open_canonical_with_view(path, Some(tab.view.clone()))
+            .open_canonical(path, Some(tab.view.clone()), defer_rich)
             .is_ok())
     } else if let Some(blank) = &tab.blank {
         let (format, eol) = blank.restore();
@@ -1964,6 +2075,105 @@ mod tests {
             tabs: vec![tab],
             split: None,
         }
+    }
+
+    #[component]
+    fn CleanRichRecoveryFixture() -> impl IntoElement {
+        let dir = RECOVERY_PATH.with(|slot| slot.take().unwrap());
+        let bytes = b"# Heading\n\nrestored paragraph\n";
+        let clean = |id, name: &str, anchor| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            let mut tab = recovery_tab(&path, bytes);
+            tab.id = id;
+            tab.draft = None;
+            tab.view.rich = true;
+            tab.view.selection = Some((vec![(12, 12)], 0));
+            tab.view.scroll = Some((0.0, 20.0));
+            tab.view.zoom_percent = Some(125);
+            tab.view.reading_anchor = anchor;
+            tab
+        };
+        let active = clean(4, "active.md", None);
+        let anchored = clean(
+            5,
+            "anchor.md",
+            Some(
+                super::super::workspace_motion::PortableReadingAnchor::Rich {
+                    position: 1,
+                    downstream: None,
+                    offset: 3.0,
+                },
+            ),
+        );
+        let background = clean(6, "background.md", None);
+        let mut saved = record(active.clone());
+        saved.tabs.extend([anchored, background.clone()]);
+
+        let shell = Shell::new();
+        restore(&shell, saved.clone());
+        let docs = shell.docs.get();
+        assert_eq!(docs.iter().map(|doc| doc.id).collect::<Vec<_>>(), [4, 5, 6]);
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &docs[0]));
+        assert!(docs[..2].iter().all(|doc| doc.displayed_rich()));
+        let queued = &docs[2];
+        assert!(!queued.displayed_rich());
+        assert!(queued.restoring_rich.get());
+        assert_eq!(queued.pending_mode.get(), Some(true));
+        assert_eq!(
+            queued.source.current_body().unwrap().to_utf8().as_slice(),
+            bytes
+        );
+        assert!(!queued.needs_close_confirmation());
+        let checkpoint = EditorView::capture(queued);
+        assert!(checkpoint == background.view);
+        shell.activate_primary(queued.id);
+        shell.activate_primary(active.id);
+        assert!(EditorView::capture(queued) == background.view);
+        queued.path.set(None);
+        queue_restored_rich(&shell);
+        assert!(!queued.restoring_rich.get());
+        assert_eq!(queued.pending_mode.get(), None);
+
+        // The missing original active tab leaves the last open tab selected,
+        // so that actual first editor still restores rich mode synchronously.
+        saved.tabs[0].path = Some(LocalPath::from_path(&dir.join("missing.md")));
+        let fallback = Shell::new();
+        restore(&fallback, saved);
+        let actual = fallback.current().unwrap();
+        assert_eq!(actual.id, 6);
+        assert!(actual.displayed_rich());
+        assert!(!actual.restoring_rich.get());
+        assert_eq!(actual.pending_mode.get(), None);
+        assert_eq!(actual.retained_scroll.get(), Some((true, 0.0, 20.0)));
+        assert_eq!(
+            actual.gate.recovery_selection().unwrap().ranges,
+            vec![(12, 12)]
+        );
+        assert_eq!(
+            actual.source.current_body().unwrap().to_utf8().as_slice(),
+            bytes
+        );
+        STARTUP_ROOT_DONE.set(true);
+        text("")
+    }
+
+    #[test]
+    fn recovery_defers_only_background_rich_and_preserves_the_actual_first_editor() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("texzi-recovery-rich-{nonce}"));
+        fs::create_dir(&directory).unwrap();
+        RECOVERY_PATH.with(|slot| slot.replace(Some(directory.clone())));
+        STARTUP_ROOT_DONE.set(false);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<CleanRichRecoveryFixture>(|| ()));
+        let _ = core.commit();
+        assert!(STARTUP_ROOT_DONE.get());
+        drop(core);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[component]
@@ -2282,7 +2492,7 @@ mod tests {
                 guard
             );
             let detached = Shell::new();
-            assert!(!restore_tab(&detached, &tab).unwrap());
+            assert!(!restore_tab(&detached, &tab, false).unwrap());
             let restored = detached.primary().unwrap();
             assert!(restored.path.get().is_none());
             assert!(restored.source.is_dirty().unwrap());
@@ -2297,7 +2507,7 @@ mod tests {
             fs::remove_file(&path).unwrap();
             fs::rename(&displaced, &path).unwrap();
             let named = Shell::new();
-            assert!(restore_tab(&named, &tab).unwrap());
+            assert!(restore_tab(&named, &tab, false).unwrap());
             let restored = named.primary().unwrap();
             assert_eq!(restored.path.get().as_deref(), Some(path.as_path()));
             assert_eq!(

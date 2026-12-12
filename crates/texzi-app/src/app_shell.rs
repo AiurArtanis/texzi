@@ -322,6 +322,7 @@ struct Document {
     folded_blocks: RefCell<Option<(u64, Vec<u32>)>>,
     auto_save: Rc<auto_save::State>,
     pending_mode: Signal<Option<bool>>,
+    restoring_rich: Cell<bool>,
     import_complete: Cell<bool>,
     body: ElementRef,
     page_zoom: workspace_motion::PageZoom,
@@ -1675,6 +1676,7 @@ impl Shell {
             folded_blocks: RefCell::new(None),
             auto_save: self.owner.run(|| Rc::new(auto_save::State::new())),
             pending_mode: self.owner.run(|| signal(None)),
+            restoring_rich: Cell::new(false),
             import_complete: Cell::new(false),
             body: self.owner.run(element_ref),
             page_zoom: self.owner.run(workspace_motion::PageZoom::new),
@@ -2035,6 +2037,15 @@ impl Shell {
         path: PathBuf,
         restored_view: Option<session_recovery::EditorView>,
     ) -> Result<Rc<Document>, String> {
+        self.open_canonical(path, restored_view, false)
+    }
+
+    fn open_canonical(
+        self: &Rc<Self>,
+        path: PathBuf,
+        restored_view: Option<session_recovery::EditorView>,
+        defer_restored_rich: bool,
+    ) -> Result<Rc<Document>, String> {
         if self.folder_replace.reserves(&path, None) || self.handoff_pending.get() {
             return Err("此文件正在执行替换、撤回或标签交接，请稍后再打开。".into());
         }
@@ -2099,14 +2110,25 @@ impl Shell {
         if let Some(view) = &restored_view {
             view.restore_source(&source);
         }
+        let defer_rich = defer_restored_rich
+            && restored_view
+                .as_ref()
+                .is_some_and(session_recovery::EditorView::can_defer_rich)
+            && self.initial_markdown_rich(Some(&path), source.disk_len(), Some(true));
         self.remember(&path);
         let doc = self.add_with_mode(
             source,
             Some(path),
-            restored_view.as_ref().map(|view| view.rich),
+            restored_view.as_ref().map(|view| view.rich && !defer_rich),
         );
         if let Some(view) = restored_view {
-            view.restore_view(&doc);
+            if defer_rich {
+                view.restore_in_mode(&doc, true);
+                doc.restoring_rich.set(true);
+                doc.pending_mode.set(Some(true));
+            } else {
+                view.restore_view(&doc);
+            }
         }
         Ok(doc)
     }
@@ -3094,6 +3116,7 @@ impl Shell {
             folded_blocks: RefCell::new(None),
             auto_save: doc.auto_save.clone(),
             pending_mode: signal(None),
+            restoring_rich: Cell::new(false),
             import_complete: Cell::new(doc.import_complete.get()),
             body: element_ref(),
             page_zoom: workspace_motion::PageZoom::new(),
