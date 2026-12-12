@@ -863,6 +863,87 @@ def observe(root, rec):
     require(rec["naturalExit"],"normal window close unconfirmed")
     if savecase:require(rec["finalOutput"]["expectedOnly"] and rec["finalOutput"]["present"],"unexpected final files")
 
+    if savecase and rec["stage"]=="saved-and-renamed":
+        # Optional read-only observation of the application's own recovery. Never pass an external path to the app.
+        aux=rec["reopen"]={"stage":"eligibility","launched":False}
+        def exact_path(units,path):
+            if units==wide(path):return "prefixed"
+            raw=str(path).encode("utf-16-le")
+            if units==[int.from_bytes(raw[i:i+2],"little") for i in range(0,len(raw),2)]:return "plain"
+            return None
+        def owned_bytes():
+            require(out.is_file() and out.resolve(strict=True)==out and out.parent==folder and folder.resolve(strict=True)==folder
+                    and not any(q.lstat().st_file_attributes&0x400 for q in (private,project,folder,doc,guard,out))
+                    and out.stat().st_nlink==1 and set(project.rglob("*"))=={doc,folder,guard,out}
+                    and out.read_bytes()==b"QA71draft" and [file_id(p) for p in files]==original,"unexpected private bytes")
+            return [out.stat().st_dev,out.stat().st_ino]
+        if not (rec.get("leaf") and rec.get("sameBody") and rec.get("relativePath") and rec.get("output",{}).get("exact")
+                and rec.get("cleanGroup") and inventory()==[] and desk.check()==session and proc.poll()==0):
+            aux["reason"]="main window result or retirement not proven"
+            return
+        first_id=owned_bytes()
+        candidates=list(recovery.glob("*.json"))
+        if len(candidates)!=1 or any(x.is_symlink() or not x.is_file() or x.lstat().st_file_attributes&0x400 for x in candidates):
+            aux["reason"]="no sole local recovery"
+            return
+        saved_record=json.loads(candidates[0].read_bytes())
+        opened=saved_record.get("tabs") or []
+        if (saved_record.get("active")!=2 or not exact_path(saved_record.get("folder"),project)
+            or saved_record.get("split") is not None or [x.get("id") for x in opened]!=[1,2]
+            or any(x.get("draft") is not None or x.get("view",{}).get("rich") is not False for x in opened)):
+            aux["reason"]="different restored views"
+            return
+        aux["pathEncodings"]=[exact_path(t.get("path"),f) for t,f in zip(opened,(doc,out))]
+        if not all(aux["pathEncodings"]):
+            aux["reason"]="not exact owned paths"
+            return
+        require(file_id(app)["sha256"]==TEXZI and owned_bytes()==first_id and inventory()==[],"private launch evidence changed")
+        title=rec["output"]["title"]
+        aux["stage"]="relaunch"
+        proc=subprocess.Popen([str(app)],cwd=app.parent,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        bound=False
+        try:
+            tick=desk.generation(proc)
+            instance=f"windows-proc-v1:{tick//10_000_000}:{tick%10_000_000}"
+            aux.update(launched=True,pid=proc.pid,creationFiletime=tick,session=desk.session_id(proc.pid))
+            require(proc.pid!=rec["identity"]["pid"] and tick>rec["identity"]["creationFiletime"] and aux["session"]==session,"different PID and generation required")
+            limit=time.monotonic()+22
+            while time.monotonic()<limit:
+                r=row()
+                if r and r.get("visible") and r.get("title")==title:break
+                time.sleep(.25)
+            else:raise Halt("no owned restored title")
+            wid=r["id"]
+            require(re.fullmatch(r"w-[1-9]\d*",wid),"unknown reopened window")
+            hwnd=int(wid[2:])
+            check();bound=True
+            aux.update(stage="read",window=wid,title=title)
+            for i in range(6):
+                ns=snap("reopened-"+str(i))
+                require(ns[0]["name"]==title and not any(visible(n) and n.get("role") in ("alert","dialog") for n in ns),"unexpected modal or title")
+                fields=[n for n in ns if n.get("role")=="textfield" and n.get("name")=="QA71draft" and visible(n)]
+                aux.update(sameBody=len(fields)==1,focused=len(fields)==1 and "focused" in fields[0].get("states",[]),
+                    writable=len(fields)==1 and "SetValue" in fields[0].get("available_actions",[]) and not set(fields[0].get("states",[]))&{"disabled","protected","readonly","read_only"},
+                    relativePath=any(n.get("role")=="group" and n.get("name")==" › ".join((project.name,folder.name,out.name)) and visible(n) for n in ns),
+                    clean=any(n.get("role")=="group" and n.get("name")==str(out)+" · 已保存" and visible(n) for n in ns),
+                    shelf=any(n.get("name")=="切换到现代布局" and visible(n) for n in ns))
+                if all(aux[k] for k in ("sameBody","relativePath","clean","shelf","focused")):break
+                time.sleep(.22)
+            aux["stage"]="observed"
+        except Exception as exc:
+            aux["stop"]=str(exc) if isinstance(exc,Halt) else type(exc).__name__
+        finally:
+            if bound and proc.poll() is None:
+                try:
+                    check()
+                    ad("close-app",app.name)
+                    proc.wait(10)
+                except Exception as exc:aux["closeError"]=type(exc).__name__
+            if proc.poll() is None:
+                proc.terminate();proc.wait(6)
+            aux.update(naturalExit=proc.poll()==0,exited=proc.poll() is not None,empty=inventory()==[],stable=owned_bytes()==first_id,final=file_id(out))
+            require(aux["exited"] and aux["empty"] and aux["stable"],"reopened process or file cleanup failed")
+
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")

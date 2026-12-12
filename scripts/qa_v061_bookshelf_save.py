@@ -1,4 +1,4 @@
-"""R22: observe one owned named-file picker OR a validated foreground prompt."""
+"""R23: one existing private untitled draft, Save As only."""
 import json
 import re
 import time
@@ -100,7 +100,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     require(folder_id>0,"unbound directory")
     def unique(ns,names,roles,cap):
         hits=[n for n in ns if n.get("name") in names and n.get("role") in roles and cap in n.get("available_actions",[])]
-        require(len(hits)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"absent or ambiguous "+cap+" at "+rec["stage"])
+        require(len(hits)==1 and sum(t.get("ref_id")==hits[0].get("ref_id") for t in ns)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"absent or ambiguous "+cap+" at "+rec["stage"])
         return hits[0]
     def send(n,action,*args):
         item={"ref":n["ref_id"],"attempts":1,"stage":rec["stage"],"action":action,"returned":False}
@@ -122,9 +122,9 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     roles=("menuitem","menubutton","button")
     sub=unique(ns,("文件",),roles,"Expand")
     invoke(ns,sub["name"],roles,"expand")
-    rec["stage"]="first-save"
+    rec["stage"]="save-as"
     ns=snap("file-menu")
-    command=unique(ns,("保存",),("menuitem","button"),"Click")
+    command=unique(ns,("另存为","另存为…"),("menuitem","button"),"Click")
     rec["command"]=command["name"]
     # Only inspect identity metadata for HWNDs belonging to this private app.
     import ctypes as C
@@ -169,7 +169,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         require(len(main)==1,"main lost")
         sample["main"]=inspect(wid)
         require(sample["main"]["class"]=="NshWindow" and sample["main"]["rootSelf"] and sample["main"]["visible"],"main changed")
-        pick=[r for r in rs if r["id"]!=wid and r["title"]=="保存新文件"]
+        pick=[r for r in rs if r["id"]!=wid and r["title"]=="另存为新文件"]
         if not pick and not rec.get("lockedPicker"):
             return None
         require(len(pick)==1 and pick[0]["visible"],"missing or conflicting picker")
@@ -182,9 +182,11 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         for r in rs:
             if r["id"] in (wid,mid) or not r["visible"]:continue
             m=inspect(r["id"])
+            require(m["class"]!="#32770" or m["foreground"],"additional owned dialog not ready")
             if m["foreground"] and m["class"]=="#32770":
                 candidates.append((r,m))
         if not candidates:
+            require(len(rs)==2,"unexpected additional visible window")
             require(key is None or key==mid,"auxiliary lost")
             if p["enabled"] and p["foreground"] and not sample["main"]["foreground"] and foreground()==number(mid):
                 require(native(mid)==p["thread"] and native(wid)==sample["main"]["thread"],"changed picker")
@@ -237,7 +239,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
             rec["sameChild"]=child.is_dir() and not child.lstat().st_file_attributes&0x400 and child.stat().st_ino==dirs[token]
         require(False,"blocked by owned prompt")
     known=key
-    rec["picker"]={"window":known,"owner":wid,"sameGeneration":True}
+    rec["picker"]={"title":expected_title,"window":known,"owner":wid,"sameGeneration":True}
     def bind():
         require(read_bound(known)==first,"locked picker no longer ready")
     def modal():
@@ -247,7 +249,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         bind()
         reply=ad("snapshot","--window-id",known,"--include-bounds","--max-depth","36")
         bind()
-        require(reply.get("complete") is True and reply["window"]["id"]==known and reply["tree"]["name"]=="保存新文件","incomplete picker")
+        require(reply.get("complete") is True and reply["window"]["id"]==known and reply["tree"]["name"]=="另存为新文件","incomplete picker")
         ns=list(walk(reply["tree"]))
         # No Shell paths or unrelated dialog contents in the evidence.
         rec.setdefault("pickerChecks",[]).append({"stage":rec["stage"],"complete":True,"window":known,
@@ -257,7 +259,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         return ns
     def field(ns):
         hits=[n for n in ns if n.get("role") in ("textfield","textbox") and "SetValue" in n.get("available_actions",[]) and (autoid(n)=="1001" or (n.get("name") or "").startswith(("File name","文件名")))]
-        require(len(hits)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"no unique filename field")
+        require(len(hits)==1 and sum(t.get("ref_id")==hits[0].get("ref_id") for t in ns)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"no unique filename field")
         return hits[0]
     def live(ns,n):
         bind()
@@ -320,6 +322,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         rec["savedStatus"]={"named":[(n["role"],n["name"]) for n in ns if visible(n) and dest.name in (n.get("name") or "")],
             "cleanLabel":any(n.get("name")=="已保存" and visible(n) for n in ns)}
         require(ns[0]["name"]==expected and rec["output"]["exact"],"unexpected bytes or title")
+        rec["cleanGroup"]=any(n.get("role")=="group" and n.get("name")==str(dest)+" · 已保存" and visible(n) for n in ns)
         rec["stage"]="saved-and-renamed"
     except Exception as err:
         rec["firstFault"]=dict(stage=rec["stage"],kind=type(err).__name__)
