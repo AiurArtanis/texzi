@@ -105,11 +105,87 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
         time.sleep(.12)
     capture("notice",ns)
     require(not exact(ns,scope,("button",)),"panel remained open")
-    rec["stage"]="expiry"
-    for delay in (3.1,5.5,8.1):
+    caption="转到行与列"
+    label="目标行号或行:列"
+    accept="转到指定行列"
+    value="13:6"
+    dest_status="转到行与列，当前第 13 行第 6 列，快捷键 Ctrl+G"
+    right="".join(f"R{i:02d}  Row-{i:02d}\n" for i in range(1,49))
+    def walk(node):
+        yield node
+        for c in node.get("children",[]):yield from walk(c)
+    def right_focused(ns):
+        focused=[n for n in ns if n.get("role")=="textfield" and "focused" in n.get("states",[]) and visible(n)]
+        return len(focused)==1 and focused[0].get("name")==right
+    def collapsed(ns):
+        return (ready(ns) and right_focused(ns) and not cards(ns) and len(badge(ns))==1
+                and badge(ns)[0].get("name")=="1 条通知暂时收起" and visible(badge(ns)[0])
+                and autoid(badge(ns)[0])=="texzi.notifications.collapsed")
+    def dialog(ns):
+        ds=exact(ns,caption,("dialog",))
+        if len(ds)!=1 or not visible(ds[0]):return []
+        return list(walk(ds[0]))
+    def field(ns):
+        hits=exact(ns,label,("textfield","textbox"))
+        if len(hits)!=1 or hits[0] not in dialog(ns):return None
+        n=hits[0]
+        return n if visible(n) and "SetValue" in (n.get("available_actions") or []) else None
+    def entered(ns):
+        n=field(ns)
+        v=n.get("value") if n else None
+        if isinstance(v,dict):v=v.get("text") or v.get("value")
+        return v
+    rec["stage"]="status-entry"
+    ns=snap("status-button")
+    require(collapsed(ns) and not dialog(ns),"no confirmed focused 19:6 with one collapsed notice")
+    only(ns,goal,("button",));invoke(ns,goal)
+    rec["stage"]="goto-field"
+    for i in range(5):
+        ns=snap("goto-open-"+str(i))
+        if field(ns):break
+        time.sleep(.18)
+    capture("dialog",ns)
+    ns=snap("goto-edit")
+    n=field(ns)
+    require(n is not None and re.fullmatch(r"@[^:]+:e\d+",n.get("ref_id") or ""),"no uniquely scoped coordinate field")
+    ref=n["ref_id"]
+    event={"name":label,"action":"set-value","value":value,"ref":ref,"attempts":1,"returned":False}
+    rec["actions"].append(event)
+    check()
+    try:response=ad("set-value",ref,value)
+    except Exception as ex:
+        event["error"]=getattr(ex,"report",{"class":type(ex).__name__})
+        raise
+    event.update(returned=True,disposition=response.get("disposition"))
+    check()
+    ns=snap("goto-value")
+    capture("value",ns)
+    rec["stage"]="coordinate-confirm"
+    ns=snap("goto-confirm")
+    event["readback"]=entered(ns)==value
+    require(event["readback"],"value not independently observed")
+    only(ns,accept,("button",))
+    only(dialog(ns),accept,("button",))
+    invoke(dialog(ns),accept)
+    start=time.monotonic()
+    rec["stage"]="after-coordinate"
+    def sample(tag):
+        t=time.monotonic()
+        ns=snap(tag)
+        rec.setdefault("progress",[]).append(dict(tag=tag,lower=t-start,upper=time.monotonic()-start,
+             position=position(ns),focus=right_focused(ns),card=[n.get("name") for n in cards(ns)],
+             badge=[n.get("name") for n in badge(ns)],dialog=bool(dialog(ns))))
+        return ns
+    ns=sample("submitted")
+    capture("submitted",ns)
+    for delay in (1.0,3.0,5.5,8.5,11.0):
         time.sleep(max(0,start+delay-time.monotonic()))
-        ns=snap("after-"+str(delay))
-        rec.setdefault("observedAfter",[]).append([time.monotonic()-start,len(cards(ns)),len(badge(ns))])
-        if not cards(ns) and not badge(ns):break
+        ns=sample("wait-"+str(delay))
+        if cards(ns) and not rec["frames"]["submitted"]["cardCount"] and "late" not in rec["frames"]:
+            capture("late",ns)
+        if delay>=3 and not cards(ns) and not badge(ns) and any(p["card"] for p in rec["progress"]):
+            break
     capture("last",ns)
-    rec["stage"]="notice-avoidance-observed"
+    rec["finalReadback"]={"goal":position(ns)==[dest_status],"rightFocus":right_focused(ns),
+        "dialogClosed":not dialog(ns),"card":len(cards(ns)),"badge":len(badge(ns))}
+    rec["stage"]="completed-bounded-readback"
