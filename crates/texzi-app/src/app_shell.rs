@@ -1388,7 +1388,7 @@ impl Shell {
             let escape = s.clone();
             computed(move || {
                 escape.zen_source_escape()
-                    || ((escape.navigation_drawer_open()
+                    || (((escape.navigation_drawer_open() && !escape.settings_active())
                         || escape
                             .current()
                             .is_some_and(|doc| outline_panel::visible_drawer(&escape, &doc)))

@@ -512,12 +512,31 @@ fn the_compact_explorer_drawer_stays_open_when_settings_becomes_active() {
     let _runtime = runtime.enter();
     BOOKSHELF.set(false);
     let mut mounted = Mounted::with_root(470.0, 1.0, Root::new::<EmptyWorkbench>(|| ()));
+    let consumes_editing_escape = |mounted: &Mounted| {
+        mounted
+            .keys
+            .as_ref()
+            .unwrap()
+            .find_at(
+                ROOT_ID,
+                Keystroke::parse_with("escape", false).unwrap(),
+                true,
+                false,
+                false,
+            )
+            .consumed()
+    };
     mounted.press("资源管理器");
     let drawer = mounted.tagged("texzi.workspace.sidebar").unwrap();
+    assert!(consumes_editing_escape(&mounted));
     mounted.press("设置");
     let settings_scroll = mounted.settings_scroll.unwrap();
     assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(drawer));
-    mounted.press("关闭资源管理器");
+    assert!(
+        !consumes_editing_escape(&mounted),
+        "settings text inputs own Escape"
+    );
+    mounted.key("escape");
     assert!(mounted.tagged("texzi.workspace.sidebar").is_none());
     assert_eq!(mounted.settings_scroll, Some(settings_scroll));
     mounted.press("资源管理器");
@@ -526,6 +545,7 @@ fn the_compact_explorer_drawer_stays_open_when_settings_becomes_active() {
     mounted.press("关闭设置标签");
     assert!(mounted.settings_scroll.is_none());
     assert!(mounted.tagged("texzi.workspace.sidebar").is_some());
+    assert!(consumes_editing_escape(&mounted));
 }
 
 #[test]
