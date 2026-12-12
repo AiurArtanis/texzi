@@ -33,7 +33,15 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,au
         status={"title":row()["title"],"tree":tree,"image":png,"pngSHA":hashlib.sha256(raw).hexdigest(),"fields":len(fields),
                 "selected":selected,"tabs":[n["name"] for n in tabs],"unchanged":unchanged,"layoutControlCount":len(buttons_for(switch))}
         rec.setdefault("frames",{})[tag]=status
-        require(unchanged and len(tabs)==2 and set(status["tabs"])=={"QA71.md（已保存）",expected} and selected==[expected] and len({n["ref_id"] for n in tabs})==2 and "Select" in buttons_for(expected)[0]["available_actions"],"document, draft, or active tab changed")
+        require(unchanged,"unexpected document change")
+        if tag=="returned":
+            require(unchanged and len(tabs)==2 and set(status["tabs"])=={"QA71.md（已保存）",expected} and selected==[expected] and len({n["ref_id"] for n in tabs})==2 and "Select" in buttons_for(expected)[0]["available_actions"],"document, draft, or active tab changed")
+        else:
+            require(len([n for n in nodes if visible(n) and n.get("role")=="group" and n.get("name")=="未命名-1 · 未保存"])==1,"draft status changed")
+            require(len([n for n in nodes if visible(n) and n.get("role")=="statictext" and n.get("name")==body and n["bounds"]["y"]<nodes[0]["bounds"]["y"]+42])==1,"draft heading missing")
+            entries=[n for n in nodes if visible(n) and n.get("role") in ("menuitem","menuitemradio","radiomenuitem")]
+            status["menu"]=[n.get("name") for n in entries if n.get("name") in ("QA71.md（已保存）",expected)]
+            require(sorted(status["menu"])==(["QA71.md（已保存）",expected] if tag=="menu" else []),"different opened file entries")
         require(status["layoutControlCount"]==1 and not any(n.get("role") in ("dialog","alert") and visible(n) for n in nodes),"layout or modal state")
         rectangles=[n for n in buttons if autoid(n)=="texzi.source.rectangle-selection"]
         status["sourceRectangles"]=len(rectangles)
@@ -52,7 +60,22 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,au
 
     book,modern="切换到书架布局","切换到现代布局"
     rec["writeAttempted"]=False
-    invoke(frame("initial",book,TEXT),book)
-    invoke(frame("bookshelf",modern,TEXT),modern)
+    for tag,command in (("bookshelf","expand"),("menu","collapse")):
+        nodes=frame(tag,modern,TEXT)
+        matches=[n for n in nodes if n.get("role")=="menubutton" and n.get("name")=="打开的文件" and visible(n)]
+        require(len(matches)==1,"file menu not unique")
+        n=matches[0];ref=n.get("ref_id") or ""
+        require(command.title() in n.get("available_actions",[]) and not n.get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",ref),"file menu operation unavailable")
+        check()
+        item={"ref":ref,"attempts":1,"name":"打开的文件","action":command,"returned":False}
+        rec.setdefault("actions",[]).append(item)
+        try:
+            reply=ad(command,ref)
+        except Refused as exc:
+            item["error"]=exc.report
+            raise
+        item.update(returned=True,disposition=reply.get("disposition"))
+        check()
+    invoke(frame("closed",modern,TEXT),modern)
     frame("returned",book,TEXT)
-    rec["stage"]="layout-roundtrip-prefilled"
+    rec["stage"]="book-menu-returned"

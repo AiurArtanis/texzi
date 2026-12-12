@@ -419,7 +419,7 @@ def observe(root, rec):
         first["view"]["rich"]=False
         draft=dict(first,id=2,path=None,draft={"text":"QA71draft","encoding":"utf-8","bom":False,"eol":"LF","disk_sha256":None},
                    view=dict(first["view"],selection=[[[9,9]],0]))
-        seed.update(active=2,sidebar=True,tabs=[first,draft])
+        seed.update(active=2,sidebar=False,tabs=[first,draft])
     if r20:
         seed.update(sidebar=False)
         if rec["case"]=="r20-untitled":seed.update(tabs=[],active=0,split=None)
@@ -483,7 +483,7 @@ def observe(root, rec):
     for key in ("LOCALAPPDATA","XDG_CONFIG_HOME"):
         env[key]=env["APPDATA"]
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
-    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
     files = [doc, guard] if not omni and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
