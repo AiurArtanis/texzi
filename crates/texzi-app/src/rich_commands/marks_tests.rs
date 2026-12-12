@@ -410,6 +410,94 @@ fn selected_commands_keep_reversed_anchors_bare_url_and_one_undo() {
     f.save("undo restores underscores", &authored);
 }
 
+#[derive(Clone, Copy)]
+enum AppliedChange {
+    None,
+    Reverse,
+    AppendSelection,
+}
+
+fn check_applied_preview(change: AppliedChange) {
+    let mut f = Workbench::open("alpha beta\n");
+    f.select("alpha", "alpha", true);
+    f.run(move |source, gate| {
+        let session = gate.session();
+        let state = session.state();
+        let snapshot = source.snapshot().unwrap();
+        let old = Projection::parse(state.schema(), snapshot.rope.to_string()).unwrap();
+        let mut tr = transaction(&state, "bold").unwrap();
+        let checked = super::super::preflight(&old, &tr).unwrap();
+        let original = checked.doc.clone();
+        let _ticket = gate
+            .prepare_bold_preview(&state, &old, &mut tr, checked)
+            .unwrap();
+        let (next, mut applied) = state.apply_transaction(tr).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            (
+                applied[0].selection().anchor(),
+                applied[0].selection().head()
+            ),
+            (6, 1)
+        );
+        match change {
+            AppliedChange::None => {}
+            AppliedChange::Reverse => {
+                applied[0].set_selection(TextSelection::create(next.doc(), 1, Some(6)));
+                assert_eq!(
+                    (
+                        applied[0].selection().anchor(),
+                        applied[0].selection().head()
+                    ),
+                    (1, 6)
+                );
+            }
+            AppliedChange::AppendSelection => {
+                // Model a plugin's selection-only append on the post-mark document.
+                let mut extra = next.tr();
+                extra.set_selection(TextSelection::create(next.doc(), 6, Some(6)));
+                assert!(!extra.doc_changed());
+                assert!(extra.doc().ptr_eq(next.doc()));
+                applied.push(extra);
+            }
+        }
+        assert_eq!(session.state().revision(), state.revision());
+        assert_eq!(session.state().selection(), state.selection());
+        assert!(applied[0].doc().ptr_eq(next.doc()));
+        gate.with_visible_projection(snapshot.revision, |p| {
+            let (edits, verified) = p
+                .transaction_edits_with_projection(next.doc(), &applied)
+                .unwrap();
+            let result = verified.unwrap();
+            // Fresh parses have equal contents but a distinct root allocation.
+            assert_eq!(
+                result.doc.ptr_eq(&original),
+                matches!(change, AppliedChange::None)
+            );
+            assert_eq!(&result.doc, next.doc());
+            assert_eq!(result.source, "**alpha** beta\n");
+            let mut raw = p.source.clone();
+            for (range, text) in edits.iter().rev() {
+                raw.replace_range(range.clone(), text);
+            }
+            assert_eq!(raw, result.source);
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn bold_preview_reparses_when_only_applied_direction_changes() {
+    check_applied_preview(AppliedChange::None);
+    check_applied_preview(AppliedChange::Reverse);
+}
+
+#[test]
+fn bold_preview_reparses_with_appended_selection_only_transaction() {
+    check_applied_preview(AppliedChange::None);
+    check_applied_preview(AppliedChange::AppendSelection);
+}
+
 #[test]
 fn bold_preview_belongs_only_to_the_original_synchronous_dispatch() {
     use crate::rich_owner::mark_preview::take;
