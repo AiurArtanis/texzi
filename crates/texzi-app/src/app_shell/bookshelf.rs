@@ -332,6 +332,7 @@ fn desk(shell: Rc<Shell>, compact: bool) -> View {
                         .min_w(px(0.0))
                         .p(px(1.0))
                         .gap(px(4.0))
+                        .accessibility_elements_hidden(spotlight_covers_tabs(shell.panel))
                         .child(workbench_tabs(shell, true)),
                 ),
         )

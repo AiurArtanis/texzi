@@ -6057,6 +6057,12 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
         }))
 }
 
+// A scrim blocks pointer hits, but UI Automation can still focus a tab
+// through a retained provider. Hide the tab rows, never the title trigger.
+fn spotlight_covers_tabs(panel: Signal<String>) -> impl Fn() -> bool {
+    move || panel.with(|mode| mode == SPOTLIGHT_PANEL)
+}
+
 fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
     let new_tab = s.clone();
     let split_tab = s.clone();
@@ -6088,14 +6094,23 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                     .h(px(metric("title")))
             },
         )
-        .child(view().flex_1().min_w(px(0.0)).h_full().child(
-            frame_context::region(
-                s.clone(),
-                view().size_full().test_id("texzi.frame.tabs").child(
-                    tab_actions::modern_tab_strip(s.tab_drag.strip, workbench_tabs(s, false)),
-                ),
-            ),
-        ))
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .child(frame_context::region(
+                    s.clone(),
+                    view()
+                        .size_full()
+                        .test_id("texzi.frame.tabs")
+                        .accessibility_elements_hidden(spotlight_covers_tabs(s.panel))
+                        .child(tab_actions::modern_tab_strip(
+                            s.tab_drag.strip,
+                            workbench_tabs(s, false),
+                        )),
+                )),
+        )
         .child(
             icon_button(ADD_ICON, "新建标签", 32.0, 16.0)
                 .ml(px(4.0))
