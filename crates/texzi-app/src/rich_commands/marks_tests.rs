@@ -330,7 +330,7 @@ fn skipped_mark_scan_has_no_reference_or_removal_evidence_in_gfm() {
     ] {
         assert!(mark_source_ast(raw, markers).unwrap().is_none());
         let mut removable = Vec::new();
-        tokens(&ast, kind, &(0..raw.len()), raw, &mut removable);
+        super::tokens(&ast, kind, &(0..raw.len()), raw, &mut removable);
         assert!(removable.is_empty(), "{kind}");
     }
 }
@@ -354,7 +354,7 @@ fn mark_scan_keeps_distant_references_and_original_delimiters() {
     ] {
         let ast = mark_source_ast(raw, markers).unwrap().unwrap();
         let mut removable = Vec::new();
-        tokens(&ast, kind, &(0..raw.len()), raw, &mut removable);
+        super::tokens(&ast, kind, &(0..raw.len()), raw, &mut removable);
         let pad = (raw.len() - 5) / 2;
         assert_eq!(removable, [0..pad, pad + 5..raw.len()], "{kind}");
     }
