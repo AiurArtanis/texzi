@@ -247,6 +247,7 @@ mod tests {
                 .is_some()
         );
         for suffix in [
+            "", // A double LF at EOF adds an editable empty paragraph.
             "> quote",
             "__bold__",
             "A &amp; B",

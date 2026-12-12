@@ -2053,6 +2053,53 @@ mod tests {
         });
     }
     #[test]
+    fn follower_maps_both_reverse_endpoints_in_a_later_paragraph_through_history() {
+        run(|| {
+            let source = NativeView::fixture("word\n\nnext");
+            let active = RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            let follower =
+                RichOwner::new(source.sibling().unwrap(), signal(String::new())).unwrap();
+            active.activate().unwrap();
+            follower.activate().unwrap();
+            select(&active, 3);
+            let state = follower.session.state();
+            let mut selection = state.tr();
+            selection.set_selection(TextSelection::create(state.doc(), 10, Some(8)));
+            follower.session.dispatch(selection).unwrap();
+
+            let verify = |text: &str, anchor: usize, head: usize| {
+                assert_eq!(bytes(&source), text.as_bytes());
+                let view = follower.native.snapshot().unwrap();
+                assert_eq!(view.selections.ranges, [(anchor, head)]);
+                let state = follower.session.state();
+                let full = Projection::parse(state.schema(), text.to_owned()).unwrap();
+                assert_eq!(state.doc(), &full.doc);
+                let selection = state.selection();
+                assert_eq!(
+                    (selection.anchor(), selection.head()),
+                    (anchor + 1, head + 1)
+                );
+                let p = follower.projection.borrow();
+                for (pos, byte) in [(selection.anchor(), anchor), (selection.head(), head)] {
+                    assert_eq!(p.source_position(pos), Some(byte));
+                    assert_eq!(p.rich_position(byte), full.rich_position(byte));
+                    assert_eq!(full.rich_position(byte), Some(pos));
+                }
+            };
+            verify("word\n\nnext", 9, 7);
+            let mut tr = active.session.state().tr();
+            tr.insert_text("X", None, None);
+            tr.set_origin(TransactionOrigin::Input);
+            active.session.dispatch(tr).unwrap();
+            verify("woXrd\n\nnext", 10, 8);
+            active.history(true);
+            verify("word\n\nnext", 9, 7);
+            active.history(false);
+            verify("woXrd\n\nnext", 10, 8);
+        });
+    }
+
+    #[test]
     fn word_receipt_uses_the_committed_offset_only_for_siblings_of_this_store() {
         run(|| {
             let source = NativeView::fixture("aaaa");
