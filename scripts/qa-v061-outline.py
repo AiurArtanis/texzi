@@ -472,7 +472,7 @@ def observe(root, rec):
             nodes=list(walk(data["tree"]))
             def safe(n):
                 name=n.get("name") or ""
-                return ("QA71-folder" in name or "neighbor.md" in name or "QA120-outline.md" in name or name in ("设置","设置标签","关闭设置标签","切换到现代布局","切换到书架布局")) or name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
+                return ("QA71-folder" in name or "neighbor.md" in name or "QA120-outline.md" in name or name in ("转到行与列","目标行号或行:列","转到指定行列","行号超出文档","设置","设置标签","关闭设置标签","切换到现代布局","切换到书架布局")) or name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
             rec.setdefault("snapshots",{})[label]=[{"name":n.get("name") if safe(n) else None,"id":autoid(n),"role":n.get("role"),"actions":n.get("available_actions"),"states":n.get("states"),"bounds":n.get("bounds"),"ref":n.get("ref_id")} for n in nodes if safe(n)]
             return nodes
         def invoke(nodes,name):
@@ -491,7 +491,11 @@ def observe(root, rec):
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
-        if book:
+        if rec["case"]=="goto-23":
+            import runpy
+            module=runpy.run_path(str(Path(__file__).with_name("qa_v061_goto.py")))
+            module["observe_goto"](ad,check,snap,invoke,position,walk,visible,require,doc,rec)
+        elif book:
             import runpy
             suite = runpy.run_path(str(Path(__file__).with_name("qa_v061_bookshelf.py")))
             def native_check(key):
@@ -576,10 +580,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":"bookshelf-71" if mode=="bookshelf" else "outline-120","run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
