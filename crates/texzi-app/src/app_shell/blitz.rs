@@ -970,7 +970,45 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
         .border_color(AdaptiveColor::TRANSPARENT)
         .selected(move || active.get() == rich)
         .disabled(unavailable.clone())
-        .app_class("hover:bg-(--pill-hover) focus-visible:outline-2 focus-visible:outline-ring")
+        // The animated SVG's currentColor and the label inherit one foreground.
+        .text_color(move || {
+            color(if active.get() == rich {
+                "selected-text"
+            } else {
+                "ink-2"
+            })
+        })
+        .app_class("focus-visible:outline-2 focus-visible:outline-ring")
+        .hover(move |style| {
+            let contrast =
+                || nsh_core::element::tokens().number("workbench-high-contrast") == Some(1.0);
+            style
+                .text_color(move || {
+                    color(if active.get() == rich {
+                        "selected-text"
+                    } else {
+                        "ink-1"
+                    })
+                })
+                .bg(move || {
+                    color(if active.get() == rich {
+                        "tab-active-bg"
+                    } else if contrast() {
+                        "paper"
+                    } else {
+                        "pill-hover"
+                    })
+                })
+                .border_color(move || {
+                    if active.get() == rich {
+                        color("iris-border")
+                    } else if contrast() {
+                        color("ink-1")
+                    } else {
+                        AdaptiveColor::TRANSPARENT
+                    }
+                })
+        })
         .style_when(
             move || active.get() == rich,
             |style| {
@@ -1003,13 +1041,6 @@ fn mode_button(blitz: Rc<Blitz>, label: &'static str, rich: bool) -> impl IntoEl
             text(label)
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    color(if active.get() == rich {
-                        "selected-text"
-                    } else {
-                        "ink-2"
-                    })
-                })
                 .style_when(
                     move || active.get() == rich,
                     |style| style.font_weight(FontWeight::BOLD),
@@ -1089,6 +1120,149 @@ mod tests {
     use std::time::SystemTime;
 
     mod live_topology;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ModeFaceProps {
+        rich: bool,
+        selected: bool,
+        contrast: bool,
+    }
+
+    #[component]
+    fn ModeFace(props: ModeFaceProps) -> impl IntoElement {
+        if props.contrast {
+            crate::origami::VisualPreferences::install_spotlight_fixture()(
+                Some(false),
+                false,
+                Some([0x000000, 0xffffff, 0xffff00, 0x000000]),
+            );
+            crate::origami::install(Default::default);
+        }
+        let blitz = Blitz::new();
+        blitz.gate.rich_mode.set(props.rich == props.selected);
+        mode_button(
+            blitz,
+            if props.rich { "富文本" } else { "纯文本" },
+            props.rich,
+        )
+    }
+
+    #[test]
+    fn blitz_mode_glyph_strokes_follow_label_and_contrast_hover_keeps_window_colors() {
+        use nsh_core::{
+            Color,
+            canvas::{CanvasOp, Paint},
+            tailwind::{ClassEnvironment, state::HOVERED},
+        };
+        let size = Size::new(px(120.0), px(48.0));
+        for rich in [true, false] {
+            for (selected, contrast) in [(true, false), (false, false), (true, true), (false, true)]
+            {
+                let mut core = Core::new(ApproxTextEngine, size);
+                core.set_environment(Environment {
+                    window: size,
+                    dark: true,
+                    reduce_motion: true,
+                    ..Default::default()
+                });
+                core.set_class_environment(ClassEnvironment {
+                    dark: true,
+                    reduce_motion: true,
+                    ..Default::default()
+                });
+                let mut tokens = nsh_base::tokens_of(None).unwrap();
+                for (name, value) in [
+                    ("selected-text", 0xe9edf6ff),
+                    ("ink-1", 0xf1f2f3ff),
+                    ("ink-2", 0xbabccaff),
+                ] {
+                    tokens.set_color(name, Color(value).into());
+                }
+                core.set_tokens(tokens);
+                core.mount_root(&Root::new::<ModeFace>(move || ModeFaceProps {
+                    rich,
+                    selected,
+                    contrast,
+                }));
+                let mut button = None;
+                let mut glyph = Vec::new();
+                let mut label = None;
+                let mut styles = std::collections::HashMap::new();
+                for hover in [false, true] {
+                    if hover {
+                        core.set_states(button.unwrap(), HOVERED);
+                    }
+                    for _ in 0..4 {
+                        core.run_component_tasks();
+                        if let Some(batch) = core.commit() {
+                            for item in batch.items {
+                                match item {
+                                    MountItem::ViewProps { id, props }
+                                        if props.test_id.as_deref()
+                                            == Some(if rich {
+                                                "texzi.blitz.rich"
+                                            } else {
+                                                "texzi.blitz.source"
+                                            }) =>
+                                    {
+                                        button = Some(id)
+                                    }
+                                    MountItem::ViewStyle { id, style } => {
+                                        styles.insert(id, *style);
+                                    }
+                                    MountItem::Canvas { drawing, .. } => {
+                                        glyph = drawing
+                                            .ops
+                                            .iter()
+                                            .filter_map(|op| match op {
+                                                CanvasOp::StrokeStyle(Paint::Color(value)) => {
+                                                    Some(*value)
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect()
+                                    }
+                                    MountItem::Text { text, .. }
+                                        if text.visible_text()
+                                            == if rich { "富文本" } else { "纯文本" } =>
+                                    {
+                                        label = Some(text.spans[0].style.color)
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    let ink = Color(match (contrast, selected, hover) {
+                        (true, true, _) => 0x000000ff,
+                        (true, false, _) => 0xffffffff,
+                        (false, true, _) => 0xe9edf6ff,
+                        (false, false, true) => 0xf1f2f3ff,
+                        (false, false, false) => 0xbabccaff,
+                    });
+                    assert_eq!(
+                        label,
+                        Some(ink),
+                        "rich={rich} selected={selected} contrast={contrast} hover={hover}"
+                    );
+                    assert!(
+                        !glyph.is_empty() && glyph.iter().all(|c| *c == ink),
+                        "strokes={glyph:?} expected={ink:?}"
+                    );
+                    if contrast && hover {
+                        let style = &styles[&button.unwrap()];
+                        assert_eq!(
+                            style.background_color,
+                            Color(if selected { 0xffff00ff } else { 0x000000ff })
+                        );
+                        if !selected {
+                            assert_eq!(style.borders.colors, [ink; 4]);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[cfg(not(windows))]
     const CUSTOM_SHORTCUT: &str = "ctrl+alt+f9";
