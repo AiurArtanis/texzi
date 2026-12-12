@@ -110,6 +110,7 @@ struct Harness {
     shell: Option<Rc<Shell>>,
     keys: Option<Arc<Keymap>>,
     focus_request: Option<NodeId>,
+    first_tab: Option<NodeId>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
     find_input: Option<NodeId>,
@@ -158,6 +159,7 @@ impl Harness {
             shell: None,
             keys: None,
             focus_request: None,
+            first_tab: None,
             trigger: None,
             input: None,
             find_input: None,
@@ -220,6 +222,14 @@ impl Harness {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
+                        if a11y.role == AccessibilityRole::Button
+                            && a11y.label.as_deref().is_some_and(|name| {
+                                name.strip_prefix(FIRST)
+                                    .is_some_and(|rest| rest.starts_with('（'))
+                            })
+                        {
+                            self.first_tab = Some(*id);
+                        }
                         if let Some(area) = props.test_id.as_deref().filter(|id| {
                             id.starts_with("texzi.frame.") || id.starts_with("texzi.spotlight.")
                         }) {
@@ -605,6 +615,30 @@ impl Harness {
         self.settle();
         self.focus_query();
     }
+}
+
+#[test]
+fn invoking_the_current_tab_behind_spotlight_keeps_focus_in_the_query() {
+    let mut harness = Harness::new();
+    let input = harness.input.unwrap();
+    harness
+        .core
+        .set_states(input, nsh_core::tailwind::state::FOCUSED);
+    harness.query(QUERY);
+    let tab = harness.first_tab.expect("active document tab");
+    harness.focus_request = None;
+    assert!(
+        harness
+            .core
+            .component_event(tab, EventKind::Press, &EventPayload::None)
+    );
+    harness.settle();
+    assert_eq!(harness.state().panel, super::SPOTLIGHT_PANEL);
+    assert_eq!(harness.state().query, QUERY);
+    assert_eq!(harness.input, Some(input));
+    assert!(harness.focus_request.is_none_or(|id| id == input));
+    assert!(harness.press("tab").consumed());
+    assert_eq!(harness.state().scope, QuickScope::Files);
 }
 
 #[test]

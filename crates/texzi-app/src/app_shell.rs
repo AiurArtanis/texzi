@@ -889,7 +889,7 @@ impl Shell {
         self.activate_primary(id);
         if from_settings {
             self.restore_editor_focus();
-        } else if reselect {
+        } else if reselect && !self.modal.get() && !self.panel.with(|mode| is_quick_panel(mode)) {
             self.focus_active_page();
         }
     }
