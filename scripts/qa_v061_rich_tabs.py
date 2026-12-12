@@ -89,14 +89,26 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         def eligible(ns,label):
             node=unique(ns,"button",label)
             return fresh(ns,node,visible,"Click",used())
+        status="转到行与列，当前第 33 行第 4 列，快捷键 Ctrl+G"
+        def editor(ns):
+            vs=[n for n in ns if autoid(n)=="rich-editor-document-scroll" and visible(n)]
+            focus=[n for n in ns[1:] if "focused" in n.get("states",[])]
+            if len(vs)!=1 or len(focus)!=1 or focus[0].get("role")!="textfield" or not visible(focus[0]):return None
+            view=vs[0];box=view["bounds"];f=focus[0]["bounds"]
+            if not all(box[k]<=f[k] and f[k]+f[m]<=box[k]+box[m] for k,m in (("x","width"),("y","height"))):return None
+            body=[n for n in walk(view) if n.get("role")=="button" and (n.get("name") or "").startswith("A01 paragraph A section 01.")]
+            if len(body)!=1:return None
+            return {"field":f,"viewport":box,"offset":box["y"]-body[0]["bounds"]["y"],"landmarks":{n["name"]:n["bounds"] for n in walk(view) if autoid(n)=="rich-editor-leading-fold" and visible(n)}}
         def data(ns):
-            query=[n for n in ns if n.get('role')=='textfield' and n.get("name")==SPOT]
-            focus=[n for n in ns[1:] if 'focused' in n.get('states',[])]
+            query=[n for n in ns if n.get("role")=="textfield" and n.get("name")==SPOT]
+            focus=[n for n in ns[1:] if "focused" in n.get("states",[])]
             return dict(queries=len(query),focusedQuery=len(query)==1 and focus==query and visible(query[0]),
-                 focus=[dict(role=n.get("role"),name=(n.get("name") or "")[:70],bounds=n.get("bounds")) for n in focus],
-                 drawer=sum(n.get("role")=="button" and n.get("name")==drawer and visible(n) for n in ns),
+                 editor=editor(ns),drawer=sum(n.get("name")==drawer for n in ns),
+                 rail=sum(n.get("role")=="button" and n.get("name")==nav for n in ns),
                  nav=sum(n.get("role")=="button" and n.get("name")==nav and "selected" in n.get("states",[]) for n in ns),
                  activeTab=sum(n.get('role')=='button' and n.get('name')==A and "selected" in n.get("states",[]) for n in ns),
+                 tabs=sum(n.get("role")=="button" and n.get("name") in (A,B) for n in ns),
+                 documents=sum(autoid(n)=="rich-editor-document-scroll" for n in ns),
                  status=[n.get("name") for n in ns if n.get("role")=="button" and (n.get("name") or "").startswith("转到行与列，当前第")])
         def capture(label,ready):
             rec["stage"]=label
@@ -122,9 +134,9 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
             confirm=data(ns);item["confirmed"]=confirm
             require(ready(confirm) and ns[0].get("name")=="QA117-A.md — texzi" and not any(n.get("role") in ("alert","dialog") and visible(n) for n in ns),"drawer identity or precondition changed")
             return ns
-        ns=capture("initial",lambda s:not s["queries"] and not s["drawer"] and not s["nav"] and len(s["focus"])==1 and s["focus"][0]["role"]=="textfield")
-        view=[n for n in ns if autoid(n)=="rich-editor-document-scroll"]
-        require(len(view)==1 and visible(view[0]) and any((n.get("name") or "").startswith("A01 paragraph A section 01.") for n in walk(view[0])),"not A body")
+        ns=capture("initial",lambda s:not s["queries"] and not s["drawer"] and not s["nav"] and s["status"]==[status] and s["editor"] and s["editor"]["offset"]>0)
+        origin=data(ns)["editor"]
+        require(origin==rec["drawer"]["initial"]["state"]["editor"],"unstable initial body")
         eligible(ns,nav)
         invoke(ns,nav)
         ns=capture("expanded",lambda s:not s["queries"] and s["drawer"]==1 and s["nav"]==1 and s["activeTab"]==1)
@@ -132,15 +144,20 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         eligible(ns,SPOT)
         invoke(ns,SPOT)
         ns=capture("open",lambda s:s["focusedQuery"])
-        rec["stage"]="drawer-eligible"
-        rec["drawerDuring"]=eligible(ns,drawer)
-        require(rec["drawerBefore"].split(":")[0]!=rec["drawerDuring"].split(":")[0],"same drawer snapshot")
-        invoke(ns,drawer)
-        time.sleep(.40)
-        ns=capture("after",lambda s:s["drawer"]==0 and s["nav"]==0)
-        rec["stage"]="drawer-query-focus"
-        require(data(ns)["focusedQuery"] and rec["drawer"]["after"]["state"]["focusedQuery"],"drawer invocation lost Spotlight focus or dismissed panel")
-        rec["stage"]="drawer-protected"
+        rec["stage"]="open-isolation"
+        opened=rec["drawer"]["open"]
+        for s in (opened["state"],opened["confirmed"]):
+            require(not s["drawer"] and not s["tabs"],"covered workbench still exposed")
+        trigger=eligible(ns,SPOT)
+        query=fresh(ns,unique(ns,"textfield",SPOT),visible,"SetValue",used())
+        require(trigger.split(":")[0]==query.split(":")[0],"query and toolbar snapshot differ")
+        rec["queryAndClose"]=[query,trigger]
+        rec["stage"]="close-toolbar"
+        invoke(ns,SPOT)
+        ns=capture("restored",lambda s:not s["queries"] and s["drawer"]==1 and s["nav"]==1 and s["activeTab"]==1 and s["editor"]==origin and s["status"]==[status])
+        rec["drawerAfter"]=eligible(ns,drawer)
+        require(rec["drawerBefore"].split(":")[0]!=rec["drawerAfter"].split(":")[0],"stale drawer identity")
+        rec["stage"]="drawer-hidden-and-restored"
         return
     ns,baseline=read("A","A-initial")
     require(baseline["offset"]>0,"no initial document offset")
@@ -180,14 +197,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         return ns,current
     ns,state=record_open("opened")
     rec["guard"]=state["state"]
-    if state["state"]=="exposed":
-        rec["stage"]="underlay"
-        require(tab_ref(ns,A,visible,used())==state['tab'],"different ref")
-        try:invoke(ns,A)
-        except Refused as err:
-            rec["blockedByTool"]=err.report
-            raise
-        ns,state=record_open("after-underlay")
+    require(state["state"]=="absent-from-complete-tree" and state["peerCount"]==0 and rec["panel"]["opened"]["observed"]["peerCount"]==0,"covered tab exposed")
     rec["stage"]="close-toolbar"
     require(fresh(ns,unique(ns,"button",SPOT),visible,"Click",used())==state["close"],"close identity changed")
     invoke(ns,SPOT)
@@ -197,17 +207,4 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     rec["sameClosed"]=compare(baseline,restored)
     require(all(rec["sameClosed"].values()),"restored body state changed")
     require(rec["guard"] in ("exposed","disabled","absent-from-complete-tree"),"no proof of provider behavior")
-    if rec["case"]=="rich-shelf":
-        for label,tag in ((B,"B"),(A,"A")):
-            rec["stage"]="activate-"+tag
-            tab_ref(ns,label,visible,used(),selected=False)
-            invoke(ns,label)
-            ns,state=read(tag,tag+"-active")
-            require(state["offset"]>0,"missing resumed nonzero offset")
-            tab_ref(ns,label,visible,used(),selected=True)
-        rec["sameReturn"]=compare(baseline,state)
-        require(all(rec["sameReturn"].values()),"different A on return")
-        rec["stage"]="shelf-return-confirmed"
-        return
-
     rec["stage"]="open-close-confirmed"

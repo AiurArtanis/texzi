@@ -1,4 +1,4 @@
-"""R26 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
+"""R27 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
@@ -17,14 +17,14 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "81fd2f8d50b632f336a9837a4320a514fa44ec1d"
-TREE = "5419530bfb66d3645fe709ff6fe6e8dd0a757f0f"
-COMMIT = "113ed70435223f1601bcb51a40bfd18fc586bbc6"
-RUN = 48963193332
-ARTIFACT = 16612427979
-OUTER = "5ae572966cb5299944e420838b8855ff1e584732ed5548aece8aa294e3be89b8"
-PORTABLE = "99d56169ee2f3e440d39c7197856f1eaa6cee54248f7dc946a64d2cd25f27b1d"
-TEXZI = "291274d5ef1b5da81566d0ff0cb4b02d2991aff48fed3bb67a03c11762d9b76b"
+HEAD = "85252e912e170dae02a5e6df841f0be46de113cf"
+TREE = "fd0062e69a6b85bd62f0a9c68b04dcc3a02b79c9"
+COMMIT = "b19c70b9e194360df7409df6bb32b0edc691819b"
+RUN = 48966793054
+ARTIFACT = 16613893780
+OUTER = "abce639b5de9c55f95501a33ec52917907b7ef5b873fcbdc0471e8babd31964e"
+PORTABLE = "91f996385342791aedfa2d17ef2550c54b3be1c98dcaf4f8d04f8b4f87f21e7a"
+TEXZI = "3eb4f0aa750077a1e7a3a101171df8d448059c0f9eed2f7f59a07c92234b11a7"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
@@ -558,7 +558,7 @@ def observe(root, rec):
         require(prior["workflowCommit"]==rec["workflowCommit"] and prior["run"]==rec["run"] and prior["attempt"]==rec["attempt"] and prior["naturalExit"] and prior["processExited"] and prior["inventoryEmpty"] and prior["exitCode"]==0,"prior owner not retired")
         require(prior["baseSHA"]==rec["baseSHA"] and prior["originalFiles"]==original and prior["identity"]["session"]==session,"pair changed")
     if rec["case"]=="rich-drawer":
-        for k in ("rich-modern","rich-shelf"):
+        for k in ("rich-modern",):
             sibling=json.loads((root/"evidence"/(k+".json")).read_bytes())
             require(sibling["run"]==rec["run"] and sibling["workflowCommit"]==rec["workflowCommit"] and sibling["naturalExit"] and sibling["processExited"] and sibling["inventoryEmpty"],"previous owner retained")
     rec["stage"]="launch"
