@@ -110,6 +110,7 @@ struct Harness {
     shell: Option<Rc<Shell>>,
     keys: Option<Arc<Keymap>>,
     focus_request: Option<NodeId>,
+    control_labels: HashMap<NodeId, String>,
     drawer_close: Option<NodeId>,
     first_tab: Option<NodeId>,
     second_tab: Option<NodeId>,
@@ -161,6 +162,7 @@ impl Harness {
             shell: None,
             keys: None,
             focus_request: None,
+            control_labels: HashMap::new(),
             drawer_close: None,
             first_tab: None,
             second_tab: None,
@@ -226,6 +228,11 @@ impl Harness {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
+                        if let Some(label) = a11y.label.as_deref() {
+                            self.control_labels.insert(*id, label.to_owned());
+                        } else {
+                            self.control_labels.remove(id);
+                        }
                         if a11y.role == AccessibilityRole::Button
                             && a11y.label.as_deref() == Some("关闭资源管理器")
                         {
@@ -374,6 +381,7 @@ impl Harness {
                             self.parents.remove(&id);
                         }
                         MountItem::Delete { id } => {
+                            self.control_labels.remove(&id);
                             if self.drawer_close == Some(id) {
                                 self.drawer_close = None;
                             }
@@ -696,6 +704,140 @@ fn spotlight_hides_only_the_tab_strip_and_restores_both_tabs_on_close() {
         harness.settle();
         assert_eq!(harness.state().current.as_deref(), Some(SECOND));
     }
+}
+
+#[test]
+fn spotlight_isolates_document_actions_and_restores_the_rich_status_controls() {
+    use nsh_base::rich_editor::view::RichEditorApi;
+
+    for (layout, width) in [
+        ("modern", 960.0),
+        ("bookshelf", 960.0),
+        ("bookshelf", 420.0),
+    ] {
+        let mut harness = Harness::new_at(Size::new(px(width), px(640.0)));
+        assert!(harness.press("escape").consumed());
+        rich_origin::checked(&mut harness, move |shell| {
+            assert!(shell.settings.apply(
+                crate::settings::WORKBENCH_LAYOUT,
+                None,
+                Some(layout.into())
+            ));
+            shell.add_with_mode(
+                NativeView::fixture("alpha\n\nbeta\n"),
+                Some(std::env::temp_dir().join("covered-document.md")),
+                Some(true),
+            );
+        });
+        harness.focus_request = None;
+        rich_origin::checked(&mut harness, |shell| {
+            let doc = shell.current().unwrap();
+            doc.rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .set_selection(3, 3);
+            shell.focus_active_page();
+        });
+        let editor = harness.focus_request.expect("Rich origin");
+        let mut labels = vec![
+            "转换换行符（当前：LF）",
+            "转到行与列，当前第 1 行第 3 列",
+            "选择语言模式（当前：",
+        ];
+        if layout == "modern" {
+            labels.extend(["新建标签", "切换到书架布局"]);
+        } else {
+            labels.extend(["打开的文件", "浏览：covered-document.md"]);
+            if width > 500.0 {
+                labels.push("切换到现代布局");
+            }
+        }
+        let controls = |h: &Harness, exposed: bool| {
+            labels
+                .iter()
+                .map(|&label| {
+                    let ids: Vec<_> = h
+                        .control_labels
+                        .iter()
+                        .filter_map(|(&id, name)| {
+                            (name.starts_with(label) && h.parents.contains_key(&id)).then_some(id)
+                        })
+                        .collect();
+                    assert_eq!(ids.len(), 1, "{layout} {width} {label}: {ids:?}");
+                    assert_eq!(
+                        h.is_exposed_within(ids[0], ROOT_ID),
+                        exposed,
+                        "{layout} {width} {label}"
+                    );
+                    ids[0]
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = controls(&harness, true);
+        harness.reopen();
+        let input = harness.input.unwrap();
+        harness.focus_request = None;
+        harness.query(QUERY);
+        assert!(harness.press("tab").consumed());
+        assert_eq!(harness.state().scope, QuickScope::Files);
+        assert_eq!(harness.state().query, QUERY);
+        assert_eq!(harness.input, Some(input));
+        assert!(harness.focus_request.is_none_or(|id| id == input));
+        let trigger = harness.trigger.unwrap();
+        assert!(harness.is_exposed_within(input, ROOT_ID));
+        assert!(harness.is_exposed_within(trigger, ROOT_ID));
+        controls(&harness, false);
+        // Retained IDs must also be hidden or detached if the status fields remount.
+        for id in before {
+            assert!(!harness.is_exposed_within(id, ROOT_ID));
+        }
+        harness.focus_request = None;
+        assert!(
+            harness
+                .core
+                .component_event(trigger, EventKind::Press, &EventPayload::None)
+        );
+        harness.settle();
+        assert!(harness.state().panel.is_empty());
+        assert_eq!(harness.focus_request, Some(editor));
+        rich_origin::checked(&mut harness, |shell| {
+            let doc = shell.current().unwrap();
+            let caret = doc
+                .rich_reference
+                .api::<RichEditorApi>()
+                .unwrap()
+                .selection();
+            assert_eq!((caret.anchor, caret.head), (3, 3));
+        });
+        let ending = controls(&harness, true)[0];
+        assert!(
+            harness
+                .core
+                .component_event(ending, EventKind::Press, &EventPayload::None)
+        );
+        harness.settle();
+        assert_eq!(harness.state().panel, super::line_endings::PANEL);
+    }
+}
+
+#[test]
+fn spotlight_covers_the_zen_exit_pill_until_dismissal() {
+    let mut harness = Harness::new();
+    assert!(harness.press("escape").consumed());
+    harness.with_shell(|shell| shell.zen.set(true));
+    let exit = *harness
+        .control_labels
+        .iter()
+        .find(|(_, name)| name.as_str() == "退出禅模式")
+        .unwrap()
+        .0;
+    assert!(harness.is_exposed_within(exit, ROOT_ID));
+    harness.run("texzi.navigation.spotlight");
+    harness.focus_query();
+    assert!(harness.is_exposed_within(harness.input.unwrap(), ROOT_ID));
+    assert!(!harness.is_exposed_within(exit, ROOT_ID));
+    assert!(harness.press("escape").consumed());
+    assert!(harness.is_exposed_within(exit, ROOT_ID));
 }
 
 #[test]
