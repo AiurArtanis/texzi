@@ -346,7 +346,7 @@ def observe(root, rec):
     r20=rec["case"] in ("r20-untitled","r20-split")
     same_groups=rec["case"]=="same-groups"
     face_case=rec["case"] in ("shortcut-custom","shortcut-default")
-    panel_case=rec["case"]=="line-only"
+    panel_case=rec["case"]=="line-left"
     split_scan=rec["case"]=="scan-2000-split"
     scan_case=rec["case"].startswith("scan-")
     settings_case=rec["case"] in ("settings-empty","settings-split")
@@ -591,7 +591,7 @@ def observe(root, rec):
             if r and r.get("visible"):
                 actual=r.get("title","")
                 if panel_case:
-                    if actual==doc.name+" — "+project.name+" — texzi":break
+                    if actual==second_doc.name+" — "+project.name+" — texzi":break
                 elif split_scan:
                     if actual==doc.name+" — "+zone.name+" — texzi":break
                 elif rich_tabs:
@@ -1040,7 +1040,7 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","line-only"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","line-left"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
     rec={"case":mode,"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}

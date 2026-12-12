@@ -1,4 +1,4 @@
-"""A single status invocation, literal line number, and one submit in an owned split Source session."""
+"""Single command-panel invocation in the left editor. No status action."""
 import hashlib,json,time,re,ctypes as C
 from ctypes import wintypes as W
 L='Left anchor\n左侧哨兵\nTail\n'
@@ -7,8 +7,8 @@ BOM=b'\xef\xbb\xbf'
 caption='转到行与列'
 label='目标行号或行:列'
 accept='转到指定行列'
-start='转到行与列，当前第 2 行第 2 列，快捷键 Ctrl+G'
-goal='转到行与列，当前第 4 行第 1 列，快捷键 Ctrl+G'
+start='转到行与列，当前第 1 行第 2 列，快捷键 Ctrl+G'
+goal='转到行与列，当前第 2 行第 3 列，快捷键 Ctrl+G'
 def stage(doc,seed,rec,wide):
     left=doc.with_name('QA23-left.md')
     assert not left.exists() and doc.name=='QA23-right.md'
@@ -20,9 +20,10 @@ def stage(doc,seed,rec,wide):
     def record(n,p,b):
         return dict(seed['tabs'][0],id=n,path=wide(p),view=dict(rich=False,wrap=False,tabs=None,selection=[[[b,b]],0],scroll=[0.,0.]))
     a=record(21,left,1);b=record(22,doc,12)
-    seed.update(active=21,tabs=[a,b],sidebar=False,split={'id':22,'active':True,'down':False,'view':b['view']})
+    seed.update(active=21,tabs=[a,b],sidebar=False,split={'id':22,'active':False,'down':False,'view':b['view']})
     seed['placement']['bounds']['size']={'width':560,'height':640}
-    rec['seed']={'left':a['view'],'right':b['view'],'targetByte':28,'targetDiskByte':31}
+    rec['seed']={'left':a['view'],'right':b['view'],'targetByte':18,'targetDiskByte':18}
+    assert L.encode().index('哨'.encode())==18
     return left
 def files(paths):
     docs=[]
@@ -35,9 +36,13 @@ def files(paths):
 def only(ns,role,name):
     hits=[n for n in ns if n['role']==role and n.get('name')==name]
     if len(hits)==1:return hits[0]
-def pick(ns,sid,name,vis):
-    act='SetValue' if name==label else 'Click'
-    n=only(ns,'textfield' if name==label else 'button',name)
+spot='命令面板（Spotlight）'
+scope='搜索范围：命令'
+cmd='转到行/列'
+def pick(ns,sid,name,vis,role=None):
+    role=role or ('textfield' if name==label else 'button')
+    act='SetValue' if role=='textfield' else 'Click'
+    n=only(ns,role,name)
     if not n or not vis(n) or n.get('identity_unproven') or act not in n.get('available_actions',[]):return
     ref=n.get('ref_id','')
     if not re.fullmatch('@'+re.escape(sid)+r':e\d+',ref) or sum(i.get('ref_id')==ref for i in ns)!=1:return
@@ -54,16 +59,21 @@ def source(ns,sid,vis,pos):
     if any(n['role'] in ('dialog','alert') for n in ns) or not pick(ns,sid,pos,vis):return
     sep=only(ns,'slider','左右编辑组分隔线');a=only(ns,'textfield',L);b=only(ns,'textfield',R)
     if not all(n and vis(n) for n in (sep,a,b)):return
-    if [n for n in ns if n['role']!='window' and 'focused' in n.get('states',[])]!=[b]:return
+    if [n for n in ns if n['role']!='window' and 'focused' in n.get('states',[])]!=[a]:return
     if sum(n.get('name')=='纯文本模式' and vis(n) and 'selected' in n.get('states',[]) for n in ns)!=2:return
     l=a['bounds'];r=b['bounds'];s=sep['bounds']
     if not l['x']<s['x']<r['x']:return
     for name in ('QA23-left.md','QA23-right.md'):
         leaf=only(ns,'menubutton','浏览：'+name)
         if not leaf or not vis(leaf):return
-    saved=[n for n in ns if n['role']=='group' and (n.get('name') or '').startswith('组 2 · ') and (n.get('name') or '').endswith('QA23-right.md · 已保存') and vis(n)]
+    saved=[n for n in ns if n['role']=='group' and (n.get('name') or '').startswith('组 1 · ') and (n.get('name') or '').endswith('QA23-left.md · 已保存') and vis(n)]
     if len(saved)!=1:return
     return dict(left=l,right=r,divider=s,status=pos)
+def panel(ns,sid,vis,scoped=False):
+    q=only(ns,'textfield',spot)
+    if not q or not pick(ns,sid,spot,vis,'textfield') or [n for n in ns if n['role']!='window' and 'focused' in n.get('states',[])]!=[q]:return False
+    if any(n['role'] in ('dialog','alert') for n in ns) or not pick(ns,sid,scope,vis):return False
+    return not scoped or 'selected' in only(ns,'button',scope).get('states',[])
 def observe(rec,snap,ad,check,row,vis,need,root,private,app,hwnd,wid,paths,walk):
     u=C.WinDLL('user32');rc=W.RECT()
     fresh=set();events=rec['actions']=[]
@@ -86,13 +96,15 @@ def observe(rec,snap,ad,check,row,vis,need,root,private,app,hwnd,wid,paths,walk)
         (root/'evidence'/dest.name).write_bytes(dest.read_bytes())
         need(condition(ns,sid),'uncertain '+tag)
         return ns,sid
-    def send(ns,sid,name):
-        ref=pick(ns,sid,name,vis)
-        need(name==(start,label,accept)[len(events)] and ref and sid not in fresh,'no unique fresh action')
+    plan=[('button',spot),('button',scope),('option',cmd),('textfield',label),('button',accept)]
+    def send(ns,sid,name,role='button'):
+        ref=pick(ns,sid,name,vis,role)
+        need((role,name)==plan[len(events)] and ref and sid not in fresh,'no unique fresh action')
         guard();fresh.add(sid)
         e={'ref':ref,'snapshot':sid,'name':name,'attempts':1};events.append(e)
-        if name==label:e['literal']='4'
-        try:resp=ad('set-value',ref,'4') if name==label else ad('click',ref)
+        e['role']=role
+        if role=='textfield':e['literal']={spot:cmd,label:'2:3'}[name]
+        try:resp=ad('set-value',ref,e['literal']) if role=='textfield' else ad('click',ref)
         except Exception as exc:
             err=e['error']=getattr(exc,'report',{})
             if not isinstance(err,dict) or err.get('delivery')!='delivered_unverified':raise
@@ -100,16 +112,25 @@ def observe(rec,snap,ad,check,row,vis,need,root,private,app,hwnd,wid,paths,walk)
         guard();time.sleep(.27)
     ns,sid=read('initial',lambda ns,sid:source(ns,sid,vis,start))
     rec['initial']=source(ns,sid,vis,start)
-    send(ns,sid,start)
-    ns,sid=read('dialog',lambda ns,sid:dialog(ns,sid,vis,walk))
-    send(ns,sid,label)
+    send(ns,sid,spot)
+    ns,sid=read('opened',lambda ns,sid:panel(ns,sid,vis))
+    send(ns,sid,scope)
+    ns,sid=read('scope',lambda ns,sid:panel(ns,sid,vis,True))
+    need(sum(n['role']=='option' and n.get('name')==cmd for n in ns)<=1,'ambiguous command')
+    if not pick(ns,sid,cmd,vis,'option'):
+        plan.insert(2,('textfield',spot))
+        send(ns,sid,spot,'textfield')
+        ns,sid=read('choice',lambda ns,sid:panel(ns,sid,vis,True) and pick(ns,sid,cmd,vis,'option'))
+    send(ns,sid,cmd,'option')
+    ns,sid=read('dialog',lambda ns,sid:not only(ns,'textfield',spot) and dialog(ns,sid,vis,walk))
+    send(ns,sid,label,'textfield')
     def literal(ns,sid):
         q=dialog(ns,sid,vis,walk)
-        return q and q.get('value')=='4'
+        return q and q.get('value')=='2:3'
     ns,sid=read('literal',literal)
     rec['readback']=dialog(ns,sid,vis,walk)['value']
     send(ns,sid,accept)
     ns,sid=read('submitted',lambda ns,sid:source(ns,sid,vis,goal))
     rec['final']=source(ns,sid,vis,goal)
-    need(all(rec['initial'][k]==rec['final'][k] for k in ('left','divider')),'left changed')
-    rec['stage']='literal-four-right-focus'
+    need(all(rec['initial'][k]==rec['final'][k] for k in ('right','divider')),'right changed')
+    rec['stage']='left-via-command-panel'
