@@ -518,7 +518,7 @@ def observe(root, rec):
                 actual=r.get("title","")
                 if rich_tabs:
                     if actual==doc.name+" — texzi":break
-                elif spotlight:
+                elif spotlight or icons:
                     if actual==doc.name+" — "+project.name+" — texzi":break
                 elif layout:
                     if actual=="● 未命名-1 — "+project.name+" — texzi":break
@@ -819,10 +819,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","icons-light","rich-tabs","bookshelf-save","spotlight-dark","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"icons-light":"icons-light","rich-tabs":"rich-tabs","bookshelf-save":"bookshelf-save","spotlight-dark":"spotlight-dark","layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
