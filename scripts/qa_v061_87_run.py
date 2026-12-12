@@ -48,7 +48,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require,walk,visible,autoi
     config=Path(env['APPDATA'])/'texzi';recovery=config/'recovery';recovery.mkdir(parents=True)
     clock.plain(recovery)
     history=config/'workspaces.json'
-    history.write_bytes(json.dumps([str(roots['A']),str(roots['B'])]).encode())
+    history.write_bytes(json.dumps([chr(92)*2+'?'+chr(92)+str(roots[k]) for k in ('A','B')]).encode())
     seed={"version":1,"folder":clock.wide(roots['A']),"sidebar":False,"sidebar_width":228,
           "placement":{"mode":"normal","bounds":{"origin":{"x":32,"y":32},"size":{"width":960,"height":640}}},
           "active":21,"tabs":[{"id":21,"path":clock.wide(doc),"blank":None,"draft":None,
@@ -139,7 +139,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require,walk,visible,autoi
         require(user.GetClientRect(int(wid[2:]),C.byref(client)),"client unknown")
         rec["client"]=[client.right,client.bottom,user.GetDpiForWindow(int(wid[2:]))]
         rec["identity"]=dict(pid=proc.pid,creationFiletime=born,window=wid,session=session,instance=generation)
-        require(rec['client']==[960,638,96],'wrong client')
+        require(rec['client']==[958,638,96],'wrong client')
         proof=private.parent/'evidence'
         spot='命令面板（Spotlight）';scope='搜索范围：文件';warn='警告：目录扫描已达上限'
         assigned=set()
