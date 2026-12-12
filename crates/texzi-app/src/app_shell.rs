@@ -6570,6 +6570,11 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                 .relative()
                 .flex_row()
                 .flex_1()
+                // Include the compact drawer header, which is outside the tab list.
+                .accessibility_elements_hidden({
+                    let mode = s.panel;
+                    move || mode.with(|name| name == SPOTLIGHT_PANEL)
+                })
                 // The second header row keeps its own layout and reserves the
                 // left gutter. Only the activity rail occupies that gutter.
                 .mt(move || px(-rail_overlap.get()))
