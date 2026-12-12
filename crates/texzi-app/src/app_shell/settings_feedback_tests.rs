@@ -580,6 +580,104 @@ fn settings_and_ordinary_tab_actions_keep_the_folder_search_input_mounted() {
     assert_eq!(mounted.labeled("文件夹搜索文字"), search);
 }
 
+thread_local! {
+    static JOIN_SHELL: Cell<Option<Rc<Shell>>> = const { Cell::new(None) };
+}
+
+#[component]
+fn SettingsJoinFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    shell.add_with_mode(NativeView::fixture(PLAIN_BODY), None, Some(false));
+    JOIN_SHELL.set(Some(shell.clone()));
+    render_shell(shell)
+}
+
+#[test]
+fn joining_from_the_document_releases_the_settings_pane_and_keeps_its_tab() {
+    use super::reading_column_tests::inspect;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut ui = Mounted::with_root(1200.0, 1.0, Root::new::<SettingsJoinFixture>(|| ()));
+    let shell = JOIN_SHELL.take().unwrap();
+    let access = |ui: &mut Mounted, action: fn(&Rc<Shell>)| {
+        let shell = shell.clone();
+        inspect(&mut ui.core, move || shell.owner.run(|| action(&shell)));
+        ui.pump();
+    };
+    let (original, before) = inspect(&mut ui.core, {
+        let shell = shell.clone();
+        move || {
+            let doc = shell.primary().unwrap();
+            let before = doc.source.snapshot().unwrap();
+            (doc, before)
+        }
+    });
+    access(&mut ui, |s| {
+        let state = serde_json::from_value(serde_json::json!({
+            "folder_scope": false, "category": "常用", "query": "字体", "target": null,
+            "drafts": {(settings::FONT_SIZE): "23"}, "focus": null,
+            "selection": null, "scroll_y": 42.0
+        }))
+        .unwrap();
+        assert!(s.settings_view.receive_handoff(&state, None));
+        s.show_settings();
+    });
+    let scroll = ui.settings_scroll.unwrap();
+    access(&mut ui, |s| {
+        s.request_tab_split(tab_actions::Target::Settings, tab_drag::Edge::Right)
+    });
+    access(&mut ui, |s| {
+        assert!(s.settings_active());
+        assert!(s.settings_blocks_command("texzi.group.joinAll"));
+        s.run("texzi.group.joinAll");
+        assert_eq!(s.settings_pane.get(), Some(tab_drag::Edge::Right));
+        assert!(s.settings_active());
+        s.body_focused(&s.primary().unwrap(), false, false);
+    });
+    let width = |ui: &Mounted| {
+        ui.core
+            .measure(ui.tagged("texzi.editor.reading-column").unwrap())
+            .unwrap()
+            .frame
+            .size
+            .width
+    };
+    let split_width = width(&ui);
+    access(&mut ui, |s| {
+        assert_eq!(s.settings_tab.get(), SettingsTab::Inactive);
+        s.run("texzi.group.joinAll");
+        assert!(
+            s.settings_pane.get().is_none(),
+            "settings still owns the second column"
+        );
+        assert_eq!(s.settings_tab.get(), SettingsTab::Inactive);
+    });
+    assert!(width(&ui) > split_width);
+    ui.press("设置标签");
+    assert_eq!(ui.settings_scroll, Some(scroll));
+    inspect(&mut ui.core, move || {
+        assert!(shell.settings_active());
+        let state = serde_json::to_value(shell.settings_view.handoff(None).unwrap().0).unwrap();
+        assert_eq!(state["query"], "字体");
+        assert_eq!(state["drafts"][settings::FONT_SIZE], "23");
+        assert_eq!(state["scroll_y"], 42.0);
+        assert_eq!(
+            shell.settings.effective(settings::FONT_SIZE, None).0,
+            serde_json::json!(16)
+        );
+        let current = shell.primary().unwrap();
+        assert!(Rc::ptr_eq(&current, &original));
+        let after = current.source.snapshot().unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.rope.to_string(), before.rope.to_string());
+        shell.request_tab_split(tab_actions::Target::Settings, tab_drag::Edge::Right);
+        assert_eq!(shell.settings_pane.get(), Some(tab_drag::Edge::Right));
+    });
+}
+
 #[test]
 fn switching_out_keeps_the_settings_scroller_until_the_tab_is_closed() {
     let runtime = tokio::runtime::Builder::new_current_thread()

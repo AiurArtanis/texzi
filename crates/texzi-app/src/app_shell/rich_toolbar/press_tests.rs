@@ -18,10 +18,19 @@ const FOCUS: Color = Color(0x5b50_e6ff);
 #[derive(Clone, PartialEq, Props)]
 struct FixtureProps {
     selected: bool,
+    contrast: bool,
 }
 
 #[component]
 fn ToolbarActionFixture(props: FixtureProps) -> impl IntoElement {
+    if props.contrast {
+        crate::origami::VisualPreferences::install_spotlight_fixture()(
+            Some(false),
+            false,
+            Some([0x000000, 0xffffff, 0xffff00, 0x000000]),
+        );
+        crate::origami::install(Default::default);
+    }
     toolbar_icon_button(TOOLS[0], move || props.selected)
 }
 
@@ -34,6 +43,10 @@ struct Mounted {
 
 impl Mounted {
     fn new(dark: bool, reduce_motion: bool, selected: bool) -> Self {
+        Self::with_contrast(dark, reduce_motion, selected, false)
+    }
+
+    fn with_contrast(dark: bool, reduce_motion: bool, selected: bool, contrast: bool) -> Self {
         let size = Size::new(px(100.0), px(100.0));
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
@@ -59,6 +72,7 @@ impl Mounted {
         core.set_tokens(tokens);
         core.mount_root(&Root::new::<ToolbarActionFixture>(move || FixtureProps {
             selected,
+            contrast,
         }));
 
         let mut button = None;
@@ -162,4 +176,25 @@ fn rich_toolbar_pressed_face_keeps_selected_and_keyboard_focus_visually_distinct
     let focused = ui.set_states(FOCUSED);
     assert_eq!(focused.background_color, SELECTED);
     assert_inset_ring(focused, 2.0, FOCUS);
+}
+
+#[test]
+fn rich_toolbar_high_contrast_press_stays_visible_without_motion() {
+    for selected in [false, true] {
+        let mut ui = Mounted::with_contrast(false, true, selected, true);
+        let frame = ui.core.measure(ui.button).unwrap().frame;
+        let hover = ui.set_states(HOVERED).clone();
+        assert_eq!(hover.background_color, Color(0xffff00ff));
+        let pressed = ui.set_states(HOVERED | PRESSED);
+        assert_eq!(pressed.background_color, hover.background_color);
+        assert!(pressed.transform.ops().is_empty());
+        assert!(pressed.transition.is_none());
+        assert_ne!(
+            pressed.effects, hover.effects,
+            "press needs a visible edge on Highlight"
+        );
+        assert_inset_ring(pressed, 3.0, Color(0x000000ff));
+        assert_eq!(ui.set_states(HOVERED).effects, hover.effects);
+        assert_eq!(ui.core.measure(ui.button).unwrap().frame, frame);
+    }
 }
