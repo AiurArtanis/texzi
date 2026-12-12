@@ -338,6 +338,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 def observe(root, rec):
     rich_tabs=rec["case"]=="rich-tabs"
+    icons=rec["case"]=="icons-light"
     spotlight=rec["case"]=="spotlight-dark"
     savecase=rec["case"]=="bookshelf-save"
     layout=rec["case"]=="layout-draft" or savecase
@@ -371,7 +372,7 @@ def observe(root, rec):
         require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
                 "private child not bound")
         env[k] = str(target)
-    if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or spotlight or rich_tabs or rec["case"]=="settings-peer" or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
+    if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or icons or spotlight or rich_tabs or rec["case"]=="settings-peer" or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
         for key in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
             target=Path(env[key])/rec["case"]
             target.mkdir()
@@ -401,10 +402,10 @@ def observe(root, rec):
         peer["run"](rec,root,private,env,app,session,desk,ad,require,walk,visible,autoid)
         require(all(x["natural"] and x["empty"] and x["fileUnchanged"] for x in rec["cleanup"].values()),"peer cleanup")
         return
-    project = private / ("QA061-"+rec["case"] if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or spotlight or rich_tabs or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
+    project = private / ("QA061-"+rec["case"] if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or icons or spotlight or rich_tabs or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
-    doc = project / ("QA71.md" if layout else "QA118.md" if spotlight else "QA120-outline.md")
+    doc = project / ("QA71.md" if layout else "QA118.md" if spotlight or icons else "QA120-outline.md")
     # Target heading is visible near the top; footer has an independent source-coordinate label.
     lines = ["# QA120 Alpha","","## QA120 Beta","","### QA120 Gamma","","QA body.",""]
     doc.write_bytes(("\n".join(lines)+"\n"+"".join(f"# Chapter {i:02d}\n\nQA text.\n\n" for i in range(1,37))).encode())
@@ -607,6 +608,10 @@ def observe(root, rec):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
         if rich_tabs:
             suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,Refused)
+        elif icons:
+            import runpy
+            suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_icons_light.py")))
+            suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,autoid,doc,files,file_id,Refused)
         elif spotlight:
             import runpy
             suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_spotlight_dark.py")))
