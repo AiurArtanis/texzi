@@ -933,6 +933,20 @@ mod tests {
             Some("正文名称".into())
         );
         assert_eq!(first_draft_line(&Rope::from_str("###\n#  \n")), None);
+        for (source, title) in [
+            ("#C\n正文", "#C"),
+            (" \t###Title\r\n正文", "###Title"),
+            ("####### raw\n正文", "####### raw"),
+            ("#\u{a0}标题", "#\u{a0}标题"),
+            ("######\t标题\r\n正文", "标题"),
+            ("######", ""),
+        ] {
+            assert_eq!(
+                first_draft_line(&Rope::from_str(source)),
+                (!title.is_empty()).then(|| title.to_owned()),
+                "{source:?}"
+            );
+        }
         let grapheme = "a\u{0301}";
         for count in [28, 29] {
             let source = Rope::from_str(&grapheme.repeat(count));

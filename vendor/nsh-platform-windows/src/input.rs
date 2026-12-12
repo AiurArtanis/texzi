@@ -3543,6 +3543,73 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_overlay_scrollbar_forgets_hover_before_reinsertion() {
+        use nsh_core::MountItem;
+        let surface = Surface::new(Default::default());
+        surface.without_shader_renderer();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 640.0, 400.0);
+        let apply = |item: MountItem| surface.mounter.borrow_mut().apply(&surface, &item);
+        for (id, parent, kind) in [
+            (2, ROOT_ID, ViewKind::View),
+            (4, 2, ViewKind::Scroll),
+            (6, ROOT_ID, ViewKind::Scroll),
+        ] {
+            apply(MountItem::Create { id, kind });
+            apply(MountItem::Insert {
+                parent,
+                child: id,
+                before: None,
+            });
+        }
+        surface.view(2).unwrap().state_mut().frame = rect(0.0, 0.0, 300.0, 400.0);
+        let inner = surface.view(4).unwrap();
+        let sibling = surface.view(6).unwrap();
+        for (view, x) in [(&inner, 0.0), (&sibling, 320.0)] {
+            {
+                let mut state = view.state_mut();
+                state.frame = rect(x, 0.0, 300.0, 400.0);
+                let scroll = state.scroll.as_mut().unwrap();
+                scroll.content = nsh_core::geometry::size(Points(300.0), Points(800.0));
+                scroll.indicator = true;
+            }
+            crate::scroll::overlay::configure(
+                view,
+                &serde_json::json!([
+                    false,
+                    false,
+                    0x5b50e6ff_u32,
+                    0x9b92ffff_u32,
+                    0x181b25ff_u32,
+                    0xe9edf6ff_u32
+                ]),
+            );
+            assert!(crate::scroll::grabs_thumb(view, 288.0, 50.0));
+            assert!(crate::scroll::hovered(&surface, view, 288.0, 50.0));
+            assert!(crate::scroll::indicates(&view.state()));
+        }
+        update_overlay_hover(&surface, vec![inner.clone(), sibling.clone()]);
+
+        apply(MountItem::Remove { id: 2 });
+        apply(MountItem::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        });
+        assert!(inner.attached());
+        assert!(!crate::scroll::indicates(&inner.state()));
+        assert!(crate::scroll::indicates(&sibling.state()));
+        assert_eq!(&*surface.input.overlay_hovered.borrow(), &[sibling.clone()]);
+
+        let weak = inner.downgrade();
+        assert!(crate::scroll::hovered(&surface, &inner, 288.0, 50.0));
+        update_overlay_hover(&surface, vec![inner.clone(), sibling.clone()]);
+        apply(MountItem::Delete { id: 4 });
+        drop(inner);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(&*surface.input.overlay_hovered.borrow(), &[sibling]);
+    }
+
+    #[test]
     fn picks_the_innermost_topmost_view() {
         let root = root();
         let a = view(&root, 2, ViewKind::View, rect(10.0, 10.0, 100.0, 100.0));
