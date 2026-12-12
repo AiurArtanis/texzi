@@ -417,7 +417,9 @@ def observe(root, rec):
         first,=seed["tabs"]
         first["id"]=1
         first["view"]["rich"]=False
-        seed.update(active=2,sidebar=False,tabs=[first,dict(first,id=2,path=None,blank={"encoding":"utf-8","bom":False,"eol":"LF"})])
+        draft=dict(first,id=2,path=None,draft={"text":"QA71draft","encoding":"utf-8","bom":False,"eol":"LF","disk_sha256":None},
+                   view=dict(first["view"],selection=[[[9,9]],0]))
+        seed.update(active=2,sidebar=True,tabs=[first,draft])
     if r20:
         seed.update(sidebar=False)
         if rec["case"]=="r20-untitled":seed.update(tabs=[],active=0,split=None)
@@ -505,7 +507,7 @@ def observe(root, rec):
             if r and r.get("visible"):
                 actual=r.get("title","")
                 if layout:
-                    if actual=="未命名-1 — "+project.name+" — texzi":break
+                    if actual=="● 未命名-1 — "+project.name+" — texzi":break
                 elif rec["case"]=="r20-untitled":
                     if actual in ("未命名-1 — "+project.name+" — texzi","未命名-2 — "+project.name+" — texzi"):break
                 elif settings_case:
@@ -521,7 +523,7 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
-            if layout:return actual in (title,"● "+title)
+            if layout:return actual==title
             return actual==title or ((settings_case or face_case or same_groups or r20) and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
             r=row()

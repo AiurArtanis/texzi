@@ -46,35 +46,13 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,au
             status["focused"]="focused" in f.get("states",[])
             status["caretMatches"]=len(buttons_for(f"转到行与列，当前第 1 行第 {len(body)+1} 列，快捷键 Ctrl+G"))==1
             if body:require(status["nameMatches"] and status["inSource"],"draft content missing from Source")
-            ref=f.get("ref_id") or ""
-            if tag=="empty" and status["focused"] and status["nameMatches"] and status["inSource"] and status["caretMatches"] and not f.get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",ref):
-                check()
-                got=ad("get",ref,"--property","value")
-                check()
-                status["readEmpty"]=got.get("ref")==ref and got.get("property")=="value" and got.get("value")==""
-                if status["readEmpty"]:return nodes,ref
-        elif body:
+        else:
             require(False,"unique Source draft disappeared")
-        return nodes,None
+        return nodes
 
     book,modern="切换到书架布局","切换到现代布局"
-    nodes,ref=frame("empty",book,"")
-    rec["writeAttempted"]=bool(ref)
-    if ref:
-        check()
-        action={"ref":ref,"attempts":1,"action":"set-value","returned":False}
-        rec.setdefault("actions",[]).append(action)
-        try:
-            reply=ad("set-value",ref,TEXT)
-        except Refused as exc:
-            action["error"]=exc.report
-            raise
-        action.update(returned=True,disposition=reply.get("disposition"))
-        check()
-        nodes,_=frame("filled",book,TEXT)
-    invoke(nodes,book)
-    nodes,_=frame("bookshelf",modern,TEXT if ref else "")
-    invoke(nodes,modern)
-    frame("returned",book,TEXT if ref else "")
-    rec["stage"]="layout-draft-retained" if ref else "layout-tabs-only"
-
+    rec["writeAttempted"]=False
+    invoke(frame("initial",book,TEXT),book)
+    invoke(frame("bookshelf",modern,TEXT),modern)
+    frame("returned",book,TEXT)
+    rec["stage"]="layout-roundtrip-prefilled"
