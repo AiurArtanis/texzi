@@ -30,11 +30,11 @@ jobs:
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          QA_87_ORDER: public-first
+          QA_87_ORDER: r27-first
         run: |
-          python -I -B scripts/qa-v061-outline.py v060-rich
-          $first = $LASTEXITCODE
           python -I -B scripts/qa-v061-outline.py r027-rich
+          $first = $LASTEXITCODE
+          python -I -B scripts/qa-v061-outline.py v060-rich
           if ($first -ne 0) { exit $first }
           exit $LASTEXITCODE
       - name: Keep scoped receipts

@@ -97,7 +97,27 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         rec["clock"].append(clock.clock_sample())
         rec["process"]={"pid":proc.pid,"creationFiletime":born}
         generation=f"windows-proc-v1:{born//10000000}:{born%10000000}"
-        birth=clock.created_qpc(rec,hz)
+        rec["stage"]="clock-bridge"
+        rec["timeBase"]="creation"
+        try:
+            birth=clock.created_qpc(rec,hz)
+        except ValueError as exc:
+            # Time conversion is not a process identity. Never publish a failed
+            # calibration as a creation timestamp. Retain the launch call bounds.
+            if str(exc)!="FILETIME/QPC bridge discontinuity or process outside launch":raise
+            before,after=rec["clock"]
+            limits=[]
+            for sample in (before,after):
+                delta=(born-sample["filetime"])*hz
+                l,h=sample["qpc"]
+                limits.append([l+delta//10000000-1,h-(-delta//10000000)+1])
+            require(all(rec["launch"][0]<=l<=h<=rec["launch"][1] for l,h in limits) and
+                    max(l for l,h in limits)>min(h for l,h in limits) and
+                    hz==before["frequency"]==after["frequency"] and desk.generation(proc)==born and
+                    proc.poll() is None and desk.check()==desk.session_id(proc.pid)==session,"unqualified launch")
+            rec["timeBase"]="launch-call-only"
+            rec["failedBridges"]=limits
+            birth=rec["launch"]
         rec.update(birth=birth,windows=[],reads=[],actions=[])
         title=m.A+" — texzi"
         def bind(r):
