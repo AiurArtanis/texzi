@@ -313,6 +313,16 @@ fn toolbar_icon_button(
                     "motion-safe:duration-60",
                 ))
                 .group_active(|style| style.bg(toolbar_pressed_fill))
+                // System Highlight is shared by hover and press, even with motion disabled.
+                .style_when(
+                    || tokens().number("workbench-high-contrast") == Some(1.0),
+                    |style| {
+                        style.group_active(|s| {
+                            s.inset_ring(px(3.0))
+                                .inset_ring_color(|| color("selected-text"))
+                        })
+                    },
+                )
                 .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active)),
         )
 }

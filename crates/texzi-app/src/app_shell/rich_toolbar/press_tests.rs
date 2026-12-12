@@ -195,6 +195,11 @@ fn rich_toolbar_high_contrast_press_stays_visible_without_motion() {
         );
         assert_inset_ring(pressed, 3.0, Color(0x000000ff));
         assert_eq!(ui.set_states(HOVERED).effects, hover.effects);
+        ui.core.set_input_modality(InputModality::Keyboard);
+        let focused_press = ui.set_states(FOCUSED | PRESSED);
+        assert_inset_ring(focused_press, 2.0, Color(0xffff00ff));
+        assert_inset_ring(focused_press, 3.0, Color(0x000000ff));
+        assert_inset_ring(ui.set_states(FOCUSED), 2.0, Color(0xffff00ff));
         assert_eq!(ui.core.measure(ui.button).unwrap().frame, frame);
     }
 }

@@ -3536,7 +3536,11 @@ impl Shell {
             },
             "texzi.window.new"=>match session_recovery::spawn_blank_window(){Ok(())=>self.notifications.post("new-window", notifications::Severity::Success, "已启动新的 Texzi 窗口", "", None),Err(e)=>self.explain("新建窗口失败",&e.to_string())},
             "texzi.group.splitRight"|"texzi.group.splitDown"=>self.split_editor(id.ends_with("Down")),
-            "texzi.group.joinAll"=>{self.leave_second_group();self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());},
+            "texzi.group.joinAll"=>{
+                self.leave_second_group();
+                self.settings_pane.set(None);
+                self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());
+            },
             "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
             "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
             "texzi.sidebar.toggle"=> {
