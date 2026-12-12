@@ -9,6 +9,7 @@ import runpy
 import shutil
 import sys
 import subprocess
+import threading
 import time
 from uuid import uuid4
 
@@ -49,7 +50,7 @@ def prepare_mode(base, arm, shared_files, seed):
                   "settings":file_id(recovery.parent.parent/"settings.json")}
 
 
-def pair(root, report):
+def pair(root, report, scenario):
     desk = qa["Session"]()
     session = desk.check()
     prep = json.loads((root / "evidence/prepare.json").read_bytes())
@@ -60,6 +61,8 @@ def pair(root, report):
     tools = list((root / "agent").rglob("agent-desktop.exe"))
     require(len(tools) == 1 and file_id(tools[0])["sha256"] == qa["AGENT_EXE"]
             and file_id(app)["sha256"] == qa["TEXZI"], "app/tool mismatch")
+    root = root / scenario
+    root.mkdir()
     seed_file = here / "qa-v061-recovery-seed.py"
     require(file_id(seed_file)["sha256"] == SEED_SHA, "expert fixture differs")
     seed = runpy.run_path(str(seed_file))["seed"]
@@ -101,11 +104,18 @@ def pair(root, report):
         return rows, dict(begin=start,end=end)
 
     shared_files = root / "background-rich" / "fixtures"
-    for name in ("background-rich","background-source"):
+    arms = {"load":("single-small","single-rich"),"modes":("background-rich","background-source"),
+            "trace":("background-rich",)}[scenario]
+    for name in arms:
         arm = {"arm":name,"queries":[],"activeBody":None,"editable":None}
         report["arms"].append(arm)
         base = root / name
-        plan,arm["seedMode"] = prepare_mode(base,name,shared_files,seed)
+        if scenario == "load":
+            seed(base,name)
+            plan = json.loads((base/"seed.json").read_bytes())
+            shared_files = base/"fixtures"
+        else:
+            plan,arm["seedMode"] = prepare_mode(base,name,shared_files,seed)
         require(plan["activeSha256"].lower() == ACTIVE_SHA and plan["restoreAllArgs"] == [], "activity seed")
         arm["seed"] = file_id(base/"seed.json")
         fixtures = sorted(shared_files.glob("*.md"))
@@ -119,12 +129,20 @@ def pair(root, report):
         require(not rows and desk.check() == session, "app initially present or desktop changed")
         arm["emptyBeforeLaunch"] = before
         arm["clockBefore"] = anchor()
+        trace_type = None
+        if scenario == "trace":
+            trace_type = runpy.run_path(str(here/"qa-v061-projection-trace.py"))["ProjectionTrace"]
+            child["TEXZI_TRACE_IME"] = "1"
         arm["launchBegin"] = clock()
         proc = subprocess.Popen([str(app)],cwd=app.parent,env=child,stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                                stdout=subprocess.DEVNULL,stderr=subprocess.PIPE if trace_type else subprocess.DEVNULL)
         bound = None
         try:
             arm["launchEnd"] = clock()
+            if trace_type:
+                trace = trace_type(arm["launchBegin"])
+                reader = threading.Thread(target=trace.read,args=(proc.stderr,time.monotonic()+90),daemon=True)
+                reader.start()
             ft = desk.generation(proc)
             arm.update(pid=proc.pid,creationFiletime=ft,clockAfter=anchor())
             require(desk.session_id(proc.pid) == session, "process session changed")
@@ -167,6 +185,9 @@ def pair(root, report):
                 raise qa["Halt"]("active fixture title not observed")
             first = arm["firstPositive"]["begin"]
             arm["lastNegative"] = next((q for q in reversed(arm["queries"]) if q["end"] <= first and not q["positive"]),before)
+            if trace_type:
+                arm["traceObservedBeforeCloseRequest"] = trace.finished.wait(15) and trace.complete()
+                arm["closeRequestEarliest"] = clock()
         finally:
             try:
                 if bound and proc.poll() is None:
@@ -180,27 +201,37 @@ def pair(root, report):
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(8)
+            if trace_type:
+                reader.join(5)
+                require(not reader.is_alive(), "private stderr reader did not finish")
+                proc.stderr.close()
+                arm["trace"] = {"events":trace.events,"issues":sorted(trace.issues),"completeAtExit":trace.complete()}
             arm["finalFiles"] = {p.name:file_id(p) for p in fixtures}
             arm["emptyAfterExit"] = not inventory()[0]
         require(arm["naturalExit"] and arm["emptyAfterExit"] and arm["finalFiles"]==arm["sourceFiles"],
                 "clean exit / fixture verification")
+    if scenario == "trace":
+        return
     a,b = report["arms"]
     require(a["client"]==b["client"] and a["dpi"]==b["dpi"], "client or dpi differ")
-    require(a["sourceFiles"]==b["sourceFiles"] and
-            a["seedMode"]["allRichNormalizedSha"]==b["seedMode"]["allRichNormalizedSha"] and
-            a["seedMode"]["settings"]==b["seedMode"]["settings"], "extra differences in recovery inputs")
+    if scenario == "modes":
+        require(a["sourceFiles"]==b["sourceFiles"] and
+                a["seedMode"]["allRichNormalizedSha"]==b["seedMode"]["allRichNormalizedSha"] and
+                a["seedMode"]["settings"]==b["seedMode"]["settings"], "extra differences in recovery inputs")
 
 
 if __name__=="__main__":
     require(qa["origin_guard"](os.environ), "outside dedicated hosted ref")
     root = Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
-    record = {"case":"recovery87","run":os.environ["GITHUB_RUN_ID"],"workflowCommit":os.environ["GITHUB_SHA"],
+    scenario, = sys.argv[1:]
+    require(scenario in ("load","modes","trace"), "unknown recovery scenario")
+    record = {"case":"recovery87","scenario":scenario,"run":os.environ["GITHUB_RUN_ID"],"workflowCommit":os.environ["GITHUB_SHA"],
               "status":"blocked","arms":[]}
     try:
-        pair(root,record)
-        record["status"]="pair-observed"
+        pair(root,record,scenario)
+        record["status"]="observation-completed"
     except Exception as exc:
         record["stop"] = str(exc) if isinstance(exc,qa["Halt"]) else type(exc).__name__
     finally:
-        qa["evidence"](root,"recovery87.json",record)
-    sys.exit(0 if record["status"]=="pair-observed" else 2)
+        qa["evidence"](root,scenario+".json",record)
+    sys.exit(0 if record["status"]=="observation-completed" else 2)

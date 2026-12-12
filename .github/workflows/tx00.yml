@@ -23,7 +23,17 @@ jobs:
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-recovery.py
+        run: python -I -B scripts/qa-v061-recovery.py load
+      - name: Compare the three background editor modes on four common files
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa-v061-recovery.py modes
+      - name: Observe only the owned child's projection milestones in a separate process
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa-v061-recovery.py trace
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

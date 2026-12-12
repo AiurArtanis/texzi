@@ -17,14 +17,14 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "8b97faabab446bf764d296a3a866e038709a0f75"
-TREE = "37e2c2ea43596ae725405c0397cccd9c8559fcf9"
-COMMIT = "db99d1d5395e25bb2553667edf4d6df3a3283f09"
-RUN = 48911991851
-ARTIFACT = 16590462027
-OUTER = "16479d875e45c85467fb4e1114ca67b20952e58644438db122591f6a94e973ac"
-PORTABLE = "fac9643d908b493c94721b8a1c22beb3820d8f255cd7cde43cceb602e02dc8b5"
-TEXZI = "fd4f6ab2dc057546172e9234d81003455d04df94cc4498cfbf4b3b0937de9163"
+HEAD = "b33dd076f66f4b8a2b5035e3c9f7ff1fb12c0865"
+TREE = "6a489a0926019800d3d4a7212a1e3bdcda57d8ce"
+COMMIT = "b15f8b2dba862a2f047e576cf0707355d5c76b19"
+RUN = 48919551217
+ARTIFACT = 16592884632
+OUTER = "7c173fb69c7cbc9600fb346586b347f9b72bbca6083d5e7e1cc8f42fa0a63dc5"
+PORTABLE = "3b8d7a0727e3a633f5205af803832b1ff6df40af41df23708c88c144df13171c"
+TEXZI = "2a9efad4110fc1582af71f3dbb528ebec4a8583ceedd17cec517d082b5b5f1fb"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
@@ -99,7 +99,7 @@ def prepare_texzi(root, receipt, token):
             and meta.get("expired") is False, "fixed CI artifact unavailable or mismatched")
     archive = root / "texzi-portable.zip"
     wrapped = fetch(base + "/zip", token=token, expected=OUTER)
-    package_name = "texzi-db99d1d-win-x64.zip"
+    package_name = f"texzi-{COMMIT[:7]}-win-x64.zip"
     outer = root / "texzi-ci.zip"
     outer.write_bytes(wrapped)
     with zipfile.ZipFile(outer) as bundle:
@@ -258,8 +258,8 @@ def prepare(root, record):
     record["stage"] = "official-source"
     run = json.loads(fetch(f"{api}/actions/runs/{RUN}", token=token))
     merge = json.loads(fetch(f"{api}/git/commits/{COMMIT}", token=token))
-    require((run["head_sha"], run["run_attempt"], run["conclusion"]) == (HEAD, 1, "success"), "R15 run mismatch")
-    require(merge["tree"]["sha"] == TREE and merge["parents"][-1]["sha"] == HEAD, "R15 tree mismatch")
+    require((run["head_sha"], run["run_attempt"], run["conclusion"]) == (HEAD, 1, "success"), "candidate run mismatch")
+    require(merge["tree"]["sha"] == TREE and merge["parents"][-1]["sha"] == HEAD, "candidate tree mismatch")
     record["stage"] = "official-archive"
     prepare_texzi(root, record, token)
     record["stage"] = "tool-archive"
