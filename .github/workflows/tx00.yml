@@ -25,12 +25,18 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe two independently selected Source views of one synthetic file
+      - name: Observe native split menu Expand, Collapse, and direction choice
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py same-groups
+        run: python -I -B scripts/qa-v061-outline.py r20-split
+      - name: Read the first unsaved title in the tab and Omnibar
+        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
+        shell: pwsh
+        env:
+          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python -I -B scripts/qa-v061-outline.py r20-untitled
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
