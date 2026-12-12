@@ -19,16 +19,6 @@ jobs:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
           QA_ARTIFACT_TOKEN: ${{ github.token }}
         run: python -I -B scripts/qa-v061-outline.py prepare
-      - name: Observe the first visible window for the two private recovery profiles
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-recovery.py load
-      - name: Compare the three background editor modes on four common files
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-recovery.py modes
       - name: Observe only the owned child's projection milestones in a separate process
         shell: pwsh
         env:

@@ -133,6 +133,7 @@ def pair(root, report, scenario):
         if scenario == "trace":
             trace_type = runpy.run_path(str(here/"qa-v061-projection-trace.py"))["ProjectionTrace"]
             child["TEXZI_TRACE_IME"] = "1"
+            child["TEXZI_TRACE_PROJECTION"] = "1"
         arm["launchBegin"] = clock()
         proc = subprocess.Popen([str(app)],cwd=app.parent,env=child,stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.PIPE if trace_type else subprocess.DEVNULL)
