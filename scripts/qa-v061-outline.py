@@ -788,7 +788,7 @@ def observe(root, rec):
             rec["stage"]="nested-heading-position-confirmed"
             scroll_evidence(ad,check,snap,rec)
     finally:
-        if bound and proc.poll() is None:
+        if not savecase and bound and proc.poll() is None:
             try:
                 check()
                 ad("close-app",app.name)

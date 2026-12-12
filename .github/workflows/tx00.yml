@@ -25,7 +25,7 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Wait passively for the same owned Save As picker before resolving controls
+      - name: Classify an owned foreground prompt once without any modal action
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
@@ -38,6 +38,5 @@ jobs:
           name: outline-proof-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/qa061-outline/evidence/*.json
-            ${{ runner.temp }}/qa061-outline/evidence/*-owned-window.png
           if-no-files-found: error
           retention-days: 5
