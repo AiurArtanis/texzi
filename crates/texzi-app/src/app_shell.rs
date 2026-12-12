@@ -183,6 +183,7 @@ struct SearchStatus {
     counts: String,
     budget: String,
     detail: String,
+    limited: bool,
 }
 
 impl From<String> for SearchStatus {
@@ -238,6 +239,7 @@ impl SearchStatus {
             counts,
             budget,
             detail,
+            limited: report.limited && !report.cancelled,
         }
     }
 }

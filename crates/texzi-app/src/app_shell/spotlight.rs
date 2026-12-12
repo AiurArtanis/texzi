@@ -665,7 +665,15 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 .h(px(SPOTLIGHT_FOOTER_HEIGHT)).px(px(12.0))
                 .child(text(move || format!("{} 项结果", result_count.get().unwrap_or_default()))
                     .text_color(description).text_size(px(font_size("meta"))).tabular_nums())
-                .child(text(SCOPE_HELP).text_color(description).text_size(px(font_size("meta"))))
+                .child(text(move || {
+                    if matches!(scope.get(), QuickScope::All | QuickScope::Files)
+                        && notice.with(|status| status.limited)
+                    {
+                        "部分结果未列出"
+                    } else {
+                        SCOPE_HELP
+                    }
+                }).text_color(description).text_size(px(font_size("meta"))))
         }))
         .child((!spotlight).then(|| {
             view()

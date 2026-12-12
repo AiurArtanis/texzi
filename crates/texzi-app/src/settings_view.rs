@@ -851,6 +851,16 @@ fn control(
             .on_composition_change(move |event: &Composition| {
                 update_composition(composing, id, event.composing)
             })
+            .on_key_press(move |key: &str| {
+                if key == "Escape"
+                    && !transfer_pending.get_untracked()
+                    && composing.get_untracked() != Some(id)
+                    && draft.get_untracked().is_some()
+                {
+                    // Windows sends Escape before the Blur that would commit this draft.
+                    draft.set(None);
+                }
+            })
             .on_submit(move |_: &str| commit())
             .on_blur(move |_: &()| {
                 update_composition(composing, id, false);
