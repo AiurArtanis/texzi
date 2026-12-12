@@ -160,15 +160,26 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         require(rec["client"]==[960,640,96],"different geometry")
         def frame(phase):
             rec["stage"]="read-"+phase
-            for i in range(5):
+            end=time.monotonic()+8
+            for i in range(32 if phase=="edited" else 5):
+                if phase=="edited" and time.monotonic()>=end:break
                 check()
                 lo=point()
                 data=ad("snapshot","--window-id",wid,"--include-bounds","--max-depth","48")
                 hi=point()
                 row=check()
                 tree=data["tree"]
-                require(data["complete"] and data["window"]["id"]==wid and data["app"].casefold()==app.name.casefold()
-                        and tree["name"]==row["title"],"snapshot scope")
+                binding=dict(phase=phase,qpc=[lo,hi],complete=data["complete"] is True,
+                             sameWindow=data["window"]["id"]==wid,sameApp=data["app"].casefold()==app.name.casefold(),
+                             sameTitle=tree["name"]==row["title"],treeClean=tree["name"]==title,inventoryDirty=row["title"]=="● "+title)
+                rec.setdefault("scopeReads",[]).append(binding)
+                require(binding["complete"] and binding["sameWindow"] and binding["sameApp"],"snapshot scope")
+                if phase=="edited" and binding["treeClean"] and binding["inventoryDirty"]:
+                    # Discard the old clean tree, never use its refs. Read the same exact window anew.
+                    binding["discarded"]=True
+                    time.sleep(.15)
+                    continue
+                require(binding["sameTitle"],"snapshot title")
                 ns=[n for n in m.walk(tree) if m.visible(n)]
                 require(not any(n["role"] in ("dialog","alert") for n in ns),"modal present")
                 info={"phase":phase,"qpc":[lo,hi],"snapshot":data["snapshot_id"],"dirty":row["title"]!=title,
@@ -178,6 +189,13 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
                       "boldStates":[n.get('states',[]) for n in ns if n.get("name")=="粗体"],
                       "mode":[n.get('states',[]) for n in ns if n.get("name")=="富文本模式"],
                       "menu":[[n.get("name"),n.get("role"),n.get("states",[])] for n in ns if n.get("name") in ("文件","菜单","保存")]}
+                info["feedback"]=[]
+                for n in ns:
+                    text=n.get("name") or ""
+                    notify=(n.get("native_id") or {}).get("value")=="texzi.notifications.card"
+                    if notify or ("focused" in n.get("states",[]) and n.get("role")!="window") or (n.get("role") in ("group","button","statictext","alert","statusbar") and re.search("保存|更改|只读|拒绝|保真|切换到纯文本|格式|错误|失败|不可|无法|未变|未完成|警告|不能|选区|请先|超出|限制|过大|处理中|等待",text)):
+                        safe=text if re.fullmatch(r"[\u3400-\u9fff0-9\s：，。！？、；（）《》·…—–【】‘’“”+-]{1,180}",text) or text in ("active-87.md（已保存）","active-87.md（未保存）") else None
+                        info["feedback"].append(dict(role=n["role"],focused="focused" in n.get("states",[]),card=notify,label=safe,sha=sha(text.encode())))
                 info["document"]={}
                 try:
                     m.document87(m.surface(tree,'rich-editor-document-scroll'),info['document'])

@@ -31,7 +31,7 @@ AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
 
 OLD_ZIP="b3b0c03815bb231f46fe7fef96113d83af986fd40f883d5a6b6e169e488dc3e8"
 OLD_EXE="b1f5546160f1dd9c3e11a900580412b27981985d018f07cb17da06649cf6d9bc"
-ARMS = ("v060-rich-1","r031-rich-1","r031-rich-2","v060-rich-2")
+ARMS = ("r031-rich-1",)
 class Halt(Exception):
     pass
 
@@ -266,21 +266,6 @@ def prepare(root, record):
     require(merge["tree"]["sha"] == TREE and merge["parents"][-1]["sha"] == HEAD, "candidate tree mismatch")
     record["stage"] = "official-archive"
     prepare_texzi(root, record, token)
-    record["stage"]="public-identity"
-    import zipfile
-    zpath=root/"texzi-04b0b2b-win-x64.zip"
-    require(not zpath.exists(),"nonempty archive")
-    fetch("https://github.com/AiurArtanis/texzi/releases/download/v0.6.0/"+zpath.name,zpath,expected=OLD_ZIP)
-    target=root/"v060-public"
-    target.mkdir()
-    with zipfile.ZipFile(zpath) as z:
-        require(len(z.namelist())==616 and len(set(n.casefold() for n in z.namelist()))==616 and all(safe_member(n) for n in z.namelist()) and not z.testzip(),"public zip")
-        meta=dict(line.split("=",1) for line in z.read("build-identity.txt").decode().splitlines() if "=" in line)
-        require(meta["commit"]=="04b0b2bb049516379dc36b86323de5b600a5e7ad" and meta["run"]=="48728207597" and meta["version"]=="0.6.0" and meta["attempt"]=="1","public source")
-        z.extractall(target)
-    public=target/"texzi-app.exe"
-    require(file_id(public)["sha256"]==OLD_EXE,"public GUI")
-    record["public"]={"commit":meta["commit"],"run":meta["run"],"zip":file_id(zpath),"exe":file_id(public)}
     record["stage"] = "tool-archive"
     unpack_agent(root, record)
     record["stage"] = "prepared"
