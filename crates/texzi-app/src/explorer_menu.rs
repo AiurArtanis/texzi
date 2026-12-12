@@ -20,6 +20,7 @@ const GUI_EXE: &str = "texzi-app.exe";
 const LABEL: &str = "在 Texzi 中打开";
 const ICON: &str = "Icon";
 const ICON_INDEX: &str = ",0";
+const VISIBILITY_FLAGS: [&str; 2] = ["ProgrammaticAccessOnly", "Extended"];
 // Appending the dot keeps the closing quote separate from the root's backslash.
 const WORKSPACE_ARGUMENTS: &str = r#" "--workspace" "%V\.""#;
 
@@ -361,6 +362,16 @@ impl Registry<'_> {
         {
             entry.invalid_values.push(icon_value);
         }
+        // Explorer uses these verb flags by presence, including empty values.
+        for name in VISIBILITY_FLAGS {
+            let value = MenuValue::new(&key, Some(name));
+            if verb_key
+                .has_value(name)
+                .map_err(|error| value.error("无法读取右键入口", error))?
+            {
+                entry.invalid_values.push(value);
+            }
+        }
         if entry.invalid_values.is_empty() {
             entry.state = MenuEntryState::Healthy;
         }
@@ -380,13 +391,30 @@ impl Registry<'_> {
         let command = quoted_exe(&shell_path, WORKSPACE_ARGUMENTS);
         for verb in VERBS {
             let key = self.key(verb);
+            let command_key = format!(r"{key}\command");
             let write = |key: &str, name, value: &OsStr| {
                 set_string(key, name, value)
                     .map_err(|error| MenuValue::new(key, name).error("无法写入右键入口", error))
             };
             write(&key, None, OsStr::new(LABEL))?;
             write(&key, Some(ICON), &icon)?;
-            write(&format!(r"{key}\command"), None, &command)?;
+            // Only remove visibility flags if the existing, ordinary command
+            // already points to this package before updating the command.
+            let previous = read_string(&command_key, None).map_err(|error| {
+                MenuValue::new(&command_key, None).error("无法读取右键入口", error)
+            })?;
+            if previous
+                .as_deref()
+                .and_then(|value| registered_exe(value, WORKSPACE_ARGUMENTS))
+                .is_some_and(|path| is_ordinary_shell_exe(&path) && expected.matches(&path))
+            {
+                for name in VISIBILITY_FLAGS {
+                    delete_value(&key, name).map_err(|error| {
+                        MenuValue::new(&key, Some(name)).error("无法修复右键入口", error)
+                    })?;
+                }
+            }
+            write(&command_key, None, &command)?;
         }
         self.status(expected)
     }
@@ -438,6 +466,7 @@ unsafe extern "system" {
         size: u32,
     ) -> i32;
     fn RegDeleteTreeW(root: Hkey, subkey: *const u16) -> i32;
+    fn RegDeleteKeyValueW(root: Hkey, subkey: *const u16, name: *const u16) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -464,6 +493,26 @@ impl Key {
         match code {
             0 => Ok(Some(Self(key))),
             code if missing(code) => Ok(None),
+            code => Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+
+    fn has_value(&self, name: &str) -> io::Result<bool> {
+        let name = wide_z(name);
+        // SAFETY: the key and terminated name are live; no output is requested.
+        let code = unsafe {
+            RegQueryValueExW(
+                self.0,
+                name.as_ptr(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        match code {
+            0 => Ok(true),
+            code if missing(code) => Ok(false),
             code => Err(io::Error::from_raw_os_error(code)),
         }
     }
@@ -573,6 +622,18 @@ fn delete_tree(path: &str) -> io::Result<()> {
     }
 }
 
+fn delete_value(path: &str, name: &str) -> io::Result<()> {
+    let path = wide_z(path);
+    let name = wide_z(name);
+    // SAFETY: path is a terminated subkey below HKCU and name is a terminated value name.
+    let code = unsafe { RegDeleteKeyValueW(HKCU, path.as_ptr(), name.as_ptr()) };
+    if code == 0 || missing(code) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
 fn notify_explorer() {
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
     const SHCNF_IDLIST: u32 = 0;
@@ -622,10 +683,6 @@ mod tests {
     }
 
     fn remove_value(key: &str, name: Option<&str>) {
-        #[link(name = "advapi32")]
-        unsafe extern "system" {
-            fn RegDeleteKeyValueW(root: Hkey, key: *const u16, name: *const u16) -> i32;
-        }
         let key = wide_z(key);
         let name = wide_z(name.unwrap_or(""));
         // SAFETY: the scratch key and value name are NUL-terminated.
@@ -811,6 +868,76 @@ mod tests {
         drop(scratch);
         assert!(Key::open(&key).unwrap().is_none());
         assert!(!directory.exists());
+    }
+
+    #[test]
+    fn detects_hidden_explorer_verbs_and_repairs_only_the_current_package() {
+        let scratch = Scratch::new();
+        let classes = format!(r"{}\Classes", scratch.key);
+        let registry = Registry { classes: &classes };
+        let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
+        let [folder, background] = VERBS.map(|verb| registry.key(verb));
+        let [hidden, extended] = VISIBILITY_FLAGS;
+        let sibling = format!(r"{classes}\Directory\shell\Other");
+        let empty = OsStr::new("");
+        assert!(registry.install(&expected).unwrap().healthy);
+        set_string(&folder, Some(hidden), empty).unwrap();
+        set_string(&background, Some(extended), empty).unwrap();
+        set_string(&folder, Some("OtherMetadata"), OsStr::new("owned neighbor")).unwrap();
+        set_string(&sibling, Some(hidden), empty).unwrap();
+
+        let status = registry.status(&expected).unwrap();
+        assert_eq!(status.state, MenuState::Partial);
+        assert!(!status.healthy);
+        for (key, name, entry) in [
+            (&folder, hidden, status.folder),
+            (&background, extended, status.background),
+        ] {
+            assert_eq!(entry.state, MenuEntryState::Invalid);
+            assert_eq!(entry.invalid_values, vec![MenuValue::new(key, Some(name))]);
+            assert_eq!(
+                read_string(key, Some(name)).unwrap().as_deref(),
+                Some(empty)
+            );
+        }
+
+        let other_package = scratch.directory.join("另一 安装位置").join(GUI_EXE);
+        set_string(
+            &format!(r"{background}\command"),
+            None,
+            &quoted_exe(&other_package, WORKSPACE_ARGUMENTS),
+        )
+        .unwrap();
+        assert_eq!(
+            registry.status(&expected).unwrap().state,
+            MenuState::PathMismatch
+        );
+
+        let repaired = registry.install(&expected).unwrap();
+        assert_eq!(repaired.state, MenuState::Partial);
+        assert_eq!(repaired.folder.state, MenuEntryState::Healthy);
+        assert_eq!(
+            repaired.background.invalid_values,
+            vec![MenuValue::new(&background, Some(extended))]
+        );
+        assert_eq!(read_string(&folder, Some(hidden)).unwrap(), None);
+        assert_eq!(
+            read_string(&background, Some(extended)).unwrap().as_deref(),
+            Some(empty)
+        );
+
+        assert!(registry.install(&expected).unwrap().healthy);
+        assert_eq!(read_string(&background, Some(extended)).unwrap(), None);
+        assert_eq!(
+            read_string(&sibling, Some(hidden)).unwrap().as_deref(),
+            Some(empty)
+        );
+        assert_eq!(
+            read_string(&folder, Some("OtherMetadata"))
+                .unwrap()
+                .as_deref(),
+            Some(OsStr::new("owned neighbor"))
+        );
     }
 
     #[test]
