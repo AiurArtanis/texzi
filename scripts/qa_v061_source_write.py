@@ -171,6 +171,18 @@ def collect(root,rec,mode):
                 n=textfields[0];ref=n.get("ref_id") or ""
                 if re.fullmatch("@"+re.escape(data["snapshot_id"])+r":e[0-9]+",ref) and not n.get("identity_unproven"):
                     e.update(sink=ref,sinkBounds=n.get("bounds"),sinkStates=n.get("states"))
+                    original=f["TEXT"].decode("ascii")
+                    def full_document(text):
+                        holders=[h for h in candidates if h["role"]=="button" and h["name"]==" ".join(text.splitlines()) and h["bounds"]]
+                        if len(holders)!=1 or n.get("name")!=text or "focused" not in (n.get("states") or []):
+                            return False
+                        if len([x for x in candidates if x["role"]=="textfield" and x["name"]==text])!=1:return False
+                        outer=holders[0]["bounds"];inner=n["bounds"]
+                        return all(outer[k]<=inner[k] and inner[k]+inner[m]<=outer[k]+outer[m] for k,m in (("x","width"),("y","height")))
+                    e["fullNamePairBefore"]=full_document(original)
+                    e["fullNamePairAfter"]=full_document("~"+original)
+                    e["beforeBody"] |= e["fullNamePairBefore"]
+                    e["afterBody"] |= e["fullNamePairAfter"]
                     if "value" in n:
                         e["sinkEmpty"]=n["value"]==""
                         e["valueSource"]="tree"
