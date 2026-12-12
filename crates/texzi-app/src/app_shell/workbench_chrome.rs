@@ -1,5 +1,5 @@
 use super::*;
-use nsh_core::{AccessibilityState, ContextMenuEvent, overlay::Align};
+use nsh_core::{AccessibilityActionDef, AccessibilityState, ContextMenuEvent, overlay::Align};
 
 const SPLIT_DOWN_ICON: &str = "split-vertical";
 const SPLIT_RIGHT: &str = "texzi.group.splitRight";
@@ -121,6 +121,7 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
         }))
     });
     if compact {
+        let choose_accessible_direction = choose_direction.clone();
         let menu = nsh_base::context_menu()
             .open(move || Some(open.get()))
             .disabled(move || !can_choose_direction())
@@ -136,6 +137,19 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
                         expanded: Some(open.get()),
                         has_popup: true,
                         ..Default::default()
+                    })
+                    .accessibility_actions(
+                        ["expand", "collapse"]
+                            .map(|name| AccessibilityActionDef {
+                                name: name.into(),
+                                label: None,
+                            })
+                            .to_vec(),
+                    )
+                    .on_accessibility_action(move |name: &str| match name {
+                        "expand" => choose_accessible_direction(),
+                        "collapse" => open.set(false),
+                        _ => {}
                     })
                     .tooltip(nsh_base::tooltip().child(text(move || {
                         format!("{} · Shift+F10 选择拆分方向", direction(preferred.get()).2)
@@ -244,6 +258,7 @@ mod tests {
         label: Option<Arc<str>>,
         role: AccessibilityRole,
         state: AccessibilityState,
+        actions: Vec<AccessibilityActionDef>,
         events: EventMask,
     }
 
@@ -265,6 +280,7 @@ mod tests {
                                 control.label = props.accessibility.label;
                                 control.role = props.accessibility.role;
                                 control.state = props.accessibility.state;
+                                control.actions = props.accessibility.actions;
                             }
                             MountItem::AccessibilityLabel { id, label } => {
                                 self.nodes.entry(id).or_default().label = label;
@@ -425,6 +441,75 @@ mod tests {
         for compact in [false, true] {
             check_split_controls(compact);
         }
+    }
+
+    #[test]
+    fn compact_split_accessibility_expands_and_collapses_without_splitting() {
+        COMPACT_SPLIT.set(true);
+        let size = Size::new(px(700.0), px(520.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        let bounds = Bounds::new(Point::default(), size);
+        let mut window = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+        window.focused = true;
+        core.set_environment(nsh_core::element::Environment {
+            os: nsh_core::platform::Os::Windows,
+            window: size,
+            window_state: Some(window),
+            ..Default::default()
+        });
+        core.mount_root(&nsh_core::element::Root::new::<SplitControls>(|| ()));
+        let mut mounted = Controls::default();
+        mounted.settle(&mut core);
+        let trigger = mounted.named(AccessibilityRole::Button, direction(false).2);
+        let trigger_props = &mounted.nodes[&trigger];
+        assert!(
+            trigger_props
+                .events
+                .contains(EventKind::AccessibilityAction)
+        );
+        for name in ["expand", "collapse"] {
+            assert!(
+                trigger_props
+                    .actions
+                    .iter()
+                    .any(|action| action.name.as_ref() == name)
+            );
+        }
+        assert!(!mounted.expanded());
+        assert_eq!(AXIS.get(), (None, false));
+
+        for (name, expanded) in [("expand", true), ("collapse", false), ("expand", true)] {
+            assert!(core.component_event(
+                trigger,
+                EventKind::AccessibilityAction,
+                &EventPayload::Map(vec![(
+                    "actionName",
+                    nsh_core::PayloadValue::Str(name.into()),
+                )]),
+            ));
+            mounted.settle(&mut core);
+            assert_eq!(mounted.expanded(), expanded);
+            assert_eq!(AXIS.get(), (None, false));
+            if expanded {
+                mounted.assert_preferred_direction(&core, false);
+            }
+        }
+
+        mounted.click(&mut core, mounted.radio(true));
+        mounted.settle(&mut core);
+        assert!(!mounted.expanded());
+        assert_eq!(AXIS.get(), (Some(true), true));
+
+        mounted.click(
+            &mut core,
+            mounted.named(AccessibilityRole::Button, "结束测试分屏"),
+        );
+        mounted.settle(&mut core);
+        assert_eq!(AXIS.get(), (None, true));
+        mounted.click(&mut core, trigger);
+        mounted.settle(&mut core);
+        assert!(!mounted.expanded());
+        assert_eq!(AXIS.get(), (Some(true), true));
     }
 
     fn check_split_controls(compact: bool) {
