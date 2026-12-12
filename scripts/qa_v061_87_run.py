@@ -18,7 +18,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         return sha((HERE/name).read_bytes().replace(b"\r\n",b"\n"))
     require(code("qa-v061-recovery-seed.py")=="bc4f35a56bc66fd4b2b8f010f9c0a700045ad3fab1bda4a07924504ed5bcc653" and
             code("qa_v061_source_fixture.py")=="31e6d2d5237b0fab783ae3425cd1ca4ede195b9eeed7d069f3818c532e83cc51","fixture changed")
-    require(code("qa_v061_87_model.py")=="d222f16f2ba8245fa29e94e0ef12acfda7a153c077254126a4b735de18ce41cf","changed model")
+    require(code("qa_v061_87_model.py")=="1d7c0895d135010fd6bd8e6c424fe46c5c16f461d2e3c08702df6e180c51a0c1","changed model")
     rec["stage"]="seed"
     arm="single-rich"
     base=private/("edit-"+rec["case"])
@@ -69,17 +69,19 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
         require({p.name for p in fixtures.iterdir()}==set(names),"file set changed")
         samples={};keys={}
         for name in names:
-            raw,key,_=sample(name)
+            raw,key,window=sample(name)
+            if name==m.A:qpc_active=window
             require(raw is not None,"file not readable")
             samples[name]=raw;keys[name]=key
             old=ident.setdefault(name,key)
             require(old==key or (name==m.A and saved and old[0]==key[0]),"identity changed")
         require(len(set(tuple(k) for k in keys.values()))==len(keys),"aliased file")
         rec.setdefault("disk",{})[tag]={"ids":keys,"digests":m.files(arm,samples,saved)}
+        rec.setdefault("diskQpc",{})[tag]=qpc_active
         return keys[m.A]
     disk("original")
-    if rec["case"]=={"public-first":"r027-rich","r27-first":"v060-rich"}[rec["order"]]:
-        other=json.loads((private.parent/"evidence"/(("v060-rich" if rec["case"]=="r027-rich" else "r027-rich")+".json")).read_bytes())
+    if rec["ordinal"]>1:
+        other=json.loads((private.parent/"evidence"/(rec["order"][0]+".json")).read_bytes())
         require(all(rec[k]==other[k] for k in ("settingsSHA","normalizedSeedSHA","files","selection")) and {n:list(v) for n,v in rec['disk']['original']['digests'].items()}==other['disk']['original']['digests'],"mismatched datasets")
     require(not inventory() and desk.check()==session,"unexpected initial app")
     rec["stage"]="launch"

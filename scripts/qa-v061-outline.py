@@ -1,4 +1,4 @@
-"""R27 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
+"""R31 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
@@ -17,18 +17,21 @@ import zipfile
 
 REF = "refs/heads/codex/v061-native-qualification"
 REPO = "AiurArtanis/texzi"
-HEAD = "2e1e2d2cd8da01421b70390642c38f1b305431b2"
-TREE = "100a9bff45808664549808f1d261e623c7d7064f"
-COMMIT = "1cd3bf1ca60bc3baa2d52ac0c0cec4a6d38ab3c5"
-RUN = 48975984158
-ARTIFACT = 16617494528
-OUTER = "cf585e4089cb163abfbfbd706c320a35caa2192b242cff7c9fabd2e971051a42"
-PORTABLE = "d1d60233752690aef10d383a32fc1190f2797d603e75f9d4d3c901b5d6080380"
-TEXZI = "250e60d646199cfa799b0ecf42134d9da411c7b34815d13315de306541fa3183"
+HEAD = "ef569e4038e7065ebb17e16a6788865b7df1918f"
+TREE = "f7a10645083501233141102e15e100f7838fadbd"
+COMMIT = "ba7e11384cce02568dee98896095bbb54d2c8f50"
+RUN = 48985783779
+ARTIFACT = 16622721529
+OUTER = "c888abe1178a31f3fc59cd9e07b3dfdecceee382ba4129249a5687e985ceac4f"
+PORTABLE = "bf06eb45fca5503008befe1fdf9923dd12bd0c1ea75e628b9050e2acdd4b2f52"
+TEXZI = "98c853142f4cd2c406b6d28b0c7c4b6d46c0a94e94a94b1a2cdc134b9d332969"
 AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
 
+OLD_ZIP="b3b0c03815bb231f46fe7fef96113d83af986fd40f883d5a6b6e169e488dc3e8"
+OLD_EXE="b1f5546160f1dd9c3e11a900580412b27981985d018f07cb17da06649cf6d9bc"
+ARMS = tuple(f"{v}-rich-{i}" for i in range(1,4) for v in ("v060","r031"))
 class Halt(Exception):
     pass
 
@@ -204,7 +207,7 @@ class Refused(Halt):
 
 
 def guide_cli(exe, env, *args):
-    permitted = {"status", "skills", "list-windows", "list-displays", "resize-window", "snapshot", "get", "click", "expand", "collapse", "scroll", "set-value", "screenshot", "close-app"}
+    permitted = {"status", "skills", "list-windows", "snapshot", "click", "expand", "close-app"}
     require(args[0] in permitted and "--headed" not in args, "command outside semantic scope")
     p = subprocess.run([str(exe), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=22)
     try:
@@ -263,6 +266,21 @@ def prepare(root, record):
     require(merge["tree"]["sha"] == TREE and merge["parents"][-1]["sha"] == HEAD, "candidate tree mismatch")
     record["stage"] = "official-archive"
     prepare_texzi(root, record, token)
+    record["stage"]="public-identity"
+    import zipfile
+    zpath=root/"texzi-04b0b2b-win-x64.zip"
+    require(not zpath.exists(),"nonempty archive")
+    fetch("https://github.com/AiurArtanis/texzi/releases/download/v0.6.0/"+zpath.name,zpath,expected=OLD_ZIP)
+    target=root/"v060-public"
+    target.mkdir()
+    with zipfile.ZipFile(zpath) as z:
+        require(len(z.namelist())==616 and len(set(n.casefold() for n in z.namelist()))==616 and all(safe_member(n) for n in z.namelist()) and not z.testzip(),"public zip")
+        meta=dict(line.split("=",1) for line in z.read("build-identity.txt").decode().splitlines() if "=" in line)
+        require(meta["commit"]=="04b0b2bb049516379dc36b86323de5b600a5e7ad" and meta["run"]=="48728207597" and meta["version"]=="0.6.0" and meta["attempt"]=="1","public source")
+        z.extractall(target)
+    public=target/"texzi-app.exe"
+    require(file_id(public)["sha256"]==OLD_EXE,"public GUI")
+    record["public"]={"commit":meta["commit"],"run":meta["run"],"zip":file_id(zpath),"exe":file_id(public)}
     record["stage"] = "tool-archive"
     unpack_agent(root, record)
     record["stage"] = "prepared"
@@ -337,7 +355,11 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
-    rich87=rec["case"] in ("single-small","single-rich")
+    rich87=rec["case"] in ARMS
+    require(rich87,"wrong recovery case")
+    index=ARMS.index(rec["case"])
+    old=index%2==0
+    rec.update(order=list(ARMS),ordinal=index+1,version="v0.6.0" if old else "R31")
     rich_tabs=rec["case"] in ("rich-modern","rich-shelf","rich-drawer")
     icons=rec["case"]=="icons-light"
     spotlight=rec["case"]=="spotlight-dark"
@@ -363,10 +385,21 @@ def observe(root, rec):
     private = (root/"private-observer").resolve(strict=True)
     require(private.parent == root.resolve(strict=True) and not (private.stat().st_file_attributes & 0x400),
             "private scratch changed")
-    app = root / "texzi" / ("texzi-qa-" + uuid4().hex + ".exe")
-    shutil.copyfile(root / "texzi/texzi-app.exe", app)
+    for i in range(index):
+        other=json.loads((root/"evidence"/(ARMS[i]+".json")).read_bytes())
+        require(other["case"]==ARMS[i] and other["ordinal"]==i+1 and other["order"]==rec["order"]
+                and all(other[k]==rec[k] for k in ("workflowCommit","run","attempt","scope"))
+                and other["identity"]["session"]==session and other["status"]=="passed"
+                and other["stage"] in ("saved-confirmed","saved-no-editor-focus")
+                and other["returnCode"]==0 and other["naturalExit"] and other["processExited"] and other["emptyAfterExit"]
+                and other["disk"]["exit"]==other["disk"]["stable"]==other["disk"]["afterSave"],"unclean prior arm")
+    binroot=root/("v060-public" if old else "texzi")
+    app=binroot/("texzi-qa-"+uuid4().hex+".exe")
+    shutil.copyfile(binroot/"texzi-app.exe",app)
+    rec["executable"]=file_id(app)
+    expected=OLD_EXE if old else TEXZI
     candidates = list((root / "agent").rglob("agent-desktop.exe"))
-    require(len(candidates) == 1 and file_id(candidates[0])["sha256"] == AGENT_EXE and file_id(app)["sha256"] == TEXZI, "executable identity")
+    require(len(candidates) == 1 and file_id(candidates[0])["sha256"] == AGENT_EXE and file_id(app)["sha256"] == expected, "executable identity")
     # No workflow tokens or runtime service credentials are passed to either child.
     keep = {"SYSTEMROOT","WINDIR","PATH","PATHEXT","COMSPEC","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROGRAMDATA","SYSTEMDRIVE","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","USERNAME","USERDOMAIN"}
     env = {k:v for k,v in os.environ.items() if k.upper() in keep}
@@ -1040,9 +1073,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","line-left"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare",*ARMS) and os.environ["GITHUB_RUN_ATTEMPT"]=="1","unexpected arm or attempt")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
+    require(not (root/"evidence"/(mode+".json")).exists(),"arm already observed")
     rec={"case":mode,"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",

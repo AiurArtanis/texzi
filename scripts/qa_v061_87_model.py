@@ -137,7 +137,7 @@ def reading(data, app, wid, phase, version):
     need(one(selected_tabs, 'active tab count') is named(tree, 'button', tab), 'inactive tab')
     if phase in ('file', 'save'):
         return {'phase': phase, 'ref': menu_item(tree, sid, phase)}
-    need(version in ('v0.6.0','R27'),'product version')
+    need(version in ('v0.6.0','R31'),'product version')
     old = version=='v0.6.0'
     named(tree, 'button', '搜索文件、命令或设置' if old else '命令面板（Spotlight）')
     ref, selected = toolbar(tree, sid)
