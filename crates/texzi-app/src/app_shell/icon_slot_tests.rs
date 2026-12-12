@@ -577,7 +577,7 @@ fn mounted_frame_menu_small_text_uses_the_effective_material_ink() {
                 );
             });
             app.open_frame_menu();
-            let commands = app.named(AccessibilityRole::Menuitem, "统一命令");
+            let commands = app.named(AccessibilityRole::Menuitem, SPOTLIGHT_LABEL);
             let close = app.named(AccessibilityRole::Menuitem, "关闭工作区 · 没有打开的工作区");
             assert!(!app.props[&commands].accessibility.state.disabled);
             assert!(app.props[&close].accessibility.state.disabled);

@@ -85,7 +85,7 @@ const SECTIONS: &[&[Entry]] = &[
     &[
         entry("闪写", "", "blitz-bolt", Blitz),
         entry(
-            "统一命令",
+            SPOTLIGHT_LABEL,
             "Ctrl+K",
             "command",
             Command("texzi.navigation.spotlight"),
