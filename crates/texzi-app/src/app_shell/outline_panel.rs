@@ -816,13 +816,18 @@ fn outline_card(
 }
 
 fn outline_resize_handle(pane: PaneState, side: Memo<Option<Side>>) -> impl IntoElement {
+    // Match the Windows RangeValue provider's SmallChange in logical pixels.
+    const STEP: f32 = (OUTLINE_MAX_WIDTH - OUTLINE_MIN_WIDTH) / 20.0;
+    let set_width = move |width: f32| {
+        pane.outline_width
+            .set(width.clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH));
+    };
     let start = stored(None::<(f32, Side)>);
     let resize = move |event: &ResponderEvent| {
         if let Some((width, side)) = start.get() {
             let delta = event.gesture.delta.x.0;
             let delta = if side == Side::Left { delta } else { -delta };
-            pane.outline_width
-                .set((width + delta).clamp(OUTLINE_MIN_WIDTH, OUTLINE_MAX_WIDTH));
+            set_width(width + delta);
         }
     };
     view()
@@ -835,6 +840,30 @@ fn outline_resize_handle(pane: PaneState, side: Memo<Option<Side>>) -> impl Into
         .cursor(Cursor::ColResize)
         .role(AccessibilityRole::Adjustable)
         .label("调整大纲宽度")
+        .accessibility_value(move || {
+            Some(nsh_core::AccessibilityValue {
+                min: Some(OUTLINE_MIN_WIDTH),
+                max: Some(OUTLINE_MAX_WIDTH),
+                now: Some(pane.outline_width.get()),
+                ..Default::default()
+            })
+        })
+        .accessibility_actions(
+            ["increment", "decrement"]
+                .map(|name| nsh_core::AccessibilityActionDef {
+                    name: name.into(),
+                    label: None,
+                })
+                .to_vec(),
+        )
+        .on_accessibility_action(move |name: &str| {
+            let delta = match name {
+                "increment" => STEP,
+                "decrement" => -STEP,
+                _ => return,
+            };
+            set_width(pane.outline_width.get_untracked() + delta);
+        })
         .style_when(move || side.get() == Some(Side::Left), |v| v.right_0())
         .style_when(move || side.get() == Some(Side::Right), |v| v.left_0())
         .group()
