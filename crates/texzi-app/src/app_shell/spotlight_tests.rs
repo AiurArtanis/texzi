@@ -111,6 +111,7 @@ struct Harness {
     keys: Option<Arc<Keymap>>,
     focus_request: Option<NodeId>,
     first_tab: Option<NodeId>,
+    second_tab: Option<NodeId>,
     trigger: Option<NodeId>,
     input: Option<NodeId>,
     find_input: Option<NodeId>,
@@ -160,6 +161,7 @@ impl Harness {
             keys: None,
             focus_request: None,
             first_tab: None,
+            second_tab: None,
             trigger: None,
             input: None,
             find_input: None,
@@ -223,12 +225,16 @@ impl Harness {
                     if let MountItem::ViewProps { id, props } = &item {
                         let a11y = &props.accessibility;
                         if a11y.role == AccessibilityRole::Button
-                            && a11y.label.as_deref().is_some_and(|name| {
-                                name.strip_prefix(FIRST)
-                                    .is_some_and(|rest| rest.starts_with('（'))
-                            })
+                            && let Some((name, _)) = a11y
+                                .label
+                                .as_deref()
+                                .and_then(|label| label.split_once('（'))
                         {
-                            self.first_tab = Some(*id);
+                            match name {
+                                FIRST => self.first_tab = Some(*id),
+                                SECOND => self.second_tab = Some(*id),
+                                _ => {}
+                            }
                         }
                         if let Some(area) = props.test_id.as_deref().filter(|id| {
                             id.starts_with("texzi.frame.") || id.starts_with("texzi.spotlight.")
@@ -614,6 +620,71 @@ impl Harness {
         ));
         self.settle();
         self.focus_query();
+    }
+}
+
+#[test]
+fn spotlight_hides_only_the_tab_strip_and_restores_both_tabs_on_close() {
+    for layout in ["modern", "bookshelf"] {
+        let mut harness = Harness::new_at(Size::new(px(960.0), px(640.0)));
+        assert!(harness.press("escape").consumed());
+        harness.with_shell(move |shell| {
+            assert!(shell.settings.apply(
+                crate::settings::WORKBENCH_LAYOUT,
+                None,
+                Some(layout.into())
+            ));
+            shell.sidebar.set(true);
+        });
+        let first = harness.first_tab.unwrap();
+        let second = harness.second_tab.unwrap();
+        for tab in [first, second] {
+            assert!(
+                harness.is_exposed_within(tab, ROOT_ID),
+                "{layout} before open"
+            );
+        }
+
+        harness.reopen();
+        harness.query(QUERY);
+        assert!(harness.press("tab").consumed());
+        assert_eq!(harness.state().scope, QuickScope::Files);
+        let trigger = harness.trigger.unwrap();
+        assert!(harness.is_exposed_within(trigger, ROOT_ID));
+        assert!(harness.is_exposed_within(harness.input.unwrap(), ROOT_ID));
+        for tab in [first, second] {
+            assert!(harness.parents.contains_key(&tab), "keep the mounted tab");
+            assert!(
+                !harness.is_exposed_within(tab, ROOT_ID),
+                "{layout} under scrim"
+            );
+        }
+
+        harness.focus_request = None;
+        assert!(
+            harness
+                .core
+                .component_event(trigger, EventKind::Press, &EventPayload::None)
+        );
+        harness.settle();
+        assert!(harness.state().panel.is_empty());
+        assert!(
+            harness.focus_request.is_some(),
+            "restore the origin on close"
+        );
+        for tab in [first, second] {
+            assert!(
+                harness.is_exposed_within(tab, ROOT_ID),
+                "{layout} after close"
+            );
+        }
+        assert!(
+            harness
+                .core
+                .component_event(second, EventKind::Press, &EventPayload::None)
+        );
+        harness.settle();
+        assert_eq!(harness.state().current.as_deref(), Some(SECOND));
     }
 }
 
