@@ -608,4 +608,144 @@ mod tests {
                 .is_err()
         );
     }
+
+    // R40 baseline adapter only. The two operations below match restore_owned:200-201.
+    // For the fix, remove this shim and import the actual pure production transition
+    // under this name. Do not implement a second restore algorithm in the tests.
+    fn restore_with_io(
+        own: &Ownership,
+        current: Option<&Value>,
+        expected: Status,
+        _persist: impl FnOnce(&Ownership) -> io::Result<()>,
+        apply: impl FnOnce(Option<&Value>, Option<&Value>) -> io::Result<()>,
+        clear: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        own.restore(current, expected, apply)?;
+        clear()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Cut {
+        Persist,
+        Clear,
+        None,
+    }
+
+    fn exercise_cleanup(already_restored: bool, cut: Cut) {
+        use std::cell::RefCell;
+
+        for before in [Some(value(REG_SZ, "CV")), None] {
+            let applied = Value::append_b(before.as_ref()).unwrap();
+            let own = Ownership {
+                before: before.clone(),
+                applied: applied.clone(),
+                confirmed: true,
+            };
+            let initial = serde_json::to_string(&own).unwrap();
+            let journal = RefCell::new(Some(initial.clone()));
+            let snapshot = if already_restored {
+                before.clone()
+            } else {
+                Some(applied.clone())
+            };
+            let mut current = snapshot.clone();
+            let writes = Cell::new(0);
+            let clears = Cell::new(0);
+            let pending_at_cut = Cell::new(false);
+            let reload = || {
+                let bytes = journal.borrow();
+                serde_json::from_str::<Ownership>(bytes.as_deref().expect("missing journal"))
+                    .unwrap()
+            };
+            let result = restore_with_io(
+                &own,
+                snapshot.as_ref(),
+                Status::Managed,
+                |next| {
+                    if cut == Cut::Persist {
+                        return Err(io::Error::other("persist failed"));
+                    }
+                    *journal.borrow_mut() = Some(serde_json::to_string(next).unwrap());
+                    Ok(())
+                },
+                |expected, desired| {
+                    writes.set(writes.get() + 1);
+                    assert!(!already_restored, "Explorer already had its original value");
+                    assert_eq!(current.as_ref(), expected);
+                    assert_eq!(expected, Some(&applied));
+                    assert_eq!(desired, before.as_ref());
+                    pending_at_cut.set(!reload().confirmed);
+                    current = desired.cloned();
+                    Ok(())
+                },
+                || {
+                    clears.set(clears.get() + 1);
+                    if already_restored {
+                        pending_at_cut.set(!reload().confirmed);
+                    }
+                    if cut == Cut::Clear {
+                        return Err(io::Error::other("clear failed"));
+                    }
+                    *journal.borrow_mut() = None;
+                    Ok(())
+                },
+            );
+
+            if cut == Cut::Persist {
+                assert_eq!(writes.get(), 0, "failed journal write must block Explorer");
+                assert_eq!(clears.get(), 0);
+                assert_eq!(current, snapshot);
+                assert_eq!(journal.borrow().as_deref(), Some(initial.as_str()));
+                assert_eq!(result.unwrap_err().to_string(), "persist failed");
+                continue;
+            }
+            assert_eq!(writes.get(), if already_restored { 0 } else { 1 });
+            assert_eq!(current, before);
+            assert_eq!(clears.get(), 1);
+            if cut == Cut::None {
+                result.unwrap();
+                assert!(journal.borrow().is_none());
+                continue;
+            }
+            assert_eq!(result.unwrap_err().to_string(), "clear failed");
+            let reopened = reload();
+            assert_eq!(reopened.status(current.as_ref()).unwrap(), None);
+            current = Some(applied.clone()); // Recreated by a different writer after recovery.
+            let status = reopened.status(current.as_ref()).unwrap();
+            assert_eq!(
+                status,
+                Some(Status::Interrupted),
+                "stale ownership for {before:?}"
+            );
+            assert!(
+                reopened
+                    .restore(current.as_ref(), Status::Managed, refuse_write)
+                    .is_err()
+            );
+            assert_eq!(current, Some(applied));
+            assert!(pending_at_cut.get(), "intent must precede the first effect");
+        }
+    }
+
+    #[test]
+    fn restored_then_clear_failed_does_not_reclaim_external_b() {
+        exercise_cleanup(false, Cut::Clear);
+    }
+
+    #[test]
+    fn already_restored_then_clear_failed_does_not_reclaim_external_b() {
+        exercise_cleanup(true, Cut::Clear);
+    }
+
+    #[test]
+    fn failed_restore_intent_does_not_write_explorer_or_clear_backup() {
+        exercise_cleanup(false, Cut::Persist);
+        exercise_cleanup(true, Cut::Persist);
+    }
+
+    #[test]
+    fn successful_restore_reinstates_the_original_and_clears_backup() {
+        exercise_cleanup(false, Cut::None);
+        exercise_cleanup(true, Cut::None);
+    }
 }
