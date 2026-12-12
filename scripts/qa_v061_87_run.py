@@ -107,9 +107,9 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
             if str(exc)!="FILETIME/QPC bridge discontinuity or process outside launch":raise
             before,after=rec["clock"]
             limits=[]
-            for sample in (before,after):
-                delta=(born-sample["filetime"])*hz
-                l,h=sample["qpc"]
+            for anchor in (before,after):
+                delta=(born-anchor["filetime"])*hz
+                l,h=anchor["qpc"]
                 limits.append([l+delta//10000000-1,h-(-delta//10000000)+1])
             require(all(rec["launch"][0]<=l<=h<=rec["launch"][1] for l,h in limits) and
                     max(l for l,h in limits)>min(h for l,h in limits) and
