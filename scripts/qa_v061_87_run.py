@@ -80,7 +80,7 @@ def run(rec,private,app,env,desk,session,ad,inventory,require):
     disk("original")
     if rec["case"]=={"public-first":"r027-rich","r27-first":"v060-rich"}[rec["order"]]:
         other=json.loads((private.parent/"evidence"/(("v060-rich" if rec["case"]=="r027-rich" else "r027-rich")+".json")).read_bytes())
-        require(all(rec[k]==other[k] for k in ("settingsSHA","normalizedSeedSHA","files","selection")) and rec['disk']['original']['digests']==other['disk']['original']['digests'],"mismatched datasets")
+        require(all(rec[k]==other[k] for k in ("settingsSHA","normalizedSeedSHA","files","selection")) and {n:list(v) for n,v in rec['disk']['original']['digests'].items()}==other['disk']['original']['digests'],"mismatched datasets")
     require(not inventory() and desk.check()==session,"unexpected initial app")
     rec["stage"]="launch"
     rec["clock"]=[clock.clock_sample()]
