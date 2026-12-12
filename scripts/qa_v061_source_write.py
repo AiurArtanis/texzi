@@ -151,8 +151,21 @@ def collect(root,rec,mode):
                 return [n for n in vis if n.get("role")=="button" and n.get("name")==name]
             textfields=[n for n in ns if n.get("role")=="textfield" and "SetValue" in (n.get("available_actions") or []) and not {"disabled","readonly","read_only","protected"}.intersection(n.get("states") or [])]
             ink=[n.get("name") for n in vis if (c["autoid"](n) or "").startswith(f["ROW"])]
+            lines=("QA87ACTIVE ABCD","QA87TAIL 314159")
+            corpus=" ".join(lines)
+            target_names={*lines,"~"+lines[0],corpus,"~"+corpus}
+            candidates=[]
+            for n in vis:
+                name=n.get("name") or ""
+                if n.get("role") in ("statictext","text","group","button","textfield") and (name in target_names or name.splitlines()[:2] in (list(lines),["~"+lines[0],lines[1]])):
+                    candidates.append({k:n.get(k) for k in ("role","name","bounds","states","ref_id")}|{"id":c["autoid"](n)})
+            def independent_line(needle):
+                match=[n for n in candidates if n["name"]==needle and n["role"] in ("statictext","text") and n["bounds"] and len(textfields)==1 and textfields[0].get("bounds")]
+                if len(match)!=1:return False
+                line=match[0]["bounds"];sink=textfields[0]["bounds"]
+                return line["x"]<sink["x"]+sink["width"] and sink["x"]<line["x"]+line["width"] and abs(line["y"]-sink["y"])<=sink["height"]
             a_selected=[n for n in vis if n.get("role")=="button" and "selected" in (n.get("states") or []) and re.fullmatch(r"QA87-A\.md(?:（[^）]+）)?",n.get("name") or "")]
-            e={"label":label,"qpc":[lo,hi],"snapshotId":data["snapshot_id"],"workbench":len(buttons("命令面板（Spotlight）")+buttons("搜索文件、命令或设置"))==1,"source":len(buttons("切换到富文本"))==1,"activeA":len(a_selected)==1,"modal":any(n.get("role") in ("dialog","alert") for n in vis),"caretAtStart":len(buttons("转到行与列，当前第 1 行第 1 列，快捷键 Ctrl+G")+buttons("转到行/列（当前：行 1，列 1）"))==1,"beforeBody":"QA87ACTIVE ABCD" in ink,"afterBody":"~QA87ACTIVE ABCD" in ink,"inkRowCount":len(ink),"editableCount":len(textfields),"sinkEmpty":False}
+            e={"label":label,"qpc":[lo,hi],"snapshotId":data["snapshot_id"],"workbench":len(buttons("命令面板（Spotlight）")+buttons("搜索文件、命令或设置"))==1,"source":len(buttons("切换到富文本"))==1,"activeA":len(a_selected)==1,"modal":any(n.get("role") in ("dialog","alert") for n in vis),"caretAtStart":len(buttons("转到行与列，当前第 1 行第 1 列，快捷键 Ctrl+G")+buttons("转到行/列（当前：行 1，列 1）"))==1,"beforeBody":independent_line(lines[0]),"afterBody":independent_line("~"+lines[0]),"bodyCandidates":candidates,"inkRowCount":len(ink),"editableCount":len(textfields),"sinkEmpty":False}
             rec["reads"].append(e)
             if not blank and len(textfields)==1 and e["workbench"] and e["source"] and e["activeA"] and not e["modal"]:
                 n=textfields[0];ref=n.get("ref_id") or ""
@@ -161,19 +174,30 @@ def collect(root,rec,mode):
                     if "value" in n:
                         e["sinkEmpty"]=n["value"]==""
                         e["valueSource"]="tree"
-                    elif label=="pre" and e["beforeBody"] and e["caretAtStart"]:
+                    elif label=="pre" and e["caretAtStart"]:
                         check()
                         got=ad("get",ref,"--property","value")
                         check()
                         require(got.get("ref")==ref and got.get("property")=="value","readback scope")
                         e.update(sinkEmpty=got.get("value")=="",valueSource="get",valueType=type(got.get("value")).__name__,getCompleted=point())
+            if not blank:
+                check()
+                name=mode+"-"+label+"-"+str(len(rec["reads"]))+"-owned-window.png"
+                dst=private/("write-"+mode)/name
+                require(not dst.exists(),"capture collision")
+                info=ad("screenshot","--app",app.name,"--window-id",wid,str(dst))
+                check()
+                raw=dst.read_bytes()
+                require(raw[:8]==bytes.fromhex("89504e470d0a1a0a"),"invalid owned PNG")
+                (root/"evidence"/name).write_bytes(raw)
+                e["ownedPNG"]={"file":name,"sha256":c["digest"](raw),"size":[info["width"],info["height"]],"windowBounds":binding["bounds"]}
             return e
         e=frame("blank" if blank else "pre")
         if blank:
             require(e["workbench"],"blank workbench unresolved")
             rec["outcome"]="visible-untitled-observation"
             return
-        if not e["activeA"] or not e["workbench"] or not e["beforeBody"]:
+        if not e["activeA"] or not e["workbench"] or not e["bodyCandidates"]:
             time.sleep(.3)
             e=frame("pre")
         before=disk()
