@@ -564,6 +564,16 @@ impl Offer {
         Ok(())
     }
 
+    // The origin has already verified COMPLETED and tried Commit. If the
+    // result is unclear, only cancel or read back a bound winner from now on.
+    pub(crate) fn cancel_or_read_final(&self) -> io::Result<Decision> {
+        let decision = self
+            .0
+            .publish_final(Decision::Abort, ORIGIN_ABORT_STAGING.into())?;
+        self.1.store(true, Ordering::Release);
+        Ok(decision)
+    }
+
     /// The process owner may call this after its exact launched child exits.
     pub(crate) fn reclaim_after_receiver_exit(&self) -> io::Result<()> {
         match self.0.reclaim() {
@@ -788,6 +798,32 @@ mod tests {
         origin.acknowledge_completion().unwrap();
         assert!(origin.abort().is_err());
         receiver.finish().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_abort_staging_then_late_commit_can_be_rechecked() {
+        let root = directory();
+        let (origin, receiver) = completed_pair(&root);
+        let receiver = std::rc::Rc::new(receiver);
+        let waiting = receiver.clone();
+        drop(new_file(&origin.0.directory, ABORT_STAGING).unwrap());
+        COMMIT_STAGED.set(Some(Box::new(move || {
+            assert!(
+                waiting
+                    .exchange
+                    .directory
+                    .join(staged_marker(FINAL))
+                    .is_file()
+            );
+            assert!(waiting.poll_final(true).is_err());
+            assert_eq!(waiting.exchange.read_marker(FINAL).unwrap(), None);
+        })));
+        origin.acknowledge_completion().unwrap();
+        assert!(COMMIT_STAGED.take().is_none());
+        assert_eq!(receiver.poll_final(true).unwrap(), Decision::Commit);
+        assert_eq!(origin.cancel_or_read_final().unwrap(), Decision::Commit);
+        std::rc::Rc::into_inner(receiver).unwrap().finish().unwrap();
         fs::remove_dir(root).unwrap();
     }
 

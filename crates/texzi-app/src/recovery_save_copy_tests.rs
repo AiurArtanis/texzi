@@ -415,3 +415,84 @@ fn encode_draft() -> Vec<u8> {
         .chain(MIXED_DRAFT.encode_utf16().flat_map(u16::to_le_bytes))
         .collect()
 }
+
+// Exercise the actual bounded polling, in-window recovery choices and create-only
+// export without a native picker or a child process.
+#[test]
+fn uncertain_transfer_rechecks_after_export_without_rebinding_the_draft() {
+    use crate::tab_transfer::Decision;
+    let mut test = DraftCloseHarness::new(true);
+    let calls = Rc::new(Cell::new(0usize));
+    let polls = calls.clone();
+    test.in_shell(move |shell| {
+        shell.handoff_pending.set(true);
+        shell.owner.run(|| {
+            let shell = shell.clone();
+            spawn(async move {
+                let draft = shell.docs.with(|docs| docs[0].clone());
+                let terminal =
+                    super::super::tab_handoff::resolve_final(&shell, Some(&draft), || {
+                        polls.set(polls.get() + 1);
+                        if polls.get() <= 4 {
+                            Err(io::Error::other("FINAL unavailable"))
+                        } else {
+                            Ok(Decision::Commit)
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(terminal, Decision::Commit);
+                use super::super::tab_handoff::{Received, receiver_confirmed};
+                assert!(receiver_confirmed(&shell, Ok(Received::Confirmed)));
+                shell.notice.set("receipt read back".into());
+            });
+        });
+    });
+    let title = "标签交接尚未确认";
+    for _ in 0..8 {
+        test.core.run_component_tasks();
+        test.core.run_frame(Instant::now());
+    }
+    let ask = test.dialog(title);
+    assert_eq!(calls.get(), 4);
+    let occupied = test.directory.join("occupied.txt");
+    fs::write(&occupied, b"outside").unwrap();
+    test.choose(ask, "另存独立副本…");
+    test.pick(Some(occupied.clone()));
+    let ask = test.dialog(title);
+    assert_eq!(fs::read(occupied).unwrap(), b"outside");
+    test.choose(ask, "另存独立副本…");
+    let saved = test.directory.join("independent.txt");
+    test.pick(Some(saved.clone()));
+    let ask = test.dialog(title);
+    assert_eq!(fs::read(saved).unwrap(), encode_draft());
+    test.choose(ask, "稍后再试");
+    test.wait_for_notice("交接未确认");
+    assert_eq!(calls.get(), 4);
+    test.in_shell(|shell| {
+        assert!(shell.handoff_pending.get());
+        let draft = shell.docs.with(|docs| docs[0].clone());
+        assert!(draft.source.is_dirty().unwrap());
+        assert_eq!(
+            draft.source.current_body().unwrap().to_utf8(),
+            MIXED_DRAFT.as_bytes()
+        );
+        assert!(shell.handoff_resume.borrow().is_some());
+        shell.close_window();
+    });
+    test.wait_for_notice("receipt read back");
+    assert_eq!(calls.get(), 5);
+    test.in_shell(|shell| {
+        assert!(!shell.handoff_pending.get());
+        assert!(shell.handoff_resume.borrow().is_none());
+        shell.close_tab(4);
+    });
+    let confirm = test.dialog("关闭未保存标签");
+    test.choose(confirm, "继续编辑");
+    assert_eq!(test.disk.read().unwrap().tabs.len(), 2);
+    assert_eq!(
+        fs::read(test.directory.join("source.txt")).unwrap(),
+        b"original"
+    );
+    test.finish();
+}

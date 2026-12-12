@@ -490,7 +490,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                 Ok((offer, mut child)) => {
                     let deadline = Instant::now() + HANDOFF_DEADLINE;
                     let mut publishing_final = false;
-                    let sent = async {
+                    let mut sent = async {
                         wait_for(deadline, &mut child, is_unchanged, || offer.acknowledged())
                             .await?;
                         offer.commit()?;
@@ -504,12 +504,21 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                         offer.acknowledge_completion()
                     }
                     .await;
-                    if sent.is_err() {
-                        if let Err(error) = offer.abort()
-                            && publishing_final
+                    if sent.is_err() && publishing_final {
+                        // Never send a new Commit after waiting for user intervention.
+                        match resolve_final(&shell, document.as_ref(), || {
+                            offer.cancel_or_read_final()
+                        })
+                        .await
                         {
-                            hold_unresolved(&shell, &error.to_string());
-                            return;
+                            Ok(Decision::Commit) => sent = Ok(()),
+                            Ok(Decision::Abort) => {}
+                            _ => return,
+                        }
+                    }
+                    if sent.is_err() {
+                        if !publishing_final {
+                            let _ = offer.abort();
                         }
                         let _ = std::thread::Builder::new()
                             .name("tab-handoff-cleanup".into())
@@ -574,6 +583,114 @@ fn document_in_shell(
         })
 }
 
+// Keep both the original receipt and the editor protected across transient
+// I/O failures. No timeout here grants write authority to either window.
+pub(super) async fn resolve_final(
+    shell: &Shell,
+    doc: Option<&Rc<Document>>,
+    mut poll: impl FnMut() -> io::Result<Decision>,
+) -> Result<Decision, String> {
+    let mut failures = 0;
+    loop {
+        match poll() {
+            Ok(Decision::Pending) => {}
+            Ok(terminal) => return Ok(terminal),
+            Err(error) => {
+                failures += 1;
+                if failures >= 4 {
+                    hold_unresolved(shell, &error.to_string());
+                    recover_unresolved(shell, doc).await?;
+                    failures = 0;
+                    continue;
+                }
+            }
+        }
+        let _ = next_frame().await;
+    }
+}
+
+async fn recover_unresolved(shell: &Shell, doc: Option<&Rc<Document>>) -> Result<(), String> {
+    let mut message =
+        "暂时无法确认标签由哪个窗口接收。内容仍受保护，稍后可点关闭窗口重新核验。".to_owned();
+    loop {
+        let mut prompt = nsh_base::alert_dialog()
+            .title("标签交接尚未确认")
+            .description(message);
+        if doc.is_some() {
+            prompt = prompt.action("copy", "另存独立副本…");
+        }
+        let answer = shell
+            .save_dialog(|| {
+                prompt
+                    .action("retry", "重新核验")
+                    .cancel("later", "稍后再试")
+                    .close_on_escape(true)
+                    .show()
+            })
+            .await;
+        match (answer.as_ref().ok().and_then(|v| v.action.as_deref()), doc) {
+            (Some("retry"), _) => return Ok(()),
+            (Some("copy"), Some(doc)) => {
+                message = match export_protected(shell, doc).await {
+                    Ok(Some(path)) => {
+                        format!("独立副本已保存到 {}。原标签仍受保护。", display_path(&path))
+                    }
+                    Ok(None) => "已取消另存。原标签仍受保护。".into(),
+                    Err(e) => format!("另存失败：{e}。请使用新的文件名。原标签仍受保护。"),
+                };
+            }
+            _ => {
+                shell
+                    .notice
+                    .set("交接未确认，内容只读。点关闭窗口重新核验或取回副本。".into());
+                let (resume, wait) = tokio::sync::oneshot::channel();
+                shell.handoff_resume.replace(Some(resume));
+                return wait.await.map_err(|_| "交接确认已中断".to_owned());
+            }
+        }
+    }
+}
+
+async fn export_protected(shell: &Shell, doc: &Document) -> Result<Option<PathBuf>, String> {
+    let revision = doc.source.snapshot()?.revision;
+    let original = doc.path.get();
+    let picker = save_path_dialog(original.as_deref(), true);
+    #[cfg(not(test))]
+    let chosen = shell
+        .save_dialog(|| {
+            nsh_platform_windows::pick_recovered_draft_save_path(&shell.draft_dialog_host, picker)
+        })
+        .await?;
+    #[cfg(test)]
+    let chosen = shell.save_dialog(|| pick_save_path(picker)).await?;
+    let Some(path) = chosen else { return Ok(None) };
+    if original
+        .as_ref()
+        .is_some_and(|p| display_path(p).eq_ignore_ascii_case(&display_path(&path)))
+    {
+        return Err("不能写入原文件".into());
+    }
+    let mut utf8 = false;
+    loop {
+        match doc
+            .source
+            .write_draft_copy(path.clone(), revision, utf8)
+            .await
+        {
+            Ok(Some(_)) => return Ok(Some(path)),
+            Ok(None) => return Err("草稿已变化".into()),
+            Err(SaveError::Encoding) if !utf8 => {
+                if !shell.confirm_save_as_utf8().await? {
+                    return Ok(None);
+                }
+                utf8 = true;
+            }
+            Err(SaveError::Encoding) => return Err("无法编码草稿".into()),
+            Err(SaveError::Other(message)) => return Err(message),
+        }
+    }
+}
+
 // Neither a failed write nor an unreadable receipt authorizes thawing
 // this editor or deleting the recovery state captured before COMPLETED.
 fn hold_unresolved(shell: &Shell, error: &str) {
@@ -583,14 +700,18 @@ fn hold_unresolved(shell: &Shell, error: &str) {
         .set("无法确认标签归属，已保留内容并暂停编辑。".into());
 }
 
-enum Received {
+pub(super) enum Received {
     Confirmed,
     Uncertain(String),
 }
 
-fn receiver_confirmed(shell: &Shell, result: Result<Received, String>) -> bool {
+pub(super) fn receiver_confirmed(shell: &Shell, result: Result<Received, String>) -> bool {
     match result {
-        Ok(Received::Confirmed) => true,
+        Ok(Received::Confirmed) => {
+            shell.handoff_pending.set(false);
+            shell.settings_view.set_transfer_pending(false);
+            true
+        }
         Ok(Received::Uncertain(error)) => {
             hold_unresolved(shell, &error);
             false
@@ -619,8 +740,6 @@ pub(super) fn receive(shell: &Rc<Shell>, token: &str) {
             if !receiver_confirmed(&shell, result) {
                 return;
             }
-            shell.handoff_pending.set(false);
-            shell.settings_view.set_transfer_pending(false);
             if shell.settings_active() {
                 let _ = next_frame().await;
                 if shell.settings_active() && !shell.handoff_pending.get_untracked() {
@@ -1483,19 +1602,21 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
                 // Even an ambiguous COMPLETED write must go through FINAL:
                 // the sender could already have observed the durable receipt.
                 let failed = claim.complete().is_err();
-                loop {
-                    match claim.poll_final(failed || Instant::now() >= deadline) {
-                        Ok(Decision::Commit) => {
-                            let _ = claim.finish();
-                            return Ok(Received::Confirmed);
-                        }
-                        Ok(Decision::Abort) => return Err("标签交接已取消".into()),
-                        Ok(Decision::Pending) => {
-                            let _ = next_frame().await;
-                        }
-                        Err(error) => return Ok(Received::Uncertain(error.to_string())),
+                return match resolve_final(shell, expected.as_ref(), || {
+                    claim.poll_final(failed || Instant::now() >= deadline)
+                })
+                .await
+                {
+                    Ok(Decision::Commit) => {
+                        let _ = claim.finish();
+                        Ok(Received::Confirmed)
                     }
-                }
+                    Ok(Decision::Abort) => Err("标签交接已取消".into()),
+                    Ok(Decision::Pending) => {
+                        unreachable!("resolve_final waits for a terminal receipt")
+                    }
+                    Err(error) => Ok(Received::Uncertain(error)),
+                };
             }
             _ => {}
         }

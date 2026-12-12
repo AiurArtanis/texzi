@@ -695,6 +695,7 @@ struct Shell {
     tab_actions: tab_actions::State,
     tab_drag: tab_drag::State,
     handoff_pending: Signal<bool>,
+    handoff_resume: RefCell<Option<tokio::sync::oneshot::Sender<()>>>,
     library_drop: workspace_motion::LibraryDrop,
     settings_pane: Signal<Option<tab_drag::Edge>>,
     sidebar_focus: Signal<bool>,
@@ -1210,6 +1211,7 @@ impl Shell {
             tab_actions: tab_actions::State::new(),
             tab_drag: tab_drag::State::new(),
             handoff_pending: signal(false),
+            handoff_resume: RefCell::new(None),
             library_drop: workspace_motion::LibraryDrop::new(),
             settings_pane: signal(None),
             sidebar_focus: signal(false),
@@ -2613,6 +2615,12 @@ impl Shell {
         }));
     }
     fn close_window(self: &Rc<Self>) {
+        // Only an unresolved handoff explicitly deferred by the user installs this.
+        let resume = self.handoff_resume.borrow_mut().take();
+        if let Some(resume) = resume {
+            let _ = resume.send(());
+            return;
+        }
         if self.modal.get() || self.handoff_pending.get() {
             return;
         }
