@@ -433,23 +433,21 @@ def observe(root, rec):
                    view=dict(first["view"],selection=[[[9,9]],0]))
         seed.update(active=2,sidebar=False,tabs=[first,draft])
         if savecase:
-            active = project/"QA115-input.txt"
-            marker = project/("QA115-neighbor-"+uuid4().hex+".txt")
-            for path,content in ((active,b"QA71draft"),(marker,b"QA115-control")):
-                with path.open("xb") as stream:
-                    stream.write(content)
-            draft.update(path=wide(active),draft=None)
-            rec["control"]="named-txt"
-            def pinned():
-                items=[private,project,folder,doc,guard,active,marker]
-                for i,item in enumerate(items):
-                    require(item.is_relative_to(private) and not item.lstat().st_file_attributes&0x400 and item.resolve(strict=True)==item,"privately owned only")
-                    require(item.is_dir() if i<3 else (item.is_file() and item.stat().st_nlink==1),"unexpected file type")
-                ids=[(path.stat().st_dev,path.stat().st_ino) for path in items]
-                require(len(set(ids))==len(ids) and all(x[1]>0 for x in ids) and len({dev for dev,id_ in ids})==1,"file identity conflict")
-                require(active.parent==marker.parent==project and set(project.rglob("*"))==set(items[2:]),"private directory changed")
-                return digest(json.dumps(ids).encode())
-            rec["startIdentity"]=pinned()
+            profile=Path(env["USERPROFILE"])
+            names=("Desktop","Documents","Downloads","Pictures","Music","Videos")
+            def owned_dir(path):
+                require(path.is_dir() and not path.lstat().st_file_attributes&0x400 and path.resolve(strict=True)==path,"private directory alias")
+                return path.stat().st_ino
+            require(profile==private/"userprofile"/rec["case"] and private.parent==root and all(owned_dir(p) for p in (root,private,profile.parent,profile)),"unbound profile")
+            require(not any(profile.iterdir()),"profile already in use")
+            dirs={}
+            for name in names:
+                child=profile/name
+                child.mkdir()
+                dirs[name]=owned_dir(child)
+                require(dirs[name] and not any(child.iterdir()),"child not fresh")
+            require(len(set(dirs.values()))==len(names),"aliased profile child")
+            rec["profile"]={"directEmpty":list(dirs),"protectedRoot":acl["rootProtected"],"private":True}
     if rich_tabs:
         import runpy
         suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_rich_tabs.py")))
@@ -528,7 +526,6 @@ def observe(root, rec):
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
     (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book or layout else "modern","appearance.theme":"dark" if rec["case"] in ("blitz-dark","settings-face-dark","spotlight-dark") else "light","editor.minimap":rec.get("configuredSide","right")},"folders":{}}),encoding="utf-8")
     files = [doc, guard] if (not omni or rec["case"]=="omni-single") and not rich_tabs and not split_scan and rec["case"] not in ("tabs-117","settings-split") else [doc, second_doc, guard]
-    if savecase:files.extend([active,marker])
     original = [file_id(p) for p in files]
     rec["originalFiles"]=original
     rec["stage"]="launch"
@@ -556,8 +553,6 @@ def observe(root, rec):
                     if actual==doc.name+" — texzi":break
                 elif spotlight or icons:
                     if actual==doc.name+" — "+project.name+" — texzi":break
-                elif savecase:
-                    if actual==active.name+" — "+project.name+" — texzi":break
                 elif layout:
                     if actual=="● 未命名-1 — "+project.name+" — texzi":break
                 elif rec["case"]=="r20-untitled":
@@ -577,7 +572,7 @@ def observe(root, rec):
         def title_matches(actual):
             if shelf_paths:return actual==title or (second_doc is not None and actual==title.replace(doc.name,second_doc.name,1))
             if rich_tabs:return actual in (title,"QA117-B.md — texzi")
-            if savecase:return actual==title
+            if savecase:return actual in (title,"QA115-saved.txt — "+project.name+" — texzi")
             if layout:return actual==title
             return actual==title or ((settings_case or face_case or same_groups or r20) and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
@@ -665,7 +660,7 @@ def observe(root, rec):
                         desk.object_name(desk.desktop(tid)).lower()=="default","native generation changed")
                 require(desk.session_id(proc.pid)==session,"process session changed")
                 return tid
-            suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,lambda key:desk.owner_window(key,4),title,active,marker,pinned,env["USERPROFILE"])
+            suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,lambda key:desk.owner_window(key,4),title,profile,dirs)
         elif layout:
             import runpy
             suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_layout_draft.py")))
@@ -823,7 +818,7 @@ def observe(root, rec):
             rec["stage"]="nested-heading-position-confirmed"
             scroll_evidence(ad,check,snap,rec)
     finally:
-        if not savecase and bound and proc.poll() is None:
+        if (not savecase or rec["stage"]=="saved-and-renamed") and bound and proc.poll() is None:
             try:
                 check()
                 ad("close-app",app.name)
@@ -837,14 +832,14 @@ def observe(root, rec):
         if layout:
             rec["onlyOriginalFiles"]=sorted(project.rglob("*"))==sorted([doc,folder,guard])
             if savecase:
-                rec["endIdentity"]=pinned()
-                rec["onlyOriginalFiles"]=rec["startIdentity"]==rec["endIdentity"]
-                require(rec["onlyOriginalFiles"],"input or parent changed")
-            if rec["naturalExit"] and not savecase:
+                out=folder/"QA115-saved.txt"
+                rec["finalOutput"]={"present":out.is_file(),"expectedOnly":set(project.rglob("*"))=={doc,folder,guard,out}}
+                if out.is_file() and not out.lstat().st_file_attributes&0x400 and out.resolve()==out:rec["finalOutput"].update(file_id(out))
+            if rec["naturalExit"]:
                 for item in recovery.glob("*.json"):
                     value=json.loads(item.read_bytes())
                     if value.get("folder")==seed["folder"]:
-                        rec.setdefault("restored",[]).append({"active":value.get("active"),"tabs":[{"id":t["id"],"noPath":t.get("path") is None,"matchesFile":t.get("path")==wide(doc),"matchesOutput":False,"bodySHA":digest((t.get("draft") or {}).get("text","").encode("utf8")),"rich":t["view"]["rich"]} for t in value["tabs"]]})
+                        rec.setdefault("restored",[]).append({"active":value.get("active"),"tabs":[{"id":t["id"],"noPath":t.get("path") is None,"matchesFile":t.get("path")==wide(doc),"matchesOutput":savecase and t.get("path")==wide(out),"bodySHA":digest((t.get("draft") or {}).get("text","").encode("utf8")),"rich":t["view"]["rich"]} for t in value["tabs"]]})
         if rich_tabs and rec["naturalExit"]:
             for item in recovery.glob("*.json"):
                 value=json.loads(item.read_bytes())
@@ -864,10 +859,8 @@ def observe(root, rec):
         if scan_case: rec["scanRootAfter"]=scan_files()
         rec["finalFiles"]=[file_id(p) for p in files]
         require(original==rec["finalFiles"],"fixture bytes changed")
-    if savecase:
-        require(rec["processExited"] and rec["onlyOriginalFiles"],"private cleanup unconfirmed")
-    else:
-        require(rec["naturalExit"],"normal window close unconfirmed")
+    require(rec["naturalExit"],"normal window close unconfirmed")
+    if savecase:require(rec["finalOutput"]["expectedOnly"] and rec["finalOutput"]["present"],"unexpected final files")
 
 
 def main():

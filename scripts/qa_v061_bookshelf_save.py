@@ -70,7 +70,11 @@ def location_class(tree, project, profile):
         if any(c.endswith(('.', ' ')) or not c for c in value.rstrip('\\').split('\\')[1:]):return 'unknown'
         for root,label in ((project,'private-parent'),(profile,'private-userprofile')):
             base=str(root).casefold().rstrip('\\')
-            if value==base or value.startswith(base+'\\'):return label
+            if value==base or value.startswith(base+'\\'):
+                if label=='private-userprofile':
+                    part=value[len(base):].lstrip('\\').split('\\')[0]
+                    return next((x for x in ('Desktop','Documents','Downloads','Pictures','Music','Videos') if x.casefold()==part),label)
+                return label
         return 'other-drive-path'
     def scan(n):
         if n.get('role') in ('statictext','text','label','alert','dialog','window','group','paragraph'):
@@ -82,32 +86,18 @@ def location_class(tree, project, profile):
     return next(iter(kinds)) if len(kinds)==1 else 'unknown'
 
 
-def picker_evidence(tree, project, marker, active, visible, walk):
-    # Exact comparisons with pre-existing synthetic strings only.
-    paths = [str(project),str(project).removeprefix("\\\\?\\")]
-    addresses = {(prefix+x).casefold() for x in paths for prefix in ("","Address: ","地址: ","地址：")}
-    listing = {'listitem','dataitem','treeitem','row'}
-    found=set()
-    for n in walk(tree):
-        if not visible(n):continue
-        name=n.get("name") or ""
-        if n.get('role') in listing:
-            for label,target in (('uniqueNeighbor',marker),('inputListed',active)):
-                if name in (target.name,target.stem):found.add(label)
-        for key in ("name","value","description"):
-            text=n.get(key)
-            if not isinstance(text,str):continue
-            if text.strip().rstrip("\\").casefold() in addresses:found.add("exactAddress")
-            if text in (active.stem+"-副本.txt",active.stem+"-副本"):found.add("suggestion")
-    return {key:key in found for key in ('uniqueNeighbor','inputListed','exactAddress','suggestion')}
-
-
-
-def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,owner,title,active,marker,pinned,profile):
+def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,owner,title,profile,dirs):
+    dest=folder/"QA115-saved.txt"
+    expected=dest.name+" — "+project.name+" — texzi"
     def local():
-        require(pinned()==rec["startIdentity"] and active.read_bytes()==b"QA71draft","input identity changed")
-        require([file_id(p) for p in (doc,guard,active,marker)]==rec["originalFiles"],"original bytes changed")
-    local()
+        require(private.is_dir() and not private.lstat().st_file_attributes&0x400 and private.resolve(strict=True)==private,"scratch alias")
+        for child,parent in ((folder,project),(project,private)):
+            require(child.is_dir() and child.resolve(strict=True)==child and child.parent==parent and not child.stat().st_file_attributes&0x400,"output directory alias")
+        require(set(project.iterdir())=={folder,doc} and set(folder.iterdir())=={guard} and not dest.exists(),"target not fresh")
+        require([file_id(doc),file_id(guard)]==rec["originalFiles"],"neighbor changed")
+        return folder.stat().st_ino
+    folder_id=local()
+    require(folder_id>0,"unbound directory")
     def unique(ns,names,roles,cap):
         hits=[n for n in ns if n.get("name") in names and n.get("role") in roles and cap in n.get("available_actions",[])]
         require(len(hits)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"absent or ambiguous "+cap+" at "+rec["stage"])
@@ -124,7 +114,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     ns=snap("before")
     require(ns[0]["name"]==title and
         len([n for n in ns if n.get("role")=="textfield" and n.get("name")=="QA71draft" and visible(n)])==1 and
-        title==active.name+" — "+project.name+" — texzi" and
+        any(n.get("name")=="QA71draft" and n["role"]=="statictext" and visible(n) for n in ns) and
         any(n.get("name")=="切换到现代布局" and visible(n) for n in ns),"unexpected named source or layout")
     invoke(ns,"菜单",("menubutton",))
     rec["stage"]="file-menu"
@@ -132,9 +122,9 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     roles=("menuitem","menubutton","button")
     sub=unique(ns,("文件",),roles,"Expand")
     invoke(ns,sub["name"],roles,"expand")
-    rec["stage"]="save-as"
+    rec["stage"]="first-save"
     ns=snap("file-menu")
-    command=unique(ns,("另存为","另存为…"),("menuitem","button"),"Click")
+    command=unique(ns,("保存",),("menuitem","button"),"Click")
     rec["command"]=command["name"]
     # Only inspect identity metadata for HWNDs belonging to this private app.
     import ctypes as C
@@ -179,7 +169,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         require(len(main)==1,"main lost")
         sample["main"]=inspect(wid)
         require(sample["main"]["class"]=="NshWindow" and sample["main"]["rootSelf"] and sample["main"]["visible"],"main changed")
-        pick=[r for r in rs if r["id"]!=wid and r["title"]=="另存为新文件"]
+        pick=[r for r in rs if r["id"]!=wid and r["title"]=="保存新文件"]
         if not pick and not rec.get("lockedPicker"):
             return None
         require(len(pick)==1 and pick[0]["visible"],"missing or conflicting picker")
@@ -213,7 +203,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         return uid,r["title"]
     check()
     inspect(wid)
-    local()
+    require(local()==folder_id and dest.is_absolute(),"output not private")
     send(command,"click")
     rec["stage"]="bind-modal"
     start=time.monotonic()
@@ -230,21 +220,108 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     key,expected_title=first
     picker=key==rec["lockedPicker"]
     if not picker:rec["lockedAuxiliary"]=key
-    local()
+    require(local()==folder_id,"target changed")
     rec["stage"]="read-exact-picker" if picker else "read-exact-auxiliary"
-    rec["pickerReads"]=int(picker)
-    rec["auxiliaryReads"]=int(not picker)
-    try:
-        answer=ad("snapshot","--window-id",key)
-    finally:
-        require(read_bound(key)==first,"foreground modal changed after snapshot")
-    window=answer.get("window") or {}
-    require(answer.get("complete") is True and window.get("id")==key and window.get("title")==expected_title,"incomplete or mismatched answer")
-    if picker:
-        rec["listing"]=picker_evidence(answer["tree"],project,marker,active,visible,walk)
-        rec["stage"]="picker-scoped-observation"
-    else:
+    if not picker:
+        rec["auxiliaryReads"]=1
+        try:
+            answer=ad("snapshot","--window-id",key)
+        finally:
+            require(read_bound(key)==first,"auxiliary changed")
+        require(answer.get("complete") is True and answer["window"]["id"]==key and answer["window"]["title"]==expected_title,"different prompt")
         rec["classification"]=classify(expected_title,answer["tree"])
-        rec["location"]=location_class(answer["tree"],project,profile)
-        rec["stage"]="auxiliary-scoped-observation"
-    local()
+        token=location_class(answer["tree"],project,profile)
+        rec["location"]=token
+        if token in dirs:
+            child=profile/token
+            rec["sameChild"]=child.is_dir() and not child.lstat().st_file_attributes&0x400 and child.stat().st_ino==dirs[token]
+        require(False,"blocked by owned prompt")
+    known=key
+    rec["picker"]={"window":known,"owner":wid,"sameGeneration":True}
+    def bind():
+        require(read_bound(known)==first,"locked picker no longer ready")
+    def modal():
+        bind()
+        return known
+    def snapshot():
+        bind()
+        reply=ad("snapshot","--window-id",known,"--include-bounds","--max-depth","36")
+        bind()
+        require(reply.get("complete") is True and reply["window"]["id"]==known and reply["tree"]["name"]=="保存新文件","incomplete picker")
+        ns=list(walk(reply["tree"]))
+        # No Shell paths or unrelated dialog contents in the evidence.
+        rec.setdefault("pickerChecks",[]).append({"stage":rec["stage"],"complete":True,"window":known,
+            "rootBounds":ns[0].get("bounds"),"role":ns[0].get("role"),
+            "fields":[{"id1001":autoid(n)=="1001","nameMatches":(n.get("name") or "").startswith(("File name","文件名")),"visible":visible(n),"actions":n.get("available_actions")} for n in ns if n.get("role") in ("textfield","textbox")],
+            "buttons":[n["name"] for n in ns if n.get("role")=="button" and n.get("name") in ("Save","保存","保存(S)","Save as","Cancel","取消")]})
+        return ns
+    def field(ns):
+        hits=[n for n in ns if n.get("role") in ("textfield","textbox") and "SetValue" in n.get("available_actions",[]) and (autoid(n)=="1001" or (n.get("name") or "").startswith(("File name","文件名")))]
+        require(len(hits)==1 and visible(hits[0]) and not hits[0].get("identity_unproven") and re.fullmatch(r"@[^:]+:e\d+",hits[0].get("ref_id","")),"no unique filename field")
+        return hits[0]
+    def live(ns,n):
+        bind()
+        data=ad("get",n["ref_id"],"--property","bounds")
+        bind()
+        b=data.get("value")
+        p=ns[0].get("bounds")
+        same=(data.get("ref")==n["ref_id"] and data.get("property")=="bounds" and data.get("live") is True)
+        within=(isinstance(b,dict) and isinstance(p,dict) and b==n.get("bounds") and all(
+            b[d]>0 and p[a]<=b[a] and b[a]+b[d]<=p[a]+p[d] for a,d in (("x","width"),("y","height"))))
+        rec["pickerChecks"][-1].update(live=same,inside=within,ref=n["ref_id"],bounds=b)
+        require(same and within,"no live in-picker bounds")
+    try:
+        rec["stage"]="filename"
+        ns=snapshot()
+        n=field(ns)
+        save0=unique(ns,("Save","保存","保存(S)"),("button",),"Click")
+        live(ns,save0)
+        rec["initialSaveLive"]=True
+        live(ns,n)
+        require(local()==folder_id,"folder replaced")
+        require(modal()==known,"picker lost before SetValue")
+        send(n,"set-value",str(dest))
+        rec["stage"]="path-readback"
+        ns=snapshot()
+        f=field(ns)
+        got=f.get("value")
+        if got is None:
+            bind()
+            value=ad("get",f["ref_id"],"--property","value")
+            bind()
+            require(value.get("ref")==f["ref_id"] and value.get("property")=="value" and value.get("live") is True,"field value unavailable")
+            got=value.get("value")
+        if isinstance(got,dict):got=got.get("text") or got.get("value")
+        require(got==str(dest) and local()==folder_id,"unconfirmed path")
+        rec["picker"].update(exactAbsolute=True,output=dest.name,privateDestination=True)
+        rec["stage"]="submit"
+        save=unique(ns,("Save","保存","保存(S)"),("button",),"Click")
+        require(save["ref_id"].split(":")[0]!=n["ref_id"].split(":")[0],"stale ref")
+        live(ns,save)
+        require(local()==folder_id,"target changed")
+        require(modal()==known,"picker lost before Save")
+        send(save,"click")
+        rec["stage"]="read-saved-document"
+        for _ in range(20):
+            rows=inventory()
+            require(isinstance(rows,list) and all(r.get("pid")==proc.pid and r.get("process_instance")==instance for r in rows),"changed generation")
+            require(all(r["id"] in (known,wid) for r in rows),"unexpected extra window")
+            if all(r["id"]!=known for r in rows) and any(r["id"]==wid and r["title"]==expected for r in rows) and dest.is_file():break
+            time.sleep(.25)
+        require(all(r["id"]!=known for r in rows) and any(r["id"]==wid and r["title"]==expected for r in rows),"picker remained or no updated title")
+        require(dest.is_file() and not dest.lstat().st_file_attributes&0x400 and dest.resolve(strict=True)==dest,"unexpected saved path")
+        require(folder.stat().st_ino==folder_id and set(folder.iterdir())=={guard,dest} and set(project.iterdir())=={folder,doc},"unintended directory contents")
+        rec["output"]={"title":expected,**file_id(dest),"exact":dest.read_bytes()==b"QA71draft"}
+        ns=snap("saved")
+        trail=" › ".join((project.name,folder.name,dest.name))
+        rec["relativePath"]=any(n.get("role")=="group" and n.get("name")==trail and visible(n) for n in ns)
+        rec["leaf"]=any(n.get("name")=="浏览："+dest.name and visible(n) for n in ns)
+        rec["sameBody"]=any(n.get("role")=="textfield" and n.get("name")=="QA71draft" and visible(n) for n in ns)
+        rec["savedStatus"]={"named":[(n["role"],n["name"]) for n in ns if visible(n) and dest.name in (n.get("name") or "")],
+            "cleanLabel":any(n.get("name")=="已保存" and visible(n) for n in ns)}
+        require(ns[0]["name"]==expected and rec["output"]["exact"],"unexpected bytes or title")
+        rec["stage"]="saved-and-renamed"
+    except Exception as err:
+        rec["firstFault"]=dict(stage=rec["stage"],kind=type(err).__name__)
+        rec["cleanupPolicy"]="No further picker actions. Only the already bound private process may be retired."
+        raise
