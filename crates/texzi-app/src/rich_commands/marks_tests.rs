@@ -308,3 +308,104 @@ fn reversed_link_form_targets_first_blocks_suffix_and_ime_commands_do_not_mutate
     f.undo(true);
     f.save("undo", raw);
 }
+
+#[test]
+fn skipped_mark_scan_has_no_reference_or_removal_evidence_in_gfm() {
+    let raw = concat!(
+        "正文 &#91;x] &#42;&#42;word&#42;&#42; &#95; &#126; &#96; <strong>word</strong>\n\n",
+        "https://example.test/path\n",
+    );
+    let ast = MarkdownFormat::default()
+        .keep_bare_web_urls_as_text()
+        .parse_mdast(raw, &markdown::ParseOptions::gfm())
+        .unwrap();
+    let mut refs = References::default();
+    refs.visit(&ast, raw);
+    assert!(refs.uses.is_empty() && refs.definitions.is_empty());
+    for (kind, markers) in [
+        ("bold", b"*_".as_slice()),
+        ("italic", b"*_"),
+        ("strike", b"~"),
+        ("code", b"`"),
+    ] {
+        assert!(mark_source_ast(raw, markers).unwrap().is_none());
+        let mut removable = Vec::new();
+        tokens(&ast, kind, &(0..raw.len()), raw, &mut removable);
+        assert!(removable.is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn mark_scan_keeps_distant_references_and_original_delimiters() {
+    let raw = "alpha\n\n[other][r] ![pic][r]\n\n[r]: target.txt 'Keep'\n";
+    let ast = mark_source_ast(raw, b"*_").unwrap().unwrap();
+    let mut refs = References::default();
+    refs.visit(&ast, raw);
+    assert_eq!(refs.uses.len(), 2);
+    assert_eq!(
+        refs.definitions.get("r").copied(),
+        Some("[r]: target.txt 'Keep'")
+    );
+    for (kind, markers, raw) in [
+        ("bold", b"*_".as_slice(), "__alpha__"),
+        ("italic", b"*_", "*alpha*"),
+        ("strike", b"~", "~~alpha~~"),
+        ("code", b"`", "``alpha``"),
+    ] {
+        let ast = mark_source_ast(raw, markers).unwrap().unwrap();
+        let mut removable = Vec::new();
+        tokens(&ast, kind, &(0..raw.len()), raw, &mut removable);
+        let pad = (raw.len() - 5) / 2;
+        assert_eq!(removable, [0..pad, pad + 5..raw.len()], "{kind}");
+    }
+}
+
+#[test]
+fn selected_commands_keep_reversed_anchors_bare_url_and_one_undo() {
+    let raw = "alpha\n\nhttps://example.test/path\n";
+    let check = |f: &mut Workbench, pad: usize, history: (usize, usize)| {
+        f.run(move |_, gate| {
+            let native = gate.selection_view();
+            let snapshot = native.snapshot().unwrap();
+            assert_eq!(snapshot.selections.ranges, [(pad + 5, pad)]);
+            let state = gate.session().state();
+            assert_eq!(
+                (state.selection().anchor(), state.selection().head()),
+                (6, 1)
+            );
+            native.inspect(|s, id| {
+                assert_eq!(s.history_depth(s.view(id).unwrap().doc).unwrap(), history)
+            });
+        });
+    };
+    for (command, mark) in [
+        ("texzi.markdown.bold", "**"),
+        ("texzi.markdown.italic", "*"),
+        ("texzi.markdown.strikethrough", "~~"),
+        ("texzi.markdown.inlineCode", "`"),
+    ] {
+        let mut f = Workbench::open(raw);
+        f.select("alpha", "alpha", true);
+        check(&mut f, 0, (0, 0));
+        f.command(command).unwrap();
+        check(&mut f, mark.len(), (1, 0));
+        f.save(
+            command,
+            &raw.replacen("alpha", &format!("{mark}alpha{mark}"), 1),
+        );
+        f.undo(true);
+        check(&mut f, 0, (0, 1));
+        f.save("undo", raw);
+    }
+
+    let authored = raw.replace("alpha", "__alpha__");
+    let mut f = Workbench::open(&authored);
+    f.select("alpha", "alpha", true);
+    check(&mut f, 2, (0, 0));
+    f.command("texzi.markdown.bold").unwrap();
+    check(&mut f, 0, (1, 0));
+    f.save("remove authored strong", raw);
+    f.undo(true);
+    check(&mut f, 2, (0, 1));
+    f.save("undo restores underscores", &authored);
+}
