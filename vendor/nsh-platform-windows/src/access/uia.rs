@@ -39,7 +39,7 @@ use super::{Control, Exposed, Part, menu_radio_selection, part, selection_item_s
 use crate::{
     geom::Mat4,
     surface::Surface,
-    system::{recovery_accessibility, recovery_blocks_background},
+    system::{recovery_accessibility, uia_blocks_background},
     view::NshView,
 };
 
@@ -175,7 +175,7 @@ fn target(key: u64, id: NodeId) -> Result<Target> {
         .ok()
         .and_then(|m| m.views.get(id))
         .ok_or_else(not_available)?;
-    if recovery_blocks_background(&surface, window_of(&surface, &view)) {
+    if uia_blocks_background(&surface, window_of(&surface, &view)) {
         return Err(not_available());
     }
     match super::exposed(&view) {
@@ -390,7 +390,7 @@ pub(super) fn recovery_focus_changed(surface: &Surface, window_id: NodeId) {
             dialog.focus().map(|index| {
                 recovery::Node::new(surface.key(), window_id, dialog.serial(), Some(index)).into()
             })
-        } else if recovery_blocks_background(surface, window_id) {
+        } else if uia_blocks_background(surface, window_id) {
             None
         } else {
             window_focused_view(surface, window_id)
@@ -595,7 +595,7 @@ pub(super) fn notify(surface: &Rc<Surface>, view: Option<&NshView>, text: &str, 
 
 /// The focus moved to `view`.
 pub(super) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
-    if recovery_blocks_background(surface, window_of(surface, view)) {
+    if uia_blocks_background(surface, window_of(surface, view)) {
         return;
     }
     let p = simple(surface.key(), Some(view));
@@ -691,7 +691,7 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
         if let Some(dialog) = recovery_accessibility(&surface, self.window) {
             return Ok(recovery::Node::new(self.key, self.window, dialog.serial(), None).into());
         }
-        if recovery_blocks_background(&surface, self.window) {
+        if uia_blocks_background(&surface, self.window) {
             return none();
         }
         let kids = super::element_children(&root, true);
@@ -749,7 +749,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
                 },
             );
         }
-        if recovery_blocks_background(&surface, self.window) {
+        if uia_blocks_background(&surface, self.window) {
             return Ok(self.this());
         }
         let found =
@@ -773,7 +773,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
                 None => none(),
             };
         }
-        if recovery_blocks_background(&surface, self.window) {
+        if uia_blocks_background(&surface, self.window) {
             return none();
         }
         match window_focused_view(&surface, self.window) {

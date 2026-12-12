@@ -860,40 +860,44 @@ fn save_as_existing_target_checks_confirmation_and_disk_outcome() {
             );
         } else {
             if case != "cancel" {
-                let deadline = Instant::now() + Duration::from_secs(12);
-                let dialog = loop {
-                    harness.display_frame(&mut core);
-                    if let Some(dialog) =
-                        harness
-                            .commands
-                            .drain(..)
-                            .find_map(|command| match command {
-                                Command::Dialog(dialog)
-                                    if dialog.title.as_deref() == Some("保存失败") =>
-                                {
-                                    Some(dialog)
-                                }
-                                _ => None,
-                            })
-                    {
-                        break dialog;
-                    }
-                    assert!(Instant::now() < deadline, "{case}: no save failure");
-                    std::thread::sleep(Duration::from_millis(5));
-                };
-                let index = dialog
-                    .buttons
-                    .iter()
-                    .position(|button| button.text == "取消")
-                    .unwrap();
-                assert!(core.component_event(
-                    ROOT_ID,
-                    EventKind::Dialog,
-                    &EventPayload::Map(vec![
-                        ("id", PayloadValue::Number(dialog.id as f64)),
-                        ("index", PayloadValue::Number(index as f64)),
-                    ]),
-                ));
+                // Retry must reuse the original overwrite proof, even after the
+                // confirmed path was replaced. A second prompt must still appear.
+                for choice in ["重试", "取消"] {
+                    let deadline = Instant::now() + Duration::from_secs(12);
+                    let dialog = loop {
+                        harness.display_frame(&mut core);
+                        if let Some(dialog) =
+                            harness
+                                .commands
+                                .drain(..)
+                                .find_map(|command| match command {
+                                    Command::Dialog(dialog)
+                                        if dialog.title.as_deref() == Some("保存失败") =>
+                                    {
+                                        Some(dialog)
+                                    }
+                                    _ => None,
+                                })
+                        {
+                            break dialog;
+                        }
+                        assert!(Instant::now() < deadline, "{case}: no save failure");
+                        std::thread::sleep(Duration::from_millis(5));
+                    };
+                    let index = dialog
+                        .buttons
+                        .iter()
+                        .position(|button| button.text == choice)
+                        .unwrap();
+                    assert!(core.component_event(
+                        ROOT_ID,
+                        EventKind::Dialog,
+                        &EventPayload::Map(vec![
+                            ("id", PayloadValue::Number(dialog.id as f64)),
+                            ("index", PayloadValue::Number(index as f64)),
+                        ]),
+                    ));
+                }
             }
             let pending = harness
                 .wait_for_notice(&mut core, &probe, "已取消保存")

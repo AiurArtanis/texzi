@@ -1840,11 +1840,11 @@ fn handle(
         }
         WM_SETFOCUS => {
             crate::text_input::window_focus(surface, true);
-            // The shell picker can return without activating the workbench.
-            // Publish the live overwrite choice when the OS gives it focus.
+            // The picker or a save can finish while the workbench is inactive.
+            // Announce the current save choice when the OS gives it focus.
             if let Some(window) = data.window
                 && crate::system::recovery_accessibility(surface, window)
-                    .is_some_and(|dialog| dialog.is_file_overwrite())
+                    .is_some_and(|dialog| dialog.is_file_overwrite() || dialog.is_save_failure())
             {
                 crate::access::recovery_focus_changed(surface, window);
             }

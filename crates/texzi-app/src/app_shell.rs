@@ -2534,18 +2534,10 @@ impl Shell {
                     Err(SaveError::Other(message)) => {
                         let answer = self
                             .save_dialog(|| {
-                                nsh_base::alert_dialog()
-                                    .title("保存失败")
-                                    .description(format!("{message}\n保存未完成，编辑内容仍在。"))
-                                    .action("retry", "重试")
-                                    .action("save-as", "另存为")
-                                    .cancel("cancel", "取消")
-                                    .close_on_escape(true)
-                                    .show()
+                                save_overwrite::failure(&self.draft_dialog_host, message)
                             })
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        match answer.action.as_deref() {
+                            .await?;
+                        match answer.as_deref() {
                             Some("retry") => {}
                             Some("save-as") => choose_path = true,
                             _ => {

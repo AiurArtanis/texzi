@@ -120,6 +120,13 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 Some(i) => dialog.labels().get(i).map(String::as_str),
                 None => dialog.title(),
             }),
+            UIA_AutomationIdPropertyId if dialog.is_save_failure() => Var::opt_str(match button {
+                None => Some("texzi.file.save-failure"),
+                Some(0) => Some("texzi.file.save-failure.retry"),
+                Some(1) => Some("texzi.file.save-failure.save-as"),
+                Some(2) => Some("texzi.file.save-failure.cancel"),
+                _ => None,
+            }),
             UIA_AutomationIdPropertyId => Var::opt_str(match button {
                 Some(i) => match dialog.choice(i) {
                     Some(RecoveredDraftChoice::Continue) if dialog.is_workspace_recycle() => {
@@ -343,6 +350,112 @@ mod tests {
         surface.ui_thread().dispatch_pending_calls();
         assert_eq!(reply.try_recv().unwrap(), RecoveredDraftChoice::Continue);
         assert!(recovery_accessibility(&surface, ROOT_ID).is_none());
+    }
+
+    #[test]
+    fn save_failure_buttons_are_window_scoped_and_expire_even_on_retry() {
+        use crate::system::{show_failure_for_access_test, uia_blocks_background, window_closing};
+        let surface = Surface::new(Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        let other = Surface::new(Environment::default());
+        let background = body(&surface);
+        let neighbor = body(&other);
+        let root: IRawElementProviderFragment = Root {
+            key: surface.key(),
+            window: ROOT_ID,
+        }
+        .into();
+
+        // Same card and button text on the ordinary Core route: no opt-in.
+        drop(show_failure_for_access_test(&surface, false));
+        assert_eq!(
+            name(&child(&root, NavigateDirection_FirstChild)),
+            "Background input"
+        );
+        window_closing(&surface, ROOT_ID);
+        surface.ui_thread().dispatch_pending_calls();
+
+        let mut stale: Option<IInvokeProvider> = None;
+        for (index, action) in ["retry", "save-as", "cancel"].into_iter().enumerate() {
+            let mut answer = show_failure_for_access_test(&surface, true);
+            let dialog = recovery_accessibility(&surface, ROOT_ID).unwrap();
+            assert_eq!(dialog.focus(), Some(1));
+            assert!(!crate::system::recovery_blocks_background(
+                &surface, ROOT_ID
+            ));
+            assert!(!uia_blocks_background(&surface, 99));
+            assert_eq!(property(&neighbor, UIA_NamePropertyId), "Background input");
+            let card = child(&root, NavigateDirection_FirstChild);
+            assert_eq!(name(&card), "保存失败");
+            let provider: IRawElementProviderSimple = card.cast().unwrap();
+            // SAFETY: inspect the returned VARIANT after checking its type.
+            unsafe {
+                let flag = Var(provider.GetPropertyValue(UIA_IsDialogPropertyId).unwrap());
+                let inner = &*flag.0.Anonymous.Anonymous;
+                assert_eq!(inner.vt, windows::Win32::System::Variant::VT_BOOL);
+                assert_eq!(
+                    inner.Anonymous.boolVal,
+                    windows::Win32::Foundation::VARIANT_TRUE
+                );
+            }
+            assert_eq!(
+                property(&provider, UIA_FullDescriptionPropertyId),
+                "文件已更改。\n保存未完成，编辑内容仍在。"
+            );
+            let retry = child(&card, NavigateDirection_FirstChild);
+            let save_as = child(&retry, NavigateDirection_NextSibling);
+            let cancel = child(&save_as, NavigateDirection_NextSibling);
+            assert_eq!(
+                [name(&retry), name(&save_as), name(&cancel)],
+                ["重试", "另存为", "取消"]
+            );
+            let clicked = [&retry, &save_as, &cancel][index];
+            assert_eq!(
+                property(&clicked.cast().unwrap(), UIA_AutomationIdPropertyId),
+                format!("texzi.file.save-failure.{action}")
+            );
+            let invoke = clicked.cast::<IInvokeProvider>().unwrap();
+            // SAFETY: these are our own in-process providers with live COM references.
+            unsafe {
+                assert!(background.GetPropertyValue(UIA_NamePropertyId).is_err());
+                if let Some(old) = stale.take() {
+                    assert_eq!(
+                        old.Invoke().unwrap_err().code().0,
+                        UIA_E_ELEMENTNOTAVAILABLE as i32
+                    );
+                }
+                for (key, window) in [(other.key(), ROOT_ID), (surface.key(), 99)] {
+                    let wrong: IRawElementProviderSimple =
+                        Node::new(key, window, dialog.serial(), Some(0)).into();
+                    assert!(wrong.GetPropertyValue(UIA_NamePropertyId).is_err());
+                }
+                invoke.Invoke().unwrap();
+                assert!(invoke.Invoke().is_err());
+            }
+            assert!(uia_blocks_background(&surface, ROOT_ID));
+            surface.ui_thread().dispatch_pending_calls();
+            assert_eq!(answer.try_recv().unwrap(), action);
+            assert_eq!(
+                property(&background, UIA_NamePropertyId),
+                "Background input"
+            );
+            stale = Some(invoke);
+        }
+        let mut abandoned = show_failure_for_access_test(&surface, true);
+        let card = child(&root, NavigateDirection_FirstChild);
+        window_closing(&surface, ROOT_ID);
+        assert!(abandoned.try_recv().is_err());
+        // SAFETY: the held provider must reject access to the retired card.
+        assert!(
+            unsafe {
+                card.cast::<IRawElementProviderSimple>()
+                    .unwrap()
+                    .GetPropertyValue(UIA_NamePropertyId)
+            }
+            .is_err()
+        );
     }
 
     #[test]

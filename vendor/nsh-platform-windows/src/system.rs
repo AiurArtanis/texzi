@@ -1190,6 +1190,82 @@ fn show_recovered_request(
     host: &ElementRef,
     request: Option<RecoveredDraftRequest>,
 ) -> impl Future<Output = Result<Option<RecoveredDraftChoice>, String>> + use<> {
+    show_owned_request(host, request, open_recovered_draft)
+}
+
+const SAVE_FAILURE_ACTIONS: [&str; 3] = ["retry", "save-as", "cancel"];
+
+fn save_failure_dialog(options: AlertDialogOptions) -> Option<Dialog> {
+    if options.presentation != AlertDialogPresentation::Alert
+        || options.input.is_some()
+        || options.actions.len() != SAVE_FAILURE_ACTIONS.len()
+    {
+        return None;
+    }
+    let buttons = options
+        .actions
+        .iter()
+        .zip(SAVE_FAILURE_ACTIONS)
+        .map(|(action, id)| {
+            let style: DialogButtonStyle = action.role.into();
+            let expected = if id == "cancel" {
+                DialogButtonStyle::Cancel
+            } else {
+                DialogButtonStyle::Default
+            };
+            (&*action.id == id && style == expected).then(|| DialogButton {
+                text: action.label.to_string(),
+                style,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Dialog {
+        id: 0,
+        title: Some(options.title?.to_string()),
+        message: Some(options.description?.to_string()),
+        buttons,
+        cancelable: options.close_on_escape.unwrap_or(false)
+            || options.close_on_backdrop_press.unwrap_or(false),
+        sheet: false,
+        input: None,
+    })
+}
+
+/// Present the workbench save error with ordinary alert geometry and a
+/// window-scoped UIA identity. Missing hosts and lost replies never retry.
+pub fn show_save_failure(
+    host: &ElementRef,
+    options: AlertDialogOptions,
+) -> impl Future<Output = Result<Option<String>, String>> + use<> {
+    show_owned_request(
+        host,
+        save_failure_dialog(options),
+        |surface, host, dialog, sender| {
+            let (window, _) = recovery_window(surface, host)?;
+            if dialog_in_window(surface, window, DialogItem::takes_input).is_some() {
+                return None;
+            }
+            let serial = show_save_failure_item(surface, window, &dialog, sender)?;
+            Some(OwnedOverlayGuard {
+                key: surface.key(),
+                serial,
+                ui: surface.ui_thread(),
+                armed: true,
+            })
+        },
+    )
+}
+
+fn show_owned_request<R: Send + 'static, T: Send + 'static, F>(
+    host: &ElementRef,
+    request: Option<R>,
+    open: F,
+) -> impl Future<Output = Result<Option<T>, String>> + use<R, T, F>
+where
+    F: FnOnce(&Rc<Surface>, NodeId, R, oneshot::Sender<T>) -> Option<OwnedOverlayGuard>
+        + Send
+        + 'static,
+{
     let (send, receive) = oneshot::channel();
     let shown = host.node().zip(request).map(|(host, request)| {
         run_on_main_thread(move || {
@@ -1197,7 +1273,7 @@ fn show_recovered_request(
                 return None;
             }
             let surface = crate::surface::task_surface()?;
-            open_recovered_draft(&surface, host, request, send)
+            open(&surface, host, request, send)
         })
     });
     async move {
@@ -1213,14 +1289,14 @@ fn show_recovered_request(
 
 /// Lives in the main-thread result slot even if the engine future is dropped
 /// before it can take the result. Closing is idempotent and checks the route.
-struct RecoveredOverlayGuard {
+struct OwnedOverlayGuard {
     key: u64,
     serial: u64,
     ui: crate::window::UiThread,
     armed: bool,
 }
 
-impl Drop for RecoveredOverlayGuard {
+impl Drop for OwnedOverlayGuard {
     fn drop(&mut self) {
         if self.armed {
             let (key, serial) = (self.key, self.serial);
@@ -1228,7 +1304,7 @@ impl Drop for RecoveredOverlayGuard {
                 if let Some(surface) = Surface::by_key(key)
                     && let Some(dialog) = find_dialog(&surface, serial)
                 {
-                    dismiss_recovered(&surface, &dialog);
+                    dismiss_owned(&surface, &dialog);
                 }
             });
         }
@@ -1247,7 +1323,7 @@ fn open_recovered_draft(
     host: NodeId,
     request: RecoveredDraftRequest,
     reply: oneshot::Sender<RecoveredDraftChoice>,
-) -> Option<RecoveredOverlayGuard> {
+) -> Option<OwnedOverlayGuard> {
     let (window, frame) = recovery_window(surface, host)?;
     if dialog_in_window(surface, window, DialogItem::takes_input).is_some() {
         return None;
@@ -1261,7 +1337,7 @@ fn open_recovered_draft(
         &request.dialog,
         Some((&request, reply, ready)),
     )?;
-    Some(RecoveredOverlayGuard {
+    Some(OwnedOverlayGuard {
         key: surface.key(),
         serial,
         ui: surface.ui_thread(),
@@ -1516,7 +1592,7 @@ fn add_overlay(surface: &Rc<Surface>, serial: u64, kind: OverlayKind) {
         kind.opacity().set(0.0);
         fade(surface, serial, 1.0, FADE_IN, false);
     }
-    if recovery_blocks_background(surface, dialog.window) {
+    if uia_blocks_background(surface, dialog.window) {
         crate::access::recovery_changed(surface, dialog.window);
     }
 }
@@ -1537,7 +1613,7 @@ pub(crate) fn window_closing(surface: &Surface, id: NodeId) {
             .collect()
     });
     for dialog in ours {
-        if !dismiss_recovered(surface, &dialog) {
+        if !dismiss_owned(surface, &dialog) {
             dialog.answer(-1);
         }
     }
@@ -1548,9 +1624,9 @@ fn find_dialog(surface: &Surface, serial: u64) -> Option<Rc<DialogItem>> {
     (surface.key() == key).then_some(dialog)
 }
 
-/// Stops a recovery overlay before allowing its request to settle.
-fn dismiss_recovered(surface: &Surface, dialog: &DialogItem) -> bool {
-    if dialog.recovered.is_none() {
+/// Stops an owned overlay before allowing its request to settle.
+fn dismiss_owned(surface: &Surface, dialog: &DialogItem) -> bool {
+    if !dialog.has_uia() {
         return false;
     }
     dialog.closing.set(true);
@@ -1616,7 +1692,7 @@ fn drop_overlay(surface: &Surface, serial: u64) {
             // for the still-eligible logical field, if there is one.
             crate::text_input::update_ime(surface);
         }
-        if dialog.recovered.is_some() || recovery_blocks_background(surface, dialog.window) {
+        if dialog.has_uia() || uia_blocks_background(surface, dialog.window) {
             crate::access::recovery_changed(surface, dialog.window);
         }
     }
@@ -2869,6 +2945,11 @@ struct DialogLayout {
 }
 
 enum DialogReply {
+    SaveFailure {
+        title: Option<String>,
+        description: Option<String>,
+        sender: RefCell<Option<oneshot::Sender<String>>>,
+    },
     Core(u32),
     Recovered {
         actions: Vec<RecoveredDraftChoice>,
@@ -3130,9 +3211,15 @@ impl DialogItem {
         }
     }
 
+    fn has_uia(&self) -> bool {
+        !matches!(self.reply, DialogReply::Core(_))
+    }
+
     fn close_reply(&self) {
-        if let DialogReply::Recovered { sender, .. } = &self.reply {
-            drop(sender.take());
+        match &self.reply {
+            DialogReply::Recovered { sender, .. } => drop(sender.take()),
+            DialogReply::SaveFailure { sender, .. } => drop(sender.take()),
+            DialogReply::Core(_) => {}
         }
     }
 
@@ -3145,7 +3232,7 @@ impl DialogItem {
         let (key, serial) = (self.key, self.serial);
         let core_id = match self.reply {
             DialogReply::Core(id) => Some(id),
-            DialogReply::Recovered { .. } => None,
+            DialogReply::Recovered { .. } | DialogReply::SaveFailure { .. } => None,
         };
         self.ui.invoke(move || {
             let Some(surface) = Surface::by_key(key) else {
@@ -3162,6 +3249,12 @@ impl DialogItem {
                     && let Some(choice) = actions.get(index)
                 {
                     let _ = sender.send(*choice);
+                } else if let DialogReply::SaveFailure { sender, .. } = &dialog.reply
+                    && let Some(sender) = sender.take()
+                    && let Ok(index) = usize::try_from(index)
+                    && let Some(id) = SAVE_FAILURE_ACTIONS.get(index)
+                {
+                    let _ = sender.send((*id).to_owned());
                 }
             }
         });
@@ -3236,7 +3329,7 @@ impl DialogItem {
         self.keyboard.set(true);
         self.invalidate();
         if changed
-            && self.recovered.is_some()
+            && self.has_uia()
             && let Some(surface) = Surface::by_key(self.key)
         {
             crate::access::recovery_focus_changed(&surface, self.window);
@@ -3729,6 +3822,45 @@ fn show_dialog_item(
         bool,
     )>,
 ) -> Option<u64> {
+    layout_dialog(
+        surface,
+        window,
+        dialog,
+        recovery,
+        DialogReply::Core(dialog.id),
+    )
+}
+
+fn show_save_failure_item(
+    surface: &Rc<Surface>,
+    window: NodeId,
+    dialog: &Dialog,
+    sender: oneshot::Sender<String>,
+) -> Option<u64> {
+    layout_dialog(
+        surface,
+        window,
+        dialog,
+        None,
+        DialogReply::SaveFailure {
+            title: dialog.title.clone(),
+            description: dialog.message.clone(),
+            sender: RefCell::new(Some(sender)),
+        },
+    )
+}
+
+fn layout_dialog(
+    surface: &Rc<Surface>,
+    window: NodeId,
+    dialog: &Dialog,
+    recovery: Option<(
+        &RecoveredDraftRequest,
+        oneshot::Sender<RecoveredDraftChoice>,
+        bool,
+    )>,
+    ordinary_reply: DialogReply,
+) -> Option<u64> {
     // `AlertDialog` always brings the app's actions (it rejects none): no
     // label of NSH's own.
     let buttons = &dialog.buttons[..];
@@ -3814,7 +3946,7 @@ fn show_dialog_item(
     };
     if texts.buttons.len() != buttons.len() {
         log::error!("windows: cannot lay out the dialog's text");
-        if recovery.is_none() {
+        if recovery.is_none() && matches!(ordinary_reply, DialogReply::Core(_)) {
             surface.event(ROOT_ID, EventKind::Dialog, dialog_answer(dialog.id, -1));
         }
         return None;
@@ -3858,7 +3990,7 @@ fn show_dialog_item(
                 sender: RefCell::new(Some(sender)),
             },
         ),
-        None => (None, DialogReply::Core(dialog.id)),
+        None => (None, ordinary_reply),
     };
     let item = Rc::new(DialogItem {
         recovered,
@@ -3977,15 +4109,42 @@ pub(crate) fn recovery_blocks_background(surface: &Surface, window: NodeId) -> b
     dialog_in_window(surface, window, |d| d.recovered.is_some()).is_some()
 }
 
-/// The current, same-window recovery overlay. Closing keeps the background
+/// UIA shields owned alerts through fade-out without opting ordinary save
+/// errors into recovery's composition, drag or backdrop policy.
+pub(crate) fn uia_blocks_background(surface: &Surface, window: NodeId) -> bool {
+    dialog_in_window(surface, window, DialogItem::has_uia).is_some()
+}
+
+/// The current, same-window accessible overlay. Closing keeps the background
 /// shielded until the overlay is actually removed.
 pub(crate) fn recovery_accessibility(
     surface: &Surface,
     window: NodeId,
 ) -> Option<RecoveryAccessibility> {
     let dialog = dialog_in_window(surface, window, DialogItem::takes_input)?;
-    dialog.recovered.as_ref()?;
-    Some(RecoveryAccessibility(dialog))
+    dialog.has_uia().then_some(RecoveryAccessibility(dialog))
+}
+
+#[cfg(test)]
+pub(crate) fn show_failure_for_access_test(
+    surface: &Rc<Surface>,
+    owned: bool,
+) -> oneshot::Receiver<String> {
+    let options = nsh_base::alert_dialog()
+        .title("保存失败")
+        .description("文件已更改。\n保存未完成，编辑内容仍在。")
+        .action("retry", "重试")
+        .action("save-as", "另存为")
+        .cancel("cancel", "取消")
+        .close_on_escape(true);
+    let dialog = save_failure_dialog(options).unwrap();
+    let (sender, reply) = oneshot::channel();
+    if owned {
+        show_save_failure_item(surface, ROOT_ID, &dialog, sender).unwrap();
+    } else {
+        show_dialog_item(surface, ROOT_ID, &dialog, None).unwrap();
+    }
+    reply
 }
 
 #[cfg(test)]
@@ -4317,6 +4476,10 @@ impl RecoveryAccessibility {
         self.0.is_workspace_recycle()
     }
 
+    pub(crate) fn is_save_failure(&self) -> bool {
+        matches!(&self.0.reply, DialogReply::SaveFailure { .. })
+    }
+
     pub(crate) fn is_file_overwrite(&self) -> bool {
         matches!(
             &self.0.reply,
@@ -4332,10 +4495,16 @@ impl RecoveryAccessibility {
     }
 
     pub(crate) fn title(&self) -> Option<&str> {
+        if let DialogReply::SaveFailure { title, .. } = &self.0.reply {
+            return title.as_deref();
+        }
         self.0.recovered.as_ref()?.title.as_deref()
     }
 
     pub(crate) fn description(&self) -> Option<&str> {
+        if let DialogReply::SaveFailure { description, .. } = &self.0.reply {
+            return description.as_deref();
+        }
         self.0.recovered.as_ref()?.description.as_deref()
     }
 
@@ -5139,6 +5308,43 @@ mod tests {
         assert!(find_dialog(&surface, recovery).is_none());
         assert!(dialog.closing.get());
         assert_eq!(reply.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    }
+
+    #[test]
+    fn save_failure_requires_exact_actions_and_escape_cancels() {
+        let alert = || {
+            nsh_base::alert_dialog()
+                .title("Error")
+                .description("Details")
+        };
+        assert!(
+            save_failure_dialog(
+                alert()
+                    .action("save-as", "Save")
+                    .action("retry", "Retry")
+                    .cancel("cancel", "Cancel")
+            )
+            .is_none()
+        );
+        assert!(
+            save_failure_dialog(
+                alert()
+                    .destructive("retry", "Retry")
+                    .action("save-as", "Save")
+                    .cancel("cancel", "Cancel")
+            )
+            .is_none()
+        );
+        let surface = Surface::new(Environment {
+            reduce_motion: true,
+            ..Environment::default()
+        });
+        let mut reply = show_failure_for_access_test(&surface, true);
+        dialog_in_window(&surface, ROOT_ID, DialogItem::takes_input)
+            .unwrap()
+            .escape();
+        surface.ui_thread().dispatch_pending_calls();
+        assert_eq!(reply.try_recv().unwrap(), "cancel");
     }
 
     #[test]
