@@ -19,6 +19,36 @@ SEED_SHA = "bc4f35a56bc66fd4b2b8f010f9c0a700045ad3fab1bda4a07924504ed5bcc653"
 ACTIVE_SHA = "1ae4ca6b2f061340579133aec3ffc6a9d92ee9ddbba4b2b4c64f5bdb0596346e"
 
 
+def prepare_mode(base, arm, shared_files, seed):
+    seed(base, "single-rich")
+    plan = json.loads((base / "seed.json").read_bytes())
+    recovery = Path(plan["env"]["LOCALAPPDATA"]) / "texzi" / "recovery" / "900000010.json"
+    record = json.loads(recovery.read_bytes())
+    tabs = record["tabs"]
+    require(record["active"] == 1 and [t["id"] for t in tabs] == [1, 2, 3, 4] and
+            all(t["view"]["rich"] is True for t in tabs), "unexpected expert seed")
+    stamp = recovery.stat().st_mtime_ns
+    for tab, name in zip(tabs, plan["expectedMainTabFiles"], strict=True):
+        path = shared_files / name
+        require(file_id(path)["sha256"] == plan["files"]["fixtures/"+name]["sha256"].lower(),
+                "shared file differs from expert seed")
+        raw = str(path).encode("utf-16-le")
+        tab["path"] = [int.from_bytes(raw[i:i+2], "little") for i in range(0,len(raw),2)]
+        if tab["id"] != record["active"]:
+            tab["view"]["rich"] = arm == "background-rich"
+    encode = lambda doc: json.dumps(doc, separators=(",",":")).encode("ascii")
+    recovery.write_bytes(encode(record))
+    os.utime(recovery, ns=(stamp, stamp))
+    actual = json.loads(recovery.read_bytes())
+    require(actual == record, "restore record differs on readback")
+    modes = [t["view"]["rich"] for t in actual["tabs"]]
+    for t in actual["tabs"][1:]:
+        t["view"]["rich"] = True
+    return plan, {"richByTab":modes, "active":record["active"], "record":file_id(recovery),
+                  "allRichNormalizedSha":qa["digest"](encode(actual)),
+                  "settings":file_id(recovery.parent.parent/"settings.json")}
+
+
 def pair(root, report):
     desk = qa["Session"]()
     session = desk.check()
@@ -70,15 +100,15 @@ def pair(root, report):
         require(isinstance(rows,list), "inventory schema")
         return rows, dict(begin=start,end=end)
 
-    for name in ("single-small","single-rich"):
+    shared_files = root / "background-rich" / "fixtures"
+    for name in ("background-rich","background-source"):
         arm = {"arm":name,"queries":[],"activeBody":None,"editable":None}
         report["arms"].append(arm)
         base = root / name
-        seed(base,name)
-        plan = json.loads((base/"seed.json").read_bytes())
+        plan,arm["seedMode"] = prepare_mode(base,name,shared_files,seed)
         require(plan["activeSha256"].lower() == ACTIVE_SHA and plan["restoreAllArgs"] == [], "activity seed")
         arm["seed"] = file_id(base/"seed.json")
-        fixtures = sorted((base/"fixtures").glob("*.md"))
+        fixtures = sorted(shared_files.glob("*.md"))
         arm["sourceFiles"] = {p.name:file_id(p) for p in fixtures}
         require([p.name for p in fixtures] == plan["expectedMainTabFiles"] and
                 all(file_id(p)["sha256"] == plan["files"]["fixtures/"+p.name]["sha256"].lower() for p in fixtures),
@@ -156,6 +186,9 @@ def pair(root, report):
                 "clean exit / fixture verification")
     a,b = report["arms"]
     require(a["client"]==b["client"] and a["dpi"]==b["dpi"], "client or dpi differ")
+    require(a["sourceFiles"]==b["sourceFiles"] and
+            a["seedMode"]["allRichNormalizedSha"]==b["seedMode"]["allRichNormalizedSha"] and
+            a["seedMode"]["settings"]==b["seedMode"]["settings"], "extra differences in recovery inputs")
 
 
 if __name__=="__main__":
