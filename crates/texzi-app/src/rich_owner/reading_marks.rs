@@ -65,7 +65,14 @@ fn has_text_row(node: &Node) -> bool {
     node.is_textblock() || node.content().iter().any(has_text_row)
 }
 
+#[cfg(test)]
+thread_local! {
+    static LIST_MARK_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn list_item_offsets(source: &str) -> Option<Vec<usize>> {
+    #[cfg(test)]
+    LIST_MARK_PARSES.set(LIST_MARK_PARSES.get() + 1);
     let ast = markdown::to_mdast(source, &ParseOptions::gfm()).ok()?;
     let [mdast::Node::List(list)] = ast.children()?.as_slice() else {
         return None;
@@ -80,6 +87,87 @@ fn list_item_offsets(source: &str) -> Option<Vec<usize>> {
 mod tests {
     use super::*;
     use crate::rich_projection::manager;
+    use nsh_base::rich_editor::state::{EditorState, EditorStateConfig};
+    use std::fmt::Write;
+
+    fn mark_pairs(projection: &Projection) -> Vec<(u32, u32)> {
+        let (count, labels) = marks(projection);
+        assert_eq!(count as usize, labels.len());
+        labels
+            .into_iter()
+            .map(|mark| (mark.position, mark.line))
+            .collect()
+    }
+
+    #[test]
+    fn plain_typing_reuses_source_offsets_for_unchanged_lists() {
+        const ROWS: usize = 18;
+        const INSERTIONS: [&str; 4] = ["X", "汉", "🙂", "Y"];
+        let m = manager();
+        let run = |lists| {
+            let mut source = "First paragraph".to_owned();
+            for row in 0..ROWS {
+                write!(source, "\n\nDivider {row}\n\n").unwrap();
+                if lists {
+                    match row % 3 {
+                        0 => write!(source, "- Item {row}\n- Tail {row}").unwrap(),
+                        1 => write!(source, "1. Item {row}\n2. Tail {row}").unwrap(),
+                        _ => write!(source, "- [ ] Item {row}\n- [x] Tail {row}").unwrap(),
+                    }
+                } else {
+                    write!(source, "Item {row}\n\nTail {row}").unwrap();
+                }
+            }
+            let mut p = Projection::parse(m.schema(), source.clone()).unwrap();
+            LIST_MARK_PARSES.set(0);
+            let mut previous = mark_pairs(&p);
+            assert_eq!(previous.len(), 1 + ROWS * 3);
+            let initial = LIST_MARK_PARSES.replace(0);
+            let mut reparses = Vec::new();
+            let mut at = "First ".len();
+            for inserted in INSERTIONS {
+                let state = EditorState::create(
+                    EditorStateConfig::new(m.schema().clone()).doc(p.doc.clone()),
+                )
+                .unwrap();
+                let pos = p.rich_position(at).unwrap();
+                let mut tr = state.tr();
+                tr.insert_text(inserted, Some(pos), Some(pos));
+                let (next, applied) = state.apply_transaction(tr).unwrap();
+                let (edits, verified) = p
+                    .transaction_edits_with_projection(next.doc(), &applied)
+                    .unwrap();
+                assert_eq!(edits, vec![(at..at, inserted.to_owned())]);
+                p = verified.expect("literal input projects only the first paragraph");
+                source.insert_str(at, inserted);
+                at += inserted.len();
+
+                LIST_MARK_PARSES.set(0);
+                let current = mark_pairs(&p);
+                reparses.push(LIST_MARK_PARSES.replace(0));
+                let full = Projection::parse(m.schema(), source.clone()).unwrap();
+                assert_eq!(p.source, source);
+                assert_eq!(p.doc, full.doc);
+                assert_eq!(current, mark_pairs(&full));
+                let shift = inserted.encode_utf16().count() as u32;
+                assert_eq!(current[0], previous[0]);
+                for ((pos, line), (old_pos, old_line)) in current[1..].iter().zip(&previous[1..]) {
+                    assert_eq!((*pos, *line), (*old_pos + shift, *old_line));
+                    assert_eq!(
+                        p.source_position(*pos as usize),
+                        full.source_position(*pos as usize)
+                    );
+                }
+                previous = current;
+            }
+            (initial, reparses)
+        };
+        let paragraphs = run(false);
+        let lists = run(true);
+        eprintln!("list mark parser calls: paragraphs={paragraphs:?}, lists={lists:?}");
+        assert_eq!(paragraphs, (0, vec![0; INSERTIONS.len()]));
+        assert_eq!(lists, (ROWS, vec![0; INSERTIONS.len()]));
+    }
 
     #[test]
     fn all_heading_levels_mark_an_empty_editable_row_and_keep_hidden_source_lines() {
