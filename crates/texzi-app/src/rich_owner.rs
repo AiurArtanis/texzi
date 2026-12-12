@@ -22,6 +22,7 @@ pub(crate) use quiet_edit::todo::{can_toggle_tasks, toggle_selected as toggle_qu
 mod quiet_move;
 mod wiki;
 pub(crate) use wiki::{WikiActivation, WikiDestination, WikiError, WikiIndex, WikiLink};
+pub(crate) mod mark_preview;
 mod reading_marks;
 mod slash;
 use crate::{

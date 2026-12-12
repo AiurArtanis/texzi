@@ -409,3 +409,50 @@ fn selected_commands_keep_reversed_anchors_bare_url_and_one_undo() {
     check(&mut f, 2, (0, 1));
     f.save("undo restores underscores", &authored);
 }
+
+#[test]
+fn bold_preview_belongs_only_to_the_original_synchronous_dispatch() {
+    use crate::rich_owner::mark_preview::take;
+    let mut f = Workbench::open("alpha beta\n");
+    f.select("alpha", "alpha", true);
+    f.run(|source, gate| {
+        let session = gate.session();
+        let state = session.state();
+        let snapshot = source.snapshot().unwrap();
+        let old = Projection::parse(state.schema(), snapshot.rope.to_string()).unwrap();
+        let prepare = || {
+            let mut tr = transaction(&state, "bold").unwrap();
+            let result = super::super::preflight(&old, &tr).unwrap();
+            let preview = gate
+                .prepare_bold_preview(&state, &old, &mut tr, result)
+                .unwrap();
+            (tr, preview)
+        };
+        let raw = "**alpha** beta\n";
+        let use_on_live = |tr: &Transaction, bytes: &str| {
+            gate.with_visible_projection(snapshot.revision, |p| {
+                take(p, tr.doc(), std::slice::from_ref(tr), bytes).is_some()
+            })
+            .unwrap()
+        };
+        let (tr, ticket) = prepare();
+        drop(ticket);
+        assert!(!use_on_live(&tr, raw));
+        let (tr, _ticket) = prepare();
+        assert!(!use_on_live(&tr, "__alpha__ beta\n"));
+        let (tr, _ticket) = prepare();
+        assert!(take(&old, tr.doc(), std::slice::from_ref(&tr), raw).is_none());
+        let (tr, _ticket) = prepare();
+        assert!(use_on_live(&tr, raw));
+        assert!(!use_on_live(&tr, raw));
+        let (tr, _ticket) = prepare();
+        let mut change = state.tr();
+        change.set_selection(TextSelection::create(state.doc(), 1, Some(6)));
+        session.dispatch(change).unwrap();
+        assert!(!use_on_live(&tr, raw));
+    });
+    f.command("texzi.markdown.bold").unwrap();
+    f.save("fresh", "**alpha** beta\n");
+    f.undo(true);
+    f.save("undo", "alpha beta\n");
+}

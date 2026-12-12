@@ -426,7 +426,7 @@ fn build(
     Ok(Ok(tr))
 }
 
-fn preflight(projection: &Projection, tr: &Transaction) -> Result<(), String> {
+fn preflight(projection: &Projection, tr: &Transaction) -> Result<Projection, String> {
     tr.doc().check().map_err(|e| e.to_string())?;
     let (edits, verified) =
         projection.transaction_edits_with_projection(tr.doc(), std::slice::from_ref(tr))?;
@@ -451,7 +451,7 @@ fn preflight(projection: &Projection, tr: &Transaction) -> Result<(), String> {
     {
         return Err("命令结果的选区不能映射到源码，原文未变".into());
     }
-    Ok(())
+    Ok(next)
 }
 
 fn execute(
@@ -481,7 +481,14 @@ fn execute(
         Err(form) => return Ok(Outcome::Form(form)),
     };
     tr.set_origin(TransactionOrigin::User);
-    preflight(&projection, &tr)?;
+    let verified = preflight(&projection, &tr)?;
+    // Only this synchronous dispatch may borrow the already checked parse.
+    let preview = if id == "texzi.markdown.bold" && gate.owns_source_view(source) {
+        gate.prepare_bold_preview(&state, &projection, &mut tr, verified)
+    } else {
+        drop(verified);
+        None
+    };
     let expected = tr.doc().clone();
     let expected_selection = tr.selection().to_json();
     let expected_marks = tr
@@ -492,6 +499,7 @@ fn execute(
     gate.status.set(String::new());
     let session = gate.session();
     session.dispatch(tr).map_err(|e| e.to_string())?;
+    drop(preview);
     let status = gate.status.get();
     if !status.is_empty() {
         return Err(status);

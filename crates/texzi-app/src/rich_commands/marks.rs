@@ -290,7 +290,12 @@ pub(crate) fn verified_edits(
         }
     }
     raw.push_str(&p.source[last..]);
-    let verified = Projection::parse(next.ty().schema(), raw)?;
+    // Recompute every source edit, including references and removals. Only
+    // the final parse of the exact same complete candidate can be shared.
+    let verified = match crate::rich_owner::mark_preview::take(p, next, applied, &raw) {
+        Some(preview) => preview,
+        None => Projection::parse(next.ty().schema(), raw)?,
+    };
     if &verified.doc != next {
         return Err(PROTECTED.into());
     }
