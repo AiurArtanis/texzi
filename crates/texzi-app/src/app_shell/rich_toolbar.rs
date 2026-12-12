@@ -240,16 +240,25 @@ fn format_tool(
 pub(super) struct SelectionTarget {
     session: EditorSession,
     revision: u64,
+    store_revision: Option<u64>,
     selection: Selection,
 }
 
 impl SelectionTarget {
+    // An external edit can rebuild EditorState at revision zero in the same
+    // session. Bind a delayed action to the Store version actually on screen.
+    fn store_revision(doc: &Document) -> Option<u64> {
+        let revision = doc.source.body_snapshot()?.revision.0;
+        doc.gate.with_visible_projection(revision, |_| revision)
+    }
+
     pub(super) fn capture(doc: &Document) -> Self {
         let session = doc.gate.session();
         let state = session.state();
         Self {
             session,
             revision: state.revision(),
+            store_revision: Self::store_revision(doc),
             selection: state.selection().clone(),
         }
     }
@@ -260,6 +269,9 @@ impl SelectionTarget {
         self.session == session
             && self.revision == state.revision()
             && &self.selection == state.selection()
+            && self
+                .store_revision
+                .is_some_and(|revision| Self::store_revision(doc) == Some(revision))
     }
 }
 
