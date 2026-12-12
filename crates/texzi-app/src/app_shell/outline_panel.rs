@@ -1480,8 +1480,11 @@ mod tests {
             .child(super::super::groups(shell))
     }
 
+    const RESIZE: &str = "texzi.editor.outline.resize";
+
     #[derive(Default)]
     struct Mounted {
+        handles: BTreeMap<NodeId, nsh_core::Accessibility>,
         labels: BTreeMap<NodeId, String>,
         anchors: BTreeMap<NodeId, String>,
         selected: BTreeSet<NodeId>,
@@ -1498,6 +1501,9 @@ mod tests {
                     for item in batch.items {
                         match item {
                             MountItem::ViewProps { id, props } => {
+                                if props.test_id.as_deref() == Some(RESIZE) {
+                                    self.handles.insert(id, props.accessibility.clone());
+                                }
                                 if props.accessibility.state.selected {
                                     self.selected.insert(id);
                                 } else {
@@ -1522,6 +1528,7 @@ mod tests {
                                 }
                             }
                             MountItem::Delete { id } => {
+                                self.handles.remove(&id);
                                 self.labels.remove(&id);
                                 self.anchors.remove(&id);
                                 self.selected.remove(&id);
@@ -1627,6 +1634,37 @@ mod tests {
                 .iter()
                 .find_map(|(&id, value)| (value == tag).then_some(id))
                 .unwrap()
+        }
+
+        fn check_width(&self, core: &Core<ApproxTextEngine>, expected: f32) {
+            let handle = &self.handles[&self.anchor(RESIZE)];
+            assert_eq!(handle.role, AccessibilityRole::Adjustable);
+            let value = handle.value.as_ref().expect("adjustable width in DIP");
+            assert_eq!(
+                (value.min, value.max, value.now),
+                (Some(180.0), Some(340.0), Some(expected))
+            );
+            assert_eq!(
+                self.widths(core, "texzi.editor.accessory.surface"),
+                [expected]
+            );
+        }
+
+        fn adjust_width(&mut self, core: &mut Core<ApproxTextEngine>, action: &str, expected: f32) {
+            let handle = self.anchor(RESIZE);
+            assert!(
+                self.handles[&handle]
+                    .actions
+                    .iter()
+                    .any(|a| a.name.as_ref() == action)
+            );
+            assert!(core.component_event(
+                handle,
+                EventKind::AccessibilityAction,
+                &EventPayload::Map(vec![("actionName", PayloadValue::Str(action.into()))]),
+            ));
+            self.settle(core);
+            self.check_width(core, expected);
         }
 
         fn drag_outline(&mut self, core: &mut Core<ApproxTextEngine>, delta: f32) {
@@ -1786,6 +1824,7 @@ mod tests {
         };
         let before = snapshot(&mut core);
         assert_eq!(mounted.count(SURFACE), 0);
+        assert_eq!(mounted.count(RESIZE), 0);
         assert_eq!((mounted.count(PRIMARY), mounted.count(SECONDARY)), (1, 1));
         for (second, tag) in [(true, SECONDARY), (false, PRIMARY)] {
             let node = mounted.anchor(tag);
@@ -1797,7 +1836,12 @@ mod tests {
             let card = core.measure(mounted.anchor(SURFACE)).unwrap();
             assert_eq!(card.page.x > window.width * 0.5, second);
             assert_eq!(snapshot(&mut core), before);
+            assert_eq!(mounted.count(RESIZE), 0);
         }
+        core.set_viewport(size(px(960.0), px(420.0)));
+        mounted.settle(&mut core);
+        assert_eq!((mounted.count(PRIMARY), mounted.count(SECONDARY)), (1, 1));
+        assert_eq!(mounted.count(RESIZE), 0);
     }
 
     #[test]
@@ -1840,6 +1884,7 @@ mod tests {
         assert!(panels[0] > groups[0], "split Outline stays on the right");
         assert_eq!(panels[1], groups[1], "code Minimap follows the preference");
         assert_eq!(mounted.widths(&core, RULER), [40.0]);
+        assert_eq!(mounted.count(RESIZE), 0);
         assert!(mounted.labels.values().any(|name| name == "缩略图滚动位置"));
         mounted.press(&mut core, "测试读取两组位置");
         let (old_top, outline_head) = VIEWPORTS.take().unwrap();
@@ -1950,12 +1995,19 @@ mod tests {
         assert!(collapsed.frame.size.height.0 + 100.0 < panel.frame.size.height.0);
         mounted.press(&mut core, "折叠或展开 第一章");
 
+        mounted.check_width(&core, 234.0);
+        mounted.adjust_width(&mut core, "increment", 242.0);
+        mounted.adjust_width(&mut core, "decrement", 234.0);
         mounted.drag_outline(&mut core, -250.0);
-        assert_eq!(mounted.widths(&core, SURFACE), [340.0]);
+        mounted.check_width(&core, 340.0);
+        mounted.adjust_width(&mut core, "increment", 340.0);
         mounted.press(&mut core, "测试将大纲移左");
         assert!(mounted.left_edges(&core, SURFACE)[0] < panel.page.x.0);
         mounted.drag_outline(&mut core, -250.0);
-        assert_eq!(mounted.widths(&core, SURFACE), [180.0]);
+        mounted.check_width(&core, 180.0);
+        mounted.adjust_width(&mut core, "decrement", 180.0);
+        mounted.adjust_width(&mut core, "increment", 188.0);
+        mounted.adjust_width(&mut core, "decrement", 180.0);
 
         core.set_viewport(size(px(540.0), px(420.0)));
         mounted.settle(&mut core);
@@ -1972,6 +2024,7 @@ mod tests {
         ));
         mounted.settle(&mut core);
         assert_eq!(mounted.count(SURFACE), 1);
+        assert_eq!(mounted.count(RESIZE), 0);
         assert_eq!(
             mounted.widths(&core, "texzi.editor.reading-column"),
             reading
@@ -1983,6 +2036,10 @@ mod tests {
         ));
         mounted.settle(&mut core);
         assert_eq!(mounted.count(SURFACE), 0);
+        core.set_viewport(size(px(500.0), px(420.0)));
+        mounted.settle(&mut core);
+        assert_eq!(mounted.widths(&core, RULER), [40.0]);
+        assert_eq!(mounted.count(RESIZE), 0);
     }
 
     #[test]
