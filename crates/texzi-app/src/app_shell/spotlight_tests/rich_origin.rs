@@ -223,6 +223,16 @@ fn a_changed_revision_composition_or_stale_owner_cannot_restore_an_old_rich_sele
 
 #[test]
 fn title_file_save_returns_the_same_rich_input_after_writing_the_selection() {
+    title_save(true, false);
+}
+
+#[test]
+fn title_save_does_not_focus_an_uncaptured_input_or_interrupt_spotlight() {
+    title_save(false, false);
+    title_save(true, true);
+}
+
+fn title_save(captured: bool, interrupt: bool) {
     use crate::app_shell::title_menu;
     use crate::native_menu::MenuGroup;
     use nsh_core::{EventKind, EventPayload, Point, PressEvent, keymap::Modifiers};
@@ -253,7 +263,7 @@ fn title_file_save_returns_the_same_rich_input_after_writing_the_selection() {
     h.core
         .component_event(editor, EventKind::Focus, &EventPayload::None);
     h.settle();
-    checked(&mut h, |s| {
+    checked(&mut h, move |s| {
         let doc = s.current().unwrap();
         assert_eq!(doc.editing_focus.get(), Some(true));
         let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
@@ -272,6 +282,7 @@ fn title_file_save_returns_the_same_rich_input_after_writing_the_selection() {
         );
         // The windowless Core cannot query a Win32 receiver. Enter at the
         // controlled File group and dispatch the real mounted item's Press.
+        title_menu::TEST_SAVE_BODY.set(captured.then(|| doc.body.node().unwrap()));
         s.open_title_menu
             .set(Some(title_menu::Selection::Group(MenuGroup::File)));
     });
@@ -291,6 +302,7 @@ fn title_file_save_returns_the_same_rich_input_after_writing_the_selection() {
         .component_event(save, EventKind::Focus, &EventPayload::None);
     h.settle();
     h.focus_request = None;
+    h.focus_log.clear();
     assert!(h.core.component_event(
         save,
         EventKind::Press,
@@ -301,6 +313,10 @@ fn title_file_save_returns_the_same_rich_input_after_writing_the_selection() {
             clicks: 1,
         })
     ));
+    h.settle();
+    if interrupt {
+        h.reopen();
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         h.settle();
@@ -340,5 +356,17 @@ fn title_file_save_returns_the_same_rich_input_after_writing_the_selection() {
         "saved alXpha beta; selection=(4,1); original={editor:?} focus={:?}",
         h.focus_request
     );
-    assert_eq!(h.focus_request, Some(editor));
+    for node in &h.focus_log {
+        eprintln!("focus {node}: {:?}", h.control_labels.get(node));
+    }
+    if captured && !interrupt {
+        assert_eq!(h.focus_request, Some(editor));
+        assert_eq!(h.focus_log.iter().filter(|&&id| id == editor).count(), 1);
+    } else {
+        assert!(!h.focus_log.contains(&editor));
+        if interrupt {
+            assert_eq!(h.state().panel, crate::app_shell::SPOTLIGHT_PANEL);
+            assert_eq!(h.focus_request, Some(h.input.unwrap()));
+        }
+    }
 }

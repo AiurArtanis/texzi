@@ -2498,6 +2498,39 @@ pub struct TextMenuTarget {
     receiver: nsh_core::NodeId,
 }
 
+impl TextMenuTarget {
+    /// Only resume the saved editor if its window still owns the foreground
+    /// and no other control currently has focus.
+    pub fn restore_saved_editor(self, editor: nsh_core::NodeId) -> bool {
+        let Some(surface) = crate::surface::task_surface() else {
+            return false;
+        };
+        let Some(receiver) = surface.view(self.receiver) else {
+            return false;
+        };
+        let hwnd = crate::app_window::hwnd_showing(&surface, &receiver);
+        if hwnd == Default::default()
+            || crate::window::foreground() != hwnd
+            || crate::text_input::focused(&surface).is_some()
+            || crate::keyboard::focused_in(
+                &surface,
+                crate::app_window::window_of(&surface, &receiver),
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let mut node = Some(receiver);
+        while let Some(view) = node {
+            if view.id() == editor {
+                return finish_text_menu(self, None);
+            }
+            node = view.parent_view();
+        }
+        false
+    }
+}
+
 /// Captures the original field or key receiver on the engine's UI thread.
 pub fn focused_text_menu_target(host: nsh_core::NodeId) -> Option<TextMenuTarget> {
     let surface = crate::surface::task_surface()?;

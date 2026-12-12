@@ -207,6 +207,77 @@ pub(super) fn anchored(shell: Rc<Shell>, icon: impl IntoElement) -> impl IntoEle
         }))
 }
 
+// The native receiver is opaque. A mounted test without an HWND can supply
+// its own editor body instead, and observe the resulting Core focus command.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_SAVE_BODY: Cell<Option<nsh_core::NodeId>> = const { Cell::new(None) };
+}
+
+enum SaveReceiver {
+    Native(nsh_platform_windows::TextMenuTarget),
+    #[cfg(test)]
+    Mounted,
+}
+
+fn select_save(shell: &Rc<Shell>, id: &str) {
+    let (generation, target) = close(shell);
+    shell.run_checked(id, |shell| {
+        let was_saving = shell.saving_explicitly.get();
+        shell.run_ready(id);
+        let Some(doc) = shell.current() else { return };
+        let (Some(path), Some(body)) = (doc.path.get(), doc.body.node()) else {
+            return;
+        };
+        if was_saving || !shell.panel.get().is_empty() {
+            return;
+        }
+        let receiver = match target {
+            Some(target) => SaveReceiver::Native(target),
+            #[cfg(test)]
+            None if TEST_SAVE_BODY.take() == Some(body) => SaveReceiver::Mounted,
+            None => return,
+        };
+        let rich = doc.displayed_rich();
+        let second = shell.second_active.get();
+        let quick = shell.quick_generation.get();
+        let shell = Rc::clone(shell);
+        spawn(async move {
+            let _ = next_frame().await;
+            if shell.title_menu_generation.get() != generation
+                || shell.open_title_menu.get().is_some()
+                || shell.quick_generation.get() != quick
+                || !shell.panel.get().is_empty()
+                || shell.modal.get()
+                || shell.handoff_pending.get()
+                || shell.window.state().is_some_and(|w| !w.focused)
+                || shell.second_active.get() != second
+                || shell
+                    .current()
+                    .is_none_or(|current| !Rc::ptr_eq(&doc, &current))
+                || doc.body.node() != Some(body)
+                || doc.displayed_rich() != rich
+                || doc.gate.busy()
+                || doc.controls.open()
+                || doc.path.get().as_ref() != Some(&path)
+            {
+                return;
+            }
+            match receiver {
+                SaveReceiver::Native(target) => {
+                    let _ = run_on_main_thread(move || target.restore_saved_editor(body)).await;
+                }
+                #[cfg(test)]
+                SaveReceiver::Mounted => doc
+                    .rich_reference
+                    .api::<nsh_base::rich_editor::view::RichEditorApi>()
+                    .unwrap()
+                    .focus(),
+            }
+        });
+    });
+}
+
 fn menu_surface() -> View {
     view().w_full().p(px(6.0)).gap(px(2.0))
 }
@@ -395,13 +466,15 @@ fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
                     command.name.clone(),
                     shortcut,
                     disabled,
-                    role.is_none(),
+                    role.is_none() && id != "texzi.file.save",
                     move || {
                         if let Some(role) = role {
                             let (generation, target) = close(&run);
                             if let Some(target) = target {
                                 finish(&run, generation, target, Some(role));
                             }
+                        } else if id == "texzi.file.save" {
+                            select_save(&run, id);
                         } else {
                             run.run(id);
                         }

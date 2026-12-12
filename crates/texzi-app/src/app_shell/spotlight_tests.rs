@@ -110,6 +110,7 @@ struct Harness {
     shell: Option<Rc<Shell>>,
     keys: Option<Arc<Keymap>>,
     focus_request: Option<NodeId>,
+    focus_log: Vec<NodeId>,
     control_labels: HashMap<NodeId, String>,
     drawer_close: Option<NodeId>,
     first_tab: Option<NodeId>,
@@ -162,6 +163,7 @@ impl Harness {
             shell: None,
             keys: None,
             focus_request: None,
+            focus_log: vec![],
             control_labels: HashMap::new(),
             drawer_close: None,
             first_tab: None,
@@ -305,6 +307,7 @@ impl Harness {
                             command: Command::Focus,
                         } => {
                             self.focus_request = Some(id);
+                            self.focus_log.push(id);
                         }
                         MountItem::Command {
                             command: Command::Desktop(command),
