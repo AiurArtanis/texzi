@@ -56,14 +56,14 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,au
     ns=poll("panel",lambda a:len(exact(a,scope))==1 and bool(results(a)))
     save(ns,"open")
     require(len(exact(ns,scope))==1,"file scope not bound")
-    if not results(ns) and "selected" not in exact(ns,scope)[0].get("states",[]):
+    if "selected" not in exact(ns,scope)[0].get("states",[]):
         action(ns,scope)
-        ns=poll("results",lambda a:bool(results(a)))
+        ns=poll("results",lambda a:len(exact(a,scope))==1 and "selected" in exact(a,scope)[0].get("states",[]) and bool(results(a)))
         save(ns,"files")
     rec["stage"]="return-via-current-result"
     ns=snap("current-file-action")
     items=results(ns)
-    require(len(exact(ns,scope))==1 and len(items)==1,"open-file result unavailable")
+    require(len(exact(ns,scope))==1 and "selected" in exact(ns,scope)[0].get("states",[]) and len(items)==1 and sum(n.get("role")==items[0]["role"] and n.get("name")==items[0]["name"] for n in ns)==1,"open-file result unavailable")
     action(ns,items[0]["name"],items[0]["role"])
     ns=poll("after",book)
     save(ns,"after")
