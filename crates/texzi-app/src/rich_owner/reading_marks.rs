@@ -224,6 +224,53 @@ mod tests {
     }
 
     #[test]
+    fn item_edits_only_reparse_the_edited_list_among_identical_nested_lists() {
+        let m = manager();
+        let list = "* one\n  * child\n* __two__";
+        let raw = [list; 3].join("\n\nDivider\n\n");
+        let at = raw.match_indices("child").nth(1).unwrap().0 + 2;
+        let mut p = Projection::parse(m.schema(), raw.clone()).unwrap();
+        LIST_MARK_PARSES.set(0);
+        let original = mark_pairs(&p);
+        assert_eq!(LIST_MARK_PARSES.replace(0), 3);
+
+        for (end, text) in [(at, "汉"), (at + "汉".len(), "")] {
+            let state =
+                EditorState::create(EditorStateConfig::new(m.schema().clone()).doc(p.doc.clone()))
+                    .unwrap();
+            let mut tr = state.tr();
+            let pos = p.rich_position(at).unwrap();
+            if text.is_empty() {
+                tr.delete(pos, p.rich_position(end).unwrap()).unwrap();
+            } else {
+                tr.insert_text(text, Some(pos), Some(pos));
+            }
+            let (next, applied) = state.apply_transaction(tr).unwrap();
+            let (edits, verified) = p
+                .transaction_edits_with_projection(next.doc(), &applied)
+                .unwrap();
+            assert_eq!(edits, vec![(at..end, text.to_owned())]);
+            p = verified.expect("verified list text edit");
+            let mut expected = raw.clone();
+            expected.insert_str(at, text);
+            assert_eq!(p.source, expected);
+            LIST_MARK_PARSES.set(0);
+            let actual = mark_pairs(&p);
+            assert_eq!(LIST_MARK_PARSES.replace(0), 1);
+            let fresh = Projection::parse(m.schema(), expected).unwrap();
+            assert_eq!(p.doc, fresh.doc);
+            assert_eq!(actual, mark_pairs(&fresh));
+            for (pos, _) in actual {
+                assert_eq!(
+                    p.source_position(pos as usize),
+                    fresh.source_position(pos as usize)
+                );
+            }
+        }
+        assert_eq!(mark_pairs(&p), original);
+    }
+
+    #[test]
     fn editing_a_list_rebuilds_its_cached_source_offsets() {
         let m = manager();
         let raw = "Lead\n\n- one\n- two";

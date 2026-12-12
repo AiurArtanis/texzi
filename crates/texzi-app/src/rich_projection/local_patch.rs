@@ -160,9 +160,7 @@ pub(super) fn text_step(
                     if let Ok(mut projected) = Projection::parse_live(next, raw)
                         && &projected.doc == next
                     {
-                        if replacement.is_empty() && !range.is_empty() {
-                            reuse_list_offsets_after_delete(p, &mut projected, &range);
-                        }
+                        reuse_list_offsets(p, &mut projected, &range, &replacement);
                         if !generated.is_empty() {
                             projected
                                 .generated_spaces
@@ -179,40 +177,66 @@ pub(super) fn text_step(
 
 // The full parse above remains authoritative. Only transfer already computed
 // source-relative item offsets, never the old nodes, text maps or line numbers.
-fn reuse_list_offsets_after_delete(old: &Projection, new: &mut Projection, deleted: &Range<usize>) {
-    if old.blocks.len() != new.blocks.len() {
+fn reuse_list_offsets(
+    old: &Projection,
+    new: &mut Projection,
+    range: &Range<usize>,
+    inserted: &str,
+) {
+    if old.blocks.len() != new.blocks.len() || range.is_empty() == inserted.is_empty() {
         return;
     }
-    let plain = old.blocks.iter().any(|block| {
-        block.source.start < deleted.start
-            && deleted.end < block.source.end
-            && !block.opaque
-            && block.node.ty().name() == "paragraph"
-            && block.node.child_count() == 1
-            && block.node.child(0).marks().is_empty()
-            && block
-                .node
-                .child(0)
-                .text()
-                .is_some_and(|text| Some(text) == old.source.get(block.source.clone()))
+    let changed = if range.is_empty() {
+        inserted
+    } else {
+        &old.source[range.clone()]
+    };
+    let single = changed
+        .chars()
+        .next()
+        .is_some_and(|c| c.len_utf8() == changed.len() && !matches!(c, '\n' | '\r'));
+    if !single && !inserted.is_empty() {
+        return;
+    }
+    let eligible = old.blocks.iter().any(|block| {
+        if block.opaque || block.source.start >= range.start || range.end >= block.source.end {
+            return false;
+        }
+        match block.node.ty().name() {
+            "bulletList" | "orderedList" | "taskList" => single,
+            "paragraph" => {
+                inserted.is_empty()
+                    && block.node.child_count() == 1
+                    && block.node.child(0).marks().is_empty()
+                    && block
+                        .node
+                        .child(0)
+                        .text()
+                        .is_some_and(|text| Some(text) == old.source.get(block.source.clone()))
+            }
+            _ => false,
+        }
     });
-    if !plain {
+    if !eligible {
         return;
     }
+    // Match by ordinal and translated span, even for byte-identical siblings.
+    // The edited list (including all its nested items) must start cold.
     for (before, after) in old.blocks.iter().zip(&mut new.blocks) {
         let Some(offsets) = before.list_item_offsets.get() else {
             continue;
         };
-        let shift = if before.source.end <= deleted.start {
-            0
-        } else if before.source.start >= deleted.end {
-            deleted.len()
+        let expected = if before.source.end <= range.start {
+            before.source.clone()
+        } else if before.source.start >= range.end {
+            let translate = |at: usize| at - range.len() + inserted.len();
+            translate(before.source.start)..translate(before.source.end)
         } else {
             continue;
         };
-        if after.source == (before.source.start - shift..before.source.end - shift)
-            && before.node.ty().name() == after.node.ty().name()
+        if after.source == expected
             && old.source[before.source.clone()] == new.source[after.source.clone()]
+            && before.node == after.node
         {
             let _ = after.list_item_offsets.set(offsets.clone());
         }
