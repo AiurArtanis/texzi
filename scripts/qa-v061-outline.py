@@ -142,6 +142,7 @@ class Session:
         self.tid = bind_api(k, "GetCurrentThreadId", W.DWORD)
         self.sid = bind_api(k, "ProcessIdToSessionId", W.BOOL, W.DWORD, C.POINTER(W.DWORD))
         self.times = bind_api(k, "GetProcessTimes", W.BOOL, W.HANDLE, *([C.POINTER(W.FILETIME)] * 4))
+        self.owner_window = bind_api(u, "GetWindow", W.HWND, W.HWND, W.UINT)
         self.owner = bind_api(u, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
 
     def object_name(self, handle):
@@ -203,7 +204,7 @@ class Refused(Halt):
 
 
 def guide_cli(exe, env, *args):
-    permitted = {"status", "skills", "list-windows", "snapshot", "click", "scroll", "close-app"}
+    permitted = {"status", "skills", "list-windows", "snapshot", "click", "scroll", "set-value", "close-app"}
     require(args[0] in permitted and "--headed" not in args, "command outside semantic scope")
     p = subprocess.run([str(exe), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=22)
     try:
@@ -323,6 +324,7 @@ def scroll_evidence(ad,check,snap,rec):
 
 
 def observe(root, rec):
+    book = rec["case"] == "bookshelf-71"
     desk = Session()
     session = desk.check()
     prep = json.loads((root / "evidence/prepare.json").read_bytes())
@@ -383,7 +385,7 @@ def observe(root, rec):
     for key in ("LOCALAPPDATA","XDG_CONFIG_HOME"):
         env[key]=env["APPDATA"]
     (recovery/"95711.json").write_text(json.dumps(seed),encoding="utf-8")
-    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"modern","appearance.theme":"light","editor.minimap":"right"},"folders":{}}),encoding="utf-8")
+    (config/"settings.json").write_text(json.dumps({"version":1,"user":{"files.autoSave":"off","updates.checkOnStartup":False,"workbench.layout":"bookshelf" if book else "modern","appearance.theme":"light","editor.minimap":"right"},"folders":{}}),encoding="utf-8")
     original = [file_id(p) for p in (doc,guard)]
     rec["originalFiles"]=original
     rec["stage"]="launch"
@@ -473,32 +475,43 @@ def observe(root, rec):
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
-        rec["stage"]="outline-open"
-        nodes=snap("initial")
-        mounted_ids = {"texzi.editor.accessory.surface","texzi.editor.outline.scroll"}
-        if not any(autoid(n) in mounted_ids for n in nodes) and not any(n.get("name")=="H3 QA120 Gamma" for n in nodes):
-            invoke(nodes,"文档大纲")
-        for i in range(5):
-            if any(n.get("name")=="H3 QA120 Gamma" and visible(n) for n in nodes): break
-            time.sleep(.35)
-            nodes=snap("outline-ready-"+str(i))
-        require(all(len([n for n in nodes if n.get("name")==label and visible(n)])==1 for label in ("H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma")),"nested outline not visible and unique")
-        rec["stage"]="starting-caret"
-        old=position(nodes);require(len(old)==1,"initial caret not accessible")
-        rec["initialCaret"]=old[0]
-        goal="转到行与列，当前第 5 行第 5 列，快捷键 Ctrl+G"
-        require(old[0]!=goal,"caret already on target")
-        rec["stage"]="nested-heading-invoke"
-        invoke(nodes,"H3 QA120 Gamma")
-        rec["stage"]="source-caret-readback"
-        for i in range(4):
-            after=snap("after-"+str(i));pos=position(after)
-            if pos==[goal]:break
-            time.sleep(.35)
-        rec["finalCaret"]=pos
-        require(pos==[goal],"source caret differs from 5:5")
-        rec["stage"]="nested-heading-position-confirmed"
-        scroll_evidence(ad,check,snap,rec)
+        if book:
+            import runpy
+            suite = runpy.run_path(str(Path(__file__).with_name("qa_v061_bookshelf.py")))
+            def native_check(key):
+                pid = W.DWORD()
+                tid = desk.owner(int(key[2:]), C.byref(pid))
+                require(desk.generation(proc)==tick and desk.check()==session and tid and pid.value==proc.pid and
+                        desk.object_name(desk.desktop(tid)).lower()=="default", "native generation changed")
+            title = suite["bookshelf"](ad, snap, inventory, check, native_check, lambda hwnd:desk.owner_window(hwnd,4),
+                                       proc, instance, wid, title, folder, guard, rec, walk, autoid, visible, require, file_id)
+        else:
+            rec["stage"]="outline-open"
+            nodes=snap("initial")
+            mounted_ids = {"texzi.editor.accessory.surface","texzi.editor.outline.scroll"}
+            if not any(autoid(n) in mounted_ids for n in nodes) and not any(n.get("name")=="H3 QA120 Gamma" for n in nodes):
+                invoke(nodes,"文档大纲")
+            for i in range(5):
+                if any(n.get("name")=="H3 QA120 Gamma" and visible(n) for n in nodes): break
+                time.sleep(.35)
+                nodes=snap("outline-ready-"+str(i))
+            require(all(len([n for n in nodes if n.get("name")==label and visible(n)])==1 for label in ("H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma")),"nested outline not visible and unique")
+            rec["stage"]="starting-caret"
+            old=position(nodes);require(len(old)==1,"initial caret not accessible")
+            rec["initialCaret"]=old[0]
+            goal="转到行与列，当前第 5 行第 5 列，快捷键 Ctrl+G"
+            require(old[0]!=goal,"caret already on target")
+            rec["stage"]="nested-heading-invoke"
+            invoke(nodes,"H3 QA120 Gamma")
+            rec["stage"]="source-caret-readback"
+            for i in range(4):
+                after=snap("after-"+str(i));pos=position(after)
+                if pos==[goal]:break
+                time.sleep(.35)
+            rec["finalCaret"]=pos
+            require(pos==[goal],"source caret differs from 5:5")
+            rec["stage"]="nested-heading-position-confirmed"
+            scroll_evidence(ad,check,snap,rec)
     finally:
         if bound and proc.poll() is None:
             try:
@@ -518,10 +531,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":"outline-120","run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":"bookshelf-71" if mode=="bookshelf" else "outline-120","run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),
