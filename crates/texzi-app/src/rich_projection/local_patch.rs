@@ -112,8 +112,11 @@ pub(super) fn text_step(
         }
         super::heading_spaces::edge_spelling(&text, bounds, escape)
     });
-    let spellings = [(literal, Vec::new()), (escaped, Vec::new())]
-        .into_iter()
+    // Both candidates have no generated offsets. Keep the heading edge
+    // and encoded candidates distinct, even when their bytes coincide.
+    let distinct_escape = (escaped != literal).then_some((escaped, Vec::new()));
+    let spellings = std::iter::once((literal, Vec::new()))
+        .chain(distinct_escape)
         .chain(edges)
         .chain(std::iter::once_with(|| {
             // The general encoder escapes all literal ASCII punctuation, so
