@@ -203,7 +203,7 @@ class Refused(Halt):
 
 
 def guide_cli(exe, env, *args):
-    permitted = {"status", "skills", "list-windows", "snapshot", "click", "close-app"}
+    permitted = {"status", "skills", "list-windows", "snapshot", "click", "scroll", "close-app"}
     require(args[0] in permitted and "--headed" not in args, "command outside semantic scope")
     p = subprocess.run([str(exe), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=22)
     try:
@@ -267,11 +267,72 @@ def prepare(root, record):
     record["stage"] = "prepared"
 
 
+def scroll_evidence(ad,check,snap,rec):
+    ids = ("texzi.editor.outline.scroll","rich-editor-document-scroll")
+    def surface(nodes, key):
+        found = [n for n in nodes if autoid(n)==key and visible(n)]
+        return found[0] if len(found)==1 else None
+
+    def landmarks(container):
+        if container is None: return {}
+        result = {}
+        rect = container.get("bounds") or {}
+        for n in walk(container):
+            name = n.get("name") or ""
+            if not re.fullmatch(r"(?:H[123] )?(?:QA120 (?:Alpha|Beta|Gamma)|Chapter \d{2})",name):
+                continue
+            b = n.get("bounds") or {}
+            if visible(n) and "y" in b and rect["y"] <= b["y"] < rect["y"]+rect["height"]:
+                result.setdefault((n.get("role",""),name),[]).append(round(b["y"]-rect["y"],2))
+        return {" ".join(k):v[0] for k,v in result.items() if len(v)==1}
+
+    attempts=rec["independentScroll"]=[]
+    for key,other in (ids,ids[::-1]):
+        row={"target":key,"delivered":False,"targetMoved":None,"peerStable":None}
+        attempts.append(row)
+        nodes=snap("before-scroll-"+key)
+        n,peer=surface(nodes,key),surface(nodes,other)
+        if n is None or peer is None:
+            row["stop"]="two unique visible scroll surfaces unavailable"
+            break
+        ref=n.get("ref_id") or ""
+        if "Scroll" not in (n.get("available_actions") or []) or not re.fullmatch(r"@[^:]+:e\d+",ref):
+            row["stop"]="scoped scroll capability unavailable"
+            break
+        before,peer_before=landmarks(n),landmarks(peer)
+        row.update(ref=ref,before=before,peerBefore=peer_before)
+        check()
+        try:
+            outcome=ad("scroll",ref,"--direction","down","--amount","2")
+        except Refused as exc:
+            row["error"]=exc.report
+            break
+        row["delivered"]=True
+        if isinstance(outcome,dict):
+            row["providerVerified"]=outcome.get("verified") if isinstance(outcome.get("verified"),bool) else None
+        check()
+        after=snap("after-scroll-"+key)
+        a,pa=landmarks(surface(after,key)),landmarks(surface(after,other))
+        row.update(after=a,peerAfter=pa)
+        common=a.keys() & before.keys()
+        if common:
+            row["targetMoved"]=any(a[k] < before[k]-.5 for k in common)
+        if pa and peer_before:
+            row["peerStable"]=pa==peer_before
+        if row["peerStable"] is False: break
+
+
 def observe(root, rec):
     desk = Session()
     session = desk.check()
     prep = json.loads((root / "evidence/prepare.json").read_bytes())
     require(prep["stage"] == "prepared" and prep["runner"]["session"] == session, "different runner session")
+    acl = json.loads((root/"evidence/acl.json").read_bytes())
+    require(acl["ok"] and acl["rootProtected"] and acl["run"]==rec["run"] and len(acl["leaves"])==6,
+            "private scratch qualification missing")
+    private = (root/"private-observer").resolve(strict=True)
+    require(private.parent == root.resolve(strict=True) and not (private.stat().st_file_attributes & 0x400),
+            "private scratch changed")
     app = root / "texzi" / ("texzi-qa-" + uuid4().hex + ".exe")
     shutil.copyfile(root / "texzi/texzi-app.exe", app)
     candidates = list((root / "agent").rglob("agent-desktop.exe"))
@@ -280,8 +341,9 @@ def observe(root, rec):
     keep = {"SYSTEMROOT","WINDIR","PATH","PATHEXT","COMSPEC","PROGRAMFILES","PROGRAMFILES(X86)","PROGRAMW6432","PROGRAMDATA","SYSTEMDRIVE","PROCESSOR_ARCHITECTURE","NUMBER_OF_PROCESSORS","USERNAME","USERDOMAIN"}
     env = {k:v for k,v in os.environ.items() if k.upper() in keep}
     for k in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
-        target = root / k.lower()
-        target.mkdir()
+        target = private / k.lower()
+        require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
+                "private child not bound")
         env[k] = str(target)
     env["TMP"] = env["TEMP"]
     env["DO_NOT_TRACK"] = "1"
@@ -302,7 +364,7 @@ def observe(root, rec):
 
     rec["stage"] = "empty-application-inventory"
     require(inventory() == [], "owned name already present or inventory unknown")
-    project = root / "QA061";project.mkdir()
+    project = private / "QA061";project.mkdir()
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
     doc = project / "QA120-outline.md"
@@ -355,7 +417,7 @@ def observe(root, rec):
             require(tid and pid.value==proc.pid and desk.object_name(desk.desktop(tid)).lower()=="default","window owner changed")
         check();bound=True
         rec["identity"]={"pid":proc.pid,"creationFiletime":tick,"window":wid,"session":session,"titleDigest":digest(title.encode()),"uniqueImage":app.name}
-        readers = ((True, 48), (False, 48), (False, 22))
+        readers = ((False, 48),)
         selected_reader = None
 
         def snap(label):
@@ -373,6 +435,9 @@ def observe(root, rec):
                     data = ad(*args)
                 except Refused as exc:
                     attempt["error"] = exc.report
+                    state = Path(env["AGENT_DESKTOP_HOME"])
+                    attempt["privateState"] = {"storeLockExists":(state/"refstore.lock").is_file(),
+                                               "snapshotsDirExists":(state/"snapshots").is_dir()}
                     check()
                     attempt["afterBound"] = True
                     if index+1 < len(modes) and exc.safe_read_retry():
@@ -390,24 +455,33 @@ def observe(root, rec):
             def safe(n):
                 name=n.get("name") or ""
                 return name in ("文档大纲","关闭文档大纲","H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma","在 QA71-folder 中新建文件") or bool(re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",name)) or autoid(n) in ("texzi.editor.outline.scroll","rich-editor-document-scroll")
-            rec.setdefault("snapshots",{})[label]=[{"name":n.get("name") if safe(n) and not autoid(n) else None,"id":autoid(n),"role":n.get("role"),"actions":n.get("available_actions"),"states":n.get("states"),"bounds":n.get("bounds"),"ref":n.get("ref_id")} for n in nodes if safe(n)]
+            rec.setdefault("snapshots",{})[label]=[{"name":n.get("name") if safe(n) else None,"id":autoid(n),"role":n.get("role"),"actions":n.get("available_actions"),"states":n.get("states"),"bounds":n.get("bounds"),"ref":n.get("ref_id")} for n in nodes if safe(n)]
             return nodes
         def invoke(nodes,name):
             found=[n for n in nodes if n.get("role")=="button" and n.get("name")==name and visible(n)]
             require(len(found)==1,"missing or nonunique "+name)
             n=found[0];ref=n.get("ref_id")
-            require("Invoke" in (n.get("available_actions") or []) and isinstance(ref,str) and re.fullmatch(r"@[^:]+:e\d+",ref),"no unique scoped Invoke for "+name)
+            require("Click" in (n.get("available_actions") or []) and isinstance(ref,str) and re.fullmatch(r"@[^:]+:e\d+",ref),"no unique scoped click for "+name)
             check()
             rec.setdefault("actions",[]).append({"name":name,"ref":ref,"attempts":1,"returned":False})
-            ad("click",ref)
+            try:
+                ad("click",ref)
+            except Refused as exc:
+                rec["actions"][-1]["error"] = exc.report
+                raise
             rec["actions"][-1]["returned"]=True
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
         rec["stage"]="outline-open"
         nodes=snap("initial")
-        if not any(n.get("name")=="H3 QA120 Gamma" and visible(n) for n in nodes):
-            invoke(nodes,"文档大纲");time.sleep(.4);nodes=snap("outline-open")
+        mounted_ids = {"texzi.editor.accessory.surface","texzi.editor.outline.scroll"}
+        if not any(autoid(n) in mounted_ids for n in nodes) and not any(n.get("name")=="H3 QA120 Gamma" for n in nodes):
+            invoke(nodes,"文档大纲")
+        for i in range(5):
+            if any(n.get("name")=="H3 QA120 Gamma" and visible(n) for n in nodes): break
+            time.sleep(.35)
+            nodes=snap("outline-ready-"+str(i))
         require(all(len([n for n in nodes if n.get("name")==label and visible(n)])==1 for label in ("H1 QA120 Alpha","H2 QA120 Beta","H3 QA120 Gamma")),"nested outline not visible and unique")
         rec["stage"]="starting-caret"
         old=position(nodes);require(len(old)==1,"initial caret not accessible")
@@ -424,6 +498,7 @@ def observe(root, rec):
         rec["finalCaret"]=pos
         require(pos==[goal],"source caret differs from 5:5")
         rec["stage"]="nested-heading-position-confirmed"
+        scroll_evidence(ad,check,snap,rec)
     finally:
         if bound and proc.poll() is None:
             try:
