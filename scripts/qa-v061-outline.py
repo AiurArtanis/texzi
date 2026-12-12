@@ -1,4 +1,4 @@
-"""R18 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
+"""R21 owned synthetic scenes on a GitHub-hosted Windows desktop. Semantic actions only."""
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
@@ -337,6 +337,7 @@ def scroll_evidence(ad,check,snap,rec,body_only=False):
 
 
 def observe(root, rec):
+    layout=rec["case"]=="layout-draft"
     r20=rec["case"] in ("r20-untitled","r20-split")
     same_groups=rec["case"]=="same-groups"
     face_case=rec["case"] in ("settings-face-light","settings-face-dark")
@@ -367,7 +368,7 @@ def observe(root, rec):
         require(target.is_dir() and target.resolve(strict=True).parent == private and not (target.stat().st_file_attributes & 0x400),
                 "private child not bound")
         env[k] = str(target)
-    if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or rec["case"]=="settings-peer" or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
+    if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or rec["case"]=="settings-peer" or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117"):
         for key in ("USERPROFILE","TEMP","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","AGENT_DESKTOP_HOME"):
             target=Path(env[key])/rec["case"]
             target.mkdir()
@@ -397,10 +398,10 @@ def observe(root, rec):
         peer["run"](rec,root,private,env,app,session,desk,ad,require,walk,visible,autoid)
         require(all(x["natural"] and x["empty"] and x["fileUnchanged"] for x in rec["cleanup"].values()),"peer cleanup")
         return
-    project = private / ("QA061-"+rec["case"] if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
+    project = private / ("QA061-"+rec["case"] if omni or scan_case or settings_case or panel_case or face_case or same_groups or r20 or layout or rec["case"].startswith("blitz-") or rec["case"] in ("draft-115","tabs-117") else "QA061");project.mkdir()
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
-    doc = project / "QA120-outline.md"
+    doc = project / ("QA71.md" if layout else "QA120-outline.md")
     # Target heading is visible near the top; footer has an independent source-coordinate label.
     lines = ["# QA120 Alpha","","## QA120 Beta","","### QA120 Gamma","","QA body.",""]
     doc.write_bytes(("\n".join(lines)+"\n"+"".join(f"# Chapter {i:02d}\n\nQA text.\n\n" for i in range(1,37))).encode())
@@ -412,6 +413,11 @@ def observe(root, rec):
             "placement":{"mode":"normal","bounds":{"origin":{"x":32,"y":32},"size":{"width":960,"height":640}}},
             "active":21,"tabs":[{"id":21,"path":wide(doc),"blank":None,"draft":None,
             "view":{"rich":True,"wrap":None,"tabs":None,"selection":[[[0,0]],0],"scroll":None}}],"split":None}
+    if layout:
+        first,=seed["tabs"]
+        first["id"]=1
+        first["view"]["rich"]=False
+        seed.update(active=2,sidebar=False,tabs=[first,dict(first,id=2,path=None,blank={"encoding":"utf-8","bom":False,"eol":"LF"})])
     if r20:
         seed.update(sidebar=False)
         if rec["case"]=="r20-untitled":seed.update(tabs=[],active=0,split=None)
@@ -498,7 +504,9 @@ def observe(root, rec):
             r=row()
             if r and r.get("visible"):
                 actual=r.get("title","")
-                if rec["case"]=="r20-untitled":
+                if layout:
+                    if actual=="未命名-1 — "+project.name+" — texzi":break
+                elif rec["case"]=="r20-untitled":
                     if actual in ("未命名-1 — "+project.name+" — texzi","未命名-2 — "+project.name+" — texzi"):break
                 elif settings_case:
                     label="未命名-1" if rec["case"]=="settings-empty" else "QA117-B.md"
@@ -513,6 +521,7 @@ def observe(root, rec):
         hwnd=int(wid[2:])
         allow_settings_title=False
         def title_matches(actual):
+            if layout:return actual in (title,"● "+title)
             return actual==title or ((settings_case or face_case or same_groups or r20) and allow_settings_title and actual=="设置 — "+project.name+" — texzi") or ((omni or rec["case"]=="tabs-117") and actual==title.replace(doc.name,second_doc.name,1)) or (allow_settings_title and actual=="设置 — QA061 — texzi")
         def check():
             r=row()
@@ -579,7 +588,11 @@ def observe(root, rec):
             check()
         def position(nodes):
             return [n.get("name") for n in nodes if n.get("role")=="button" and re.fullmatch(r"转到行与列，当前第 \d+ 行第 \d+ 列，快捷键 Ctrl\+G",n.get("name") or "")]
-        if r20:
+        if layout:
+            import runpy
+            suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_layout_draft.py")))
+            suite["observe"](rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,autoid,project,files,file_id,Refused)
+        elif r20:
             import runpy
             allow_settings_title=rec["case"]=="r20-untitled"
             suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_r20.py")))
@@ -739,6 +752,13 @@ def observe(root, rec):
         if proc.poll() is None:
             proc.terminate();proc.wait(6)
         rec["processExited"]=proc.poll() is not None
+        if layout:
+            rec["onlyOriginalFiles"]=sorted(project.rglob("*"))==sorted([doc,folder,guard])
+            if rec["naturalExit"]:
+                for item in recovery.glob("*.json"):
+                    value=json.loads(item.read_bytes())
+                    if value.get("folder")==seed["folder"]:
+                        rec.setdefault("restored",[]).append({"active":value.get("active"),"tabs":[{"id":t["id"],"noPath":t.get("path") is None,"matchesFile":t.get("path")==wide(doc),"bodySHA":digest((t.get("draft") or {}).get("text","").encode("utf8")),"rich":t["view"]["rich"]} for t in value["tabs"]]})
         if panel_case and rec["naturalExit"]:
             for item in recovery.glob("*.json"):
                 value=json.loads(item.read_bytes())
@@ -753,10 +773,10 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","layout-draft","observe","bookshelf","goto","tabs","blitz-light","blitz-dark","draft","scroll","omni-960","omni-335","settings-empty","settings-split","scan-1999","scan-2000","outline-dual","outline-wide-pair","outline-left","outline-right","outline-narrow","settings-peer","settings-face-light","settings-face-dark","same-groups","r20-split","r20-untitled"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
-    rec={"case":{"bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
+    rec={"case":{"layout-draft":"layout-draft","bookshelf":"bookshelf-71","goto":"goto-23","tabs":"tabs-117","blitz-light":"blitz-light","blitz-dark":"blitz-dark","draft":"draft-115","scroll":"scroll-121","omni-960":"omni-960","omni-335":"omni-335","settings-empty":"settings-empty","settings-split":"settings-split","scan-1999":"scan-1999","scan-2000":"scan-2000","outline-dual":"outline-dual","outline-wide-pair":"outline-wide-pair","outline-left":"outline-left","outline-right":"outline-right","outline-narrow":"outline-narrow","settings-peer":"settings-peer","settings-face-light":"settings-face-light","settings-face-dark":"settings-face-dark","same-groups":"same-groups","r20-untitled":"r20-untitled","r20-split":"r20-split"}.get(mode,"outline-120"),"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
     try:
         rec["scope"] = {"repository":os.environ.get("GITHUB_REPOSITORY")==REPO, "dispatch":os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch",
                         "runnerEnvironment":os.environ.get("QA_RUNNER_ENVIRONMENT"),"os":os.environ.get("RUNNER_OS"),"arch":os.environ.get("RUNNER_ARCH"),

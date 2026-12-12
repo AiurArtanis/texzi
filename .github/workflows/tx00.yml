@@ -25,18 +25,12 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Open the pane outline from the title menu in two narrow Rich views
+      - name: Observe one Source draft and a saved tab across two layouts
         if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py outline-dual
-      - name: Select the second group after opening the outline via the title menu
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
-        shell: pwsh
-        env:
-          QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: python -I -B scripts/qa-v061-outline.py outline-wide-pair
+        run: python -I -B scripts/qa-v061-outline.py layout-draft
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
