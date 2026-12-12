@@ -161,7 +161,7 @@ pub(super) fn activity(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
-pub(super) fn hover(view: &NshView, position: Option<Point<Points>>) {
+pub(crate) fn hover(view: &NshView, position: Option<Point<Points>>) {
     let visible = view.visible_bounds();
     let changed = {
         let mut state = view.state_mut();

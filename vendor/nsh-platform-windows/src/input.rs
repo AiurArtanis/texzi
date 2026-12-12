@@ -654,6 +654,14 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     for v in &left {
         set_state(surface, v, HOVERED, false);
     }
+    input.overlay_hovered.borrow_mut().retain(|v| {
+        if !holds(view, v) {
+            return true;
+        }
+        // A detached scrollbar should not start the usual pointer-leave fade.
+        crate::scroll::overlay::hover(v, None);
+        false
+    });
     let link_left = input
         .link_hovered
         .borrow()

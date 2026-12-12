@@ -152,7 +152,12 @@ fn first_draft_line(source: &Rope) -> Option<String> {
     let line = source.lines().find_map(|line| {
         let start = line.chars().position(|ch| !ch.is_whitespace())?;
         let line = line.slice(start..);
-        let hashes = line.chars().take_while(|ch| *ch == '#').count();
+        let hashes = line.chars().take(7).take_while(|ch| *ch == '#').count();
+        if !(1..=6).contains(&hashes)
+            || !matches!(line.get_char(hashes), None | Some(' ' | '\t' | '\n' | '\r'))
+        {
+            return Some(line);
+        }
         let line = line.slice(hashes..);
         let start = line.chars().position(|ch| !ch.is_whitespace())?;
         Some(line.slice(start..))
