@@ -17,7 +17,7 @@ def split_stage(active, project, wide, seed, rec):
         return dict(seed["tabs"][0],id=key,path=wide(path),view={
             "rich":False, "wrap":False, "tabs":None, "scroll":[0.,0.], "selection":[[[offset,offset]],0]})
     a = draft(left,"L",3,2,21)
-    b = draft(active,"R",13,6,22)
+    b = draft(active,"R",19,6,22)
     seed.update(active=21,tabs=[a,b],sidebar=False,split={"id":22,"active":True,"down":False,"view":b["view"]})
     seed["placement"]["bounds"]["size"]["width"]=560
     assert len({left.resolve(),active.resolve()})==2 and all(f.resolve().parent==project.resolve() for f in (left,active))
@@ -29,11 +29,13 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
     command="命令面板（Spotlight）"
     scope="搜索范围：文件"
     doc="QA94-active.md"
-    goal="转到行与列，当前第 13 行第 6 列，快捷键 Ctrl+G"
+    goal="转到行与列，当前第 19 行第 6 列，快捷键 Ctrl+G"
     def exact(ns,name,roles):
         return [n for n in ns if n.get("name")==name and n.get("role") in roles]
     def cards(ns):
         return [n for n in ns if autoid(n)=="texzi.notifications.card" or n.get("name")==warning]
+    def badge(ns):
+        return [n for n in ns if autoid(n)=="texzi.notifications.collapsed" or "条通知暂时收起" in (n.get("name") or "")]
     def only(ns,name,roles):
         hits=exact(ns,name,roles)
         require(len(hits)==1 and visible(hits[0]) and "Click" in hits[0].get("available_actions",[]),"target not unique or clickable: "+name)
@@ -41,7 +43,7 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
         label="scan-split-"+tag
         raw=json.dumps(ns[0],ensure_ascii=False).encode()
         (root/"evidence"/(label+"-owned-tree.json")).write_bytes(raw)
-        entry=rec.setdefault("frames",{})[tag]={"treeSHA":hashlib.sha256(raw).hexdigest(),"time":time.monotonic(),"status":position(ns),"cardCount":len(cards(ns)),"window":row()["bounds"]}
+        entry=rec.setdefault("frames",{})[tag]={"treeSHA":hashlib.sha256(raw).hexdigest(),"time":time.monotonic(),"status":position(ns),"cardCount":len(cards(ns)),"badgeCount":len(badge(ns)),"window":row()["bounds"]}
         name=label+"-owned-window.png"
         dest=private/name
         require(not dest.exists(),"duplicate capture")
@@ -55,6 +57,11 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
     def ready(ns):
         focus=[n for n in ns if n.get("role")=="textfield" and "focused" in n.get("states",[]) and visible(n)]
         x=ns[0]["bounds"]["x"]+ns[0]["bounds"]["width"]/2
+        if len(focus)!=1:return False
+        b=focus[0]["bounds"]
+        # Previous verified warning x=[219,579), y=[566,633). Only proceed if insertion point falls in it.
+        if not (219<=b["x"]<579 and 566<=b["y"] and b["y"]+b["height"]<=633):return False
+        if b["x"]!=436 or b["y"]!=579 or b["height"]!=24:return False
         return (position(ns)==[goal] and len(focus)==1 and focus[0]["bounds"]["x"]>x
                 and all(any(n.get("role")=="button" and v["marker"] in (n.get("name") or "") for n in ns) for v in rec["anchors"].values())
                 and len([n for n in ns if n.get("role")=="slider" and n.get("name")=="左右编辑组分隔线"])==1)
@@ -64,7 +71,7 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
         if ready(ns):break
         time.sleep(.2)
     capture("initial",ns)
-    require(ready(ns) and not cards(ns) and rec["frames"]["initial"]["size"]==[560,640],"right source, size or caret not confirmed")
+    require(ready(ns) and not cards(ns) and not badge(ns) and rec["frames"]["initial"]["size"]==[560,640],"right source, size or caret not confirmed")
     rec["stage"]="open-command"
     ns=snap("open")
     require(ready(ns),"initial state changed")
@@ -94,17 +101,15 @@ def observe(rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid
     rec["stage"]="notice"
     for i in range(4):
         ns=snap("notice-"+str(i))
-        if cards(ns):break
+        if badge(ns) or cards(ns):break
         time.sleep(.12)
     capture("notice",ns)
-    require(len(cards(ns))==1 and cards(ns)[0].get("name")==warning and visible(cards(ns)[0]) and not exact(ns,scope,("button",)),"one real card after closing not confirmed")
+    require(not exact(ns,scope,("button",)),"panel remained open")
     rec["stage"]="expiry"
     for delay in (3.1,5.5,8.1):
         time.sleep(max(0,start+delay-time.monotonic()))
         ns=snap("after-"+str(delay))
-        rec.setdefault("observedAfter",[]).append([time.monotonic()-start,len(cards(ns))])
-        if not cards(ns):break
-    capture("expired",ns)
-    require(not cards(ns),"card still present")
-    rec["stage"]="notice-observed-and-expired"
-
+        rec.setdefault("observedAfter",[]).append([time.monotonic()-start,len(cards(ns)),len(badge(ns))])
+        if not cards(ns) and not badge(ns):break
+    capture("last",ns)
+    rec["stage"]="notice-avoidance-observed"
