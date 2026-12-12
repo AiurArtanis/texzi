@@ -113,6 +113,7 @@ struct Harness {
     focus_log: Vec<NodeId>,
     passive_menu: Option<NodeId>,
     query_auto_focus: bool,
+    pump_editor_layout: bool,
     control_labels: HashMap<NodeId, String>,
     drawer_close: Option<NodeId>,
     first_tab: Option<NodeId>,
@@ -168,6 +169,7 @@ impl Harness {
             focus_log: vec![],
             passive_menu: None,
             query_auto_focus: false,
+            pump_editor_layout: false,
             control_labels: HashMap::new(),
             drawer_close: None,
             first_tab: None,
@@ -447,6 +449,9 @@ impl Harness {
                             &EventPayload::Layout(frame),
                         ));
                         self.list_layout = Some(frame);
+                    }
+                    JsEvent::Event(id, EventKind::Layout, payload) if self.pump_editor_layout => {
+                        self.core.component_event(id, EventKind::Layout, &payload);
                     }
                     JsEvent::Event(id, kind @ EventKind::ViewableItemsChange, payload) => {
                         self.core.component_event(id, kind, &payload);

@@ -288,3 +288,103 @@ fn rich_list_indent_format_menu_and_source_spotlight_use_their_own_paths() {
         );
     });
 }
+
+#[test]
+fn delayed_format_menu_yields_to_the_mounted_source_editor() {
+    use crate::app_shell::rich_toolbar::SelectionTarget;
+    use nsh_base::editor::EditorApi;
+    use std::{cell::RefCell, time::Instant};
+
+    const RAW: &str = "* first\n* second\n";
+    let file = File::new(RAW);
+    let mut h = Harness::new();
+    let rt = h._runtime.handle().clone();
+    let _guard = rt.enter();
+    assert!(h.press("escape").consumed());
+    pair(&mut h, file.0.clone());
+    let saved = Rc::new(RefCell::new(None));
+    let capture = saved.clone();
+    checked(&mut h, move |s| {
+        let d = s.current().unwrap();
+        caret(&d, "second");
+        capture.replace(Some(SelectionTarget::capture(&d)));
+    });
+    let target = saved.take().unwrap();
+    let button = h
+        .format_buttons
+        .iter()
+        .copied()
+        .filter_map(|id| h.core.measure(id).map(|m| (id, m.page.x.0)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap()
+        .0;
+    assert!(
+        h.core
+            .component_event(button, EventKind::Press, &EventPayload::None)
+    );
+    h.settle();
+    let action = h
+        .popup_items
+        .iter()
+        .find_map(|item| match item {
+            MenuItem::Action(a) if a.enabled && a.label == "粗体" => Some(a.id),
+            _ => None,
+        })
+        .expect("enabled Bold from the right format menu");
+
+    // A queued command can reach the engine before the native popup result.
+    // Ctrl+D transfers the same document to Source and selects the current word.
+    h.pump_editor_layout = true;
+    assert!(h.press("mod+d").consumed());
+    h.core.run_frame(Instant::now());
+    h.settle();
+    h.focus_request = None;
+    checked(&mut h, |s| {
+        let d = s.current().unwrap();
+        assert!(s.second_active.get() && !d.displayed_rich());
+        assert!(d.pending_mode.get().is_none() && d.source_editor_laid_out.get());
+        assert!(d.rich_reference.api::<RichEditorApi>().is_none());
+        assert!(d.reference.api::<EditorApi>().is_some());
+        assert_eq!(d.source.snapshot().unwrap().selections.ranges, [(10, 16)]);
+        s.focus_active_page();
+    });
+    let sink = h.focus_request.expect("Source focus target");
+    h.core.set_states(sink, nsh_core::tailwind::state::FOCUSED);
+    h.core
+        .component_event(sink, EventKind::Focus, &EventPayload::None);
+    h.settle();
+    h.focus_log.clear();
+    assert!(h.core.component_event(
+        ROOT_ID,
+        EventKind::Menu,
+        &EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(action)))])
+    ));
+    h.core.component_event(
+        ROOT_ID,
+        EventKind::Menu,
+        &EventPayload::Map(vec![
+            ("id", PayloadValue::Number(0.0)),
+            ("closed", PayloadValue::Bool(true)),
+        ]),
+    );
+    h.settle();
+    h.core.run_frame(Instant::now());
+    h.settle();
+    assert!(h.focus_log.is_empty());
+    checked(&mut h, move |s| {
+        let d = s.current().unwrap();
+        assert!(s.second_active.get() && !d.displayed_rich());
+        assert_eq!(d.editing_focus.get(), Some(false));
+        let snapshot = d.source.snapshot().unwrap();
+        assert_eq!(snapshot.rope.to_string(), RAW);
+        assert_eq!(snapshot.selections.ranges, [(10, 16)]);
+        assert_eq!(d.source.can_history(), (false, false));
+        let neighbor = s.primary().unwrap();
+        assert_eq!(neighbor.source.snapshot().unwrap().rope.to_string(), LEFT);
+        assert_eq!(neighbor.source.can_history(), (false, false));
+        // Core catches panic in a menu handler. Check the same predicate
+        // separately so a swallowed unwind cannot pass as a stale rejection.
+        assert!(!target.still_matches(&d));
+    });
+    assert_eq!(fs::read(&file.0).unwrap(), RAW.as_bytes());
+}
