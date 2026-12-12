@@ -17,14 +17,20 @@ def source_guard(ns,num,text,old,visible,autoid,require,rec,tag):
         noModal=not any(n['role'] in ('dialog','alert') or autoid(n)=='rich-editor-document-scroll' for n in ns if visible(n)))
     require(len(fs)==1 and all(facts.values()),'not unique active blank Source')
     f=fs[0]; states=f.get('states',[]);x=f['bounds']
-    box=[n for n in ns if visible(n) and n['role']=='button' and (n.get('name') or '')==text and
-          autoid(n)!='texzi.source.rectangle-selection' and n['bounds']['height']>100 and
-          all(n['bounds'][k]<=x[k] and x[k]+x[z]<=n['bounds'][k]+n['bounds'][z] for k,z in [('x','width'),('y','height')])]
-    facts.update(body=len(box)==1 and (old or len([outer for outer in ns if autoid(outer)=='texzi.source.rectangle-selection' and visible(outer) and outer.get('bounds')==box[0]['bounds']])==1),focused=[n for n in ns if n['role']!='window' and 'focused' in n.get('states',[])]==[f],
+    # The 0.6.0 source sink is placed at the first physical row and spans to the viewport right.
+    # Bind it by its own live bounds within this window between the verified tab rail and the status bar.
+    top=selected[0]['bounds'];bottom=hits(caret,'button')[0]['bounds'];window=ns[0]['bounds']
+    region=dict(x=window['x'],y=top['y']+top['height'],width=window['width'],height=bottom['y']-top['y']-top['height'])
+    inside=all(region[k]<=x[k] and x[k]+x[z]<=region[k]+region[z] for k,z in [('x','width'),('y','height')])
+    right=window['x']+window['width']-x['x']-x['width']
+    facts.update(plain=old and single('选择语言模式（当前：纯文本）','button') and not hits('富文本模式','button'),
+          body=inside and region['height']>=360 and x['width']>=window['width']*.45 and 12<=x['height']<=40 and
+          x['y']-region['y']<150 and 0<=right<120,
+          focused=[n for n in ns if n['role']!='window' and 'focused' in n.get('states',[])]==[f],
           writable='SetValue' in f.get('available_actions',[]) and not set(states)&{'disabled','protected','readonly','read_only'},
           name=(f.get('name') or '')==text,ref=not f.get('identity_unproven') and bool(re.fullmatch(r'@[^:]+:e[0-9]+',f.get('ref_id') or '')) and sum(n.get('ref_id')==f['ref_id'] for n in ns)==1)
     require(all(facts.values()),'unqualified Source')
-    facts.update(bounds=x,viewport=box[0]['bounds'],caretName=caret,activeTab=tab,inputRef=f['ref_id'])
+    facts.update(bounds=x,editorRegion=region,focusedRole=f['role'],caretName=caret,activeTab=tab,inputRef=f['ref_id'])
     return f
 def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid,walk,project,folder,doc,guard,file_id,proc,instance,inventory,native,owner,title,point,baseline):
     dest=folder/"QA115-saved.txt"
@@ -59,6 +65,16 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     require(rec["noRecovery"] and title=="未命名-1 — texzi","not a fresh workbench")
     ns=snap("initial")
     initial=source_guard(ns,1,"",old,visible,autoid,require,rec,'initial')
+    check()
+    value=ad("get",initial["ref_id"],"--property","value")
+    check()
+    loc=ad("get",initial["ref_id"],"--property","bounds")
+    check()
+    rec["initialEmptyLive"]=value.get("ref")==initial["ref_id"] and value.get("property")=="value" and value.get("value")=="" and loc.get("live") is True and loc.get("ref")==initial["ref_id"] and loc.get("property")=="bounds" and loc.get("value")==initial["bounds"]
+    require(rec["initialEmptyLive"],"first active empty Value or live bounds unknown")
+    ns=snap("before-new")
+    again=source_guard(ns,1,"",old,visible,autoid,require,rec,"again")
+    require(again["bounds"]==initial["bounds"],"field changed")
     new=unique(ns,("新建标签",),("button",),"Click")
     require(local()==folder_id and check()['title']==title,'initial changed')
     rec['stage']='new'
@@ -78,6 +94,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     rec["sourceBoundsLive"]=b.get("live") is True and b.get("ref")==f["ref_id"] and b.get("property")=="bounds" and b.get("value")==f["bounds"]
     require(rec["sourceBoundsLive"] and rec["emptyGet"] and local()==folder_id,"live bounds or empty Value not confirmed")
     rec["emptyConfirmed"]=point()
+    require(rec['source']['new']['bounds']==rec['source']['initial']['bounds'],"Source row changed unexpectedly")
     rec["stage"]="one-source-insertion"
     send(f,"set-value","~")
     check()
@@ -86,6 +103,8 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         if ns[0].get("name")=="● 未命名-2 — texzi" and any(n.get("role")=="textfield" and n.get("name")=="~" for n in ns):break
         time.sleep(.16)
     source_guard(ns,2,"~",old,visible,autoid,require,rec,"dirty")
+    b0=rec["source"]["new"]["bounds"];b1=rec["source"]["dirty"]["bounds"]
+    rec['oneCharMovement']=(b0['y']==b1['y'] and b0['height']==b1['height'] and b1['x']>b0['x'] and b1['x']+b1['width']==b0['x']+b0['width'])
     require(local()==folder_id,"disk mutation before save")
     title=ns[0]["name"]
     rec["stage"]="root-menu"

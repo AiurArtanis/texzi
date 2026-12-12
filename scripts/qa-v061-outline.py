@@ -29,7 +29,9 @@ AGENT_NAME = "agent-desktop-v1.3.1-x86_64-pc-windows-msvc.tar.gz"
 AGENT_SHA = "6ee4b1e078f4e78792e79f16e32e4a78b9919464aa3c55629b7e27ed53a08c13"
 AGENT_EXE = "a7ef5e539fb97287a35eb9ed49d3803b4d6bd705bc4106eb28617229f9be679e"
 
-ARMS = ("two-roots",)
+OLD_ZIP="b3b0c03815bb231f46fe7fef96113d83af986fd40f883d5a6b6e169e488dc3e8"
+OLD_EXE="b1f5546160f1dd9c3e11a900580412b27981985d018f07cb17da06649cf6d9bc"
+ARMS = ("empty-public",)
 class Halt(Exception):
     pass
 
@@ -205,7 +207,7 @@ class Refused(Halt):
 
 
 def guide_cli(exe, env, *args):
-    permitted = {"status", "skills", "list-windows", "snapshot", "click", "screenshot", "close-app"}
+    permitted = {"status", "skills", "list-windows", "snapshot", "click", "expand", "close-app", "get", "set-value"}
     require(args[0] in permitted and "--headed" not in args, "command outside semantic scope")
     p = subprocess.run([str(exe), *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=22)
     try:
@@ -263,7 +265,22 @@ def prepare(root, record):
     require((run["head_sha"], run["run_attempt"], run["conclusion"]) == (HEAD, 1, "success"), "candidate run mismatch")
     require(merge["tree"]["sha"] == TREE and merge["parents"][-1]["sha"] == HEAD, "candidate tree mismatch")
     record["stage"] = "official-archive"
-    prepare_texzi(root, record, token)
+    # The R32 companion was already closed. Do not download or launch that package here.
+    record["stage"]="public-identity"
+    import zipfile
+    zpath=root/"texzi-04b0b2b-win-x64.zip"
+    require(not zpath.exists(),"nonempty archive")
+    fetch("https://github.com/AiurArtanis/texzi/releases/download/v0.6.0/"+zpath.name,zpath,expected=OLD_ZIP)
+    target=root/"v060-public"
+    target.mkdir()
+    with zipfile.ZipFile(zpath) as z:
+        require(len(z.namelist())==616 and len(set(n.casefold() for n in z.namelist()))==616 and all(safe_member(n) for n in z.namelist()) and not z.testzip(),"public zip")
+        meta=dict(line.split("=",1) for line in z.read("build-identity.txt").decode().splitlines() if "=" in line)
+        require(meta["commit"]=="04b0b2bb049516379dc36b86323de5b600a5e7ad" and meta["run"]=="48728207597" and meta["version"]=="0.6.0" and meta["attempt"]=="1","public source")
+        z.extractall(target)
+    public=target/"texzi-app.exe"
+    require(file_id(public)["sha256"]==OLD_EXE,"public GUI")
+    record["public"]={"commit":meta["commit"],"run":meta["run"],"zip":file_id(zpath),"exe":file_id(public)}
     record["stage"] = "tool-archive"
     unpack_agent(root, record)
     record["stage"] = "prepared"
@@ -273,22 +290,22 @@ def observe(root, rec):
     rich87=rec["case"] in ARMS
     require(rich87,"wrong recovery case")
     index=ARMS.index(rec["case"])
-    rec.update(order=list(ARMS),ordinal=index+1,version="successor",officialArtifact=ARTIFACT)
+    rec.update(order=list(ARMS),ordinal=index+1,version="public",officialArtifact=None)
     desk = Session()
     session = desk.check()
     prep = json.loads((root / "evidence/prepare.json").read_bytes())
-    require(prep["texzi"]["artifact"]==ARTIFACT and prep["texzi"]["exe"]["sha256"]==TEXZI and prep["stage"] == "prepared" and prep["runner"]["session"] == session, "different runner session")
+    require(prep["public"]["zip"]["sha256"]==OLD_ZIP and prep["public"]["exe"]["sha256"]==OLD_EXE and prep["stage"] == "prepared" and prep["runner"]["session"] == session, "different runner session")
     acl = json.loads((root/"evidence/acl.json").read_bytes())
     require(acl["ok"] and acl["rootProtected"] and acl["run"]==rec["run"] and len(acl["leaves"])==6,
             "private scratch qualification missing")
     private = (root/"private-observer").resolve(strict=True)
     require(private.parent == root.resolve(strict=True) and not (private.stat().st_file_attributes & 0x400),
             "private scratch changed")
-    binroot=root/"texzi"
+    binroot=root/"v060-public"
     app=binroot/("texzi-qa-"+uuid4().hex+".exe")
     shutil.copyfile(binroot/"texzi-app.exe",app)
     rec["executable"]=file_id(app)
-    expected=TEXZI
+    expected=OLD_EXE
     candidates = list((root / "agent").rglob("agent-desktop.exe"))
     require(len(candidates) == 1 and file_id(candidates[0])["sha256"] == AGENT_EXE and file_id(app)["sha256"] == expected, "executable identity")
     # No workflow tokens or runtime service credentials are passed to either child.
