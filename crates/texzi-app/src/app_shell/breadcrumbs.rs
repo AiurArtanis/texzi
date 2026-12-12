@@ -387,8 +387,9 @@ fn path_badge(badge: Badge) -> impl IntoElement {
         )
 }
 
-fn static_path(label: String, badge: Badge) -> View {
+fn static_path(label: String, badge: Badge, hit: PointerEvents) -> View {
     view()
+        .pointer_events(hit)
         .h(px(29.0))
         .min_w(px(0.0))
         .flex_row()
@@ -411,14 +412,23 @@ fn static_path(label: String, badge: Badge) -> View {
 }
 
 pub(super) fn render(shell: Rc<Shell>) -> impl IntoElement {
-    render_for(shell, None)
+    render_for(shell, None, PointerEvents::Auto)
+}
+
+pub(super) fn render_title(shell: Rc<Shell>) -> impl IntoElement {
+    // Spare width belongs to the caption underneath. Keep child links and tooltips interactive.
+    render_for(shell, None, PointerEvents::BoxNone)
 }
 
 pub(super) fn render_document(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
-    render_for(shell, Some(doc))
+    render_for(shell, Some(doc), PointerEvents::Auto)
 }
 
-fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElement {
+fn render_for(
+    shell: Rc<Shell>,
+    document: Option<Rc<Document>>,
+    hit: PointerEvents,
+) -> impl IntoElement {
     let source = shell.clone();
     let resolved = computed(move || {
         let doc = document.clone().or_else(|| source.current())?;
@@ -456,8 +466,8 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElem
     let content = dynamic(move || {
         let (scope, mut trail) = match resolved.get()? {
             PathDisplay::Path(scope, trail) => (scope, trail),
-            PathDisplay::Literal(path) => return Some(static_path(path, Badge::External)),
-            PathDisplay::Draft(title) => return Some(static_path(title, Badge::Draft)),
+            PathDisplay::Literal(path) => return Some(static_path(path, Badge::External, hit)),
+            PathDisplay::Draft(title) => return Some(static_path(title, Badge::Draft, hit)),
         };
         let full_path = match &scope {
             BrowseScope::External { origin, .. } => display_path(origin),
@@ -485,6 +495,7 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElem
         children.push((crumb(shell.clone(), scope.clone(), last, true), 0.5));
         Some(
             view()
+                .pointer_events(hit)
                 .h(px(29.0))
                 .min_w(px(0.0))
                 .flex_row()
@@ -524,6 +535,7 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElem
     // Only a breakpoint change remounts menus while the slot resizes.
     view()
         .test_id(SLOT_ID)
+        .pointer_events(hit)
         .w_full()
         .min_w(px(0.0))
         .on_layout(move |bounds: &Bounds<Points>| {
@@ -602,6 +614,8 @@ mod tests {
         width: Option<f32>,
         labels: BTreeMap<NodeId, String>,
         anchors: BTreeMap<String, NodeId>,
+        pointer: BTreeMap<NodeId, PointerEvents>,
+        parents: BTreeMap<NodeId, NodeId>,
     }
 
     impl MountedSlot {
@@ -611,7 +625,14 @@ mod tests {
                 if let Some(batch) = core.commit() {
                     for item in batch.items {
                         match item {
+                            MountItem::Insert { parent, child, .. } => {
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } => {
+                                self.parents.remove(&id);
+                            }
                             MountItem::ViewProps { id, props } => {
+                                self.pointer.insert(id, props.pointer_events);
                                 if props.test_id.as_deref() == Some(SLOT_ID) {
                                     self.node = Some(id);
                                 }
@@ -632,6 +653,8 @@ mod tests {
                                 }
                             }
                             MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.pointer.remove(&id);
                                 self.labels.remove(&id);
                             }
                             _ => {}
@@ -690,6 +713,103 @@ mod tests {
                 core.component_event(id, EventKind::Press, &EventPayload::None),
                 "{label}"
             );
+        }
+    }
+
+    #[component]
+    fn BookshelfCaption() -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+        DRAFT_SHELL.set(Some(shell.clone()));
+        render_shell(shell)
+    }
+
+    #[test]
+    fn bookshelf_caption_spare_width_exposes_the_title_but_keeps_path_controls() {
+        use super::super::reading_column_tests::inspect;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let window = Size::new(px(1100.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<BookshelfCaption>(|| ()));
+        let mut mounted = MountedSlot::default();
+        mounted.settle(&mut core);
+        let shell = DRAFT_SHELL.take().unwrap();
+        for name in ["未命名-1", "浏览：a.md"] {
+            if name == "浏览：a.md" {
+                let shell = shell.clone();
+                inspect(&mut core, move || {
+                    shell.owner.run(|| {
+                        shell.add_with_mode(
+                            NativeView::fixture("short"),
+                            Some(PathBuf::from(r"D:\a.md")),
+                            Some(false),
+                        );
+                    });
+                });
+                mounted.settle(&mut core);
+            }
+            let slot = mounted.node.unwrap();
+            let title = mounted.anchors["texzi.frame.title"];
+            let frame = |id| {
+                let m = core.measure(id).unwrap();
+                Bounds::new(m.page, m.frame.size)
+            };
+            let path = mounted.find(name).unwrap();
+            let files = mounted.find("打开的文件").unwrap();
+            let slot_frame = frame(slot);
+            let blank = point(
+                slot_frame.origin.x + slot_frame.size.width - px(12.0),
+                slot_frame.origin.y + slot_frame.size.height * 0.5,
+            );
+            eprintln!(
+                "caption {name} title={:?} slot={slot_frame:?} path={:?} files={:?} blank={blank:?}",
+                frame(title),
+                frame(path),
+                frame(files)
+            );
+            assert!(frame(title).contains(&blank));
+            assert!(frame(path).origin.x + frame(path).size.width < blank.x);
+            assert!(frame(files).origin.x > blank.x);
+            assert!(
+                core.listens(title, EventKind::ContextMenu)
+                    && core.listens(title, EventKind::Touch)
+            );
+            assert!(core.listens(files, EventKind::Press));
+            assert_eq!(mounted.pointer[&files], PointerEvents::Auto);
+            assert_eq!(mounted.pointer[&path], PointerEvents::Auto);
+            if name == "浏览：a.md" {
+                assert!(core.listens(path, EventKind::Press));
+            }
+            let mut covers = Vec::new();
+            for &id in mounted.parents.keys() {
+                if std::iter::successors(Some(id), |n| mounted.parents.get(n).copied())
+                    .any(|n| n == slot)
+                    && core.measure(id).is_some()
+                    && frame(id).contains(&blank)
+                {
+                    covers.push(id);
+                    assert_eq!(
+                        mounted.pointer.get(&id),
+                        Some(&PointerEvents::BoxNone),
+                        "blocking node {id:?}"
+                    );
+                }
+            }
+            assert_eq!(covers.len(), 2, "slot and row");
         }
     }
 
@@ -993,6 +1113,7 @@ mod tests {
             for (width, collapse) in [(800.0, true), (1020.0, false), (800.0, true)] {
                 core.set_viewport(Size::new(px(width), px(410.0)));
                 mounted.settle(&mut core);
+                assert_eq!(mounted.pointer[&mounted.node.unwrap()], PointerEvents::Auto);
                 let measured = mounted
                     .width
                     .expect("breadcrumb slot reported its assigned width");

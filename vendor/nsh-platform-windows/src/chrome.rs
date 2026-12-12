@@ -3117,6 +3117,35 @@ mod tests {
             "idle blank must defer to DefWindowProcW"
         );
 
+        // Bookshelf paints the measured path above the same caption leaf.
+        let slot = view(&bar, 6, ViewKind::View, rect(0.0, 5.0, 120.0, 29.0));
+        let row = view(&slot, 7, ViewKind::View, rect(0.0, 0.0, 120.0, 29.0));
+        let crumb = view(&row, 8, ViewKind::View, rect(0.0, 0.0, 32.0, 26.0));
+        crumb.state_mut().props.window_drag = Some(false);
+        crumb.state_mut().events.set(EventKind::Press, true);
+        assert_eq!(
+            crate::input::drag_view(&surface, 90.0, 20.0),
+            Some(row.clone())
+        );
+        assert!(!crate::input::drag_context_menu(&surface, 90.0, 20.0));
+        assert!(left_press(90).is_some());
+        press_cancelled(&surface, hwnd);
+        row.state_mut().props.pointer_events = nsh_core::PointerEvents::BoxNone;
+        assert_eq!(
+            crate::input::drag_view(&surface, 90.0, 20.0),
+            Some(slot.clone())
+        );
+        slot.state_mut().props.pointer_events = nsh_core::PointerEvents::BoxNone;
+        assert_eq!(
+            crate::input::drag_view(&surface, 90.0, 20.0),
+            Some(blank.clone())
+        );
+        assert!(crate::input::drag_context_menu(&surface, 90.0, 20.0));
+        assert!(left_press(90).is_none() && !press_held(&surface, hwnd));
+        assert!(crate::input::window_part(&surface, 20.0, 20.0).is_none());
+        assert!(!crate::input::drag_context_menu(&surface, 20.0, 20.0));
+        slot.unparent();
+
         // Core puts Touch on the watching overlay's visual host while it
         // is mounted. The popup is a sibling of the bar, not a hit ancestor.
         let popup = view(

@@ -5233,7 +5233,7 @@ fn title_bar(
                             let shell = shelf_path.clone();
                             move || shell.is_bookshelf() && !shell.compact_menu()
                         },
-                        move || breadcrumbs::render(shelf_path.clone()),
+                        move || breadcrumbs::render_title(shelf_path.clone()),
                     )),
             )
             .child(when(
