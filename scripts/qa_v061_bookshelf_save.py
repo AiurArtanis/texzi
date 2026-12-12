@@ -149,7 +149,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
     foreground=api("GetForegroundWindow",W.HWND)
     enabled=api("IsWindowEnabled",W.BOOL,W.HWND)
     shown=api("IsWindowVisible",W.BOOL,W.HWND)
-    pinned={}
+    window_ids={}
     def number(key):
         require(re.fullmatch(r"w-[1-9]\d*",key or ""),"missing owned key")
         return int(key[2:])
@@ -158,7 +158,7 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,autoid
         tid=native(key)
         c=C.create_unicode_buffer(257)
         require(tid and cls(hwnd,c,len(c))>0,"missing thread or class")
-        require(pinned.setdefault(key,(tid,c.value))==(tid,c.value),"class or thread changed")
+        require(window_ids.setdefault(key,(tid,c.value))==(tid,c.value),"class or thread changed")
         data={"thread":tid,"class":c.value if c.value in ("#32770","NshWindow") else "other",
               "rootSelf":ancestor(hwnd,2)==hwnd,"rootOwnerMain":ancestor(hwnd,3)==number(wid),
               "foreground":foreground()==hwnd,"visible":bool(shown(hwnd))}
