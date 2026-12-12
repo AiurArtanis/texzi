@@ -25,18 +25,11 @@ jobs:
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: ./scripts/qa-v061-private-state.ps1
-      - name: Observe the paired Rich restorations in one session
-        if: ${{ !cancelled() && steps.privatestate.outcome == 'success' }}
+      - name: Inspect one persistent launch error and the folder notification in a private workspace
         shell: pwsh
         env:
           QA_RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          QA_87_ORDER: r27-first
-        run: |
-          python -I -B scripts/qa-v061-outline.py r027-rich
-          $first = $LASTEXITCODE
-          python -I -B scripts/qa-v061-outline.py v060-rich
-          if ($first -ne 0) { exit $first }
-          exit $LASTEXITCODE
+        run: python -I -B scripts/qa-v061-outline.py error-info
       - name: Keep scoped receipts
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
