@@ -1161,7 +1161,10 @@ mod tests {
                 selected: rich,
                 contrast: false,
             }));
-            let items = settle_blitz_layout(&mut core);
+            let mut items = Vec::new();
+            crate::app_shell::reading_column_tests::settle_layout(&mut core, |item| {
+                items.push(item)
+            });
             let id = items
                 .iter()
                 .find_map(|item| label(item, if rich { "富文本" } else { "纯文本" }))
