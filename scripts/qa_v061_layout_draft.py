@@ -26,14 +26,14 @@ def observe(rec,snap,invoke,visible,ad,check,require,root,private,app,wid,row,au
         fields=[n for n in nodes if n.get("role")=="textfield" and visible(n) and "SetValue" in n.get("available_actions",[]) and not {"readonly","read_only","protected"}.intersection(n.get("states",[]))]
         buttons=[n for n in nodes if n.get("role")=="button" and visible(n)]
         def buttons_for(name):return [n for n in buttons if n.get("name")==name]
-        tabs=[n for n in buttons if "Select" in n.get("available_actions",[]) and re.fullmatch(r".+（(?:已保存|未落盘|未保存)）",n.get("name",""))]
+        tabs=[n for n in buttons if "Click" in n.get("available_actions",[]) and re.fullmatch(r".+（(?:已保存|未落盘|未保存)）",n.get("name",""))]
         selected=[n["name"] for n in tabs if "selected" in n.get("states",[])]
         expected="未命名-1（"+("未保存" if body else "未落盘")+"）"
         unchanged=[file_id(p) for p in files]==rec["originalFiles"] and sorted(project.rglob("*"))==sorted([*files,files[1].parent])
         status={"title":row()["title"],"tree":tree,"image":png,"pngSHA":hashlib.sha256(raw).hexdigest(),"fields":len(fields),
                 "selected":selected,"tabs":[n["name"] for n in tabs],"unchanged":unchanged,"layoutControlCount":len(buttons_for(switch))}
         rec.setdefault("frames",{})[tag]=status
-        require(unchanged and len(tabs)==2 and set(status["tabs"])=={"QA71.md（已保存）",expected} and selected==[expected],"document, draft, or active tab changed")
+        require(unchanged and len(tabs)==2 and set(status["tabs"])=={"QA71.md（已保存）",expected} and selected==[expected] and len({n["ref_id"] for n in tabs})==2 and "Select" in buttons_for(expected)[0]["available_actions"],"document, draft, or active tab changed")
         require(status["layoutControlCount"]==1 and not any(n.get("role") in ("dialog","alert") and visible(n) for n in nodes),"layout or modal state")
         rectangles=[n for n in buttons if autoid(n)=="texzi.source.rectangle-selection"]
         status["sourceRectangles"]=len(rectangles)
