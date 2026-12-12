@@ -346,7 +346,7 @@ def observe(root, rec):
     r20=rec["case"] in ("r20-untitled","r20-split")
     same_groups=rec["case"]=="same-groups"
     face_case=rec["case"] in ("shortcut-custom","shortcut-default")
-    panel_case=rec["case"]=="groups-51"
+    panel_case=rec["case"]=="status-eol"
     split_scan=rec["case"]=="scan-2000-split"
     scan_case=rec["case"].startswith("scan-")
     settings_case=rec["case"] in ("settings-empty","settings-split")
@@ -417,7 +417,7 @@ def observe(root, rec):
         require(project.resolve(strict=True)==project and not project.lstat().st_file_attributes&0x400,"project alias")
     folder = project / "QA71-folder";folder.mkdir()
     guard = folder / "neighbor.md";guard.write_bytes(b"# QA Neighbor\n")
-    doc = project / ("QA71.md" if layout else "QA118.md" if spotlight or icons else "QA51.txt")
+    doc = project / ("QA71.md" if layout else "QA118.md" if spotlight or icons else "QA120-outline.md")
     # Target heading is visible near the top; footer has an independent source-coordinate label.
     lines = ["# QA120 Alpha","","## QA120 Beta","","### QA120 Gamma","","QA body.",""]
     doc.write_bytes(("\n".join(lines)+"\n"+"".join(f"# Chapter {i:02d}\n\nQA text.\n\n" for i in range(1,37))).encode())
@@ -476,7 +476,7 @@ def observe(root, rec):
         group_suite["stage"](doc,seed,rec)
     if panel_case:
         import runpy
-        panel_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scoped_views.py" if rec["case"]=="outline-wide-pair" else "qa_v061_groups51.py")))
+        panel_suite=runpy.run_path(str(Path(__file__).with_name("qa_v061_scoped_views.py" if rec["case"]=="outline-wide-pair" else "qa_v061_status_eol.py")))
         panel_suite["stage"](doc,seed,rec)
     if scan_case:
         import runpy
@@ -740,7 +740,7 @@ def observe(root, rec):
             faces=runpy.run_path(str(Path(__file__).with_name("qa_v061_settings_face.py")))
             faces["observe"](rec,snap,invoke,visible,check,ad,app,wid,root,private,row,require)
         elif panel_case:
-            panel_suite["observe"](rec,snap,ad,check,row,visible,require,root,private,app,hwnd,wid,doc,guard)
+            panel_suite["observe"](rec,snap,ad,check,row,visible,require,root,private,app,hwnd,wid,doc,guard,autoid)
         elif split_scan:
             split_suite["observe"](rec,snap,invoke,visible,require,autoid,ad,check,root,private,app,wid,row,position)
         elif scan_case:
@@ -1034,7 +1034,7 @@ def observe(root, rec):
 
 def main():
     require(os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("GITHUB_REF") == REF, "outside dedicated Actions ref")
-    mode=sys.argv[1];require(mode in ("prepare","groups-51"),"unknown phase")
+    mode=sys.argv[1];require(mode in ("prepare","status-eol"),"unknown phase")
     root=Path(os.environ["RUNNER_TEMP"])/"qa061-outline"
     if mode=="prepare": (root/"evidence").mkdir(parents=True)
     rec={"case":mode,"run":os.environ["GITHUB_RUN_ID"],"attempt":os.environ["GITHUB_RUN_ATTEMPT"],"ref":REF,"workflowCommit":os.environ["GITHUB_SHA"],"status":"blocked","stage":mode}
