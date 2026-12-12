@@ -3418,7 +3418,14 @@ impl Shell {
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
             log::info!("TX_SHELL_COMMAND id={id} modal={}", self.modal.get());
         }
-        if self.modal.get() || self.panel_composing() || self.handoff_pending.get() {
+        if self.modal.get() || self.panel_composing() {
+            return;
+        }
+        if self.handoff_pending.get() {
+            let resume = id == "texzi.window.close" && self.handoff_resume.borrow().is_some();
+            if resume {
+                self.close_window();
+            }
             return;
         }
         if self.settings_blocks_command(id) {

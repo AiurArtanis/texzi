@@ -781,6 +781,15 @@ impl NativeView {
         })
     }
 
+    pub(crate) async fn protected_copy_target(
+        original: Option<PathBuf>,
+        selected: PathBuf,
+    ) -> io::Result<(PathBuf, std::fs::File)> {
+        blocking(move || shared_draft::protected_copy_target(original.as_deref(), &selected))
+            .await
+            .map_err(io::Error::other)?
+    }
+
     pub(crate) async fn write_draft_copy(
         &self,
         path: PathBuf,

@@ -664,12 +664,9 @@ async fn export_protected(shell: &Shell, doc: &Document) -> Result<Option<PathBu
     #[cfg(test)]
     let chosen = shell.save_dialog(|| pick_save_path(picker)).await?;
     let Some(path) = chosen else { return Ok(None) };
-    if original
-        .as_ref()
-        .is_some_and(|p| display_path(p).eq_ignore_ascii_case(&display_path(&path)))
-    {
-        return Err("不能写入原文件".into());
-    }
+    let (path, _pin) = NativeView::protected_copy_target(original, path)
+        .await
+        .map_err(|error| error.to_string())?;
     let mut utf8 = false;
     loop {
         match doc

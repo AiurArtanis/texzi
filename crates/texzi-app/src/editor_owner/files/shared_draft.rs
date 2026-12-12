@@ -291,6 +291,31 @@ fn encode_target(path: &Path) -> io::Result<Vec<u16>> {
     Ok(units)
 }
 
+// The original leaf can disappear while the picker is open. Resolve only
+// parents and keep the selected parent pinned until create-only publication.
+pub(super) fn protected_copy_target(
+    original: Option<&Path>,
+    selected: &Path,
+) -> io::Result<(PathBuf, File)> {
+    encode_target(selected)?;
+    let parent = selected.parent().ok_or_else(bad_record)?.canonicalize()?;
+    let pin = pin_directory(&parent)?;
+    let leaf = selected.file_name().ok_or_else(bad_record)?;
+    if let Some(original) = original {
+        encode_target(original)?;
+        if same_path(
+            Path::new(leaf),
+            Path::new(original.file_name().ok_or_else(bad_record)?),
+        )? {
+            let old_parent = original.parent().ok_or_else(bad_record)?.canonicalize()?;
+            if same_path(&old_parent, &parent)? {
+                return Err(invalid("不能写入原文件位置"));
+            }
+        }
+    }
+    Ok((parent.join(leaf), pin))
+}
+
 fn decode_target(units: &[u16]) -> io::Result<PathBuf> {
     let path = PathBuf::from(OsString::from_wide(units));
     encode_target(&path)?;
@@ -506,6 +531,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn protected_copy_matches_canonical_parent_and_windows_ordinal_leaf() {
+        let profile = TestProfile::new();
+        let original = profile.0.canonicalize().unwrap().join("draft-ä.md");
+        let picked = profile.0.join("DRAFT-Ä.MD");
+        assert!(protected_copy_target(Some(&original), &picked).is_err());
+        assert!(protected_copy_target(Some(&original), Path::new("relative.md")).is_err());
+        assert!(protected_copy_target(Some(&original), &profile.0.join("draft-ä.md.")).is_err());
+        let other = profile.0.join("other");
+        fs::create_dir(&other).unwrap();
+        let dest = other.join("DRAFT-Ä.MD");
+        let (resolved, _pin) = protected_copy_target(Some(&original), &dest).unwrap();
+        assert_eq!(resolved, other.canonicalize().unwrap().join("DRAFT-Ä.MD"));
+        assert!(!resolved.try_exists().unwrap());
     }
 
     #[test]
