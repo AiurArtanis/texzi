@@ -78,6 +78,9 @@ fn NamedWindow() -> impl IntoElement {
             while !mounted(&s, Some(&doc)) {
                 let _ = next_frame().await;
             }
+            for _ in 0..8 {
+                let _ = next_frame().await;
+            }
             let before = doc.source.snapshot().unwrap();
             doc.source
                 .edit(
@@ -91,19 +94,40 @@ fn NamedWindow() -> impl IntoElement {
                     nsh_base::editor::ExternalEditKind::Typing,
                 )
                 .unwrap();
-            let _ = next_frame().await;
+            for _ in 0..12 {
+                let _ = next_frame().await;
+            }
+            if std::env::var_os("TEXZI_TEST_NAMED_BACKGROUND").is_some() {
+                s.add_blank();
+                for _ in 0..8 {
+                    let _ = next_frame().await;
+                }
+            }
             let typed = doc.source.snapshot().unwrap();
             assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
             assert!(doc.needs_close_confirmation());
+            eprintln!(
+                "BEFORE rev={} epoch={} view={}",
+                typed.revision,
+                typed.view_epoch,
+                serde_json::to_string(&session_recovery::EditorView::capture(&doc)).unwrap()
+            );
             send(&s, Target::Document(doc.id));
             assert!(s.handoff_pending.get());
             while s.handoff_pending.get() {
                 let _ = next_frame().await;
             }
-            let retained = s.current().is_some_and(|d| Rc::ptr_eq(&d, &doc));
+            let retained =
+                document(&s, Target::Document(doc.id)).is_some_and(|d| Rc::ptr_eq(&d, &doc));
             eprintln!("SOURCE retained={retained} notice={}", s.notice.get());
             if retained {
                 let after = doc.source.snapshot().unwrap();
+                eprintln!(
+                    "AFTER rev={} epoch={} view={}",
+                    after.revision,
+                    after.view_epoch,
+                    serde_json::to_string(&session_recovery::EditorView::capture(&doc)).unwrap()
+                );
                 assert_eq!(after.revision, typed.revision);
                 assert_eq!(after.selections.ranges, typed.selections.ranges);
                 assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
@@ -112,6 +136,9 @@ fn NamedWindow() -> impl IntoElement {
         } else {
             s.handoff_pending.set(true);
             let result = receive_inner(&s, Token::parse(&role).unwrap()).await;
+            if let Err(error) = &result {
+                eprintln!("RECEIVER error={error}");
+            }
             let doc = s.current().unwrap();
             assert!(mounted(&s, Some(&doc)));
             assert!(doc.needs_close_confirmation());
