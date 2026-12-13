@@ -144,7 +144,7 @@ impl Ownership {
         &self,
         current: Option<&Value>,
         expected: Status,
-        mut persist: impl FnMut(&Self) -> io::Result<()>,
+        persist: impl FnOnce(&Self) -> io::Result<()>,
         apply: impl FnOnce(Option<&Value>, Option<&Value>) -> io::Result<()>,
         clear: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
@@ -152,21 +152,17 @@ impl Ownership {
         if self.confirmed.is_none() || status.is_some_and(|actual| actual != expected) {
             return Err(io::Error::other("Windows 快捷键恢复状态已变更，请重新读取"));
         }
-        let mut record = Self {
-            confirmed: Some(false),
+        // Spend this authorization before touching the shared value. Even an
+        // apply error can mean the write succeeded but readback failed.
+        // Identical bytes later cannot prove that we still own the B.
+        persist(&Self {
+            confirmed: None,
             before: self.before.clone(),
             applied: self.applied.clone(),
-        };
+        })?;
         if status.is_some() {
-            if self.confirmed == Some(true) {
-                persist(&record)?;
-            }
             apply(Some(&self.applied), self.before.as_ref())?;
         }
-        // We observed the original value or apply verified its readback.
-        // Revoke even explicit interrupted recovery before attempting deletion.
-        record.confirmed = None;
-        persist(&record)?;
         clear()
     }
 }
@@ -708,7 +704,7 @@ mod tests {
             let mut current = snapshot.clone();
             let writes = Cell::new(0);
             let clears = Cell::new(0);
-            let pending_at_cut = Cell::new(false);
+            let revoked_at_cut = Cell::new(false);
             let reload = || {
                 let bytes = journal.borrow();
                 serde_json::from_str::<Ownership>(bytes.as_deref().expect("missing journal"))
@@ -730,7 +726,7 @@ mod tests {
                     assert_eq!(current.as_ref(), expected);
                     assert_eq!(expected, Some(&applied));
                     assert_eq!(desired, before.as_ref());
-                    pending_at_cut.set(reload().confirmed == Some(false));
+                    revoked_at_cut.set(reload().confirmed.is_none());
                     current = desired.cloned();
                     Ok(())
                 },
@@ -738,7 +734,7 @@ mod tests {
                     clears.set(clears.get() + 1);
                     assert_eq!(reload().confirmed, None);
                     if already_restored {
-                        pending_at_cut.set(true);
+                        revoked_at_cut.set(true);
                     }
                     if cut == Cut::Clear {
                         return Err(io::Error::other("clear failed"));
@@ -781,7 +777,7 @@ mod tests {
                     .is_err()
             );
             assert_eq!(current, Some(applied));
-            assert!(pending_at_cut.get(), "intent must precede the first effect");
+            assert!(revoked_at_cut.get(), "intent must precede the first effect");
         }
     }
 
@@ -955,12 +951,12 @@ mod tests {
                     Status::Managed,
                     |next| {
                         attempts.set(attempts.get() + 1);
-                        let encoded = serde_json::to_value(next)?;
+                        // Lose all durable updates after the shared write,
+                        // including the former final seal and cleanup.
                         if wrote.get() {
-                            assert!(encoded["confirmed"].is_null());
-                            return Err(io::Error::other("final seal failed"));
+                            return Err(io::Error::other("journal unavailable"));
                         }
-                        journal = encoded;
+                        journal = serde_json::to_value(next)?;
                         Ok(())
                     },
                     |expected, desired| {
@@ -971,11 +967,11 @@ mod tests {
                         assert!(!wrote.replace(true));
                         Ok(())
                     },
-                    || panic!("failed seal must not clear the record"),
+                    || Err(io::Error::other("journal unavailable")),
                 )
                 .unwrap_err();
-            assert_eq!(err.to_string(), "final seal failed");
-            assert_eq!(attempts.get(), 2);
+            assert_eq!(err.to_string(), "journal unavailable");
+            assert_eq!(attempts.get(), 1);
             assert!(wrote.get());
             assert_eq!(current, before);
 
@@ -1012,39 +1008,73 @@ mod tests {
     }
 
     #[test]
-    fn restore_does_not_seal_an_unverified_write_or_clear_on_failed_seal() {
-        let own = Ownership {
-            before: None,
-            applied: value(REG_SZ, "B"),
-            confirmed: Some(true),
-        };
-        for write_ok in [false, true] {
-            let mut stages = Vec::new();
-            let result = own.restore(
-                Some(&own.applied),
-                Status::Managed,
-                |next| {
-                    stages.push(next.confirmed);
-                    if next.confirmed.is_none() {
-                        return Err(io::Error::other("seal failed"));
-                    }
-                    Ok(())
-                },
-                |_, _| {
-                    if write_ok {
-                        Ok(())
+    fn failed_restore_never_rearms_a_possibly_spent_authorization() {
+        for (confirmed, action) in [(true, Status::Managed), (false, Status::Interrupted)] {
+            let own = Ownership {
+                before: None,
+                applied: value(REG_SZ, "B"),
+                confirmed: Some(confirmed),
+            };
+            // A journal error must stop even an explicitly requested recovery.
+            let err = own
+                .restore(
+                    Some(&own.applied),
+                    action,
+                    |_| Err(io::Error::other("persist failed")),
+                    refuse_write,
+                    || panic!("keep prior record"),
+                )
+                .unwrap_err();
+            assert_eq!(err.to_string(), "persist failed");
+
+            for written in [false, true] {
+                let mut journal = String::new();
+                let mut current = Some(own.applied.clone());
+                let err = own
+                    .restore(
+                        Some(&own.applied),
+                        action,
+                        |next| {
+                            journal = serde_json::to_string(next)?;
+                            Ok(())
+                        },
+                        |expected, desired| {
+                            assert_eq!(current.as_ref(), expected);
+                            if written {
+                                current = desired.cloned();
+                                Err(io::Error::other("readback failed"))
+                            } else {
+                                Err(io::Error::other("write failed"))
+                            }
+                        },
+                        || panic!("must not clear on apply error"),
+                    )
+                    .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    if written {
+                        "readback failed"
                     } else {
-                        Err(io::Error::other("write failed"))
+                        "write failed"
                     }
-                },
-                || panic!("must retain journal"),
-            );
-            if write_ok {
-                assert_eq!(result.unwrap_err().to_string(), "seal failed");
-                assert_eq!(stages, [Some(false), None]);
-            } else {
-                assert_eq!(result.unwrap_err().to_string(), "write failed");
-                assert_eq!(stages, [Some(false)]);
+                );
+                assert_eq!(current, (!written).then(|| own.applied.clone()));
+                let retired: Ownership = serde_json::from_str(&journal).unwrap();
+                assert_eq!(retired.confirmed, None);
+                assert_eq!(retired.status(Some(&own.applied)).unwrap(), None);
+                for stale in [Status::Managed, Status::Interrupted] {
+                    assert!(
+                        retired
+                            .restore(
+                                Some(&own.applied),
+                                stale,
+                                |_| panic!(),
+                                refuse_write,
+                                || panic!()
+                            )
+                            .is_err()
+                    );
+                }
             }
         }
     }
