@@ -878,6 +878,75 @@ mod tests {
         );
     }
 
+    fn read_during_rename(marker: &str) {
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
+        };
+
+        let root = directory();
+        let origin = Offer::create_in(&root, &23u64, "unsaved").unwrap();
+        let (receiver, body) = Claim::<u64>::open_in(&root, origin.token().clone()).unwrap();
+        assert_eq!(body, "unsaved");
+        receiver.acknowledge().unwrap();
+        if marker == ACCEPTED {
+            origin.commit().unwrap();
+            receiver.accept().unwrap();
+        }
+
+        // The published name can be visible before the renamer closes its
+        // DELETE handle. Reproduce just that overlap, without a timing race.
+        let path = origin.0.directory.join(marker);
+        let renamer = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .unwrap();
+        let read = if marker == ACK {
+            origin.acknowledged()
+        } else {
+            origin.accepted()
+        };
+        eprintln!("{marker} with live DELETE handle: {read:?}");
+        assert!(read.unwrap());
+        if marker == ACK {
+            origin.commit().unwrap();
+            receiver.accept().unwrap();
+        }
+        origin.release().unwrap();
+        drop(renamer);
+
+        let writer = OpenOptions::new()
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(&path)
+            .unwrap();
+        assert_eq!(
+            origin.0.read_marker(marker).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        drop(writer);
+        assert!(origin.0.mark(marker, Decision::Abort).is_err());
+        assert_eq!(
+            origin.0.read_marker(marker).unwrap(),
+            Some(Decision::Commit)
+        );
+        receiver.complete().unwrap();
+        origin.acknowledge_completion().unwrap();
+        assert!(receiver.completion_acknowledged().unwrap());
+        receiver.finish().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn published_ack_is_readable_while_rename_handle_remains_open() {
+        read_during_rename(ACK);
+    }
+
+    #[test]
+    fn published_accepted_is_readable_while_rename_handle_remains_open() {
+        read_during_rename(ACCEPTED);
+    }
+
     #[test]
     fn acknowledgement_requires_the_unique_mounted_offer() {
         let root = directory();
