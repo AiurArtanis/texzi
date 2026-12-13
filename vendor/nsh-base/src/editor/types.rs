@@ -135,30 +135,50 @@ impl Selections {
         selections
     }
 
-    // Visual rows are separate for copy and line-wise paste. A uniform
-    // replacement edits a shared source boundary only once. Work on the
-    // plan's clone so history retains every row and the original primary.
-    pub(crate) fn coalesce_for_replacement(&mut self) {
-        if !self.rectangular {
-            return;
-        }
-        let mut kept = 1;
-        for i in 1..self.all.len() {
-            let prev = self.all[kept - 1];
-            let next = self.all[i];
-            if prev.end() == next.start() && (prev.is_empty() || next.is_empty()) {
-                if prev.is_empty() {
-                    self.all[kept - 1] = next;
+    // Empty visual rows can share a source boundary with each other or
+    // with a selected row. Keep the row indices for distributed paste,
+    // but place only one edit and one resulting caret at that boundary.
+    pub(crate) fn replacement_groups(
+        &self,
+    ) -> impl Iterator<Item = (Range<usize>, Selection)> + '_ {
+        let mut rows = self.all.iter().copied().enumerate().peekable();
+        std::iter::from_fn(move || {
+            let (first, mut target) = rows.next()?;
+            let mut end = first + 1;
+            while self.rectangular
+                && let Some(&(_, next)) = rows.peek()
+            {
+                if target.end() != next.start() || (!target.is_empty() && !next.is_empty()) {
+                    break;
                 }
-            } else {
-                self.all[kept] = next;
-                kept += 1;
+                if target.is_empty() {
+                    target = next;
+                }
+                rows.next();
+                end += 1;
             }
-            if i == self.primary {
-                self.primary = kept - 1;
-            }
+            Some((first..end, target))
+        })
+    }
+
+    // Plan uniform edits separately so Undo retains the original visual rows.
+    pub(crate) fn replacement_targets(&self) -> Self {
+        if !self.rectangular {
+            return self.clone();
         }
-        self.all.truncate(kept);
+        let mut primary = 0;
+        let mut all = Vec::with_capacity(self.len());
+        for (rows, selection) in self.replacement_groups() {
+            if rows.contains(&self.primary) {
+                primary = all.len();
+            }
+            all.push(selection);
+        }
+        Self {
+            all,
+            primary,
+            rectangular: false,
+        }
     }
 
     pub(crate) fn is_rectangular(&self) -> bool {

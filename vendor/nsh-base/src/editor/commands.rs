@@ -449,8 +449,7 @@ impl Editing<'_> {
             (Some(c), None) => Some(c),
             _ => None,
         };
-        let mut selections = self.selections.clone();
-        selections.coalesce_for_replacement();
+        let selections = self.selections.replacement_targets();
         let mut plan = Plan::new(selections.primary_index());
         for &s in selections.all() {
             if let Some(c) = single
@@ -472,7 +471,7 @@ impl Editing<'_> {
             return Outcome::Nothing;
         }
         let text = normalize(text);
-        let mut selections = self.selections.clone();
+        let selections = &*self.selections;
         let rectangle = selections.is_rectangular();
         let count = selections.len();
         let mut plan = Plan::new(selections.primary_index());
@@ -499,14 +498,20 @@ impl Editing<'_> {
         };
         let lines: Vec<&str> = body.split('\n').collect();
         let spread = count > 1 && lines.len() == count;
-        if rectangle && !spread {
-            selections.coalesce_for_replacement();
-            plan.primary = selections.primary_index();
-        }
-        for (k, s) in selections.all().iter().enumerate() {
-            let piece = if spread { lines[k] } else { text.as_str() };
-            let i = plan.edit(s.range(), piece);
-            plan.caret(Place::New(i, piece.len()));
+        for (index, (rows, selection)) in selections.replacement_groups().enumerate() {
+            if rows.contains(&selections.primary_index()) {
+                plan.primary = index;
+            }
+            // Join before planning: equal pieces are significant and an
+            // intermediate byte offset may be inside a combined grapheme.
+            let piece = if spread {
+                lines[rows].concat()
+            } else {
+                text.clone()
+            };
+            let len = piece.len();
+            let i = plan.edit(selection.range(), piece);
+            plan.caret(Place::New(i, len));
         }
         self.commit(plan, EditKind::Other)
     }
@@ -1002,8 +1007,7 @@ impl Editing<'_> {
         if self.options.read_only {
             return Outcome::Nothing;
         }
-        let mut selections = self.selections.clone();
-        selections.coalesce_for_replacement();
+        let selections = self.selections.replacement_targets();
         let mut plan = Plan::new(selections.primary_index());
         for &s in selections.all() {
             let (start, end) = (s.start(), s.end());
@@ -1098,8 +1102,7 @@ impl Editing<'_> {
         if self.options.read_only {
             return Outcome::Nothing;
         }
-        let mut selections = self.selections.clone();
-        selections.coalesce_for_replacement();
+        let selections = self.selections.replacement_targets();
         let mut plan = Plan::new(selections.primary_index());
         let one_line = selections
             .all()

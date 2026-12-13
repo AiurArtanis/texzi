@@ -1080,7 +1080,9 @@ impl Ed {
             let mut st = self.st.borrow_mut();
             st.composition = (composing && !text.is_empty()).then(|| text.to_owned());
         }
-        self.bump_selection();
+        // A preedit repaints the caret but does not move the selection.
+        // Keep the rectangle until the committed text has been planned.
+        self.sel_rev.update(|r| *r += 1);
     }
 
     /// A key the sink reports (soft keyboards: Backspace in an empty
@@ -1101,9 +1103,8 @@ impl Ed {
             let mut st = self.st.borrow_mut();
             let ranges: Vec<_> = st
                 .selections
-                .all()
-                .iter()
-                .map(|s| (s.range(), text.to_owned()))
+                .replacement_groups()
+                .map(|(_, selection)| (selection.range(), text.to_owned()))
                 .collect();
             st.editing(1, |e| e.replace(ranges))
         };
