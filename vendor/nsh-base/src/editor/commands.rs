@@ -553,15 +553,18 @@ impl Editing<'_> {
     /// Copy, then delete what was copied (whole lines for carets).
     pub(crate) fn cut_selections(&mut self) -> (String, bool, Outcome) {
         let (text, line_wise) = self.copy_selections();
+        let outcome = self.delete_copied(line_wise);
+        (text, line_wise, outcome)
+    }
+
+    pub(crate) fn delete_copied(&mut self, line_wise: bool) -> Outcome {
         if self.options.read_only {
-            return (text, line_wise, Outcome::Nothing);
-        }
-        let outcome = if line_wise {
+            Outcome::Nothing
+        } else if line_wise {
             self.delete_lines()
         } else {
             self.delete_selected(EditKind::Other)
-        };
-        (text, line_wise, outcome)
+        }
     }
 
     /// Replaces `ranges` (sorted, not overlapping) with their texts as one

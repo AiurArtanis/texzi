@@ -61,6 +61,47 @@ fn joining_equal_emphasis_keeps_the_authors_outer_delimiters() {
     }
 }
 
+fn join_heading_code(key: &str) {
+    let source = "# 标 __保留__ `甲` ###\n\n`乙` 正 &amp;\n\n邻 __未变__";
+    let joined = "# 标 __保留__ `甲乙` 正 &amp; ###\n\n邻 __未变__";
+    let caret = if key == "delete" {
+        source.find('甲').unwrap() + '甲'.len_utf8()
+    } else {
+        source.find('乙').unwrap()
+    };
+    for eol in ["\n", "\r\n", "mixed"] {
+        let disk = |text: &str| {
+            let body = if eol == "mixed" {
+                text.replace("\n\n邻", "\n\r\n邻")
+                    .replace("###\n\n", "###\r\n\n")
+            } else {
+                text.replace('\n', eol)
+            };
+            format!("\u{feff}{body}")
+        };
+        let original = disk(source);
+        let expected = disk(joined);
+        let case = json!({
+            "id":"P85-heading-code-join", "source":source, "originalDisk":original,
+            "caretByte":caret, "exactKeySequence":true, "requiresEdit":true,
+            "steps":[{"key":key,"ownUndo":true,"save":true}],
+            "stageDisks":{"step-1-save":expected,"save-final":expected,"undo-0":original,"redo-1":expected},
+            "finalDisk":expected,"untouchedSuffix":"\n\n邻 __未变__",
+        });
+        run_case(&case, eol);
+    }
+}
+
+#[test]
+fn backspace_joins_heading_code_before_closing_hashes() {
+    join_heading_code("backspace");
+}
+
+#[test]
+fn delete_joins_heading_code_before_closing_hashes() {
+    join_heading_code("delete");
+}
+
 fn join_code_paragraphs(key: &str, eol: &str) {
     for (left, right, joined) in [
         ("`a`", "`b`", "`ab`"),

@@ -2455,6 +2455,12 @@ impl Rv {
         {
             if !selection.eq(state.selection()) {
                 self.set_pointer_selection(selection.clone(), false);
+            } else if !self.focused.get_untracked() {
+                // Refocusing inside the selection arms a possible move. Mark
+                // its origin without setting the selection or clearing input.
+                let mut tr = state.tr();
+                tr.set_meta(POINTER_META, Value::Bool(true));
+                self.dispatch(tr);
             }
             let copy = if apple_keys() {
                 modifiers.alt

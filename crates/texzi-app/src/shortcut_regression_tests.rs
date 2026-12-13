@@ -55,6 +55,7 @@ fn SavePickerFixture() -> impl IntoElement {
 const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
 
 thread_local! {
+    static SHORT_COPY_SAMPLE: Cell<bool> = const { Cell::new(false) };
     static SEAM_RECTANGLE: Cell<bool> = const { Cell::new(false) };
     static WRAPPED_RECTANGLE: Cell<bool> = const { Cell::new(false) };
     static RECTANGLE_EDITOR: Cell<Option<ComponentRef<nsh_base::editor::Editor>>> = const { Cell::new(None) };
@@ -72,7 +73,9 @@ fn SourceRectangleFixture() -> impl IntoElement {
     );
     let wrapped = WRAPPED_RECTANGLE.take();
     let seam = SEAM_RECTANGLE.take();
-    let text = if seam {
+    let text = if SHORT_COPY_SAMPLE.take() {
+        "ab\ncd".to_owned()
+    } else if seam {
         provide_context(nsh_base::editor::EditorTextAdvance(|_, text| {
             if text == "👩‍💻" {
                 px(32.)
@@ -201,7 +204,7 @@ fn wrapped_rectangle_keeps_the_live_input_value_across_edits_undo_and_compositio
 }
 
 fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &[RectangleAction])>) {
-    rectangle_session(wrap_reverse, seam, None);
+    rectangle_session(wrap_reverse, seam, None, None);
 }
 
 type CaretFrames = Vec<Vec<(f32, f32)>>;
@@ -216,6 +219,7 @@ fn wrapped_rectangle_paints_each_row_before_and_after_undo() {
                 Some(reverse),
                 Some((right, &RECTANGLE_ACTIONS[..1])),
                 Some(&mut frames),
+                None,
             );
             let expected = vec![
                 (50., 0.),
@@ -233,10 +237,45 @@ fn wrapped_rectangle_paints_each_row_before_and_after_undo() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+#[test]
+fn source_selection_cut_waits_for_the_clipboard_result() {
+    rectangle_session(None, None, None, Some(CutCase::Selection));
+}
+
+#[test]
+fn source_line_cut_waits_for_the_clipboard_result() {
+    rectangle_session(None, None, None, Some(CutCase::Line));
+}
+
+#[test]
+fn late_line_cut_receipt_does_not_reclassify_a_newer_linear_copy() {
+    rectangle_session(None, None, None, Some(CutCase::CopyAfterCut));
+}
+
+#[test]
+fn failed_line_copy_keeps_the_previous_linear_paste() {
+    rectangle_session(None, None, None, Some(CutCase::FailedCopy));
+}
+
+#[test]
+fn superseded_cut_cannot_delete_when_the_latest_cut_fails() {
+    rectangle_session(None, None, None, Some(CutCase::TwoCuts));
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CutCase {
+    Selection,
+    Line,
+    CopyAfterCut,
+    FailedCopy,
+    TwoCuts,
+}
+
 fn rectangle_session(
     wrap_reverse: Option<bool>,
     seam: Option<(f32, &[RectangleAction])>,
     mut observed: Option<&mut CaretFrames>,
+    cut_case: Option<CutCase>,
 ) {
     use nsh_core::{
         element::JsEvent,
@@ -251,11 +290,17 @@ fn rectangle_session(
     let _entered = runtime.enter();
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
+    let short = matches!(
+        cut_case,
+        Some(CutCase::TwoCuts | CutCase::CopyAfterCut | CutCase::FailedCopy)
+    );
+    SHORT_COPY_SAMPLE.set(short);
     SEAM_RECTANGLE.set(seam.is_some());
     let viewport = Size::new(px(if seam.is_some() { 84. } else { 240. }), px(120.0));
     let mut core = Core::new(ApproxTextEngine, viewport);
     core.set_task_runtime(runtime.handle().clone());
     core.set_environment(Environment {
+        clipboard_write_result: cut_case.is_some() || seam.is_some(),
         os: Os::Windows,
         window: viewport,
         ..Default::default()
@@ -376,6 +421,153 @@ fn rectangle_session(
         ));
     };
     let reference = RECTANGLE_EDITOR.take().unwrap();
+    let answer = |core: &mut Core<ApproxTextEngine>, written| {
+        core.component_event(
+            ROOT_ID,
+            EventKind::ClipboardWrite,
+            &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+        );
+    };
+    if let Some(case) = cut_case {
+        let line = case == CutCase::Line;
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        let mut keys = settle(&mut core).3.unwrap();
+        if short {
+            let payload = "ab\n";
+            if case == CutCase::TwoCuts {
+                // Two identical cuts race with no intervening selection change.
+                // The first write succeeds but has been superseded.
+                for _ in 0..2 {
+                    press(&mut core, &keys, "ctrl+x");
+                    let (_, _, _, map, clips) = settle(&mut core);
+                    keys = map.unwrap();
+                    assert_eq!(clips, [payload]);
+                }
+                for written in [true, false] {
+                    answer(&mut core, written);
+                    settle(&mut core);
+                    let current = source.snapshot().unwrap();
+                    assert_eq!(current.revision, before.revision);
+                    assert_eq!(current.selections.ranges, [(0, 0)]);
+                }
+                return;
+            }
+            let pending_cut = case == CutCase::CopyAfterCut;
+            if pending_cut {
+                press(&mut core, &keys, "ctrl+x");
+                let (_, _, _, map, clips) = settle(&mut core);
+                assert_eq!(clips, [payload]);
+                keys = map.unwrap();
+            }
+            for _ in 0..3 {
+                press(&mut core, &keys, "shift+right");
+                keys = settle(&mut core).3.unwrap();
+            }
+            assert_eq!(source.snapshot().unwrap().selections.ranges, [(0, 3)]);
+            press(&mut core, &keys, "ctrl+c");
+            assert_eq!(settle(&mut core).4, [payload]);
+            for _ in 0..=usize::from(pending_cut) {
+                answer(&mut core, true);
+                keys = settle(&mut core).3.unwrap();
+                let current = source.snapshot().unwrap();
+                assert_eq!(current.revision, before.revision);
+                assert_eq!(current.selections.ranges, [(0, 3)]);
+            }
+            if case == CutCase::FailedCopy {
+                // A failed line copy cannot turn the confirmed linear copy
+                // into a line-wise paste, even though their bytes match.
+                press(&mut core, &keys, "left");
+                keys = settle(&mut core).3.unwrap();
+                assert_eq!(source.snapshot().unwrap().selections.ranges, [(0, 0)]);
+                press(&mut core, &keys, "ctrl+c");
+                assert_eq!(settle(&mut core).4, [payload]);
+                answer(&mut core, false);
+                keys = settle(&mut core).3.unwrap();
+            }
+            let movements = if pending_cut { 2 } else { 4 };
+            for _ in 0..movements {
+                press(&mut core, &keys, "right");
+                keys = settle(&mut core).3.unwrap();
+            }
+            assert_eq!(source.snapshot().unwrap().selections.ranges, [(4, 4)]);
+            assert!(core.component_event(
+                input,
+                EventKind::Paste,
+                &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new(payload)))
+            ));
+            settle(&mut core);
+            assert_eq!(source.snapshot().unwrap().rope.to_string(), "ab\ncab\nd");
+            return;
+        }
+        if !line {
+            press(&mut core, &keys, "shift+right");
+            keys = settle(&mut core).3.unwrap();
+        }
+        let original = source.snapshot().unwrap();
+        let range = if line { (0, 0) } else { (0, 1) };
+        assert_eq!(original.selections.ranges, [range]);
+        let payload = if line { "a\t中bcdef\n" } else { "a" };
+        let history = || source.inspect(|s, v| s.history_depth(s.view(v).unwrap().doc).unwrap());
+        for (written, stale) in [(false, false), (true, true), (true, false)] {
+            let before = source.snapshot().unwrap();
+            assert_eq!(history(), (0, 0));
+            press(&mut core, &keys, "ctrl+x");
+            let (_, _, _, map, clips) = settle(&mut core);
+            assert_eq!(clips, [payload]);
+            keys = map.unwrap();
+            let pending = source.snapshot().unwrap();
+            let pending_history = history();
+            if stale {
+                press(&mut core, &keys, "right");
+                settle(&mut core);
+                assert_ne!(source.snapshot().unwrap().selections, before.selections);
+            }
+            answer(&mut core, written);
+            let (_, _, _, map, clips) = settle(&mut core);
+            assert!(clips.is_empty());
+            keys = map.unwrap();
+            let after = source.snapshot().unwrap();
+            eprintln!(
+                "line={line} written={written} stale={stale} revision={}/{}/{} pending={pending_history:?} after={:?}",
+                before.revision,
+                pending.revision,
+                after.revision,
+                history()
+            );
+            assert_eq!(
+                (pending.revision, pending_history),
+                (before.revision, (0, 0))
+            );
+            assert_eq!(pending.selections, before.selections);
+            assert_eq!(pending.rope, before.rope);
+            if !written || stale {
+                assert_eq!(after.revision, before.revision);
+                assert_eq!(after.rope, before.rope);
+                assert_eq!(history(), (0, 0));
+                if stale {
+                    press(&mut core, &keys, "home");
+                    keys = settle(&mut core).3.unwrap();
+                    if !line {
+                        press(&mut core, &keys, "shift+right");
+                        keys = settle(&mut core).3.unwrap();
+                    }
+                    assert_eq!(source.snapshot().unwrap().selections.ranges, [range]);
+                }
+            } else {
+                assert_eq!(after.revision, before.revision + 1);
+                assert_eq!(history(), (1, 0));
+                assert_eq!(
+                    after.rope.to_string(),
+                    &before.rope.to_string()[payload.len()..]
+                );
+                press(&mut core, &keys, "ctrl+z");
+                keys = settle(&mut core).3.unwrap();
+                assert_eq!(source.snapshot().unwrap().rope, original.rope);
+                assert_eq!(history(), (0, 1));
+            }
+        }
+        return;
+    }
     if let Some((right, actions)) = seam {
         let reverse = wrap_reverse.unwrap();
         let frame = core.measure(rows).unwrap().frame;
@@ -408,6 +600,9 @@ fn rectangle_session(
         let keys = settle(&mut core).3.unwrap();
         press(&mut core, &keys, "ctrl+c");
         let copied = settle(&mut core).4;
+        // Clipboard results are FIFO. Consume Copy before the first Cut.
+        answer(&mut core, true);
+        settle(&mut core);
         let expected_fills: &[(f32, f32, f32)] = if right == 65. {
             &[(20., 40., 32.), (40., 50., 10.)]
         } else {
@@ -483,7 +678,32 @@ fn rectangle_session(
                 value.borrow()
             );
             match action {
-                "delete" | "ctrl+x" => press(&mut core, &keys, action),
+                "delete" => press(&mut core, &keys, action),
+                "ctrl+x" => {
+                    let prior_history = history();
+                    let unchanged = || {
+                        let current = source.snapshot().unwrap();
+                        assert_eq!(current.rope, initial.rope, "{case}");
+                        assert_eq!(current.revision, prior, "{case}");
+                        assert_eq!(current.view_epoch, initial.view_epoch, "{case}");
+                        assert_eq!(current.selections, initial.selections, "{case}");
+                        assert!(current.rectangular);
+                        assert_eq!(current.wrap_ends, initial.wrap_ends);
+                        assert_eq!(history(), prior_history, "{case}");
+                    };
+                    for written in [false, true] {
+                        press(&mut core, &keys, action);
+                        let (_, _, _, map, clipboard) = settle(&mut core);
+                        keys = map.unwrap();
+                        assert_eq!(clipboard, [expected]);
+                        unchanged();
+                        answer(&mut core, written);
+                        if !written {
+                            keys = settle(&mut core).3.unwrap();
+                            unchanged();
+                        }
+                    }
+                }
                 "type" => change(&mut core, "X"),
                 "api" => super::reading_column_tests::inspect(&mut core, move || {
                     reference
@@ -532,7 +752,7 @@ fn rectangle_session(
             }
             let (_, _, _, map, clipboard) = settle(&mut core);
             if action == "ctrl+x" {
-                assert_eq!(clipboard, [expected]);
+                assert!(clipboard.is_empty());
             }
             keys = map.unwrap();
             let after = source.snapshot().unwrap();
