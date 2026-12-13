@@ -80,7 +80,7 @@ fn join(
             return Some((vec![edit], parsed));
         }
     }
-    let body = |block: &Block| {
+    let body = |block: &Block, opening: bool| {
         let raw = source.get(block.source.clone())?;
         let ast = super::parse_import_gfm(raw).ok()?;
         let [node] = ast.children()?.as_slice() else {
@@ -95,20 +95,58 @@ fn join(
         let last = children.last()?;
         let start = first.position()?.start.offset;
         let end = last.position()?.end.offset;
+        let edge = if opening { first } else { last };
         Some((
             block.source.start + start..block.source.start + end,
-            emphasis_delimiter(raw, first, true),
-            emphasis_delimiter(raw, last, false),
+            emphasis_delimiter(raw, edge, opening),
+            code_edge(raw, edge),
         ))
     };
-    let (left_body, _, left_mark) = body(left)?;
-    let (right_body, right_mark, _) = body(right)?;
+    let (left_body, left_mark, left_code) = body(left, false)?;
+    let (right_body, right_mark, right_code) = body(right, true)?;
     if paragraphs {
+        if left.source.end != left_body.end || right.source.start != right_body.start {
+            return None;
+        }
+        if let (Some(a), Some(b)) = (left_code, right_code) {
+            let mut edits = Vec::new();
+            let start = left.source.start + a.payload.start;
+            let end = right.source.start + b.payload.end;
+            let seam = left.source.start + a.payload.end..right.source.start + b.payload.start;
+            let first = source.get(start..seam.start)?;
+            let last = source.get(seam.end..end)?;
+            // Joining two payloads can create a matching run across the seam.
+            let payload = [first, last].concat();
+            let mut width = a.width.max(b.width);
+            let runs = || payload.split(|c| c != '`').map(str::len);
+            if runs().any(|n| n == width) {
+                width = runs().max()? + 1;
+            }
+            // A pair of semantic outer spaces needs one additional padding
+            // pair, otherwise CommonMark strips those original spaces.
+            let padded = a.padding
+                || b.padding
+                || payload.starts_with(' ')
+                    && payload.ends_with(' ')
+                    && !payload.trim_matches(' ').is_empty();
+            let pad = if padded { " " } else { "" };
+            if a.width < width || padded && !a.padding {
+                edits.push((
+                    start - a.width - usize::from(a.padding)..start,
+                    format!("{}{pad}", "`".repeat(width)),
+                ));
+            }
+            edits.push((seam, String::new()));
+            if b.width < width || padded && !b.padding {
+                edits.push((
+                    end..end + b.width + usize::from(b.padding),
+                    format!("{pad}{}", "`".repeat(width)),
+                ));
+            }
+            return verify_join(source, next, edits);
+        }
         let mark = left_mark?;
-        if right_mark != Some(mark)
-            || left.source.end != left_body.end
-            || right.source.start != right_body.start
-        {
+        if right_mark != Some(mark) {
             return None;
         }
         let range = left_body.end.checked_sub(mark.len())?..right_body.start + mark.len();
@@ -122,12 +160,7 @@ fn join(
         if source.get(suffix.clone())? != closing {
             edits.push((suffix.clone(), closing.to_owned()));
         }
-        let mut raw = source.clone();
-        for (range, text) in edits.iter().rev() {
-            raw.replace_range(range.clone(), text);
-        }
-        let parsed = Projection::parse_live(next, raw).ok()?;
-        (&parsed.doc == next).then_some((edits, parsed))
+        verify_join(source, next, edits)
     };
     let from = if left_pos.parent_offset == left.node.content().size() {
         left_body.end
@@ -157,6 +190,46 @@ fn join(
         return None;
     }
     verify(left_body.end - mark.len()..right_body.start + mark.len())
+}
+
+fn verify_join(
+    source: &str,
+    next: &Node,
+    edits: Vec<SourceEdit>,
+) -> Option<(Vec<SourceEdit>, Projection)> {
+    let mut raw = source.to_owned();
+    for (range, text) in edits.iter().rev() {
+        raw.replace_range(range.clone(), text);
+    }
+    let parsed = Projection::parse_live(next, raw).ok()?;
+    (&parsed.doc == next).then_some((edits, parsed))
+}
+
+struct CodeEdge {
+    payload: Range<usize>,
+    width: usize,
+    padding: bool,
+}
+
+fn code_edge(raw: &str, node: &markdown::mdast::Node) -> Option<CodeEdge> {
+    let markdown::mdast::Node::InlineCode(code) = node else {
+        return None;
+    };
+    let pos = node.position()?;
+    let span = raw.get(pos.start.offset..pos.end.offset)?;
+    let width = span.bytes().take_while(|&b| b == b'`').count();
+    let fence = span.get(..width)?;
+    let inner = span.strip_prefix(fence)?.strip_suffix(fence)?;
+    let padding = inner != code.value;
+    if width == 0 || (padding && inner.strip_prefix(' ')?.strip_suffix(' ')? != code.value) {
+        return None;
+    }
+    let offset = width + usize::from(padding);
+    Some(CodeEdge {
+        payload: pos.start.offset + offset..pos.end.offset - offset,
+        width,
+        padding,
+    })
 }
 
 fn emphasis_delimiter<'a>(
