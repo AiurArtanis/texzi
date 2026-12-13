@@ -1909,6 +1909,7 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
             let leaf = element_ref();
             request.leaf.set(Some(leaf));
             scroll()
+                .accessible(false)
                 .scrollable(false)
                 .scrollbar(false)
                 .keyboard_taps(KeyboardTaps::Always)
