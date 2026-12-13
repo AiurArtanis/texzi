@@ -220,3 +220,232 @@ fn a_changed_revision_composition_or_stale_owner_cannot_restore_an_old_rich_sele
         assert_eq!(view.can_history(), (true, false));
     });
 }
+
+#[test]
+fn title_file_save_returns_the_same_rich_input_after_writing_the_selection() {
+    title_save(SaveCase::Editor);
+}
+
+#[test]
+fn title_save_does_not_focus_an_uncaptured_input_or_interrupt_spotlight() {
+    title_save(SaveCase::Uncaptured);
+    title_save(SaveCase::Spotlight);
+}
+
+#[test]
+fn title_save_resumes_the_editor_beside_unchanged_folder_search() {
+    title_save(SaveCase::Folder);
+}
+
+#[test]
+fn title_save_yields_to_a_pending_mode_change_or_new_modal() {
+    title_save(SaveCase::PendingMode);
+    title_save(SaveCase::Modal);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SaveCase {
+    Editor,
+    Uncaptured,
+    Spotlight,
+    Folder,
+    PendingMode,
+    Modal,
+}
+
+fn title_save(case: SaveCase) {
+    use crate::app_shell::title_menu;
+    use crate::native_menu::MenuGroup;
+    use nsh_core::{EventKind, EventPayload, Point, PressEvent, keymap::Modifiers};
+    use std::time::{Duration, Instant};
+    let nonce = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let file = File(std::env::temp_dir().join(format!("texzi-title-save-{nonce}.md")));
+    fs::write(&file.0, "alpha beta").unwrap();
+    let mut h = Harness::new();
+    let rt = h._runtime.handle().clone();
+    let _guard = rt.enter();
+    assert!(h.press("escape").consumed());
+    let open = file.0.clone();
+    checked(&mut h, move |s| {
+        s.add_with_mode(
+            NativeView::open_file(&open).unwrap(),
+            Some(open),
+            Some(true),
+        );
+    });
+    if case == SaveCase::Folder {
+        h.run("texzi.find.inFolder");
+        h.core.run_frame(Instant::now());
+        h.settle();
+        assert_eq!(h.state().panel, "folder");
+    }
+    h.focus_request = None;
+    checked(&mut h, |s| s.focus_active_page());
+    let editor = h.focus_request.expect("original Rich sink");
+    h.core
+        .set_states(editor, nsh_core::tailwind::state::FOCUSED);
+    h.core
+        .component_event(editor, EventKind::Focus, &EventPayload::None);
+    h.settle();
+    checked(&mut h, move |s| {
+        let doc = s.current().unwrap();
+        assert_eq!(doc.editing_focus.get(), Some(true));
+        let api = doc.rich_reference.api::<RichEditorApi>().unwrap();
+        api.set_selection(3, 3);
+        api.insert_text("X".into());
+        api.set_selection(5, 2);
+        assert!(doc.source.is_dirty().unwrap());
+        assert_eq!(
+            doc.gate
+                .selection_view()
+                .snapshot()
+                .unwrap()
+                .selections
+                .ranges,
+            [(4, 1)]
+        );
+        // The windowless Core cannot query a Win32 receiver. Enter at the
+        // controlled File group and dispatch the real mounted item's Press.
+        if case == SaveCase::Folder {
+            assert_eq!(s.panel.get(), "folder");
+        }
+        title_menu::TEST_SAVE_BODY
+            .set((case != SaveCase::Uncaptured).then(|| doc.body.node().unwrap()));
+        s.open_title_menu
+            .set(Some(title_menu::Selection::Group(MenuGroup::File)));
+    });
+    h.core.run_frame(Instant::now());
+    h.settle();
+    let save = h
+        .menu_nodes
+        .iter()
+        .find_map(|(&id, item)| (item.label.as_deref() == Some("保存")).then_some(id))
+        .unwrap_or_else(|| panic!("missing Save: {:?}", h.control_labels));
+    let rect = h.core.measure(save).expect("Save item");
+    h.core.set_states(editor, 0);
+    h.core
+        .component_event(editor, EventKind::Blur, &EventPayload::None);
+    h.core.set_states(save, nsh_core::tailwind::state::FOCUSED);
+    h.core
+        .component_event(save, EventKind::Focus, &EventPayload::None);
+    h.settle();
+    h.focus_request = None;
+    h.focus_log.clear();
+    assert!(h.core.component_event(
+        save,
+        EventKind::Press,
+        &EventPayload::Press(PressEvent {
+            position: Point::default(),
+            page_position: rect.page,
+            modifiers: Modifiers::default(),
+            clicks: 1,
+        })
+    ));
+    h.settle();
+    let closed = h.focus_log.len();
+    if case == SaveCase::Spotlight {
+        eprintln!(
+            "menu close before Spotlight: {:?}, passive trigger={:?}",
+            h.focus_log, h.passive_menu
+        );
+        assert_eq!(
+            h.focus_log.as_slice(),
+            &[h.passive_menu.expect("nonfocusable menu trigger")]
+        );
+    }
+    match case {
+        SaveCase::Spotlight => {
+            h.reopen();
+            assert!(h.query_auto_focus);
+            h.query("save probe");
+        }
+        SaveCase::PendingMode => checked(&mut h, |s| {
+            let doc = s.current().unwrap();
+            s.choose_editor_mode(doc.clone(), false);
+            assert_eq!(doc.pending_mode.get(), Some(false));
+        }),
+        SaveCase::Modal => checked(&mut h, |s| s.modal.set(true)),
+        _ => {}
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.settle();
+        h.core.run_frame(Instant::now());
+        h.settle();
+        let done = Rc::new(Cell::new(false));
+        let read = done.clone();
+        checked(&mut h, move |s| {
+            read.set(!s.saving_explicitly.get() && !s.current().unwrap().source.is_dirty().unwrap())
+        });
+        if done.get() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "save did not finish, disk={:?}",
+            fs::read_to_string(&file.0)
+        );
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    assert_eq!(fs::read(&file.0).unwrap(), b"alXpha beta");
+    checked(&mut h, move |s| {
+        assert!(s.open_title_menu.get().is_none());
+        if case == SaveCase::PendingMode {
+            // Leave the native presentation task queued in the windowless
+            // Core, with the old Rich input still mounted.
+            assert_eq!(s.current().unwrap().pending_mode.get(), Some(false));
+        }
+        if case == SaveCase::Folder {
+            assert_eq!(s.panel.get(), "folder");
+        }
+        if case == SaveCase::Modal {
+            assert!(s.modal.get());
+        }
+        let doc = s.current().unwrap();
+        assert!(doc.displayed_rich());
+        assert_eq!(
+            doc.gate
+                .selection_view()
+                .snapshot()
+                .unwrap()
+                .selections
+                .ranges,
+            [(4, 1)]
+        );
+    });
+    eprintln!(
+        "{case:?} saved alXpha beta; selection=(4,1); original={editor:?} focus={:?}",
+        h.focus_request
+    );
+    for node in &h.focus_log {
+        eprintln!("focus {node}: {:?}", h.control_labels.get(node));
+    }
+    if matches!(case, SaveCase::Editor | SaveCase::Folder) {
+        assert_eq!(h.focus_request, Some(editor));
+        assert_eq!(h.focus_log.iter().filter(|&&id| id == editor).count(), 1);
+    } else {
+        assert!(!h.focus_log.contains(&editor));
+        if case == SaveCase::Spotlight {
+            assert_eq!(h.state().panel, crate::app_shell::SPOTLIGHT_PANEL);
+            // Spotlight uses Input.auto_focus, not necessarily Command::Focus.
+            let query = h.input.unwrap();
+            assert_eq!(h.state().query, "save probe");
+            let now = Instant::now();
+            for step in 1..=16 {
+                h.core.run_frame(now + Duration::from_millis(17 * step));
+                h.settle();
+            }
+            eprintln!(
+                "query={query}, post-open focus requests={:?}",
+                &h.focus_log[closed..]
+            );
+            assert!(h.focus_log[closed..].iter().all(|&node| node == query));
+            assert!(h.press("tab").consumed());
+            assert_eq!(h.state().scope, crate::app_shell::QuickScope::Files);
+            assert_eq!(h.input, Some(query));
+        }
+    }
+}

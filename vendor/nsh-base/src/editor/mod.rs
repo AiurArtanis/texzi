@@ -105,8 +105,16 @@ pub struct EditorProps {
     /// The editor takes the focus when it appears.
     #[prop(default)]
     pub auto_focus: Prop<bool>,
+    /// Sets the initial scroll offset when this view mounts.
+    pub initial_scroll_offset: Prop<Option<Point<Points>>>,
     /// Optional automation ID of the native input used for keys and IME.
     pub keyboard_input_id: Prop<Option<SharedString>>,
+    /// Select a rectangle by dragging the middle mouse button over the editor rows.
+    #[prop(default)]
+    pub middle_button_rectangle: Prop<bool>,
+    /// Use the workbench's native overlay indicator for the two scroll axes.
+    #[prop(default)]
+    pub native_overlay_scrollbar: Prop<bool>,
     /// Emit the logical range when the editor viewport changes.
     #[prop(default)]
     pub viewport_feedback: Prop<bool>,
@@ -704,6 +712,12 @@ impl EditorApi {
     /// How far the text is scrolled, down and to the right.
     pub fn scroll_offset(&self) -> Point<Points> {
         self.ed.scroll_offset()
+    }
+
+    /// True until the laid-out scroll views report their startup offsets.
+    pub fn initial_scroll_pending(&self) -> bool {
+        self.ed.initial_x.get_untracked().offset().is_some()
+            || self.ed.initial_y.get_untracked().offset().is_some()
     }
 
     /// Scrolls the text to `offset` (the horizontal one is ignored while

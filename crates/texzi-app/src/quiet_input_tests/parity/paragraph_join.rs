@@ -60,3 +60,68 @@ fn joining_equal_emphasis_keeps_the_authors_outer_delimiters() {
         }
     }
 }
+
+fn join_code_paragraphs(key: &str, eol: &str) {
+    for (left, right, joined) in [
+        ("`a`", "`b`", "`ab`"),
+        ("``a`x``", "``b`y``", "``a`xb`y``"),
+        ("`a`", "``b`c``", "``ab`c``"),
+        ("``a`b``", "`c`", "``a`bc``"),
+        ("` a `", "` b `", "` ab `"),
+        ("`` a` ``", "`` `b ``", "``` a``b ```"),
+        ("` a`", "`b `", "`  ab  `"),
+        ("`a\nb`", "`c`", "`a\nbc`"),
+        ("` a\nb `", "` c `", "` a\nbc `"),
+        ("`a`", "`b\nc`", "`ab\nc`"),
+    ] {
+        let prefix = "__keep__ left ";
+        let suffix = " right __end__\n\nTail &amp;";
+        let source = format!("{prefix}{left}\n\n{right}{suffix}");
+        let margin = |span: &str| {
+            let width = span.bytes().take_while(|&c| c == b'`').count();
+            let body = &span[width..span.len() - width];
+            width + usize::from(body.starts_with(' ') && body.ends_with(' '))
+        };
+        let seam = prefix.len() + left.len();
+        let caret = if key == "delete" {
+            seam - margin(left)
+        } else {
+            seam + 2 + margin(right)
+        };
+        let disk = |text: &str| format!("\u{feff}{}", text.replace('\n', eol));
+        let original = disk(&source);
+        let expected = disk(&format!("{prefix}{joined}{suffix}"));
+        let case = json!({
+            "id":"P85-join-paragraph-code","source":source,"originalDisk":original,"caretByte":caret,
+            "steps":[{"key":key,"ownUndo":true,"save":true}],"requiresEdit":true,
+            "stageDisks":{"step-1-save":expected,"save-final":expected,"undo-0":original,"redo-1":expected},
+            "finalDisk":expected,"untouchedSuffix":suffix,
+        });
+        run_case(&case, eol);
+    }
+}
+
+#[test]
+fn delete_joins_paragraph_code_without_rewriting_neighbor_marks() {
+    for eol in ["\n", "\r\n"] {
+        join_code_paragraphs("delete", eol);
+    }
+}
+
+#[test]
+fn backspace_joins_paragraph_code_without_rewriting_neighbor_marks() {
+    for eol in ["\r\n", "\n"] {
+        join_code_paragraphs("backspace", eol);
+    }
+}
+
+#[test]
+fn joining_code_and_plain_text_keeps_the_complete_code_fence() {
+    let source = "__keep__ left `a`\n\nb right __end__\n\nTail &amp;";
+    let case = json!({
+        "id":"P85-join-code-plain","source":source,"bom":true,"caretByte":source.find("a`").unwrap()+1,
+        "steps":[{"key":"delete","ownUndo":true,"save":true}],"requiresEdit":true,
+        "final":"__keep__ left `a`b right __end__\n\nTail &amp;",
+    });
+    run_case(&case, "\r\n");
+}

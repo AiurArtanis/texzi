@@ -16,6 +16,9 @@ pub struct Anchor {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
+    /// A rectangle's high byte belongs to the preceding visual row if still
+    /// at a soft wrap. Independent of insertion affinity; carried by Undo.
+    pub ends_at_wrap: bool,
     pub anchor: Anchor,
     pub head: Anchor,
 }
@@ -25,7 +28,11 @@ impl Selection {
             position: SourceByte::at(s, offset),
             affinity: Affinity::After,
         };
-        Self { anchor: p, head: p }
+        Self {
+            anchor: p,
+            head: p,
+            ends_at_wrap: false,
+        }
     }
     pub fn range(&self) -> std::ops::Range<usize> {
         self.anchor.position.offset.min(self.head.position.offset)
@@ -36,12 +43,15 @@ impl Selection {
 pub struct SelectionSet {
     pub selections: Vec<Selection>,
     pub primary: usize,
+    /// A block selection preserves empty display rows on copy and deletion.
+    pub rectangular: bool,
 }
 impl SelectionSet {
     pub fn caret(s: &Snapshot, offset: usize) -> Self {
         Self {
             selections: vec![Selection::caret(s, offset)],
             primary: 0,
+            rectangular: false,
         }
     }
     pub(crate) fn reversion(&self, s: &Snapshot) -> Self {
@@ -120,7 +130,8 @@ fn validate_members(s: &Snapshot, set: &SelectionSet) -> Result<(), Error> {
     Ok(())
 }
 /// Intent planning only: sort, merge overlaps/duplicate carets and carets touching
-/// a selected range; keep adjacent non-empty selections separate. Preserve the
+/// a selected range. Rectangles keep empty visual rows at shared endpoints.
+/// Keep adjacent non-empty selections separate. Preserve the
 /// primary member's direction (or the first sorted member's direction for other groups).
 pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<SelectionSet, Error> {
     validate_members(s, &input)?;
@@ -135,7 +146,8 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
         if let Some((last, members)) = groups.last_mut() {
             let a = last.range();
             let b = selection.range();
-            let merge = b.start < a.end || (b.start == a.end && (a.is_empty() || b.is_empty()));
+            let merge = b.start < a.end
+                || (!input.rectangular && b.start == a.end && (a.is_empty() || b.is_empty()));
             if merge {
                 let reverse = if index == primary {
                     selection.anchor.position.offset > selection.head.position.offset
@@ -154,6 +166,7 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
                 };
                 *last = if reverse {
                     Selection {
+                        ends_at_wrap: false,
                         anchor: right,
                         head: left,
                     }
@@ -161,6 +174,7 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
                     Selection::caret(s, start)
                 } else {
                     Selection {
+                        ends_at_wrap: false,
                         anchor: left,
                         head: right,
                     }
@@ -178,6 +192,7 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
     Ok(SelectionSet {
         selections: groups.into_iter().map(|(s, _)| s).collect(),
         primary,
+        rectangular: input.rectangular,
     })
 }
 pub(crate) fn validate_selection(s: &Snapshot, set: &SelectionSet) -> Result<(), Error> {

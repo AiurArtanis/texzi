@@ -107,6 +107,7 @@ pub(super) fn receiver(rv: Rv) -> AnyElement {
                     let grab = Grab { receiver, gesture };
                     match name.as_ref() {
                         "thumbBegin" => {
+                            rv.cancel_outline();
                             bound.set(Some(receiver));
                             rv.thumb.reset();
                             rv.thumb.grab.set(Some(grab));

@@ -1,0 +1,506 @@
+use super::*;
+use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+use nsh_core::{
+    ApproxTextEngine, Command, Core, MountItem, NodeId, PointerType, ROOT_ID, TouchEvent,
+    TouchPhase, TouchPoint,
+    element::{Environment, Root},
+    platform::{Idiom, InputModality, Os},
+    tailwind::state::FOCUSED,
+};
+use std::{collections::BTreeMap, fs, time::SystemTime};
+
+thread_local! {
+    static WORKBENCH: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+}
+
+#[component]
+fn BookshelfWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    shell
+        .settings
+        .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()));
+    shell.add_with_mode(
+        NativeView::fixture("仍打开的书架稿"),
+        Some(r"C:\texzi-test\bookshelf.md".into()),
+        Some(false),
+    );
+    WORKBENCH.set(Some(shell.clone()));
+    render_shell(shell)
+}
+
+fn near(actual: f32, expected: f32) {
+    assert!(
+        (actual - expected).abs() <= 1.1,
+        "expected {expected}, got {actual}"
+    );
+}
+
+#[test]
+fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
+    const SLOTS: [&str; 3] = [
+        "texzi.bookshelf.desk",
+        "texzi.bookshelf.divider",
+        "texzi.bookshelf.library",
+    ];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(960.0), px(640.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: size,
+        ..Default::default()
+    });
+    core.set_input_modality(InputModality::Pointer);
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(
+        &Root::new::<BookshelfWorkbench>(|| ()).tokens(crate::origami::initial_tokens()),
+    );
+    let mut slots = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    let mut settings_tab = None;
+    let mut settle = |core: &mut Core<ApproxTextEngine>| {
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props } => {
+                if let Some(slot) = SLOTS
+                    .into_iter()
+                    .find(|slot| props.test_id.as_deref() == Some(*slot))
+                {
+                    slots.insert(slot, id);
+                }
+                if props.accessibility.label.as_deref() == Some("设置标签") {
+                    settings_tab = Some(id);
+                }
+            }
+            MountItem::Insert { parent, child, .. } => {
+                parents.insert(child, parent);
+            }
+            MountItem::Delete { id } => {
+                parents.remove(&id);
+                slots.retain(|_, current| *current != id);
+                if settings_tab == Some(id) {
+                    settings_tab = None;
+                }
+            }
+            _ => {}
+        });
+        (SLOTS.map(|slot| slots[slot]), parents.clone(), settings_tab)
+    };
+    let ([desk, grip, library], parent_of, _) = settle(&mut core);
+    let shell = WORKBENCH.take().unwrap();
+    let doc = inspect(&mut core, {
+        let shell = shell.clone();
+        move || shell.primary().unwrap()
+    });
+    let height = |core: &Core<ApproxTextEngine>, id| core.measure(id).unwrap().frame.size.height.0;
+    let upper = height(&core, desk);
+    let total = upper + height(&core, library);
+    near(height(&core, grip), HANDLE);
+    near(upper, total * 0.38);
+    let band = core.measure(grip).unwrap();
+    let start = point(band.page.x + px(30.0), band.page.y + px(7.0));
+    let mut route = vec![grip];
+    while let Some(parent) = parent_of.get(route.last().unwrap()) {
+        route.push(*parent);
+    }
+    for (phase, delta, when) in [
+        (TouchPhase::Start, 0.0, 0.0),
+        (TouchPhase::Move, 68.0, 16.0),
+        (TouchPhase::End, 78.0, 32.0),
+    ] {
+        let page = point(start.x, start.y + px(delta));
+        let current = core.measure(grip).unwrap().page;
+        core.component_event(
+            ROOT_ID,
+            EventKind::Touch,
+            &EventPayload::Touch(Box::new(TouchEvent {
+                phase,
+                timestamp: when,
+                points: vec![TouchPoint {
+                    id: 1,
+                    target: grip,
+                    path: route.clone(),
+                    page,
+                    location: point(page.x - current.x, page.y - current.y),
+                    changed: true,
+                    pointer_type: PointerType::Mouse,
+                    pressure: TouchPoint::default_pressure(phase, true),
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                }],
+                modifiers: Default::default(),
+                activated: None,
+            })),
+        );
+        assert_eq!(settle(&mut core).0, [desk, grip, library]);
+        near(height(&core, desk), upper + delta);
+        let saved = inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                shell
+                    .settings
+                    .effective(settings::BOOKSHELF_DESK_SHARE, None)
+                    .0
+                    .as_i64()
+                    .unwrap()
+            }
+        });
+        if phase == TouchPhase::End {
+            let expected = ((upper + delta) / total * 1000.0).round() as i64;
+            assert!((saved - expected).abs() <= 1);
+        } else {
+            assert_eq!(saved, 380);
+        }
+    }
+    let resized = height(&core, desk);
+    inspect(&mut core, {
+        let shell = shell.clone();
+        move || shell.show_settings()
+    });
+    let (nodes, _, settings) = settle(&mut core);
+    assert_eq!(nodes, [desk, grip, library]);
+    assert!(settings.is_some());
+    near(height(&core, desk), resized);
+    inspect(&mut core, move || {
+        assert!(shell.settings_active());
+        assert!(Rc::ptr_eq(&shell.primary().unwrap(), &doc));
+    });
+}
+
+#[test]
+fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_row() {
+    exercise_directory_row(false);
+}
+
+#[test]
+fn focused_directory_creates_and_opens_the_file_from_its_own_save_request() {
+    exercise_directory_row(true);
+}
+
+fn exercise_directory_row(create: bool) {
+    const NEW: &str = "新建 QA71.txt";
+    const FOLDER: &str = "QA71-folder";
+    const NEIGHBOR: &str = "QA71-neighbor";
+    const CHILD: &str = "QA71-inside.md";
+    const CREATE: &str = "在 QA71-folder 中新建文件";
+    const NEIGHBOR_CREATE: &str = "在 QA71-neighbor 中新建文件";
+
+    struct Workspace(PathBuf);
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join(FOLDER).join(NEW));
+            let _ = fs::remove_file(self.0.join(NEIGHBOR).join(NEW));
+            let _ = fs::remove_file(self.0.join(FOLDER).join(CHILD));
+            let _ = fs::remove_dir(self.0.join(FOLDER));
+            let _ = fs::remove_dir(self.0.join(NEIGHBOR));
+            let _ = fs::remove_dir(&self.0);
+        }
+    }
+
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let root = std::env::temp_dir().join(format!(
+        "texzi-bookshelf-qa71-{}-{}",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    fs::create_dir(&root).unwrap();
+    let workspace = Workspace(root);
+    let folder = workspace.0.join(FOLDER);
+    let neighbor = workspace.0.join(NEIGHBOR);
+    let child = folder.join(CHILD);
+    fs::create_dir(&folder).unwrap();
+    fs::create_dir(&neighbor).unwrap();
+    fs::write(&child, b"# QA71 child\n").unwrap();
+    if create {
+        fs::write(neighbor.join(NEW), b"other folder\r\n").unwrap();
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let size = Size::new(px(960.0), px(640.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: size,
+        file_requests: create,
+        reduce_motion: true,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(
+        &Root::new::<BookshelfWorkbench>(|| ()).tokens(crate::origami::initial_tokens()),
+    );
+    settle_layout(&mut core, |_| {});
+    let shell = WORKBENCH.take().unwrap();
+    let doc = inspect(&mut core, {
+        let shell = shell.clone();
+        let root = workspace.0.clone();
+        move || {
+            if create {
+                assert!(shell.settings.apply(
+                    settings::DEFAULT_ENCODING,
+                    None,
+                    Some("utf-8".into())
+                ));
+            }
+            shell.open_folder(&root);
+            shell.focus_active_page();
+            shell.primary().unwrap()
+        }
+    });
+
+    let mut nodes = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    let mut opacity = BTreeMap::new();
+    let mut observe = |core: &mut Core<ApproxTextEngine>| {
+        let mut focus = Vec::new();
+        let mut file_request = false;
+        settle_layout(core, |item| match item {
+            MountItem::ViewProps { id, props }
+                if props.accessibility.role == AccessibilityRole::Button =>
+            {
+                if let Some(label) = [FOLDER, CREATE, NEIGHBOR_CREATE, CHILD]
+                    .into_iter()
+                    .find(|label| props.accessibility.label.as_deref() == Some(*label))
+                {
+                    nodes.insert(label, id);
+                }
+            }
+            MountItem::Insert { child, parent, .. } => {
+                parents.insert(child, parent);
+            }
+            MountItem::Remove { id } | MountItem::Delete { id } => {
+                parents.remove(&id);
+            }
+            MountItem::ViewStyle { id, style } => {
+                opacity.insert(id, style.opacity);
+            }
+            MountItem::Command {
+                id,
+                command: command @ (Command::Focus | Command::Blur),
+            } => {
+                focus.push((id, command));
+            }
+            MountItem::Command {
+                command: Command::FileRequest { .. },
+                ..
+            } => file_request = true,
+            _ => {}
+        });
+        let [disclosure, create, neighbor_create] =
+            [FOLDER, CREATE, NEIGHBOR_CREATE].map(|label| nodes[label]);
+        let row = parents[&disclosure];
+        assert_eq!(parents[&create], row);
+        assert_ne!(parents[&neighbor_create], row);
+        let child_mounted = nodes.get(CHILD).is_some_and(|id| parents.contains_key(id));
+        assert!(!file_request);
+        (
+            [row, disclosure, create, neighbor_create],
+            [opacity[&create], opacity[&neighbor_create]],
+            child_mounted,
+            focus,
+        )
+    };
+
+    let (mut ids, plus, child_mounted, focus) = observe(&mut core);
+    assert_eq!(plus, [0.0, 0.0]);
+    assert!(!child_mounted);
+    let [(editor, Command::Focus)] = focus.as_slice() else {
+        panic!("expected one focus request for the already open editor, got {focus:?}");
+    };
+    core.set_states(*editor, FOCUSED);
+    assert_eq!(observe(&mut core), (ids, [0.0, 0.0], false, vec![]));
+    for expanded in [true, false] {
+        let [_, disclosure, _, _] = ids;
+        assert!(core.component_event(disclosure, EventKind::Press, &EventPayload::None));
+        // Expansion rebuilds the folder region. Resolve the same directory
+        // by its label and row ancestry before addressing it again.
+        let (mounted, plus, child_mounted, focus) = observe(&mut core);
+        ids = mounted;
+        assert_eq!((plus, child_mounted), ([0.0, 0.0], expanded));
+        assert!(focus.is_empty(), "directory press changed focus: {focus:?}");
+    }
+
+    let [_, disclosure, _, _] = ids;
+    // Report focus on the disclosure; Core derives focus-within for its row.
+    core.set_input_modality(InputModality::Keyboard);
+    core.set_states(*editor, 0);
+    core.set_states(disclosure, FOCUSED);
+    assert_eq!(observe(&mut core), (ids, [1.0, 0.0], false, vec![]));
+    if create {
+        use file_location::FileIdentity;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let identity = |path: &Path| {
+            let file = fs::File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap();
+            FileIdentity::of(&file).unwrap()
+        };
+        let other = neighbor.join(NEW);
+        let protected = [&folder, &neighbor, &child, &other];
+        let original = protected.map(|path| identity(path));
+        let destination = folder.canonicalize().unwrap().join(NEW);
+        let button = ids[2];
+        let bounds = core.measure(button).unwrap();
+        assert!(bounds.frame.size.width.0 > 0.0 && bounds.frame.size.height.0 > 0.0);
+        assert!(bounds.page.x >= px(0.0) && bounds.page.x + bounds.frame.size.width <= size.width);
+        assert!(
+            bounds.page.y >= px(0.0) && bounds.page.y + bounds.frame.size.height <= size.height
+        );
+        let before = inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc));
+                shell.docs.get()
+            }
+        });
+        assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+        answer_create_request(&mut core, shell, before, destination.clone());
+        assert_eq!(protected.map(|path| identity(path)), original);
+        assert!(!original.contains(&identity(&destination)));
+        assert_eq!(fs::read(&child).unwrap(), b"# QA71 child\n");
+        assert_eq!(fs::read(other).unwrap(), b"other folder\r\n");
+        assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&neighbor).unwrap().count(), 1);
+        return;
+    }
+    core.set_states(disclosure, 0);
+    core.set_states(*editor, FOCUSED);
+    assert_eq!(observe(&mut core), (ids, [0.0, 0.0], false, vec![]));
+
+    inspect(&mut core, move || {
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc))
+    });
+    assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&neighbor).unwrap().count(), 0);
+    assert_eq!(fs::read(&child).unwrap(), b"# QA71 child\n");
+}
+
+fn answer_create_request(
+    core: &mut Core<ApproxTextEngine>,
+    shell: Rc<Shell>,
+    previous: Vec<Rc<Document>>,
+    destination: PathBuf,
+) {
+    use nsh_core::file_dialog::FileRequest;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut request = None;
+    loop {
+        settle_layout(core, |item| match item {
+            MountItem::Command {
+                command:
+                    Command::FileRequest {
+                        id,
+                        request: payload,
+                    },
+                ..
+            } => {
+                assert!(request.is_none(), "duplicate picker");
+                let FileRequest::SaveDialog(dialog) = *payload else {
+                    panic!("expected SaveDialog")
+                };
+                assert_eq!(dialog.directory.as_deref(), destination.parent());
+                assert_eq!(dialog.title.as_deref(), Some("在书库目录中新建文件"));
+                assert_eq!(dialog.button_label.as_deref(), Some("创建"));
+                request = Some(id);
+            }
+            _ => {}
+        });
+        let Some(id) = request else {
+            assert!(Instant::now() < deadline, "no create request");
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        assert!(!destination.try_exists().unwrap());
+        // Only the native chooser is replaced. Delivery, directory checks,
+        // create-only save and binding all run in the mounted workbench.
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            &EventPayload::file_answer(id, vec![destination.clone()])
+        ));
+        break;
+    }
+    let mut last_focus = None;
+    let mut completed = false;
+    loop {
+        settle_layout(core, |item| match item {
+            MountItem::Command {
+                command: Command::FileRequest { .. },
+                ..
+            } => panic!("unexpected second picker"),
+            MountItem::Command {
+                id,
+                command: Command::Focus,
+                ..
+            } => last_focus = Some(id),
+            _ => {}
+        });
+        if completed {
+            break;
+        }
+        completed = inspect(core, {
+            let shell = shell.clone();
+            move || !shell.saving_explicitly.get() && shell.last_save_receipt.get().is_some()
+        });
+        if completed {
+            continue;
+        }
+        assert!(Instant::now() < deadline, "no creation receipt");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let input = last_focus.expect("new editor focus");
+    assert!(core.measure(input).is_some());
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    assert!(fs::read(&destination).unwrap().is_empty());
+    inspect(core, move || {
+        let opened = shell.current().unwrap();
+        let docs = shell.docs.get();
+        eprintln!("QA71 documents {} -> {}", previous.len(), docs.len());
+        assert_eq!(docs.len(), previous.len() + 1);
+        assert!(
+            previous
+                .iter()
+                .all(|old| docs.iter().any(|doc| Rc::ptr_eq(doc, old)))
+        );
+        assert!(previous.iter().all(|old| !Rc::ptr_eq(old, &opened)));
+        assert!(docs.iter().any(|doc| Rc::ptr_eq(doc, &opened)));
+        assert_eq!(opened.path.get(), Some(destination.clone()));
+        assert!(!opened.displayed_rich());
+        assert_eq!(opened.editing_focus.get(), Some(false));
+        assert!(!opened.source.is_dirty().unwrap());
+        let (format, bytes) = opened.source.recovery_format();
+        assert_eq!(format.encoding, texzi_document::files::Encoding::Utf8);
+        assert!(!format.bom);
+        assert!(bytes.unwrap().is_empty());
+        let receipt = shell.last_save_receipt.get().unwrap();
+        assert_eq!(receipt.doc_id, opened.id);
+        assert_eq!(receipt.saved_path, destination);
+        assert!(!receipt.newer_edits_at_completion);
+        opened.source.inspect(|store, view| {
+            let snapshot = store.snapshot(store.view(view).unwrap().doc).unwrap();
+            assert!(snapshot.body.to_utf8().is_empty());
+            assert_eq!(receipt.saved_revision, Some(snapshot.revision.0));
+        });
+        eprintln!(
+            "QA71 request={request:?} doc={} focus={input:?} saved={:?} utf8 bom=false bytes=0",
+            opened.id, receipt.saved_revision
+        );
+    });
+}

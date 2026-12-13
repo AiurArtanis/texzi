@@ -33,6 +33,9 @@ pub(crate) struct Selection {
     /// started), so a caret passing a short line comes back to its column;
     /// any other movement or edit clears it.
     pub(crate) goal: Option<Points>,
+    /// For a rectangular slot, its greater byte was hit on the preceding
+    /// side of a soft wrap (both endpoints if empty).
+    pub(crate) ends_at_wrap: bool,
 }
 
 impl Selection {
@@ -42,6 +45,7 @@ impl Selection {
             anchor: at,
             head: at,
             goal: None,
+            ends_at_wrap: false,
         }
     }
 
@@ -51,6 +55,7 @@ impl Selection {
             anchor,
             head,
             goal: None,
+            ends_at_wrap: false,
         }
     }
 
@@ -85,17 +90,19 @@ impl Selection {
             anchor: self.anchor,
             head,
             goal: None,
+            ends_at_wrap: false,
         }
     }
 }
 
 /// The selections of an editor: at least one, sorted by start, none
-/// overlapping another (overlapping or equal ones merge as they are set).
+/// overlapping another. Rectangles retain empty rows at a shared wrap boundary.
 /// `primary` is the one the view follows (the newest).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Selections {
     all: Vec<Selection>,
     primary: usize,
+    rectangular: bool,
 }
 
 impl Default for Selections {
@@ -110,15 +117,88 @@ impl Selections {
         Selections {
             all: vec![selection],
             primary: 0,
+            rectangular: false,
         }
     }
 
     /// `all` (at least one) with `primary` the index of the one the view
     /// follows, sorted and merged.
     pub(crate) fn new(all: Vec<Selection>, primary: usize) -> Selections {
-        let mut selections = Selections { all, primary };
+        Self::from_ranges(all, primary, false)
+    }
+
+    pub(crate) fn from_ranges(
+        all: Vec<Selection>,
+        primary: usize,
+        rectangular: bool,
+    ) -> Selections {
+        let mut selections = Selections {
+            all,
+            primary,
+            rectangular,
+        };
         selections.normalize();
         selections
+    }
+
+    // Empty visual rows can share a source boundary with each other or
+    // with a selected row. Keep the row indices for distributed paste,
+    // but place only one edit and one resulting caret at that boundary.
+    pub(crate) fn replacement_groups(
+        &self,
+    ) -> impl Iterator<Item = (Range<usize>, Selection)> + '_ {
+        let mut rows = self.all.iter().copied().enumerate().peekable();
+        std::iter::from_fn(move || {
+            let (first, mut target) = rows.next()?;
+            let mut end = first + 1;
+            while self.rectangular
+                && let Some(&(_, next)) = rows.peek()
+            {
+                if target.end() != next.start() || (!target.is_empty() && !next.is_empty()) {
+                    break;
+                }
+                if target.is_empty() {
+                    target = next;
+                }
+                rows.next();
+                end += 1;
+            }
+            Some((first..end, target))
+        })
+    }
+
+    // Plan uniform edits separately so Undo retains the original visual rows.
+    pub(crate) fn replacement_targets(&self) -> Self {
+        if !self.rectangular {
+            return self.clone();
+        }
+        let mut primary = 0;
+        let mut all = Vec::with_capacity(self.len());
+        for (rows, selection) in self.replacement_groups() {
+            if rows.contains(&self.primary) {
+                primary = all.len();
+            }
+            all.push(selection);
+        }
+        Self {
+            all,
+            primary,
+            rectangular: false,
+        }
+    }
+
+    pub(crate) fn is_rectangular(&self) -> bool {
+        self.rectangular
+    }
+
+    pub(crate) fn clear_rectangle(&mut self) {
+        if self.rectangular {
+            self.rectangular = false;
+            for s in &mut self.all {
+                s.ends_at_wrap = false;
+            }
+            self.normalize();
+        }
     }
 
     /// Every selection, sorted by start.
@@ -168,12 +248,12 @@ impl Selections {
         self.map(|s| Selection {
             anchor: s.anchor.min(len),
             head: s.head.min(len),
-            goal: s.goal,
+            ..s
         });
     }
 
     /// Sorts the selections by start and merges those that overlap (or
-    /// are equal carets), keeping track of the primary one.
+    /// are equal ordinary carets), keeping track of the primary one.
     fn normalize(&mut self) {
         if self.all.is_empty() {
             self.all.push(Selection::caret(0));
@@ -188,9 +268,9 @@ impl Selections {
         for (index, selection) in indexed {
             let is_primary = index == self.primary;
             if let Some(last) = merged.last_mut() {
-                // Touching selections stay apart (a caret right after a
-                // selection too); equal ones and overlapping ones merge.
-                let overlaps = selection.start() < last.end() || selection.range() == last.range();
+                // Only coincident empty rows can have equal ranges in a rectangle.
+                let overlaps = selection.start() < last.end()
+                    || (!self.rectangular && selection.range() == last.range());
                 if overlaps {
                     let start = last.start().min(selection.start());
                     let end = last.end().max(selection.end());
@@ -237,6 +317,11 @@ pub(crate) trait RowLayout {
     /// boundary, between the row's start and its end (the end of a
     /// soft-wrapped row is the last offset before the wrap).
     fn offset_at(&self, row: usize, x: Points) -> usize;
+
+    /// Like `offset_at`, but a rectangle may include a soft-wrapped row's end.
+    fn rectangle_offset_at(&self, row: usize, x: Points) -> usize {
+        self.offset_at(row, x)
+    }
 
     /// The text display row `row` shows, without its line break: byte
     /// offsets of the text.

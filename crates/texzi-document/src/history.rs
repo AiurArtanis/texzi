@@ -662,7 +662,23 @@ impl Store {
         max_lines: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<Snapshot, Error> {
-        let body = Self::loaded_body(loaded, ImportLineBudget::EditorRows(max_lines), cancelled)?;
+        self.open_loaded_with_default_eol(loaded, max_lines, None, cancelled)
+    }
+
+    /// Import verified file bytes and, for an existing view, retain its default
+    /// for future insertions without changing any of its physical line endings.
+    pub fn open_loaded_with_default_eol(
+        &mut self,
+        loaded: crate::files::LoadedBytes,
+        max_lines: usize,
+        default_eol: Option<Eol>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Snapshot, Error> {
+        let mut body =
+            Self::loaded_body(loaded, ImportLineBudget::EditorRows(max_lines), cancelled)?;
+        if let Some(eol) = default_eol {
+            body.profile.default_eol = eol;
+        }
         let empty = body.len_bytes() == 0;
         self.open_import(body, empty, false, None)
     }

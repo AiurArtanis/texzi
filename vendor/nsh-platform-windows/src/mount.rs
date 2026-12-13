@@ -163,6 +163,7 @@ impl Mounter {
             }
             MountItem::Remove { id } => {
                 if let Some(view) = &self.get(*id) {
+                    crate::scroll::outline::removing(surface, view);
                     crate::input::removed(surface, view);
                     crate::navigation::removing(surface, view);
                     // A removal animation detaches the view when it ends.
@@ -174,6 +175,7 @@ impl Mounter {
             MountItem::Delete { id } => {
                 crate::file_drop::deleted(surface, *id);
                 if let Some(view) = self.views.remove(*id) {
+                    crate::scroll::outline::removing(surface, &view);
                     crate::input::removed(surface, &view);
                     crate::navigation::removing(surface, &view);
                     crate::native::deleted(surface, &view);
@@ -217,6 +219,9 @@ impl Mounter {
                     old,
                     self.layout_animation.as_ref(),
                 );
+                if crate::scroll::outline::clamp_moving(view) {
+                    view.moved();
+                }
                 match view.kind() {
                     ViewKind::Stack => crate::navigation::stack_resized(surface, view),
                     ViewKind::Canvas => view.changed(),
@@ -499,6 +504,16 @@ impl Mounter {
             Command::ImageInfo { .. } => crate::image::command(surface, id, command),
             Command::SetJsResponder { .. } | Command::ClearJsResponder => {
                 crate::input::command(surface, id, command);
+            }
+            Command::Native { name, args } if name.as_ref() == crate::scroll::outline::NAME => {
+                if let Some(view) = view {
+                    crate::scroll::outline::command(surface, view, args);
+                }
+            }
+            Command::Native { name, args } if name.as_ref() == "texziOverlayScrollbar" => {
+                if let Some(view) = view.filter(|view| view.kind() == ViewKind::Scroll) {
+                    crate::scroll::overlay::configure(view, args);
+                }
             }
             Command::Native { name, args }
                 if matches!(

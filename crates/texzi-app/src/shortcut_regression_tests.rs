@@ -54,6 +54,768 @@ fn SavePickerFixture() -> impl IntoElement {
 
 const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
 
+thread_local! {
+    static SEAM_RECTANGLE: Cell<bool> = const { Cell::new(false) };
+    static WRAPPED_RECTANGLE: Cell<bool> = const { Cell::new(false) };
+    static RECTANGLE_EDITOR: Cell<Option<ComponentRef<nsh_base::editor::Editor>>> = const { Cell::new(None) };
+    static RECTANGLE_SOURCE: RefCell<Option<Rc<NativeView>>> = const { RefCell::new(None) };
+}
+
+const SELECTION_INK: nsh_core::Color = nsh_core::Color(0x13abcdff);
+const CARET_INK: nsh_core::Color = nsh_core::Color(0xab13cdff);
+
+#[component]
+fn SourceRectangleFixture() -> impl IntoElement {
+    let text = format!(
+        "a\t中bcdef\nx\naz中bcdef\n{}",
+        format!("{}\n", "wide line ".repeat(20)).repeat(48)
+    );
+    let wrapped = WRAPPED_RECTANGLE.take();
+    let seam = SEAM_RECTANGLE.take();
+    let text = if seam {
+        provide_context(nsh_base::editor::EditorTextAdvance(|_, text| {
+            if text == "👩‍💻" {
+                px(32.)
+            } else {
+                px(10. * text.chars().count() as f32)
+            }
+        }));
+        "\ti👩‍💻\nabcdef".to_owned()
+    } else if wrapped {
+        format!("a\t中{}\ntail", "abcdef".repeat(10))
+    } else {
+        text
+    };
+    let reference = component_ref::<nsh_base::editor::Editor>();
+    RECTANGLE_EDITOR.set(Some(reference));
+    let source = NativeView::fixture(&text);
+    RECTANGLE_SOURCE.with(|slot| *slot.borrow_mut() = Some(source.clone()));
+    provide_context(source.buffer());
+    let mut styles = nsh_base::editor::EditorStyles::default();
+    if seam {
+        // Identify only the editor's painted carets without setting any geometry.
+        styles.caret = Some(
+            nsh_core::element::Style::default()
+                .with(
+                    nsh_core::StyleKey::BackgroundColor,
+                    nsh_core::PropertyValue::Color(Some(CARET_INK)),
+                )
+                .into(),
+        );
+        styles.selection = Some(
+            nsh_core::element::Style::default()
+                .with(
+                    nsh_core::StyleKey::BackgroundColor,
+                    nsh_core::PropertyValue::Color(Some(SELECTION_INK)),
+                )
+                .into(),
+        );
+    }
+    nsh_base::editor::editor()
+        .styles(styles)
+        .middle_button_rectangle(true)
+        .soft_wrap(wrapped)
+        .component_ref(&reference)
+        .font_family(Some(SharedString::from("monospace")))
+        .font_size(px(16.0))
+        .line_height(px(if seam { 20. } else { 24.0 }))
+        .line_numbers(false)
+        .folding(false)
+        .size_full()
+}
+
+#[test]
+fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_release() {
+    rectangle_gesture(None, None);
+}
+
+#[test]
+fn wrapped_rectangle_includes_the_last_glyph_in_both_directions() {
+    rectangle_gesture(Some(false), None);
+    rectangle_gesture(Some(true), None);
+}
+
+#[test]
+fn ordinary_selection_still_merges_duplicate_carets_and_rectangles_merge_overlaps() {
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let source = NativeView::fixture("abcdef");
+    let before = source.snapshot().unwrap();
+    let ordinary = source
+        .select(
+            before.revision,
+            before.view_epoch,
+            ExternalSelections {
+                ranges: vec![(2, 2), (2, 2), (3, 5)],
+                primary: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(ordinary.selections.ranges, [(2, 2), (3, 5)]);
+    assert_eq!(ordinary.selections.primary, 0);
+    let rect = source
+        .select_rectangle(
+            ordinary.revision,
+            ordinary.view_epoch,
+            ExternalSelections {
+                ranges: vec![(1, 4), (5, 2)],
+                primary: 1,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(rect.selections.ranges, [(5, 1)]);
+}
+
+type RectangleAction = (&'static str, &'static str, &'static str);
+const RECTANGLE_ACTIONS: &[RectangleAction] = &[
+    ("delete", "", ""),
+    ("type", "X", "X"),
+    ("paste", "AB", "C"),
+    ("ctrl+x", "", ""),
+    ("single-paste", "X", "X"),
+    ("equal-lines", "AA", "C"),
+    ("combining", "A\u{301}", "C"),
+    ("api", "X", "X"),
+    ("ime", "中", "中"),
+];
+
+#[test]
+fn wrapped_rectangle_preserves_visual_rows_at_a_shared_source_boundary() {
+    for reverse in [false, true] {
+        for right in [55.5, 65.] {
+            for action in RECTANGLE_ACTIONS {
+                rectangle_gesture(Some(reverse), Some((right, std::slice::from_ref(action))));
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_rectangle_keeps_the_live_input_value_across_edits_undo_and_composition() {
+    for reverse in [false, true] {
+        for right in [55.5, 65.] {
+            rectangle_gesture(Some(reverse), Some((right, RECTANGLE_ACTIONS)));
+        }
+    }
+}
+
+fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &[RectangleAction])>) {
+    rectangle_session(wrap_reverse, seam, None);
+}
+
+type CaretFrames = Vec<Vec<(f32, f32)>>;
+
+#[test]
+fn wrapped_rectangle_paints_each_row_before_and_after_undo() {
+    let mut failures = vec![];
+    for reverse in [false, true] {
+        for right in [55.5, 65.] {
+            let mut frames = vec![];
+            rectangle_session(
+                Some(reverse),
+                Some((right, &RECTANGLE_ACTIONS[..1])),
+                Some(&mut frames),
+            );
+            let expected = vec![
+                (50., 0.),
+                (if !reverse && right == 65. { 72. } else { 40. }, 20.),
+                (if reverse { 50. } else { 60. }, 40.),
+            ];
+            eprintln!("reverse={reverse} right={right} selected/undo/ordinary={frames:?}");
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[2], [(40., 0.), (40., 20.), (60., 40.)]);
+            if frames[0] != expected || frames[1] != expected {
+                failures.push((reverse, right, frames));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+fn rectangle_session(
+    wrap_reverse: Option<bool>,
+    seam: Option<(f32, &[RectangleAction])>,
+    mut observed: Option<&mut CaretFrames>,
+) {
+    use nsh_core::{
+        element::JsEvent,
+        time::{Clock, now},
+    };
+    use std::time::{Duration, SystemTime};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    SEAM_RECTANGLE.set(seam.is_some());
+    let viewport = Size::new(px(if seam.is_some() { 84. } else { 240. }), px(120.0));
+    let mut core = Core::new(ApproxTextEngine, viewport);
+    core.set_task_runtime(runtime.handle().clone());
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: viewport,
+        ..Default::default()
+    });
+    WRAPPED_RECTANGLE.set(wrap_reverse.is_some());
+    core.mount_root(&Root::new::<SourceRectangleFixture>(|| ()));
+
+    let mut rows = None;
+    let mut input = None;
+    let mut keys = None;
+    // The native input keeps its committed value across commands until
+    // a non-stale controlled update for that same sink replaces it.
+    let value = RefCell::new(String::new());
+    let changes = Cell::new(0u32);
+    let carets = RefCell::new(BTreeSet::new());
+    let fills = RefCell::new(BTreeSet::new());
+    let mut settle = |core: &mut Core<ApproxTextEngine>| {
+        let mut scrolls = Vec::new();
+        let mut clipboard = Vec::new();
+        for _ in 0..8 {
+            core.run_component_tasks();
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::ViewStyle { id, style }
+                            if style.background_color == CARET_INK =>
+                        {
+                            carets.borrow_mut().insert(id);
+                        }
+                        MountItem::ViewStyle { id, style }
+                            if style.background_color == SELECTION_INK =>
+                        {
+                            fills.borrow_mut().insert(id);
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            fills.borrow_mut().remove(&id);
+                            carets.borrow_mut().remove(&id);
+                        }
+                        MountItem::ViewProps { id, props }
+                            if props.test_id.as_deref()
+                                == Some("texzi.source.rectangle-selection") =>
+                        {
+                            rows = Some(id);
+                        }
+                        MountItem::Input { id, config }
+                            if config.multiline && config.caret_hidden =>
+                        {
+                            input = Some(id);
+                        }
+                        MountItem::InputValue { id, text, count }
+                            if input == Some(id) && count >= changes.get() =>
+                        {
+                            value.replace(text.to_string());
+                        }
+                        MountItem::Keymap(map) => keys = Some(map),
+                        MountItem::Command {
+                            command: Command::ScrollTo { x, y, .. },
+                            ..
+                        } => {
+                            scrolls.push((x, y));
+                        }
+                        MountItem::Command {
+                            command: Command::SetClipboard(text),
+                            ..
+                        } => clipboard.push(text),
+                        _ => {}
+                    }
+                }
+            }
+            let mut events = Vec::new();
+            core.take_events(&mut events);
+            for event in events {
+                match event {
+                    JsEvent::Event(
+                        id,
+                        kind @ (EventKind::Layout | EventKind::TextLayout),
+                        payload,
+                    ) => {
+                        core.component_event(id, kind, &payload);
+                    }
+                    JsEvent::LayoutListener {
+                        host,
+                        id,
+                        listener,
+                        frame,
+                    } => {
+                        core.component_layout(host, id, &listener, frame);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (rows, scrolls, input, keys.clone(), clipboard)
+    };
+    let (rows, _, input, ..) = settle(&mut core);
+    let rows = rows.expect("the mounted source rows receive rectangle gestures");
+    let input = input.expect("the mounted source editor owns a keyboard sink");
+    let origin = core.measure(rows).unwrap().page;
+    let source = RECTANGLE_SOURCE.with(|slot| slot.borrow_mut().take().unwrap());
+    let before = source.snapshot().unwrap();
+    let native = |core: &mut Core<ApproxTextEngine>, name: &str, x: f32, y: f32| {
+        assert!(core.component_event(
+            rows,
+            EventKind::NativeEvent,
+            &EventPayload::Native {
+                name: name.into(),
+                data: serde_json::json!([x, y, origin.x.0 + x, origin.y.0 + y]),
+            }
+        ));
+    };
+    let press = |core: &mut Core<ApproxTextEngine>, keys: &Keymap, name: &str| {
+        let stroke = Keystroke::parse_with(name, false).unwrap();
+        let binding = keys.find(stroke, true, false).fired().unwrap();
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(PayloadValue::Number(binding as f64)),
+        ));
+    };
+    let reference = RECTANGLE_EDITOR.take().unwrap();
+    if let Some((right, actions)) = seam {
+        let reverse = wrap_reverse.unwrap();
+        let frame = core.measure(rows).unwrap().frame;
+        assert_eq!(frame.size.width, px(80.));
+        super::reading_column_tests::inspect(&mut core, move || {
+            use nsh_base::editor::{EditorApi, EditorPosition, EditorRange};
+            let api = reference.api::<EditorApi>().unwrap();
+            let bounds = api.range_bounds(EditorRange::new(
+                EditorPosition::new(0, 0),
+                EditorPosition::new(1, 6),
+            ));
+            assert_eq!(
+                bounds
+                    .iter()
+                    .map(|b| b.page_bounds.size.width.0)
+                    .collect::<Vec<_>>(),
+                [50., 72., 60.]
+            );
+        });
+        let (mut a, mut b) = ((46., 1.), (right, 41.));
+        if reverse {
+            std::mem::swap(&mut a, &mut b);
+        }
+        native(&mut core, "texziRectangleBegin", a.0, a.1);
+        native(&mut core, "texziRectangleMove", b.0, b.1);
+        native(&mut core, "texziRectangleEnd", b.0, b.1);
+        let selected = source.snapshot().unwrap();
+        assert!(selected.rectangular);
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        let keys = settle(&mut core).3.unwrap();
+        press(&mut core, &keys, "ctrl+c");
+        let copied = settle(&mut core).4;
+        let expected_fills: &[(f32, f32, f32)] = if right == 65. {
+            &[(20., 40., 32.), (40., 50., 10.)]
+        } else {
+            &[(40., 50., 10.)]
+        };
+        let measure = |core: &Core<ApproxTextEngine>, expected: &[(f32, f32, f32)]| {
+            let base = core.measure(rows).unwrap().page;
+            let mut painted = fills
+                .borrow()
+                .iter()
+                .map(|&id| {
+                    let frame = core.measure(id).unwrap();
+                    (
+                        frame.page.y.0 - base.y.0,
+                        frame.page.x.0 - base.x.0,
+                        frame.frame.size.width.0,
+                    )
+                })
+                .collect::<Vec<_>>();
+            painted.sort_by(|a, b| a.0.total_cmp(&b.0));
+            eprintln!("selection (y,x,width)={painted:?}");
+            assert_eq!(painted, expected);
+            let mut positions = carets
+                .borrow()
+                .iter()
+                .map(|&id| {
+                    let frame = core.measure(id).unwrap();
+                    assert_eq!(frame.frame.size, Size::new(px(2.), px(20.)));
+                    (frame.page.x.0 - base.x.0 + 1., frame.page.y.0 - base.y.0)
+                })
+                .collect::<Vec<_>>();
+            positions.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+            positions
+        };
+        if let Some(out) = observed.as_mut() {
+            out.push(measure(&core, expected_fills));
+        }
+        let wide = right > 60.;
+        let range = |a, b| if reverse { (b, a) } else { (a, b) };
+        let ranges = vec![(2, 2), range(2, if wide { 13 } else { 2 }), range(19, 20)];
+        let expected = if wide { "\n👩‍💻\nf" } else { "\n\nf" };
+        assert_eq!(selected.selections.ranges, ranges);
+        assert_eq!(selected.selections.primary, if reverse { 0 } else { 2 });
+        assert_eq!(copied, [expected]);
+        let kept = if wide { "" } else { "👩‍💻" };
+        let change = |core: &mut Core<ApproxTextEngine>, insert: &str| {
+            let count = changes.get() + 1;
+            changes.set(count);
+            let text = format!("{}{insert}", value.borrow());
+            value.replace(text.clone());
+            core.input_changed(input, &text, count);
+            eprintln!("ChangeText count={count} value={text:?}");
+            assert!(core.component_event(
+                input,
+                EventKind::ChangeText,
+                &EventPayload::Text { text, count }
+            ));
+        };
+        let history = || source.inspect(|s, v| s.history_depth(s.view(v).unwrap().doc).unwrap());
+        let mut keys = keys;
+        for &(action, piece, last) in actions {
+            let case = format!("right={right}, reverse={reverse}, action={action}");
+            let initial = source.snapshot().unwrap();
+            let prior = initial.revision;
+            let initial_count = changes.get();
+            assert_eq!(history().0, 0, "{case}");
+            assert_eq!(initial.selections, selected.selections, "{case}");
+            eprintln!(
+                "{case} before rev={prior} epoch={} ranges={:?} history={:?} copy={copied:?} sink={:?}",
+                initial.view_epoch,
+                initial.selections,
+                history(),
+                value.borrow()
+            );
+            match action {
+                "delete" | "ctrl+x" => press(&mut core, &keys, action),
+                "type" => change(&mut core, "X"),
+                "api" => super::reading_column_tests::inspect(&mut core, move || {
+                    reference
+                        .api::<nsh_base::editor::EditorApi>()
+                        .unwrap()
+                        .insert("X".into());
+                }),
+                "ime" => {
+                    let composition = |composing, text: &str| {
+                        EventPayload::Map(vec![
+                            ("composing", PayloadValue::Bool(composing)),
+                            ("text", PayloadValue::Str(text.into())),
+                        ])
+                    };
+                    assert!(core.component_event(
+                        input,
+                        EventKind::CompositionChange,
+                        &composition(true, "zhi")
+                    ));
+                    // Preedit is a composition event, not a committed input change.
+                    settle(&mut core);
+                    let during = source.snapshot().unwrap();
+                    assert_eq!(during.revision, prior);
+                    assert_eq!(during.rope, before.rope);
+                    assert_eq!(during.selections, selected.selections);
+                    change(&mut core, "中");
+                    assert!(core.component_event(
+                        input,
+                        EventKind::CompositionChange,
+                        &composition(false, "")
+                    ));
+                }
+                _ => {
+                    let payload = match action {
+                        "paste" => "A\nB\nC",
+                        "equal-lines" => "A\nA\nC",
+                        "combining" => "A\n\u{301}\nC",
+                        _ => "X",
+                    };
+                    assert!(core.component_event(
+                        input,
+                        EventKind::Paste,
+                        &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new(payload)))
+                    ));
+                }
+            }
+            let (_, _, _, map, clipboard) = settle(&mut core);
+            if action == "ctrl+x" {
+                assert_eq!(clipboard, [expected]);
+            }
+            keys = map.unwrap();
+            let after = source.snapshot().unwrap();
+            let wanted = format!("\ti{piece}{kept}\nabcde{last}");
+            let shape_ok = if matches!(action, "paste" | "equal-lines" | "combining") {
+                let end = 2 + piece.len();
+                let tail = wanted.len();
+                after.selections.ranges == [(end, end), (tail, tail)]
+                    && after.selections.primary == if reverse { 0 } else { 1 }
+            } else {
+                true
+            };
+            eprintln!(
+                "{case} after rev={} epoch={} ranges={:?} history={:?} text={:?} clipboard={clipboard:?}",
+                after.revision,
+                after.view_epoch,
+                after.selections,
+                history(),
+                after.rope.to_string()
+            );
+            assert_eq!(history(), (1, 0), "{case}");
+            assert_eq!(
+                changes.get() - initial_count,
+                u32::from(matches!(action, "type" | "ime")),
+                "{case}"
+            );
+            assert_eq!(after.rope.to_string(), wanted, "{case}");
+            assert!(shape_ok, "{case}: {:?}", after.selections);
+            assert_eq!(after.revision, prior + 1, "{case}");
+            assert!(!after.rectangular, "{case}");
+            press(&mut core, &keys, "ctrl+z");
+            keys = settle(&mut core).3.unwrap();
+            let restored = source.snapshot().unwrap();
+            eprintln!(
+                "{case} undo rev={} epoch={} ranges={:?} history={:?} text={:?} sink={:?}",
+                restored.revision,
+                restored.view_epoch,
+                restored.selections,
+                history(),
+                restored.rope.to_string(),
+                value.borrow()
+            );
+            assert_eq!(restored.revision, after.revision + 1, "{case}");
+            assert_eq!(restored.rope, before.rope, "{case}");
+            assert!(restored.rectangular, "{case}");
+            assert_eq!(restored.selections, selected.selections, "{case}");
+            assert_eq!(history(), (0, 1), "{case}");
+            if let Some(out) = observed.as_mut() {
+                out.push(measure(&core, expected_fills));
+            }
+        }
+        press(&mut core, &keys, "escape");
+        settle(&mut core);
+        let escaped = source.snapshot().unwrap();
+        assert!(!escaped.rectangular);
+        assert_eq!(escaped.selections.ranges.len(), 1);
+        if let Some(out) = observed {
+            super::reading_column_tests::inspect(&mut core, move || {
+                use nsh_base::editor::{EditorApi, EditorPosition, EditorSelection};
+                reference.api::<EditorApi>().unwrap().set_selections(
+                    [(0, 1), (0, 2), (1, 6)]
+                        .into_iter()
+                        .map(|(line, col)| EditorSelection::caret(EditorPosition::new(line, col)))
+                        .collect(),
+                );
+            });
+            settle(&mut core);
+            let ordinary = source.snapshot().unwrap();
+            assert!(!ordinary.rectangular);
+            assert_eq!(ordinary.selections.ranges, [(1, 1), (2, 2), (20, 20)]);
+            out.push(measure(&core, &[]));
+            let peer = {
+                let source = source.clone();
+                super::reading_column_tests::inspect(&mut core, move || {
+                    source.sibling_source().unwrap()
+                })
+            };
+            // A linear selection still covers the continuation indentation.
+            super::reading_column_tests::inspect(&mut core, move || {
+                use nsh_base::editor::{EditorApi, EditorPosition, EditorSelection};
+                reference
+                    .api::<EditorApi>()
+                    .unwrap()
+                    .set_selections(vec![EditorSelection::new(
+                        EditorPosition::new(0, 0),
+                        EditorPosition::new(0, 7),
+                    )]);
+            });
+            settle(&mut core);
+            assert!(!source.snapshot().unwrap().rectangular);
+            assert_eq!(
+                measure(&core, &[(0., 0., 60.), (20., 0., 72.)]),
+                [(72., 20.)]
+            );
+            // Identical bytes and primary, but opposite sides of one wrap.
+            // Also exercise a nonempty row whose far endpoint is the seam.
+            for (y, left, end, start, point) in [
+                (1., 46., 55.5, 2, (50., 0.)),
+                (21., 46., 50., 2, (40., 20.)),
+                (1., 0., 55.5, 0, (if reverse { 0. } else { 50. }, 0.)),
+            ] {
+                let prior = source.snapshot().unwrap();
+                let other = peer.snapshot().unwrap();
+                let depth = history();
+                let (from, to) = if reverse { (end, left) } else { (left, end) };
+                native(&mut core, "texziRectangleBegin", from, y);
+                native(&mut core, "texziRectangleMove", to, y);
+                native(&mut core, "texziRectangleEnd", to, y);
+                settle(&mut core);
+                let selected = source.snapshot().unwrap();
+                assert_eq!(selected.revision, prior.revision);
+                assert_eq!(history(), depth);
+                let other_after = peer.snapshot().unwrap();
+                assert_eq!(other_after.view_epoch, other.view_epoch);
+                assert_eq!(other_after.selections, other.selections);
+                assert_eq!(other_after.wrap_ends, other.wrap_ends);
+                if y == 21. {
+                    assert_eq!(selected.selections, prior.selections);
+                    assert_eq!(prior.wrap_ends, [true]);
+                    assert_eq!(selected.view_epoch, prior.view_epoch + 1);
+                }
+                let check = |core: &Core<ApproxTextEngine>| {
+                    let snapshot = source.snapshot().unwrap();
+                    assert!(snapshot.rectangular);
+                    assert_eq!(snapshot.rope, before.rope);
+                    assert_eq!(snapshot.selections.ranges, [range(start, 2)]);
+                    assert_eq!(snapshot.wrap_ends, [y == 1.]);
+                    let painted = measure(core, if start == 0 { &[(0., 0., 50.)] } else { &[] });
+                    let sink = core.measure(input).unwrap().page;
+                    let base = core.measure(rows).unwrap().page;
+                    let anchor = (sink.x.0 - base.x.0, sink.y.0 - base.y.0);
+                    eprintln!(
+                        "single y={y} range={:?} painted={painted:?} input={anchor:?}",
+                        snapshot.selections.ranges
+                    );
+                    assert_eq!(painted, [point]);
+                    assert_eq!(anchor, point);
+                };
+                check(&core);
+                change(&mut core, "X");
+                let keys = settle(&mut core).3.unwrap();
+                assert_eq!(history(), (1, 0));
+                press(&mut core, &keys, "ctrl+z");
+                settle(&mut core);
+                assert_eq!(history(), (0, 1));
+                check(&core);
+            }
+            // The selected last line now wraps after d. No extra cell at the seam.
+            native(&mut core, "texziRectangleBegin", 0., 41.);
+            native(&mut core, "texziRectangleMove", 62., 41.);
+            native(&mut core, "texziRectangleEnd", 62., 41.);
+            settle(&mut core);
+            assert_eq!(measure(&core, &[(40., 0., 60.)]), [(60., 40.)]);
+            core.set_viewport(Size::new(px(49.), px(120.)));
+            settle(&mut core);
+            assert_eq!(core.measure(rows).unwrap().frame.size.width, px(45.));
+            let resized = source.snapshot().unwrap();
+            assert!(resized.rectangular);
+            assert_eq!(resized.selections.ranges, [(14, 20)]);
+            assert_eq!(
+                measure(&core, &[(40., 0., 40.), (60., 0., 20.)]),
+                [(20., 60.)]
+            );
+        }
+        return;
+    }
+    if let Some(reverse) = wrap_reverse {
+        use nsh_base::editor::{EditorApi, EditorPosition, EditorRange};
+        let (end, x) = super::reading_column_tests::inspect(&mut core, move || {
+            let api = reference.api::<EditorApi>().unwrap();
+            let start = EditorPosition::new(0, 0);
+            let span = |col| api.range_bounds(EditorRange::new(start, EditorPosition::new(0, col)));
+            let end = (1..63)
+                .find(|&col| span(col).len() > 1)
+                .expect("actual wrap")
+                - 1;
+            let first = span(end);
+            assert_eq!(first.len(), 1);
+            (
+                end as usize,
+                first[0].page_bounds.origin.x.0 + first[0].page_bounds.size.width.0 - origin.x.0
+                    + 1.0,
+            )
+        });
+        let raw = before.rope.to_string();
+        let byte = raw.char_indices().nth(end).unwrap().0;
+        let (from, to) = if reverse { (x, 0.0) } else { (0.0, x) };
+        native(&mut core, "texziRectangleBegin", from, 12.0);
+        native(&mut core, "texziRectangleMove", to, 12.0);
+        native(&mut core, "texziRectangleEnd", to, 12.0);
+        let sel = source.snapshot().unwrap();
+        assert!(sel.rectangular);
+        assert_eq!(
+            sel.selections.ranges,
+            vec![if reverse { (byte, 0) } else { (0, byte) }]
+        );
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        let keys = settle(&mut core).3.unwrap();
+        press(&mut core, &keys, "ctrl+c");
+        assert_eq!(settle(&mut core).4, [raw[..byte].to_string()]);
+        press(&mut core, &keys, "delete");
+        let keys = settle(&mut core).3.unwrap();
+        assert_eq!(source.snapshot().unwrap().rope.to_string(), raw[byte..]);
+        press(&mut core, &keys, "ctrl+z");
+        settle(&mut core);
+        let restored = source.snapshot().unwrap();
+        assert_eq!(restored.rope, before.rope);
+        assert_eq!(restored.selections, sel.selections);
+        return;
+    }
+    native(&mut core, "texziRectangleBegin", 50.0, 60.0);
+    native(&mut core, "texziRectangleMove", 18.0, 37.0);
+    let first = source.snapshot().unwrap();
+    assert!(first.view_epoch > before.view_epoch);
+    native(&mut core, "texziRectangleEnd", 18.0, 13.0);
+    let selected = source.snapshot().unwrap();
+    assert!(selected.view_epoch > first.view_epoch);
+    assert_eq!(selected.revision, before.revision);
+    assert_eq!(selected.selections.primary, 0);
+    assert_eq!(selected.selections.ranges.len(), 3);
+    assert_eq!(selected.selections.ranges[1], (12, 12));
+    for &(anchor, head) in [selected.selections.ranges[0], selected.selections.ranges[2]].iter() {
+        assert!(anchor > head, "the input was dragged to the left");
+    }
+    assert!(selected.rectangular);
+
+    // Route the three-row selection through the mounted editor's keymap and
+    // its real external Store, without attaching a system clipboard.
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    let mut shortened = before.rope.to_string();
+    let mut copied = Vec::new();
+    for &(anchor, head) in &selected.selections.ranges {
+        let range = anchor.min(head)..anchor.max(head);
+        copied.push(before.rope.byte_slice(range).to_string());
+    }
+    assert!(copied[1].is_empty());
+    for &(anchor, head) in selected.selections.ranges.iter().rev() {
+        shortened.replace_range(anchor.min(head)..anchor.max(head), "");
+    }
+    assert!(shortened.contains("\nx\n"));
+
+    let keys = settle(&mut core).3.expect("focused editor keymap");
+    press(&mut core, &keys, "delete");
+    let keys = settle(&mut core).3.unwrap();
+    let deleted = source.snapshot().unwrap();
+    assert_eq!(deleted.rope.to_string(), shortened);
+    assert!(!deleted.rectangular);
+    press(&mut core, &keys, "ctrl+z");
+    let keys = settle(&mut core).3.unwrap();
+    let restored = source.snapshot().unwrap();
+    assert_eq!(restored.rope, before.rope);
+    assert_eq!(restored.selections, selected.selections);
+    assert!(restored.rectangular);
+    press(&mut core, &keys, "ctrl+c");
+    assert_eq!(settle(&mut core).4, [copied.join("\n")]);
+    press(&mut core, &keys, "delete");
+    let keys = settle(&mut core).3.unwrap();
+    assert_eq!(source.snapshot().unwrap().rope.to_string(), shortened);
+    press(&mut core, &keys, "ctrl+z");
+    let keys = settle(&mut core).3.unwrap();
+    press(&mut core, &keys, "escape");
+    settle(&mut core);
+    let escaped = source.snapshot().unwrap();
+    assert_eq!(escaped.rope, before.rope);
+    assert_eq!(escaped.selections.ranges.len(), 1);
+    assert!(!escaped.rectangular);
+
+    native(&mut core, "texziRectangleBegin", 18.0, 13.0);
+    native(&mut core, "texziRectangleMove", 270.0, 145.0);
+    settle(&mut core);
+    clock.advance_to(now() + Duration::from_millis(16));
+    let (_, scrolls, ..) = settle(&mut core);
+    assert!(scrolls.iter().any(|(x, _)| x.0 > 0.0), "{scrolls:?}");
+    assert!(scrolls.iter().any(|(_, y)| y.0 > 0.0), "{scrolls:?}");
+    native(&mut core, "texziRectangleEnd", 270.0, 145.0);
+    settle(&mut core);
+    let released = source.snapshot().unwrap();
+    clock.advance_to(now() + Duration::from_millis(16));
+    assert!(settle(&mut core).1.is_empty());
+    assert_eq!(source.snapshot().unwrap().selections, released.selections);
+    assert_eq!(released.revision, escaped.revision);
+}
+
 struct GuardedEditorFixture<C>(PhantomData<C>);
 
 impl<C: Component<Props = ()>> Component for GuardedEditorFixture<C> {
@@ -492,6 +1254,7 @@ fn large_import_status_follows_the_active_document_in_wide_and_compact_groups() 
 
 #[test]
 fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
+    use super::spotlight::{CARD_ID, SCRIM_ID};
     use nsh_core::{
         desktop::{WindowMode, WindowPlacement, WindowState},
         geometry::{Bounds, point},
@@ -519,6 +1282,8 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     let title_menu = Cell::new(None);
     let workspace_menu = Cell::new(None);
     let sidebar = Cell::new(None);
+    let card = Cell::new(None);
+    let scrim = Cell::new(None);
     let search_nodes = |core: &mut Core<ApproxTextEngine>| {
         let mut nodes = Vec::new();
         for _ in 0..5 {
@@ -526,6 +1291,11 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     if let MountItem::ViewProps { id, props } = item {
+                        match props.test_id.as_deref() {
+                            Some(CARD_ID) => card.set(Some(id)),
+                            Some(SCRIM_ID) => scrim.set(Some(id)),
+                            _ => {}
+                        }
                         match props.accessibility.label.as_deref() {
                             Some(super::SPOTLIGHT_LABEL) if !nodes.contains(&id) => nodes.push(id),
                             Some("菜单") => title_menu.set(Some(id)),
@@ -574,17 +1344,16 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
         .filter_map(|id| core.measure(id).map(|rect| (id, rect)))
         .find(|(_, measure)| measure.page.y.0 >= 38.0)
         .expect("quick input below the title");
-    assert!(input.frame.size.width.0 > 280.0);
-    assert!(input.page.x.0 >= 8.0);
-    assert!(input.page.x.0 + input.frame.size.width.0 <= 321.0 - 8.0);
+    let card_box = core.measure(card.get().unwrap()).unwrap();
+    assert_eq!(card_box.page.x, px(14.0));
+    assert_eq!(card_box.frame.size.width, px(293.0));
+    assert!(input.frame.size.width.0 >= card_box.frame.size.width.0 - 40.0);
+    assert!(input.page.x.0 > card_box.page.x.0);
+    assert!(input.page.x.0 + input.frame.size.width.0 < 321.0 - 14.0);
     assert!(core.presses_on_native(input_id, input.page).is_empty());
 
     let at_trigger = point(button.page.x + px(3.0), button.page.y + px(3.0));
-    let outside = core.presses_on_native(trigger, at_trigger);
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    assert!(core.presses_on_native(trigger, at_trigger).is_empty());
     search_nodes(&mut core);
     assert!(
         core.measure(input_id).is_some(),
@@ -599,15 +1368,15 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
         .into_iter()
         .find(|&id| id != trigger)
         .expect("the trigger reopens Spotlight");
-    let outside = core.presses_beyond_root(point(px(2.0), px(400.0)));
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    let scrim_id = scrim.get().unwrap();
+    let scrim_box = core.measure(scrim_id).unwrap();
+    assert_eq!(scrim_box.page, point(px(0.0), px(0.0)));
+    assert_eq!(scrim_box.frame.size, size);
+    assert!(core.component_event(scrim_id, EventKind::Press, &EventPayload::None));
     search_nodes(&mut core);
     assert!(
         core.measure(reopened).is_none(),
-        "outside press closed Spotlight"
+        "pressing the scrim closed Spotlight"
     );
 
     assert!(core.component_event(trigger, EventKind::Press, &EventPayload::None));
@@ -618,11 +1387,7 @@ fn compact_title_keeps_the_quick_search_input_below_the_system_controls() {
     let menu = title_menu.get().unwrap();
     let frame = core.measure(menu).unwrap();
     let at_menu = point(frame.page.x + px(3.0), frame.page.y + px(3.0));
-    let outside = core.presses_on_native(menu, at_menu);
-    assert_eq!(outside.len(), 1);
-    for (overlay, payload) in outside {
-        assert!(core.component_event(overlay, EventKind::PressOutside, &payload));
-    }
+    assert!(core.presses_on_native(menu, at_menu).is_empty());
     search_nodes(&mut core);
     assert!(core.measure(input).is_some());
     assert!(core.component_event(menu, EventKind::Press, &EventPayload::None));

@@ -14,6 +14,14 @@ pub struct ExternalSnapshot {
     pub view_epoch: u64,
     pub rope: Rope,
     pub selections: ExternalSelections,
+    pub rectangular: bool,
+    /// One visual end affinity per rectangle slot, empty for ordinary selections.
+    pub wrap_ends: Vec<bool>,
+}
+impl ExternalSnapshot {
+    pub(crate) fn internal_selections(&self) -> super::types::Selections {
+        self.selections.internal(self.rectangular, &self.wrap_ends)
+    }
 }
 pub struct ExternalUpdate {
     pub snapshot: ExternalSnapshot,
@@ -59,6 +67,43 @@ pub trait ExternalDocument {
         epoch: u64,
         selections: ExternalSelections,
     ) -> Result<ExternalSnapshot, String>;
+    /// A selection made by pressing or dragging in the editor view.
+    fn select_from_pointer(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+    ) -> Result<ExternalSnapshot, String> {
+        self.select(revision, epoch, selections)
+    }
+    /// A rectangle has empty rows whose carets do not act like multiple carets.
+    fn select_rectangle(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+        pointer: bool,
+    ) -> Result<ExternalSnapshot, String> {
+        let mut snapshot = if pointer {
+            self.select_from_pointer(revision, epoch, selections)?
+        } else {
+            self.select(revision, epoch, selections)?
+        };
+        snapshot.rectangular = true;
+        Ok(snapshot)
+    }
+    /// Owners that retain rectangle geometry in history can keep the
+    /// upstream ends separately from document insertion affinity.
+    fn select_rectangle_with_wraps(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+        pointer: bool,
+        _wrap_ends: &[bool],
+    ) -> Result<ExternalSnapshot, String> {
+        self.select_rectangle(revision, epoch, selections, pointer)
+    }
     fn can_history(&self) -> (bool, bool);
     fn fence(&self);
     fn track(&self);
@@ -80,13 +125,22 @@ impl ExternalSelections {
             primary: s.primary_index(),
         }
     }
-    pub(crate) fn internal(&self) -> super::types::Selections {
-        super::types::Selections::new(
+    pub(crate) fn internal(
+        &self,
+        rectangular: bool,
+        wrap_ends: &[bool],
+    ) -> super::types::Selections {
+        super::types::Selections::from_ranges(
             self.ranges
                 .iter()
-                .map(|&(a, h)| super::types::Selection::new(a, h))
+                .enumerate()
+                .map(|(i, &(a, h))| super::types::Selection {
+                    ends_at_wrap: rectangular && wrap_ends.get(i) == Some(&true),
+                    ..super::types::Selection::new(a, h)
+                })
                 .collect(),
             self.primary,
+            rectangular,
         )
     }
 }

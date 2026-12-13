@@ -12,6 +12,17 @@ use std::ops::Range;
 
 const META: &str = "texzi.resource";
 
+enum LinkSelection {
+    BareUrl(Range<usize>),
+    Text(Range<usize>),
+}
+
+#[cfg(test)]
+thread_local! {
+    static RESOURCE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WIDEN_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceKind {
     Link,
@@ -478,7 +489,15 @@ fn edits(
 }
 
 impl Projection {
-    fn new_link_target(&self, selection: Range<usize>) -> Result<ResourceTarget, String> {
+    #[cfg(test)]
+    pub(crate) fn link_parse_counts() -> (usize, usize) {
+        (RESOURCE_PARSES.get(), WIDEN_PARSES.get())
+    }
+
+    fn new_link_source_range(
+        &self,
+        selection: &Range<usize>,
+    ) -> Result<(&super::Block, usize, Range<usize>), String> {
         if selection.start > selection.end || selection.end > self.doc.content().size() {
             return Err("链接选区范围无效".into());
         }
@@ -558,7 +577,16 @@ impl Projection {
             if at != selection.end {
                 return Err("链接选区的文字范围不能保真映射".into());
             }
-            let mut range = range.ok_or("请先选择链接文字")?;
+            range.ok_or("请先选择链接文字")?
+        };
+        Ok((block, base, source))
+    }
+
+    fn new_link_target(&self, selection: Range<usize>) -> Result<ResourceTarget, String> {
+        let (block, base, mut source) = self.new_link_source_range(&selection)?;
+        if !selection.is_empty() {
+            #[cfg(test)]
+            WIDEN_PARSES.set(WIDEN_PARSES.get() + 1);
             let tree = markdown::to_mdast(&self.source, &parse_options()).map_err(message)?;
             fn widen(
                 node: &mdast::Node,
@@ -593,9 +621,8 @@ impl Projection {
                     }
                 }
             }
-            widen(&tree, &block.text_map.units, &selection, base, &mut range);
-            range
-        };
+            widen(&tree, &block.text_map.units, &selection, base, &mut source);
+        }
         Ok(ResourceTarget {
             kind: ResourceKind::Link,
             source,
@@ -611,10 +638,8 @@ impl Projection {
             selection: Some(selection),
         })
     }
-    /// The same form edits an existing link or creates one over the exact
-    /// selected text. A selection crossing an existing link never edits just
-    /// whichever endpoint happens to have a link mark.
-    pub fn link_target(&self, state: &EditorState) -> Result<ResourceTarget, String> {
+
+    fn link_selection(&self, state: &EditorState) -> Result<LinkSelection, String> {
         if state.doc() != &self.doc || state.selection().as_text().is_none() {
             return Err("链接需要当前正文中的文字选区".into());
         }
@@ -623,8 +648,38 @@ impl Projection {
             && let Some(link) = crate::rich_links::selection_target(state)
             && link.label.is_none()
         {
-            return self.new_link_target(link.range);
+            return Ok(LinkSelection::BareUrl(link.range));
         }
+        // Quiet's URL form uses only the first selected block's suffix for
+        // a multi-block range, including a backwards selection.
+        let first = selection.resolved_from();
+        let end = selection.to().min(first.end(first.depth));
+        Ok(LinkSelection::Text(selection.from()..end))
+    }
+
+    /// A ready creation range suffices for the button: an existing resource
+    /// could change which form opens, but could only return success here.
+    /// Our non-MDX parser cannot fail on Markdown. Widening owns delimiters
+    /// for the form and the edit, and never rejects a validated range.
+    pub(crate) fn link_available(&self, state: &EditorState) -> Result<(), String> {
+        match self.link_selection(state)? {
+            LinkSelection::BareUrl(url) => self.new_link_source_range(&url).map(|_| ()),
+            LinkSelection::Text(range) if self.new_link_source_range(&range).is_ok() => Ok(()),
+            // A link label may still be editable. Preserve the full diagnostic
+            // when neither editing nor creating a link is possible.
+            LinkSelection::Text(_) => self.link_target(state).map(|_| ()),
+        }
+    }
+
+    /// The same form edits an existing link or creates one over the exact
+    /// selected text. A selection crossing an existing link never edits just
+    /// whichever endpoint happens to have a link mark.
+    pub fn link_target(&self, state: &EditorState) -> Result<ResourceTarget, String> {
+        let range = match self.link_selection(state)? {
+            LinkSelection::BareUrl(url) => return self.new_link_target(url),
+            LinkSelection::Text(range) => range,
+        };
+        let selection = state.selection();
         if let Ok(target) = self
             .resource_at(selection.head(), ResourceKind::Link)
             .or_else(|_| self.resource_at(selection.from(), ResourceKind::Link))
@@ -638,11 +693,7 @@ impl Projection {
                 return Ok(target);
             }
         }
-        // Quiet's URL form uses only the first selected block's suffix for
-        // a multi-block range, including a backwards selection.
-        let first = selection.resolved_from();
-        let end = selection.to().min(first.end(first.depth));
-        self.new_link_target(selection.from()..end)
+        self.new_link_target(range)
     }
     pub fn insert_link_transaction(
         &self,
@@ -673,6 +724,8 @@ impl Projection {
         // and property lookups share a single parse of its resource spans.
         self.resources
             .get_or_init(|| {
+                #[cfg(test)]
+                RESOURCE_PARSES.set(RESOURCE_PARSES.get() + 1);
                 let tree = super::import_format()
                     .parse_mdast(&self.source, &parse_options())
                     .map_err(message)?;
@@ -893,6 +946,71 @@ pub(super) fn transaction_edits(
 mod tests {
     use super::*;
     use nsh_base::rich_editor::state::{EditorState, EditorStateConfig};
+
+    fn selected(raw: &str, anchor: usize, head: usize) -> (Projection, EditorState) {
+        let manager = super::super::manager();
+        let p = Projection::parse(manager.schema(), raw.into()).unwrap();
+        let state = EditorState::create(
+            EditorStateConfig::new(manager.schema().clone())
+                .doc(p.doc.clone())
+                .selection(TextSelection::create(&p.doc, anchor, Some(head))),
+        )
+        .unwrap();
+        (p, state)
+    }
+
+    #[test]
+    fn link_readiness_leaves_author_bytes_for_the_actual_form() {
+        for (raw, a, h, spelling) in [
+            ("甲\\* &amp; 🚀 tail", 1, 8, "甲\\* &amp; 🚀"),
+            ("__bold__ + ~~gone~~", 12, 1, "__bold__ + ~~gone~~"),
+            ("**RECOVERY87ACTIVE**", 1, 17, "**RECOVERY87ACTIVE**"),
+            ("head\n\ntail", 9, 2, "ead"),
+            ("https://example.org tail", 4, 4, "https://example.org"),
+        ] {
+            let (p, state) = selected(raw, a, h);
+            let counts = Projection::link_parse_counts();
+            p.link_available(&state).unwrap();
+            assert!(p.resources.get().is_none());
+            assert_eq!(Projection::link_parse_counts(), counts);
+            let target = p.link_target(&state).unwrap();
+            assert!(target.selection.is_some());
+            assert_eq!(&raw[target.source], spelling, "{raw}");
+        }
+    }
+
+    #[test]
+    fn link_readiness_preserves_existing_resources_and_exact_refusals() {
+        for (raw, a, h, reference) in [
+            ("[one](./old) tail", 1, 4, None),
+            ("left[one](./old)right", 8, 8, None),
+            (
+                "[one][shared] tail\n\n[shared]: ./old\n",
+                1,
+                4,
+                Some("shared"),
+            ),
+        ] {
+            let (p, state) = selected(raw, a, h);
+            let counts = Projection::link_parse_counts();
+            p.link_available(&state).unwrap();
+            let target = p.link_target(&state).unwrap();
+            assert!(target.selection.is_none());
+            assert_eq!(target.reference.as_deref(), reference);
+            assert_eq!(target.values.url, "./old");
+            assert_eq!(Projection::link_parse_counts(), (counts.0 + 1, counts.1));
+        }
+        for (raw, head) in [
+            ("plain [label](./old)", 12),
+            ("`code` text", 10),
+            ("<custom>保留</custom>\n", 2),
+        ] {
+            let (p, state) = selected(raw, 1, head);
+            let full = p.link_target(&state).unwrap_err();
+            assert_eq!(p.link_available(&state), Err(full), "{raw}");
+        }
+    }
+
     #[test]
     fn link_creation_guard_binds_real_text_range_and_refuses_metadata_plus_an_unrelated_edit() {
         let manager = super::super::manager();

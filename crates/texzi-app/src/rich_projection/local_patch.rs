@@ -112,8 +112,11 @@ pub(super) fn text_step(
         }
         super::heading_spaces::edge_spelling(&text, bounds, escape)
     });
-    let spellings = [(literal, Vec::new()), (escaped, Vec::new())]
-        .into_iter()
+    // Both candidates have no generated offsets. Keep the heading edge
+    // and encoded candidates distinct, even when their bytes coincide.
+    let distinct_escape = (escaped != literal).then_some((escaped, Vec::new()));
+    let spellings = std::iter::once((literal, Vec::new()))
+        .chain(distinct_escape)
         .chain(edges)
         .chain(std::iter::once_with(|| {
             // The general encoder escapes all literal ASCII punctuation, so
@@ -157,6 +160,7 @@ pub(super) fn text_step(
                     if let Ok(mut projected) = Projection::parse_live(next, raw)
                         && &projected.doc == next
                     {
+                        reuse_list_offsets(p, &mut projected, &range, &replacement);
                         if !generated.is_empty() {
                             projected
                                 .generated_spaces
@@ -169,6 +173,74 @@ pub(super) fn text_step(
         }
     }
     fenced_line_start(p, next, step, &text)
+}
+
+// The full parse above remains authoritative. Only transfer already computed
+// source-relative item offsets, never the old nodes, text maps or line numbers.
+fn reuse_list_offsets(
+    old: &Projection,
+    new: &mut Projection,
+    range: &Range<usize>,
+    inserted: &str,
+) {
+    if old.blocks.len() != new.blocks.len() || range.is_empty() == inserted.is_empty() {
+        return;
+    }
+    let changed = if range.is_empty() {
+        inserted
+    } else {
+        &old.source[range.clone()]
+    };
+    let single = changed
+        .chars()
+        .next()
+        .is_some_and(|c| c.len_utf8() == changed.len() && !matches!(c, '\n' | '\r'));
+    if !single && !inserted.is_empty() {
+        return;
+    }
+    let eligible = old.blocks.iter().any(|block| {
+        if block.opaque || block.source.start >= range.start || range.end >= block.source.end {
+            return false;
+        }
+        match block.node.ty().name() {
+            "bulletList" | "orderedList" | "taskList" => single,
+            "paragraph" => {
+                inserted.is_empty()
+                    && block.node.child_count() == 1
+                    && block.node.child(0).marks().is_empty()
+                    && block
+                        .node
+                        .child(0)
+                        .text()
+                        .is_some_and(|text| Some(text) == old.source.get(block.source.clone()))
+            }
+            _ => false,
+        }
+    });
+    if !eligible {
+        return;
+    }
+    // Match by ordinal and translated span, even for byte-identical siblings.
+    // The edited list (including all its nested items) must start cold.
+    for (before, after) in old.blocks.iter().zip(&mut new.blocks) {
+        let Some(offsets) = before.list_item_offsets.get() else {
+            continue;
+        };
+        let expected = if before.source.end <= range.start {
+            before.source.clone()
+        } else if before.source.start >= range.end {
+            let translate = |at: usize| at - range.len() + inserted.len();
+            translate(before.source.start)..translate(before.source.end)
+        } else {
+            continue;
+        };
+        if after.source == expected
+            && old.source[before.source.clone()] == new.source[after.source.clone()]
+            && before.node == after.node
+        {
+            let _ = after.list_item_offsets.set(offsets.clone());
+        }
+    }
 }
 
 /// A code line may have less indentation than its opening fence. Typing a

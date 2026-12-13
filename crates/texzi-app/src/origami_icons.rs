@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn all_origami_assets_draw_with_the_native_svg_renderer() {
-        assert_eq!(catalog::ASSETS.len(), 94);
+        assert_eq!(catalog::ASSETS.len(), 99);
         assert!(catalog::ASSETS.windows(2).all(|ids| ids[0].0 < ids[1].0));
         for (name, outline, duotone) in catalog::ASSETS {
             for asset in [outline, duotone] {

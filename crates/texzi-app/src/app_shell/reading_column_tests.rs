@@ -192,6 +192,87 @@ fn mounted_widths<const N: usize>(client_width: f32, rich: bool, limits: [u32; N
 }
 
 #[test]
+fn editor_overlay_scrollbars_keep_native_source_rich_and_outline_targets() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    for rich in [false, true] {
+        START_RICH.set(rich);
+        let size = Size::new(px(1200.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: Os::Windows,
+            window: size,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<ReadingColumnFixture>(|| ()));
+
+        let mut labels = HashMap::new();
+        let mut policies = HashMap::new();
+        let mut native = HashMap::new();
+        let mut settle = |core: &mut Core<ApproxTextEngine>| {
+            settle_layout(core, |item| match item {
+                MountItem::ViewProps { id, props } => {
+                    if let Some(label) = props.test_id {
+                        labels.insert(id, label);
+                    }
+                }
+                MountItem::ScrollConfig {
+                    id,
+                    horizontal,
+                    scrollbar_visible,
+                    replaced,
+                    ..
+                } => {
+                    native.insert(id, (horizontal, scrollbar_visible, replaced));
+                }
+                MountItem::Command {
+                    id,
+                    command: nsh_core::Command::Native { name, args },
+                } if name.as_ref() == "texziOverlayScrollbar" => {
+                    policies.insert(id, args);
+                }
+                MountItem::Delete { id } => {
+                    labels.remove(&id);
+                    policies.remove(&id);
+                    native.remove(&id);
+                }
+                _ => {}
+            });
+        };
+        settle(&mut core);
+        let (shell, doc) = MOUNTED.with(|fixture| fixture.take().unwrap());
+        inspect(&mut core, move || {
+            if rich {
+                shell.run(crate::native_menu::OUTLINE_COMMAND);
+            } else {
+                doc.wrap.set(Some(false));
+            }
+        });
+        settle(&mut core);
+        drop(settle);
+        assert_eq!(policies.len(), 2, "rich={rich}: {policies:?}");
+        for (&id, args) in &policies {
+            let (_, visible, replaced) = native[&id];
+            assert!(visible && !replaced);
+            assert_eq!(args[0].as_bool(), Some(false));
+            assert!(core.measure(id).unwrap().frame.size.height.0 > 0.0);
+        }
+        if rich {
+            let labels: Vec<&str> = policies.keys().map(|id| labels[id].as_ref()).collect();
+            assert!(labels.contains(&"rich-editor-document-scroll"));
+            assert!(labels.contains(&"texzi.editor.outline.scroll"));
+            assert!(policies.keys().all(|id| !native[id].0));
+        } else {
+            assert_eq!(policies.keys().filter(|id| native[id].0).count(), 1);
+        }
+    }
+}
+
+#[test]
 fn sticky_rich_toolbar_overlays_the_real_scroll_viewport_without_hiding_the_caret() {
     for width in [960.0, 335.0] {
         MOUNTED.with(|fixture| fixture.take());

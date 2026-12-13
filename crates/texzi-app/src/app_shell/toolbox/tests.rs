@@ -1064,3 +1064,72 @@ fn delayed_toolbar_press_rejects_external_revision_and_group_switch() {
         );
     }
 }
+
+#[test]
+fn delayed_toolbar_press_after_two_external_rebuilds() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let fixture = DiskFixture::setup();
+    let (mut core, mut labels, docs) = mount_restored_toolbar(&fixture, true, &runtime);
+    let window = docs.shell.clone();
+    run(&mut core, move || window.focus_group(2));
+    settle(&mut core, &mut labels);
+    let right = docs.target;
+    let rebuild = |core: &mut Core<ApproxTextEngine>, before: &'static str, after: &'static str| {
+        let target = right.clone();
+        inspect(core, move || {
+            let sibling = target.source.sibling_source().unwrap();
+            let old = sibling.snapshot().unwrap();
+            let at = old.rope.to_string().find(before).unwrap();
+            let update = sibling
+                .edit(
+                    old.revision,
+                    old.view_epoch,
+                    vec![(at..at + before.len(), after.into())],
+                    old.selections,
+                    ExternalEditKind::Other,
+                )
+                .unwrap();
+            sibling.notify();
+            update.snapshot.revision
+        })
+    };
+    let first = rebuild(&mut core, "保留", "原样");
+    settle(&mut core, &mut labels);
+    let target = right.clone();
+    let session = inspect(&mut core, move || target.gate.session());
+    let anchor = session.state();
+    assert_eq!(anchor.revision(), 0);
+    assert_eq!(rich_selection(&mut core, &right), (5, 1));
+    let held = pane_button(&core, &labels, "粗体", true);
+    assert!(!labels.button_state(held).disabled);
+    assert!(core.component_event(held, EventKind::PressDown, &EventPayload::None));
+    let second = rebuild(&mut core, "原样", "另存");
+    settle(&mut core, &mut labels);
+    assert!(second > first);
+    assert_eq!(pane_button(&core, &labels, "粗体", true), held);
+    assert!(!labels.button_state(held).disabled);
+    let target = right.clone();
+    let next = inspect(&mut core, move || target.gate.session());
+    assert!(next == session);
+    let state = next.state();
+    assert_eq!(state.revision(), 0);
+    assert!(state.selection() == anchor.selection());
+    let expected = RESTORED_SOURCE.replacen("保留", "另存", 1);
+    assert_eq!(bytes(&right), expected.as_bytes());
+    let prior = history(&right);
+    assert!(core.component_event(held, EventKind::Press, &EventPayload::None));
+    settle(&mut core, &mut labels);
+    assert_eq!(history(&right), prior);
+    assert_eq!(bytes(&right), expected.as_bytes());
+    assert!(core.component_event(held, EventKind::PressDown, &EventPayload::None));
+    assert!(core.component_event(held, EventKind::Press, &EventPayload::None));
+    settle(&mut core, &mut labels);
+    assert_eq!(history(&right), (prior.0 + 1, 0));
+    assert_eq!(
+        bytes(&right),
+        expected.replacen("Only", "**Only**", 1).as_bytes()
+    );
+}

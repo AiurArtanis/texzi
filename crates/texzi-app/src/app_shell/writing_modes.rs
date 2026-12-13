@@ -164,6 +164,11 @@ impl State {
 }
 
 impl Shell {
+    pub(super) fn active_typewriter_generation(&self) -> Option<u64> {
+        let state = self.writing_modes.typewriter.get();
+        state.enabled.then_some(state.generation)
+    }
+
     pub(super) fn writing_mode_checks(&self) -> [(&'static str, bool); 3] {
         Mode::ALL.map(|mode| (mode.command(), self.writing_mode_active(mode)))
     }
@@ -187,9 +192,16 @@ impl Shell {
         }
         let modes = &self.writing_modes;
         match mode {
-            Mode::Typewriter => modes.typewriter.update(|state| {
-                state.enabled = !state.enabled;
-                state.generation = state.generation.wrapping_add(1);
+            Mode::Typewriter => batch(|| {
+                if !modes.typewriter.get_untracked().enabled
+                    && let Some(doc) = self.current()
+                {
+                    doc.gate.selection_view().clear_pointer_selection();
+                }
+                modes.typewriter.update(|state| {
+                    state.enabled = !state.enabled;
+                    state.generation = state.generation.wrapping_add(1);
+                });
             }),
             Mode::Spotlight => {
                 if !nsh_core::element::reduce_motion() {
@@ -437,6 +449,9 @@ pub(super) fn editor_layer(
         let native = target.gate.selection_view();
         let _ = native.has_selection();
         let snapshot = native.snapshot().ok()?;
+        if native.selection_from_pointer(snapshot.revision) {
+            return None;
+        }
         let footprint = viewport.get();
         (footprint.1 > 0.0).then_some((
             snapshot.revision,
@@ -488,7 +503,11 @@ pub(super) fn editor_layer(
             }
             if request.2 {
                 if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
-                    api.reveal_primary_caret(None);
+                    // This same selection is already being placed at the heading
+                    // inset. Consume only its automatic follow, not the next edit.
+                    if !api.outline_navigation_active() {
+                        api.reveal_primary_caret(None);
+                    }
                     centered.set(Some(request));
                 }
             } else if let Some(api) = doc.reference.api::<EditorApi>() {

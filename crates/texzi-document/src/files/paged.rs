@@ -100,6 +100,14 @@ impl FileSource {
         self.identity == other.identity
     }
 
+    /// Identify the file already opened by this reader, even if its path has
+    /// since been redirected to another file.
+    #[cfg(windows)]
+    pub fn save_identity(&self) -> io::Result<super::save::SaveFileIdentity> {
+        let file = self.lock()?;
+        super::save::SaveFileIdentity::of(&file)
+    }
+
     #[cfg(windows)]
     pub(super) fn matches_handle(&self, file: &File) -> io::Result<bool> {
         Ok(Handle::from_file(file.try_clone()?)? == self.identity)

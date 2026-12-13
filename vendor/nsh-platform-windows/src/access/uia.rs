@@ -39,7 +39,7 @@ use super::{Control, Exposed, Part, menu_radio_selection, part, selection_item_s
 use crate::{
     geom::Mat4,
     surface::Surface,
-    system::{recovery_accessibility, recovery_blocks_background},
+    system::{recovery_accessibility, uia_blocks_background},
     view::NshView,
 };
 
@@ -175,7 +175,7 @@ fn target(key: u64, id: NodeId) -> Result<Target> {
         .ok()
         .and_then(|m| m.views.get(id))
         .ok_or_else(not_available)?;
-    if recovery_blocks_background(&surface, window_of(&surface, &view)) {
+    if uia_blocks_background(&surface, window_of(&surface, &view)) {
         return Err(not_available());
     }
     match super::exposed(&view) {
@@ -390,7 +390,7 @@ pub(super) fn recovery_focus_changed(surface: &Surface, window_id: NodeId) {
             dialog.focus().map(|index| {
                 recovery::Node::new(surface.key(), window_id, dialog.serial(), Some(index)).into()
             })
-        } else if recovery_blocks_background(surface, window_id) {
+        } else if uia_blocks_background(surface, window_id) {
             None
         } else {
             window_focused_view(surface, window_id)
@@ -595,7 +595,7 @@ pub(super) fn notify(surface: &Rc<Surface>, view: Option<&NshView>, text: &str, 
 
 /// The focus moved to `view`.
 pub(super) fn focus_changed(surface: &Rc<Surface>, view: &NshView) {
-    if recovery_blocks_background(surface, window_of(surface, view)) {
+    if uia_blocks_background(surface, window_of(surface, view)) {
         return;
     }
     let p = simple(surface.key(), Some(view));
@@ -691,7 +691,7 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
         if let Some(dialog) = recovery_accessibility(&surface, self.window) {
             return Ok(recovery::Node::new(self.key, self.window, dialog.serial(), None).into());
         }
-        if recovery_blocks_background(&surface, self.window) {
+        if uia_blocks_background(&surface, self.window) {
             return none();
         }
         let kids = super::element_children(&root, true);
@@ -749,7 +749,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
                 },
             );
         }
-        if recovery_blocks_background(&surface, self.window) {
+        if uia_blocks_background(&surface, self.window) {
             return Ok(self.this());
         }
         let found =
@@ -773,7 +773,7 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
                 None => none(),
             };
         }
-        if recovery_blocks_background(&surface, self.window) {
+        if uia_blocks_background(&surface, self.window) {
             return none();
         }
         match window_focused_view(&surface, self.window) {
@@ -1741,6 +1741,113 @@ mod tests {
             assert_eq!(name.Anonymous.bstrVal.to_string(), "Markdown editor");
         }
         assert!(surface.take_events().is_empty());
+    }
+
+    #[test]
+    fn named_dialog_provider_exposes_live_error_without_grouping() {
+        use std::sync::Arc;
+
+        let surface = Surface::new(Default::default());
+        let properties = |accessible| Accessibility {
+            role: AccessibilityRole::Dialog,
+            label: Some("转到行与列".into()),
+            accessible,
+            ..Default::default()
+        };
+        let dialog = mount_control(&surface, 2, ROOT_ID, ViewKind::View, properties(Some(true)));
+        mount_control(
+            &surface,
+            4,
+            dialog.id(),
+            ViewKind::Input,
+            Accessibility {
+                label: Some("目标行号或行:列".into()),
+                ..Default::default()
+            },
+        );
+        mount_control(
+            &surface,
+            6,
+            dialog.id(),
+            ViewKind::View,
+            Accessibility {
+                role: AccessibilityRole::Button,
+                label: Some("转到指定行列".into()),
+                ..Default::default()
+            },
+        );
+        let error = mount_control(
+            &surface,
+            8,
+            dialog.id(),
+            ViewKind::Text,
+            Accessibility {
+                live_region: nsh_core::LiveRegion::Polite,
+                ..Default::default()
+            },
+        );
+        crate::text::set(
+            &error,
+            &Arc::new(nsh_core::AttributedText {
+                text: "行号超出文档".into(),
+                ..Default::default()
+            }),
+            &nsh_core::TextLayout(Arc::new(())),
+            Default::default(),
+        );
+
+        let name = |provider: &IRawElementProviderSimple| {
+            // SAFETY: the test reads the name from an in-process provider.
+            unsafe {
+                let value = Var(provider.GetPropertyValue(UIA_NamePropertyId).unwrap());
+                let value = &*value.0.Anonymous.Anonymous;
+                assert_eq!(value.vt, VT_BSTR);
+                value.Anonymous.bstrVal.to_string()
+            }
+        };
+        let provider = element(surface.key(), &dialog);
+        let error_provider = simple(surface.key(), Some(&error));
+        for grouping in [Some(true), None] {
+            surface.mounter.borrow_mut().apply(
+                &surface,
+                &MountItem::ViewProps {
+                    id: dialog.id(),
+                    props: Box::new(ViewProps {
+                        accessibility: properties(grouping),
+                        ..Default::default()
+                    }),
+                },
+            );
+            // SAFETY: all fragments and properties belong to the windowless test surface.
+            unsafe {
+                let dialog_simple = provider.cast::<IRawElementProviderSimple>().unwrap();
+                assert_eq!(name(&dialog_simple), "转到行与列");
+                let is_dialog = Var(dialog_simple
+                    .GetPropertyValue(UIA_IsDialogPropertyId)
+                    .unwrap());
+                let is_dialog = &*is_dialog.0.Anonymous.Anonymous;
+                assert_eq!(is_dialog.vt, VT_BOOL);
+                assert_eq!(is_dialog.Anonymous.boolVal, VARIANT_TRUE);
+                let first = provider.Navigate(NavigateDirection_FirstChild).unwrap();
+                let second = first.Navigate(NavigateDirection_NextSibling).unwrap();
+                assert_eq!(name(&first.cast().unwrap()), "目标行号或行:列");
+                assert_eq!(name(&second.cast().unwrap()), "转到指定行列");
+                if grouping.is_some() {
+                    assert!(second.Navigate(NavigateDirection_NextSibling).is_err());
+                    assert!(error_provider.GetPropertyValue(UIA_NamePropertyId).is_err());
+                } else {
+                    let error_fragment = second.Navigate(NavigateDirection_NextSibling).unwrap();
+                    let error_simple = error_fragment.cast::<IRawElementProviderSimple>().unwrap();
+                    assert_eq!(name(&error_simple), "行号超出文档");
+                    let live = Var(error_simple
+                        .GetPropertyValue(UIA_LiveSettingPropertyId)
+                        .unwrap());
+                    let live = &*live.0.Anonymous.Anonymous;
+                    assert_eq!(live.vt, VT_I4);
+                    assert_eq!(live.Anonymous.lVal, Polite.0);
+                }
+            }
+        }
     }
 
     #[test]

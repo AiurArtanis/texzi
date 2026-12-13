@@ -1,5 +1,5 @@
-//! Post-commit identity check for a CLI replacement of a pinned file.
-use super::FileSource;
+//! Post-commit identity check for replacement of a pinned file.
+use super::{Previous, SaveFileIdentity};
 use same_file::Handle;
 use std::{
     fmt,
@@ -31,16 +31,16 @@ impl fmt::Display for PostReplaceConflict {
 impl std::error::Error for PostReplaceConflict {}
 
 pub(super) struct Staged<'a> {
-    identity: Handle,
+    identity: Witness,
     bytes: &'a [u8],
 }
 
 impl<'a> Staged<'a> {
-    pub(super) fn pin(path: &Path, bytes: &'a [u8]) -> io::Result<Self> {
+    pub(super) fn pin(path: &Path, bytes: &'a [u8], exact: bool) -> io::Result<Self> {
         // ReplaceFileW opens its incoming file exclusively for data access.
         // A metadata-only witness holds its identity across the rename.
         Ok(Self {
-            identity: identity_at(path)?,
+            identity: Witness::new(identity_file(path)?, exact)?,
             bytes,
         })
     }
@@ -49,8 +49,8 @@ impl<'a> Staged<'a> {
         self,
         target: &Path,
         backup: &Path,
-        previous: &FileSource,
-    ) -> io::Result<()> {
+        previous: Previous<'_>,
+    ) -> io::Result<Option<SaveFileIdentity>> {
         let written = self.bytes.len();
         let displaced = match delete_handle(backup, FILE_READ_ATTRIBUTES) {
             Ok(file) => file,
@@ -62,12 +62,12 @@ impl<'a> Staged<'a> {
                 ));
             }
         };
-        match previous.matches_handle(&displaced) {
+        match previous.matches(&displaced) {
             Ok(true) => {
                 if let Err(error) = mark_delete(&displaced) {
                     eprintln!("无法删除保存备份 {}: {error}", backup.display());
                 }
-                return Ok(());
+                return Ok(self.identity.exact);
             }
             Err(error) => {
                 return Err(unconfirmed(
@@ -80,7 +80,7 @@ impl<'a> Staged<'a> {
         }
         let witness = displaced
             .try_clone()
-            .and_then(Handle::from_file)
+            .and_then(|file| Witness::new(file, self.identity.exact.is_some()))
             .map_err(|e| unconfirmed(written, backup, format!("无法取得被置换文件的身份：{e}")))?;
         if !still_at(&witness, backup) {
             return Err(unconfirmed(written, backup, "无法定位被置换的文件".into()));
@@ -97,9 +97,7 @@ impl<'a> Staged<'a> {
 
     fn withdraw_if_unchanged(&self, path: &Path) -> io::Result<bool> {
         let mut file = delete_handle(path, FILE_GENERIC_READ)?;
-        if Handle::from_file(file.try_clone()?)? != self.identity
-            || file.metadata()?.len() != self.bytes.len() as u64
-        {
+        if !self.identity.matches(&file)? || file.metadata()?.len() != self.bytes.len() as u64 {
             return Ok(false);
         }
         let mut buffer = vec![0; crate::files::IMPORT_CHUNK];
@@ -118,7 +116,7 @@ fn restore_displaced(
     target: &Path,
     backup: &Path,
     displaced: &File,
-    witness: &Handle,
+    witness: &Witness,
     written: usize,
     withdrawn: io::Result<bool>,
 ) -> io::Error {
@@ -179,17 +177,43 @@ fn unconfirmed(written: usize, last_path: &Path, detail: String) -> io::Error {
     })
 }
 
-fn identity_at(path: &Path) -> io::Result<Handle> {
-    Handle::from_file(
-        OpenOptions::new()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?,
-    )
+struct Witness {
+    handle: Handle,
+    exact: Option<SaveFileIdentity>,
 }
 
-fn still_at(witness: &Handle, path: &Path) -> bool {
-    identity_at(path).is_ok_and(|current| &current == witness)
+impl Witness {
+    fn new(file: File, exact: bool) -> io::Result<Self> {
+        let exact = exact.then(|| SaveFileIdentity::of(&file)).transpose()?;
+        Ok(Self {
+            handle: Handle::from_file(file)?,
+            exact,
+        })
+    }
+
+    fn matches(&self, file: &File) -> io::Result<bool> {
+        match self.exact {
+            Some(expected) => Previous::Exact(expected).matches(file),
+            None => Ok(Handle::from_file(file.try_clone()?)? == self.handle),
+        }
+    }
+}
+
+fn identity_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+pub(super) fn exact_identity_at(path: &Path) -> io::Result<SaveFileIdentity> {
+    SaveFileIdentity::of(&identity_file(path)?)
+}
+
+fn still_at(witness: &Witness, path: &Path) -> bool {
+    identity_file(path)
+        .and_then(|file| witness.matches(&file))
+        .unwrap_or(false)
 }
 
 fn rename_without_replacing(file: &File, target: &Path) -> io::Result<()> {

@@ -1,5 +1,8 @@
 use super::*;
-use nsh_core::{ContextMenuEvent, PressEvent, keymap::Modifiers};
+use nsh_core::{
+    ContextMenuEvent, PointerType, PressEvent, TouchEvent, TouchPhase, TouchPoint,
+    keymap::Modifiers,
+};
 use std::time::Instant;
 
 fn advance_frame(h: &mut Harness) {
@@ -46,6 +49,86 @@ fn escape_restores_the_editor_after_the_frame_menu() {
     close_frame_menu(&mut h, menu, false);
     advance_frame(&mut h);
     assert_eq!(h.focus_request, Some(body));
+}
+
+#[test]
+fn frame_menu_watches_a_caption_click_only_while_open() {
+    let (mut h, _) = scene(false);
+    let title = h.frame_regions["texzi.frame.title"];
+    let ancestry: Vec<_> =
+        std::iter::successors(Some(title), |id| h.parents.get(id).copied()).collect();
+    assert_eq!(ancestry.last(), Some(&ROOT_ID));
+    // The permanent trigger still handles a secondary click and finger holds.
+    assert!(h.core.listens(title, EventKind::ContextMenu));
+    assert!(h.core.listens(title, EventKind::Touch));
+    assert!(
+        ancestry[1..]
+            .iter()
+            .all(|&id| !h.core.listens(id, EventKind::Touch))
+    );
+
+    let menu = open(&mut h, "texzi.frame.title");
+    let host = h.parents[&menu];
+    assert!(ancestry[1..].contains(&host));
+    assert!(h.core.listens(host, EventKind::Touch));
+    assert!(h.core.listens(menu, EventKind::PressOutside));
+
+    let title_frame = h.core.measure(title).unwrap();
+    let popup_frame = h.core.measure(menu).unwrap();
+    let location = point(px(2.0), title_frame.frame.size.height * 0.5);
+    let page = title_frame.page + location;
+    assert!(!Bounds::new(popup_frame.page, popup_frame.frame.size).contains(&page));
+    let path: Vec<_> = ancestry
+        .iter()
+        .copied()
+        .filter(|&id| h.core.listens(id, EventKind::Touch))
+        .collect();
+    // The Windows held-release path replays a Mouse down and up. Route
+    // those through Core so the popup itself decides this press is outside.
+    for (phase, timestamp) in [(TouchPhase::Start, 0.0), (TouchPhase::End, 1.0)] {
+        h.core.component_event(
+            ROOT_ID,
+            EventKind::Touch,
+            &EventPayload::Touch(Box::new(TouchEvent {
+                phase,
+                timestamp,
+                points: vec![TouchPoint {
+                    id: 1,
+                    target: title,
+                    path: path.clone(),
+                    page,
+                    location,
+                    changed: true,
+                    pointer_type: PointerType::Mouse,
+                    pressure: TouchPoint::default_pressure(phase, true),
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                }],
+                activated: None,
+                modifiers: Modifiers::default(),
+            })),
+        );
+    }
+    let mut events = Vec::new();
+    h.core.take_events(&mut events);
+    let mut presses = events.into_iter().filter_map(|event| match event {
+        JsEvent::Event(id, EventKind::PressOutside, payload) if id == menu => Some(payload),
+        _ => None,
+    });
+    let outside = presses.next().expect("the caption press misses the menu");
+    assert!(presses.next().is_none());
+    assert!(
+        h.core
+            .component_event(menu, EventKind::PressOutside, &outside)
+    );
+    h.settle();
+    assert!(!h.is_exposed_within(menu, ROOT_ID));
+    assert!(
+        ancestry[1..]
+            .iter()
+            .all(|&id| !h.core.listens(id, EventKind::Touch))
+    );
+    assert!(h.core.listens(title, EventKind::Touch));
 }
 
 fn find_after_dismissal(outside: bool) {

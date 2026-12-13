@@ -30,6 +30,7 @@ pub const MARKDOWN_COMMAND_TRIGGER: &str = "markdown.commandTrigger";
 pub(crate) const DOT_OR_BACKTICK: &str = "dot-or-backtick";
 pub const MARKDOWN_CONTENT_WIDTH: &str = "markdown.contentWidth";
 pub const WORKBENCH_LAYOUT: &str = "workbench.layout";
+pub(super) const BOOKSHELF_DESK_SHARE: &str = "workbench.bookshelfDeskShare";
 pub const SPLIT_DIRECTION: &str = "workbench.splitDirection";
 pub const TAB_CLOSE: &str = "workbench.tabCloseButton";
 pub const AUTO_SAVE: &str = "files.autoSave";
@@ -70,9 +71,21 @@ pub const ENABLED: &[&str] = &[
 
 pub fn definition(id: &str) -> &'static Value {
     static DESKTOP_FEATURES: OnceLock<Value> = OnceLock::new();
-    if matches!(id, BLITZ_SHORTCUT | UPDATE_CHECK_ON_STARTUP) {
+    if matches!(
+        id,
+        BLITZ_SHORTCUT | UPDATE_CHECK_ON_STARTUP | BOOKSHELF_DESK_SHARE
+    ) {
         let definitions = DESKTOP_FEATURES.get_or_init(|| {
             json!({
+                BOOKSHELF_DESK_SHARE: {
+                    "id": BOOKSHELF_DESK_SHARE,
+                    "name": "书架案头高度",
+                    "type": "integer",
+                    "min": 0,
+                    "max": 1000,
+                    "default": 380,
+                    "scope": ["user"]
+                },
                 BLITZ_SHORTCUT: {
                     "id": BLITZ_SHORTCUT,
                     "category": "快捷键",
@@ -586,12 +599,20 @@ mod tests {
             fs::remove_dir(&lock).unwrap();
 
             prefs.refresh();
-            assert_eq!(read(&path).unwrap(), expected);
+            assert_eq!(
+                read(&path).unwrap(),
+                data,
+                "refresh does not write settings"
+            );
             let reopened = Settings::with_path(Some(path.clone()));
             assert_eq!(
                 reopened.effective(id, None),
                 (json!(DOT_OR_BACKTICK), "用户")
             );
+            assert!(reopened.apply(FONT_SIZE, None, Some(json!(18))));
+            let mut changed = expected.clone();
+            changed["user"][FONT_SIZE] = json!(18);
+            assert_eq!(read(&path).unwrap(), changed);
             assert!(reopened.apply(id, None, Some(json!("slash"))));
             assert_eq!(read(&path).unwrap()["user"][id], json!("slash"));
 
@@ -665,6 +686,32 @@ mod tests {
             );
         }
         assert_eq!(read(&path).unwrap()["user"], json!({"future.pref":3}));
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(directory.join("settings.lock")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn bookshelf_divider_preference_reopens_with_the_same_user_ratio() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-bookshelf-share-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        fs::write(&path, br#"{"user":{"future.preference":1},"folders":{}}"#).unwrap();
+        let settings = Settings::with_path(Some(path.clone()));
+        let key = BOOKSHELF_DESK_SHARE;
+        assert_eq!(settings.effective(key, None), (json!(380), "默认"));
+        assert!(!ENABLED.contains(&key));
+        assert!(!settings.apply(key, None, Some(json!(1001))));
+        assert!(!settings.apply(key, Some(&directory), Some(json!(600))));
+        assert!(settings.apply(key, None, Some(json!(625))));
+        assert_eq!(
+            Settings::with_path(Some(path.clone())).effective(key, None),
+            (json!(625), "用户")
+        );
+        assert_eq!(read(&path).unwrap()["user"]["future.preference"], json!(1));
         fs::remove_file(&path).unwrap();
         fs::remove_file(directory.join("settings.lock")).unwrap();
         fs::remove_dir(directory).unwrap();
@@ -801,12 +848,10 @@ impl Settings {
     pub fn refresh(&self) {
         if let Some(path) = &self.path {
             match read(path) {
-                Ok(mut data) => {
-                    if legacy_command_trigger(&data["user"][MARKDOWN_COMMAND_TRIGGER])
-                        && let Ok(migrated) = write(path, |_| Ok(()))
-                    {
-                        data = migrated;
-                    }
+                Ok(data) => {
+                    // Reads already interpret the old shortcuts. Normalize
+                    // them with the next write instead of locking settings
+                    // during startup or the refresh timer.
                     if self.data.get_untracked() != data {
                         self.data.set(data);
                     }

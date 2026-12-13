@@ -763,6 +763,47 @@ pub fn set_scrollbar_theme(theme: Option<ScrollbarTheme>) {
     set_builtin_scrollbars(built_in, kept(theme));
 }
 
+/// Updates an opted-in Windows viewport's native indicator after layout.
+/// The viewport and its usual scrolling, including any virtual thumb, stay mounted.
+pub fn native_overlay_scrollbar(target: ElementRef) -> impl Fn(&Bounds<Points>) {
+    let node = signal(None::<NodeId>);
+    if os() == nsh_core::platform::Os::Windows {
+        effect(move || {
+            if !node
+                .get()
+                .is_some_and(|mounted| target.node() == Some(mounted))
+            {
+                return;
+            }
+            let theme = nsh_core::element::tokens();
+            let iris = theme
+                .color("iris")
+                .unwrap_or(AdaptiveColor::rgb(0x5b50e6, 0x9b92ff));
+            let ink = theme
+                .color("ink-1")
+                .unwrap_or(AdaptiveColor::rgb(0x181b25, 0xe9edf6));
+            let color = |paint| nsh_core::Color::from(paint).0;
+            target.command(
+                "texziOverlayScrollbar",
+                serde_json::json!([
+                    theme.number("workbench-scrollbars-always") == Some(1.0),
+                    theme.number("workbench-high-contrast") == Some(1.0),
+                    color(iris.light),
+                    color(iris.dark),
+                    color(ink.light),
+                    color(ink.dark),
+                ]),
+            );
+        });
+    }
+    move |_| {
+        let current = target.node();
+        if node.get_untracked() != current {
+            node.set(current);
+        }
+    }
+}
+
 #[module]
 impl Scrollbar {
     /// Draws the bar of every scroll view and list whose `scrollbar` is

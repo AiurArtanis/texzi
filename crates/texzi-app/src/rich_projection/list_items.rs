@@ -781,13 +781,44 @@ fn indent_candidates(
         candidates.push(edits);
         return;
     }
-    let mut adapted = edits.clone();
-    // Keep indentation and marker in one edit if they share an offset.
-    let (prefix, replacement) = &mut adapted[0];
-    replacement.push_str(&source[prefix.end..item.marker.start]);
-    replacement.push_str(&marker);
-    prefix.end = item.marker.end;
+    let adapted = with_indented_marker(source, item, edits.clone(), &marker);
     candidates.extend([edits, adapted]);
+}
+
+fn with_indented_marker(
+    source: &str,
+    item: &ItemSource,
+    mut edits: Vec<Edit>,
+    marker: &str,
+) -> Vec<Edit> {
+    // Keep indentation and marker in one edit if they share an offset.
+    let (prefix, replacement) = &mut edits[0];
+    replacement.push_str(&source[prefix.end..item.marker.start]);
+    replacement.push_str(marker);
+    prefix.end = item.marker.end;
+    edits
+}
+
+fn separate_empty_task_marker(
+    source: &str,
+    item: &ItemSource,
+    last_child: &ItemSource,
+) -> Option<&'static str> {
+    let marker = source.get(item.marker.clone())?;
+    if !item.paragraph.is_empty()
+        || !item.body.is_empty()
+        || item.paragraph.end + 2 != item.rich.end
+        || source.as_bytes().get(item.checked?) != Some(&b' ')
+        || last_child.checked.is_some()
+        || source.get(last_child.marker.clone())? != marker
+    {
+        return None;
+    }
+    match marker {
+        "-" => Some("*"),
+        "+" | "*" => Some("-"),
+        _ => None,
+    }
 }
 
 fn hoist_branching_list(
@@ -1070,13 +1101,15 @@ pub(super) fn transaction_edits(
         }
         for item in &items {
             // A structural step, not a text search, identifies the source item.
-            let matches = around.is_some_and(|s| {
+            let moves_this_item = around.is_some_and(|s| {
                 (s.gap_from == base + item.rich.start && s.gap_to == base + item.rich.end)
                     || (s.gap_from == base + item.rich.start + 1
                         && s.gap_to == base + item.rich.end - 1)
-            }) || (item.paragraph.is_empty()
-                && from <= base + item.paragraph.start
-                && to >= base + item.paragraph.start);
+            });
+            let matches = moves_this_item
+                || (item.paragraph.is_empty()
+                    && from <= base + item.paragraph.start
+                    && to >= base + item.paragraph.start);
             if !matches || !item.movable {
                 continue;
             }
@@ -1085,10 +1118,11 @@ pub(super) fn transaction_edits(
                 let parent = &items[previous];
                 // Only the last nested list can be joined by sink_list_item.
                 // Its last item's end precedes the list and parent closers.
-                let existing = items.iter().rev().find(|child| {
-                    child.parent == Some(previous)
-                        && child.rich.end + 2 == parent.rich.end
-                        && child.checked.is_some() == item.checked.is_some()
+                let last_child = items.iter().rev().find(|child| {
+                    child.parent == Some(previous) && child.rich.end + 2 == parent.rich.end
+                });
+                let existing = last_child.filter(|child| {
+                    child.checked.is_some() == item.checked.is_some()
                         && projection.source.as_bytes()[child.marker.start].is_ascii_digit()
                             == projection.source.as_bytes()[item.marker.start].is_ascii_digit()
                 });
@@ -1100,6 +1134,7 @@ pub(super) fn transaction_edits(
                     if let Some(edits) =
                         indentation(item.span.clone(), &projection.source, amount, true, "")
                     {
+                        let first = candidates.len();
                         indent_candidates(
                             &projection.source,
                             item,
@@ -1107,6 +1142,50 @@ pub(super) fn transaction_edits(
                             existing,
                             &mut candidates,
                         );
+                        // A different bullet keeps the empty task out of the ordinary
+                        // list. Try it after preserving the original spelling.
+                        if moves_this_item
+                            && existing.is_none()
+                            && parent.checked.is_some()
+                            && let Some(marker) = last_child.and_then(|child| {
+                                separate_empty_task_marker(&projection.source, item, child)
+                            })
+                        {
+                            candidates.push(with_indented_marker(
+                                &projection.source,
+                                item,
+                                candidates[first].clone(),
+                                marker,
+                            ));
+                        }
+                        // An empty list item cannot interrupt its parent's paragraph.
+                        // Try a blank separator only when creating the first child
+                        // list of a plain item directly above the empty item.
+                        if moves_this_item
+                            && existing.is_none()
+                            && item.checked.is_none()
+                            && parent.checked.is_none()
+                            && item.paragraph.is_empty()
+                            && item.body.is_empty()
+                            && !parent.paragraph.is_empty()
+                            && parent.paragraph_source_end == parent.span.end
+                            && let Some(separator @ ("\n" | "\r\n")) =
+                                projection.source.get(parent.span.end..item.span.start)
+                        {
+                            let separated: Vec<_> = candidates[first..]
+                                .iter()
+                                .cloned()
+                                .filter_map(|mut candidate| {
+                                    let (range, replacement) = candidate.first_mut()?;
+                                    if range.start != item.span.start {
+                                        return None;
+                                    }
+                                    replacement.insert_str(0, separator);
+                                    Some(candidate)
+                                })
+                                .collect();
+                            candidates.extend(separated);
+                        }
                     }
                 }
             }
@@ -1236,6 +1315,57 @@ mod tests {
             for eol in ["\n", "\r\n"] {
                 crate::quiet_input_tests::run_case(case, eol);
             }
+        }
+    }
+
+    #[test]
+    fn empty_nested_list_item_needs_a_separator_after_the_parent_paragraph() {
+        let manager = manager();
+        for (source, old, expected) in [
+            (
+                "- 甲  \n- \n\n尾",
+                "- 甲  \n  - \n\n尾",
+                "- 甲  \n\n  - \n\n尾",
+            ),
+            (
+                "1. 甲\n2. \n\n尾",
+                "1. 甲\n   1. \n\n尾",
+                "1. 甲\n\n   1. \n\n尾",
+            ),
+        ] {
+            let input = Projection::parse(manager.schema(), source.into()).unwrap();
+            let empty_byte = source.find("\n\n尾").unwrap();
+            let (caret, _) = super::empty_positions(&input.blocks[0], &input.source)
+                .into_iter()
+                .find(|&(_, byte)| byte == empty_byte)
+                .expect("empty list item maps to its original marker line");
+            let state = EditorState::create(
+                EditorStateConfig::new(manager.schema().clone())
+                    .doc(input.doc.clone())
+                    .selection(TextSelection::create(&input.doc, caret, None)),
+            )
+            .unwrap();
+            let mut captured = None;
+            // The adjacent-paragraph Tab command does not operate inside a list.
+            // The application's list-indentation command uses the same step as
+            // the rich editor's Tab binding at this caret.
+            crate::rich_owner::list_indentation(&state, false, Some(&mut |tr| captured = Some(tr)))
+                .unwrap();
+            let transaction = captured.unwrap();
+            let legacy = Projection::parse(manager.schema(), old.into()).unwrap();
+            assert_ne!(transaction.doc(), &legacy.doc);
+            let edits = super::transaction_edits(
+                &input,
+                transaction.doc(),
+                std::slice::from_ref(&transaction),
+            )
+            .unwrap()
+            .unwrap();
+            let mut actual = source.to_owned();
+            for (range, replacement) in edits.into_iter().rev() {
+                actual.replace_range(range, &replacement);
+            }
+            assert_eq!(actual, expected);
         }
     }
 

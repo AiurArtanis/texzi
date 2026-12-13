@@ -540,6 +540,7 @@ impl VisualPreferences {
                 transparency,
                 mica_applied,
                 high_contrast,
+                show_scrollbars: false,
             });
         }
     }
@@ -551,22 +552,52 @@ impl VisualPreferences {
         let refresh = move || {
             let node = root.node();
             spawn(async move {
-                if let Ok(observed) = run_on_main_thread(move || {
+                if let Ok(mut observed) = run_on_main_thread(move || {
                     nsh_platform_windows::refresh_local_glass_pressure();
                     SystemVisuals::read(node.is_some_and(nsh_platform_windows::node_has_mica_alt))
                 })
                 .await
-                    && current.get_untracked() != observed
                 {
-                    current.set(observed);
+                    let previous = current.get_untracked();
+                    observed.show_scrollbars = previous.show_scrollbars;
+                    if observed != previous {
+                        current.set(observed);
+                    }
                 }
             });
         };
+        let reading_scrollbars = Rc::new(Cell::new(false));
+        let refresh_scrollbars = move || {
+            if !visible.get_untracked() || reading_scrollbars.replace(true) {
+                return;
+            }
+            let reading_scrollbars = reading_scrollbars.clone();
+            spawn(async move {
+                // Keep WinRT activation out of the first visible window's commit.
+                let _ = next_frame().await;
+                if visible.get_untracked() {
+                    let show_scrollbars = read_auto_hide_scrollbars().await == Some(false);
+                    let previous = current.get_untracked();
+                    if previous.show_scrollbars != show_scrollbars {
+                        current.set(SystemVisuals {
+                            show_scrollbars,
+                            ..previous
+                        });
+                    }
+                }
+                reading_scrollbars.set(false);
+            });
+        };
+        let refresh_visible_scrollbars = refresh_scrollbars.clone();
         effect(move || {
             visible.get();
             refresh();
+            refresh_visible_scrollbars();
         });
-        set_interval(std::time::Duration::from_secs(1), refresh);
+        set_interval(std::time::Duration::from_secs(1), move || {
+            refresh();
+            refresh_scrollbars();
+        });
         Self(current)
     }
 
@@ -577,11 +608,23 @@ impl VisualPreferences {
     }
 }
 
+async fn read_auto_hide_scrollbars() -> Option<bool> {
+    #[cfg(not(test))]
+    return blocking(nsh_platform_windows::auto_hide_scrollbars)
+        .await
+        .ok()
+        .flatten();
+
+    #[cfg(test)]
+    live_material_tests::read_auto_hide_scrollbars()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SystemVisuals {
     transparency: Option<bool>,
     mica_applied: bool,
     high_contrast: Option<SystemColors>,
+    show_scrollbars: bool,
 }
 
 impl SystemVisuals {
@@ -607,6 +650,10 @@ impl SystemVisuals {
             } else {
                 0.0
             },
+        );
+        palette.set_number(
+            "workbench-scrollbars-always",
+            if self.show_scrollbars { 1.0 } else { 0.0 },
         );
         if !self.mica() {
             let solid = required(&palette, "shell-solid");
@@ -780,6 +827,7 @@ impl SystemVisuals {
             transparency,
             mica_applied,
             high_contrast: high_contrast.then(SystemColors::read),
+            show_scrollbars: false,
         }
     }
 }
@@ -854,6 +902,7 @@ mod tests {
                 transparency: Some(true),
                 mica_applied: true,
                 high_contrast: None,
+                ..Default::default()
             };
             let live = system.palette(id);
             let fallback = SystemVisuals {
@@ -970,6 +1019,7 @@ mod tests {
             transparency: Some(true),
             mica_applied: false,
             high_contrast: None,
+            ..Default::default()
         };
         assert!(local_only.local_glass());
         assert!(!local_only.mica());
@@ -988,6 +1038,7 @@ mod tests {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: None,
+            ..Default::default()
         };
         let system = SystemColors {
             surface: 0x120043,
@@ -1051,6 +1102,7 @@ mod tests {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: None,
+            ..Default::default()
         };
         let live = normal.palette(PaletteId::default());
         let opaque = SystemVisuals {
@@ -1083,12 +1135,14 @@ mod tests {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: None,
+            ..Default::default()
         }
         .palette(PaletteId::default());
         let solid = SystemVisuals {
             transparency: Some(false),
             mica_applied: true,
             high_contrast: None,
+            ..Default::default()
         }
         .palette(PaletteId::default());
         let system = SystemColors {
@@ -1104,6 +1158,7 @@ mod tests {
             transparency: Some(true),
             mica_applied: true,
             high_contrast: Some(system),
+            ..Default::default()
         };
         let contrast = high_contrast.palette(PaletteId::default());
         for id in PaletteId::ALL {

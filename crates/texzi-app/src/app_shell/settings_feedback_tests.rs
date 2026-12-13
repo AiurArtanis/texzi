@@ -28,6 +28,20 @@ struct Carets {
 thread_local! {
     static CARETS: RefCell<Option<Carets>> = const { RefCell::new(None) };
     static TEXT_ENGINE: DWriteTextEngine = DWriteTextEngine::default();
+    static BOOKSHELF: Cell<bool> = const { Cell::new(false) };
+}
+
+#[component]
+fn EmptyWorkbench() -> impl IntoElement {
+    let shell = Shell::new();
+    if BOOKSHELF.get() {
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+    }
+    render_shell(shell)
 }
 
 #[component]
@@ -141,9 +155,13 @@ struct RichLayout {
 struct Mounted {
     core: Core<DWriteTextEngine>,
     labels: HashMap<NodeId, String>,
+    parents: HashMap<NodeId, NodeId>,
+    roles: HashMap<NodeId, AccessibilityRole>,
     keys: Option<Arc<Keymap>>,
     change_count: u32,
     settings_scroll: Option<NodeId>,
+    settings_categories_title: Option<NodeId>,
+    tagged: HashMap<NodeId, String>,
     scroll_content: HashMap<NodeId, Size<Points>>,
     focus_commands: Vec<NodeId>,
     rich: Option<RichLayout>,
@@ -152,6 +170,10 @@ struct Mounted {
 
 impl Mounted {
     fn new(width: f32, dpi: f32) -> Self {
+        Self::with_root(width, dpi, Root::new::<FeedbackFixture>(|| ()))
+    }
+
+    fn with_root(width: f32, dpi: f32, root: Root) -> Self {
         let window = size(px(width), px(620.0));
         let mut core = Core::new(DWriteTextEngine::default(), window);
         let dark = dpi > 1.0;
@@ -167,13 +189,17 @@ impl Mounted {
             dark,
             ..Default::default()
         });
-        core.mount_root(&Root::new::<FeedbackFixture>(|| ()));
+        core.mount_root(&root);
         let mut mounted = Self {
             core,
             labels: HashMap::new(),
+            parents: HashMap::new(),
+            roles: HashMap::new(),
             keys: None,
             change_count: 0,
             settings_scroll: None,
+            settings_categories_title: None,
+            tagged: HashMap::new(),
             scroll_content: HashMap::new(),
             focus_commands: Vec::new(),
             rich: None,
@@ -199,20 +225,39 @@ impl Mounted {
                         MountItem::ScrollContent { id, size } => {
                             self.scroll_content.insert(id, size);
                         }
+                        MountItem::Insert { parent, child, .. } => {
+                            self.parents.insert(child, parent);
+                        }
+                        MountItem::Remove { id } => {
+                            self.parents.remove(&id);
+                        }
                         MountItem::ViewProps { id, props } => {
+                            self.roles.insert(id, props.accessibility.role);
                             if props.test_id.as_deref() == Some("texzi.settings.scroll") {
                                 self.settings_scroll = Some(id);
+                            }
+                            if let Some(tag) = props.test_id.as_ref() {
+                                self.tagged.insert(id, tag.to_string());
                             }
                             if let Some(label) = props.accessibility.label.as_ref() {
                                 self.labels.insert(id, label.to_string());
                             }
                         }
                         MountItem::Delete { id } => {
+                            self.parents.remove(&id);
+                            self.roles.remove(&id);
                             self.labels.remove(&id);
+                            self.tagged.remove(&id);
                             self.scroll_content.remove(&id);
                             if self.settings_scroll == Some(id) {
                                 self.settings_scroll = None;
                             }
+                            if self.settings_categories_title == Some(id) {
+                                self.settings_categories_title = None;
+                            }
+                        }
+                        MountItem::Text { id, text, .. } if text.text == "设置分类" => {
+                            self.settings_categories_title = Some(id);
                         }
                         MountItem::Text { text, .. } if text.text == PLAIN_BODY => {
                             self.plain_font = text.spans.first().map(|span| span.style.font_size.0);
@@ -261,6 +306,12 @@ impl Mounted {
             .iter()
             .find_map(|(&id, name)| (name == label).then_some(id))
             .unwrap_or_else(|| panic!("missing {label}"))
+    }
+
+    fn tagged(&self, tag: &str) -> Option<NodeId> {
+        self.tagged
+            .iter()
+            .find_map(|(&id, name)| (name == tag).then_some(id))
     }
 
     fn next_display_frame(&mut self) {
@@ -418,6 +469,367 @@ fn applying_font_size_reflows_the_live_rich_and_source_split() {
         mounted.press(&mounted.plain_tab());
         assert_eq!(mounted.plain_font, Some(22.0));
     }
+}
+
+#[test]
+fn settings_keeps_the_workspace_sidebar_and_places_categories_inside_the_paper() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    for bookshelf in [false, true] {
+        BOOKSHELF.set(bookshelf);
+        let mut mounted = Mounted::with_root(1100.0, 1.0, Root::new::<EmptyWorkbench>(|| ()));
+        let sidebar = mounted.tagged("texzi.workspace.sidebar").unwrap();
+        let rail = mounted.labeled("资源管理器");
+        mounted.press("设置");
+        let paper = mounted.tagged("texzi.settings.paper").unwrap();
+        let settings_scroll = mounted.settings_scroll.unwrap();
+        mounted.press("设置");
+        assert_eq!(mounted.tagged("texzi.settings.paper"), Some(paper));
+        assert_eq!(mounted.settings_scroll, Some(settings_scroll));
+        let category_title = mounted.settings_categories_title.unwrap();
+        let sidebar_bounds = mounted.core.measure(sidebar).unwrap();
+        let paper_bounds = mounted.core.measure(paper).unwrap();
+        let title_bounds = mounted.core.measure(category_title).unwrap();
+        let scroll_bounds = mounted.core.measure(settings_scroll).unwrap();
+        assert!(
+            paper_bounds.page.x.0 >= sidebar_bounds.page.x.0 + sidebar_bounds.frame.size.width.0
+        );
+        assert!(title_bounds.page.x.0 >= paper_bounds.page.x.0);
+        assert!(title_bounds.page.x.0 + title_bounds.frame.size.width.0 <= scroll_bounds.page.x.0);
+        assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(sidebar));
+        assert_eq!(mounted.labeled("资源管理器"), rail);
+
+        // The window is wide enough for a dock, but the settings paper is not
+        // wide enough for two columns while that dock is open.
+        mounted.core.set_viewport(size(px(760.0), px(620.0)));
+        mounted.pump();
+        let paper_bounds = mounted.core.measure(paper).unwrap();
+        assert!(paper_bounds.frame.size.width.0 < metric("settingsStackBelow"));
+        assert!(mounted.settings_categories_title.is_none());
+        assert_eq!(mounted.settings_scroll, Some(settings_scroll));
+        assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(sidebar));
+
+        mounted.press("关闭设置标签");
+        assert!(mounted.settings_scroll.is_none());
+        assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(sidebar));
+    }
+}
+
+#[test]
+fn the_compact_explorer_drawer_stays_open_when_settings_becomes_active() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    BOOKSHELF.set(false);
+    let mut mounted = Mounted::with_root(470.0, 1.0, Root::new::<EmptyWorkbench>(|| ()));
+    let consumes_editing_escape = |mounted: &Mounted| {
+        mounted
+            .keys
+            .as_ref()
+            .unwrap()
+            .find_at(
+                ROOT_ID,
+                Keystroke::parse_with("escape", false).unwrap(),
+                true,
+                false,
+                false,
+            )
+            .consumed()
+    };
+    mounted.press("资源管理器");
+    let drawer = mounted.tagged("texzi.workspace.sidebar").unwrap();
+    assert!(consumes_editing_escape(&mounted));
+    mounted.press("设置");
+    let settings_scroll = mounted.settings_scroll.unwrap();
+    assert_eq!(mounted.tagged("texzi.workspace.sidebar"), Some(drawer));
+    assert!(
+        !consumes_editing_escape(&mounted),
+        "settings text inputs own Escape"
+    );
+    mounted.key("escape");
+    assert!(mounted.tagged("texzi.workspace.sidebar").is_none());
+    assert_eq!(mounted.settings_scroll, Some(settings_scroll));
+    mounted.press("资源管理器");
+    assert!(mounted.tagged("texzi.workspace.sidebar").is_some());
+    assert_eq!(mounted.settings_scroll, Some(settings_scroll));
+    mounted.press("关闭设置标签");
+    assert!(mounted.settings_scroll.is_none());
+    assert!(mounted.tagged("texzi.workspace.sidebar").is_some());
+    assert!(consumes_editing_escape(&mounted));
+}
+
+#[test]
+fn settings_and_ordinary_tab_actions_keep_the_folder_search_input_mounted() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _runtime = runtime.enter();
+    let mut mounted = Mounted::new(1100.0, 1.0);
+    mounted.key("ctrl+shift+f");
+    let search = mounted.labeled("文件夹搜索文字");
+    mounted.press("设置");
+    let scroll = mounted.settings_scroll.unwrap();
+    let settings_search = mounted.labeled("搜索设置");
+    assert_eq!(mounted.labeled("文件夹搜索文字"), search);
+
+    mounted.next_display_frame();
+    mounted.focus_commands.clear();
+    mounted.key("ctrl+pageup");
+    assert!(
+        mounted
+            .focus_commands
+            .last()
+            .is_some_and(|id| *id != settings_search)
+    );
+    mounted.key("ctrl+pagedown");
+    assert_eq!(mounted.focus_commands.last(), Some(&settings_search));
+    assert_eq!(mounted.settings_scroll, Some(scroll));
+    assert_eq!(mounted.labeled("文件夹搜索文字"), search);
+    mounted.press("关闭设置标签");
+    assert!(mounted.settings_scroll.is_none());
+    assert_eq!(mounted.labeled("文件夹搜索文字"), search);
+}
+
+thread_local! {
+    static JOIN_SHELL: Cell<Option<Rc<Shell>>> = const { Cell::new(None) };
+}
+
+#[component]
+fn SettingsJoinFixture() -> impl IntoElement {
+    let shell = Shell::new();
+    shell.add_with_mode(NativeView::fixture(PLAIN_BODY), None, Some(false));
+    JOIN_SHELL.set(Some(shell.clone()));
+    render_shell(shell)
+}
+
+#[test]
+fn the_settings_tab_context_menu_splits_only_after_selecting_the_direction() {
+    use super::reading_column_tests::inspect;
+    use nsh_core::{ContextMenuEvent, PressEvent, input::context_menu_anchor};
+
+    fn unique(ui: &Mounted, label: &str, role: AccessibilityRole) -> NodeId {
+        let mut found = ui.labels.iter().filter_map(|(&id, name)| {
+            (name == label && ui.roles.get(&id) == Some(&role) && ui.core.measure(id).is_some())
+                .then_some(id)
+        });
+        let id = found.next().unwrap_or_else(|| panic!("missing {label}"));
+        assert!(found.next().is_none(), "duplicate {label}");
+        id
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut ui = Mounted::with_root(1200.0, 1.0, Root::new::<SettingsJoinFixture>(|| ()));
+    let shell = JOIN_SHELL.take().unwrap();
+    use nsh_core::desktop::{WindowMode, WindowPlacement, WindowState};
+    let size = size(px(1200.), px(620.));
+    let bounds = Bounds::new(Point::default(), size);
+    let mut window = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+    window.focused = true;
+    ui.core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        window_state: Some(window),
+        ..Default::default()
+    });
+    ui.pump();
+    let check = |ui: &mut Mounted, pane: Option<tab_drag::Edge>| {
+        let s = shell.clone();
+        inspect(&mut ui.core, move || {
+            assert!(s.settings_active());
+            assert_eq!(s.settings_pane.get(), pane);
+            assert!(s.split.get().is_none());
+            s.primary().unwrap().body.node()
+        })
+    };
+    ui.press("设置");
+    let tab = unique(&ui, "设置标签", AccessibilityRole::Button);
+    ui.press("设置标签");
+    ui.next_display_frame();
+    let search = ui.labeled("搜索设置");
+    let scroll = ui.settings_scroll.unwrap();
+    for cancel in [true, false] {
+        check(&mut ui, None);
+        assert_eq!(unique(&ui, "设置标签", AccessibilityRole::Button), tab);
+        // The accessible button is inside the context-menu trigger. Walk up
+        // to the nearest listener just as Windows show_context_menu does.
+        let mut trigger = tab;
+        while !ui.core.listens(trigger, EventKind::ContextMenu) {
+            trigger = ui.parents[&trigger];
+        }
+        let rect = ui.core.measure(trigger).unwrap();
+        let gates = inspect(&mut ui.core, {
+            let s = shell.clone();
+            move || {
+                (
+                    tab_actions::interactions_blocked(&s),
+                    tab_actions::split_available(&s, tab_actions::Target::Settings),
+                )
+            }
+        });
+        eprintln!(
+            "cancel={cancel} tab={tab} trigger={trigger} size={:?} blocked/available={gates:?}",
+            rect.frame.size
+        );
+        let anchor = context_menu_anchor(rect.frame.size, false);
+        let event = ContextMenuEvent::new(anchor, rect.page + anchor, Default::default(), None);
+        assert!(ui.core.component_event(
+            trigger,
+            EventKind::ContextMenu,
+            &EventPayload::ContextMenu(event)
+        ));
+        ui.pump();
+        for (&id, &role) in &ui.roles {
+            if matches!(role, AccessibilityRole::Menu | AccessibilityRole::Menuitem)
+                || ui.labels.get(&id).is_some_and(|s| s.contains("拆分"))
+            {
+                eprintln!(
+                    "menu id={id} role={role:?} label={:?} size={:?}",
+                    ui.labels.get(&id),
+                    ui.core.measure(id).map(|r| r.frame.size)
+                );
+            }
+        }
+        check(&mut ui, None);
+        assert_eq!(gates, (false, true));
+        let item = unique(&ui, "左右拆分", AccessibilityRole::Menuitem);
+        assert!(ui.core.listens(item, EventKind::Press));
+        if cancel {
+            let popup = ui
+                .roles
+                .iter()
+                .find_map(|(&id, &role)| {
+                    (role == AccessibilityRole::Menu && ui.core.listens(id, EventKind::Cancel))
+                        .then_some(id)
+                })
+                .unwrap();
+            assert!(
+                ui.core
+                    .component_event(popup, EventKind::Cancel, &EventPayload::None)
+            );
+            ui.pump();
+            ui.next_display_frame();
+            assert!(ui.core.measure(item).is_none());
+            continue;
+        }
+        ui.focus_commands.clear();
+        let b = ui.core.measure(item).unwrap();
+        let position = point(b.frame.size.width * 0.5, b.frame.size.height * 0.5);
+        assert!(ui.core.component_event(
+            item,
+            EventKind::Press,
+            &EventPayload::Press(PressEvent {
+                position,
+                page_position: b.page + position,
+                clicks: 1,
+                ..Default::default()
+            })
+        ));
+        ui.pump();
+        ui.next_display_frame();
+        let body = check(&mut ui, Some(tab_drag::Edge::Right)).unwrap();
+        assert_eq!(ui.settings_scroll, Some(scroll));
+        assert_eq!(ui.focus_commands.last(), Some(&search));
+        let left = ui.core.measure(body).unwrap();
+        let right = ui.core.measure(scroll).unwrap();
+        assert!(left.frame.size.width.0 > 0. && right.frame.size.width.0 > 0.);
+        assert!(left.page.x + left.frame.size.width <= right.page.x);
+        eprintln!(
+            "settings tab={tab} trigger={trigger} item={item} left={:?} right={:?} focus={search}",
+            left.frame, right.frame
+        );
+    }
+}
+
+#[test]
+fn joining_from_the_document_releases_the_settings_pane_and_keeps_its_tab() {
+    use super::reading_column_tests::inspect;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut ui = Mounted::with_root(1200.0, 1.0, Root::new::<SettingsJoinFixture>(|| ()));
+    let shell = JOIN_SHELL.take().unwrap();
+    let access = |ui: &mut Mounted, action: fn(&Rc<Shell>)| {
+        let shell = shell.clone();
+        inspect(&mut ui.core, move || shell.owner.run(|| action(&shell)));
+        ui.pump();
+    };
+    let (original, before) = inspect(&mut ui.core, {
+        let shell = shell.clone();
+        move || {
+            let doc = shell.primary().unwrap();
+            let before = doc.source.snapshot().unwrap();
+            (doc, before)
+        }
+    });
+    access(&mut ui, |s| {
+        let state = serde_json::from_value(serde_json::json!({
+            "folder_scope": false, "category": "常用", "query": "字体", "target": null,
+            "drafts": {(settings::FONT_SIZE): "23"}, "focus": null,
+            "selection": null, "scroll_y": 42.0
+        }))
+        .unwrap();
+        assert!(s.settings_view.receive_handoff(&state, None));
+        s.show_settings();
+    });
+    let scroll = ui.settings_scroll.unwrap();
+    access(&mut ui, |s| {
+        s.request_tab_split(tab_actions::Target::Settings, tab_drag::Edge::Right)
+    });
+    access(&mut ui, |s| {
+        assert!(s.settings_active());
+        assert!(s.settings_blocks_command("texzi.group.joinAll"));
+        s.run("texzi.group.joinAll");
+        assert_eq!(s.settings_pane.get(), Some(tab_drag::Edge::Right));
+        assert!(s.settings_active());
+        s.body_focused(&s.primary().unwrap(), false, false);
+    });
+    let width = |ui: &Mounted| {
+        ui.core
+            .measure(ui.tagged("texzi.editor.reading-column").unwrap())
+            .unwrap()
+            .frame
+            .size
+            .width
+    };
+    let split_width = width(&ui);
+    access(&mut ui, |s| {
+        assert_eq!(s.settings_tab.get(), SettingsTab::Inactive);
+        s.run("texzi.group.joinAll");
+        assert!(
+            s.settings_pane.get().is_none(),
+            "settings still owns the second column"
+        );
+        assert_eq!(s.settings_tab.get(), SettingsTab::Inactive);
+    });
+    assert!(width(&ui) > split_width);
+    ui.press("设置标签");
+    assert_eq!(ui.settings_scroll, Some(scroll));
+    inspect(&mut ui.core, move || {
+        assert!(shell.settings_active());
+        let state = serde_json::to_value(shell.settings_view.handoff(None).unwrap().0).unwrap();
+        assert_eq!(state["query"], "字体");
+        assert_eq!(state["drafts"][settings::FONT_SIZE], "23");
+        assert_eq!(state["scroll_y"], 42.0);
+        assert_eq!(
+            shell.settings.effective(settings::FONT_SIZE, None).0,
+            serde_json::json!(16)
+        );
+        let current = shell.primary().unwrap();
+        assert!(Rc::ptr_eq(&current, &original));
+        let after = current.source.snapshot().unwrap();
+        assert_eq!(after.revision, before.revision);
+        assert_eq!(after.rope.to_string(), before.rope.to_string());
+        shell.request_tab_split(tab_actions::Target::Settings, tab_drag::Edge::Right);
+        assert_eq!(shell.settings_pane.get(), Some(tab_drag::Edge::Right));
+    });
 }
 
 #[test]

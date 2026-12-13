@@ -202,6 +202,21 @@ fn tokens<'a>(
     }
 }
 
+// This GFM tree is used only for reference definitions/uses and removable
+// delimiters. References require a literal '[' and each matching mark needs
+// its own raw marker. An entity decoded into either is text, not syntax.
+fn mark_source_ast(source: &str, delimiters: &[u8]) -> Result<Option<mdast::Node>, String> {
+    let bytes = source.as_bytes();
+    if !bytes.contains(&b'[') && !delimiters.iter().any(|marker| bytes.contains(marker)) {
+        return Ok(None);
+    }
+    MarkdownFormat::default()
+        .keep_bare_web_urls_as_text()
+        .parse_mdast(source, &markdown::ParseOptions::gfm())
+        .map(Some)
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn verified_edits(
     p: &Projection,
     next: &Node,
@@ -222,15 +237,14 @@ pub(crate) fn verified_edits(
     let from = p.source_position(tr.selection().from()).ok_or(PROTECTED)?;
     let to = p.source_position(tr.selection().to()).ok_or(PROTECTED)?;
     let selected = from..to;
-    let format = MarkdownFormat::default().keep_bare_web_urls_as_text();
-    let ast = format
-        .parse_mdast(&p.source, &markdown::ParseOptions::gfm())
-        .map_err(|e| e.to_string())?;
+    let ast = mark_source_ast(&p.source, delimiters)?;
     let mut refs = References::default();
-    refs.visit(&ast, &p.source);
     let mut removable = Vec::new();
-    tokens(&ast, kind, &selected, &p.source, &mut removable);
-    removable.sort_by_key(|t| t.start);
+    if let Some(ast) = &ast {
+        refs.visit(ast, &p.source);
+        tokens(ast, kind, &selected, &p.source, &mut removable);
+        removable.sort_by_key(|t| t.start);
+    }
     let mut result = Vec::new();
     let mut raw = String::new();
     let mut last = 0;
@@ -276,7 +290,12 @@ pub(crate) fn verified_edits(
         }
     }
     raw.push_str(&p.source[last..]);
-    let verified = Projection::parse(next.ty().schema(), raw)?;
+    // Recompute every source edit, including references and removals. Only
+    // the final parse of the exact same complete candidate can be shared.
+    let verified = match crate::rich_owner::mark_preview::take(p, next, applied, &raw) {
+        Some(preview) => preview,
+        None => Projection::parse(next.ty().schema(), raw)?,
+    };
     if &verified.doc != next {
         return Err(PROTECTED.into());
     }

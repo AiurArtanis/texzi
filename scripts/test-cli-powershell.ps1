@@ -284,7 +284,10 @@ public static class TexziGotoWindow {
         $null = $workbench.Handle
         $automation = [Windows.Automation.AutomationElement]
         $byPid = [Windows.Automation.PropertyCondition]::new($automation::ProcessIdProperty, $workbench.Id)
-        $byCaret = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, '转到行/列（当前：行 1，列 3）')
+        $caretName = "转到行与列，当前第 $($Hit['line']) 行第 $($Hit['column']) 列，快捷键 Ctrl+G"
+        $byCaret = [Windows.Automation.AndCondition]::new(
+            [Windows.Automation.PropertyCondition]::new($automation::NameProperty, $caretName),
+            [Windows.Automation.PropertyCondition]::new($automation::ControlTypeProperty, [Windows.Automation.ControlType]::Button))
         $bySourceMode = [Windows.Automation.PropertyCondition]::new($automation::NameProperty, '切换到富文本')
         $byDocument = New-SavedDocumentCondition $Hit['path']
         $byOtherDocument = New-SavedDocumentCondition $OtherPath

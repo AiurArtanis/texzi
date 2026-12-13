@@ -1,9 +1,17 @@
 use super::*;
-use std::{fs, path::Component};
+use std::{
+    fs,
+    path::{Component, Prefix},
+};
+use texzi_search::Rope;
+use unicode_segmentation::UnicodeSegmentation;
 
 const MENU_ENTRY_LIMIT: usize = 128;
 const MENU_SCAN_LIMIT: usize = 512;
 const COLLAPSE_BELOW: f32 = 760.0;
+const FOLDER_WIDTH: f32 = 140.0;
+const LEAF_WIDTH: f32 = 240.0;
+const DRAFT_TITLE_LEN: usize = 28;
 const SLOT_ID: &str = "texzi.breadcrumbs.slot";
 const CHEVRON_RIGHT: &str = "chevron-right";
 
@@ -15,8 +23,50 @@ struct Segment {
 
 #[derive(Clone, PartialEq, Eq)]
 enum PathDisplay {
-    Workspace(PathBuf, Vec<Segment>),
+    Path(BrowseScope, Vec<Segment>),
     Literal(String),
+    Draft(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum BrowseScope {
+    Workspace(PathBuf),
+    External {
+        anchor: PathBuf,
+        document: u64,
+        origin: PathBuf,
+    },
+}
+
+impl BrowseScope {
+    fn current_root(&self, shell: &Shell) -> Option<PathBuf> {
+        match self {
+            Self::Workspace(root) => {
+                let current = shell.root.get_untracked()?.canonicalize().ok()?;
+                (current == *root).then_some(current)
+            }
+            Self::External {
+                anchor,
+                document,
+                origin,
+            } => {
+                let visible = !shell.settings_active()
+                    && shell
+                        .primary()
+                        .into_iter()
+                        .chain(shell.visible_split())
+                        .any(|doc| {
+                            doc.id == *document
+                                && doc.path.get_untracked().as_deref() == Some(origin.as_path())
+                        });
+                visible.then(|| anchor.canonicalize().ok()).flatten()
+            }
+        }
+    }
+
+    fn is_external(&self) -> bool {
+        matches!(self, Self::External { .. })
+    }
 }
 
 fn segments(root: &Path, document: &Path) -> Option<Vec<Segment>> {
@@ -77,6 +127,63 @@ fn resolved_segments(root: &Path, document: &Path) -> Option<(PathBuf, Vec<Segme
     Some((exact_root, trail))
 }
 
+fn absolute_segments(document: &Path) -> Option<(PathBuf, Vec<Segment>)> {
+    if !document.is_absolute() {
+        return None;
+    }
+    let anchor = document.ancestors().last()?;
+    let Component::Prefix(prefix) = anchor.components().next()? else {
+        return None;
+    };
+    if !matches!(
+        prefix.kind(),
+        Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _)
+    ) {
+        return None;
+    }
+    let mut trail = segments(anchor, document)?;
+    trail.first_mut()?.label = display_path(anchor)
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    Some((anchor.to_path_buf(), trail))
+}
+
+fn first_draft_line(source: &Rope) -> Option<String> {
+    let line = source.lines().find_map(|line| {
+        let start = line.chars().position(|ch| !ch.is_whitespace())?;
+        let line = line.slice(start..);
+        let hashes = line.chars().take(7).take_while(|ch| *ch == '#').count();
+        if !(1..=6).contains(&hashes)
+            || !matches!(line.get_char(hashes), None | Some(' ' | '\t' | '\n' | '\r'))
+        {
+            return Some(line);
+        }
+        let line = line.slice(hashes..);
+        let start = line.chars().position(|ch| !ch.is_whitespace())?;
+        Some(line.slice(start..))
+    })?;
+    let mut prefix = String::new();
+    for chunk in line.chunks() {
+        prefix.push_str(chunk);
+        let mut graphemes = prefix.trim_end().grapheme_indices(true);
+        if let Some((end, _)) = graphemes.nth(DRAFT_TITLE_LEN - 1)
+            && graphemes.next().is_some()
+        {
+            prefix.truncate(end);
+            return Some(format!("{}…", prefix.trim_end()));
+        }
+    }
+    Some(prefix.trim_end().to_owned())
+}
+
+fn draft_title(document: &Document) -> String {
+    document
+        .source
+        .body_snapshot()
+        .and_then(|snapshot| first_draft_line(snapshot.body.source()))
+        .unwrap_or_else(|| document.untitled_name())
+}
+
 fn directory_entries(root: &Path, directory: &Path) -> Result<(Vec<Entry>, bool), &'static str> {
     let canonical = scoped_path(root, directory).ok_or("目录已移动或不在当前工作区")?;
     let items = fs::read_dir(canonical).map_err(|_| "无法读取此文件夹")?;
@@ -115,18 +222,21 @@ fn note(label: &'static str) -> impl IntoElement {
         .child(text(label).text_color(secondary_foreground))
 }
 
-fn directory_menu(shell: Rc<Shell>, root: PathBuf, directory: PathBuf) -> View {
+fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> View {
     let rows = view().w_full().p(px(5.0));
+    let Some(root) = scope.current_root(&shell) else {
+        return rows.child(note("浏览范围已变化"));
+    };
     match directory_entries(&root, &directory) {
         Err(error) => rows.child(note(error)),
         Ok((entries, false)) if entries.is_empty() => rows.child(note("没有文件或子目录")),
         Ok((entries, clipped)) => rows
             .children(entries.into_iter().map(|item| {
                 if item.directory {
-                    directory_submenu(shell.clone(), root.clone(), item.name, item.path)
+                    directory_submenu(shell.clone(), scope.clone(), item.name, item.path)
                 } else {
                     let open = shell.clone();
-                    let root = root.clone();
+                    let scope = scope.clone();
                     nsh_base::menu_item()
                         .h(px(27.0))
                         .w_full()
@@ -135,16 +245,12 @@ fn directory_menu(shell: Rc<Shell>, root: PathBuf, directory: PathBuf) -> View {
                         .accessibility_label(item.name.clone())
                         .child(menu_label(item.name))
                         .on_select(move |_: &()| {
-                            let current_root = open
-                                .root
-                                .get_untracked()
-                                .and_then(|path| path.canonicalize().ok());
-                            if current_root.as_deref() != Some(root.as_path()) {
+                            let Some(root) = scope.current_root(&open) else {
                                 return;
-                            }
+                            };
                             let Some(path) = scoped_path(&root, &item.path).filter(|p| p.is_file())
                             else {
-                                open.notice.set("文件已移动或不在当前工作区".into());
+                                open.notice.set("文件已移动或不在当前浏览范围".into());
                                 return;
                             };
                             open.open(&path);
@@ -159,7 +265,7 @@ fn directory_menu(shell: Rc<Shell>, root: PathBuf, directory: PathBuf) -> View {
 
 fn directory_submenu(
     shell: Rc<Shell>,
-    root: PathBuf,
+    scope: BrowseScope,
     name: String,
     directory: PathBuf,
 ) -> AnyElement {
@@ -180,18 +286,19 @@ fn directory_submenu(
                 .child(shell_glyph(CHEVRON_RIGHT, 10.0)),
         )
         .child(dynamic(move || {
-            directory_menu(shell.clone(), root.clone(), directory.clone())
+            directory_menu(shell.clone(), scope.clone(), directory.clone())
         }))
         .into_element()
 }
 
-fn crumb_button(label: String, accessibility_label: String) -> View {
+fn crumb_button(label: String, accessibility_label: String, leaf: bool) -> View {
     view()
         .h(px(26.0))
-        .max_w(px(140.0))
+        .max_w(px(if leaf { LEAF_WIDTH } else { FOLDER_WIDTH }))
         .min_w(px(0.0))
         .flex_shrink(1.0)
         .px(px(5.0))
+        .flex_row()
         .items_center()
         .justify_center()
         .rounded(px(5.0))
@@ -200,14 +307,23 @@ fn crumb_button(label: String, accessibility_label: String) -> View {
         .label(accessibility_label)
         .window_drag(false)
         .child(
-            view()
-                .flex_shrink(1.0)
-                .min_w(px(0.0))
-                .child(menu_label(label)),
+            view().flex_shrink(1.0).min_w(px(0.0)).child(
+                text(label)
+                    .min_w(px(0.0))
+                    .text_size(px(font_size("meta")))
+                    .text_color(move || color(if leaf { "ink-1" } else { "muted-readable" }))
+                    .number_of_lines(1)
+                    .text_overflow(if leaf {
+                        EllipsizeMode::Middle
+                    } else {
+                        EllipsizeMode::Tail
+                    })
+                    .when(leaf, |name| name.font_weight(FontWeight::SEMIBOLD)),
+            ),
         )
 }
 
-fn crumb(shell: Rc<Shell>, root: PathBuf, segment: Segment) -> AnyElement {
+fn crumb(shell: Rc<Shell>, scope: BrowseScope, segment: Segment, leaf: bool) -> AnyElement {
     let directory = segment.browse;
     nsh_base::menu()
         .offset(px(4.0))
@@ -217,106 +333,167 @@ fn crumb(shell: Rc<Shell>, root: PathBuf, segment: Segment) -> AnyElement {
         .trigger(crumb_button(
             segment.label.clone(),
             format!("浏览：{}", segment.label),
+            leaf,
         ))
         .child(dynamic(move || {
-            directory_menu(shell.clone(), root.clone(), directory.clone())
+            directory_menu(shell.clone(), scope.clone(), directory.clone())
         }))
         .into_element()
 }
 
-fn collapsed(shell: Rc<Shell>, root: PathBuf, middle: Vec<Segment>) -> AnyElement {
+fn collapsed(shell: Rc<Shell>, scope: BrowseScope, middle: Vec<Segment>) -> AnyElement {
     nsh_base::menu()
         .offset(px(4.0))
         .margin(px(5.0))
         .popup_class("w-[208px] rounded-xl")
         .popup_decoration(|_| local_glass_surface(px(12.0)))
-        .trigger(crumb_button("…".into(), "显示中间目录".into()))
+        .trigger(crumb_button("…".into(), "显示中间目录".into(), false).flex_shrink_0())
         .child(dynamic(move || {
             view()
                 .p(px(5.0))
                 .children(middle.iter().cloned().map(|segment| {
-                    directory_submenu(shell.clone(), root.clone(), segment.label, segment.browse)
+                    directory_submenu(shell.clone(), scope.clone(), segment.label, segment.browse)
                 }))
         }))
         .into_element()
 }
 
+enum Badge {
+    External,
+    Draft,
+}
+
+fn path_badge(badge: Badge) -> impl IntoElement {
+    let (label, background, foreground) = match badge {
+        Badge::External => ("外部", "apricot-soft", "warning-fg"),
+        Badge::Draft => ("草稿", "selected-bg", "iris"),
+    };
+    view()
+        .h(px(18.0))
+        .px(px(6.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.0))
+        .bg(move || color(background))
+        .accessible(true)
+        .role(AccessibilityRole::Text)
+        .label(label)
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || color(foreground)),
+        )
+}
+
+fn static_path(label: String, badge: Badge, hit: PointerEvents) -> View {
+    view()
+        .pointer_events(hit)
+        .h(px(29.0))
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .overflow_hidden()
+        .child(path_badge(badge))
+        .child(
+            text(label.clone())
+                .role(AccessibilityRole::Text)
+                .accessible(true)
+                .label(label.clone())
+                .min_w(px(0.0))
+                .flex_shrink(1.0)
+                .text_size(px(font_size("meta")))
+                .number_of_lines(1)
+                .text_overflow(EllipsizeMode::Middle)
+                .tooltip(nsh_base::tooltip().child(text(label).max_w(px(440.0)))),
+        )
+}
+
 pub(super) fn render(shell: Rc<Shell>) -> impl IntoElement {
-    render_for(shell, None)
+    render_for(shell, None, PointerEvents::Auto)
+}
+
+pub(super) fn render_title(shell: Rc<Shell>) -> impl IntoElement {
+    // Spare width belongs to the caption underneath. Keep child links and tooltips interactive.
+    let panel = shell.panel;
+    render_for(shell, None, PointerEvents::BoxNone)
+        .accessibility_elements_hidden(super::spotlight_covers_controls(panel))
 }
 
 pub(super) fn render_document(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
-    render_for(shell, Some(doc))
+    render_for(shell, Some(doc), PointerEvents::Auto)
 }
 
-fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElement {
+fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>, hit: PointerEvents) -> View {
     let source = shell.clone();
-    let modern = document.is_some();
     let resolved = computed(move || {
         let doc = document.clone().or_else(|| source.current())?;
         let Some(path) = doc.path.get() else {
-            return modern.then(|| PathDisplay::Literal(doc.name()));
+            return Some(PathDisplay::Draft(draft_title(&doc)));
         };
-        if let Some((root, mut trail)) = source.root.with(|root| {
+        if let Some((root, trail)) = source.root.with(|root| {
             root.as_deref()
                 .and_then(|root| resolved_segments(root, &path))
         }) {
-            if modern {
-                // The Modern row is scoped to the open workspace already.
-                // Bookshelf continues to show its active workspace root.
-                trail.remove(0);
-            }
-            return Some(PathDisplay::Workspace(root, trail));
+            return Some(PathDisplay::Path(BrowseScope::Workspace(root), trail));
         }
-        modern.then(|| PathDisplay::Literal(display_path(&path)))
+        match absolute_segments(&path) {
+            Some((anchor, trail)) => Some(PathDisplay::Path(
+                BrowseScope::External {
+                    anchor,
+                    document: doc.id,
+                    origin: path,
+                },
+                trail,
+            )),
+            None => Some(PathDisplay::Literal(display_path(&path))),
+        }
     });
-    let narrow = signal(true);
-    let content = dynamic(move || {
-        let (root, mut trail) = match resolved.get()? {
-            PathDisplay::Workspace(root, trail) => (root, trail),
-            PathDisplay::Literal(path) => {
-                return Some(
-                    view()
-                        .h(px(29.0))
-                        .min_w(px(0.0))
-                        .flex_row()
-                        .items_center()
-                        .child(
-                            text(path.clone())
-                                .role(AccessibilityRole::Text)
-                                .accessible(true)
-                                .label(path.clone())
-                                .min_w(px(0.0))
-                                .flex_shrink(1.0)
-                                .text_size(px(font_size("meta")))
-                                .number_of_lines(1)
-                                .text_overflow(EllipsizeMode::Middle)
-                                .tooltip(nsh_base::tooltip().child(text(path).max_w(px(440.0)))),
-                        ),
-                );
-            }
+    let width = signal(0.0_f32);
+    let narrow = computed(move || {
+        let Some(PathDisplay::Path(scope, trail)) = resolved.get() else {
+            return false;
         };
-        let full_path = trail
-            .iter()
-            .map(|s| s.label.as_str())
-            .collect::<Vec<_>>()
-            .join(" › ");
+        let badge = if scope.is_external() { 38.0 } else { 0.0 };
+        let full = ((trail.len() - 1) as f32 * (FOLDER_WIDTH + 9.0) + LEAF_WIDTH + badge)
+            .max(COLLAPSE_BELOW);
+        trail.len() > 2 && width.get() < full
+    });
+    let content = dynamic(move || {
+        let (scope, mut trail) = match resolved.get()? {
+            PathDisplay::Path(scope, trail) => (scope, trail),
+            PathDisplay::Literal(path) => return Some(static_path(path, Badge::External, hit)),
+            PathDisplay::Draft(title) => return Some(static_path(title, Badge::Draft, hit)),
+        };
+        let full_path = match &scope {
+            BrowseScope::External { origin, .. } => display_path(origin),
+            BrowseScope::Workspace(_) => trail
+                .iter()
+                .map(|segment| segment.label.as_str())
+                .collect::<Vec<_>>()
+                .join(" › "),
+        };
+        let last = trail.pop()?;
         let mut children = Vec::new();
-        if trail.len() > 2 && narrow.get() {
-            let last = trail.pop().unwrap();
-            let first = trail.remove(0);
-            children.push(crumb(shell.clone(), root.clone(), first));
-            children.push(collapsed(shell.clone(), root.clone(), trail));
-            children.push(crumb(shell.clone(), root, last));
+        if narrow.get() {
+            children.push((
+                crumb(shell.clone(), scope.clone(), trail.remove(0), false),
+                1.0,
+            ));
+            children.push((collapsed(shell.clone(), scope.clone(), trail), 0.0));
         } else {
             children.extend(
                 trail
                     .into_iter()
-                    .map(|segment| crumb(shell.clone(), root.clone(), segment)),
+                    .map(|segment| (crumb(shell.clone(), scope.clone(), segment, false), 1.0)),
             );
         }
+        children.push((crumb(shell.clone(), scope.clone(), last, true), 0.5));
         Some(
             view()
+                .pointer_events(hit)
                 .h(px(29.0))
                 .min_w(px(0.0))
                 .flex_row()
@@ -324,34 +501,45 @@ fn render_for(shell: Rc<Shell>, document: Option<Rc<Document>>) -> impl IntoElem
                 .overflow_hidden()
                 .role(AccessibilityRole::Group)
                 .label(full_path)
-                .children(children.into_iter().enumerate().map(|(index, crumb)| {
+                .child(scope.is_external().then(|| {
                     view()
-                        .flex_row()
-                        .min_w(px(0.0))
-                        .flex_shrink(1.0)
-                        .items_center()
-                        .child((index > 0).then(|| {
+                        .flex_shrink_0()
+                        .mr(px(4.0))
+                        .child(path_badge(Badge::External))
+                }))
+                .children(
+                    children
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (crumb, shrink))| {
                             view()
-                                .flex_shrink_0()
-                                .accessible(false)
-                                .text_color(secondary_foreground)
-                                .child(shell_glyph(CHEVRON_RIGHT, 9.0))
-                        }))
-                        .child(crumb)
-                })),
+                                .flex_row()
+                                .min_w(px(0.0))
+                                .flex_shrink(shrink)
+                                .items_center()
+                                .child((index > 0).then(|| {
+                                    view()
+                                        .flex_shrink_0()
+                                        .accessible(false)
+                                        .text_color(secondary_foreground)
+                                        .child(shell_glyph(CHEVRON_RIGHT, 9.0))
+                                }))
+                                .child(view().flex_shrink(1.0).min_w(px(0.0)).child(crumb))
+                        }),
+                ),
         )
     });
     // The parent assigns this width independently of the path's content.
     // Only a breakpoint change remounts menus while the slot resizes.
     view()
         .test_id(SLOT_ID)
+        .pointer_events(hit)
         .w_full()
         .min_w(px(0.0))
         .on_layout(move |bounds: &Bounds<Points>| {
-            let width = bounds.size.width.0;
-            let collapsed = width < COLLAPSE_BELOW;
-            if width.is_finite() && width > 0.0 && narrow.get_untracked() != collapsed {
-                narrow.set(collapsed);
+            let measured = bounds.size.width.0;
+            if measured.is_finite() && measured > 0.0 && width.get_untracked() != measured {
+                width.set(measured);
             }
         })
         .child(content)
@@ -369,6 +557,7 @@ mod tests {
     thread_local! {
         static SLOT_FIXTURE: RefCell<Option<(PathBuf, PathBuf, bool)>> = const { RefCell::new(None) };
         static OMNIBAR_FIXTURE: RefCell<Option<(Option<PathBuf>, Option<PathBuf>)>> = const { RefCell::new(None) };
+        static DRAFT_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
     }
 
     #[component]
@@ -410,12 +599,21 @@ mod tests {
         view().size_full().child(document_path_row(shell, doc))
     }
 
+    #[component]
+    fn BookshelfDraft() -> impl IntoElement {
+        let shell = Shell::new();
+        DRAFT_SHELL.with(|fixture| *fixture.borrow_mut() = Some(shell.clone()));
+        view().size_full().child(render(shell))
+    }
+
     #[derive(Default)]
     struct MountedSlot {
         node: Option<NodeId>,
         width: Option<f32>,
         labels: BTreeMap<NodeId, String>,
         anchors: BTreeMap<String, NodeId>,
+        pointer: BTreeMap<NodeId, PointerEvents>,
+        parents: BTreeMap<NodeId, NodeId>,
     }
 
     impl MountedSlot {
@@ -425,7 +623,14 @@ mod tests {
                 if let Some(batch) = core.commit() {
                     for item in batch.items {
                         match item {
+                            MountItem::Insert { parent, child, .. } => {
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } => {
+                                self.parents.remove(&id);
+                            }
                             MountItem::ViewProps { id, props } => {
+                                self.pointer.insert(id, props.pointer_events);
                                 if props.test_id.as_deref() == Some(SLOT_ID) {
                                     self.node = Some(id);
                                 }
@@ -434,6 +639,8 @@ mod tests {
                                 }
                                 if let Some(label) = props.accessibility.label {
                                     self.labels.insert(id, label.to_string());
+                                } else {
+                                    self.labels.remove(&id);
                                 }
                             }
                             MountItem::AccessibilityLabel { id, label } => {
@@ -444,6 +651,8 @@ mod tests {
                                 }
                             }
                             MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.pointer.remove(&id);
                                 self.labels.remove(&id);
                             }
                             _ => {}
@@ -482,6 +691,124 @@ mod tests {
         fn sees(&self, label: &str) -> bool {
             self.labels.values().any(|name| name == label)
         }
+
+        fn find(&self, label: &str) -> Option<NodeId> {
+            self.labels
+                .iter()
+                .find_map(|(id, name)| (label == name).then_some(*id))
+        }
+
+        fn sees_laid_out(&self, core: &Core<ApproxTextEngine>, label: &str) -> bool {
+            // A detached branch can keep props until Core releases its elements.
+            self.labels
+                .iter()
+                .any(|(&id, name)| name == label && core.measure(id).is_some())
+        }
+
+        fn press(&self, core: &mut Core<ApproxTextEngine>, label: &str) {
+            let id = self.find(label).unwrap();
+            assert!(
+                core.component_event(id, EventKind::Press, &EventPayload::None),
+                "{label}"
+            );
+        }
+    }
+
+    #[component]
+    fn BookshelfCaption() -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some("bookshelf".into()))
+        );
+        DRAFT_SHELL.set(Some(shell.clone()));
+        render_shell(shell)
+    }
+
+    #[test]
+    fn bookshelf_caption_spare_width_exposes_the_title_but_keeps_path_controls() {
+        use super::super::reading_column_tests::inspect;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let window = Size::new(px(1100.0), px(640.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<BookshelfCaption>(|| ()));
+        let mut mounted = MountedSlot::default();
+        mounted.settle(&mut core);
+        let shell = DRAFT_SHELL.take().unwrap();
+        for name in ["未命名-1", "浏览：a.md"] {
+            if name == "浏览：a.md" {
+                let shell = shell.clone();
+                inspect(&mut core, move || {
+                    shell.owner.run(|| {
+                        shell.add_with_mode(
+                            NativeView::fixture("short"),
+                            Some(PathBuf::from(r"D:\a.md")),
+                            Some(false),
+                        );
+                    });
+                });
+                mounted.settle(&mut core);
+            }
+            let slot = mounted.node.unwrap();
+            let title = mounted.anchors["texzi.frame.title"];
+            let frame = |id| {
+                let m = core.measure(id).unwrap();
+                Bounds::new(m.page, m.frame.size)
+            };
+            let path = mounted.find(name).unwrap();
+            let files = mounted.find("打开的文件").unwrap();
+            let slot_frame = frame(slot);
+            let blank = point(
+                slot_frame.origin.x + slot_frame.size.width - px(12.0),
+                slot_frame.origin.y + slot_frame.size.height * 0.5,
+            );
+            eprintln!(
+                "caption {name} title={:?} slot={slot_frame:?} path={:?} files={:?} blank={blank:?}",
+                frame(title),
+                frame(path),
+                frame(files)
+            );
+            assert!(frame(title).contains(&blank));
+            assert!(frame(path).origin.x + frame(path).size.width < blank.x);
+            assert!(frame(files).origin.x > blank.x);
+            assert!(
+                core.listens(title, EventKind::ContextMenu)
+                    && core.listens(title, EventKind::Touch)
+            );
+            assert!(core.listens(files, EventKind::Press));
+            assert_eq!(mounted.pointer[&files], PointerEvents::Auto);
+            assert_eq!(mounted.pointer[&path], PointerEvents::Auto);
+            if name == "浏览：a.md" {
+                assert!(core.listens(path, EventKind::Press));
+            }
+            let mut covers = Vec::new();
+            for &id in mounted.parents.keys() {
+                if std::iter::successors(Some(id), |n| mounted.parents.get(n).copied())
+                    .any(|n| n == slot)
+                    && core.measure(id).is_some()
+                    && frame(id).contains(&blank)
+                {
+                    covers.push(id);
+                    assert_eq!(
+                        mounted.pointer.get(&id),
+                        Some(&PointerEvents::BoxNone),
+                        "blocking node {id:?}"
+                    );
+                }
+            }
+            assert_eq!(covers.len(), 2, "slot and row");
+        }
     }
 
     #[test]
@@ -497,16 +824,22 @@ mod tests {
         let deep = root.join("这是较长路径的第一层目录").join("第二层目录");
         let long = deep.join("文档名称较长时右端仍留有固定拆分控件.md");
         let outside = scratch.join("同级目录的外部文件.md");
+        let outside_sibling = scratch.join("外部同级浏览目录");
         fs::create_dir_all(&deep).unwrap();
+        fs::create_dir(&outside_sibling).unwrap();
         for path in [&first, &long, &outside] {
             fs::write(path, "fixture").unwrap();
         }
         let cases = [
-            (Some(root.clone()), Some(first.clone()), "短.md".into()),
+            (
+                Some(root.clone()),
+                Some(first.clone()),
+                "工作区 › 短.md".into(),
+            ),
             (
                 Some(root.clone()),
                 Some(long.clone()),
-                "这是较长路径的第一层目录 › 第二层目录 › 文档名称较长时右端仍留有固定拆分控件.md"
+                "工作区 › 这是较长路径的第一层目录 › 第二层目录 › 文档名称较长时右端仍留有固定拆分控件.md"
                     .into(),
             ),
             (Some(root), Some(outside.clone()), display_path(&outside)),
@@ -532,29 +865,52 @@ mod tests {
                     mounted.settle(&mut core);
                     let case = format!("{expected:?} at {width} DIP, {pixel_ratio} px/DIP");
                     assert!(mounted.sees(expected), "{case}");
-                    assert!(!mounted.sees("浏览：工作区"), "{case}");
+                    let workspace_file = root.is_some() && path.as_ref() != Some(&outside);
+                    assert_eq!(mounted.sees("浏览：工作区"), workspace_file, "{case}");
                     let row = core
                         .measure(mounted.anchors[workbench_chrome::OMNIBAR_ID])
                         .unwrap();
-                    let path = core.measure(mounted.anchors[SLOT_ID]).unwrap();
+                    let slot = core.measure(mounted.anchors[SLOT_ID]).unwrap();
+                    if let Some(document) = path {
+                        assert_eq!(mounted.sees("外部"), !workspace_file, "{case}");
+                        let leaf =
+                            format!("浏览：{}", document.file_name().unwrap().to_string_lossy());
+                        let leaf = core.measure(mounted.find(&leaf).unwrap()).unwrap();
+                        assert!(leaf.frame.size.width.0 > 0.0, "{case} leaf={leaf:?}");
+                        assert!(
+                            leaf.page.x.0 + leaf.frame.size.width.0
+                                <= slot.page.x.0 + slot.frame.size.width.0 + 0.5,
+                            "{case} slot={slot:?} leaf={leaf:?}"
+                        );
+                    }
                     let split = core
                         .measure(mounted.anchors[workbench_chrome::OMNIBAR_SPLIT_ID])
                         .unwrap();
                     let row_right = row.page.x.0 + row.frame.size.width.0;
-                    let path_right = path.page.x.0 + path.frame.size.width.0;
+                    let path_right = slot.page.x.0 + slot.frame.size.width.0;
                     let split_right = split.page.x.0 + split.frame.size.width.0;
                     let row_pixels = row.frame.size.width.0 * pixel_ratio;
                     assert!(
                         (row_pixels - (width * pixel_ratio).round()).abs() < 0.01,
                         "{case} {row:?}"
                     );
+                    let row_height_pixels = row.frame.size.height.0 * pixel_ratio;
+                    let expected_height = (29.0 + 1.0) * pixel_ratio;
                     assert!(
-                        (row.frame.size.height.0 - 32.0).abs() < 0.25,
+                        (row_height_pixels - expected_height.floor()).abs() < 0.01
+                            || (row_height_pixels - expected_height.ceil()).abs() < 0.01,
                         "{case} {row:?}"
                     );
                     assert!(
-                        (split.frame.size.width.0 - 48.0).abs() < 0.25,
+                        (split.frame.size.width.0 - 24.0).abs() < 0.25
+                            && (split.frame.size.height.0 - 24.0).abs() < 0.25,
                         "{case} {split:?}"
+                    );
+                    let split_center = split.page.y.0 + split.frame.size.height.0 / 2.0;
+                    let inner_center = row.page.y.0 + (row.frame.size.height.0 - 1.0) / 2.0;
+                    assert!(
+                        (split_center - inner_center).abs() * pixel_ratio <= 1.0,
+                        "{case} {row:?} {split:?}"
                     );
                     assert!(
                         (row_right - split_right - 8.0).abs() < 0.25,
@@ -567,8 +923,14 @@ mod tests {
                     assert!(
                         (physical_gap - target.floor()).abs() < 0.01
                             || (physical_gap - target.ceil()).abs() < 0.01,
-                        "{case} gap={physical_gap} px path={path:?} split={split:?}"
+                        "{case} gap={physical_gap} px path={slot:?} split={split:?}"
                     );
+                }
+                if path.as_ref() == Some(&outside) {
+                    mounted.press(&mut core, "浏览：同级目录的外部文件.md");
+                    mounted.settle(&mut core);
+                    assert!(mounted.sees("外部同级浏览目录"));
+                    assert!(mounted.sees("同级目录的外部文件.md"));
                 }
             }
         }
@@ -578,7 +940,146 @@ mod tests {
         fs::remove_dir(&deep).unwrap();
         fs::remove_dir(deep.parent().unwrap()).unwrap();
         fs::remove_dir(scratch.join("工作区")).unwrap();
+        fs::remove_dir(outside_sibling).unwrap();
         fs::remove_dir(scratch).unwrap();
+    }
+
+    #[test]
+    fn bookshelf_draft_numbers_survive_switch_close_reopen_and_first_save() {
+        use super::super::reading_column_tests::inspect;
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _runtime = runtime.enter();
+        let window = Size::new(px(420.0), px(330.0));
+        let mut core = Core::new(ApproxTextEngine, window);
+        core.set_task_runtime(runtime.handle().clone());
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            window,
+            ..Default::default()
+        });
+        core.mount_root(&Root::new::<BookshelfDraft>(|| ()));
+        let mut mounted = MountedSlot::default();
+        mounted.settle(&mut core);
+        assert!(mounted.sees_laid_out(&core, "草稿"));
+        assert!(mounted.sees("未命名-1"));
+        let shell = DRAFT_SHELL.with(|fixture| fixture.borrow_mut().take().unwrap());
+        let saved_path = PathBuf::from(r"D:\Archive\Saved draft.md");
+        let (first, second, third) = inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                let first = shell.primary().unwrap();
+                shell.owner.run(|| {
+                    shell.add_with_mode(
+                        NativeView::fixture("saved"),
+                        Some(PathBuf::from(r"D:\Archive\Already open.md")),
+                        Some(false),
+                    );
+                    let second = shell.add_with_mode(NativeView::fixture(""), None, Some(false));
+                    let third = shell.add_with_mode(
+                        NativeView::fixture("\n## 真实标题\n\n剩余正文"),
+                        None,
+                        Some(false),
+                    );
+                    (first, second, third)
+                })
+            }
+        });
+        mounted.settle(&mut core);
+        assert!(mounted.sees("真实标题"));
+        assert_eq!(third.untitled_number.get(), Some(3));
+        assert!(inspect(&mut core, move || third
+            .path
+            .get_untracked()
+            .is_none()));
+
+        let number = inspect(&mut core, {
+            let (shell, second) = (shell.clone(), second.clone());
+            move || {
+                shell.owner.run(|| {
+                    let secondary = shell.secondary_document_view(&second).unwrap();
+                    shell.remove(first.id);
+                    shell.activate_primary(second.id);
+                    secondary.untitled_number.get()
+                })
+            }
+        });
+        assert_eq!(number, Some(2));
+        mounted.settle(&mut core);
+        assert!(mounted.sees("未命名-2"));
+        inspect(&mut core, {
+            let shell = shell.clone();
+            let id = second.id;
+            move || {
+                shell.owner.run(|| {
+                    shell.remove(id);
+                    shell.reopen_closed_tab();
+                })
+            }
+        });
+        mounted.settle(&mut core);
+        let reopened = inspect(&mut core, {
+            let shell = shell.clone();
+            move || shell.primary()
+        });
+        assert!(reopened.is_some_and(|doc| Rc::ptr_eq(&doc, &second)));
+        assert!(mounted.sees("未命名-2"));
+        assert!(mounted.sees_laid_out(&core, "草稿"));
+
+        let bound = inspect(&mut core, {
+            let path = saved_path.clone();
+            move || {
+                shell.owner.run(|| shell.bind_saved_path(&second, &path));
+                second.path.get_untracked()
+            }
+        });
+        assert_eq!(bound.as_deref(), Some(saved_path.as_path()));
+        mounted.settle(&mut core);
+        assert!(mounted.sees_laid_out(&core, "外部"));
+        assert!(mounted.sees_laid_out(&core, &display_path(&saved_path)));
+        assert!(mounted.sees_laid_out(&core, "浏览：Saved draft.md"));
+        assert!(!mounted.sees_laid_out(&core, "草稿"));
+    }
+
+    #[test]
+    fn draft_title_uses_the_first_content_line_and_full_graphemes() {
+        assert_eq!(
+            first_draft_line(&Rope::from_str(" \n\t### 标题  \n正文")),
+            Some("标题".into())
+        );
+        assert_eq!(first_draft_line(&Rope::from_str("\n \t\n")), None);
+        assert_eq!(
+            first_draft_line(&Rope::from_str("###\n\n正文名称\n后续")),
+            Some("正文名称".into())
+        );
+        assert_eq!(first_draft_line(&Rope::from_str("###\n#  \n")), None);
+        for (source, title) in [
+            ("#C\n正文", "#C"),
+            (" \t###Title\r\n正文", "###Title"),
+            ("####### raw\n正文", "####### raw"),
+            ("#\u{a0}标题", "#\u{a0}标题"),
+            ("######\t标题\r\n正文", "标题"),
+            ("######", ""),
+        ] {
+            assert_eq!(
+                first_draft_line(&Rope::from_str(source)),
+                (!title.is_empty()).then(|| title.to_owned()),
+                "{source:?}"
+            );
+        }
+        let grapheme = "a\u{0301}";
+        for count in [28, 29] {
+            let source = Rope::from_str(&grapheme.repeat(count));
+            let expected = if count == 28 {
+                grapheme.repeat(count)
+            } else {
+                format!("{}…", grapheme.repeat(27))
+            };
+            assert_eq!(first_draft_line(&source), Some(expected));
+        }
     }
 
     #[test]
@@ -610,17 +1111,17 @@ mod tests {
             for (width, collapse) in [(800.0, true), (1020.0, false), (800.0, true)] {
                 core.set_viewport(Size::new(px(width), px(410.0)));
                 mounted.settle(&mut core);
+                assert_eq!(mounted.pointer[&mounted.node.unwrap()], PointerEvents::Auto);
                 let measured = mounted
                     .width
                     .expect("breadcrumb slot reported its assigned width");
                 assert!((measured - (width - reserved)).abs() < 0.5);
                 assert_eq!(mounted.sees("显示中间目录"), collapse);
-                let middle = if bookshelf {
-                    "浏览：中间目录"
-                } else {
-                    "浏览：下一层"
-                };
-                assert_eq!(mounted.sees(middle), !collapse);
+                assert!(mounted.sees(&format!(
+                    "浏览：{}",
+                    root.file_name().unwrap().to_string_lossy()
+                )));
+                assert_eq!(mounted.sees("浏览：中间目录"), !collapse);
                 assert!(mounted.sees("浏览：当前文档.md"));
             }
         }
@@ -644,6 +1145,31 @@ mod tests {
         );
         assert_eq!(items[0].browse, root);
         assert_eq!(items[2].browse, items[1].browse);
+    }
+
+    #[test]
+    fn absolute_breadcrumbs_anchor_to_a_drive_or_network_share() {
+        for (path, root) in [
+            (r"D:\Archive\Draft.md", "D:"),
+            (r"\\?\D:\Archive\Draft.md", "D:"),
+            (r"\\server\share\Archive\Draft.md", r"\\server\share"),
+            (r"\\?\UNC\server\share\Archive\Draft.md", r"\\server\share"),
+        ] {
+            let path = Path::new(path);
+            let (anchor, trail) = absolute_segments(path).unwrap();
+            assert_eq!(trail[0].browse, anchor);
+            assert_eq!(trail[2].browse, path.parent().unwrap());
+            assert_eq!(
+                trail
+                    .iter()
+                    .map(|segment| segment.label.as_str())
+                    .collect::<Vec<_>>(),
+                [root, "Archive", "Draft.md"],
+            );
+        }
+        for path in [r"D:Draft.md", r"D:\Archive\..\Draft.md", r"\\.\PIPE\texzi"] {
+            assert!(absolute_segments(Path::new(path)).is_none(), "{path}");
+        }
     }
 
     #[test]

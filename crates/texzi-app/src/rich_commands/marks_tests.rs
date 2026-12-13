@@ -308,3 +308,239 @@ fn reversed_link_form_targets_first_blocks_suffix_and_ime_commands_do_not_mutate
     f.undo(true);
     f.save("undo", raw);
 }
+
+#[test]
+fn skipped_mark_scan_has_no_reference_or_removal_evidence_in_gfm() {
+    let raw = concat!(
+        "正文 &#91;x] &#42;&#42;word&#42;&#42; &#95; &#126; &#96; <strong>word</strong>\n\n",
+        "https://example.test/path\n",
+    );
+    let ast = MarkdownFormat::default()
+        .keep_bare_web_urls_as_text()
+        .parse_mdast(raw, &markdown::ParseOptions::gfm())
+        .unwrap();
+    let mut refs = References::default();
+    refs.visit(&ast, raw);
+    assert!(refs.uses.is_empty() && refs.definitions.is_empty());
+    for (kind, markers) in [
+        ("bold", b"*_".as_slice()),
+        ("italic", b"*_"),
+        ("strike", b"~"),
+        ("code", b"`"),
+    ] {
+        assert!(mark_source_ast(raw, markers).unwrap().is_none());
+        let mut removable = Vec::new();
+        super::tokens(&ast, kind, &(0..raw.len()), raw, &mut removable);
+        assert!(removable.is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn mark_scan_keeps_distant_references_and_original_delimiters() {
+    let raw = "alpha\n\n[other][r] ![pic][r]\n\n[r]: target.txt 'Keep'\n";
+    let ast = mark_source_ast(raw, b"*_").unwrap().unwrap();
+    let mut refs = References::default();
+    refs.visit(&ast, raw);
+    assert_eq!(refs.uses.len(), 2);
+    assert_eq!(
+        refs.definitions.get("r").copied(),
+        Some("[r]: target.txt 'Keep'")
+    );
+    for (kind, markers, raw) in [
+        ("bold", b"*_".as_slice(), "__alpha__"),
+        ("italic", b"*_", "*alpha*"),
+        ("strike", b"~", "~~alpha~~"),
+        ("code", b"`", "``alpha``"),
+    ] {
+        let ast = mark_source_ast(raw, markers).unwrap().unwrap();
+        let mut removable = Vec::new();
+        super::tokens(&ast, kind, &(0..raw.len()), raw, &mut removable);
+        let pad = (raw.len() - 5) / 2;
+        assert_eq!(removable, [0..pad, pad + 5..raw.len()], "{kind}");
+    }
+}
+
+#[test]
+fn selected_commands_keep_reversed_anchors_bare_url_and_one_undo() {
+    let raw = "alpha\n\nhttps://example.test/path\n";
+    let check = |f: &mut Workbench, pad: usize, history: (usize, usize)| {
+        f.run(move |_, gate| {
+            let native = gate.selection_view();
+            let snapshot = native.snapshot().unwrap();
+            assert_eq!(snapshot.selections.ranges, [(pad + 5, pad)]);
+            let state = gate.session().state();
+            assert_eq!(
+                (state.selection().anchor(), state.selection().head()),
+                (6, 1)
+            );
+            native.inspect(|s, id| {
+                assert_eq!(s.history_depth(s.view(id).unwrap().doc).unwrap(), history)
+            });
+        });
+    };
+    for (command, mark) in [
+        ("texzi.markdown.bold", "**"),
+        ("texzi.markdown.italic", "*"),
+        ("texzi.markdown.strikethrough", "~~"),
+        ("texzi.markdown.inlineCode", "`"),
+    ] {
+        let mut f = Workbench::open(raw);
+        f.select("alpha", "alpha", true);
+        check(&mut f, 0, (0, 0));
+        f.command(command).unwrap();
+        check(&mut f, mark.len(), (1, 0));
+        f.save(
+            command,
+            &raw.replacen("alpha", &format!("{mark}alpha{mark}"), 1),
+        );
+        f.undo(true);
+        check(&mut f, 0, (0, 1));
+        f.save("undo", raw);
+    }
+
+    let authored = raw.replace("alpha", "__alpha__");
+    let mut f = Workbench::open(&authored);
+    f.select("alpha", "alpha", true);
+    check(&mut f, 2, (0, 0));
+    f.command("texzi.markdown.bold").unwrap();
+    check(&mut f, 0, (1, 0));
+    f.save("remove authored strong", raw);
+    f.undo(true);
+    check(&mut f, 2, (0, 1));
+    f.save("undo restores underscores", &authored);
+}
+
+#[derive(Clone, Copy)]
+enum AppliedChange {
+    None,
+    Reverse,
+    AppendSelection,
+}
+
+fn check_applied_preview(change: AppliedChange) {
+    let mut f = Workbench::open("alpha beta\n");
+    f.select("alpha", "alpha", true);
+    f.run(move |source, gate| {
+        let session = gate.session();
+        let state = session.state();
+        let snapshot = source.snapshot().unwrap();
+        let old = Projection::parse(state.schema(), snapshot.rope.to_string()).unwrap();
+        let mut tr = transaction(&state, "bold").unwrap();
+        let checked = super::super::preflight(&old, &tr).unwrap();
+        let original = checked.doc.clone();
+        let _ticket = gate
+            .prepare_bold_preview(&state, &old, &mut tr, checked)
+            .unwrap();
+        let (next, mut applied) = state.apply_transaction(tr).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(
+            (
+                applied[0].selection().anchor(),
+                applied[0].selection().head()
+            ),
+            (6, 1)
+        );
+        match change {
+            AppliedChange::None => {}
+            AppliedChange::Reverse => {
+                applied[0].set_selection(TextSelection::create(next.doc(), 1, Some(6)));
+                assert_eq!(
+                    (
+                        applied[0].selection().anchor(),
+                        applied[0].selection().head()
+                    ),
+                    (1, 6)
+                );
+            }
+            AppliedChange::AppendSelection => {
+                // Model a plugin's selection-only append on the post-mark document.
+                let mut extra = next.tr();
+                extra.set_selection(TextSelection::create(next.doc(), 6, Some(6)));
+                assert!(!extra.doc_changed());
+                assert!(extra.doc().ptr_eq(next.doc()));
+                applied.push(extra);
+            }
+        }
+        assert_eq!(session.state().revision(), state.revision());
+        assert_eq!(session.state().selection(), state.selection());
+        assert!(applied[0].doc().ptr_eq(next.doc()));
+        gate.with_visible_projection(snapshot.revision, |p| {
+            let (edits, verified) = p
+                .transaction_edits_with_projection(next.doc(), &applied)
+                .unwrap();
+            let result = verified.unwrap();
+            // Fresh parses have equal contents but a distinct root allocation.
+            assert_eq!(
+                result.doc.ptr_eq(&original),
+                matches!(change, AppliedChange::None)
+            );
+            assert_eq!(&result.doc, next.doc());
+            assert_eq!(result.source, "**alpha** beta\n");
+            let mut raw = p.source.clone();
+            for (range, text) in edits.iter().rev() {
+                raw.replace_range(range.clone(), text);
+            }
+            assert_eq!(raw, result.source);
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn bold_preview_reparses_when_only_applied_direction_changes() {
+    check_applied_preview(AppliedChange::None);
+    check_applied_preview(AppliedChange::Reverse);
+}
+
+#[test]
+fn bold_preview_reparses_with_appended_selection_only_transaction() {
+    check_applied_preview(AppliedChange::None);
+    check_applied_preview(AppliedChange::AppendSelection);
+}
+
+#[test]
+fn bold_preview_belongs_only_to_the_original_synchronous_dispatch() {
+    use crate::rich_owner::mark_preview::take;
+    let mut f = Workbench::open("alpha beta\n");
+    f.select("alpha", "alpha", true);
+    f.run(|source, gate| {
+        let session = gate.session();
+        let state = session.state();
+        let snapshot = source.snapshot().unwrap();
+        let old = Projection::parse(state.schema(), snapshot.rope.to_string()).unwrap();
+        let prepare = || {
+            let mut tr = transaction(&state, "bold").unwrap();
+            let result = super::super::preflight(&old, &tr).unwrap();
+            let preview = gate
+                .prepare_bold_preview(&state, &old, &mut tr, result)
+                .unwrap();
+            (tr, preview)
+        };
+        let raw = "**alpha** beta\n";
+        let use_on_live = |tr: &Transaction, bytes: &str| {
+            gate.with_visible_projection(snapshot.revision, |p| {
+                take(p, tr.doc(), std::slice::from_ref(tr), bytes).is_some()
+            })
+            .unwrap()
+        };
+        let (tr, ticket) = prepare();
+        drop(ticket);
+        assert!(!use_on_live(&tr, raw));
+        let (tr, _ticket) = prepare();
+        assert!(!use_on_live(&tr, "__alpha__ beta\n"));
+        let (tr, _ticket) = prepare();
+        assert!(take(&old, tr.doc(), std::slice::from_ref(&tr), raw).is_none());
+        let (tr, _ticket) = prepare();
+        assert!(use_on_live(&tr, raw));
+        assert!(!use_on_live(&tr, raw));
+        let (tr, _ticket) = prepare();
+        let mut change = state.tr();
+        change.set_selection(TextSelection::create(state.doc(), 1, Some(6)));
+        session.dispatch(change).unwrap();
+        assert!(!use_on_live(&tr, raw));
+    });
+    f.command("texzi.markdown.bold").unwrap();
+    f.save("fresh", "**alpha** beta\n");
+    f.undo(true);
+    f.save("undo", "alpha beta\n");
+}

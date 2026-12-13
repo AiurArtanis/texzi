@@ -75,6 +75,7 @@ fn selections(v: &Value, s: &Snapshot) -> Result<SelectionSet> {
             Affinity::After
         };
         selections.push(Selection {
+            ends_at_wrap: false,
             anchor: Anchor {
                 position: SourceByte::at(s, a),
                 affinity: affinity(item.get("anchor_affinity"), aa)?,
@@ -88,6 +89,7 @@ fn selections(v: &Value, s: &Snapshot) -> Result<SelectionSet> {
     Ok(SelectionSet {
         selections,
         primary: offset(v.get("primary").and_then(Value::as_u64).unwrap_or(0))?,
+        rectangular: false,
     })
 }
 fn selection_json(set: &SelectionSet) -> Value {

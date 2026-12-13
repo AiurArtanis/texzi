@@ -356,7 +356,10 @@ pub(crate) struct Rv {
     pub(crate) scroll: ElementRef,
     pub(crate) content: ElementRef,
     pub(crate) scroll_y: Signal<Points>,
+    pub(super) initial_y: Signal<crate::initial_scroll::InitialScroll>,
     pub(super) thumb: Rc<super::thumb::ThumbScroll>,
+    pub(super) outline: Signal<Option<Rc<super::outline::Navigation>>>,
+    pub(super) outline_id: Rc<Cell<u64>>,
     /// `scroll_y` outside the reactive graph, for the page queries JS
     /// asks (`pageCoordsAtPos`, `posAtPageCoords`).
     pub(crate) scrolled: Rc<Cell<Points>>,
@@ -404,6 +407,12 @@ impl Rv {
         let mac = apple_keys();
         let base_keymap = Keymap::new(base_keymap_for(mac), &KeymapOptions { mac: Some(mac) })
             .unwrap_or_default();
+        let initial_y = props
+            .initial_scroll_offset
+            .get_untracked()
+            .map_or(px(0.0), |offset| offset.y);
+        let initial_y = crate::initial_scroll::InitialScroll::new(initial_y);
+        let y = initial_y.offset().unwrap_or_default();
         let rv = Rv {
             node_views: Rc::new(RefCell::new(session.node_views())),
             session,
@@ -449,9 +458,12 @@ impl Rv {
             input: element_ref(),
             scroll: element_ref(),
             content: element_ref(),
-            scroll_y: signal(px(0.0)),
+            scroll_y: signal(y),
+            initial_y: signal(initial_y),
             thumb: super::thumb::ThumbScroll::new(),
-            scrolled: Rc::default(),
+            outline: signal(None),
+            outline_id: Rc::default(),
+            scrolled: Rc::new(Cell::new(y)),
             viewport: signal(Size::default()),
             content_height: signal(px(0.0)),
             laid_out_scroll_tail: Rc::new(Cell::new(px(0.0))),
@@ -620,6 +632,7 @@ impl Rv {
                 );
             }
         });
+        self.watch_outline();
         // Scrolls the selection into view once its place is known.
         let rv = self.clone();
         effect(move || {
@@ -3554,6 +3567,7 @@ impl Rv {
     }
 
     pub(crate) fn set_viewport_scroll(&self, y: f32) {
+        self.cancel_outline();
         self.cancel_thumb();
         let max = (self.content_height.get_untracked() - self.viewport.get_untracked().height)
             .0
@@ -3569,6 +3583,7 @@ impl Rv {
     /// Scrolls the head into view, once it is laid out: a selected node
     /// whole, as ProseMirror scrolls its DOM node, else the caret.
     fn scroll_into_view(&self) {
+        self.cancel_outline();
         let state = self.session.state();
         let (inset, size) = untracked(|| self.visible_viewport());
         let height = size.height;

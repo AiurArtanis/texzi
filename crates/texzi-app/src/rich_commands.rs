@@ -202,6 +202,37 @@ fn check_context(
     Ok(())
 }
 
+// Borrow only for the selected-text Bold check. Execution still rebuilds
+// its context, and a stale or noncanonical view takes the original path.
+fn selected_bold_availability(
+    gate: &ModeGate,
+    source: &NativeView,
+    state: &EditorState,
+) -> Option<Result<(), String>> {
+    if !gate.owns_source_view(source)
+        || state.selection().as_text().is_none()
+        || state.selection().empty()
+    {
+        return None;
+    }
+    let snapshot = source.snapshot().ok()?;
+    gate.with_visible_projection(snapshot.revision, |projection| {
+        if !projection.literal_footnotes.is_empty()
+            || !projection.generated_spaces.is_empty()
+            || snapshot.rope != projection.source.as_str()
+            || state.doc() != &projection.doc
+        {
+            return None;
+        }
+        Some(check_context(
+            gate,
+            state,
+            projection,
+            "texzi.markdown.bold",
+        ))
+    })?
+}
+
 /// Read-only context availability: no command is dispatched or run as a probe.
 pub(crate) fn availability(
     gate: &ModeGate,
@@ -214,6 +245,12 @@ pub(crate) fn availability(
     }
     if let Some(down) = move_direction(id) {
         return check_move(gate, source, down, writable);
+    }
+    if id == "texzi.markdown.bold"
+        && let Some(result) =
+            selected_bold_availability(gate, source, &current_state(gate, writable)?)
+    {
+        return result;
     }
     let (state, projection) = current(gate, source, id, writable)?;
     check_context(gate, &state, &projection, id)
@@ -255,7 +292,14 @@ pub(crate) fn availability_all<'a>(
             }
             Ok(ids
                 .iter()
-                .map(|&id| (id, check_context(gate, &state, projection, id)))
+                .map(|&id| {
+                    let ready = if id == "texzi.markdown.insertLink" {
+                        projection.link_available(&state)
+                    } else {
+                        check_context(gate, &state, projection, id)
+                    };
+                    (id, ready)
+                })
                 .collect())
         })
         .ok_or_else(|| STALE.to_owned())?
@@ -382,7 +426,7 @@ fn build(
     Ok(Ok(tr))
 }
 
-fn preflight(projection: &Projection, tr: &Transaction) -> Result<(), String> {
+fn preflight(projection: &Projection, tr: &Transaction) -> Result<Projection, String> {
     tr.doc().check().map_err(|e| e.to_string())?;
     let (edits, verified) =
         projection.transaction_edits_with_projection(tr.doc(), std::slice::from_ref(tr))?;
@@ -407,7 +451,7 @@ fn preflight(projection: &Projection, tr: &Transaction) -> Result<(), String> {
     {
         return Err("命令结果的选区不能映射到源码，原文未变".into());
     }
-    Ok(())
+    Ok(next)
 }
 
 fn execute(
@@ -437,7 +481,14 @@ fn execute(
         Err(form) => return Ok(Outcome::Form(form)),
     };
     tr.set_origin(TransactionOrigin::User);
-    preflight(&projection, &tr)?;
+    let verified = preflight(&projection, &tr)?;
+    // Only this synchronous dispatch may borrow the already checked parse.
+    let preview = if id == "texzi.markdown.bold" && gate.owns_source_view(source) {
+        gate.prepare_bold_preview(&state, &projection, &mut tr, verified)
+    } else {
+        drop(verified);
+        None
+    };
     let expected = tr.doc().clone();
     let expected_selection = tr.selection().to_json();
     let expected_marks = tr
@@ -448,6 +499,7 @@ fn execute(
     gate.status.set(String::new());
     let session = gate.session();
     session.dispatch(tr).map_err(|e| e.to_string())?;
+    drop(preview);
     let status = gate.status.get();
     if !status.is_empty() {
         return Err(status);
@@ -551,6 +603,120 @@ mod tests {
         gate.session().dispatch(tr).unwrap();
         assert!(gate.status.get().is_empty(), "{}", gate.status.get());
     }
+    #[test]
+    fn selected_bold_checks_only_a_current_owned_projection_and_preserves_diagnostics() {
+        runtime(|| {
+            let id = "texzi.markdown.bold";
+            let (source, gate) = setup("apple");
+            select(&source, &gate, "apple", true);
+            let state = gate.session().state();
+            let original = audit(&source);
+            let full = |view: &NativeView, writable| {
+                current(&gate, view, id, writable)
+                    .and_then(|(state, p)| check_context(&gate, &state, &p, id))
+            };
+            assert_eq!(
+                selected_bold_availability(&gate, &source, &state),
+                Some(Ok(()))
+            );
+            for writable in [true, false] {
+                assert_eq!(
+                    availability(&gate, &source, id, writable),
+                    full(&source, writable)
+                );
+            }
+            assert!(availability(&gate, &source, id, false).is_err());
+            for text in ["apple", "other"] {
+                let (other, other_gate) = setup(text);
+                select(&other, &other_gate, text, true);
+                assert!(selected_bold_availability(&gate, &other, &state).is_none());
+                assert_eq!(availability(&gate, &other, id, true), full(&other, true));
+            }
+            assert_eq!(audit(&source), original);
+            select(&source, &gate, "apple", false);
+            assert!(selected_bold_availability(&gate, &source, &gate.session().state()).is_none());
+            select(&source, &gate, "apple", true);
+            let sibling = source.sibling_source().unwrap();
+            let old = sibling.snapshot().unwrap();
+            sibling
+                .edit(
+                    old.revision,
+                    old.view_epoch,
+                    vec![(0..5, "other".into())],
+                    old.selections,
+                    nsh_base::editor::ExternalEditKind::Other,
+                )
+                .unwrap();
+            // Store has advanced, but the Rich owner has not been notified yet.
+            assert!(selected_bold_availability(&gate, &source, &gate.session().state()).is_none());
+            assert_eq!(availability(&gate, &source, id, true), full(&source, true));
+            assert_eq!(
+                availability(&gate, &source, id, true).unwrap_err(),
+                "正文版本已变化，请重新执行命令"
+            );
+            sibling.notify();
+        });
+    }
+
+    #[test]
+    fn batch_link_checks_skip_both_asts_after_typing_selection_and_bold() {
+        runtime(|| {
+            let (source, gate) = setup("# Start87\n\nRECOVERY87ACTIVE\n");
+            let id = "texzi.markdown.insertLink";
+            let check = |selected: bool, cold: bool| {
+                let before = audit(&source);
+                let (resources, widen) = Projection::link_parse_counts();
+                let state = gate.session().state();
+                assert_eq!(!state.selection().empty(), selected);
+                assert_eq!(availability_all(&gate, &source, true, &[id])[id], Ok(()));
+                assert_eq!(Projection::link_parse_counts(), (resources, widen));
+                // Replay the old batch check on the very same projection.
+                let revision = source.snapshot().unwrap().revision;
+                gate.with_visible_projection(revision, |p| check_context(&gate, &state, p, id))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    Projection::link_parse_counts(),
+                    (resources + usize::from(cold), widen + usize::from(selected))
+                );
+                assert_eq!(audit(&source), before);
+            };
+
+            select(&source, &gate, "87ACTIVE", false);
+            let session = gate.session();
+            let mut tr = session.state().tr();
+            tr.insert_text("X", None, None);
+            tr.set_origin(TransactionOrigin::Input);
+            session.dispatch(tr).unwrap();
+            assert_eq!(bytes(&source), b"# Start87\n\nRECOVERYX87ACTIVE\n");
+            check(false, true);
+            select(&source, &gate, "RECOVERYX87ACTIVE", true);
+            check(true, false);
+            run(&gate, &source, "texzi.markdown.bold", true).unwrap();
+            let bold = b"# Start87\n\n**RECOVERYX87ACTIVE**\n";
+            assert_eq!(bytes(&source), bold);
+            check(true, true);
+
+            let controls =
+                crate::rich_controls::ResourceControls::new(gate.clone(), source.clone());
+            let (resources, widen) = Projection::link_parse_counts();
+            controls
+                .begin(crate::rich_projection::ResourceKind::Link)
+                .unwrap();
+            assert_eq!(Projection::link_parse_counts(), (resources + 1, widen + 1));
+            assert!(controls.creating.get());
+            assert_eq!(controls.text.get(), "RECOVERYX87ACTIVE");
+            controls.url.set("./new".into());
+            controls.apply().unwrap();
+            let linked = b"# Start87\n\n[**RECOVERYX87ACTIVE**](<./new>)\n";
+            assert_eq!(bytes(&source), linked);
+            gate.shell_history(true).unwrap();
+            assert_eq!(bytes(&source), bold);
+            gate.shell_history(false).unwrap();
+            assert_eq!(bytes(&source), linked);
+        });
+    }
+
     #[test]
     fn dispatcher_formats_share_owner_history_and_preserve_unknown_neighbor_and_eols() {
         runtime(|| {

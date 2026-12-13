@@ -383,6 +383,10 @@ impl DisplayMap {
     /// [`RowLayout::offset_at`]); on whole Cells ([`Self::set_cells`]),
     /// before the grapheme `x` is in.
     pub(crate) fn offset_at(&self, buffer: &Buffer, row: usize, x: Points) -> usize {
+        self.hit_offset(buffer, row, x, false)
+    }
+
+    fn hit_offset(&self, buffer: &Buffer, row: usize, x: Points, include_wrap_end: bool) -> usize {
         let index = row.min(self.rows.len() - 1);
         let row = &self.rows[index];
         let text = slice_text(buffer.rope(), row.range.clone());
@@ -398,16 +402,18 @@ impl DisplayMap {
             cx += width;
             last = Some(at);
         }
-        // The end of a soft-wrapped row is where the next row starts: the
-        // caret stays on this row before its last grapheme.
-        let wraps = self
-            .rows
-            .get(index + 1)
-            .is_some_and(|next| next.line == row.line && !next.first);
-        match last {
-            Some(at) if wraps => row.range.start + at,
-            _ => row.range.end,
+        // At a soft wrap, keep the caret before the last grapheme so it stays
+        // on this row. A rectangle endpoint can include that grapheme.
+        if !include_wrap_end
+            && let Some(at) = last
+            && self
+                .rows
+                .get(index + 1)
+                .is_some_and(|next| next.line == row.line && !next.first)
+        {
+            return row.range.start + at;
         }
+        row.range.end
     }
 
     /// The widest row (for the scroll width without soft wrap); rows not
@@ -619,6 +625,10 @@ impl RowLayout for MapLayout<'_> {
 
     fn offset_at(&self, row: usize, x: Points) -> usize {
         self.map.offset_at(self.buffer, row, x)
+    }
+
+    fn rectangle_offset_at(&self, row: usize, x: Points) -> usize {
+        self.map.hit_offset(self.buffer, row, x, true)
     }
 
     fn row_range(&self, row: usize) -> Range<usize> {

@@ -1,4 +1,4 @@
-// Native frames sampled from Origami Icon 61b05c0, ordered by public icon ID.
+// Native frames from Origami Icon 61b05c0 with updated tracks from 50e3bf0.
 #[rustfmt::skip]
 pub(super) const MOTION: &[(&str, &str, &str)] = &[
     ("align-center", include_str!("align-center-outline.frames"), include_str!("align-center-duotone.frames")),
@@ -19,6 +19,7 @@ pub(super) const MOTION: &[(&str, &str, &str)] = &[
     ("col-insert-left", include_str!("col-insert-left-outline.frames"), include_str!("col-insert-left-duotone.frames")),
     ("col-insert-right", include_str!("col-insert-right-outline.frames"), include_str!("col-insert-right-duotone.frames")),
     ("command", include_str!("command-outline.frames"), include_str!("command-duotone.frames")),
+    ("command-spotlight", include_str!("command-spotlight-outline.frames"), include_str!("command-spotlight-duotone.frames")),
     ("context-menu", include_str!("context-menu-outline.frames"), include_str!("context-menu-duotone.frames")),
     ("copy", include_str!("copy-outline.frames"), include_str!("copy-duotone.frames")),
     ("cut", include_str!("cut-outline.frames"), include_str!("cut-duotone.frames")),
@@ -70,6 +71,9 @@ pub(super) const MOTION: &[(&str, &str, &str)] = &[
     ("select-all", include_str!("select-all-outline.frames"), include_str!("select-all-duotone.frames")),
     ("selection-filter", include_str!("selection-filter-outline.frames"), include_str!("selection-filter-duotone.frames")),
     ("settings", include_str!("settings-outline.frames"), include_str!("settings-duotone.frames")),
+    ("settings-editor", include_str!("settings-editor-outline.frames"), include_str!("settings-editor-duotone.frames")),
+    ("settings-files", include_str!("settings-files-outline.frames"), include_str!("settings-files-duotone.frames")),
+    ("settings-general", include_str!("settings-general-outline.frames"), include_str!("settings-general-duotone.frames")),
     ("sidebar-toggle", include_str!("sidebar-toggle-outline.frames"), include_str!("sidebar-toggle-duotone.frames")),
     ("source-mode", include_str!("source-mode-outline.frames"), include_str!("source-mode-duotone.frames")),
     ("split-vertical", include_str!("split-vertical-outline.frames"), include_str!("split-vertical-duotone.frames")),
@@ -84,6 +88,7 @@ pub(super) const MOTION: &[(&str, &str, &str)] = &[
     ("toolbox", include_str!("toolbox-outline.frames"), include_str!("toolbox-duotone.frames")),
     ("trash", include_str!("trash-outline.frames"), include_str!("trash-duotone.frames")),
     ("typewriter-mode", include_str!("typewriter-mode-outline.frames"), include_str!("typewriter-mode-duotone.frames")),
+    ("ui-language", include_str!("ui-language-outline.frames"), include_str!("ui-language-duotone.frames")),
     ("undo", include_str!("undo-outline.frames"), include_str!("undo-duotone.frames")),
     ("update-download", include_str!("update-download-outline.frames"), include_str!("update-download-duotone.frames")),
     ("update-restart", include_str!("update-restart-outline.frames"), include_str!("update-restart-duotone.frames")),

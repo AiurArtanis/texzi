@@ -222,6 +222,7 @@ impl Store {
                     .map(|at| Selection::caret(&preview, at))
                     .collect(),
                 primary: v.selection.primary,
+                rectangular: false,
             },
         )?;
         Ok(ViewTransaction {
@@ -293,6 +294,7 @@ impl Store {
                         .iter()
                         .map(|sel| {
                             Ok(Selection {
+                                ends_at_wrap: false,
                                 anchor: map(sel.anchor, &mut snaps)?,
                                 head: map(sel.head, &mut snaps)?,
                             })
@@ -303,6 +305,7 @@ impl Store {
                         SelectionSet {
                             selections,
                             primary: v.selection.primary,
+                            rectangular: false,
                         },
                     )?;
                 }

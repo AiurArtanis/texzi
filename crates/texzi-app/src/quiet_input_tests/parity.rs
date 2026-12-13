@@ -5,6 +5,7 @@ use std::path::Path;
 
 mod paragraph_join;
 mod table_html_atoms;
+mod v061_key_sequences;
 
 fn endings(value: &str) -> Vec<&str> {
     let mut result = Vec::new();
@@ -62,6 +63,16 @@ pub(super) fn observe(source: &NativeView, gate: &ModeGate) -> Value {
     })
 }
 
+pub(super) fn observe_for_replay(source: &NativeView, gate: &ModeGate, exact_keys: bool) -> Value {
+    let mut state = observe(source, gate);
+    if exact_keys {
+        let selection = gate.selection_view().snapshot().unwrap().selections;
+        state["keySourceSelection"] =
+            json!({"primary":selection.primary, "ranges":selection.ranges});
+    }
+    state
+}
+
 pub(super) fn replay(
     case: &Value,
     file: &Path,
@@ -70,6 +81,7 @@ pub(super) fn replay(
     mut act: impl FnMut(Command<'_>) -> Value,
 ) {
     let id = case["id"].as_str().unwrap();
+    let exact_keys = case["exactKeySequence"] == true;
     let variant = match eol {
         "\n" => "LF",
         "\r\n" => "CRLF",
@@ -204,6 +216,7 @@ pub(super) fn replay(
             "offset",
             "selection",
             "sourceRanges",
+            "raw",
             "cellRectangle",
         ] {
             if let Some(expected) = step.get(field)
@@ -250,6 +263,27 @@ pub(super) fn replay(
                 rule_undo.push((depth - 1, text.to_owned()));
             }
         }
+        if exact_keys {
+            if now["selection"][0] != now["selection"][1] {
+                faults.push(format!("{stage}: expected a collapsed caret"));
+            }
+            if now["revision"] == prior["revision"] || now["dirty"] != true {
+                faults.push(format!(
+                    "{stage}: key did not publish a dirty Store revision"
+                ));
+            }
+            if fs::read(file).unwrap().as_slice() != original.as_bytes() {
+                faults.push(format!("{stage}: disk changed before explicit save"));
+            }
+            // The first failed key owns the failure. Later editing and saves
+            // would obscure the refused transaction and its on-disk state.
+            assert!(
+                faults.is_empty(),
+                "{id}/{variant}/{stage}/{}: {}",
+                step["key"].as_str().unwrap(),
+                faults.join("; ")
+            );
+        }
         prior = if step["save"] == true {
             save(&mut act, &format!("{stage}-save"), &mut faults)
         } else {
@@ -293,6 +327,14 @@ pub(super) fn replay(
                     "undo-{left}: original source ranges or primary cell changed"
                 ));
             }
+            if exact_keys
+                && (state["selection"] != expected["selection"]
+                    || state["keySourceSelection"] != expected["keySourceSelection"])
+            {
+                faults.push(format!(
+                    "undo-{left}: key did not restore the previous caret"
+                ));
+            }
             if state["model"] != expected["model"] || state["raw"] != expected["raw"] {
                 faults.push(format!(
                     "undo-{left}: structural key did not restore previous model/source"
@@ -313,6 +355,12 @@ pub(super) fn replay(
     for (index, expected) in history.iter().rev().skip(1).enumerate() {
         act(Command::History(false));
         let state = save(&mut act, &format!("redo-{}", index + 1), &mut faults);
+        if exact_keys
+            && (state["selection"] != expected["selection"]
+                || state["keySourceSelection"] != expected["keySourceSelection"])
+        {
+            faults.push(format!("redo-{}: intermediate caret mismatch", index + 1));
+        }
         if state["disk"] != expected["disk"] || state["model"] != expected["model"] {
             faults.push(format!(
                 "redo-{}: intermediate disk or model mismatch",

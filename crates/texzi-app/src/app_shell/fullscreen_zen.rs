@@ -220,6 +220,7 @@ pub(super) fn exit_pill(shell: Rc<Shell>) -> impl IntoElement {
             .top(px(14.0))
             .right(px(18.0))
             .z_index(5)
+            .accessibility_elements_hidden(super::spotlight_covers_controls(shell.panel))
             .group_named("zen-exit-pill")
             .child(super::local_glass_surface_when(px(15.0), move || {
                 material.mode_glass_allowed()

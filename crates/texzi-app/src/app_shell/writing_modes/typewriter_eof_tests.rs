@@ -1,9 +1,10 @@
 use super::*;
 use crate::app_shell::reading_column_tests::inspect;
-use nsh_base::editor::{EditorPosition, EditorSelection};
+use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection};
 use nsh_core::{
-    ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, NodeId, PayloadValue,
-    ROOT_ID, ViewKind,
+    ApproxTextEngine, Command, Core, EventKind, EventPayload, MountItem, MouseButton, MouseEvent,
+    NodeId, PayloadValue, PointerType, PressEvent, ROOT_ID, TouchEvent, TouchPhase, TouchPoint,
+    ViewKind,
     element::{Environment, JsEvent, Root},
     keymap::{Keymap, Keystroke},
     tailwind::state::FOCUSED,
@@ -11,7 +12,7 @@ use nsh_core::{
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant, SystemTime},
 };
 
 thread_local! {
@@ -60,6 +61,7 @@ struct Mounted {
     inputs: HashSet<NodeId>,
     contents: HashMap<NodeId, Size<Points>>,
     rich_scrollers: HashSet<NodeId>,
+    pointer_targets: HashSet<NodeId>,
     keys: Option<Arc<Keymap>>,
 }
 
@@ -73,8 +75,23 @@ impl Mounted {
                 for item in batch.items {
                     match item {
                         MountItem::Keymap(keys) => self.keys = Some(keys),
+                        MountItem::Events { id, events }
+                            if events.contains(EventKind::PressDown)
+                                && events.contains(EventKind::Touch) =>
+                        {
+                            self.pointer_targets.insert(id);
+                        }
+                        MountItem::Events { id, .. } => {
+                            self.pointer_targets.remove(&id);
+                        }
                         MountItem::ViewProps { id, props }
-                            if props.test_id.as_deref() == Some("rich-editor-document-scroll") =>
+                            if matches!(
+                                props.test_id.as_deref(),
+                                Some(
+                                    "rich-editor-document-scroll"
+                                        | "rich-editor-document-scroll.secondary"
+                                )
+                            ) =>
                         {
                             self.rich_scrollers.insert(id);
                         }
@@ -87,11 +104,15 @@ impl Mounted {
                         MountItem::Insert { parent, child, .. } => {
                             self.parents.insert(child, parent);
                         }
+                        MountItem::Remove { id } => {
+                            self.parents.remove(&id);
+                        }
                         MountItem::Delete { id } => {
                             self.inputs.remove(&id);
                             self.parents.remove(&id);
                             self.contents.remove(&id);
                             self.rich_scrollers.remove(&id);
+                            self.pointer_targets.remove(&id);
                         }
                         MountItem::ScrollContent { id, size } => {
                             self.contents.insert(id, size);
@@ -186,7 +207,11 @@ impl Mounted {
     }
 
     fn enter(&self, core: &mut Core<ApproxTextEngine>) {
-        let stroke = Keystroke::parse_with("enter", false).unwrap();
+        self.key(core, "enter");
+    }
+
+    fn key(&self, core: &mut Core<ApproxTextEngine>, key: &str) {
+        let stroke = Keystroke::parse_with(key, false).unwrap();
         let command = self
             .keys
             .as_ref()
@@ -199,6 +224,48 @@ impl Mounted {
             EventKind::KeyCommand,
             &EventPayload::Value(PayloadValue::Number(command as f64))
         ));
+    }
+
+    fn editor_pointer_path(&self, core: &Core<ApproxTextEngine>, body: NodeId) -> Vec<NodeId> {
+        let paths: Vec<_> = self
+            .pointer_targets
+            .iter()
+            .filter_map(|&id| {
+                core.measure(id)?;
+                let mut path = vec![id];
+                let mut in_editor_scroll = false;
+                while let Some(&parent) = self.parents.get(path.last().unwrap()) {
+                    if parent == body {
+                        // Source has two equivalent handlers. Only the rows under
+                        // the native scroller are in the interactive tree.
+                        in_editor_scroll = path.iter().any(|id| self.contents.contains_key(id));
+                    }
+                    path.push(parent);
+                }
+                in_editor_scroll.then_some(path)
+            })
+            .collect();
+        assert_eq!(paths.len(), 1, "one native pointer path: {paths:?}");
+        paths.into_iter().next().unwrap()
+    }
+
+    fn editor_viewport(
+        &self,
+        core: &Core<ApproxTextEngine>,
+        body: NodeId,
+        path: &[NodeId],
+    ) -> Bounds<Points> {
+        let pane = path.iter().position(|&id| id == body).unwrap();
+        path[..pane]
+            .iter()
+            .rev()
+            .find_map(|id| {
+                let content = self.contents.get(id)?;
+                let view = core.measure(*id)?;
+                (content.height > view.frame.size.height)
+                    .then(|| Bounds::new(view.page, view.frame.size))
+            })
+            .expect("the hit rows are inside the editor's vertical viewport")
     }
 
     fn scroll_max(&self, core: &Core<ApproxTextEngine>, body: NodeId) -> f32 {
@@ -647,6 +714,412 @@ fn vertically_split_typewriter_keeps_the_edited_last_line_near_the_middle() {
         assert!(
             error <= line + 1.0,
             "rich={rich} stage={stage}: caret center misses viewport center by {error} DIP (line={line})"
+        );
+    }
+}
+
+fn pointer_point(
+    doc: &Document,
+    rich_content_origin: Option<Point<Points>>,
+    byte: usize,
+) -> Point<Points> {
+    if let Some(origin) = rich_content_origin {
+        let revision = doc.source.snapshot().unwrap().revision;
+        let pos = doc
+            .gate
+            .with_visible_projection(revision, |p| p.rich_position(byte))
+            .flatten()
+            .unwrap();
+        let session = doc.gate.session();
+        let bounds = session.coords_at_pos(pos).unwrap();
+        let local = bounds.origin + Point::new(px(0.2), bounds.size.height * 0.5);
+        assert_eq!(
+            session.pos_at_coords(local),
+            Some(pos),
+            "source byte {byte}"
+        );
+        return origin + local;
+    }
+    let api = doc.reference.api::<EditorApi>().unwrap();
+    let utf16 = text_of(doc)[..byte].encode_utf16().count() as u32;
+    let at = api.offset_to_position(utf16);
+    let bounds = api.range_bounds(EditorRange::new(at, at))[0].page_bounds;
+    bounds.origin + Point::new(px(0.2), bounds.size.height * 0.5)
+}
+
+struct PointerGesture {
+    path: Vec<NodeId>,
+    time: f64,
+}
+
+impl PointerGesture {
+    fn click(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        mounted: &mut Mounted,
+        page: Point<Points>,
+        clicks: u32,
+    ) {
+        self.press(core, page, clicks);
+        self.release(core, page, clicks);
+        mounted.settle(core);
+    }
+
+    fn press(&mut self, core: &mut Core<ApproxTextEngine>, page: Point<Points>, clicks: u32) {
+        let node = self.path[0];
+        let event = self.press_event(core, page, clicks);
+        assert!(core.component_event(node, EventKind::PressDown, &EventPayload::Press(event)));
+        self.touch(core, TouchPhase::Start, page);
+    }
+
+    fn press_event(
+        &self,
+        core: &Core<ApproxTextEngine>,
+        page: Point<Points>,
+        clicks: u32,
+    ) -> PressEvent {
+        PressEvent {
+            position: page - core.measure(self.path[0]).unwrap().page,
+            page_position: page,
+            clicks,
+            ..Default::default()
+        }
+    }
+
+    fn touch(&mut self, core: &mut Core<ApproxTextEngine>, phase: TouchPhase, page: Point<Points>) {
+        self.time += 16.0;
+        let node = self.path[0];
+        core.component_event(
+            ROOT_ID,
+            EventKind::Touch,
+            &EventPayload::Touch(Box::new(TouchEvent {
+                phase,
+                timestamp: self.time,
+                points: vec![TouchPoint {
+                    id: 1,
+                    target: node,
+                    path: self.path.clone(),
+                    page,
+                    location: page - core.measure(node).unwrap().page,
+                    changed: true,
+                    pointer_type: PointerType::Mouse,
+                    pressure: TouchPoint::default_pressure(phase, true),
+                    tilt_x: 0.0,
+                    tilt_y: 0.0,
+                }],
+                modifiers: Default::default(),
+                activated: None,
+            })),
+        );
+    }
+
+    fn release(&mut self, core: &mut Core<ApproxTextEngine>, page: Point<Points>, clicks: u32) {
+        self.touch(core, TouchPhase::End, page);
+        let node = self.path[0];
+        let event = self.press_event(core, page, clicks);
+        let mouse =
+            MouseEvent::released(event.position, page, Default::default(), MouseButton::Left);
+        core.component_event(node, EventKind::MouseUp, &EventPayload::Mouse(mouse));
+        core.component_event(node, EventKind::PressUp, &EventPayload::Press(event));
+    }
+}
+
+#[test]
+fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_editors() {
+    use nsh_core::{
+        platform::{Idiom, InputModality},
+        time::{Clock, now},
+    };
+
+    let size = Size::new(px(680.0), px(820.0));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    for rich in [false, true] {
+        let mut core = Core::new(ApproxTextEngine, size);
+        core.set_environment(Environment {
+            os: nsh_core::platform::Os::Windows,
+            idiom: Idiom::Desktop,
+            window: size,
+            reduce_motion: true,
+            ..Default::default()
+        });
+        core.set_input_modality(InputModality::Pointer);
+        core.set_task_runtime(runtime.handle().clone());
+        core.mount_root(&Root::new::<TypewriterSplit>(|| ()));
+        let mut mounted = Mounted::default();
+        mounted.settle(&mut core);
+        let (shell, docs) = PANES.with(|slot| slot.take().unwrap());
+        let doc = docs[usize::from(rich)].clone();
+        let body = inspect(&mut core, {
+            let shell = shell.clone();
+            let doc = doc.clone();
+            move || {
+                shell.focus_group(if rich { 2 } else { 1 });
+                doc.body.node().unwrap()
+            }
+        });
+        let input = mounted.input(body);
+        core.set_states(input, FOCUSED);
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        let seed = long_document();
+        let offset = |row: usize, column: usize| {
+            seed.find(&format!("Body paragraph {row:02}")).unwrap() + column
+        };
+        inspect(&mut core, {
+            let doc = doc.clone();
+            let byte = offset(24, 1);
+            move || place(&doc, rich, byte)
+        });
+        mounted.settle(&mut core);
+        let mut pointer = PointerGesture {
+            path: mounted.editor_pointer_path(&core, body),
+            time: 0.0,
+        };
+        let point = |core: &mut Core<ApproxTextEngine>, node, byte| {
+            let doc = doc.clone();
+            // PressEvent uses this same mounted node's origin. A rich page query
+            // can still be a frame behind a scroll or an inset change.
+            let origin = rich.then(|| core.measure(node).unwrap().page);
+            inspect(core, move || pointer_point(&doc, origin, byte))
+        };
+        let read_text = |core: &mut Core<ApproxTextEngine>| {
+            let doc = doc.clone();
+            inspect(core, move || text_of(&doc))
+        };
+        let text_input = |core: &mut Core<ApproxTextEngine>, text: &str| {
+            assert!(core.component_event(
+                input,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: text.into(),
+                    count: 1
+                },
+            ));
+        };
+        let observe = |core: &mut Core<ApproxTextEngine>| {
+            let doc = doc.clone();
+            inspect(core, move || {
+                let snapshot = doc.gate.selection_view().snapshot().unwrap();
+                let scroll = if rich {
+                    doc.rich_reference
+                        .api::<RichEditorApi>()
+                        .unwrap()
+                        .scroll_top()
+                } else {
+                    doc.reference
+                        .api::<EditorApi>()
+                        .unwrap()
+                        .scroll_offset()
+                        .y
+                        .0
+                };
+                (scroll, snapshot.revision, snapshot.selections.ranges)
+            })
+        };
+        let (scroll, revision, _) = observe(&mut core);
+        assert!(
+            scroll > 100.0,
+            "the editor starts scrolled into the document"
+        );
+        let click = point(&mut core, pointer.path[0], offset(26, 7));
+        pointer.press(&mut core, click, 1);
+        mounted.settle(&mut core);
+        let clicked = observe(&mut core);
+        assert_eq!(clicked.1, revision);
+        assert_eq!(clicked.2, [(offset(26, 7), offset(26, 7))]);
+        assert!(
+            (clicked.0 - scroll).abs() <= 1.0,
+            "single click jumped: {clicked:?}"
+        );
+        pointer.release(&mut core, click, 1);
+        mounted.settle(&mut core);
+
+        let word = point(&mut core, pointer.path[0], offset(22, 6));
+        pointer.click(&mut core, &mut mounted, word, 2);
+        let doubled = observe(&mut core);
+        assert_eq!(doubled.1, revision);
+        assert_eq!(doubled.2, [(offset(22, 5), offset(22, 14))]);
+        assert!(
+            (doubled.0 - scroll).abs() <= 1.0,
+            "double click jumped: {doubled:?}"
+        );
+
+        let start = point(&mut core, pointer.path[0], offset(22, 1));
+        let end = point(&mut core, pointer.path[0], offset(26, 3));
+        pointer.press(&mut core, start, 1);
+        mounted.settle(&mut core);
+        pointer.touch(&mut core, TouchPhase::Move, end);
+        mounted.settle(&mut core);
+        let dragged = observe(&mut core);
+        assert_eq!(dragged.1, revision);
+        assert_eq!(dragged.2, [(offset(22, 1), offset(26, 3))]);
+        assert!(
+            (dragged.0 - scroll).abs() <= 1.0,
+            "in-view drag jumped: {dragged:?}"
+        );
+        pointer.release(&mut core, end, 1);
+        mounted.settle(&mut core);
+        assert_eq!(observe(&mut core), dragged);
+
+        mounted.key(&mut core, "right");
+        mounted.settle(&mut core);
+        let moved = observe(&mut core);
+        assert_eq!(moved.1, revision);
+        assert!(matches!(moved.2.as_slice(), [(a, h)] if a == h && *h >= offset(26, 3)));
+        assert!(
+            moved.0 > scroll + 10.0,
+            "keyboard motion must resume centering: {moved:?}"
+        );
+
+        let byte = offset(24, 3);
+        let click = point(&mut core, pointer.path[0], byte);
+        pointer.click(&mut core, &mut mounted, click, 1);
+        assert_eq!(observe(&mut core).2, [(byte, byte)]);
+        text_input(&mut core, "Z");
+        mounted.settle(&mut core);
+        let typed = observe(&mut core);
+        assert!(
+            typed.1 > revision && typed.0 < moved.0 - 10.0,
+            "typing must resume centering: {typed:?}"
+        );
+        let mut expected = seed.clone();
+        expected.insert(byte, 'Z');
+        assert_eq!(read_text(&mut core), expected);
+
+        let click = point(&mut core, pointer.path[0], offset(22, 2));
+        pointer.click(&mut core, &mut mounted, click, 1);
+        assert!((observe(&mut core).0 - typed.0).abs() <= 1.0);
+        let composition = |composing, text: &str| {
+            EventPayload::Map(vec![
+                ("composing", PayloadValue::Bool(composing)),
+                ("text", PayloadValue::Str(text.to_owned())),
+            ])
+        };
+        assert!(core.component_event(
+            input,
+            EventKind::CompositionChange,
+            &composition(true, "zhi")
+        ));
+        text_input(&mut core, "zhi");
+        mounted.settle(&mut core);
+        assert_eq!(
+            observe(&mut core).1,
+            typed.1,
+            "preedit did not change the document"
+        );
+        text_input(&mut core, "制");
+        assert!(core.component_event(input, EventKind::CompositionChange, &composition(false, "")));
+        mounted.settle(&mut core);
+        let committed = observe(&mut core);
+        assert!(
+            committed.1 > typed.1 && committed.0 < typed.0 - 10.0,
+            "IME commit must resume centering: {committed:?}"
+        );
+        expected.insert_str(offset(22, 2), "制");
+        assert_eq!(read_text(&mut core), expected);
+
+        // Re-enabling deliberately centers a pointer-positioned caret.
+        let edge_anchor = expected.find("BodZy paragraph 24").unwrap() + 1;
+        let click = point(&mut core, pointer.path[0], edge_anchor);
+        pointer.click(&mut core, &mut mounted, click, 1);
+        let positioned = observe(&mut core);
+        assert_eq!(positioned.2, [(edge_anchor, edge_anchor)], "rich={rich}");
+        assert!((positioned.0 - committed.0).abs() <= 1.0);
+        for _ in 0..2 {
+            let shell = shell.clone();
+            inspect(&mut core, move || {
+                shell.run(crate::native_menu::TYPEWRITER_COMMAND)
+            });
+            mounted.settle(&mut core);
+        }
+        let enabled = observe(&mut core);
+        assert!(
+            enabled.0 > committed.0 + 10.0,
+            "enabling must center the current caret"
+        );
+
+        // Toggling the mode can change layout. Address the current hit rows
+        // and the scroll view in their ancestor path, not the pane wrapper.
+        pointer.path = mounted.editor_pointer_path(&core, body);
+        let viewport = mounted.editor_viewport(&core, body, &pointer.path);
+        let edge_start = point(&mut core, pointer.path[0], edge_anchor);
+        let bottom = viewport.origin.y + viewport.size.height;
+        assert!(
+            edge_start.x >= viewport.origin.x
+                && edge_start.x < viewport.origin.x + viewport.size.width
+                && edge_start.y > viewport.origin.y
+                && edge_start.y < bottom,
+            "rich={rich}: press {edge_start:?} is outside {viewport:?}"
+        );
+        let outside = Point::new(edge_start.x, bottom + px(4.0));
+        pointer.press(&mut core, edge_start, 1);
+        mounted.settle(&mut core);
+        let pressed = observe(&mut core);
+        eprintln!("typewriter edge rich={rich} anchor={edge_anchor} pressed={pressed:?}");
+        assert_eq!(pressed.2, [(edge_anchor, edge_anchor)], "rich={rich}");
+        assert!(
+            (pressed.0 - enabled.0).abs() <= 1.0,
+            "rich={rich} {pressed:?}"
+        );
+        pointer.touch(&mut core, TouchPhase::Move, outside);
+        mounted.settle(&mut core);
+        let edge_before = observe(&mut core);
+        eprintln!("typewriter edge rich={rich} viewport={viewport:?} before={edge_before:?}");
+        assert!(
+            (edge_before.0 - pressed.0).abs() <= 1.0,
+            "rich={rich} {edge_before:?}"
+        );
+        let [(anchor, head)] = edge_before.2.as_slice() else {
+            panic!("rich={rich}: one edge selection, got {edge_before:?}");
+        };
+        assert_eq!(*anchor, edge_anchor, "rich={rich} {edge_before:?}");
+        assert!(head > anchor, "rich={rich} {edge_before:?}");
+
+        let mut previous_scroll = edge_before.0;
+        let mut previous_head = *head;
+        let mut previous_step: Option<f32> = None;
+        for tick in 1..=3 {
+            // The native drag timer is 16 ms. A stationary pointer should
+            // produce equal steps rather than a separate caret-centering jump.
+            clock.advance_to(now() + Duration::from_millis(16));
+            mounted.settle(&mut core);
+            let sample = observe(&mut core);
+            let [(anchor, head)] = sample.2.as_slice() else {
+                panic!("rich={rich} tick={tick}: one edge selection, got {sample:?}");
+            };
+            let step = sample.0 - previous_scroll;
+            eprintln!("typewriter edge rich={rich} tick={tick} step={step} sample={sample:?}");
+            assert_eq!(sample.1, committed.1, "rich={rich} tick={tick}");
+            assert_eq!(*anchor, edge_anchor, "rich={rich} tick={tick}");
+            assert!(*head >= previous_head, "rich={rich} tick={tick}");
+            assert!(step > 0.0 && step <= 64.0, "rich={rich} tick={tick}");
+            if let Some(previous) = previous_step {
+                assert!((step - previous).abs() <= 1.0, "rich={rich} tick={tick}");
+            }
+            previous_scroll = sample.0;
+            previous_head = *head;
+            previous_step = Some(step);
+        }
+        assert!(
+            previous_head > *head,
+            "rich={rich}: the selection follows the scroll"
+        );
+        pointer.release(&mut core, outside, 1);
+        clock.advance_to(now() + Duration::from_millis(16));
+        mounted.settle(&mut core);
+        assert_eq!(
+            observe(&mut core),
+            (
+                previous_scroll,
+                committed.1,
+                vec![(edge_anchor, previous_head)]
+            ),
+            "rich={rich}: release stops the edge timer and keeps the selection"
         );
     }
 }

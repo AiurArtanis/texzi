@@ -1,7 +1,11 @@
 use super::{Document, Shell, display_path};
 use crate::{
-    editor_owner::{MAX_EDIT_BYTES, NativeView, PrepareError, PreparedFile},
+    editor_owner::{
+        MAX_EDIT_BYTES, NativeView, PrepareError, PreparedFile, RecoveryText,
+        check_recovery_text_size,
+    },
     settings,
+    tab_transfer::Token,
     workspace::{NEW_WINDOW, RESUME_WINDOW, StartupMode},
 };
 use nsh_base::{
@@ -25,7 +29,7 @@ use std::{
 };
 use texzi_document::{
     Body, Eol,
-    files::{Encoding, Format, paged::FileSource},
+    files::{Encoding, Format, paged::FileSource, save::SaveFileIdentity},
 };
 
 const INTERVAL: Duration = Duration::from_secs(2);
@@ -67,9 +71,9 @@ impl EditorView {
             tabs: doc.tab_size.get(),
             selection: doc.gate.recovery_selection().map(|s| (s.ranges, s.primary)),
             zoom_percent: (doc.page_zoom.percent() != 100).then(|| doc.page_zoom.percent()),
-            reading_anchor: super::workspace_motion::PortableReadingAnchor::capture_for_recovery(
-                doc,
-            ),
+            reading_anchor: (!doc.restoring_rich.get() || displayed == rich)
+                .then(|| super::workspace_motion::PortableReadingAnchor::capture_for_recovery(doc))
+                .flatten(),
             scroll: (displayed == rich)
                 .then(|| recovery_scroll_position(doc))
                 .flatten()
@@ -118,6 +122,11 @@ impl EditorView {
         self.restore_in_mode(doc, doc.displayed_rich());
     }
 
+    pub(super) fn can_defer_rich(&self) -> bool {
+        // Preserve the ordinary restore path for records with a rich layout anchor.
+        self.rich && self.reading_anchor.is_none()
+    }
+
     pub(super) fn restore_in_mode(&self, doc: &Document, rich: bool) {
         doc.page_zoom
             .restore_percent(self.zoom_percent.unwrap_or(100));
@@ -162,13 +171,36 @@ fn recovery_scroll_position(doc: &Document) -> Option<(f32, f32)> {
     if doc.displayed_rich() {
         doc.rich_reference
             .api::<RichEditorApi>()
+            .filter(|editor| !editor.initial_scroll_pending())
             .map(|editor| (0.0, editor.scroll_top_without_tail()))
     } else {
-        scroll_position(doc)
+        doc.reference
+            .api::<EditorApi>()
+            .filter(|editor| !editor.initial_scroll_pending())
+            .map(|editor| {
+                let offset = editor.scroll_offset();
+                (offset.x.0, offset.y.0)
+            })
     }
 }
 
+pub(super) fn initial_scroll(doc: &Document, rich: bool) -> Option<Point<Points>> {
+    let (mode, x, y) = doc.retained_scroll.get_untracked()?;
+    (mode == rich).then_some(point(px(x), px(y)))
+}
+
 pub(super) fn keep_scroll(doc: &Document) {
+    if doc.restoring_rich.get()
+        && !doc.displayed_rich()
+        && doc
+            .retained_scroll
+            .get_untracked()
+            .is_some_and(|(rich, _, _)| rich)
+    {
+        return;
+    }
+    // A newly mounted editor's seeded offset is provisional until layout and
+    // scroll feedback. A rapid second switch keeps the last detached position.
     if let Some((x, y)) = recovery_scroll_position(doc) {
         doc.retained_scroll.set(Some((doc.displayed_rich(), x, y)));
     }
@@ -178,13 +210,21 @@ pub(super) fn keep_scroll(doc: &Document) {
 pub(super) struct Draft {
     text: Arc<str>,
     #[serde(flatten)]
+    metadata: DraftMetadata,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+struct DraftMetadata {
+    #[serde(flatten)]
     format: FilePreference,
     disk_sha256: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_wire_sha256: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_save_identity: Option<(u64, [u8; 16])>,
 }
 
-impl Draft {
+impl DraftMetadata {
     fn verified_baseline(
         &self,
         source: &FileSource,
@@ -198,6 +238,34 @@ impl Draft {
         (digest(&bytes) == expected).then(|| Arc::from(bytes))
     }
 
+    fn verify_save_identity(
+        &self,
+        source: &FileSource,
+        path: &Path,
+    ) -> io::Result<Option<(PathBuf, SaveFileIdentity)>> {
+        let canonical = path.canonicalize()?;
+        match (
+            NativeView::shared_save_active(&canonical)?,
+            self.shared_save_identity,
+        ) {
+            (false, None) => Ok(source
+                .save_identity()
+                .ok()
+                .map(|identity| (canonical, identity))),
+            (true, Some((volume, file))) => {
+                source.verify_path(&canonical)?;
+                let expected = SaveFileIdentity { volume, file };
+                if source.save_identity()? != expected {
+                    return Err(io::Error::other("共享保存的原文件已被替换"));
+                }
+                Ok(Some((canonical, expected)))
+            }
+            _ => Err(io::Error::other("无法确认共享保存的原文件身份")),
+        }
+    }
+}
+
+impl Draft {
     pub(super) fn prepare(
         &self,
         source: &FileSource,
@@ -205,19 +273,31 @@ impl Draft {
         limit: u64,
         cancel: &AtomicBool,
     ) -> Result<(PreparedFile, bool), PrepareError> {
-        PreparedFile::check_recovery_size(self.text.len()).map_err(PrepareError::RecoveryLimit)?;
-        let original = self.verified_baseline(source, path, limit, cancel);
-        let named = original.is_some();
-        let (format, eol) = self.format.restore();
-        PreparedFile::from_recovery(
-            self.text.clone(),
+        let raw = RecoveryText::new(self.text.clone()).map_err(PrepareError::RecoveryLimit)?;
+        let original = self.metadata.verified_baseline(source, path, limit, cancel);
+        let identity = self.metadata.verify_save_identity(source, path);
+        let mut named = original.is_some() && identity.is_ok();
+        let (format, eol) = self.metadata.format.restore();
+        let mut prepared = PreparedFile::from_recovery(
+            raw,
             format,
             eol,
             original,
-            self.legacy_wire_sha256,
+            self.metadata.legacy_wire_sha256,
             cancel,
-        )
-        .map(|prepared| (prepared, named))
+        )?;
+        if named
+            && let Ok(Some((canonical, identity))) = identity
+            && prepared.bind_save_baseline(&canonical, identity).is_err()
+        {
+            named = false;
+        }
+        if !named {
+            // Keep the recovered text and its encoding, but never attach it
+            // to a target whose saved identity or byte baseline has changed.
+            prepared.detach_baseline();
+        }
+        Ok((prepared, named))
     }
 }
 
@@ -232,10 +312,19 @@ struct DraftCapture {
     body: Arc<Body>,
     format: Format,
     baseline: Option<Arc<[u8]>>,
+    shared_save_identity: Option<SaveFileIdentity>,
 }
 
 impl DraftCapture {
     fn materialize(self) -> Draft {
+        let (text, metadata) = self.into_parts();
+        Draft {
+            text: text.into(),
+            metadata,
+        }
+    }
+
+    fn into_parts(self) -> (String, DraftMetadata) {
         let legacy_wire_sha256 = if self.baseline.is_some() && self.body.has_legacy_spelling() {
             texzi_document::files::encode_body(&self.body, self.format)
                 .ok()
@@ -243,41 +332,69 @@ impl DraftCapture {
         } else {
             None
         };
-        Draft {
-            text: String::from_utf8(self.body.to_utf8())
-                .expect("document recovery bytes are UTF-8")
-                .into(),
-            format: FilePreference::capture(self.format, self.body.default_eol()),
-            disk_sha256: self.baseline.as_deref().map(digest),
-            legacy_wire_sha256,
-        }
+        (
+            String::from_utf8(self.body.to_utf8()).expect("document recovery bytes are UTF-8"),
+            DraftMetadata {
+                format: FilePreference::capture(self.format, self.body.default_eol()),
+                disk_sha256: self.baseline.as_deref().map(digest),
+                legacy_wire_sha256,
+                shared_save_identity: self.shared_save_identity.map(|id| (id.volume, id.file)),
+            },
+        )
     }
 }
 
 /// The state handed to a new editor process. Path and disk identity are checked
-/// separately before the receiver mounts this body.
+/// separately before the receiver mounts the text from the offer frame.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct EditorHandoff {
     pub(super) view: EditorView,
-    body: Draft,
+    draft: DraftMetadata,
     language: String,
+    pub(super) dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) shared_draft_id: Option<Token>,
 }
 
 impl EditorHandoff {
-    pub(super) fn capture(doc: &Document) -> Result<Self, String> {
+    pub(super) fn bind_shared_save(&mut self, doc: &Document, path: &Path) -> io::Result<()> {
+        let identity = doc
+            .source
+            .shared_save_baseline(path)?
+            .ok_or_else(|| io::Error::other("共享保存未完成准备"))?;
+        self.draft.shared_save_identity = Some((identity.volume, identity.file));
+        Ok(())
+    }
+
+    pub(super) fn capture(doc: &Document) -> Result<(Self, String), String> {
         let body = doc.source.current_body().ok_or("文档内容尚未载入")?;
         PreparedFile::check_recovery_size(body.source().len_bytes())?;
         let (format, baseline) = doc.source.recovery_format();
-        Ok(Self {
-            view: EditorView::capture(doc),
-            body: DraftCapture {
-                body,
-                format,
-                baseline,
-            }
-            .materialize(),
-            language: doc.language_mode.get().id().to_owned(),
-        })
+        let shared_save_identity = doc
+            .path
+            .get()
+            .as_deref()
+            .map(|path| doc.source.shared_save_baseline(path))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten();
+        let (text, metadata) = DraftCapture {
+            body,
+            format,
+            baseline,
+            shared_save_identity,
+        }
+        .into_parts();
+        Ok((
+            Self {
+                view: EditorView::capture(doc),
+                draft: metadata,
+                language: doc.language_mode.get().id().to_owned(),
+                dirty: doc.source.is_dirty()?,
+                shared_draft_id: doc.source.shared_draft_id(),
+            },
+            text,
+        ))
     }
 
     pub(super) fn attach(
@@ -285,26 +402,53 @@ impl EditorHandoff {
         shell: &Rc<Shell>,
         path: Option<PathBuf>,
         pinned: Option<FileSource>,
+        text: String,
     ) -> Result<Rc<Document>, String> {
-        let original = match (path.as_deref(), pinned) {
-            (Some(path), Some(file)) => Some(
-                self.body
+        if self.shared_draft_id.is_some() && path.is_some() {
+            return Err("命名文件不能附有共享草稿身份".into());
+        }
+        let (original, save_identity) = match (path.as_deref(), pinned) {
+            (Some(path), Some(file)) => {
+                let original = self
+                    .draft
                     .verified_baseline(&file, path, MAX_EDIT_BYTES, &AtomicBool::new(false))
-                    .ok_or("原文件已在磁盘上更改，请保留原标签后重试")?,
-            ),
-            (None, None) if self.body.disk_sha256.is_none() => None,
+                    .ok_or("原文件已在磁盘上更改，请保留原标签后重试")?;
+                let shared = self
+                    .draft
+                    .verify_save_identity(&file, path)
+                    .map_err(|error| error.to_string())?;
+                (Some(original), shared)
+            }
+            (None, None)
+                if self.draft.disk_sha256.is_none()
+                    && self.draft.shared_save_identity.is_none() =>
+            {
+                (None, None)
+            }
             _ => return Err("无法确认原文件身份".into()),
         };
-        let (format, eol) = self.body.format.restore();
+        let (format, eol) = self.draft.format.restore();
         let source = shell.owner.run(|| {
-            NativeView::recover_file(
-                self.body.text.clone(),
-                format,
-                eol,
-                original,
-                self.body.legacy_wire_sha256,
-            )
+            if self.dirty {
+                NativeView::recover_file(
+                    text.into(),
+                    format,
+                    eol,
+                    original,
+                    self.draft.legacy_wire_sha256,
+                )
+            } else {
+                NativeView::receive_clean_file(&text, format, eol, original)
+            }
         })?;
+        if let Some((canonical, identity)) = save_identity {
+            source
+                .bind_save_baseline(&canonical, identity)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(id) = self.shared_draft_id.clone() {
+            source.bind_shared_draft(id)?;
+        }
         self.view.restore_source(&source);
         let language = super::source_highlight::LanguageMode::choices()
             .find(|mode| mode.id() == self.language)
@@ -378,6 +522,8 @@ struct Tab {
     view: EditorView,
     draft: Option<Draft>,
     blank: Option<FilePreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared_draft_id: Option<Token>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archived: Option<ArchivedDraft>,
 }
@@ -696,6 +842,7 @@ pub(super) fn retain_limited_draft(shell: &Rc<Shell>, doc: &Document, reason: &s
         view: reader.recovery_view(),
         draft: Some(draft),
         blank: None,
+        shared_draft_id: None,
         archived: Some(ArchivedDraft {
             preview_id: doc.id,
             reason: reason.into(),
@@ -960,17 +1107,24 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
                         view: large.recovery_view(),
                         draft,
                         blank: None,
+                        shared_draft_id: None,
                         archived: None,
                     });
                 }
                 let revision = doc.source.dirty_revision();
                 let view = EditorView::capture(doc);
+                let shared_draft_id = doc.source.shared_draft_id();
                 let mut blank = None;
                 if drafts
                     && let Some(revision) = revision
                     && let Some(body) = doc.source.current_body()
                 {
                     let (format, baseline) = doc.source.recovery_format();
+                    let shared_save_identity = doc
+                        .path
+                        .get()
+                        .as_deref()
+                        .and_then(|path| doc.source.shared_save_baseline(path).ok().flatten());
                     revisions.push((doc.id, revision));
                     bodies.push((
                         doc.id,
@@ -978,12 +1132,13 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
                             body,
                             format,
                             baseline,
+                            shared_save_identity,
                         },
                     ));
                 } else if revision.is_some() {
                     return None;
                 } else if path.is_none() {
-                    if view.wrap.is_none() && view.tabs.is_none() {
+                    if shared_draft_id.is_none() && view.wrap.is_none() && view.tabs.is_none() {
                         return None;
                     }
                     let (format, _) = doc.source.recovery_format();
@@ -996,6 +1151,7 @@ fn collect(shell: &Shell, drafts: bool) -> (Signature, Vec<(u64, DraftCapture)>)
                     view,
                     draft: None,
                     blank,
+                    shared_draft_id,
                     archived: None,
                 })
             })
@@ -1181,13 +1337,21 @@ pub(super) async fn retain_closed_tab(shell: &Shell, doc: &Rc<Document>) -> io::
 }
 
 pub(super) async fn finish_retaining_drafts(shell: &Shell) -> io::Result<()> {
+    finish_recovery(shell, true).await
+}
+
+pub(super) async fn finish_shared_handoff(shell: &Shell) -> io::Result<()> {
+    finish_recovery(shell, false).await
+}
+
+async fn finish_recovery(shell: &Shell, require_dirty_draft: bool) -> io::Result<()> {
     let session = shell
         .session
         .borrow()
         .clone()
         .filter(|_| enabled(shell))
         .ok_or_else(|| io::Error::other("本窗口无法写入恢复记录"))?;
-    finish_with_snapshot(shell, &session, true)
+    finish_with_snapshot(shell, &session, require_dirty_draft)
         .await
         .map(|_| ())
 }
@@ -1294,6 +1458,7 @@ pub(super) fn saved(shell: &Rc<Shell>, doc: &Document) {
         if let Some(tab) = record.tabs.iter_mut().find(|tab| tab.id == doc.id) {
             tab.draft = None;
             tab.path = path;
+            tab.shared_draft_id = doc.source.shared_draft_id();
         }
         Ok(Some(record))
     });
@@ -1396,12 +1561,14 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
     let mut retained = Vec::new();
     let mut first_error = None;
     let max_id = record.tabs.iter().map(|tab| tab.id).max().unwrap_or(0);
+    let split_id = record.split.as_ref().map(|split| split.id);
     for tab in record.tabs {
         if tab.archived.is_some() {
             retained.push(tab);
             continue;
         }
-        match restore_tab(shell, &tab) {
+        let defer_rich = tab.id != record.active && Some(tab.id) != split_id;
+        match restore_tab(shell, &tab, defer_rich) {
             Ok(true) => {}
             Ok(false) => unavailable += 1,
             Err(error) => {
@@ -1411,6 +1578,19 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
         }
     }
     shell.next.set(max_id.saturating_add(1));
+    // Legacy records store creation IDs but list tabs in strip order. Assign
+    // display numbers before mounting, without counting the startup placeholder.
+    let mut untitled = shell.docs.with(|docs| {
+        docs.iter()
+            .filter(|doc| doc.untitled_number.get().is_some())
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    untitled.sort_by_key(|doc| doc.id);
+    for (index, doc) in untitled.iter().enumerate() {
+        doc.untitled_number.set(Some(index as u64 + 1));
+    }
+    shell.next_untitled.set(untitled.len() as u64 + 1);
     if shell.docs.with(|docs| docs.is_empty()) {
         shell.add_blank();
     }
@@ -1419,6 +1599,11 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
         .with(|docs| docs.iter().any(|doc| doc.id == record.active))
     {
         shell.active.set(record.active);
+    }
+    if let Some(doc) = shell.primary().filter(|doc| doc.restoring_rich.get()) {
+        // If the saved active tab could not reopen, keep its fallback eager too.
+        shell.owner.run(|| doc.gate.to_rich());
+        finish_rich_restore(&doc);
     }
     if let Some(split) = record.split
         && let Some(primary) = shell
@@ -1462,6 +1647,96 @@ fn restore(shell: &Rc<Shell>, record: WindowRecord) {
             "会话已恢复 · {unavailable} 个文件无法重新关联，未覆盖现有文件"
         ));
     }
+    queue_restored_rich(shell);
+}
+
+fn finish_rich_restore(doc: &Document) {
+    if !doc.displayed_rich() {
+        doc.retained_scroll.set(None);
+    }
+    doc.restoring_rich.set(false);
+    doc.pending_mode.set(None);
+}
+
+fn queue_restored_rich(shell: &Rc<Shell>) {
+    let pending = shell.docs.with(|docs| {
+        docs.iter()
+            .filter(|doc| doc.restoring_rich.get())
+            .filter_map(|doc| {
+                let Some((path, snapshot)) =
+                    doc.path.get_untracked().zip(doc.source.body_snapshot())
+                else {
+                    finish_rich_restore(doc);
+                    return None;
+                };
+                Some((Rc::downgrade(doc), path, snapshot.revision))
+            })
+            .collect::<Vec<_>>()
+    });
+    if pending.is_empty() {
+        return;
+    }
+    let first_body = shell.current().map(|doc| doc.body);
+    shell.owner.run(|| {
+        let shell = Rc::clone(shell);
+        spawn(async move {
+            if let Some(body) = first_body {
+                super::wait_for_editor_frame(body).await;
+            }
+            for (doc, path, revision) in pending {
+                if !shell.owner.is_live() {
+                    return;
+                }
+                let Some(doc) = doc.upgrade() else {
+                    continue;
+                };
+                let still_current = || {
+                    shell.owner.is_live()
+                        && shell.contains_view(&doc)
+                        && doc.is_markdown()
+                        && doc.path.with(|current| current.as_ref() == Some(&path))
+                        && doc.restoring_rich.get()
+                        && doc
+                            .source
+                            .body_snapshot()
+                            .is_some_and(|snapshot| snapshot.revision == revision)
+                };
+                let is_active = || {
+                    shell
+                        .current()
+                        .is_some_and(|active| Rc::ptr_eq(&active, &doc))
+                        && !shell.modal.get()
+                        && shell.panel.get().is_empty()
+                };
+                let focus_epoch = Cell::new(None);
+                doc.gate
+                    .to_rich_in_background(|| {
+                        let valid = still_current();
+                        focus_epoch.set(
+                            (valid && is_active() && doc.editing_focus.get() == Some(false))
+                                .then(|| shell.goto_line.focus_epoch()),
+                        );
+                        valid
+                    })
+                    .await;
+                if let Some(epoch) = focus_epoch.get()
+                    && doc.displayed_rich()
+                {
+                    super::wait_for_editor_frame(doc.body).await;
+                    if still_current()
+                        && is_active()
+                        && shell.goto_line.focus_epoch() == epoch
+                        && let Some(editor) = doc.rich_reference.api::<RichEditorApi>()
+                    {
+                        editor.focus();
+                    }
+                }
+                if shell.owner.is_live() && shell.contains_view(&doc) {
+                    finish_rich_restore(&doc);
+                }
+            }
+        });
+    });
 }
 
 fn restore_split(shell: &Rc<Shell>, primary: &Rc<Document>, expected_active: u64, split: Split) {
@@ -1498,7 +1773,17 @@ pub(super) fn restore_waiting_split(shell: &Rc<Shell>, doc: &Rc<Document>) {
     }
 }
 
-fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
+fn restore_tab(shell: &Rc<Shell>, tab: &Tab, defer_rich: bool) -> Result<bool, String> {
+    if tab.shared_draft_id.is_some()
+        && (tab.path.is_some()
+            || tab.draft.as_ref().is_some_and(|draft| {
+                draft.metadata.disk_sha256.is_some()
+                    || draft.metadata.shared_save_identity.is_some()
+            })
+            || tab.draft.is_none() && tab.blank.is_none())
+    {
+        return Err("恢复记录中的共享草稿身份与文件状态不一致".into());
+    }
     let mut path = tab.path.as_ref().map(LocalPath::to_path);
     if let Some(path) = &mut path {
         if let Ok(canonical) = path.canonicalize() {
@@ -1508,13 +1793,13 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
     let named = path.is_some();
     shell.next.set(tab.id);
     if let Some(draft) = &tab.draft {
-        PreparedFile::check_recovery_size(draft.text.len())?;
         let pinned = path.as_deref().and_then(|path| FileSource::open(path).ok());
-        let baseline = match (path.as_ref(), pinned) {
+        let (source, restored_named) = match (path.as_ref(), pinned) {
             (Some(path), Some(file))
                 if (super::large_file::LARGE_BYTES..=MAX_EDIT_BYTES).contains(&file.len)
-                    && draft.disk_sha256.is_some() =>
+                    && draft.metadata.disk_sha256.is_some() =>
             {
+                check_recovery_text_size(&draft.text)?;
                 shell.open_large(
                     path.clone(),
                     Arc::new(file),
@@ -1524,25 +1809,35 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
                 );
                 return Ok(true);
             }
-            (Some(path), Some(file)) => draft.verified_baseline(
-                &file,
-                path,
-                super::large_file::LARGE_BYTES - 1,
-                &AtomicBool::new(false),
-            ),
-            _ => None,
+            (Some(path), Some(file)) => {
+                let (prepared, matched) = draft
+                    .prepare(
+                        &file,
+                        path,
+                        super::large_file::LARGE_BYTES - 1,
+                        &AtomicBool::new(false),
+                    )
+                    .map_err(|error| error.to_string())?;
+                (prepared.attach()?, matched)
+            }
+            _ => {
+                let (format, eol) = draft.metadata.format.restore();
+                let source = NativeView::recover_file(
+                    draft.text.clone(),
+                    format,
+                    eol,
+                    None,
+                    draft.metadata.legacy_wire_sha256,
+                )?;
+                (source, false)
+            }
         };
-        if baseline.is_none() {
+        if !restored_named {
             path = None;
         }
-        let (format, eol) = draft.format.restore();
-        let source = NativeView::recover_file(
-            draft.text.clone(),
-            format,
-            eol,
-            baseline,
-            draft.legacy_wire_sha256,
-        )?;
+        if let Some(id) = tab.shared_draft_id.clone() {
+            source.bind_shared_draft(id)?;
+        }
         tab.view.restore_source(&source);
         let detached = named && path.is_none();
         shell.add_with_mode(source, path, Some(tab.view.rich && !detached));
@@ -1553,11 +1848,14 @@ fn restore_tab(shell: &Rc<Shell>, tab: &Tab) -> Result<bool, String> {
         Ok(!detached)
     } else if let Some(path) = path {
         Ok(shell
-            .open_canonical_with_view(path, Some(tab.view.clone()))
+            .open_canonical(path, Some(tab.view.clone()), defer_rich)
             .is_ok())
     } else if let Some(blank) = &tab.blank {
         let (format, eol) = blank.restore();
         let source = shell.owner.run(|| NativeView::new_file(format, eol));
+        if let Some(id) = tab.shared_draft_id.clone() {
+            source.bind_shared_draft(id)?;
+        }
         tab.view.restore_source(&source);
         shell.add_with_mode(source, None, Some(false));
         if let Some(doc) = shell.primary() {
@@ -1603,6 +1901,34 @@ mod tests {
     thread_local! {
         static RECOVERY_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
         static STARTUP_ROOT_DONE: Cell<bool> = const { Cell::new(false) };
+        static UNTITLED_SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn persisted_draft_metadata_keeps_the_previous_json_shape() {
+        let utf8 = serde_json::json!({
+            "text": "甲\r\n乙\n",
+            "encoding": "utf-8",
+            "bom": true,
+            "eol": "CRLF",
+            "disk_sha256": null
+        });
+        let legacy_wire_sha256 = digest(b"\x80\r\n");
+        let legacy = serde_json::json!({
+            "text": "\u{20ac}\r\n",
+            "encoding": "gb18030",
+            "bom": false,
+            "eol": "CRLF",
+            "disk_sha256": digest(b"\xa2\xe3\r\n"),
+            "legacy_wire_sha256": legacy_wire_sha256,
+            "shared_save_identity": (7u64, [12u8; 16])
+        });
+        for (old, spelling) in [(utf8, None), (legacy, Some(legacy_wire_sha256))] {
+            let draft: Draft = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(draft.text.as_ref(), old["text"].as_str().unwrap());
+            assert_eq!(draft.metadata.legacy_wire_sha256, spelling);
+            assert_eq!(serde_json::to_value(draft).unwrap(), old);
+        }
     }
 
     #[test]
@@ -1789,15 +2115,19 @@ mod tests {
             },
             draft: Some(Draft {
                 text: "private draft\r\nsecond\n".into(),
-                format: FilePreference {
-                    encoding: "utf-8".into(),
-                    bom: false,
-                    eol: "LF".into(),
+                metadata: DraftMetadata {
+                    format: FilePreference {
+                        encoding: "utf-8".into(),
+                        bom: false,
+                        eol: "LF".into(),
+                    },
+                    disk_sha256: Some(digest(bytes)),
+                    legacy_wire_sha256: None,
+                    shared_save_identity: None,
                 },
-                disk_sha256: Some(digest(bytes)),
-                legacy_wire_sha256: None,
             }),
             blank: None,
+            shared_draft_id: None,
             archived: None,
         }
     }
@@ -1814,6 +2144,367 @@ mod tests {
             tabs: vec![tab],
             split: None,
         }
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct UntitledRecoveryProps {
+        layout: String,
+        named_path: String,
+        mixed: bool,
+    }
+
+    #[component]
+    fn UntitledRecoveryFixture(props: UntitledRecoveryProps) -> impl IntoElement {
+        let shell = Shell::new();
+        assert!(
+            shell
+                .settings
+                .apply(settings::WORKBENCH_LAYOUT, None, Some(props.layout.into()))
+        );
+        let mut named = recovery_tab(Path::new(&props.named_path), b"named text");
+        named.draft = None;
+        let mut saved = record(named.clone());
+        if props.mixed {
+            let blank = |id| Tab {
+                id,
+                path: None,
+                blank: Some(FilePreference::capture(
+                    Format {
+                        encoding: Encoding::Utf8,
+                        bom: false,
+                    },
+                    Eol::Lf,
+                )),
+                view: EditorView {
+                    selection: None,
+                    ..named.view.clone()
+                },
+                ..named.clone()
+            };
+            // The tab strip was reordered independently of creation.
+            saved.tabs = vec![blank(9), named.clone(), blank(2)];
+            saved.active = 2;
+        } else {
+            saved.tabs.clear();
+            saved.active = 0;
+        }
+        restore(&shell, saved);
+        UNTITLED_SHELL.set(Some(shell.clone()));
+        super::super::render_shell(shell)
+    }
+
+    #[test]
+    fn restored_untitled_names_share_the_creation_order_in_both_layouts() {
+        use super::super::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{AccessibilityRole, MountItem, element::Environment};
+        use std::collections::BTreeMap;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("texzi-untitled-recovery-{nonce}"));
+        fs::create_dir(&directory).unwrap();
+        let named = directory.join("named.txt");
+        fs::write(&named, b"named text").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        for layout in ["modern", "bookshelf"] {
+            for mixed in [false, true] {
+                let size = Size::new(px(960.0), px(640.0));
+                let mut core = Core::new(ApproxTextEngine, size);
+                core.set_task_runtime(runtime.handle().clone());
+                core.set_environment(Environment {
+                    os: nsh_core::platform::Os::Windows,
+                    window: size,
+                    ..Default::default()
+                });
+                let props = UntitledRecoveryProps {
+                    layout: layout.into(),
+                    named_path: named.to_str().unwrap().into(),
+                    mixed,
+                };
+                core.mount_root(&Root::new::<UntitledRecoveryFixture>(move || props.clone()));
+                let mut labels = BTreeMap::new();
+                settle_layout(&mut core, |item| match item {
+                    MountItem::ViewProps { id, props } => {
+                        labels.insert(id, (props.accessibility.role, props.accessibility.label));
+                    }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        if let Some((_, current)) = labels.get_mut(&id) {
+                            *current = label;
+                        }
+                    }
+                    MountItem::Delete { id } => {
+                        labels.remove(&id);
+                    }
+                    _ => {}
+                });
+                let mut expected = vec![(AccessibilityRole::Text, "未命名-1")];
+                if layout == "modern" {
+                    expected.push((AccessibilityRole::Button, "未命名-1（未落盘）"));
+                }
+                for (role, label) in expected {
+                    assert!(
+                        labels.iter().any(|(&id, (found_role, found_label))| {
+                            *found_role == role
+                                && found_label.as_deref() == Some(label)
+                                && core.measure(id).is_some()
+                        }),
+                        "{layout} {mixed}: missing mounted {label}"
+                    );
+                }
+                let shell = UNTITLED_SHELL.take().unwrap();
+                inspect(&mut core, move || {
+                    let current = shell.primary().unwrap();
+                    assert_eq!(current.id, if mixed { 2 } else { 1 });
+                    assert!(current.path.get().is_none());
+                    assert_eq!(current.name(), "未命名-1");
+                    assert!(
+                        super::super::save_status::window_title(&shell).starts_with("未命名-1")
+                    );
+                    if mixed {
+                        assert_eq!(
+                            shell.docs.with(|docs| docs
+                                .iter()
+                                .map(|doc| (doc.id, doc.name()))
+                                .collect::<Vec<_>>()),
+                            [
+                                (9, "未命名-2".to_owned()),
+                                (4, "named.txt".to_owned()),
+                                (2, "未命名-1".to_owned())
+                            ]
+                        );
+                    }
+                    shell.add_blank();
+                    let new = shell.primary().unwrap();
+                    assert_eq!(new.id, if mixed { 10 } else { 2 });
+                    assert_eq!(new.name(), if mixed { "未命名-3" } else { "未命名-2" });
+                });
+            }
+        }
+        assert_eq!(fs::read(&named).unwrap().as_slice(), b"named text");
+        fs::remove_file(named).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[component]
+    fn CleanRichRecoveryFixture() -> impl IntoElement {
+        let dir = RECOVERY_PATH.with(|slot| slot.take().unwrap());
+        let bytes = b"# Heading\n\nrestored paragraph\n";
+        let clean = |id, name: &str, anchor| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            let mut tab = recovery_tab(&path, bytes);
+            tab.id = id;
+            tab.draft = None;
+            tab.view.rich = true;
+            tab.view.selection = Some((vec![(12, 12)], 0));
+            tab.view.scroll = Some((0.0, 20.0));
+            tab.view.zoom_percent = Some(125);
+            tab.view.reading_anchor = anchor;
+            tab
+        };
+        let active = clean(4, "active.md", None);
+        let anchored = clean(
+            5,
+            "anchor.md",
+            Some(
+                super::super::workspace_motion::PortableReadingAnchor::Rich {
+                    position: 1,
+                    downstream: None,
+                    offset: 3.0,
+                },
+            ),
+        );
+        let background = clean(6, "background.md", None);
+        let mut saved = record(active.clone());
+        saved.tabs.extend([anchored, background.clone()]);
+
+        let shell = Shell::new();
+        restore(&shell, saved.clone());
+        let docs = shell.docs.get();
+        assert_eq!(docs.iter().map(|doc| doc.id).collect::<Vec<_>>(), [4, 5, 6]);
+        assert!(Rc::ptr_eq(&shell.current().unwrap(), &docs[0]));
+        assert!(docs[..2].iter().all(|doc| doc.displayed_rich()));
+        let queued = &docs[2];
+        assert!(!queued.displayed_rich());
+        assert!(queued.restoring_rich.get());
+        assert_eq!(queued.pending_mode.get(), Some(true));
+        assert_eq!(
+            queued.source.current_body().unwrap().to_utf8().as_slice(),
+            bytes
+        );
+        assert!(!queued.needs_close_confirmation());
+        let checkpoint = EditorView::capture(queued);
+        assert!(checkpoint == background.view);
+        shell.activate_primary(queued.id);
+        shell.activate_primary(active.id);
+        assert!(EditorView::capture(queued) == background.view);
+        queued.path.set(None);
+        queue_restored_rich(&shell);
+        assert!(!queued.restoring_rich.get());
+        assert_eq!(queued.pending_mode.get(), None);
+
+        // The missing original active tab leaves the last open tab selected,
+        // so that actual first editor still restores rich mode synchronously.
+        saved.tabs[0].path = Some(LocalPath::from_path(&dir.join("missing.md")));
+        let fallback = Shell::new();
+        restore(&fallback, saved);
+        let actual = fallback.current().unwrap();
+        assert_eq!(actual.id, 6);
+        assert!(actual.displayed_rich());
+        assert!(!actual.restoring_rich.get());
+        assert_eq!(actual.pending_mode.get(), None);
+        assert_eq!(actual.retained_scroll.get(), Some((true, 0.0, 20.0)));
+        assert_eq!(
+            actual.gate.recovery_selection().unwrap().ranges,
+            vec![(12, 12)]
+        );
+        assert_eq!(
+            actual.source.current_body().unwrap().to_utf8().as_slice(),
+            bytes
+        );
+        STARTUP_ROOT_DONE.set(true);
+        text("")
+    }
+
+    #[test]
+    fn recovery_defers_only_background_rich_and_preserves_the_actual_first_editor() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("texzi-recovery-rich-{nonce}"));
+        fs::create_dir(&directory).unwrap();
+        RECOVERY_PATH.with(|slot| slot.replace(Some(directory.clone())));
+        STARTUP_ROOT_DONE.set(false);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<CleanRichRecoveryFixture>(|| ()));
+        let _ = core.commit();
+        assert!(STARTUP_ROOT_DONE.get());
+        drop(core);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[component]
+    fn SharedUntitledRecoveryFixture() -> impl IntoElement {
+        let directory = RECOVERY_PATH.with(|slot| slot.take().unwrap());
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        NativeView::with_shared_save_profile(&directory, || {
+            let before = Shell::new();
+            let format = Format {
+                encoding: Encoding::Utf8,
+                bom: true,
+            };
+            let dirty = before.add_with_mode(
+                NativeView::recover_file(
+                    "共享草稿\r\n未提交\n".into(),
+                    format,
+                    Eol::Lf,
+                    None,
+                    None,
+                )
+                .unwrap(),
+                None,
+                Some(false),
+            );
+            dirty.source.go_to_line_column(2, 2).unwrap();
+            let dirty_id = worker
+                .block_on(dirty.source.establish_shared_draft())
+                .unwrap();
+            let clean =
+                before.add_with_mode(NativeView::new_file(format, Eol::CrLf), None, Some(false));
+            let clean_id = worker
+                .block_on(clean.source.establish_shared_draft())
+                .unwrap();
+            let ((snapshot, _), bodies) = collect(&before, true);
+            let disk = Disk::claim(&directory, "51").unwrap().unwrap();
+            write_snapshot(&disk, 1, snapshot, bodies, true).unwrap();
+            let snapshot = disk.read().unwrap();
+            let dirty_tab = snapshot.tabs.iter().find(|tab| tab.id == dirty.id).unwrap();
+            assert_eq!(dirty_tab.shared_draft_id.as_ref(), Some(&dirty_id));
+            assert_eq!(
+                dirty_tab.draft.as_ref().map(|draft| draft.text.as_ref()),
+                Some("共享草稿\r\n未提交\n")
+            );
+            let clean_tab = snapshot.tabs.iter().find(|tab| tab.id == clean.id).unwrap();
+            assert_eq!(clean_tab.shared_draft_id.as_ref(), Some(&clean_id));
+            assert!(clean_tab.draft.is_none() && clean_tab.blank.is_some());
+
+            let after = Shell::new();
+            restore(&after, snapshot.clone());
+            let restored = after.docs.get();
+            let restored_dirty = restored.iter().find(|doc| doc.id == dirty.id).unwrap();
+            assert_eq!(
+                restored_dirty.source.shared_draft_id().as_ref(),
+                Some(&dirty_id)
+            );
+            assert!(
+                restored_dirty.path.get().is_none() && restored_dirty.needs_close_confirmation()
+            );
+            assert_eq!(restored_dirty.source.recovery_format().0, format);
+            assert_eq!(
+                restored_dirty.source.current_body().unwrap().to_utf8(),
+                dirty.source.current_body().unwrap().to_utf8()
+            );
+            assert_eq!(
+                restored_dirty.gate.recovery_selection(),
+                dirty.gate.recovery_selection()
+            );
+            let restored_clean = restored.iter().find(|doc| doc.id == clean.id).unwrap();
+            assert_eq!(
+                restored_clean.source.shared_draft_id().as_ref(),
+                Some(&clean_id)
+            );
+            assert!(
+                restored_clean.path.get().is_none() && !restored_clean.needs_close_confirmation()
+            );
+            assert_eq!(
+                restored_clean.source.current_body().unwrap().default_eol(),
+                Eol::CrLf
+            );
+
+            let unavailable = Shell::new();
+            let session = Rc::new(Session::new(disk.clone()));
+            *unavailable.session.borrow_mut() = Some(session.clone());
+            let mut unregistered = dirty_tab.clone();
+            unregistered.shared_draft_id = Token::parse(&"0".repeat(64));
+            restore(&unavailable, record(unregistered.clone()));
+            assert!(
+                unavailable
+                    .docs
+                    .with(|docs| docs.iter().all(|doc| !doc.needs_close_confirmation()))
+            );
+            assert!(*session.retained.borrow() == vec![unregistered]);
+            assert_eq!(disk.read().unwrap().tabs.len(), 2);
+        });
+        STARTUP_ROOT_DONE.set(true);
+        text("")
+    }
+
+    #[test]
+    fn recovery_preserves_dirty_and_clean_shared_untitled_identities() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory =
+            std::env::temp_dir().join(format!("texzi-shared-untitled-recovery-{nonce}"));
+        fs::create_dir(&directory).unwrap();
+        RECOVERY_PATH.with(|slot| slot.replace(Some(directory.clone())));
+        STARTUP_ROOT_DONE.set(false);
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<SharedUntitledRecoveryFixture>(|| ()));
+        let _ = core.commit();
+        assert!(STARTUP_ROOT_DONE.get());
+        drop(core);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[component]
@@ -1960,6 +2651,104 @@ mod tests {
         core.mount_root(&Root::new::<RecoveryFixture>(|| ()));
         core.run_component_tasks();
         let _ = core.commit();
+    }
+
+    #[test]
+    fn shared_recovery_requires_the_same_file_even_when_replacement_bytes_match() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("texzi-shared-recovery-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        RECOVERY_PATH.with(|slot| *slot.borrow_mut() = Some(root.clone()));
+        let mut core = Core::new(ApproxTextEngine, Size::new(px(800.0), px(600.0)));
+        core.mount_root(&Root::new::<SharedRecoveryFixture>(|| ()));
+        let _ = core.commit();
+        drop(core);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[component]
+    fn SharedRecoveryFixture() -> impl IntoElement {
+        let root = RECOVERY_PATH.with(|slot| slot.borrow_mut().take()).unwrap();
+        let worker = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let original = b"same on disk\r\n";
+        let path = root.join("published.md");
+        fs::write(&path, original).unwrap();
+        let path = path.canonicalize().unwrap();
+        NativeView::with_shared_save_profile(&root, || {
+            let mut tab = recovery_tab(&path, original);
+            let draft = tab.draft.as_mut().unwrap();
+            let expected = draft.text.clone();
+            let (prepared, named) = draft
+                .prepare(
+                    &FileSource::open(&path).unwrap(),
+                    &path,
+                    MAX_EDIT_BYTES,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            assert!(named, "the ordinary saved draft is still a named document");
+            let original_view = prepared.attach().unwrap();
+            worker
+                .block_on(original_view.activate_shared_save(&path))
+                .unwrap();
+            let guard = original_view.shared_save_baseline(&path).unwrap().unwrap();
+            draft.metadata.shared_save_identity = Some((guard.volume, guard.file));
+            let tab: Tab = serde_json::from_slice(&serde_json::to_vec(&tab).unwrap()).unwrap();
+            drop(original_view);
+
+            let displaced = root.join("displaced.md");
+            fs::rename(&path, &displaced).unwrap();
+            fs::write(&path, original).unwrap();
+            assert_ne!(
+                FileSource::open(&path).unwrap().save_identity().unwrap(),
+                guard
+            );
+            let detached = Shell::new();
+            assert!(!restore_tab(&detached, &tab, false).unwrap());
+            let restored = detached.primary().unwrap();
+            assert!(restored.path.get().is_none());
+            assert!(restored.source.is_dirty().unwrap());
+            assert!(!restored.source.has_disk_baseline());
+            assert_eq!(
+                restored.source.current_body().unwrap().to_utf8(),
+                expected.as_bytes()
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read(&displaced).unwrap(), original);
+
+            fs::remove_file(&path).unwrap();
+            fs::rename(&displaced, &path).unwrap();
+            let named = Shell::new();
+            assert!(restore_tab(&named, &tab, false).unwrap());
+            let restored = named.primary().unwrap();
+            assert_eq!(restored.path.get().as_deref(), Some(path.as_path()));
+            assert_eq!(
+                restored.source.snapshot().unwrap().selections.ranges,
+                [(2, 6)]
+            );
+            assert!(restored.source.is_dirty().unwrap());
+            assert_eq!(
+                restored.source.shared_save_baseline(&path).unwrap(),
+                Some(guard)
+            );
+            worker
+                .block_on(restored.source.save_file(path.clone(), true, false))
+                .unwrap();
+            assert!(!restored.source.is_dirty().unwrap());
+            assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+            let published = FileSource::open(&path).unwrap().save_identity().unwrap();
+            assert_ne!(published, guard);
+            assert_eq!(
+                restored.source.shared_save_baseline(&path).unwrap(),
+                Some(published)
+            );
+        });
+        text("")
     }
 
     #[component]

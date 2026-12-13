@@ -614,7 +614,7 @@ impl Ed {
     pub(crate) fn caret_bounds(&self) -> Option<EditorBounds> {
         let local = {
             let st = self.st.borrow();
-            let p = st.caret_point(st.primary_head());
+            let p = st.primary_caret_point();
             Bounds::new(
                 Point::new(p.x - px(CARET_WIDTH / 2.0), p.y),
                 Size::new(px(CARET_WIDTH), st.line_height()),
@@ -715,7 +715,7 @@ impl Ed {
         // The pointer geometry is not initialized until the editor receives
         // mouse input. A freshly mounted view already knows its row layout.
         let state = self.st.borrow();
-        let point = state.caret_point(state.primary_head());
+        let point = state.primary_caret_point();
         let height = self.viewport.get_untracked().height.0;
         let offset = (self.rows_top.get_untracked() + point.y - self.scroll_y.get_untracked()).0;
         (offset >= 0.0 && offset + state.line_height().0 <= height).then_some(offset)
@@ -767,7 +767,7 @@ impl Ed {
             let mut state = self.st.borrow_mut();
             let head = state.primary_head();
             state.reveal(head);
-            (state.caret_point(head), state.line_height())
+            (state.primary_caret_point(), state.line_height())
         };
         self.bump_text();
         self.scroll_into_view(point, line_height);
@@ -791,7 +791,7 @@ impl Ed {
         self.after(Outcome::Moved);
         let (point, lh) = {
             let st = self.st.borrow();
-            (st.caret_point(st.primary_head()), st.line_height())
+            (st.primary_caret_point(), st.line_height())
         };
         self.center_vertically(point, lh);
     }

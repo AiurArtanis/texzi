@@ -44,6 +44,10 @@ struct DraftCloseHarness {
 
 impl DraftCloseHarness {
     fn new(named: bool) -> Self {
+        Self::with_name(named, "source.txt")
+    }
+
+    fn with_name(named: bool, name: &str) -> Self {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -51,16 +55,16 @@ impl DraftCloseHarness {
         let directory =
             std::env::temp_dir().join(format!("texzi-draft-close-{}-{unique}", std::process::id()));
         fs::create_dir(&directory).unwrap();
-        let source = directory.join("source.txt");
+        let source = directory.join(name);
         fs::write(&source, b"original").unwrap();
         let mut target = recovery_tab(&source, b"original");
         if !named {
             target.path = None;
-            target.draft.as_mut().unwrap().disk_sha256 = None;
+            target.draft.as_mut().unwrap().metadata.disk_sha256 = None;
         }
         let draft = target.draft.as_mut().unwrap();
         draft.text = MIXED_DRAFT.into();
-        draft.format = FilePreference::capture(
+        draft.metadata.format = FilePreference::capture(
             Format {
                 encoding: Encoding::Utf16Le,
                 bom: true,
@@ -70,7 +74,7 @@ impl DraftCloseHarness {
         let mut neighbor = recovery_tab(&source, b"original");
         neighbor.id = 5;
         neighbor.path = None;
-        neighbor.draft.as_mut().unwrap().disk_sha256 = None;
+        neighbor.draft.as_mut().unwrap().metadata.disk_sha256 = None;
         let mut seed = record(target);
         seed.active = neighbor.id;
         seed.tabs.push(neighbor);
@@ -414,4 +418,99 @@ fn encode_draft() -> Vec<u8> {
         .into_iter()
         .chain(MIXED_DRAFT.encode_utf16().flat_map(u16::to_le_bytes))
         .collect()
+}
+
+// Exercise the actual bounded polling, in-window recovery choices and create-only
+// export without a native picker or a child process.
+#[test]
+fn uncertain_transfer_rechecks_after_export_without_rebinding_the_draft() {
+    use crate::tab_transfer::Decision;
+    let mut test = DraftCloseHarness::with_name(true, "draft-ä.md");
+    let calls = Rc::new(Cell::new(0usize));
+    let polls = calls.clone();
+    test.in_shell(move |shell| {
+        shell.handoff_pending.set(true);
+        shell.owner.run(|| {
+            let shell = shell.clone();
+            spawn(async move {
+                let draft = shell.docs.with(|docs| docs[0].clone());
+                let terminal =
+                    super::super::tab_handoff::resolve_final(&shell, Some(&draft), || {
+                        polls.set(polls.get() + 1);
+                        if polls.get() <= 4 {
+                            Err(io::Error::other("FINAL unavailable"))
+                        } else {
+                            Ok(Decision::Commit)
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(terminal, Decision::Commit);
+                use super::super::tab_handoff::{Received, receiver_confirmed};
+                assert!(receiver_confirmed(&shell, Ok(Received::Confirmed)));
+                shell.notice.set("receipt read back".into());
+            });
+        });
+    });
+    let title = "标签交接尚未确认";
+    for _ in 0..8 {
+        test.core.run_component_tasks();
+        test.core.run_frame(Instant::now());
+    }
+    let ask = test.dialog(title);
+    assert_eq!(calls.get(), 4);
+    test.choose(ask, "另存独立副本…");
+    let moved = test.directory.join("moved.md");
+    fs::rename(test.directory.join("draft-ä.md"), &moved).unwrap();
+    let same = test.directory.join("DRAFT-Ä.MD");
+    test.pick(Some(same.clone()));
+    let ask = test.dialog(title);
+    assert!(!same.try_exists().unwrap());
+    assert_eq!(fs::read(&moved).unwrap(), b"original");
+    let occupied = test.directory.join("occupied.txt");
+    fs::write(&occupied, b"outside").unwrap();
+    test.choose(ask, "另存独立副本…");
+    test.pick(Some(occupied.clone()));
+    let ask = test.dialog(title);
+    assert_eq!(fs::read(occupied).unwrap(), b"outside");
+    test.choose(ask, "另存独立副本…");
+    let saved = test.directory.join("independent.txt");
+    test.pick(Some(saved.clone()));
+    let ask = test.dialog(title);
+    assert_eq!(fs::read(saved).unwrap(), encode_draft());
+    test.choose(ask, "稍后再试");
+    test.wait_for_notice("交接未确认");
+    assert_eq!(calls.get(), 4);
+    test.in_shell(|shell| {
+        assert!(shell.handoff_pending.get());
+        let draft = shell.docs.with(|docs| docs[0].clone());
+        assert!(draft.source.is_dirty().unwrap());
+        assert_eq!(
+            draft.source.current_body().unwrap().to_utf8(),
+            MIXED_DRAFT.as_bytes()
+        );
+        assert!(shell.handoff_resume.borrow().is_some());
+        shell.run("texzi.tab.close");
+        assert!(shell.handoff_resume.borrow().is_some());
+        assert_eq!(shell.docs.with(Vec::len), 2);
+        let command = super::super::SHELL_SHORTCUTS
+            .iter()
+            .find(|(key, _)| *key == "mod+shift+w")
+            .unwrap()
+            .1;
+        assert_eq!(command, "texzi.window.close");
+        shell.run(command);
+    });
+    test.wait_for_notice("receipt read back");
+    assert_eq!(calls.get(), 5);
+    test.in_shell(|shell| {
+        assert!(!shell.handoff_pending.get());
+        assert!(shell.handoff_resume.borrow().is_none());
+        shell.close_tab(4);
+    });
+    let confirm = test.dialog("关闭未保存标签");
+    test.choose(confirm, "继续编辑");
+    assert_eq!(test.disk.read().unwrap().tabs.len(), 2);
+    assert_eq!(fs::read(moved).unwrap(), b"original");
+    test.finish();
 }

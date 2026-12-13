@@ -202,6 +202,19 @@ impl ModeGate {
         revision: u64,
         range: Range<usize>,
     ) -> Result<(), String> {
+        self.select_rich_range(revision, range, true)
+    }
+
+    pub(crate) fn select_outline_heading(&self, revision: u64, pos: usize) -> Result<(), String> {
+        self.select_rich_range(revision, pos..pos, false)
+    }
+
+    fn select_rich_range(
+        &self,
+        revision: u64,
+        range: Range<usize>,
+        reveal: bool,
+    ) -> Result<(), String> {
         let active = self.active.borrow();
         let owner = active.as_ref().ok_or("正文视图尚未就绪")?;
         owner.refresh_external()?;
@@ -234,7 +247,9 @@ impl ModeGate {
         let state = owner.session.state();
         let mut tr = state.tr();
         tr.set_selection(TextSelection::create(state.doc(), a, Some(z)));
-        tr.scroll_into_view();
+        if reveal {
+            tr.scroll_into_view();
+        }
         owner.dispatch(&owner.session, tr)
     }
 }

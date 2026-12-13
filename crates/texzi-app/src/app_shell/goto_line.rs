@@ -1,10 +1,12 @@
 use super::{
-    CONTROL_STATES, Document, Shell, center_action, color, form_input, frame, line_column,
-    shell_glyph,
+    CONTROL_STATES, Document, Shell, center_action, color, font_size, input_focus,
+    local_glass_surface, shell_glyph,
 };
 use crate::editor_owner::CursorFeedback;
 use nsh_base::editor::EditorApi;
-use nsh_core::{LiveRegion, SubmitBehavior, keymap::Keystroke, prelude::*};
+use nsh_core::{
+    AccessibilityRole, LiveRegion, SubmitBehavior, element::input, keymap::Keystroke, prelude::*,
+};
 use std::{
     cell::Cell,
     rc::{Rc, Weak},
@@ -17,6 +19,8 @@ pub(super) const COMMAND: &str = "texzi.navigation.gotoLine";
 pub(super) const PANEL: &str = "line";
 
 const STALE_TARGET: &str = "活动文档已切换，请重新打开转到行/列";
+const INVALID_POSITION: &str = "请输入从 1 开始的行或行:列，例如 12 或 12:8";
+const CARD_TITLE: &str = "转到行与列";
 
 struct Target {
     document: Weak<Document>,
@@ -94,11 +98,13 @@ pub(super) fn install(shell: &Rc<Shell>) {
         if shell.panel.get() != PANEL {
             form.composing.set(false);
         } else if let Some(target) = form.target.get()
+            && !form.invalidated.get_untracked()
             && target.document(&shell).is_none()
         {
             // A form opened for an earlier active view stays invalid even if
             // the user returns to that view before activating an old control.
             form.invalidated.set(true);
+            shell.notice.set(STALE_TARGET.into());
         }
     });
 }
@@ -111,7 +117,7 @@ pub(super) fn status_button(shell: Rc<Shell>, position: CursorFeedback) -> nsh_b
         .rounded(px(4.0))
         .app_class(CONTROL_STATES)
         .disabled(shell.settings_active())
-        .accessibility_label(position.accessibility_label())
+        .accessibility_label(format!("{}，快捷键 Ctrl+G", position.accessibility_label()))
         .child(text(position.caption(shell.compact_menu())).number_of_lines(1))
         .on_press(move |_: &()| shell.run(COMMAND))
 }
@@ -148,6 +154,8 @@ pub(super) fn open(shell: &Rc<Shell>) {
         shell.panel.set(PANEL.into());
         if was_rich {
             shell.notice.set("转到行的范围已切换为源码".into());
+        } else if shell.notice.with(|message| message == STALE_TARGET) {
+            shell.notice.set(String::new());
         }
         if replacing {
             form.input.focus();
@@ -223,11 +231,43 @@ fn confirm(shell: &Rc<Shell>, target: &Rc<Target>, value: &str) {
     });
 }
 
-pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
+fn line_column(value: &str) -> Result<(usize, usize), String> {
+    let value = value.trim();
+    let (line, column) = value.split_once([':', '：', ',']).unwrap_or((value, "1"));
+    let parse = |value: &str| value.trim().parse::<usize>().ok().filter(|n| *n > 0);
+    match (parse(line), parse(column)) {
+        (Some(line), Some(column)) => Ok((line, column)),
+        _ => Err(INVALID_POSITION.into()),
+    }
+}
+
+pub(super) fn overlay(shell: Rc<Shell>) -> impl IntoElement {
+    dynamic(move || {
+        if shell.panel.get() != PANEL {
+            return None;
+        }
+        let target = shell.goto_line.target.get()?;
+        let layout = shell.clone();
+        let position = computed(move || {
+            let available = layout.content_width();
+            let width = (available - 24.0).clamp(0.0, 368.0);
+            (px((available - width) / 2.0), px(width))
+        });
+        Some(
+            nsh_core::element::overlay()
+                .absolute()
+                .top(px(44.0))
+                .left(move || position.get().0)
+                .w(move || position.get().1)
+                .z_index(3)
+                .window_drag(false)
+                .child(card(shell.clone(), target)),
+        )
+    })
+}
+
+fn card(shell: Rc<Shell>, target: Rc<Target>) -> impl IntoElement {
     let form = &shell.goto_line;
-    let Some(target) = form.target.get() else {
-        return view().into_element();
-    };
     let value = form.value;
     let error = form.error;
     let composing = form.composing;
@@ -237,13 +277,7 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
         let target = target.clone();
         computed(move || !invalidated.get() && target.document(&shell).is_some())
     };
-    let message = computed(move || {
-        if active.get() {
-            error.get()
-        } else {
-            Some(STALE_TARGET.into())
-        }
-    });
+    let message = computed(move || if active.get() { error.get() } else { None });
 
     let change = shell.clone();
     let change_target = target.clone();
@@ -256,93 +290,109 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
     let button_escape = shell.clone();
     let button_target = target.clone();
     let accept = shell.clone();
-    let accept_target = target.clone();
+    let accept_target = target;
 
+    let input = input()
+        .element_ref(&form.input)
+        .label("目标行号或行:列")
+        .placeholder("例如 13 或 13:8")
+        .h(px(28.0))
+        .px(px(4.0))
+        .min_w(px(0.0))
+        .flex_1()
+        .rounded(px(5.0))
+        .focus(input_focus)
+        .auto_focus(true)
+        .submit_behavior(SubmitBehavior::Submit)
+        .value(move || value.get())
+        .on_change(move |text: &str| {
+            if latest_visible(&change, &change_target) {
+                value.set(text.into());
+                error.set(None);
+            }
+        })
+        .on_composition_change(move |event: &Composition| {
+            if latest_visible(&composition, &composition_target) {
+                composing.set(event.composing);
+            }
+        })
+        .on_submit(move |value: &str| confirm(&submit, &submit_target, value))
+        // The native input owns Escape while cancelling an IME composition.
+        .on_key_press(move |key: &str| {
+            if key == "Escape" {
+                close(&input_escape, &input_target);
+            }
+        });
     view()
-        .p(px(8.0))
-        .gap(px(8.0))
-        .bg(frame)
+        .relative()
+        .w_full()
+        // A dialog already exposes its role. Explicit grouping folds away the live error text.
+        .role(AccessibilityRole::Dialog)
+        .label(CARD_TITLE)
+        .child(local_glass_surface(px(11.0)))
         .child(
             view()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .child(shell_glyph("goto-line", 16.0))
-                .child(text("转到行/列")),
-        )
-        .child(text(
-            "按源码行号定位，包含空行。列按字素簇计数，Tab 算 1 列。",
-        ))
-        .child(
-            form_input()
-                .element_ref(&form.input)
-                .label("目标行号或行:列")
-                .placeholder("例如 13 或 13:8")
-                .auto_focus(true)
-                .submit_behavior(SubmitBehavior::Submit)
-                .value(move || value.get())
-                .on_change(move |text: &str| {
-                    if latest_visible(&change, &change_target) {
-                        value.set(text.into());
-                        error.set(None);
-                    }
-                })
-                .on_composition_change(move |event: &Composition| {
-                    if latest_visible(&composition, &composition_target) {
-                        composing.set(event.composing);
-                    }
-                })
-                .on_submit(move |value: &str| confirm(&submit, &submit_target, value))
-                // Windows reports this only when Escape did not cancel a
-                // native IME composition. It owns Escape while composing.
-                .on_key_press(move |key: &str| {
-                    if key == "Escape" {
-                        close(&input_escape, &input_target);
-                    }
-                }),
-        )
-        .child(when(
-            move || message.with(Option::is_some),
-            move || {
-                text(move || message.get().unwrap_or_default())
-                    .text_color(|| color("error-fg"))
-                    .accessibility_live_region(|| LiveRegion::Polite)
-            },
-        ))
-        .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .gap(px(8.0))
-                .capture_keys(KeyCapture::keys([
-                    Keystroke::parse_with("escape", false).expect("valid go to line shortcut")
-                ]))
-                .on_key_down(move |event: &KeyEvent| {
-                    if event.default_prevented && !event.repeat && event.key.as_ref() == "Escape" {
-                        close(&button_escape, &button_target);
-                    }
-                })
+                .rounded(px(11.0))
+                .overflow_hidden()
                 .child(
-                    center_action(nsh_base::button())
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(px(5.0))
-                        .app_class(CONTROL_STATES)
-                        .accessibility_label("转到指定行列")
-                        .disabled(move || !active.get() || composing.get())
-                        .child(text("跳转"))
-                        .on_press(move |_: &()| confirm(&accept, &accept_target, &value.get())),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(10.0))
+                        .border_t(px(2.0))
+                        .border_t_color(|| color("iris"))
+                        .child(shell_glyph("goto-line", 16.0))
+                        .child(input)
+                        .child(
+                            view()
+                                .flex_shrink_0()
+                                .capture_keys(KeyCapture::keys([Keystroke::parse_with(
+                                    "escape", false,
+                                )
+                                .expect("valid go to line shortcut")]))
+                                .on_key_down(move |event: &KeyEvent| {
+                                    if event.default_prevented
+                                        && !event.repeat
+                                        && event.key.as_ref() == "Escape"
+                                    {
+                                        close(&button_escape, &button_target);
+                                    }
+                                })
+                                .child(
+                                    center_action(nsh_base::button())
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(5.0))
+                                        .bg(|| color("iris"))
+                                        .text_color(|| color("on-primary"))
+                                        .app_class(CONTROL_STATES)
+                                        .accessibility_label("转到指定行列")
+                                        .disabled(move || !active.get() || composing.get())
+                                        .child(text("跳转"))
+                                        .on_press(move |_: &()| {
+                                            confirm(&accept, &accept_target, &value.get())
+                                        }),
+                                ),
+                        ),
                 )
-                .child(
-                    center_action(nsh_base::button())
-                        .h(px(28.0))
-                        .px(px(10.0))
-                        .rounded(px(5.0))
-                        .app_class(CONTROL_STATES)
-                        .accessibility_label("取消转到行列")
-                        .child(text("取消"))
-                        .on_press(move |_: &()| close(&shell, &target)),
-                ),
+                .child(when(
+                    move || message.with(Option::is_some),
+                    move || {
+                        view()
+                            .border_t(px(1.0))
+                            .border_t_color(|| color("seam"))
+                            .px(px(12.0))
+                            .pt(px(6.0))
+                            .pb(px(8.0))
+                            .child(
+                                text(move || message.get().unwrap_or_default())
+                                    .text_color(|| color("error-fg"))
+                                    .text_size(px(font_size("meta")))
+                                    .accessibility_live_region(|| LiveRegion::Polite),
+                            )
+                    },
+                )),
         )
-        .into_element()
 }

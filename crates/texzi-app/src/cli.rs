@@ -87,18 +87,46 @@ fn execute(
 }
 
 fn menu(action: MenuAction) -> Report {
+    use crate::explorer_menu::MenuState;
+
     let mut report = Report::new("context-menu");
     let status = match action {
         MenuAction::Status => crate::explorer_menu::status(),
         MenuAction::Install => crate::explorer_menu::install(),
         MenuAction::Uninstall => crate::explorer_menu::uninstall(),
     };
-    match status {
-        Ok(status) => match serde_json::to_value(status) {
+    let (status, failure) = match status {
+        Ok(status) => {
+            let failure = match action {
+                MenuAction::Install if status.state != MenuState::Healthy => {
+                    Some("右键入口未完整启用".to_owned())
+                }
+                MenuAction::Uninstall if status.state != MenuState::NotInstalled => {
+                    Some("右键入口仍有未移除的内容".to_owned())
+                }
+                _ => None,
+            };
+            (Some(status), failure)
+        }
+        Err(error) => {
+            let current = match action {
+                MenuAction::Status => None,
+                _ => crate::explorer_menu::status().ok(),
+            };
+            (current, Some(error.to_string()))
+        }
+    };
+    if let Some(status) = status {
+        match serde_json::to_value(status) {
             Ok(serde_json::Value::Object(fields)) => report.data = fields,
-            _ => report.fail(4, "internal_error", None, "无法序列化右键菜单状态"),
-        },
-        Err(e) => report.fail(3, "registry_error", None, e.to_string()),
+            _ => {
+                report.fail(4, "internal_error", None, "无法序列化右键菜单状态");
+                return report;
+            }
+        }
+    }
+    if let Some(error) = failure {
+        report.fail(3, "registry_error", None, error);
     }
     report
 }

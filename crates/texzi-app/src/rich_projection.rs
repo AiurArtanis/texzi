@@ -8,7 +8,11 @@ use nsh_base::rich_editor::{
     transform::{ReplaceAroundStep, ReplaceStep},
 };
 use serde_json::json;
-use std::{cell::OnceCell, ops::Range};
+use std::{
+    cell::OnceCell,
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
@@ -72,6 +76,8 @@ pub fn manager() -> ExtensionManager {
     .expect("fixed rich schema")
 }
 
+type ListItemOffsetCache = OnceLock<Arc<Option<Vec<usize>>>>;
+
 #[derive(Clone)]
 pub struct Block {
     pub source: Range<usize>,
@@ -79,8 +85,21 @@ pub struct Block {
     pub opaque: bool,
     pub(crate) frontmatter: Option<frontmatter::Properties>,
     text_map: text_map::TextMap,
+    // Once read, clones share source-relative offsets for the same list bytes.
+    list_item_offsets: ListItemOffsetCache,
 }
 impl Block {
+    pub(crate) fn list_item_offsets(
+        &self,
+        source: &str,
+        parse: impl FnOnce(&str) -> Option<Vec<usize>>,
+    ) -> Option<&[usize]> {
+        self.list_item_offsets
+            .get_or_init(|| Arc::new(source.get(self.source.clone()).and_then(parse)))
+            .as_ref()
+            .as_deref()
+    }
+
     /// Preserve whole-block source selection/deletion for a display equation
     /// even though its owned LaTeX field can now be edited in rich mode.
     pub(crate) fn has_source_action(&self) -> bool {
@@ -612,7 +631,10 @@ impl Projection {
                 if let Some((range, text)) = table_rows::append_edit(self, next, step)? {
                     let mut raw = self.source.clone();
                     raw.replace_range(range.clone(), &text);
-                    if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
+                    if let Ok(verified) = Self::parse_live(next, raw)
+                        && &verified.doc == next
+                    {
+                        *projection = Some(verified);
                         return Ok(vec![(range, text)]);
                     }
                     return Err("新增表格行暂不能保真往返，原文未变".into());
@@ -636,7 +658,10 @@ impl Projection {
                             .ok_or("该列表拆分暂不能保真映射，原文未变")?;
                         let mut raw = self.source.clone();
                         raw.replace_range(range.clone(), &text);
-                        if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
+                        if let Ok(verified) = Self::parse_live(next, raw)
+                            && &verified.doc == next
+                        {
+                            *projection = Some(verified);
                             return Ok(vec![(range, text)]);
                         }
                         return Err("该列表拆分不能保真往返，原文未变".into());
@@ -679,8 +704,10 @@ impl Projection {
                             let mut raw = self.source.clone();
                             raw.replace_range(a..h, &text);
                             if (a != h || !text.is_empty())
-                                && Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next)
+                                && let Ok(verified) = Self::parse_live(next, raw)
+                                && &verified.doc == next
                             {
+                                *projection = Some(verified);
                                 return Ok(vec![(a..h, text)]);
                             }
                             if let Some((edits, verified)) =
@@ -703,7 +730,10 @@ impl Projection {
                                     let replacement = format!("{text}\n");
                                     let mut raw = self.source.clone();
                                     raw.replace_range(a..h, &replacement);
-                                    if Self::parse_live(next, raw).is_ok_and(|p| &p.doc == next) {
+                                    if let Ok(verified) = Self::parse_live(next, raw)
+                                        && &verified.doc == next
+                                    {
+                                        *projection = Some(verified);
                                         return Ok(vec![(a..h, replacement)]);
                                     }
                                     return Err("该空围栏输入暂不能保真往返，原文未变".into());
@@ -898,6 +928,8 @@ impl Projection {
         Ok(edits)
     }
     pub fn parse(schema: &Schema, source: String) -> Result<Self, String> {
+        #[cfg(test)]
+        FULL_PARSE_COUNT.set(FULL_PARSE_COUNT.get() + 1);
         Self::parse_with_literal_notes(schema, source, Vec::new())
     }
     pub(crate) fn parse_with_literal_notes(
@@ -950,6 +982,7 @@ impl Projection {
                     opaque: true,
                     frontmatter: Some(header.properties),
                     text_map: text_map::TextMap::default(),
+                    list_item_offsets: Default::default(),
                 });
                 continue;
             }
@@ -1063,6 +1096,7 @@ impl Projection {
             blocks.push(Block {
                 source: block_source,
                 text_map,
+                list_item_offsets: Default::default(),
                 node,
                 opaque,
                 frontmatter: None,
@@ -1113,6 +1147,7 @@ impl Projection {
                 opaque: false,
                 frontmatter: None,
                 text_map: text_map::TextMap::default(),
+                list_item_offsets: Default::default(),
             });
         }
         let doc = root(schema, blocks.iter().map(|b| b.node.clone()).collect())?;
@@ -1317,6 +1352,7 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
         opaque: false,
         frontmatter: None,
         text_map: text_map::TextMap::default(),
+        list_item_offsets: Default::default(),
     })
 }
 
@@ -2125,4 +2161,9 @@ fn task_selection_edits(
         return Err(mismatch.into());
     }
     Ok((edits, verified))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FULL_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -217,7 +217,9 @@ pub(super) fn interactions_blocked(shell: &Shell) -> bool {
     shell.modal.get()
         || shell.handoff_pending.get()
         || shell.zen.get()
-        || shell.panel.get() != ""
+        || shell
+            .panel
+            .with(|panel| !matches!(panel.as_str(), "" | "folder"))
         || shell.panel_composing()
         || shell.current().is_some_and(|doc| doc.gate.busy())
 }
@@ -225,7 +227,9 @@ pub(super) fn interactions_blocked(shell: &Shell) -> bool {
 pub(super) fn step(shell: &Rc<Shell>, forward: bool) -> bool {
     if shell.modal.get()
         || shell.handoff_pending.get()
-        || !shell.panel.with(String::is_empty)
+        || shell
+            .panel
+            .with(|panel| !matches!(panel.as_str(), "" | "folder"))
         || shell.panel_composing()
         || shell.current().is_some_and(|doc| doc.gate.busy())
     {
@@ -445,7 +449,7 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
     let closable = shell.clone();
     let close = shell.clone();
     let others = shell.clone();
-    local_glass_surface(px(12.0))
+    view()
         .p(px(5.0))
         .child(dynamic(move || {
             let shell = lock.clone();
@@ -546,6 +550,7 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> impl 
     nsh_base::context_menu()
         .margin(px(5.0))
         .popup_class("w-[156px] rounded-xl")
+        .popup_decoration(|_| local_glass_surface(px(12.0)))
         .disabled(move || interactions_blocked(&disabled))
         .trigger(trigger)
         .child(dynamic(move || menu(shell.clone(), target)))

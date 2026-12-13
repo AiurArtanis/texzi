@@ -1,0 +1,321 @@
+//! Opt-in overlay paint for the workbench's existing native scroll thumbs.
+
+use std::rc::Rc;
+
+use nsh_core::{Bounds, Color, Point, Points};
+use serde_json::Value;
+
+use crate::{
+    render::DrawCx,
+    surface::{Next, Surface},
+    view::{NshView, ViewState},
+};
+use windows::{
+    UI::ViewManagement::UISettings,
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+};
+
+const IDLE_SECONDS: f64 = 0.9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Appearance {
+    always: bool,
+    high_contrast: bool,
+    iris: [Color; 2],
+    ink: [Color; 2],
+}
+
+/// Interaction and deadline belong to one mounted native scroll view.
+pub(crate) struct Overlay {
+    appearance: Appearance,
+    hovered: bool,
+    over_thumb: bool,
+    dragging: bool,
+    until: Option<f64>,
+}
+
+impl Overlay {
+    fn new(appearance: Appearance) -> Self {
+        Self {
+            appearance,
+            hovered: false,
+            over_thumb: false,
+            dragging: false,
+            until: None,
+        }
+    }
+
+    pub(super) fn shown(&self) -> bool {
+        self.appearance.always || self.hovered || self.dragging || self.until.is_some()
+    }
+
+    fn width(&self) -> f32 {
+        if self.dragging || self.appearance.always {
+            8.0
+        } else if self.over_thumb {
+            6.0
+        } else {
+            4.0
+        }
+    }
+
+    fn color(&self, dark: bool) -> Color {
+        let theme = usize::from(dark);
+        if self.appearance.high_contrast {
+            self.appearance.ink[theme]
+        } else if self.dragging {
+            self.appearance.iris[theme]
+        } else if self.appearance.always {
+            self.appearance.ink[theme]
+        } else {
+            Color(match (dark, self.over_thumb) {
+                (false, false) => 0x181b2547,
+                (false, true) => 0x181b2570,
+                (true, false) => 0xe9edf64d,
+                (true, true) => 0xe9edf67a,
+            })
+        }
+    }
+
+    fn activity(&mut self, now: f64) -> bool {
+        !self.appearance.always && self.until.replace(now + IDLE_SECONDS).is_none()
+    }
+
+    fn expire(&mut self, now: f64) -> Next {
+        match self.until {
+            Some(until) if until > now => Next::At(until),
+            _ => {
+                self.until = None;
+                Next::Done
+            }
+        }
+    }
+}
+
+/// The app sends the current palette and accessibility choice to the mounted scroller.
+pub(crate) fn configure(view: &NshView, args: &Value) {
+    let color = |index: usize| Some(Color(u32::try_from(args[index].as_u64()?).ok()?));
+    let (
+        Some(always),
+        Some(high_contrast),
+        Some(light_iris),
+        Some(dark_iris),
+        Some(light_ink),
+        Some(dark_ink),
+    ) = (
+        args[0].as_bool(),
+        args[1].as_bool(),
+        color(2),
+        color(3),
+        color(4),
+        color(5),
+    )
+    else {
+        return;
+    };
+    let appearance = Appearance {
+        always: always || high_contrast,
+        high_contrast,
+        iris: [light_iris, dark_iris],
+        ink: [light_ink, dark_ink],
+    };
+    {
+        let mut view = view.state_mut();
+        match &mut view.overlay_scrollbar {
+            Some(overlay) if overlay.appearance == appearance => return,
+            Some(overlay) => overlay.appearance = appearance,
+            None => view.overlay_scrollbar = Some(Overlay::new(appearance)),
+        }
+    }
+    view.changed();
+}
+
+pub(super) fn activity(surface: &Rc<Surface>, view: &NshView) {
+    let new_deadline = view
+        .state_mut()
+        .overlay_scrollbar
+        .as_mut()
+        .is_some_and(|overlay| overlay.activity(surface.clock()));
+    if new_deadline {
+        let view = view.clone();
+        surface.on_frame(move |_, now| {
+            if !view.attached() {
+                if let Some(overlay) = &mut view.state_mut().overlay_scrollbar {
+                    overlay.until = None;
+                    overlay.hovered = false;
+                    overlay.over_thumb = false;
+                    overlay.dragging = false;
+                }
+                return Next::Done;
+            }
+            let next = view
+                .state_mut()
+                .overlay_scrollbar
+                .as_mut()
+                .map_or(Next::Done, |overlay| overlay.expire(now));
+            if matches!(next, Next::Done) {
+                view.changed();
+            }
+            next
+        });
+    }
+}
+
+pub(crate) fn hover(view: &NshView, position: Option<Point<Points>>) {
+    let visible = view.visible_bounds();
+    let changed = {
+        let mut state = view.state_mut();
+        let over_thumb = position.is_some_and(|at| {
+            state
+                .scroll
+                .as_ref()
+                .is_some_and(|scroll| scroll.grabs_thumb_within(state.frame.size, visible, at))
+        });
+        let Some(overlay) = &mut state.overlay_scrollbar else {
+            return;
+        };
+        let hovered = position.is_some();
+        let changed = (hovered, over_thumb) != (overlay.hovered, overlay.over_thumb);
+        overlay.hovered = hovered;
+        overlay.over_thumb = over_thumb;
+        changed
+    };
+    if changed {
+        view.changed();
+    }
+}
+
+pub(super) fn dragging(view: &NshView, dragging: bool) {
+    let changed = view
+        .state_mut()
+        .overlay_scrollbar
+        .as_mut()
+        .is_some_and(|overlay| std::mem::replace(&mut overlay.dragging, dragging) != dragging);
+    if changed {
+        view.changed();
+    }
+}
+
+/// Only the cross-axis paint changes. The native thumb's anchored edge,
+/// length and travel remain the ones used by the captured gesture.
+fn across(mut rect: Bounds<Points>, horizontal: bool, width: f32) -> Bounds<Points> {
+    let width = Points(width);
+    if horizontal {
+        rect.origin.y = rect.origin.y + rect.size.height - width;
+        rect.size.height = width;
+    } else {
+        rect.origin.x = rect.origin.x + rect.size.width - width;
+        rect.size.width = width;
+    }
+    rect
+}
+
+pub(super) fn draw(cx: &DrawCx<'_>, state: &ViewState, rect: Bounds<Points>, horizontal: bool) {
+    let Some(overlay) = &state.overlay_scrollbar else {
+        return;
+    };
+    if !overlay.shown() {
+        return;
+    }
+    let width = overlay.width();
+    let rect = across(rect, horizontal, width);
+    super::fill_rounded(
+        cx,
+        rect.origin.x.0,
+        rect.origin.y.0,
+        rect.size.width.0,
+        rect.size.height.0,
+        width / 2.0,
+        overlay.color(cx.dark),
+    );
+}
+
+/// Windows 10 1903 and newer expose the system's auto-hide preference here.
+/// Query on a blocking worker and balance even an already initialized apartment.
+pub fn auto_hide_scrollbars() -> Option<bool> {
+    // SAFETY: this worker uses and releases the WinRT objects on the same thread.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
+    let preference = UISettings::new()
+        .and_then(|settings| settings.AutoHideScrollBars())
+        .ok();
+    // SAFETY: pairs the successful initialization, after the settings object was released.
+    unsafe { RoUninitialize() };
+    preference
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_core::geometry::{bounds, point, px, size};
+
+    fn appearance(always: bool, high_contrast: bool) -> Appearance {
+        Appearance {
+            always,
+            high_contrast,
+            iris: [Color(0x5b50e6ff), Color(0x9b92ffff)],
+            ink: [Color(0x181b25ff), Color(0xe9edf6ff)],
+        }
+    }
+
+    #[test]
+    fn idle_and_hover_deadlines_do_not_cross_viewports() {
+        let mut document = Overlay::new(appearance(false, false));
+        let mut outline = Overlay::new(appearance(false, false));
+        assert!(!document.shown());
+        assert!(document.activity(0.0));
+        assert!(outline.activity(0.2));
+        assert!(!document.activity(0.35), "activity moves the same deadline");
+        assert!(matches!(document.expire(1.1), Next::At(until) if until == 1.25));
+        assert!(matches!(outline.expire(1.1), Next::Done));
+        assert!(document.shown());
+        assert!(!outline.shown());
+        assert!(matches!(document.expire(1.25), Next::Done));
+        assert!(!document.shown());
+
+        document.hovered = true;
+        assert_eq!(document.width(), 4.0);
+        assert!(document.shown());
+        document.over_thumb = true;
+        assert_eq!(document.width(), 6.0);
+        document.dragging = true;
+        document.hovered = false;
+        assert_eq!(document.width(), 8.0);
+        assert_eq!(document.color(true), Color(0x9b92ffff));
+        assert!(document.shown());
+        document.dragging = false;
+        assert!(!document.shown());
+    }
+
+    #[test]
+    fn accessible_thumb_is_opaque_and_widening_keeps_the_native_travel() {
+        for high_contrast in [false, true] {
+            let mut overlay = Overlay::new(appearance(true, high_contrast));
+            assert!(overlay.shown());
+            assert_eq!(overlay.width(), 8.0);
+            assert_eq!(overlay.color(false), Color(0x181b25ff));
+            overlay.dragging = true;
+            assert_eq!(
+                overlay.color(false),
+                Color(if high_contrast {
+                    0x181b25ff
+                } else {
+                    0x5b50e6ff
+                })
+            );
+        }
+        let vertical = bounds(point(px(95.0), px(14.0)), size(px(3.0), px(60.0)));
+        let horizontal = bounds(point(px(14.0), px(95.0)), size(px(60.0), px(3.0)));
+        for width in [4.0, 6.0, 8.0] {
+            let adjusted = across(vertical, false, width);
+            assert_eq!(adjusted.origin.y, vertical.origin.y);
+            assert_eq!(adjusted.size.height, vertical.size.height);
+            assert_eq!(adjusted.origin.x + adjusted.size.width, px(98.0));
+            assert_eq!(adjusted.size.width, px(width));
+            let adjusted = across(horizontal, true, width);
+            assert_eq!(adjusted.origin.x, horizontal.origin.x);
+            assert_eq!(adjusted.size.width, horizontal.size.width);
+            assert_eq!(adjusted.origin.y + adjusted.size.height, px(98.0));
+            assert_eq!(adjusted.size.height, px(width));
+        }
+    }
+}

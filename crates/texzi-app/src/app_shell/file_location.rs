@@ -33,7 +33,7 @@ impl FileIdentity {
         Self::of(&open_shared(path)?)
     }
 
-    fn of(file: &File) -> io::Result<Self> {
+    pub(super) fn of(file: &File) -> io::Result<Self> {
         Self::with_legacy(Self::wide(file), || Self::legacy(file))
     }
 
