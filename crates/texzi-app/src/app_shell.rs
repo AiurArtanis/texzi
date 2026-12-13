@@ -6096,6 +6096,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
                 let right = right.clone();
                 style
                     .absolute()
+                    .pointer_events(PointerEvents::BoxNone)
                     .top_0()
                     .left(move || px(TITLE_ICON_WIDTH + left.title_workspace_slot()))
                     .right(move || px(right.title_bar().right.0 + TITLE_DRAG_MIN))

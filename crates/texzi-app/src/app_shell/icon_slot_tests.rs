@@ -448,6 +448,83 @@ fn ink(drawing: &Drawing) -> Vec<&CanvasOp> {
 }
 
 #[test]
+fn wide_modern_tab_bar_leaves_its_unoccupied_caption_gap_hittable() {
+    let controls = |app: &Workbench| {
+        let plus = app.named(AccessibilityRole::Button, "新建标签");
+        let (&track, _) = app
+            .props
+            .iter()
+            .find(|(_, props)| props.test_id.as_deref() == Some("texzi.frame.tabs"))
+            .unwrap();
+        let overlay = std::iter::successors(Some(plus), |node| app.parents.get(node).copied())
+            .find(|&node| app.under(track, node))
+            .unwrap();
+        (plus, track, overlay)
+    };
+
+    let app = Workbench::new(960.0);
+    let (plus, track, overlay) = controls(&app);
+    let (&title, _) = app
+        .props
+        .iter()
+        .find(|(_, props)| props.test_id.as_deref() == Some("texzi.frame.title"))
+        .unwrap();
+    let frame = |node| {
+        let measurement = app.core.measure(node).unwrap();
+        Bounds::new(measurement.page, measurement.frame.size)
+    };
+    let (plus_frame, track_frame, overlay_frame, title_frame) =
+        (frame(plus), frame(track), frame(overlay), frame(title));
+    let track_right = track_frame.origin.x + track_frame.size.width;
+    let y = plus_frame.origin.y + plus_frame.size.height * 0.5;
+    assert!(track_right < plus_frame.origin.x);
+    let gap = Point::new((track_right + plus_frame.origin.x) * 0.5, y);
+    assert!(overlay_frame.contains(&gap) && title_frame.contains(&gap));
+    assert!(!track_frame.contains(&gap) && !plus_frame.contains(&gap));
+    assert!(!app.under(title, overlay));
+    assert_eq!(app.props[&title].window_drag, Some(true));
+    assert!(app.core.listens(title, EventKind::ContextMenu));
+    assert!(app.core.listens(title, EventKind::Touch));
+
+    assert_eq!(app.props[&overlay].pointer_events, PointerEvents::BoxNone);
+    assert_eq!(app.props[&overlay].window_drag, Some(false));
+    for (&node, props) in &app.props {
+        if app.under(node, overlay)
+            && app.core.measure(node).is_some_and(|measurement| {
+                Bounds::new(measurement.page, measurement.frame.size).contains(&gap)
+            })
+        {
+            assert!(
+                matches!(
+                    props.pointer_events,
+                    PointerEvents::BoxNone | PointerEvents::None
+                ),
+                "an overlay child blocks the caption gap: {node:?}",
+            );
+        }
+    }
+    assert_eq!(app.props[&track].pointer_events, PointerEvents::Auto);
+    assert!(app.core.listens(track, EventKind::ContextMenu));
+    assert_eq!(app.props[&plus].pointer_events, PointerEvents::Auto);
+    assert_eq!(app.props[&plus].hit_slop.left, px(0.0));
+    assert!(app.core.listens(plus, EventKind::Press));
+
+    let overlay_right = overlay_frame.origin.x + overlay_frame.size.width;
+    let title_right = title_frame.origin.x + title_frame.size.width;
+    assert!(overlay_right < title_right);
+    let reserved = Point::new((overlay_right + title_right) * 0.5, y);
+    assert!(title_frame.contains(&reserved) && !overlay_frame.contains(&reserved));
+
+    let compact = Workbench::new(335.0);
+    let (_, _, compact_bar) = controls(&compact);
+    assert_eq!(
+        compact.props[&compact_bar].pointer_events,
+        PointerEvents::Auto
+    );
+    assert_eq!(compact.props[&compact_bar].window_drag, Some(false));
+}
+
+#[test]
 fn mounted_workspace_and_settings_icons_keep_their_original_controls() {
     let mut issues = Vec::new();
     let mut app = Workbench::new(960.0);
