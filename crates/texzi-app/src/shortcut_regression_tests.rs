@@ -112,6 +112,38 @@ fn wrapped_rectangle_includes_the_last_glyph_in_both_directions() {
 }
 
 #[test]
+fn ordinary_selection_still_merges_duplicate_carets_and_rectangles_merge_overlaps() {
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let source = NativeView::fixture("abcdef");
+    let before = source.snapshot().unwrap();
+    let ordinary = source
+        .select(
+            before.revision,
+            before.view_epoch,
+            ExternalSelections {
+                ranges: vec![(2, 2), (2, 2), (3, 5)],
+                primary: 1,
+            },
+        )
+        .unwrap();
+    assert_eq!(ordinary.selections.ranges, [(2, 2), (3, 5)]);
+    assert_eq!(ordinary.selections.primary, 0);
+    let rect = source
+        .select_rectangle(
+            ordinary.revision,
+            ordinary.view_epoch,
+            ExternalSelections {
+                ranges: vec![(1, 4), (5, 2)],
+                primary: 1,
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(rect.selections.ranges, [(5, 1)]);
+}
+
+#[test]
 fn wrapped_rectangle_preserves_visual_rows_at_a_shared_source_boundary() {
     let mut failures = vec![];
     for reverse in [false, true] {
@@ -273,9 +305,9 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
         let ranges = vec![(2, 2), range(2, if wide { 13 } else { 2 }), range(19, 20)];
         let expected = if wide { "\n👩‍💻\nf" } else { "\n\nf" };
         let mut edited = vec![];
-        for action in ["delete", "type", "paste"] {
+        for action in ["delete", "type", "paste", "ctrl+x", "single-paste"] {
             match action {
-                "delete" => press(&mut core, &keys, "delete"),
+                "delete" | "ctrl+x" => press(&mut core, &keys, action),
                 "type" => assert!(core.component_event(
                     input,
                     EventKind::ChangeText,
@@ -287,10 +319,16 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
                 _ => assert!(core.component_event(
                     input,
                     EventKind::Paste,
-                    &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new("A\nB\nC")))
+                    &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new(
+                        if action == "paste" { "A\nB\nC" } else { "X" }
+                    )))
                 )),
             }
-            keys = settle(&mut core).3.unwrap();
+            let (_, _, _, map, clipboard) = settle(&mut core);
+            if action == "ctrl+x" {
+                assert_eq!(clipboard, [expected]);
+            }
+            keys = map.unwrap();
             let after = source.snapshot().unwrap();
             edited.push(after.rope.to_string());
             assert!(!after.rectangular);
@@ -311,6 +349,8 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
             format!("\ti{kept}\nabcde"),
             format!("\tiX{kept}\nabcdeX"),
             format!("\tiAB{kept}\nabcdeC"),
+            format!("\ti{kept}\nabcde"),
+            format!("\tiX{kept}\nabcdeX"),
         ];
         if selected.selections.ranges != ranges
             || selected.selections.primary != if reverse { 0 } else { 2 }

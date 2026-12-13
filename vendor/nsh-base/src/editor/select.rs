@@ -249,7 +249,7 @@ pub(crate) fn block(
         })
         .collect();
     let primary = if head.0 >= anchor.0 { all.len() - 1 } else { 0 };
-    Selections::new(all, primary).with_rectangular(true)
+    Selections::from_ranges(all, primary, true)
 }
 
 impl State {

@@ -123,7 +123,8 @@ fn validate_members(s: &Snapshot, set: &SelectionSet) -> Result<(), Error> {
     Ok(())
 }
 /// Intent planning only: sort, merge overlaps/duplicate carets and carets touching
-/// a selected range; keep adjacent non-empty selections separate. Preserve the
+/// a selected range. Rectangles keep empty visual rows at shared endpoints.
+/// Keep adjacent non-empty selections separate. Preserve the
 /// primary member's direction (or the first sorted member's direction for other groups).
 pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<SelectionSet, Error> {
     validate_members(s, &input)?;
@@ -138,7 +139,8 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
         if let Some((last, members)) = groups.last_mut() {
             let a = last.range();
             let b = selection.range();
-            let merge = b.start < a.end || (b.start == a.end && (a.is_empty() || b.is_empty()));
+            let merge = b.start < a.end
+                || (!input.rectangular && b.start == a.end && (a.is_empty() || b.is_empty()));
             if merge {
                 let reverse = if index == primary {
                     selection.anchor.position.offset > selection.head.position.offset

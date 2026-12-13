@@ -90,7 +90,7 @@ impl Selection {
 }
 
 /// The selections of an editor: at least one, sorted by start, none
-/// overlapping another (overlapping or equal ones merge as they are set).
+/// overlapping another. Rectangles retain empty rows at a shared wrap boundary.
 /// `primary` is the one the view follows (the newest).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Selections {
@@ -118,18 +118,47 @@ impl Selections {
     /// `all` (at least one) with `primary` the index of the one the view
     /// follows, sorted and merged.
     pub(crate) fn new(all: Vec<Selection>, primary: usize) -> Selections {
+        Self::from_ranges(all, primary, false)
+    }
+
+    pub(crate) fn from_ranges(
+        all: Vec<Selection>,
+        primary: usize,
+        rectangular: bool,
+    ) -> Selections {
         let mut selections = Selections {
             all,
             primary,
-            rectangular: false,
+            rectangular,
         };
         selections.normalize();
         selections
     }
 
-    pub(crate) fn with_rectangular(mut self, rectangular: bool) -> Self {
-        self.rectangular = rectangular;
-        self
+    // Visual rows are separate for copy and line-wise paste. A uniform
+    // replacement edits a shared source boundary only once. Work on the
+    // plan's clone so history retains every row and the original primary.
+    pub(crate) fn coalesce_for_replacement(&mut self) {
+        if !self.rectangular {
+            return;
+        }
+        let mut kept = 1;
+        for i in 1..self.all.len() {
+            let prev = self.all[kept - 1];
+            let next = self.all[i];
+            if prev.end() == next.start() && (prev.is_empty() || next.is_empty()) {
+                if prev.is_empty() {
+                    self.all[kept - 1] = next;
+                }
+            } else {
+                self.all[kept] = next;
+                kept += 1;
+            }
+            if i == self.primary {
+                self.primary = kept - 1;
+            }
+        }
+        self.all.truncate(kept);
     }
 
     pub(crate) fn is_rectangular(&self) -> bool {
@@ -137,7 +166,10 @@ impl Selections {
     }
 
     pub(crate) fn clear_rectangle(&mut self) {
-        self.rectangular = false;
+        if self.rectangular {
+            self.rectangular = false;
+            self.normalize();
+        }
     }
 
     /// Every selection, sorted by start.
@@ -192,7 +224,7 @@ impl Selections {
     }
 
     /// Sorts the selections by start and merges those that overlap (or
-    /// are equal carets), keeping track of the primary one.
+    /// are equal ordinary carets), keeping track of the primary one.
     fn normalize(&mut self) {
         if self.all.is_empty() {
             self.all.push(Selection::caret(0));
@@ -207,9 +239,9 @@ impl Selections {
         for (index, selection) in indexed {
             let is_primary = index == self.primary;
             if let Some(last) = merged.last_mut() {
-                // Touching selections stay apart (a caret right after a
-                // selection too); equal ones and overlapping ones merge.
-                let overlaps = selection.start() < last.end() || selection.range() == last.range();
+                // Only coincident empty rows can have equal ranges in a rectangle.
+                let overlaps = selection.start() < last.end()
+                    || (!self.rectangular && selection.range() == last.range());
                 if overlaps {
                     let start = last.start().min(selection.start());
                     let end = last.end().max(selection.end());

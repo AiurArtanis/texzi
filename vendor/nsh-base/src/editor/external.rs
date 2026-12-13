@@ -18,9 +18,7 @@ pub struct ExternalSnapshot {
 }
 impl ExternalSnapshot {
     pub(crate) fn internal_selections(&self) -> super::types::Selections {
-        self.selections
-            .internal()
-            .with_rectangular(self.rectangular)
+        self.selections.internal(self.rectangular)
     }
 }
 pub struct ExternalUpdate {
@@ -113,13 +111,14 @@ impl ExternalSelections {
             primary: s.primary_index(),
         }
     }
-    pub(crate) fn internal(&self) -> super::types::Selections {
-        super::types::Selections::new(
+    pub(crate) fn internal(&self, rectangular: bool) -> super::types::Selections {
+        super::types::Selections::from_ranges(
             self.ranges
                 .iter()
                 .map(|&(a, h)| super::types::Selection::new(a, h))
                 .collect(),
             self.primary,
+            rectangular,
         )
     }
 }
