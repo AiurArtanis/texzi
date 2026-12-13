@@ -2240,29 +2240,10 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
             let (vx, vy) = p.velocity.velocity();
             crate::scroll::drag_end(surface, &view, vx, vy);
         }
-        Mode::Thumb(view, _) => {
-            crate::scroll::thumb_end(surface, &view);
-            // Move hit-tests before dragging. Up can move the thumb again,
-            // so refresh just this overlay against the final position.
-            if !cancelled && p.key == Key::Mouse && view.state().overlay_scrollbar.is_some() {
-                let inside = pick(&surface.input_root(), p.x, p.y, true)
-                    .is_some_and(|hit| holds(&view, &hit.view));
-                let position = inside.then(|| {
-                    let (x, y) = local(&view, p.x, p.y);
-                    point(Points(x), Points(y))
-                });
-                crate::scroll::overlay::hover(&view, position);
-                let mut hovered = surface.input.overlay_hovered.borrow_mut();
-                if !inside {
-                    hovered.retain(|v| v != &view);
-                } else if !hovered.contains(&view) {
-                    hovered.push(view);
-                }
-            }
-        }
+        Mode::Thumb(view, _) => finish_thumb(surface, &view, !cancelled && p.key == Key::Mouse),
         Mode::VirtualThumb(view, drag) => {
             drag.finish(surface, cancelled);
-            crate::scroll::thumb_end(surface, &view)
+            finish_thumb(surface, &view, !cancelled && p.key == Key::Mouse);
         }
         Mode::Idle | Mode::Free => {
             if let Some(mut press) = p.press.take() {
@@ -2793,6 +2774,35 @@ fn hover(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers, button: Op
     if !pressed {
         let item = hit.and_then(|h| h.item.map(|n| Item::Hosted(h.view, n)));
         set_hover_item(surface, item, (x, y), modifiers);
+    }
+}
+
+fn finish_thumb(surface: &Rc<Surface>, view: &NshView, released: bool) {
+    crate::scroll::thumb_end(surface, view);
+    if released {
+        refresh_thumb_hover(surface, view);
+    }
+}
+
+// Move hit-tests before dragging. Up or a later virtual page can move the
+// thumb again without another mouse event. Never replay the release position.
+pub(crate) fn refresh_thumb_hover(surface: &Rc<Surface>, view: &NshView) {
+    if view.state().overlay_scrollbar.is_none() {
+        return;
+    }
+    let position = surface.input.last.get().and_then(|(x, y)| {
+        let hit = pick(&surface.input_root(), x, y, true)?;
+        holds(view, &hit.view).then(|| {
+            let (x, y) = local(view, x, y);
+            point(Points(x), Points(y))
+        })
+    });
+    crate::scroll::overlay::hover(view, position);
+    let mut hovered = surface.input.overlay_hovered.borrow_mut();
+    if position.is_none() {
+        hovered.retain(|v| v != view);
+    } else if !hovered.contains(view) {
+        hovered.push(view.clone());
     }
 }
 
