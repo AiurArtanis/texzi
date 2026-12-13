@@ -142,6 +142,125 @@ impl MountedMotion {
     }
 }
 
+fn mount_switch(
+    runtime: &tokio::runtime::Runtime,
+    reduced: bool,
+) -> (Core<ApproxTextEngine>, MountedMotion, Rc<Shell>) {
+    let size = Size::new(px(960.0), px(640.0));
+    let mut core = Core::new(ApproxTextEngine, size);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        reduce_motion: reduced,
+        ..Default::default()
+    });
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::new::<SwitchWorkbench>(|| ()).tokens(crate::origami::initial_tokens()));
+    let mut mounted = MountedMotion::default();
+    mounted.collect(&mut core);
+    let shell = SHELL.take().unwrap();
+    (core, mounted, shell)
+}
+
+#[test]
+fn switching_back_before_the_body_fades_in_keeps_only_the_latest_editor_bound() {
+    for bookshelf in [false, true] {
+        for reduced in [false, true] {
+            BOOKSHELF.set(bookshelf);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let _entered = runtime.enter();
+            let (mut core, mut mounted, shell) = mount_switch(&runtime, reduced);
+            let first = inspect(&mut core, {
+                let s = shell.clone();
+                move || s.current().unwrap()
+            });
+            // Finish the initial mount. The next two real tab presses are 32 ms apart.
+            for frame in 0..=7 {
+                mounted.animator.tick_frame(frame as f64 * 0.016);
+            }
+            let mut previous = None;
+            for (label, original, mark, start, frames) in [
+                (SECOND, "second", "B", 1.0, 2),
+                (FIRST, "first", "A", 1.032, 12),
+            ] {
+                mounted.press(&mut core, label);
+                let wrapper = mounted.ids(CONTENT)[0];
+                let clock = mounted.clock(CONTENT, AnimationProp::Opacity);
+                let old = previous.replace(wrapper);
+                if let Some(id) = old {
+                    assert_ne!(id, wrapper);
+                    assert!(core.measure(id).is_none());
+                }
+                // Edit the current mounted editor before the first opacity tick.
+                let (doc, caret, scroll) = inspect(&mut core, {
+                    let s = shell.clone();
+                    let first = first.clone();
+                    move || {
+                        let doc = s.current().unwrap();
+                        assert_eq!(doc.name(), label);
+                        assert_eq!(Rc::ptr_eq(&first, &doc), label == FIRST);
+                        let api = doc.reference.api::<EditorApi>().unwrap();
+                        api.insert(mark.into());
+                        let after = doc.source.snapshot().unwrap();
+                        assert_eq!(after.rope.to_string(), format!("{mark}{original}"));
+                        assert_eq!(after.selections.ranges, [(1, 1)]);
+                        (doc, api.selections(), api.scroll_offset())
+                    }
+                });
+                mounted.collect(&mut core);
+                let mut samples = Vec::new();
+                for frame in 0..=frames {
+                    mounted.animator.tick_frame(start + frame as f64 * 0.016);
+                    let mut values = Vec::new();
+                    mounted.animator.write(
+                        |id| (id == wrapper || Some(id) == old).then_some(id),
+                        |id, v, _| values.push((id, v.opacity)),
+                    );
+                    let opacity = mounted.animator.value(clock);
+                    assert_eq!(values, [(wrapper, Some(opacity))]);
+                    if reduced || frame >= 6 {
+                        assert_eq!(opacity, 1.0);
+                    } else if frame == 0 {
+                        assert_eq!(opacity, 0.96);
+                    } else {
+                        assert!(opacity >= samples[frame - 1] && opacity <= 1.0);
+                        if frame <= 2 {
+                            assert!(opacity > samples[frame - 1] && opacity < 1.0);
+                        }
+                    }
+                    samples.push(opacity);
+                }
+                eprintln!(
+                    "bookshelf={bookshelf} reduced={reduced} {label} wrapper={wrapper} clock={clock} opacity={samples:?}"
+                );
+                mounted.collect(&mut core);
+                assert_eq!(mounted.clock(CONTENT, AnimationProp::Opacity), clock);
+                inspect(&mut core, {
+                    let s = shell.clone();
+                    move || {
+                        assert!(Rc::ptr_eq(&doc, &s.current().unwrap()));
+                        let api = doc.reference.api::<EditorApi>().unwrap();
+                        assert_eq!(api.selections(), caret);
+                        assert_eq!(api.scroll_offset(), scroll);
+                    }
+                });
+            }
+            inspect(&mut core, move || {
+                assert!(Rc::ptr_eq(&first, &shell.current().unwrap()));
+                assert_eq!(first.source.snapshot().unwrap().rope.to_string(), "Afirst");
+                let peer = shell
+                    .docs
+                    .with(|docs| docs.iter().find(|d| d.name() == SECOND).unwrap().clone());
+                assert_eq!(peer.source.snapshot().unwrap().rope.to_string(), "Bsecond");
+                assert!(peer.body.node().is_none());
+            });
+        }
+    }
+}
+
 #[test]
 fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() {
     for bookshelf in [false, true] {
@@ -152,21 +271,7 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
                 .build()
                 .unwrap();
             let _entered = runtime.enter();
-            let size = Size::new(px(960.0), px(640.0));
-            let mut core = Core::new(ApproxTextEngine, size);
-            core.set_environment(Environment {
-                os: Os::Windows,
-                window: size,
-                reduce_motion: reduced,
-                ..Default::default()
-            });
-            core.set_task_runtime(runtime.handle().clone());
-            core.mount_root(
-                &Root::new::<SwitchWorkbench>(|| ()).tokens(crate::origami::initial_tokens()),
-            );
-            let mut mounted = MountedMotion::default();
-            mounted.collect(&mut core);
-            let shell = SHELL.take().unwrap();
+            let (mut core, mut mounted, shell) = mount_switch(&runtime, reduced);
             let rail = mounted.clock(MARKER, AnimationProp::Transform(0));
             let accents = mounted.ids(ACCENT);
             assert_eq!(accents.len(), 2);
