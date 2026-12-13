@@ -2,7 +2,7 @@ use super::*;
 use crate::app_shell::reading_column_tests::{inspect, settle_layout};
 use nsh_core::{
     ApproxTextEngine, Core, MountItem, NodeId,
-    animation::{AnimationOp, AnimationProp, Driver},
+    animation::{AnimationId, AnimationOp, AnimationProp, Animator, Driver},
     element::{Environment, Root},
     platform::Os,
 };
@@ -56,14 +56,20 @@ struct MountedMotion {
     labels: BTreeMap<NodeId, String>,
     durations: BTreeMap<NodeId, f32>,
     bindings: BTreeMap<NodeId, Vec<(AnimationProp, NodeId)>>,
-    starts: Vec<(NodeId, f32, f32, Easing)>,
+    animator: Animator,
+    starts: Vec<(NodeId, f32, f32, Easing, AnimationId)>,
 }
 
 impl MountedMotion {
     fn collect(&mut self, core: &mut Core<ApproxTextEngine>) {
         self.focus.clear();
         self.starts.clear();
-        settle_layout(core, |item| match item {
+        settle_layout(core, |item| self.observe(item));
+    }
+
+    fn observe(&mut self, item: MountItem) {
+        self.animator.apply(&item);
+        match item {
             MountItem::Command {
                 id,
                 command: nsh_core::Command::Focus,
@@ -94,8 +100,8 @@ impl MountedMotion {
                         easing,
                         ..
                     },
-                ..
-            }) => self.starts.push((node, duration_ms, to, easing)),
+                animation,
+            }) => self.starts.push((node, duration_ms, to, easing, animation)),
             MountItem::Delete { id } => {
                 self.nodes.remove(&id);
                 self.labels.remove(&id);
@@ -103,7 +109,7 @@ impl MountedMotion {
                 self.bindings.remove(&id);
             }
             _ => {}
-        });
+        }
     }
 
     fn ids(&self, name: &str) -> Vec<NodeId> {
@@ -180,7 +186,11 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             );
             let paper = mounted.clock(CONTENT, AnimationProp::Opacity);
             assert_eq!(
-                mounted.starts.contains(&(paper, CONTENT_MS, 1.0, SETTLE)),
+                mounted
+                    .starts
+                    .iter()
+                    .any(|&(node, ms, to, easing, _)| (node, ms, to, easing)
+                        == (paper, CONTENT_MS, 1.0, SETTLE)),
                 !reduced
             );
             let next = inspect(&mut core, {
@@ -207,7 +217,10 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             assert_eq!(bounds.frame.size, next_bounds.frame.size);
             assert_eq!(bounds.page, next_bounds.page);
 
-            let mut destinations = Vec::new();
+            // Drive the mounted graph in seconds, independently of layout pumps.
+            let files = mounted.animator.value(rail);
+            let mut interrupted = None;
+            let mut outgoing = files;
             assert!(inspect(&mut core, {
                 let shell = shell.clone();
                 move || active_activity(&shell) == Some(Activity::Files)
@@ -225,14 +238,77 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
                     "{button} did not become the selected activity"
                 );
                 assert_eq!(mounted.clock(MARKER, AnimationProp::Transform(0)), rail);
-                let bound = mounted
-                    .starts
-                    .iter()
-                    .filter(|(node, _, _, _)| *node == rail);
-                for &(_, duration, to, easing) in bound {
-                    assert_eq!(duration, RAIL_MS);
-                    assert_eq!(easing, SETTLE);
-                    destinations.push(to);
+                let mut bound = mounted.starts.iter().filter(|(node, ..)| *node == rail);
+                let now = mounted.animator.value(rail);
+                if reduced {
+                    assert!(bound.next().is_none());
+                    if activity == Activity::Toolbox {
+                        assert!(now > files);
+                    } else {
+                        assert_eq!(now, files);
+                    }
+                    let times = if activity == Activity::Toolbox {
+                        [1.0, 1.016, 1.032]
+                    } else {
+                        [1.048, 1.176, 1.352]
+                    };
+                    for t in times {
+                        mounted.animator.tick_frame(t);
+                        assert_eq!(mounted.animator.value(rail), now);
+                    }
+                    eprintln!("bookshelf={bookshelf} reduced rail={rail} immediate={now}");
+                } else {
+                    let &(_, duration, to, easing, id) = bound.next().expect("one rail timing");
+                    assert!(bound.next().is_none());
+                    assert_eq!((duration, easing), (RAIL_MS, SETTLE));
+                    if activity == Activity::Toolbox {
+                        interrupted = Some(id);
+                        assert_eq!(now, files);
+                        mounted.animator.tick_frame(1.0);
+                        for t in [1.016, 1.032] {
+                            mounted.animator.tick_frame(t);
+                            let y = mounted.animator.value(rail);
+                            assert!(
+                                outgoing < y && y < to,
+                                "outgoing {outgoing} -> {y}, target {to}"
+                            );
+                            outgoing = y;
+                            eprintln!("bookshelf={bookshelf} t={t} rail={rail} y={y} target={to}");
+                        }
+                    } else {
+                        let old = interrupted.unwrap();
+                        assert_ne!(id, old);
+                        assert_eq!(to, files);
+                        assert_eq!(now, outgoing, "replacing the driver must not jump");
+                        let mut previous = now;
+                        // Cross both deadlines, then watch another full duration for a queued return.
+                        for frame in 1..=20 {
+                            mounted.animator.tick_frame(1.032 + frame as f64 * 0.016);
+                            let y = mounted.animator.value(rail);
+                            assert!(
+                                files <= y && y <= previous,
+                                "return {previous} -> {y}, target {files}"
+                            );
+                            if frame <= 2 {
+                                assert!(files < y && y < previous);
+                            }
+                            if frame >= 9 {
+                                assert_eq!(y, files);
+                            }
+                            previous = y;
+                        }
+                        let ends: Vec<_> = mounted
+                            .animator
+                            .finished
+                            .iter()
+                            .filter(|end| end.animation == old || end.animation == id)
+                            .map(|end| (end.animation, end.finished))
+                            .collect();
+                        assert_eq!(ends, [(old, false), (id, true)]);
+                        eprintln!(
+                            "bookshelf={bookshelf} rail={rail} retarget={now} final={previous} ends={ends:?}"
+                        );
+                    }
                 }
                 assert_eq!(
                     inspect(&mut core, {
@@ -242,13 +318,6 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
                     Some(next)
                 );
             }
-            if reduced {
-                assert!(destinations.is_empty());
-            } else {
-                assert_eq!(destinations.len(), 2);
-                assert!(destinations[0] > destinations[1]);
-            }
-
             mounted.press(&mut core, "资源管理器");
             assert!(inspect(&mut core, {
                 let shell = shell.clone();
@@ -256,7 +325,7 @@ fn workbench_switch_motion_retargets_one_rail_and_leaves_the_new_tab_editable() 
             }));
             mounted.press(&mut core, "文字工具箱");
             assert_eq!(mounted.clock(MARKER, AnimationProp::Transform(0)), rail);
-            assert!(!mounted.starts.iter().any(|(node, _, _, _)| *node == rail));
+            assert!(!mounted.starts.iter().any(|(node, ..)| *node == rail));
         }
     }
 }
