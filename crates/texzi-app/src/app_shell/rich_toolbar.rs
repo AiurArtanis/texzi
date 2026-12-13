@@ -305,8 +305,12 @@ impl ToolbarPress {
 fn toolbar_icon_button(
     tool: Tool,
     active: impl Fn() -> bool + Clone + 'static,
+    disabled: impl Fn() -> bool + Clone + 'static,
 ) -> nsh_base::ButtonElement {
+    let selected = active.clone();
+    let unavailable = disabled.clone();
     icon_button_base(29.0)
+        .disabled(disabled)
         .app_class("group")
         .accessibility_label(tool.label)
         .selected(active.clone())
@@ -338,6 +342,30 @@ fn toolbar_icon_button(
                         })
                     },
                 )
+                // Tint the animated SVG through its inherited currentColor.
+                .style_with(move |style| {
+                    if tool.glyph == LINK_GLYPH || unavailable() {
+                        return style;
+                    }
+                    if tokens().number("workbench-high-contrast") == Some(1.0) {
+                        let highlight = color("selected-text");
+                        return style
+                            .text_color(if selected() {
+                                highlight
+                            } else {
+                                color("ink-1")
+                            })
+                            .group_hover(|s| s.text_color(highlight))
+                            .group_active(|s| s.text_color(highlight));
+                    }
+                    if selected() {
+                        style
+                            .text_color(color("iris"))
+                            .group_active(|s| s.text_color(color("ink-1")))
+                    } else {
+                        style
+                    }
+                })
                 .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active)),
         )
 }
@@ -387,8 +415,8 @@ fn toolbar_action(
     let active = computed(move || {
         state.is_markdown() && selected_format(&state.gate, &state.source, tool.glyph)
     });
-    toolbar_icon_button(tool, move || active.get())
-        .disabled(move || unavailable.get().is_some())
+    let disabled = move || unavailable.get().is_some();
+    toolbar_icon_button(tool, move || active.get(), disabled)
         .accessibility_hint(move || unavailable.get())
         .on_press_down(move |_: &()| {
             pressed.replace(Some(Rc::new(ToolbarPress::capture(&down_shell, &down))));

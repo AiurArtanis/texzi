@@ -36,7 +36,7 @@ fn ToolbarActionFixture(props: FixtureProps) -> impl IntoElement {
         crate::origami::install(Default::default);
     }
     let selected = signal(props.selected);
-    toolbar_icon_button(TOOLS[props.index], move || selected.get())
+    toolbar_icon_button(TOOLS[props.index], move || selected.get(), || false)
         .on_press(move |_: &()| selected.update(|value| *value = !*value))
 }
 
