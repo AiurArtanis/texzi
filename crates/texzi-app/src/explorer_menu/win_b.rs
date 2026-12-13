@@ -938,6 +938,80 @@ mod tests {
     }
 
     #[test]
+    fn failed_final_seal_cannot_authorize_another_restore_after_restart() {
+        let mut overwritten = Vec::new();
+        for before in [Some(value(REG_SZ, "CV")), None] {
+            let applied = Value::append_b(before.as_ref()).unwrap();
+            let mut journal = serde_json::json!({
+                "before": before, "applied": applied, "confirmed": true
+            });
+            let owner: Ownership = serde_json::from_value(journal.clone()).unwrap();
+            let mut current = Some(applied.clone());
+            let wrote = Cell::new(false);
+            let attempts = Cell::new(0);
+            let err = owner
+                .restore(
+                    Some(&applied),
+                    Status::Managed,
+                    |next| {
+                        attempts.set(attempts.get() + 1);
+                        let encoded = serde_json::to_value(next)?;
+                        if wrote.get() {
+                            assert!(encoded["confirmed"].is_null());
+                            return Err(io::Error::other("final seal failed"));
+                        }
+                        journal = encoded;
+                        Ok(())
+                    },
+                    |expected, desired| {
+                        assert_eq!(attempts.get(), 1);
+                        assert_eq!(current.as_ref(), expected);
+                        assert_eq!(desired, before.as_ref());
+                        current = desired.cloned();
+                        assert!(!wrote.replace(true));
+                        Ok(())
+                    },
+                    || panic!("failed seal must not clear the record"),
+                )
+                .unwrap_err();
+            assert_eq!(err.to_string(), "final seal failed");
+            assert_eq!(attempts.get(), 2);
+            assert!(wrote.get());
+            assert_eq!(current, before);
+
+            // Another writer independently recreated the same bytes.
+            current = Some(applied.clone());
+            let reopened: Ownership = serde_json::from_value(journal).unwrap();
+            let status = reopened.status(current.as_ref()).unwrap();
+            let mut writes = 0;
+            let retry = reopened.restore(
+                Some(&applied),
+                Status::Interrupted,
+                |_| Ok(()),
+                |expected, desired| {
+                    assert_eq!(current.as_ref(), expected);
+                    writes += 1;
+                    current = desired.cloned();
+                    Ok(())
+                },
+                || Ok(()),
+            );
+            eprintln!("before={before:?} status={status:?} writes={writes} after={current:?}");
+            if writes != 0 {
+                overwritten.push(before);
+            } else {
+                assert!(retry.is_err());
+                assert_eq!(status, None);
+                assert_eq!(current, Some(applied));
+            }
+        }
+        assert!(
+            overwritten.is_empty(),
+            "external B overwritten: {overwritten:?}"
+        );
+    }
+
+    #[test]
     fn restore_does_not_seal_an_unverified_write_or_clear_on_failed_seal() {
         let own = Ownership {
             before: None,
