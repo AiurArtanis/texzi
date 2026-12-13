@@ -8,6 +8,8 @@ use nsh_core::{
 use std::{cell::Cell, fs, process::Stdio};
 
 const ROLE: &str = "TEXZI_TEST_NAMED_TRANSFER_ROLE";
+const LAUNCH_FAILURE: &str =
+    "app_shell::tab_handoff::named_commit::launch_failure_highlights_the_retained_source";
 const CASE: &str = "TEXZI_TEST_NAMED_TRANSFER_CASE";
 const ORIGINAL: &[u8] = b"alpha beta\r\n";
 const DRAFT: &[u8] = b"alXpha beta\r\n";
@@ -28,6 +30,9 @@ pub(super) fn launch_receiver(token: &Token) -> io::Result<Option<Child>> {
         return Ok(None);
     }
     let name = std::env::var(CASE).unwrap();
+    if name == LAUNCH_FAILURE {
+        return Err(io::Error::other("simulated launch failure"));
+    }
     Ok(Some(command(&name)?.env(ROLE, token.as_str()).spawn()?))
 }
 
@@ -106,7 +111,7 @@ fn NamedWindow() -> impl IntoElement {
                 typed.view_epoch,
                 serde_json::to_string(&session_recovery::EditorView::capture(&doc)).unwrap()
             );
-            send(&s, Target::Document(doc.id));
+            tab_drag::detach_mounted(&s, Target::Document(doc.id));
             assert!(s.handoff_pending.get());
             while s.handoff_pending.get() {
                 let _ = next_frame().await;
@@ -147,10 +152,19 @@ fn NamedWindow() -> impl IntoElement {
         }
         DONE.set(true);
     });
-    super::super::groups(shell)
+    view()
+        .size_full()
+        .flex_col()
+        .child(
+            view()
+                .h(px(36.))
+                .flex_row()
+                .child(super::super::workbench_tabs(shell.clone(), false)),
+        )
+        .child(view().flex_1().child(super::super::groups(shell)))
 }
 
-fn run(replace: bool) {
+fn run(replace: bool, launch_failure: bool) {
     if let Ok(role) = std::env::var(ROLE) {
         if role != "sender" {
             REPLACE.set(Some(replace));
@@ -168,13 +182,21 @@ fn run(replace: bool) {
             window: size,
             ..Default::default()
         });
-        core.mount_root(&Root::new::<NamedWindow>(|| ()));
+        core.mount_root(&Root::new::<NamedWindow>(|| ()).tokens(crate::origami::initial_tokens()));
         let deadline = Instant::now() + Duration::from_secs(28);
         while !DONE.get() {
             assert!(Instant::now() < deadline, "protocol timed out");
             core.run_component_tasks();
             core.run_frame(Instant::now());
-            let _ = core.commit();
+            if let Some(batch) = core.commit() {
+                for item in batch.items {
+                    if let nsh_core::MountItem::ViewProps { props, .. } = item
+                        && props.test_id.as_deref() == Some("texzi.tabs.detach-return")
+                    {
+                        eprintln!("RETURN_OUTLINE");
+                    }
+                }
+            }
             let mut events = Vec::new();
             core.take_events(&mut events);
             for event in events {
@@ -207,7 +229,9 @@ fn run(replace: bool) {
         .join(Token::random().unwrap().as_str());
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("origin.md"), ORIGINAL).unwrap();
-    let name = if replace {
+    let name = if launch_failure {
+        LAUNCH_FAILURE
+    } else if replace {
         "app_shell::tab_handoff::named_commit::replacement_after_acceptance_keeps_the_dirty_source"
     } else {
         "app_shell::tab_handoff::named_commit::unchanged_named_file_retires_only_after_final_commit"
@@ -223,12 +247,18 @@ fn run(replace: bool) {
     let log = String::from_utf8_lossy(&output.stderr);
     eprintln!("{log}");
     assert!(output.status.success() && !log.contains("panicked"));
-    assert!(log.contains("AFTER_ACCEPTED_RELEASED") && log.contains("same_bytes=true"));
+    assert_eq!(log.contains("RETURN_OUTLINE"), replace || launch_failure);
+    if launch_failure {
+        assert!(log.contains("simulated launch failure") && log.contains("SOURCE retained=true"));
+        assert!(!log.contains("AFTER_ACCEPTED_RELEASED"));
+    } else {
+        assert!(log.contains("AFTER_ACCEPTED_RELEASED") && log.contains("same_bytes=true"));
+    }
     assert_eq!(fs::read(dir.join("origin.md")).unwrap(), ORIGINAL);
     if replace {
         assert_eq!(fs::read(dir.join("old.md")).unwrap(), ORIGINAL);
         assert!(log.contains("RECEIVER FINAL=Abort") && log.contains("SOURCE retained=true"));
-    } else {
+    } else if !launch_failure {
         assert!(log.contains("RECEIVER FINAL=Commit") && log.contains("SOURCE retained=false"));
     }
     let temp = std::env::temp_dir().canonicalize().unwrap();
@@ -238,9 +268,14 @@ fn run(replace: bool) {
 
 #[test]
 fn replacement_after_acceptance_keeps_the_dirty_source() {
-    run(true)
+    run(true, false)
 }
 #[test]
 fn unchanged_named_file_retires_only_after_final_commit() {
-    run(false)
+    run(false, false)
+}
+
+#[test]
+fn launch_failure_highlights_the_retained_source() {
+    run(false, true)
 }

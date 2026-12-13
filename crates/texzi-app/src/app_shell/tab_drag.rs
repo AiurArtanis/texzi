@@ -47,6 +47,69 @@ struct Drag {
     destination: Option<Drop>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Origin {
+    sequence: u64,
+    target: Target,
+    anchor: ElementRef,
+    node: nsh_core::NodeId,
+}
+
+impl Origin {
+    fn capture(sequence: u64, target: Target, anchor: ElementRef) -> Option<Self> {
+        Some(Self {
+            sequence,
+            target,
+            anchor,
+            node: anchor.node()?,
+        })
+    }
+
+    pub(super) fn retained(self, shell: &Rc<Shell>) {
+        let state = &shell.tab_drag;
+        if shell.handoff_pending.get_untracked()
+            || state.sequence.get() != self.sequence
+            || !state.refs.borrow().contains(&(self.target, self.anchor))
+            || self.anchor.node() != Some(self.node)
+            || !tab_actions::exists(shell, self.target)
+        {
+            return;
+        }
+        state.returning.set(Some(self));
+        let weak = Rc::downgrade(shell);
+        set_timeout(std::time::Duration::from_millis(600), move || {
+            if let Some(shell) = weak.upgrade()
+                && shell.tab_drag.returning.get_untracked() == Some(self)
+            {
+                shell.tab_drag.returning.set(None);
+            }
+        });
+    }
+}
+
+fn return_outline() -> View {
+    let motion = !nsh_core::element::reduce_motion();
+    let expanded = signal(motion);
+    view()
+        .test_id("texzi.tabs.detach-return")
+        .absolute()
+        .inset_0()
+        .border(px(2.0))
+        .border_color(|| color("iris"))
+        .rounded(px(6.0))
+        .when(motion, |v| {
+            v.scale(move || if expanded.get() { 1.04 } else { 1.0 })
+                .on_layout(move |_: &Bounds<Points>| {
+                    if expanded.get_untracked() {
+                        expanded.set(false);
+                    }
+                })
+        })
+        .app_class("motion-safe:transition-transform motion-safe:duration-[110ms]")
+        .pointer_events(PointerEvents::None)
+        .accessible(false)
+}
+
 struct Zones {
     tabs: Vec<(Row, Bounds<Points>)>,
     strip: Option<Bounds<Points>>,
@@ -60,6 +123,7 @@ pub(super) struct State {
     refs: RefCell<Vec<(Target, ElementRef)>>,
     zones: RefCell<Option<Zones>>,
     drag: Signal<Option<Drag>>,
+    returning: Signal<Option<Origin>>,
     sequence: Cell<u64>,
 }
 
@@ -71,6 +135,7 @@ impl State {
             refs: RefCell::new(Vec::new()),
             zones: RefCell::new(None),
             drag: signal(None),
+            returning: signal(None),
             sequence: Cell::new(0),
         }
     }
@@ -232,6 +297,7 @@ fn resolve(
 fn start(shell: Rc<Shell>, source: Target, anchor: ElementRef, position: Point<Points>) {
     let state = &shell.tab_drag;
     cancel(&shell);
+    state.returning.set(None);
     if source == Target::Settings {
         shell.settings_view.begin_tab_drag();
     }
@@ -338,7 +404,11 @@ fn release(shell: &Rc<Shell>, position: Point<Points>) {
     match drag.destination {
         Some(Drop::Reorder { before, .. }) => tab_actions::move_before(shell, drag.source, before),
         Some(Drop::Split { edge, .. }) => shell.request_tab_split(drag.source, edge),
-        Some(Drop::Detach) => shell.request_tab_detach(drag.source),
+        Some(Drop::Detach) => tab_handoff::send(
+            shell,
+            drag.source,
+            Origin::capture(drag.sequence, drag.source, drag.anchor),
+        ),
         None => {}
     }
 }
@@ -354,6 +424,14 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View 
             .retain(|(_, anchor)| *anchor != here);
         if dead
             .tab_drag
+            .returning
+            .get_untracked()
+            .is_some_and(|origin| origin.anchor == here)
+        {
+            dead.tab_drag.returning.set(None);
+        }
+        if dead
+            .tab_drag
             .drag
             .get_untracked()
             .is_some_and(|drag| drag.anchor == here)
@@ -361,6 +439,7 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View 
             cancel(&dead);
         }
     });
+    let returning = shell.tab_drag.returning;
     let ask = shell.clone();
     let begin = shell.clone();
     let next = shell.clone();
@@ -384,6 +463,14 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View 
     });
     trigger
         .element_ref(&here)
+        .child(when(
+            move || {
+                returning
+                    .get()
+                    .is_some_and(|origin| origin.target == target && origin.anchor == here)
+            },
+            return_outline,
+        ))
         .translate_x(move || DefiniteLength::from(px(shift.get().0)))
         .translate_y(move || DefiniteLength::from(px(shift.get().1)))
         .app_class("motion-safe:transition-transform motion-safe:duration-[110ms]")
@@ -513,11 +600,179 @@ fn detach_preview(shell: &Shell, drag: Drag) -> impl IntoElement {
 }
 
 #[cfg(test)]
+pub(super) fn detach_mounted(shell: &Rc<Shell>, target: Target) {
+    let anchor = shell
+        .tab_drag
+        .refs
+        .borrow()
+        .iter()
+        .find(|(t, a)| *t == target && a.node().is_some())
+        .unwrap()
+        .1;
+    start(shell.clone(), target, anchor, point(px(30.0), px(12.0)));
+    release(shell, point(px(-80.0), px(12.0)));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     thread_local! {
         static DRAG_SOURCE: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static SHELF: Cell<bool> = const {Cell::new(false)};
+    }
+    #[component]
+    fn ReturnFixture() -> impl IntoElement {
+        let shell = Shell::new();
+        let shelf = SHELF.get();
+        shell.settings.apply(
+            settings::WORKBENCH_LAYOUT,
+            None,
+            Some(if shelf { "bookshelf" } else { "modern" }.into()),
+        );
+        shell.settings_tab.set(SettingsTab::Inactive);
+        DRAG_SOURCE.set(Some(shell.clone()));
+        view()
+            .size_full()
+            .when(!shelf, |v| v.flex_row())
+            .child(workbench_tabs(shell, shelf))
+    }
+
+    #[test]
+    fn only_the_live_source_tab_gets_a_motion_safe_return_outline() {
+        use crate::app_shell::reading_column_tests::{inspect, settle_layout};
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, TransformKind,
+            element::{Environment, Root},
+        };
+        for shelf in [false, true] {
+            for reduced in [false, true] {
+                SHELF.set(shelf);
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                let _guard = runtime.enter();
+                let window = size(px(900.), px(640.));
+                let mut core = Core::new(ApproxTextEngine, window);
+                core.set_environment(Environment {
+                    window,
+                    os: nsh_core::platform::Os::Windows,
+                    reduce_motion: reduced,
+                    ..Default::default()
+                });
+                core.set_class_environment(nsh_core::tailwind::ClassEnvironment {
+                    reduce_motion: reduced,
+                    ..Default::default()
+                });
+                core.set_task_runtime(runtime.handle().clone());
+                core.mount_root(
+                    &Root::new::<ReturnFixture>(|| ()).tokens(crate::origami::initial_tokens()),
+                );
+                settle_layout(&mut core, |_| {});
+                let shell = DRAG_SOURCE.take().unwrap();
+                let capture = |shell: &Rc<Shell>, target| {
+                    let anchor = shell
+                        .tab_drag
+                        .refs
+                        .borrow()
+                        .iter()
+                        .find(|(t, a)| *t == target && a.node().is_some())
+                        .unwrap()
+                        .1;
+                    Origin::capture(shell.tab_drag.sequence.get(), target, anchor).unwrap()
+                };
+                let (doc, settings) = inspect(&mut core, {
+                    let shell = shell.clone();
+                    move || {
+                        let doc = capture(&shell, Target::Document(shell.primary().unwrap().id));
+                        let settings = capture(&shell, Target::Settings);
+                        shell.handoff_pending.set(true);
+                        doc.retained(&shell);
+                        assert!(shell.tab_drag.returning.get().is_none());
+                        shell.handoff_pending.set(false);
+                        (doc, settings)
+                    }
+                });
+                let target = if shelf { settings } else { doc };
+                let before = core.measure(target.node).unwrap().frame;
+                inspect(&mut core, {
+                    let shell = shell.clone();
+                    move || target.retained(&shell)
+                });
+                let mut parents = BTreeMap::new();
+                let mut styles = Vec::new();
+                let mut rings = Vec::new();
+                settle_layout(&mut core, |item| match item {
+                    MountItem::Insert { parent, child, .. } => {
+                        parents.insert(child, parent);
+                    }
+                    MountItem::ViewProps { id, props }
+                        if props.test_id.as_deref() == Some("texzi.tabs.detach-return") =>
+                    {
+                        rings.push(id)
+                    }
+                    MountItem::ViewStyle { id, style } => styles.push((id, style)),
+                    MountItem::Command {
+                        command: nsh_core::Command::Focus,
+                        ..
+                    } => panic!("return feedback moved focus"),
+                    _ => {}
+                });
+                rings.dedup();
+                assert_eq!(rings.len(), 1);
+                let ring = rings[0];
+                assert_eq!(parents[&ring], target.node);
+                assert_eq!(core.measure(target.node).unwrap().frame, before);
+                let frames: Vec<_> = styles
+                    .iter()
+                    .filter(|(id, _)| *id == ring)
+                    .map(|(_, s)| s)
+                    .collect();
+                assert!(!frames.is_empty());
+                let scale = |s: &nsh_core::ViewStyle| {
+                    s.transform
+                        .ops()
+                        .iter()
+                        .find(|op| op.kind == TransformKind::Scale)
+                        .map_or(1., |op| op.value)
+                };
+                assert_eq!(scale(frames.last().unwrap()), 1.);
+                if reduced {
+                    assert!(
+                        frames
+                            .iter()
+                            .all(|s| scale(s) == 1. && s.transition.is_none())
+                    );
+                } else {
+                    assert!(
+                        frames
+                            .iter()
+                            .any(|s| scale(s) > 1. && s.transition.is_some())
+                    );
+                }
+                inspect(&mut core, move || {
+                    start(
+                        shell.clone(),
+                        doc.target,
+                        doc.anchor,
+                        point(px(10.), px(10.)),
+                    );
+                    cancel(&shell);
+                    target.retained(&shell);
+                    assert!(shell.tab_drag.returning.get().is_none());
+                    let closing = capture(&shell, Target::Settings);
+                    shell.settings_tab.set(SettingsTab::Closed);
+                    closing.retained(&shell);
+                    assert!(shell.tab_drag.returning.get().is_none());
+                });
+                settle_layout(&mut core, |_| {});
+                assert!(core.measure(ring).is_none());
+            }
+        }
     }
 
     #[component]

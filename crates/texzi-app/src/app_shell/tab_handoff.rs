@@ -332,7 +332,7 @@ async fn prepare_peer(origin: &Document, peer: &Document, payload: &mut Payload)
     Ok(())
 }
 
-pub(super) fn send(shell: &Rc<Shell>, target: Target) {
+pub(super) fn send(shell: &Rc<Shell>, target: Target, origin: Option<tab_drag::Origin>) {
     if !valid_shell(shell) || !tab_actions::exists(shell, target) {
         return;
     }
@@ -464,6 +464,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                             })
                 }
             };
+            let mut confirmed_return = false;
             let started = async {
                 protection?;
                 if !is_unchanged() {
@@ -479,7 +480,7 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                         return Err(io::Error::other("原标签已更改，请重试"));
                     }
                 }
-                blocking(move || {
+                let launch = blocking(move || {
                     let offer = Offer::create(&payload, &body)?;
                     #[cfg(test)]
                     if let Some(child) = named_commit::launch_receiver(offer.token())? {
@@ -491,7 +492,10 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                     Ok::<_, io::Error>((offer, child))
                 })
                 .await
-                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
+                // A worker failure alone does not prove whether a child started.
+                confirmed_return = launch.is_err();
+                launch
             }
             .await;
             let result = match started {
@@ -525,13 +529,13 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                         .await
                         {
                             Ok(Decision::Commit) => sent = Ok(()),
-                            Ok(Decision::Abort) => {}
+                            Ok(Decision::Abort) => confirmed_return = true,
                             _ => return,
                         }
                     }
                     if sent.is_err() {
                         if !publishing_final {
-                            let _ = offer.abort();
+                            confirmed_return = offer.abort().is_ok();
                         }
                         let _ = std::thread::Builder::new()
                             .name("tab-handoff-cleanup".into())
@@ -545,7 +549,11 @@ pub(super) fn send(shell: &Rc<Shell>, target: Target) {
                 }
                 Err(error) => Err(error),
             };
+            let retained = confirmed_return && is_unchanged();
             shell.handoff_pending.set(false);
+            if retained && let Some(origin) = origin {
+                origin.retained(&shell);
+            }
             if result.is_ok() {
                 retire_source(&shell, target);
             }
@@ -1029,7 +1037,7 @@ mod tests {
         assert!(!same_local_document(&doc, &mismatched));
         for target in [Target::Document(doc.id), Target::Secondary(doc.id)] {
             assert!(has_other_view(&shell, target));
-            send(&shell, target);
+            send(&shell, target, None);
             assert!(!shell.handoff_pending.get());
             assert!(shell.notice.get().contains("属于同一文档"));
             assert!(

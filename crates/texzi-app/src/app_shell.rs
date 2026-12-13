@@ -3079,10 +3079,6 @@ impl Shell {
         session_recovery::checkpoint(self, true);
     }
 
-    fn request_tab_detach(self: &Rc<Self>, target: tab_actions::Target) {
-        tab_handoff::send(self, target);
-    }
-
     fn mount_split(self: &Rc<Self>, doc: &Rc<Document>, down: bool) -> Option<Rc<Document>> {
         if !doc.editable_body_ready() || self.split.get().is_some() {
             return None;
