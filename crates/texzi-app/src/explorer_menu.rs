@@ -273,6 +273,72 @@ fn registered_exe(value: &OsStr, suffix: &str) -> Option<PathBuf> {
     (path.is_absolute() && path.file_name()?.eq_ignore_ascii_case(GUI_EXE)).then_some(path)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Verb {
+    title: Option<OsString>,
+    icon: Option<OsString>,
+    command: Option<OsString>,
+    flags: [bool; 2],
+    counts: (u32, u32),
+}
+
+impl Verb {
+    fn read(key: &str) -> io::Result<Option<Self>> {
+        let Some(root) = Key::open(key)? else {
+            return Ok(None);
+        };
+        let command_key = Key::open(&format!(r"{key}\command"))?;
+        let command = if let Some(child) = command_key {
+            let command = child.string(None)?;
+            if command.is_none() && child.has_value("")? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "无法识别已有命令的类型或内容",
+                ));
+            }
+            command
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            title: root.string(None)?,
+            icon: root.string(Some(ICON))?,
+            command,
+            flags: [
+                root.has_value(VISIBILITY_FLAGS[0])?,
+                root.has_value(VISIBILITY_FLAGS[1])?,
+            ],
+            counts: root.counts()?,
+        }))
+    }
+
+    fn signed(&self, path: &Path) -> bool {
+        self.title.as_deref() == Some(OsStr::new(LABEL))
+            && self.icon.as_ref() == Some(&quoted_exe(path, ICON_INDEX))
+    }
+
+    fn executable(&self) -> Option<PathBuf> {
+        registered_exe(self.command.as_deref()?, WORKSPACE_ARGUMENTS)
+    }
+
+    fn permits(&self, expected: &ExpectedExe, install: Option<&Path>) -> bool {
+        if let Some(path) = self.executable() {
+            if is_ordinary_shell_exe(&path) {
+                return install.is_some() || expected.matches(&path) || self.signed(&path);
+            }
+            return path == expected.path && ordinary_shell_path(&path).is_some();
+        }
+        // Only repair our exact interrupted install or the known old %V spelling.
+        let Some(path) = install else { return false };
+        match &self.command {
+            None => self.counts == (0, 0) || (self.counts == (0, 2) && self.signed(path)),
+            Some(value) => {
+                self.signed(path) && value == &quoted_exe(&expected.path, r#" "--workspace" "%V""#)
+            }
+        }
+    }
+}
+
 struct Registry<'a> {
     classes: &'a str,
 }
@@ -387,44 +453,97 @@ impl Registry<'_> {
             ));
         }
         let shell_path = expected.shell_path()?;
-        let icon = quoted_exe(&shell_path, ICON_INDEX);
-        let command = quoted_exe(&shell_path, WORKSPACE_ARGUMENTS);
-        for verb in VERBS {
-            let key = self.key(verb);
-            let command_key = format!(r"{key}\command");
-            let write = |key: &str, name, value: &OsStr| {
-                set_string(key, name, value)
-                    .map_err(|error| MenuValue::new(key, name).error("无法写入右键入口", error))
-            };
-            write(&key, None, OsStr::new(LABEL))?;
-            write(&key, Some(ICON), &icon)?;
-            // Only remove visibility flags if the existing, ordinary command
-            // already points to this package before updating the command.
-            let previous = read_string(&command_key, None).map_err(|error| {
-                MenuValue::new(&command_key, None).error("无法读取右键入口", error)
-            })?;
-            if previous
-                .as_deref()
-                .and_then(|value| registered_exe(value, WORKSPACE_ARGUMENTS))
-                .is_some_and(|path| is_ordinary_shell_exe(&path) && expected.matches(&path))
-            {
-                for name in VISIBILITY_FLAGS {
-                    delete_value(&key, name).map_err(|error| {
-                        MenuValue::new(&key, Some(name)).error("无法修复右键入口", error)
-                    })?;
-                }
-            }
-            write(&command_key, None, &command)?;
-        }
-        self.status(expected)
+        self.update(expected, Some(&shell_path))
     }
 
     fn uninstall(&self, expected: &ExpectedExe) -> Result<MenuStatus, MenuError> {
-        let [folder, background] = VERBS.map(|verb| {
-            let key = self.key(verb);
-            delete_tree(&key).map_err(|error| MenuError::new("无法移除右键入口", key, error))
-        });
-        folder.and(background)?;
+        self.update(expected, None)
+    }
+
+    fn update(
+        &self,
+        expected: &ExpectedExe,
+        install: Option<&Path>,
+    ) -> Result<MenuStatus, MenuError> {
+        let keys = VERBS.map(|verb| self.key(verb));
+        let read = |key: &str| {
+            Verb::read(key).map_err(|e| MenuValue::new(key, None).error("无法读取右键入口", e))
+        };
+        let initial = [read(&keys[0])?, read(&keys[1])?];
+        let conflict = |key: &str| {
+            MenuValue::new(key, None).error(
+                "无法更改右键入口",
+                io::Error::other("已有命令不属于 Texzi 或在操作期间发生变化"),
+            )
+        };
+        for (key, entry) in keys.iter().zip(&initial) {
+            if entry
+                .as_ref()
+                .is_some_and(|v| !v.permits(expected, install))
+            {
+                return Err(conflict(key));
+            }
+        }
+
+        // HKCU has no cross-key transaction here. Check both before writing,
+        // then recheck each side just before its first change.
+        for (key, entry) in keys.iter().zip(initial) {
+            if read(key)? != entry {
+                return Err(conflict(key));
+            }
+            let command_key = format!(r"{key}\command");
+            let remove = |key: &str, name: Option<&'static str>| {
+                delete_value(key, name.unwrap_or(""))
+                    .map_err(|e| MenuValue::new(key, name).error("无法移除右键入口值", e))
+            };
+            if let Some(path) = install {
+                let write = |key: &str, name, value: &OsStr| {
+                    set_string(key, name, value)
+                        .map_err(|e| MenuValue::new(key, name).error("无法写入右键入口", e))
+                };
+                let before = entry.as_ref();
+                let command = quoted_exe(path, WORKSPACE_ARGUMENTS);
+                let icon = quoted_exe(path, ICON_INDEX);
+                if before.and_then(|v| v.command.as_ref()) != Some(&command) {
+                    write(&command_key, None, &command)?;
+                }
+                if before.and_then(|v| v.title.as_deref()) != Some(OsStr::new(LABEL)) {
+                    write(key, None, OsStr::new(LABEL))?;
+                }
+                if before.and_then(|v| v.icon.as_ref()) != Some(&icon) {
+                    write(key, Some(ICON), &icon)?;
+                }
+                // Migration from another package does not authorize flag removal.
+                if let Some(previous) = before.filter(|v| {
+                    v.executable()
+                        .is_some_and(|p| is_ordinary_shell_exe(&p) && expected.matches(&p))
+                }) {
+                    for (name, present) in VISIBILITY_FLAGS.into_iter().zip(previous.flags) {
+                        if present {
+                            remove(key, Some(name))?;
+                        }
+                    }
+                }
+            } else if let Some(verb) = entry {
+                let path = verb.executable().ok_or_else(|| conflict(key))?;
+                remove(&command_key, None)?;
+                for (name, value) in [
+                    (Some(ICON), quoted_exe(&path, ICON_INDEX)),
+                    (None, OsString::from(LABEL)),
+                ] {
+                    if read_string(key, name)
+                        .map_err(|e| MenuValue::new(key, name).error("无法读取右键入口", e))?
+                        .as_ref()
+                        == Some(&value)
+                    {
+                        remove(key, name)?;
+                    }
+                }
+                for leaf in [&command_key, key] {
+                    prune_empty(leaf).map_err(|e| MenuError::new("无法移除右键入口", leaf, e))?;
+                }
+            }
+        }
         self.status(expected)
     }
 }
@@ -465,6 +584,22 @@ unsafe extern "system" {
         data: *const c_void,
         size: u32,
     ) -> i32;
+    fn RegQueryInfoKeyW(
+        key: Hkey,
+        class: *mut u16,
+        class_len: *mut u32,
+        reserved: *mut u32,
+        subkeys: *mut u32,
+        max_key: *mut u32,
+        max_class: *mut u32,
+        values: *mut u32,
+        max_name: *mut u32,
+        max_data: *mut u32,
+        security: *mut u32,
+        last_write: *mut c_void,
+    ) -> i32;
+    fn RegDeleteKeyW(root: Hkey, subkey: *const u16) -> i32;
+    #[cfg(test)]
     fn RegDeleteTreeW(root: Hkey, subkey: *const u16) -> i32;
     fn RegDeleteKeyValueW(root: Hkey, subkey: *const u16, name: *const u16) -> i32;
 }
@@ -494,6 +629,32 @@ impl Key {
             0 => Ok(Some(Self(key))),
             code if missing(code) => Ok(None),
             code => Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+
+    fn counts(&self) -> io::Result<(u32, u32)> {
+        let (mut children, mut values) = (0, 0);
+        // SAFETY: query both counts on a live handle, omitting optional outputs.
+        let code = unsafe {
+            RegQueryInfoKeyW(
+                self.0,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut children,
+                null_mut(),
+                null_mut(),
+                &mut values,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if code == 0 {
+            Ok((children, values))
+        } else {
+            Err(io::Error::from_raw_os_error(code))
         }
     }
 
@@ -611,6 +772,24 @@ fn set_string(path: &str, name: Option<&str>, value: &OsStr) -> io::Result<()> {
     }
 }
 
+fn prune_empty(path: &str) -> io::Result<()> {
+    let Some(key) = Key::open(path)? else {
+        return Ok(());
+    };
+    if key.counts()? != (0, 0) {
+        return Ok(());
+    }
+    let path = wide_z(path);
+    // SAFETY: a terminated HKCU path. Never remove a subtree.
+    let code = unsafe { RegDeleteKeyW(HKCU, path.as_ptr()) };
+    if code == 0 || missing(code) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(code))
+    }
+}
+
+#[cfg(test)]
 fn delete_tree(path: &str) -> io::Result<()> {
     let path = wide_z(path);
     // SAFETY: path is a NUL-terminated subkey below HKCU.
@@ -645,6 +824,36 @@ fn notify_explorer() {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn foreign_and_ambiguous_verbs_do_not_authorize_changes() {
+        let current = Path::new(r"D:\Texzi\texzi-app.exe");
+        let expected = ExpectedExe {
+            path: current.to_owned(),
+            is_file: true,
+        };
+        let mut verb = Verb {
+            title: Some(OsString::from(LABEL)),
+            icon: Some(quoted_exe(current, ICON_INDEX)),
+            command: None,
+            counts: (0, 2),
+            flags: [false; 2],
+        };
+        assert!(verb.permits(&expected, Some(current)));
+        assert!(!verb.permits(&expected, None));
+        for command in [
+            quoted_exe(Path::new(r"D:\Other\editor.exe"), WORKSPACE_ARGUMENTS),
+            quoted_exe(current, r#" "--workspace" "%V\." --other"#),
+            quoted_exe(Path::new(r"..\texzi-app.exe"), WORKSPACE_ARGUMENTS),
+            quoted_exe(Path::new(r"D:\other.\texzi-app.exe"), WORKSPACE_ARGUMENTS),
+        ] {
+            verb.command = Some(command);
+            assert!(!verb.permits(&expected, Some(current)));
+            assert!(!verb.permits(&expected, None));
+        }
+        verb.command = Some(quoted_exe(current, WORKSPACE_ARGUMENTS));
+        assert!(verb.permits(&expected, None));
+    }
 
     struct Scratch {
         key: String,
