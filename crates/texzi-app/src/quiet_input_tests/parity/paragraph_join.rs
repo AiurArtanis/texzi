@@ -166,3 +166,30 @@ fn joining_code_and_plain_text_keeps_the_complete_code_fence() {
     });
     run_case(&case, "\r\n");
 }
+
+fn join_setext_code(key: &str, caret: usize) {
+    let source = "标 __保留__ `甲`\n=====\n\n`乙` 正 &amp;\n\n邻 __未变__";
+    let joined = "标 __保留__ `甲乙` 正 &amp;\n=====\n\n邻 __未变__";
+    let disk = |text: &str| format!("\u{feff}{}", text.replace("\n=====", "\r\n====="));
+    let original = disk(source);
+    let expected = disk(joined);
+    assert_eq!((original.len(), expected.len()), (63, 59));
+    let case = json!({
+        "id":"P85-setext-code-join", "source":source, "originalDisk":original,
+        "caretByte":caret, "exactKeySequence":true, "requiresEdit":true,
+        "steps":[{"key":key,"ownUndo":true,"save":true}],
+        "stageDisks":{"step-1-save":expected,"save-final":expected,"undo-0":original,"redo-1":expected},
+        "finalDisk":expected,"untouchedSuffix":"\n\n邻 __未变__",
+    });
+    run_case(&case, "mixed");
+}
+
+#[test]
+fn backspace_joins_setext_code_without_changing_the_underline_eol() {
+    join_setext_code("backspace", 29);
+}
+
+#[test]
+fn delete_joins_setext_code_without_changing_the_underline_eol() {
+    join_setext_code("delete", 19);
+}
