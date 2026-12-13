@@ -1030,6 +1030,7 @@ fn mouse_selection(editors: &[bool], refocus: bool) {
             pointer.release(&mut core, at, 1);
             mounted.settle(&mut core);
             let released = observe(&mut core);
+            assert_eq!(released.2, [(offset(24, 4), offset(24, 4))]);
             assert!((released.0 - before.0).abs() <= 1.0);
             mounted.key(&mut core, "right");
             mounted.settle(&mut core);
