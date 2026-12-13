@@ -109,7 +109,12 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
     // the root insets both together and the sink stays in the viewport's
     // coordinates. Both use `flex_auto` so an editor without a height is as
     // tall as its document, and past its `max-height` it scrolls.
-    let scroller = scroll();
+    let outline = rv.clone();
+    let scroller = scroll().on(EventKind::NativeEvent, move |event: &EventPayload| {
+        if let EventPayload::Native { name, data } = event {
+            outline.outline_receipt(name, data);
+        }
+    });
     let overlay = props
         .native_overlay_scrollbar
         .get_untracked()
@@ -564,6 +569,41 @@ fn block_at(tree: &super::controller::Tree, items: &[BlockItem], position: usize
     })
 }
 
+pub(super) fn unmeasured_text(rv: &Rv, position: usize) -> Option<u64> {
+    // The dual-window renderer already mounts its destination.
+    if rv.tree.borrow().children.get(&DOC)?.len() > WINDOWED_BLOCKS {
+        return None;
+    }
+    let geo = rv.geo.borrow();
+    let id = geo.text_at(position)?;
+    let text = geo.texts.get(&id)?;
+    if text.map.size == 0 || text.geometry.is_some() || !text.lines.is_empty() {
+        return None;
+    }
+    Some(id)
+}
+
+/// A cached text frame alone is not proof that the target page has laid out.
+pub(super) fn outline_measured(rv: &Rv, position: usize) -> bool {
+    let tree = rv.tree.borrow();
+    let Some(items) = tree.children.get(&DOC) else {
+        return false;
+    };
+    let at = block_at(&tree, items, position);
+    let Some(item) = items.get(at) else {
+        return false;
+    };
+    let geo = rv.geo.borrow();
+    geo.frames.contains_key(&item.id)
+        && (items.len() <= WINDOWED_BLOCKS || rv.block_heights.borrow().measured(at))
+        && geo
+            .text_at(position)
+            .and_then(|id| geo.texts.get(&id))
+            .is_some_and(|text| {
+                text.map.size == 0 || text.geometry.is_some() || !text.lines.is_empty()
+            })
+}
+
 /// Bring a distant caret into the stored block window before reading its layout.
 pub(super) fn reveal_unmounted_block(rv: &Rv, position: usize) -> bool {
     let y = {
@@ -646,7 +686,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem], y: f32) -> Window {
     }
 }
 
-/// During a Windows thumb handoff, two distant ranges share the same
+/// During thumb or outline navigation, two distant ranges share the same
 /// document flow. Represent the blocks between them by one spacer.
 #[derive(Clone, PartialEq)]
 struct MountedWindows {
@@ -697,17 +737,32 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
             .map(Vec::as_slice)
             .unwrap_or_default();
         let shown = doc_window(&window_rv, items, window_rv.scroll_y.get().0);
-        let next = window_rv.thumb.destination_fraction.get().map(|fraction| {
-            // The thumb is a fraction of the current track. New measurements
-            // can change the estimated document length during this handoff.
-            let height = window_rv.block_heights.borrow().prefix(items.len()) as f32;
-            let max = (height - window_rv.viewport.get().height.0).max(0.0);
-            doc_window(&window_rv, items, max * fraction)
-        });
+        let destination = window_rv.outline.get();
+        let next = window_rv
+            .thumb
+            .destination_fraction
+            .get()
+            .map(|fraction| {
+                // The thumb is a fraction of the current track. New measurements
+                // can change the estimated document length during this handoff.
+                let height = window_rv.block_heights.borrow().prefix(items.len()) as f32;
+                let max = (height - window_rv.viewport.get().height.0).max(0.0);
+                doc_window(&window_rv, items, max * fraction)
+            })
+            .or_else(|| {
+                let position = destination.as_ref()?.head;
+                if items.len() <= WINDOWED_BLOCKS {
+                    return None;
+                }
+                let at = block_at(&tree, items, position);
+                let y = window_rv.block_heights.borrow().prefix(at) as f32;
+                Some(doc_window(&window_rv, items, y))
+            });
         let ranges = next
             .as_ref()
             .map(|to| (shown.start, shown.end, to.start, to.end));
         if trace
+            && destination.is_none()
             && traced_ranges.replace(ranges) != ranges
             && let Some(to) = &next
         {
@@ -1807,33 +1862,63 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> AnyElement {
         let it = item.get();
         placeholder_text(&ph_rv, &it)
     });
-    let (lines_rv, spans_rv, sel_rv) = (rv.clone(), rv.clone(), rv.clone());
-    // The text's box: its selection boxes, then the text over them.
-    let text = text("")
-        // The engine's layout: its lines without the placeholders of
-        // spans' padding, so their offsets are the text's, and its own hit
-        // testing, caret edges and range boxes.
-        .on_text_layout(move |g: &nsh_core::TextGeometry| {
-            lines_rv.set_lines(id, g.lines(), g.clone());
+    let sel_rv = rv.clone();
+    let leaf_rv = rv.clone();
+    let make_text = move || {
+        let (lines_rv, spans_rv) = (leaf_rv.clone(), leaf_rv.clone());
+        // The text's box: its selection boxes, then the text over them.
+        text("")
+            // The engine's layout: its lines without the placeholders of
+            // spans' padding, so their offsets are the text's, and its own hit
+            // testing, caret edges and range boxes.
+            .on_text_layout(move |g: &nsh_core::TextGeometry| {
+                lines_rv.set_lines(id, g.lines(), g.clone());
+            })
+            .child(dynamic(move || {
+                let inline = content.get();
+                let image_card =
+                    item.with(|item| RichEditorClasses::is_image_paragraph(&item.node));
+                let mut list = spans(&spans_rv, inline.pieces.clone(), id, image_card);
+                if inline.pieces == [Piece::Filler]
+                    && let Some(label) = placeholder.get()
+                {
+                    list.push(
+                        part(
+                            text(label).text_color(move || theme().muted_foreground),
+                            &spans_rv,
+                            Part::Placeholder,
+                        )
+                        .into_element(),
+                    );
+                }
+                list
+            }))
+    };
+    let text = if block.node.ty().name() == "heading" && os() == nsh_core::platform::Os::Windows {
+        let outline = rv.outline;
+        let destination =
+            computed(move || outline.get().filter(|request| request.measure == Some(id)));
+        dynamic(move || {
+            let Some(request) = destination.get() else {
+                return make_text().into_element();
+            };
+            // An offscreen command creates this text, but Core can reclaim
+            // it before flush_text beyond three viewports. Give only this
+            // leaf an intrinsic culling scope until the navigation ends.
+            // The block, selection, input and outer scroller stay mounted.
+            let leaf = element_ref();
+            request.leaf.set(Some(leaf));
+            scroll()
+                .scrollable(false)
+                .scrollbar(false)
+                .keyboard_taps(KeyboardTaps::Always)
+                .flex_shrink_0()
+                .child(make_text().element_ref(&leaf))
+                .into_element()
         })
-        .child(dynamic(move || {
-            let inline = content.get();
-            let image_card = item.with(|item| RichEditorClasses::is_image_paragraph(&item.node));
-            let mut list = spans(&spans_rv, inline.pieces.clone(), id, image_card);
-            if inline.pieces == [Piece::Filler]
-                && let Some(label) = placeholder.get()
-            {
-                list.push(
-                    part(
-                        text(label).text_color(move || theme().muted_foreground),
-                        &spans_rv,
-                        Part::Placeholder,
-                    )
-                    .into_element(),
-                );
-            }
-            list
-        }));
+    } else {
+        make_text().into_element()
+    };
     let body = view()
         .relative()
         .child(selection_rects(sel_rv.clone(), id))

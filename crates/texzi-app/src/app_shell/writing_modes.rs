@@ -164,6 +164,11 @@ impl State {
 }
 
 impl Shell {
+    pub(super) fn active_typewriter_generation(&self) -> Option<u64> {
+        let state = self.writing_modes.typewriter.get();
+        state.enabled.then_some(state.generation)
+    }
+
     pub(super) fn writing_mode_checks(&self) -> [(&'static str, bool); 3] {
         Mode::ALL.map(|mode| (mode.command(), self.writing_mode_active(mode)))
     }
@@ -498,7 +503,11 @@ pub(super) fn editor_layer(
             }
             if request.2 {
                 if let Some(api) = doc.rich_reference.api::<RichEditorApi>() {
-                    api.reveal_primary_caret(None);
+                    // This same selection is already being placed at the heading
+                    // inset. Consume only its automatic follow, not the next edit.
+                    if !api.outline_navigation_active() {
+                        api.reveal_primary_caret(None);
+                    }
                     centered.set(Some(request));
                 }
             } else if let Some(api) = doc.reference.api::<EditorApi>() {

@@ -28,6 +28,7 @@ mod geometry;
 pub use geometry::ReadingAnchor as RichReadingAnchor;
 mod keys;
 mod node_view;
+mod outline;
 mod parts;
 mod render;
 mod session;

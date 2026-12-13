@@ -17,6 +17,7 @@
 //! [`ViewState::child_origin`] places each child at the mirror image of
 //! its frame, and keys are mirrored here.
 
+pub(crate) mod outline;
 pub(crate) mod overlay;
 pub(crate) mod rich_thumb;
 
@@ -91,6 +92,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn moved(&self, offset: Point<Points>) {
+        outline::clamp_moving(self.view);
         overlay::activity(self.surface, self.view);
         self.view.moved();
         pin_sticky(self.surface, self.view);
@@ -134,6 +136,7 @@ impl ScrollHost for Host<'_> {
             let host = Host::new(surface, &view);
             if !view.attached() {
                 // Removed: nothing draws it; a later move starts again.
+                outline::detached(&view);
                 shared::detached(&host);
                 return Next::Done;
             }
@@ -148,6 +151,7 @@ impl ScrollHost for Host<'_> {
     }
 
     fn settled(&self) {
+        outline::settled(self.surface, self.view);
         let id = self.view.id();
         if self.surface.anim.borrow_mut().scroll_ended(id) {
             self.surface.ensure_ticking();
@@ -276,6 +280,9 @@ pub(crate) fn config(
     replaced: bool,
     mirrored: bool,
 ) {
+    if horizontal {
+        outline::supersede(surface, view);
+    }
     shared::config(
         &Host::new(surface, view),
         horizontal,
@@ -288,6 +295,9 @@ pub(crate) fn config(
 /// `ScrollContent`.
 pub(crate) fn content(surface: &Rc<Surface>, view: &NshView, size: Size<Points>) {
     shared::content(&Host::new(surface, view), size);
+    if outline::clamp_moving(view) {
+        view.moved();
+    }
 }
 
 /// Core uses `ScrollBy` to keep content anchored as rows are measured. It
@@ -325,6 +335,9 @@ pub(crate) fn sticky(surface: &Rc<Surface>, view: &NshView, cells: Vec<StickyCel
 
 /// `ScrollBehavior`.
 pub(crate) fn behavior(surface: &Rc<Surface>, view: &NshView, behavior: &ScrollBehavior) {
+    if !behavior.enabled {
+        outline::supersede(surface, view);
+    }
     shared::behavior(&Host::new(surface, view), behavior);
 }
 
@@ -335,6 +348,7 @@ pub(crate) fn refreshing(surface: &Rc<Surface>, view: &NshView, refreshing: bool
 
 /// `scrollTo` and `scrollToEnd`.
 pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
+    outline::supersede(surface, view);
     rich_thumb::supersede_view(surface, view);
     shared::command(&Host::new(surface, view), command);
 }
@@ -349,12 +363,14 @@ pub(crate) fn pinches(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// A pinch (two fingers, or a touchpad's or Ctrl + wheel's) over `view`
 /// ([`pinches`]) began.
 pub(crate) fn pinch_begin(surface: &Rc<Surface>, view: &NshView) {
+    outline::supersede(surface, view);
     shared::pinch_begin(&Host::new(surface, view));
 }
 
 /// The pinch is at `scale` times the zoom it began at, around `(x, y)`
 /// (`view`'s coordinates); past the limits it rubber-bands.
 pub(crate) fn pinch(surface: &Rc<Surface>, view: &NshView, scale: f32, x: f32, y: f32) {
+    outline::supersede(surface, view);
     shared::pinch(
         &Host::new(surface, view),
         scale,
@@ -370,12 +386,14 @@ pub(crate) fn pinch_end(surface: &Rc<Surface>, view: &NshView, x: f32, y: f32) {
 /// A finger or pen drag starts scrolling `view` (the mouse never drags
 /// content).
 pub(crate) fn drag_begin(surface: &Rc<Surface>, view: &NshView) {
+    outline::supersede(surface, view);
     shared::drag_begin(&Host::new(surface, view));
 }
 
 /// The drag moved by `(dx, dy)` points since the last move (content
 /// follows the pointer: positive scrolls toward the start).
 pub(crate) fn drag_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
+    outline::supersede(surface, view);
     shared::drag_move(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
@@ -428,6 +446,7 @@ pub(crate) fn hover_left(surface: &Rc<Surface>, view: &NshView) {
 
 /// The mouse grabbed `view`'s indicator ([`grabs_thumb`]).
 pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
+    outline::supersede(surface, view);
     overlay::dragging(view, true);
     shared::thumb_begin(&Host::new(surface, view));
 }
@@ -435,6 +454,7 @@ pub(crate) fn thumb_begin(surface: &Rc<Surface>, view: &NshView) {
 /// The grabbed indicator was dragged by `(dx, dy)` points since it was
 /// grabbed.
 pub(crate) fn thumb_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
+    outline::supersede(surface, view);
     shared::thumb_move(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
@@ -555,12 +575,14 @@ fn draw_spinner(cx: &mut DrawCx<'_>, x: f32, y: f32, progress: Percentage, spin:
 /// A wheel or touchpad scroll starts on `view` (a touchpad gesture: it
 /// ends with [`wheel_settle`]).
 pub(crate) fn wheel_begin(surface: &Rc<Surface>, view: &NshView) {
+    outline::supersede(surface, view);
     shared::wheel_begin(&Host::new(surface, view));
 }
 
 /// Scrolls `view` by `(dx, dy)` points (positive toward the end). Without
 /// [`wheel_begin`] it is a mouse wheel, which settles when idle.
 pub(crate) fn wheel(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
+    outline::supersede(surface, view);
     shared::wheel(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
@@ -575,6 +597,7 @@ pub(crate) fn wheel_notch(
     dy: f32,
     line: Point<Points>,
 ) -> Option<(f32, f32)> {
+    outline::supersede(surface, view);
     let host = Host::new(surface, view);
     let d = shared::wheel_line(&host, point(Points(dx), Points(dy)), line);
     if !surface.environment.get().reduce_motion && shared::smooth_wheel(&host) {
@@ -587,6 +610,7 @@ pub(crate) fn wheel_notch(
 /// A mouse wheel's notch, `(dx, dy)` points: an animated scroll, which
 /// later notches retarget.
 pub(crate) fn wheel_step(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32) {
+    outline::supersede(surface, view);
     shared::wheel_step(&Host::new(surface, view), point(Points(dx), Points(dy)));
 }
 
@@ -639,6 +663,18 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
         } else {
             (bounds.1 - oy - moved_y, bounds.3)
         };
+        if outline::owns(&view) {
+            let size = view.state().frame.size;
+            let viewport = if horizontal { size.width } else { size.height };
+            if shared::reveal_focus_delta(Points(start), Points(start + len), viewport)
+                .0
+                .abs()
+                < 0.5
+            {
+                continue;
+            }
+            outline::supersede(surface, &view);
+        }
         let moved = shared::reveal(&Host::new(surface, &view), Points(start), Points(len)).0;
         if horizontal {
             moved_x += moved;
@@ -673,6 +709,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
         return false;
     };
     // Left and Right follow what they show in a right-to-left list.
+    outline::supersede(surface, &view);
     shared::key_scroll(&Host::new(surface, &view), m, horizontal);
     true
 }

@@ -1356,6 +1356,9 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
     if !scope.visible(Kind::Outline) || !scope.activate() {
         return;
     }
+    let motion = (os() == nsh_core::platform::Os::Windows)
+        .then(|| doc.rich_reference.api::<RichEditorApi>())
+        .flatten();
     let result = doc
         .gate
         .with_visible_projection(revision, |projection| {
@@ -1363,7 +1366,13 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
         })
         .flatten()
         .ok_or_else(|| "大纲条目当前没有可编辑位置。".to_owned())
-        .and_then(|pos| doc.gate.find_rich_select(revision, pos..pos));
+        .and_then(|pos| {
+            if motion.is_some() {
+                doc.gate.select_outline_heading(revision, pos)
+            } else {
+                doc.gate.find_rich_select(revision, pos..pos)
+            }
+        });
     if result.is_err() {
         scope
             .shell
@@ -1374,6 +1383,45 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
     doc.auxiliary.outline_hovered.set(false);
     doc.auxiliary.drawer.set(false);
     scope.focus_editor();
+    if let Some(api) = motion {
+        let Ok((_, epoch)) = doc.gate.selection_view().search_snapshot() else {
+            return;
+        };
+        let Some(session) = doc.gate.visible_session() else {
+            return;
+        };
+        let shell = Rc::downgrade(&scope.shell);
+        let document = Rc::downgrade(doc);
+        let second = scope.second;
+        let typewriter = scope.shell.active_typewriter_generation();
+        api.navigate_outline(move || {
+            let (Some(shell), Some(doc)) = (shell.upgrade(), document.upgrade()) else {
+                return false;
+            };
+            if !shell.owner.is_live()
+                || shell.second_active.get() != second
+                || !shell
+                    .current()
+                    .is_some_and(|active| Rc::ptr_eq(&active, &doc))
+                || shell.modal.get()
+                || doc.pending_mode.get().is_some()
+                || doc.gate.busy()
+                || shell
+                    .active_typewriter_generation()
+                    .is_some_and(|generation| Some(generation) != typewriter)
+                || doc.gate.visible_session().as_ref() != Some(&session)
+            {
+                return false;
+            }
+            let view = doc.gate.selection_view();
+            view.track();
+            view.track_selection();
+            view.search_snapshot().is_ok_and(|(snapshot, current)| {
+                snapshot.revision.0 == revision && current == epoch
+            })
+        });
+        return;
+    }
     let owner = scope.shell.owner.clone();
     let scope = scope.clone();
     owner.run(|| {
@@ -1392,6 +1440,8 @@ fn jump(scope: &Scope, revision: u64, entry: &Entry) {
 
 #[cfg(test)]
 mod tests {
+    mod navigation_motion;
+
     use super::*;
     use crate::app_shell::reading_column_tests::inspect;
     use nsh_core::{
@@ -1518,6 +1568,12 @@ mod tests {
         anchors: BTreeMap<NodeId, String>,
         selected: BTreeSet<NodeId>,
         scrolls: BTreeMap<NodeId, Size<Points>>,
+        scroll_requests: Vec<(NodeId, Points, bool)>,
+        outline_requests: Vec<(NodeId, serde_json::Value)>,
+        measures: Vec<NodeId>,
+        text_events: Vec<(NodeId, &'static str)>,
+        text_mounts: BTreeMap<NodeId, String>,
+        inputs: BTreeSet<NodeId>,
         long_titles: BTreeSet<NodeId>,
     }
 
@@ -1556,7 +1612,22 @@ mod tests {
                                     self.labels.remove(&id);
                                 }
                             }
+                            MountItem::Create {
+                                id,
+                                kind: nsh_core::ViewKind::Input,
+                            } => {
+                                self.inputs.insert(id);
+                            }
+                            MountItem::Create {
+                                id,
+                                kind: nsh_core::ViewKind::Text,
+                            } => {
+                                self.text_events.push((id, "create"));
+                            }
+                            MountItem::Remove { id } => self.text_events.push((id, "remove")),
                             MountItem::Delete { id } => {
+                                self.text_events.push((id, "delete"));
+                                self.inputs.remove(&id);
                                 self.handles.remove(&id);
                                 self.labels.remove(&id);
                                 self.anchors.remove(&id);
@@ -1567,8 +1638,30 @@ mod tests {
                             MountItem::ScrollContent { id, size } => {
                                 self.scrolls.insert(id, size);
                             }
+                            MountItem::Command {
+                                id,
+                                command: nsh_core::Command::ScrollTo { y, animated, .. },
+                            } => self.scroll_requests.push((id, y, animated)),
+                            MountItem::Command {
+                                id,
+                                command: nsh_core::Command::Native { name, args },
+                            } if name.as_ref() == "texziOutlineScroll" => {
+                                self.outline_requests.push((id, args))
+                            }
+                            MountItem::Command {
+                                id,
+                                command: nsh_core::Command::Native { name, args },
+                            } if name.as_ref() == "texziOutlineMeasure" => {
+                                assert!(args.is_null());
+                                self.text_events.push((id, "measure"));
+                                self.measures.push(id);
+                            }
                             MountItem::Text { id, text, .. } if text.text == LONG_HEADING => {
                                 self.long_titles.insert(id);
+                            }
+                            MountItem::Text { id, text, .. } => {
+                                self.text_events.push((id, "text"));
+                                self.text_mounts.insert(id, text.visible_text().to_string());
                             }
                             _ => {}
                         }
@@ -1589,6 +1682,9 @@ mod tests {
                             kind @ (EventKind::Layout | EventKind::TextLayout),
                             payload,
                         ) => {
+                            if matches!(kind, EventKind::TextLayout) {
+                                self.text_events.push((id, "layout"));
+                            }
                             core.component_event(id, kind, &payload);
                         }
                         _ => {}

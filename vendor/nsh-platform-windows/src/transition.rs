@@ -274,6 +274,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
         }
         return Next::Done;
     }
+    crate::scroll::outline::clamp_moving(view);
     view.moved();
     if matches!(
         view.kind(),

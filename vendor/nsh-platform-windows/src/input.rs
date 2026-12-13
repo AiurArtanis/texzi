@@ -1360,6 +1360,11 @@ fn raw_wheel(surface: &Rc<Surface>, event: &WheelEvent) -> bool {
     let Some(hit) = pick(&surface.input_root(), event.x, event.y, true) else {
         return false;
     };
+    if event.dx != 0.0 || event.dy != 0.0 {
+        // A new wheel gesture can interrupt an outline move even when the
+        // prose is at an edge or a raw child takes the event.
+        crate::scroll::outline::supersede_ancestor(surface, &hit.view);
+    }
     let (lx, ly) = local(&hit.view, event.x, event.y);
     if let Some(native) = hit.item.filter(|n| n.item.raw()) {
         return native.item.wheel(
@@ -1845,6 +1850,7 @@ fn down(
     let Some(mut hit) = pick(&surface.input_root(), x, y, true) else {
         return;
     };
+    crate::scroll::outline::supersede_ancestor(surface, &hit.view);
     let touch = key != Key::Mouse;
     let mut item = None;
     if let Some(native) = hit.item.take() {
@@ -3101,6 +3107,7 @@ fn wheel_input(
                 input.latch.borrow_mut().take();
                 return false;
             };
+            crate::scroll::outline::supersede_ancestor(surface, &view);
             *input.latch.borrow_mut() = Some((view.clone(), horizontal, time));
             // Lines of 16 points (`WM_MOUSEWHEEL`'s default), or the view's
             // own (`wheelLineHeight`); a `smoothWheel` view glides them on
@@ -3151,6 +3158,7 @@ fn wheel_input(
                 w.last = time;
                 w.view.clone()
             };
+            crate::scroll::outline::supersede_ancestor(surface, &view);
             scroll_wheel(surface, &view, dx, dy);
             true
         }
