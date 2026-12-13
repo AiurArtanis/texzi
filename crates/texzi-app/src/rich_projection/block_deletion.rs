@@ -104,8 +104,10 @@ fn join(
     };
     let (left_body, left_mark, left_code) = body(left, false)?;
     let (right_body, right_mark, right_code) = body(right, true)?;
+    let closing = source.get(left_body.end..left.source.end)?;
     let heading_code = kind == "heading"
         && right.node.ty().name() == "paragraph"
+        && !closing.contains(['\n', '\r'])
         && left_pos.parent_offset == left.node.content().size()
         && right_pos.parent_offset == 0
         && left_code.is_some()
@@ -152,9 +154,8 @@ fn join(
                 ));
             }
             if heading_code {
-                // The seam consumed the ATX closing hashes or Setext underline.
-                // Put that exact suffix after the joined heading's new body.
-                let closing = source.get(left_body.end..left.source.end)?;
+                // Move only a single-line ATX suffix. A Setext underline
+                // owns a line ending that the normalized source cannot recover.
                 if source.get(right_body.end..right.source.end)? != closing {
                     edits.push((right_body.end..right.source.end, closing.to_owned()));
                 }
@@ -169,7 +170,6 @@ fn join(
         let (edit, parsed) = verify(projection, next, range, String::new())?;
         return Some((vec![edit], parsed));
     }
-    let closing = source.get(left_body.end..left.source.end)?;
     let suffix = right_body.end..right.source.end;
     let verify = |seam: Range<usize>| {
         let mut edits = vec![(seam, String::new())];
