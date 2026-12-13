@@ -296,3 +296,44 @@ fn delete_keeps_setext_tab_and_both_crlfs() {
 fn backspace_keeps_setext_tab_and_both_crlfs() {
     setext_space_case("backspace", 9, "\t");
 }
+
+fn delete_complete_blocks(body: &str, reverse: bool) {
+    let tail = "Tail __keep__\n";
+    let source = format!("## Heading ##\n\nBody {body}\n\n{tail}");
+    assert_eq!(source.len(), 41);
+    assert_eq!(&source[27..], tail);
+    let case = json!({
+        "id":"P85-complete-blocks", "source":source, "caretByte":3, "endByte":27,
+        "reverseSelection":reverse, "exactKeySequence":true, "requiresEdit":true,
+        "steps":[{"key":"delete","ownUndo":true,"raw":tail,"selection":[1,1]}],
+        "untouchedSuffix":tail, "final":tail,
+    });
+    run_case(&case, "\n");
+}
+
+#[test]
+fn delete_two_complete_blocks_forward() {
+    delete_complete_blocks("&amp;", false);
+}
+
+#[test]
+fn delete_two_complete_blocks_backward() {
+    delete_complete_blocks("&amp;", true);
+}
+
+#[test]
+fn delete_two_complete_plain_blocks() {
+    delete_complete_blocks("plain", false);
+}
+
+#[test]
+fn delete_two_complete_blocks_keeps_the_next_lines_indent() {
+    let tail = "  Tail __keep__\n";
+    let case = json!({
+        "id":"P85-complete-blocks-indent", "source":format!("## Heading ##\n\nBody &amp;\n\n{tail}"),
+        "caretByte":3, "endByte":29, "exactKeySequence":true, "requiresEdit":true,
+        "steps":[{"key":"delete","ownUndo":true,"raw":tail,"selection":[1,1]}],
+        "untouchedSuffix":tail, "final":tail,
+    });
+    run_case(&case, "\n");
+}

@@ -712,6 +712,7 @@ fn indentation(
     amount: usize,
     add: bool,
     required_indent: &str,
+    lazy_lines: Option<Range<usize>>,
 ) -> Option<Vec<Edit>> {
     let mut edits = Vec::new();
     let mut at = span.start;
@@ -721,11 +722,14 @@ fn indentation(
         if line.starts_with(required_indent) && !line.trim_matches([' ', '\t']).is_empty() {
             if add {
                 edits.push((at..at, padding.clone()));
-            } else {
-                if !line.starts_with(&padding) {
-                    return None;
-                }
+            } else if line.starts_with(&padding) {
                 edits.push((at..at + amount, String::new()));
+            } else if line.trim_start_matches(' ').starts_with('\t')
+                || !lazy_lines.as_ref().is_some_and(|lines| lines.contains(&at))
+            {
+                // Only a continuation inside the item's first Markdown paragraph
+                // may keep fewer spaces than the lift. Never guess tab columns.
+                return None;
             }
         }
         at += line.len() + 1;
@@ -893,6 +897,7 @@ fn hoist_branching_list(
             amount,
             false,
             "",
+            None,
         )?);
     }
     verified(projection, next, edits)
@@ -961,6 +966,7 @@ fn join_adjacent_items(
         left_column.abs_diff(right_column),
         left_column > right_column,
         &" ".repeat(right_column),
+        None,
     )?);
     verified(projection, next, edits)
 }
@@ -1131,9 +1137,14 @@ pub(super) fn transaction_edits(
                     |child| child.indent,
                 );
                 if let Some(amount) = column.checked_sub(item.indent).filter(|n| *n > 0) {
-                    if let Some(edits) =
-                        indentation(item.span.clone(), &projection.source, amount, true, "")
-                    {
+                    if let Some(edits) = indentation(
+                        item.span.clone(),
+                        &projection.source,
+                        amount,
+                        true,
+                        "",
+                        None,
+                    ) {
                         let first = candidates.len();
                         indent_candidates(
                             &projection.source,
@@ -1192,9 +1203,14 @@ pub(super) fn transaction_edits(
             if let Some(parent) = item.parent {
                 let parent = &items[parent];
                 if let Some(amount) = item.indent.checked_sub(parent.indent).filter(|n| *n > 0) {
-                    if let Some(edits) =
-                        indentation(item.span.clone(), &projection.source, amount, false, "")
-                    {
+                    if let Some(edits) = indentation(
+                        item.span.clone(),
+                        &projection.source,
+                        amount,
+                        false,
+                        "",
+                        Some(item.body.end + 1..item.paragraph_source_end),
+                    ) {
                         indent_candidates(
                             &projection.source,
                             item,
@@ -1290,6 +1306,40 @@ mod tests {
             let rich = projection.rich_position(byte).expect(probe);
             assert_eq!(projection.source_position(rich), Some(byte), "{probe}");
         }
+    }
+
+    fn break_then_outdent(continuation: &str) {
+        let tail = format!("{continuation}\n\nTail __Keep__\n");
+        let original = format!("- first\n  - beta{tail}");
+        let broken = format!("- first\n  - be\\\n    ta{tail}");
+        let lifted = format!("- first\n- be\\\n  ta{tail}");
+        let case = serde_json::json!({
+            "id":"P85-break-then-outdent", "source":original, "caretByte":14,
+            "exactKeySequence":true, "requiresEdit":true,
+            "steps":[
+                {"key":"shift+enter","ownUndo":true,"raw":broken,
+                 "path":"doc/bulletList/listItem/bulletList/listItem/paragraph"},
+                {"key":"shift+tab","ownUndo":true,"raw":lifted,
+                 "path":"doc/bulletList/listItem/paragraph"}
+            ],
+            "untouchedSuffix":tail, "final":lifted,
+        });
+        crate::quiet_input_tests::run_case(&case, "\n");
+    }
+
+    #[test]
+    fn outdent_after_hard_break_keeps_lazy_continuation() {
+        break_then_outdent("\nlazy text");
+    }
+
+    #[test]
+    fn outdent_after_hard_break_keeps_one_space_lazy_continuation() {
+        break_then_outdent("\n lazy text");
+    }
+
+    #[test]
+    fn outdent_after_hard_break_without_lazy_continuation() {
+        break_then_outdent("");
     }
 
     #[test]
