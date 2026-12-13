@@ -600,15 +600,25 @@ fn detach_preview(shell: &Shell, drag: Drag) -> impl IntoElement {
 }
 
 #[cfg(test)]
-pub(super) fn detach_mounted(shell: &Rc<Shell>, target: Target) {
-    let anchor = shell
+pub(super) fn mounted_anchor(shell: &Shell, target: Target) -> ElementRef {
+    shell
         .tab_drag
         .refs
         .borrow()
         .iter()
         .find(|(t, a)| *t == target && a.node().is_some())
         .unwrap()
-        .1;
+        .1
+}
+
+#[cfg(test)]
+pub(super) fn dragging(shell: &Shell) -> Option<Target> {
+    shell.tab_drag.drag.get_untracked().map(|drag| drag.source)
+}
+
+#[cfg(test)]
+pub(super) fn detach_mounted(shell: &Rc<Shell>, target: Target) {
+    let anchor = mounted_anchor(shell, target);
     start(shell.clone(), target, anchor, point(px(30.0), px(12.0)));
     release(shell, point(px(-80.0), px(12.0)));
 }

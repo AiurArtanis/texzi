@@ -7,6 +7,9 @@ use nsh_core::{
 };
 use std::{cell::Cell, fs, process::Stdio};
 
+mod responder;
+const RESPONDER: &str = "app_shell::tab_handoff::named_commit::dragging_the_mounted_tab_outside_commits_to_the_receiver";
+
 const ROLE: &str = "TEXZI_TEST_NAMED_TRANSFER_ROLE";
 const LAUNCH_FAILURE: &str =
     "app_shell::tab_handoff::named_commit::launch_failure_highlights_the_retained_source";
@@ -111,7 +114,11 @@ fn NamedWindow() -> impl IntoElement {
                 typed.view_epoch,
                 serde_json::to_string(&session_recovery::EditorView::capture(&doc)).unwrap()
             );
-            tab_drag::detach_mounted(&s, Target::Document(doc.id));
+            if std::env::var(CASE).as_deref() == Ok(RESPONDER) {
+                responder::detach(&s, Target::Document(doc.id)).await;
+            } else {
+                tab_drag::detach_mounted(&s, Target::Document(doc.id));
+            }
             assert!(s.handoff_pending.get());
             while s.handoff_pending.get() {
                 let _ = next_frame().await;
@@ -153,6 +160,7 @@ fn NamedWindow() -> impl IntoElement {
         DONE.set(true);
     });
     view()
+        .test_id("named-window")
         .size_full()
         .flex_col()
         .child(
@@ -161,10 +169,11 @@ fn NamedWindow() -> impl IntoElement {
                 .flex_row()
                 .child(super::super::workbench_tabs(shell.clone(), false)),
         )
-        .child(view().flex_1().child(super::super::groups(shell)))
+        .child(view().flex_1().child(super::super::groups(shell.clone())))
+        .child(tab_drag::preview(shell))
 }
 
-fn run(replace: bool, launch_failure: bool) {
+fn run(replace: bool, launch_failure: bool, drag: bool) {
     if let Ok(role) = std::env::var(ROLE) {
         if role != "sender" {
             REPLACE.set(Some(replace));
@@ -184,12 +193,16 @@ fn run(replace: bool, launch_failure: bool) {
         });
         core.mount_root(&Root::new::<NamedWindow>(|| ()).tokens(crate::origami::initial_tokens()));
         let deadline = Instant::now() + Duration::from_secs(28);
+        let mut pointer = responder::Pointer::default();
         while !DONE.get() {
             assert!(Instant::now() < deadline, "protocol timed out");
             core.run_component_tasks();
             core.run_frame(Instant::now());
             if let Some(batch) = core.commit() {
                 for item in batch.items {
+                    if drag {
+                        pointer.observe(&item);
+                    }
                     if let nsh_core::MountItem::ViewProps { props, .. } = item
                         && props.test_id.as_deref() == Some("texzi.tabs.detach-return")
                     {
@@ -219,6 +232,9 @@ fn run(replace: bool, launch_failure: bool) {
                     _ => {}
                 }
             }
+            if drag {
+                pointer.step(&mut core);
+            }
             std::thread::sleep(Duration::from_millis(4));
         }
         return;
@@ -229,7 +245,9 @@ fn run(replace: bool, launch_failure: bool) {
         .join(Token::random().unwrap().as_str());
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("origin.md"), ORIGINAL).unwrap();
-    let name = if launch_failure {
+    let name = if drag {
+        RESPONDER
+    } else if launch_failure {
         LAUNCH_FAILURE
     } else if replace {
         "app_shell::tab_handoff::named_commit::replacement_after_acceptance_keeps_the_dirty_source"
@@ -247,6 +265,9 @@ fn run(replace: bool, launch_failure: bool) {
     let log = String::from_utf8_lossy(&output.stderr);
     eprintln!("{log}");
     assert!(output.status.success() && !log.contains("panicked"));
+    if drag {
+        assert_eq!(log.matches("RESPONDER detach-preview=1 end").count(), 1);
+    }
     assert_eq!(log.contains("RETURN_OUTLINE"), replace || launch_failure);
     if launch_failure {
         assert!(log.contains("simulated launch failure") && log.contains("SOURCE retained=true"));
@@ -268,14 +289,19 @@ fn run(replace: bool, launch_failure: bool) {
 
 #[test]
 fn replacement_after_acceptance_keeps_the_dirty_source() {
-    run(true, false)
+    run(true, false, false)
 }
 #[test]
 fn unchanged_named_file_retires_only_after_final_commit() {
-    run(false, false)
+    run(false, false, false)
 }
 
 #[test]
 fn launch_failure_highlights_the_retained_source() {
-    run(false, true)
+    run(false, true, false)
+}
+
+#[test]
+fn dragging_the_mounted_tab_outside_commits_to_the_receiver() {
+    run(false, false, true)
 }

@@ -943,10 +943,64 @@ fn invoking_the_current_tab_behind_spotlight_keeps_focus_in_the_query() {
 fn spotlight_scrim_covers_the_workbench_and_dismisses_to_the_editor() {
     use super::spotlight::{CARD_ID, SCRIM_ID};
 
+    use nsh_base::editor::{ExternalDocument, ExternalSelections};
+
+    // Resolve the hit without invoking the underlying action in the control pass.
+    fn hit(h: &mut Harness, page_position: Point<Points>) -> (NodeId, EventPayload) {
+        let root = h.shell.as_ref().unwrap().draft_dialog_host;
+        h.core
+            .apply(Op::Rust(RustOp {
+                call: 101,
+                run: RustCall::Op(Box::new(move |_| {
+                    drop(root.press_at(nsh_core::PressEvent {
+                        page_position,
+                        clicks: 1,
+                        ..Default::default()
+                    }));
+                    Ok(Box::new(()) as Box<dyn ToJs>)
+                })),
+            }))
+            .unwrap();
+        let _ = h.core.commit();
+        let mut events = Vec::new();
+        h.core.take_events(&mut events);
+        let mut hits = events.into_iter().filter_map(|event| match event {
+            JsEvent::Event(node, EventKind::Press, payload) => Some((node, payload)),
+            _ => None,
+        });
+        let only = hits.next().expect("coordinate hit");
+        assert!(hits.next().is_none());
+        only
+    }
     let mut harness = Harness::new();
     assert!(harness.press("escape").consumed());
     let editor = harness.focus_request.expect("origin editor receives focus");
     assert!(!harness.frame_regions.contains_key(SCRIM_ID));
+
+    let selection = ExternalSelections {
+        ranges: vec![(6, 2)],
+        primary: 0,
+    };
+    let before = selection.clone();
+    rich_origin::checked(&mut harness, move |s| {
+        let doc = s.current().unwrap();
+        let snap = doc.source.snapshot().unwrap();
+        doc.source
+            .select(snap.revision, snap.view_epoch, before)
+            .unwrap();
+    });
+    let origin = harness.state();
+    let (&button, _) = harness
+        .control_labels
+        .iter()
+        .find(|(id, name)| name.starts_with("转换换行符") && harness.parents.contains_key(*id))
+        .expect("EOL control");
+    let b = harness.core.measure(button).unwrap();
+    let page = point(
+        b.page.x + b.frame.size.width * 0.5,
+        b.page.y + b.frame.size.height * 0.5,
+    );
+    assert_eq!(hit(&mut harness, page).0, button);
 
     harness.reopen();
     let scrim = harness.frame_regions[SCRIM_ID];
@@ -959,9 +1013,25 @@ fn spotlight_scrim_covers_the_workbench_and_dismisses_to_the_editor() {
     assert_eq!(card_box.frame.size.width.0, 540.0);
     harness.focus_request = None;
     assert!(
+        Bounds {
+            origin: mask_box.page,
+            size: mask_box.frame.size
+        }
+        .contains(&page)
+    );
+    assert!(
+        !Bounds {
+            origin: card_box.page,
+            size: card_box.frame.size
+        }
+        .contains(&page)
+    );
+    let (node, payload) = hit(&mut harness, page);
+    assert_eq!(node, scrim);
+    assert!(
         harness
             .core
-            .component_event(scrim, EventKind::Press, &EventPayload::None)
+            .component_event(node, EventKind::Press, &payload)
     );
     harness.settle();
     assert_eq!(harness.focus_request, Some(editor));
@@ -969,6 +1039,16 @@ fn spotlight_scrim_covers_the_workbench_and_dismisses_to_the_editor() {
     assert!(harness.input.is_none());
     assert!(!harness.frame_regions.contains_key(SCRIM_ID));
     assert!(!harness.frame_regions.contains_key(CARD_ID));
+
+    assert_eq!(harness.state().current_path, origin.current_path);
+    assert_eq!(harness.state().split, origin.split);
+    rich_origin::checked(&mut harness, move |s| {
+        assert_eq!(
+            s.current().unwrap().source.snapshot().unwrap().selections,
+            selection
+        );
+    });
+    assert_eq!(hit(&mut harness, page).0, button);
 
     for legacy in ["files", "commands"] {
         harness.with_shell(move |shell| shell.panel.set(legacy.into()));

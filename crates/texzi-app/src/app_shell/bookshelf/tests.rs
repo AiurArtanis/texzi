@@ -172,6 +172,16 @@ fn bookshelf_drag_changes_only_the_split_and_keeps_the_settings_tab_in_place() {
 
 #[test]
 fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_row() {
+    exercise_directory_row(false);
+}
+
+#[test]
+fn focused_directory_creates_and_opens_the_file_from_its_own_save_request() {
+    exercise_directory_row(true);
+}
+
+fn exercise_directory_row(create: bool) {
+    const NEW: &str = "新建 QA71.txt";
     const FOLDER: &str = "QA71-folder";
     const NEIGHBOR: &str = "QA71-neighbor";
     const CHILD: &str = "QA71-inside.md";
@@ -181,6 +191,8 @@ fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_ro
     struct Workspace(PathBuf);
     impl Drop for Workspace {
         fn drop(&mut self) {
+            let _ = fs::remove_file(self.0.join(FOLDER).join(NEW));
+            let _ = fs::remove_file(self.0.join(NEIGHBOR).join(NEW));
             let _ = fs::remove_file(self.0.join(FOLDER).join(CHILD));
             let _ = fs::remove_dir(self.0.join(FOLDER));
             let _ = fs::remove_dir(self.0.join(NEIGHBOR));
@@ -204,6 +216,9 @@ fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_ro
     fs::create_dir(&folder).unwrap();
     fs::create_dir(&neighbor).unwrap();
     fs::write(&child, b"# QA71 child\n").unwrap();
+    if create {
+        fs::write(neighbor.join(NEW), b"other folder\r\n").unwrap();
+    }
 
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -215,6 +230,7 @@ fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_ro
         os: Os::Windows,
         idiom: Idiom::Desktop,
         window: size,
+        file_requests: create,
         reduce_motion: true,
         ..Default::default()
     });
@@ -228,6 +244,13 @@ fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_ro
         let shell = shell.clone();
         let root = workspace.0.clone();
         move || {
+            if create {
+                assert!(shell.settings.apply(
+                    settings::DEFAULT_ENCODING,
+                    None,
+                    Some("utf-8".into())
+                ));
+            }
             shell.open_folder(&root);
             shell.focus_active_page();
             shell.primary().unwrap()
@@ -312,6 +335,48 @@ fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_ro
     core.set_states(*editor, 0);
     core.set_states(disclosure, FOCUSED);
     assert_eq!(observe(&mut core), (ids, [1.0, 0.0], false, vec![]));
+    if create {
+        use file_location::FileIdentity;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let identity = |path: &Path| {
+            let file = fs::File::options()
+                .read(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap();
+            FileIdentity::of(&file).unwrap()
+        };
+        let other = neighbor.join(NEW);
+        let protected = [&folder, &neighbor, &child, &other];
+        let original = protected.map(|path| identity(path));
+        let destination = folder.canonicalize().unwrap().join(NEW);
+        let button = ids[2];
+        let bounds = core.measure(button).unwrap();
+        assert!(bounds.frame.size.width.0 > 0.0 && bounds.frame.size.height.0 > 0.0);
+        assert!(bounds.page.x >= px(0.0) && bounds.page.x + bounds.frame.size.width <= size.width);
+        assert!(
+            bounds.page.y >= px(0.0) && bounds.page.y + bounds.frame.size.height <= size.height
+        );
+        let before = inspect(&mut core, {
+            let shell = shell.clone();
+            move || {
+                assert!(Rc::ptr_eq(&shell.current().unwrap(), &doc));
+                shell.docs.get()
+            }
+        });
+        assert!(core.component_event(button, EventKind::Press, &EventPayload::None));
+        answer_create_request(&mut core, shell, before, destination.clone());
+        assert_eq!(protected.map(|path| identity(path)), original);
+        assert!(!original.contains(&identity(&destination)));
+        assert_eq!(fs::read(&child).unwrap(), b"# QA71 child\n");
+        assert_eq!(fs::read(other).unwrap(), b"other folder\r\n");
+        assert_eq!(fs::read_dir(&workspace.0).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&neighbor).unwrap().count(), 1);
+        return;
+    }
     core.set_states(disclosure, 0);
     core.set_states(*editor, FOCUSED);
     assert_eq!(observe(&mut core), (ids, [0.0, 0.0], false, vec![]));
@@ -323,4 +388,119 @@ fn bookshelf_directory_press_keeps_focus_and_new_file_reveals_only_on_focused_ro
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
     assert_eq!(fs::read_dir(&neighbor).unwrap().count(), 0);
     assert_eq!(fs::read(&child).unwrap(), b"# QA71 child\n");
+}
+
+fn answer_create_request(
+    core: &mut Core<ApproxTextEngine>,
+    shell: Rc<Shell>,
+    previous: Vec<Rc<Document>>,
+    destination: PathBuf,
+) {
+    use nsh_core::file_dialog::FileRequest;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut request = None;
+    loop {
+        settle_layout(core, |item| match item {
+            MountItem::Command {
+                command:
+                    Command::FileRequest {
+                        id,
+                        request: payload,
+                    },
+                ..
+            } => {
+                assert!(request.is_none(), "duplicate picker");
+                let FileRequest::SaveDialog(dialog) = *payload else {
+                    panic!("expected SaveDialog")
+                };
+                assert_eq!(dialog.directory.as_deref(), destination.parent());
+                assert_eq!(dialog.title.as_deref(), Some("在书库目录中新建文件"));
+                assert_eq!(dialog.button_label.as_deref(), Some("创建"));
+                request = Some(id);
+            }
+            _ => {}
+        });
+        let Some(id) = request else {
+            assert!(Instant::now() < deadline, "no create request");
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        assert!(!destination.try_exists().unwrap());
+        // Only the native chooser is replaced. Delivery, directory checks,
+        // create-only save and binding all run in the mounted workbench.
+        assert!(core.component_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            &EventPayload::file_answer(id, vec![destination.clone()])
+        ));
+        break;
+    }
+    let mut last_focus = None;
+    let mut completed = false;
+    loop {
+        settle_layout(core, |item| match item {
+            MountItem::Command {
+                command: Command::FileRequest { .. },
+                ..
+            } => panic!("unexpected second picker"),
+            MountItem::Command {
+                id,
+                command: Command::Focus,
+                ..
+            } => last_focus = Some(id),
+            _ => {}
+        });
+        if completed {
+            break;
+        }
+        completed = inspect(core, {
+            let shell = shell.clone();
+            move || !shell.saving_explicitly.get() && shell.last_save_receipt.get().is_some()
+        });
+        if completed {
+            continue;
+        }
+        assert!(Instant::now() < deadline, "no creation receipt");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let input = last_focus.expect("new editor focus");
+    assert!(core.measure(input).is_some());
+    assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+    assert!(fs::read(&destination).unwrap().is_empty());
+    inspect(core, move || {
+        let opened = shell.current().unwrap();
+        let docs = shell.docs.get();
+        eprintln!("QA71 documents {} -> {}", previous.len(), docs.len());
+        assert_eq!(docs.len(), previous.len() + 1);
+        assert!(
+            previous
+                .iter()
+                .all(|old| docs.iter().any(|doc| Rc::ptr_eq(doc, old)))
+        );
+        assert!(previous.iter().all(|old| !Rc::ptr_eq(old, &opened)));
+        assert!(docs.iter().any(|doc| Rc::ptr_eq(doc, &opened)));
+        assert_eq!(opened.path.get(), Some(destination.clone()));
+        assert!(!opened.displayed_rich());
+        assert_eq!(opened.editing_focus.get(), Some(false));
+        assert!(!opened.source.is_dirty().unwrap());
+        let (format, bytes) = opened.source.recovery_format();
+        assert_eq!(format.encoding, texzi_document::files::Encoding::Utf8);
+        assert!(!format.bom);
+        assert!(bytes.unwrap().is_empty());
+        let receipt = shell.last_save_receipt.get().unwrap();
+        assert_eq!(receipt.doc_id, opened.id);
+        assert_eq!(receipt.saved_path, destination);
+        assert!(!receipt.newer_edits_at_completion);
+        opened.source.inspect(|store, view| {
+            let snapshot = store.snapshot(store.view(view).unwrap().doc).unwrap();
+            assert!(snapshot.body.to_utf8().is_empty());
+            assert_eq!(receipt.saved_revision, Some(snapshot.revision.0));
+        });
+        eprintln!(
+            "QA71 request={request:?} doc={} focus={input:?} saved={:?} utf8 bom=false bytes=0",
+            opened.id, receipt.saved_revision
+        );
+    });
 }
