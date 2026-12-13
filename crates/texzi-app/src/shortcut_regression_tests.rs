@@ -201,7 +201,7 @@ fn wrapped_rectangle_keeps_the_live_input_value_across_edits_undo_and_compositio
 }
 
 fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &[RectangleAction])>) {
-    rectangle_session(wrap_reverse, seam, None);
+    rectangle_session(wrap_reverse, seam, None, None);
 }
 
 type CaretFrames = Vec<Vec<(f32, f32)>>;
@@ -216,6 +216,7 @@ fn wrapped_rectangle_paints_each_row_before_and_after_undo() {
                 Some(reverse),
                 Some((right, &RECTANGLE_ACTIONS[..1])),
                 Some(&mut frames),
+                None,
             );
             let expected = vec![
                 (50., 0.),
@@ -233,10 +234,21 @@ fn wrapped_rectangle_paints_each_row_before_and_after_undo() {
     assert!(failures.is_empty(), "{failures:?}");
 }
 
+#[test]
+fn source_selection_cut_waits_for_the_clipboard_result() {
+    rectangle_session(None, None, None, Some(false));
+}
+
+#[test]
+fn source_line_cut_waits_for_the_clipboard_result() {
+    rectangle_session(None, None, None, Some(true));
+}
+
 fn rectangle_session(
     wrap_reverse: Option<bool>,
     seam: Option<(f32, &[RectangleAction])>,
     mut observed: Option<&mut CaretFrames>,
+    cut_line: Option<bool>,
 ) {
     use nsh_core::{
         element::JsEvent,
@@ -256,6 +268,7 @@ fn rectangle_session(
     let mut core = Core::new(ApproxTextEngine, viewport);
     core.set_task_runtime(runtime.handle().clone());
     core.set_environment(Environment {
+        clipboard_write_result: cut_line.is_some(),
         os: Os::Windows,
         window: viewport,
         ..Default::default()
@@ -376,6 +389,85 @@ fn rectangle_session(
         ));
     };
     let reference = RECTANGLE_EDITOR.take().unwrap();
+    if let Some(line) = cut_line {
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        let mut keys = settle(&mut core).3.unwrap();
+        if !line {
+            press(&mut core, &keys, "shift+right");
+            keys = settle(&mut core).3.unwrap();
+        }
+        let original = source.snapshot().unwrap();
+        let range = if line { (0, 0) } else { (0, 1) };
+        assert_eq!(original.selections.ranges, [range]);
+        let payload = if line { "a\t中bcdef\n" } else { "a" };
+        let history = || source.inspect(|s, v| s.history_depth(s.view(v).unwrap().doc).unwrap());
+        let answer = |core: &mut Core<ApproxTextEngine>, written| {
+            core.component_event(
+                ROOT_ID,
+                EventKind::ClipboardWrite,
+                &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+            );
+        };
+        for (written, stale) in [(false, false), (true, true), (true, false)] {
+            let before = source.snapshot().unwrap();
+            assert_eq!(history(), (0, 0));
+            press(&mut core, &keys, "ctrl+x");
+            let (_, _, _, map, clips) = settle(&mut core);
+            assert_eq!(clips, [payload]);
+            keys = map.unwrap();
+            let pending = source.snapshot().unwrap();
+            let pending_history = history();
+            if stale {
+                press(&mut core, &keys, "right");
+                keys = settle(&mut core).3.unwrap();
+                assert_ne!(source.snapshot().unwrap().selections, before.selections);
+            }
+            answer(&mut core, written);
+            let (_, _, _, map, clips) = settle(&mut core);
+            assert!(clips.is_empty());
+            keys = map.unwrap();
+            let after = source.snapshot().unwrap();
+            eprintln!(
+                "line={line} written={written} stale={stale} revision={}/{}/{} pending={pending_history:?} after={:?}",
+                before.revision,
+                pending.revision,
+                after.revision,
+                history()
+            );
+            assert_eq!(
+                (pending.revision, pending_history),
+                (before.revision, (0, 0))
+            );
+            assert_eq!(pending.selections, before.selections);
+            assert_eq!(pending.rope, before.rope);
+            if !written || stale {
+                assert_eq!(after.revision, before.revision);
+                assert_eq!(after.rope, before.rope);
+                assert_eq!(history(), (0, 0));
+                if stale {
+                    press(&mut core, &keys, "home");
+                    keys = settle(&mut core).3.unwrap();
+                    if !line {
+                        press(&mut core, &keys, "shift+right");
+                        keys = settle(&mut core).3.unwrap();
+                    }
+                    assert_eq!(source.snapshot().unwrap().selections.ranges, [range]);
+                }
+            } else {
+                assert_eq!(after.revision, before.revision + 1);
+                assert_eq!(history(), (1, 0));
+                assert_eq!(
+                    after.rope.to_string(),
+                    &before.rope.to_string()[payload.len()..]
+                );
+                press(&mut core, &keys, "ctrl+z");
+                keys = settle(&mut core).3.unwrap();
+                assert_eq!(source.snapshot().unwrap().rope, original.rope);
+                assert_eq!(history(), (0, 1));
+            }
+        }
+        return;
+    }
     if let Some((right, actions)) = seam {
         let reverse = wrap_reverse.unwrap();
         let frame = core.measure(rows).unwrap().frame;
