@@ -272,6 +272,10 @@ fn retire_source(shell: &Rc<Shell>, target: Target) {
                     .get()
                     .is_some_and(|pair| pair.primary == id)
                 {
+                    // The other document remounts as a primary editor after the pair closes.
+                    if let Some(peer) = shell.split.get() {
+                        session_recovery::keep_scroll(&peer);
+                    }
                     shell.leave_second_group();
                 }
                 shell.docs.update(|docs| docs.retain(|doc| doc.id != id));

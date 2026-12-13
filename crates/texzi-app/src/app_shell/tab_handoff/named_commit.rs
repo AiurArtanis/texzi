@@ -10,6 +10,22 @@ use std::{cell::Cell, fs, process::Stdio};
 mod responder;
 const RESPONDER: &str = "app_shell::tab_handoff::named_commit::dragging_the_mounted_tab_outside_commits_to_the_receiver";
 
+const PEER: &str =
+    "app_shell::tab_handoff::named_commit::detaching_primary_keeps_the_other_documents_live_scroll";
+const RIGHT: f32 = 735.0;
+
+fn named_bytes(first: &[u8], paired: bool) -> Vec<u8> {
+    let mut bytes = first.to_vec();
+    if paired {
+        bytes.extend(b"alpha line\r\n".repeat(160));
+    }
+    bytes
+}
+
+fn paired() -> bool {
+    std::env::var(CASE).as_deref() == Ok(PEER)
+}
+
 const ROLE: &str = "TEXZI_TEST_NAMED_TRANSFER_ROLE";
 const LAUNCH_FAILURE: &str =
     "app_shell::tab_handoff::named_commit::launch_failure_highlights_the_retained_source";
@@ -66,7 +82,7 @@ pub(super) fn after_release(claim: &Claim<Payload>) {
     }
     let now = FileIdentity::read(&path).unwrap();
     assert_eq!(now != file.identity, replace);
-    assert_eq!(fs::read(&path).unwrap(), ORIGINAL);
+    assert_eq!(fs::read(&path).unwrap(), named_bytes(ORIGINAL, paired()));
     eprintln!(
         "AFTER_ACCEPTED_RELEASED original={:?} now={now:?} same_bytes=true",
         file.identity
@@ -80,6 +96,13 @@ fn NamedWindow() -> impl IntoElement {
     let s = shell.clone();
     spawn(async move {
         if role == "sender" {
+            let peer = paired().then(|| {
+                let b = s
+                    .open_canonical_with_view(root().join("peer.md"), None)
+                    .unwrap();
+                b.gate.to_source();
+                b
+            });
             let path = root().join("origin.md");
             let doc = s.open_canonical_with_view(path, None).unwrap();
             doc.gate.to_source();
@@ -89,6 +112,36 @@ fn NamedWindow() -> impl IntoElement {
             for _ in 0..8 {
                 let _ = next_frame().await;
             }
+            let peer_state = if let Some(b) = &peer {
+                assert_ne!(doc.id, b.id);
+                s.request_tab_split(Target::Document(b.id), tab_drag::Edge::Right);
+                assert!(s.visible_split().is_some_and(|right| Rc::ptr_eq(&right, b)));
+                s.focus_group(1);
+                for _ in 0..12 {
+                    let _ = next_frame().await;
+                }
+                assert!(mounted(&s, Some(&doc)));
+                b.source.go_to_line_column(5, 5).unwrap();
+                for _ in 0..6 {
+                    let _ = next_frame().await;
+                }
+                let node = b.body.node().unwrap();
+                b.reference
+                    .api::<EditorApi>()
+                    .unwrap()
+                    .set_scroll_offset(point(px(0.), px(RIGHT)));
+                for _ in 0..8 {
+                    let _ = next_frame().await;
+                }
+                assert_eq!(session_recovery::scroll_position(b), Some((0., RIGHT)));
+                assert_ne!(
+                    session_recovery::initial_scroll(b, false),
+                    Some(point(px(0.), px(RIGHT)))
+                );
+                Some((node, b.source.snapshot().unwrap().selections.ranges))
+            } else {
+                None
+            };
             let before = doc.source.snapshot().unwrap();
             doc.source
                 .edit(
@@ -106,7 +159,10 @@ fn NamedWindow() -> impl IntoElement {
                 let _ = next_frame().await;
             }
             let typed = doc.source.snapshot().unwrap();
-            assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
+            assert_eq!(
+                doc.source.current_body().unwrap().to_utf8(),
+                named_bytes(DRAFT, paired())
+            );
             assert!(doc.needs_close_confirmation());
             eprintln!(
                 "BEFORE rev={} epoch={} view={}",
@@ -114,7 +170,16 @@ fn NamedWindow() -> impl IntoElement {
                 typed.view_epoch,
                 serde_json::to_string(&session_recovery::EditorView::capture(&doc)).unwrap()
             );
-            if std::env::var(CASE).as_deref() == Ok(RESPONDER) {
+            if let Some(b) = &peer {
+                assert!(mounted(&s, Some(&doc)));
+                assert_eq!(session_recovery::scroll_position(b), Some((0., RIGHT)));
+                eprintln!(
+                    "PEER before={:?} seed={:?}",
+                    session_recovery::scroll_position(b),
+                    b.retained_scroll.get()
+                );
+            }
+            if paired() || std::env::var(CASE).as_deref() == Ok(RESPONDER) {
                 responder::detach(&s, Target::Document(doc.id)).await;
             } else {
                 tab_drag::detach_mounted(&s, Target::Document(doc.id));
@@ -126,6 +191,27 @@ fn NamedWindow() -> impl IntoElement {
             let retained =
                 document(&s, Target::Document(doc.id)).is_some_and(|d| Rc::ptr_eq(&d, &doc));
             eprintln!("SOURCE retained={retained} notice={}", s.notice.get());
+            if let (Some(b), Some((old_node, ranges))) = (peer, peer_state) {
+                assert!(!retained && s.visible_split().is_none());
+                assert!(document(&s, Target::Document(doc.id)).is_none());
+                for _ in 0..12 {
+                    let _ = next_frame().await;
+                }
+                assert!(mounted(&s, Some(&b)));
+                let node = b.body.node().unwrap();
+                eprintln!(
+                    "PEER after={:?} seed={:?} body={old_node:?}->{node:?}",
+                    session_recovery::scroll_position(&b),
+                    b.retained_scroll.get()
+                );
+                assert_eq!(b.source.snapshot().unwrap().selections.ranges, ranges);
+                assert_eq!(
+                    b.source.current_body().unwrap().to_utf8(),
+                    fs::read(root().join("peer.md")).unwrap()
+                );
+                assert!(!b.needs_close_confirmation());
+                assert_eq!(session_recovery::scroll_position(&b), Some((0., RIGHT)));
+            }
             if retained {
                 let after = doc.source.snapshot().unwrap();
                 eprintln!(
@@ -137,7 +223,10 @@ fn NamedWindow() -> impl IntoElement {
                 assert!(s.current().is_some_and(|active| Rc::ptr_eq(&active, &doc)));
                 assert_eq!(after.revision, typed.revision);
                 assert_eq!(after.selections.ranges, typed.selections.ranges);
-                assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
+                assert_eq!(
+                    doc.source.current_body().unwrap().to_utf8(),
+                    named_bytes(DRAFT, paired())
+                );
                 assert!(doc.needs_close_confirmation());
             }
         } else {
@@ -149,7 +238,10 @@ fn NamedWindow() -> impl IntoElement {
             let doc = s.current().unwrap();
             assert!(mounted(&s, Some(&doc)));
             assert!(doc.needs_close_confirmation());
-            assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
+            assert_eq!(
+                doc.source.current_body().unwrap().to_utf8(),
+                named_bytes(DRAFT, paired())
+            );
             assert_eq!(REPLACE.get(), None);
             match result {
                 Ok(Received::Confirmed) => eprintln!("RECEIVER FINAL=Commit"),
@@ -173,7 +265,9 @@ fn NamedWindow() -> impl IntoElement {
         .child(tab_drag::preview(shell))
 }
 
-fn run(replace: bool, launch_failure: bool, drag: bool) {
+fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
+    let drag = drag_case.is_some();
+    let with_peer = drag_case == Some(PEER);
     if let Ok(role) = std::env::var(ROLE) {
         if role != "sender" {
             REPLACE.set(Some(replace));
@@ -202,6 +296,25 @@ fn run(replace: bool, launch_failure: bool, drag: bool) {
                 for item in batch.items {
                     if drag {
                         pointer.observe(&item);
+                        if with_peer
+                            && let nsh_core::MountItem::Command {
+                                id,
+                                command:
+                                    nsh_core::Command::ScrollTo {
+                                        x,
+                                        y,
+                                        animated: false,
+                                    },
+                            } = &item
+                            && *y == px(RIGHT)
+                        {
+                            super::super::tab_scroll_tests::acknowledge_scroll(
+                                &mut core,
+                                *id,
+                                point(*x, *y),
+                            );
+                            eprintln!("PEER acknowledged={id:?} y={RIGHT}");
+                        }
                     }
                     if let nsh_core::MountItem::ViewProps { props, .. } = item
                         && props.test_id.as_deref() == Some("texzi.tabs.detach-return")
@@ -244,9 +357,13 @@ fn run(replace: bool, launch_failure: bool, drag: bool) {
         .unwrap()
         .join(Token::random().unwrap().as_str());
     fs::create_dir(&dir).unwrap();
-    fs::write(dir.join("origin.md"), ORIGINAL).unwrap();
-    let name = if drag {
-        RESPONDER
+    if with_peer {
+        fs::write(dir.join("peer.md"), b"beta line\r\n".repeat(160)).unwrap();
+    }
+    let original = named_bytes(ORIGINAL, with_peer);
+    fs::write(dir.join("origin.md"), &original).unwrap();
+    let name = if let Some(case) = drag_case {
+        case
     } else if launch_failure {
         LAUNCH_FAILURE
     } else if replace {
@@ -275,7 +392,14 @@ fn run(replace: bool, launch_failure: bool, drag: bool) {
     } else {
         assert!(log.contains("AFTER_ACCEPTED_RELEASED") && log.contains("same_bytes=true"));
     }
-    assert_eq!(fs::read(dir.join("origin.md")).unwrap(), ORIGINAL);
+    assert_eq!(fs::read(dir.join("origin.md")).unwrap(), original);
+    if with_peer {
+        assert!(log.contains("PEER acknowledged=") && log.contains("PEER after="));
+        assert_eq!(
+            fs::read(dir.join("peer.md")).unwrap(),
+            b"beta line\r\n".repeat(160)
+        );
+    }
     if replace {
         assert_eq!(fs::read(dir.join("old.md")).unwrap(), ORIGINAL);
         assert!(log.contains("RECEIVER FINAL=Abort") && log.contains("SOURCE retained=true"));
@@ -289,19 +413,24 @@ fn run(replace: bool, launch_failure: bool, drag: bool) {
 
 #[test]
 fn replacement_after_acceptance_keeps_the_dirty_source() {
-    run(true, false, false)
+    run(true, false, None)
 }
 #[test]
 fn unchanged_named_file_retires_only_after_final_commit() {
-    run(false, false, false)
+    run(false, false, None)
 }
 
 #[test]
 fn launch_failure_highlights_the_retained_source() {
-    run(false, true, false)
+    run(false, true, None)
 }
 
 #[test]
 fn dragging_the_mounted_tab_outside_commits_to_the_receiver() {
-    run(false, false, true)
+    run(false, false, Some(RESPONDER))
+}
+
+#[test]
+fn detaching_primary_keeps_the_other_documents_live_scroll() {
+    run(false, false, Some(PEER))
 }
