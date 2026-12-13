@@ -23,7 +23,8 @@ use sha2::{Digest, Sha256};
 use windows_sys::Win32::{
     Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom},
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, MoveFileExW,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, MoveFileExW,
     },
 };
 
@@ -173,13 +174,13 @@ fn new_file(directory: &Path, name: &str) -> io::Result<File> {
         .open(directory.join(name))
 }
 
-fn open_file(directory: &Path, name: &str) -> io::Result<File> {
+fn open_file(directory: &Path, name: &str, share: u32) -> io::Result<File> {
     if checked_directory(directory)? != directory {
         return Err(invalid("transfer directory changed"));
     }
     let file = OpenOptions::new()
         .read(true)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(share)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(directory.join(name))?;
     let meta = file.metadata()?;
@@ -189,12 +190,15 @@ fn open_file(directory: &Path, name: &str) -> io::Result<File> {
     Ok(file)
 }
 
-fn bounded_read(directory: &Path, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+fn read_marker_bytes(directory: &Path, name: &str) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_file(directory, name)?
-        .take(limit + 1)
+    // MoveFileExW can expose the final name before closing its DELETE
+    // handle. Only immutable published receipts may overlap that handle.
+    debug_assert!(MARKERS.contains(&name));
+    open_file(directory, name, FILE_SHARE_READ | FILE_SHARE_DELETE)?
+        .take(CONTROL_LIMIT + 1)
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
+    if bytes.len() as u64 > CONTROL_LIMIT {
         return Err(invalid("transfer exceeds its byte budget"));
     }
     Ok(bytes)
@@ -358,12 +362,22 @@ struct Exchange {
     fingerprint: [u8; 32],
 }
 
+// Preserve the original io::Error (notably raw_os_error) for the protocol.
+// Test logs identify the operation without recording the profile or token.
+fn marker_io<T>(_operation: &str, _name: &str, result: io::Result<T>) -> io::Result<T> {
+    #[cfg(test)]
+    if let Err(error) = &result {
+        eprintln!("handoff {_operation} {_name}: {error:?}");
+    }
+    result
+}
+
 impl Exchange {
     fn read_marker(&self, name: &str) -> io::Result<Option<Decision>> {
-        let bytes = match bounded_read(&self.directory, name, CONTROL_LIMIT) {
+        let bytes = match read_marker_bytes(&self.directory, name) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+            Err(error) => return marker_io("read", name, Err(error)),
         };
         let marker: Marker = serde_json::from_slice(&bytes)?;
         if marker.token != self.token || marker.fingerprint != self.fingerprint {
@@ -383,8 +397,12 @@ impl Exchange {
             decision,
         };
         let bytes = serde_json::to_vec(&marker)?;
-        let mut writer = new_file(&self.directory, &staging)?;
-        let written = writer.write_all(&bytes).and_then(|()| writer.sync_all());
+        let mut writer = marker_io("create", &staging, new_file(&self.directory, &staging))?;
+        let written = marker_io(
+            "write/sync",
+            &staging,
+            writer.write_all(&bytes).and_then(|()| writer.sync_all()),
+        );
         drop(writer);
         #[cfg(test)]
         if name == FINAL
@@ -394,8 +412,13 @@ impl Exchange {
         {
             run();
         }
-        let result = written
-            .and_then(|()| publish(&self.directory.join(&staging), &self.directory.join(name)));
+        let result = written.and_then(|()| {
+            marker_io(
+                "publish",
+                name,
+                publish(&self.directory.join(&staging), &self.directory.join(name)),
+            )
+        });
         if result.is_err() {
             let _ = remove_entry(&self.directory, &staging);
         }
@@ -616,7 +639,7 @@ impl<T: DeserializeOwned> Claim<T> {
     }
 
     fn read_claim(directory: &Path, token: Token) -> io::Result<(Self, String)> {
-        let mut file = open_file(directory, REQUEST)?;
+        let mut file = open_file(directory, REQUEST, FILE_SHARE_READ)?;
         let metadata = file.metadata()?;
         let age = metadata.modified()?.elapsed();
         if age.map_or(true, |elapsed| elapsed > NEW_OFFER_LIFETIME) {
@@ -879,9 +902,7 @@ mod tests {
     }
 
     fn read_during_rename(marker: &str) {
-        use windows_sys::Win32::Storage::FileSystem::{
-            DELETE, FILE_SHARE_DELETE, FILE_SHARE_WRITE,
-        };
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_WRITE};
 
         let root = directory();
         let origin = Offer::create_in(&root, &23u64, "unsaved").unwrap();
@@ -934,6 +955,42 @@ mod tests {
         origin.acknowledge_completion().unwrap();
         assert!(receiver.completion_acknowledged().unwrap());
         receiver.finish().unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn marker_sharing_does_not_relax_request_access_or_receipt_binding() {
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_WRITE};
+        let root = directory();
+        let origin = Offer::create_in(&root, &23u64, "unsaved").unwrap();
+        let dir = &origin.0.directory;
+        let deleting = OpenOptions::new()
+            .access_mode(DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(dir.join(REQUEST))
+            .unwrap();
+        assert_eq!(
+            Claim::<u64>::open_in(&root, origin.token().clone())
+                .err()
+                .unwrap()
+                .raw_os_error(),
+            Some(32)
+        );
+        drop(deleting);
+        let (receiver, _) = Claim::<u64>::open_in(&root, origin.token().clone()).unwrap();
+        receiver.acknowledge().unwrap();
+        let mut foreign: Marker =
+            serde_json::from_slice(&fs::read(dir.join(ACK)).unwrap()).unwrap();
+        foreign.fingerprint[0] ^= 1;
+        fs::write(dir.join(ACK), serde_json::to_vec(&foreign).unwrap()).unwrap();
+        assert_eq!(
+            origin.acknowledged().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert!(origin.commit().is_err());
+        assert_eq!(receiver.decision().unwrap(), Decision::Pending);
+        drop(receiver);
+        origin.reclaim_after_receiver_exit().unwrap();
         fs::remove_dir(root).unwrap();
     }
 
