@@ -13,6 +13,35 @@ const RESPONDER: &str = "app_shell::tab_handoff::named_commit::dragging_the_moun
 const PEER: &str =
     "app_shell::tab_handoff::named_commit::detaching_primary_keeps_the_other_documents_live_scroll";
 const RIGHT: f32 = 735.0;
+const UNAVAILABLE: &str =
+    "app_shell::tab_handoff::named_commit::unavailable_recovery_keeps_the_dirty_source";
+const HEALTHY: &str =
+    "app_shell::tab_handoff::named_commit::enabled_recovery_snapshots_the_draft_before_completion";
+
+fn receiver_recovery(s: &Shell) {
+    let case = std::env::var(CASE).unwrap();
+    // The original protocol-only cases deliberately opt out. A missing
+    // session alone must never stand in for this preference.
+    let restore = matches!(case.as_str(), UNAVAILABLE | HEALTHY);
+    assert!(
+        s.settings
+            .apply(settings::RESTORE, None, Some(restore.into()))
+    );
+    assert_eq!(s.settings.effective(settings::RESTORE, None).0, restore);
+    let profile = root().join("receiver-recovery");
+    if case == UNAVAILABLE {
+        fs::write(&profile, b"not a directory").unwrap();
+        let error = session_recovery::claim_update_fixture(s, &profile).unwrap_err();
+        eprintln!("RECEIVER recovery claim failed {:?}", error.kind());
+    } else if case == HEALTHY {
+        fs::create_dir(&profile).unwrap();
+        let path = session_recovery::claim_update_fixture(s, &profile).unwrap();
+        assert!(!path.exists());
+    }
+    let session = s.session.borrow().is_some();
+    assert_eq!(session, case == HEALTHY);
+    eprintln!("RECEIVER restore={restore} session={session}");
+}
 
 fn named_bytes(first: &[u8], paired: bool) -> Vec<u8> {
     let mut bytes = first.to_vec();
@@ -75,6 +104,28 @@ pub(super) fn after_release(claim: &Claim<Payload>) {
     assert_eq!(path, root().join("origin.md"));
     assert_eq!(claim.poll_final(false).unwrap(), Decision::Pending);
     assert_eq!(FileIdentity::read(&path).unwrap(), file.identity);
+    let profile = root().join("receiver-recovery");
+    if std::env::var(CASE).as_deref() == Ok(HEALTHY) {
+        let records: Vec<_> = fs::read_dir(profile)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(records.len(), 1);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&records[0]).unwrap()).unwrap();
+        let tabs = saved["tabs"].as_array().unwrap();
+        assert_eq!(tabs.len(), 1);
+        let tab = &tabs[0];
+        assert_eq!(saved["active"], tab["id"]);
+        assert!(!tab["path"].is_null());
+        assert_eq!(tab["draft"]["text"].as_str().unwrap().as_bytes(), DRAFT);
+        assert_eq!(tab["view"]["selection"], serde_json::json!([[[3, 3]], 0]));
+        eprintln!("BEFORE_COMPLETED snapshot=true view={}", tab["view"]);
+    } else {
+        assert!(!profile.is_dir());
+        eprintln!("BEFORE_COMPLETED snapshot=false");
+    }
     if replace {
         fs::rename(&path, root().join("old.md")).unwrap();
         fs::write(&path, ORIGINAL).unwrap();
@@ -159,6 +210,8 @@ fn NamedWindow() -> impl IntoElement {
                 let _ = next_frame().await;
             }
             let typed = doc.source.snapshot().unwrap();
+            let initial_view = session_recovery::EditorView::capture(&doc);
+            let initial_scroll = session_recovery::scroll_position(&doc);
             assert_eq!(
                 doc.source.current_body().unwrap().to_utf8(),
                 named_bytes(DRAFT, paired())
@@ -191,6 +244,19 @@ fn NamedWindow() -> impl IntoElement {
             let retained =
                 document(&s, Target::Document(doc.id)).is_some_and(|d| Rc::ptr_eq(&d, &doc));
             eprintln!("SOURCE retained={retained} notice={}", s.notice.get());
+            if std::env::var(CASE).as_deref() == Ok(UNAVAILABLE) {
+                assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
+                eprintln!(
+                    "SOURCE after draft={DRAFT:?} scroll={:?}",
+                    session_recovery::scroll_position(&doc)
+                );
+                if retained {
+                    assert!(s.notice.get().starts_with("原标签已保留"));
+                    assert!(session_recovery::EditorView::capture(&doc) == initial_view);
+                    assert_eq!(session_recovery::scroll_position(&doc), initial_scroll);
+                    assert_eq!(doc.source.snapshot().unwrap().view_epoch, typed.view_epoch);
+                }
+            }
             if let (Some(b), Some((old_node, ranges))) = (peer, peer_state) {
                 assert!(!retained && s.visible_split().is_none());
                 assert!(document(&s, Target::Document(doc.id)).is_none());
@@ -230,6 +296,7 @@ fn NamedWindow() -> impl IntoElement {
                 assert!(doc.needs_close_confirmation());
             }
         } else {
+            receiver_recovery(&s);
             s.handoff_pending.set(true);
             let result = receive_inner(&s, Token::parse(&role).unwrap()).await;
             if let Err(error) = &result {
@@ -242,6 +309,14 @@ fn NamedWindow() -> impl IntoElement {
                 doc.source.current_body().unwrap().to_utf8(),
                 named_bytes(DRAFT, paired())
             );
+            assert_eq!(doc.source.snapshot().unwrap().selections.ranges, [(3, 3)]);
+            if std::env::var(CASE).as_deref() == Ok(UNAVAILABLE) && result.is_err() {
+                assert_eq!(REPLACE.get(), Some(false));
+                assert!(matches!(&result, Err(error) if error == "本窗口无法写入恢复记录"));
+                eprintln!("RECEIVER refused before COMPLETED");
+                DONE.set(true);
+                return;
+            }
             assert_eq!(REPLACE.get(), None);
             match result {
                 Ok(Received::Confirmed) => eprintln!("RECEIVER FINAL=Commit"),
@@ -266,7 +341,7 @@ fn NamedWindow() -> impl IntoElement {
 }
 
 fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
-    let drag = drag_case.is_some();
+    let drag = matches!(drag_case, Some(PEER | RESPONDER));
     let with_peer = drag_case == Some(PEER);
     if let Ok(role) = std::env::var(ROLE) {
         if role != "sender" {
@@ -385,11 +460,33 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
     if drag {
         assert_eq!(log.matches("RESPONDER detach-preview=1 end").count(), 1);
     }
-    assert_eq!(log.contains("RETURN_OUTLINE"), replace || launch_failure);
+    if name == UNAVAILABLE {
+        assert!(log.contains("RECEIVER restore=true session=false"));
+        assert_eq!(
+            fs::read(dir.join("receiver-recovery")).unwrap(),
+            b"not a directory"
+        );
+        assert!(
+            log.contains("RECEIVER refused before COMPLETED")
+                && !log.contains("BEFORE_COMPLETED")
+                && !log.contains("RECEIVER FINAL=Commit")
+                && log.contains("SOURCE retained=true"),
+            "{log}"
+        );
+    } else if name == HEALTHY {
+        assert!(log.contains("RECEIVER restore=true session=true"));
+        assert!(log.contains("BEFORE_COMPLETED snapshot=true"));
+    } else if !launch_failure {
+        assert!(log.contains("RECEIVER restore=false session=false"));
+    }
+    assert_eq!(
+        log.contains("RETURN_OUTLINE"),
+        replace || launch_failure || name == UNAVAILABLE
+    );
     if launch_failure {
         assert!(log.contains("simulated launch failure") && log.contains("SOURCE retained=true"));
         assert!(!log.contains("AFTER_ACCEPTED_RELEASED"));
-    } else {
+    } else if name != UNAVAILABLE {
         assert!(log.contains("AFTER_ACCEPTED_RELEASED") && log.contains("same_bytes=true"));
     }
     assert_eq!(fs::read(dir.join("origin.md")).unwrap(), original);
@@ -403,7 +500,7 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
     if replace {
         assert_eq!(fs::read(dir.join("old.md")).unwrap(), ORIGINAL);
         assert!(log.contains("RECEIVER FINAL=Abort") && log.contains("SOURCE retained=true"));
-    } else if !launch_failure {
+    } else if !launch_failure && name != UNAVAILABLE {
         assert!(log.contains("RECEIVER FINAL=Commit") && log.contains("SOURCE retained=false"));
     }
     let temp = std::env::temp_dir().canonicalize().unwrap();
@@ -433,4 +530,14 @@ fn dragging_the_mounted_tab_outside_commits_to_the_receiver() {
 #[test]
 fn detaching_primary_keeps_the_other_documents_live_scroll() {
     run(false, false, Some(PEER))
+}
+
+#[test]
+fn unavailable_recovery_keeps_the_dirty_source() {
+    run(false, false, Some(UNAVAILABLE))
+}
+
+#[test]
+fn enabled_recovery_snapshots_the_draft_before_completion() {
+    run(false, false, Some(HEALTHY))
 }
