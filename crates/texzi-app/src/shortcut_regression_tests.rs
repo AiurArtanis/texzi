@@ -268,7 +268,7 @@ fn rectangle_session(
     let mut core = Core::new(ApproxTextEngine, viewport);
     core.set_task_runtime(runtime.handle().clone());
     core.set_environment(Environment {
-        clipboard_write_result: cut_line.is_some(),
+        clipboard_write_result: cut_line.is_some() || seam.is_some(),
         os: Os::Windows,
         window: viewport,
         ..Default::default()
@@ -389,6 +389,13 @@ fn rectangle_session(
         ));
     };
     let reference = RECTANGLE_EDITOR.take().unwrap();
+    let answer = |core: &mut Core<ApproxTextEngine>, written| {
+        core.component_event(
+            ROOT_ID,
+            EventKind::ClipboardWrite,
+            &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
+        );
+    };
     if let Some(line) = cut_line {
         assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
         let mut keys = settle(&mut core).3.unwrap();
@@ -401,13 +408,6 @@ fn rectangle_session(
         assert_eq!(original.selections.ranges, [range]);
         let payload = if line { "a\t中bcdef\n" } else { "a" };
         let history = || source.inspect(|s, v| s.history_depth(s.view(v).unwrap().doc).unwrap());
-        let answer = |core: &mut Core<ApproxTextEngine>, written| {
-            core.component_event(
-                ROOT_ID,
-                EventKind::ClipboardWrite,
-                &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
-            );
-        };
         for (written, stale) in [(false, false), (true, true), (true, false)] {
             let before = source.snapshot().unwrap();
             assert_eq!(history(), (0, 0));
@@ -419,7 +419,7 @@ fn rectangle_session(
             let pending_history = history();
             if stale {
                 press(&mut core, &keys, "right");
-                keys = settle(&mut core).3.unwrap();
+                settle(&mut core);
                 assert_ne!(source.snapshot().unwrap().selections, before.selections);
             }
             answer(&mut core, written);
@@ -500,6 +500,9 @@ fn rectangle_session(
         let keys = settle(&mut core).3.unwrap();
         press(&mut core, &keys, "ctrl+c");
         let copied = settle(&mut core).4;
+        // Clipboard results are FIFO. Consume Copy before the first Cut.
+        answer(&mut core, true);
+        settle(&mut core);
         let expected_fills: &[(f32, f32, f32)] = if right == 65. {
             &[(20., 40., 32.), (40., 50., 10.)]
         } else {
@@ -575,7 +578,32 @@ fn rectangle_session(
                 value.borrow()
             );
             match action {
-                "delete" | "ctrl+x" => press(&mut core, &keys, action),
+                "delete" => press(&mut core, &keys, action),
+                "ctrl+x" => {
+                    let prior_history = history();
+                    let unchanged = || {
+                        let current = source.snapshot().unwrap();
+                        assert_eq!(current.rope, initial.rope, "{case}");
+                        assert_eq!(current.revision, prior, "{case}");
+                        assert_eq!(current.view_epoch, initial.view_epoch, "{case}");
+                        assert_eq!(current.selections, initial.selections, "{case}");
+                        assert!(current.rectangular);
+                        assert_eq!(current.wrap_ends, initial.wrap_ends);
+                        assert_eq!(history(), prior_history, "{case}");
+                    };
+                    for written in [false, true] {
+                        press(&mut core, &keys, action);
+                        let (_, _, _, map, clipboard) = settle(&mut core);
+                        keys = map.unwrap();
+                        assert_eq!(clipboard, [expected]);
+                        unchanged();
+                        answer(&mut core, written);
+                        if !written {
+                            keys = settle(&mut core).3.unwrap();
+                            unchanged();
+                        }
+                    }
+                }
                 "type" => change(&mut core, "X"),
                 "api" => super::reading_column_tests::inspect(&mut core, move || {
                     reference
@@ -624,7 +652,7 @@ fn rectangle_session(
             }
             let (_, _, _, map, clipboard) = settle(&mut core);
             if action == "ctrl+x" {
-                assert_eq!(clipboard, [expected]);
+                assert!(clipboard.is_empty());
             }
             keys = map.unwrap();
             let after = source.snapshot().unwrap();

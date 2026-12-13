@@ -1123,12 +1123,67 @@ impl Ed {
     }
 
     pub(crate) fn cut(&self) {
+        if os() == Os::Windows {
+            self.cut_after_clipboard_write();
+            return;
+        }
         let (text, line_wise, outcome) = self.st.borrow_mut().editing(1, |e| e.cut_selections());
         if !text.is_empty() {
             *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
             drop(set_clipboard(text));
         }
         self.after(outcome);
+    }
+
+    // Windows can refuse a write while another process owns the clipboard.
+    // Only a confirmed write for this mounted selection authorizes deletion.
+    fn cut_after_clipboard_write(&self) {
+        let Some(input) = self.input.node() else {
+            return;
+        };
+        let (text, line_wise, version, epoch, selections, read_only) = {
+            let mut st = self.st.borrow_mut();
+            let (text, line_wise) = st.editing(1, |e| e.copy_selections());
+            (
+                text,
+                line_wise,
+                st.buffer.version(),
+                st.buffer.external_epoch,
+                st.selections.clone(),
+                st.options.read_only,
+            )
+        };
+        if text.is_empty() {
+            return;
+        }
+        let serial = self.sel_rev.get_untracked();
+        let line = line_wise.then(|| text.clone());
+        let answer = set_clipboard(text);
+        let ed = self.clone();
+        spawn(async move {
+            if answer.await != ClipboardWrite::Written || ed.input.node() != Some(input) {
+                return;
+            }
+            *ed.line_copy.borrow_mut() = line;
+            if read_only
+                || ed.props.read_only.get_untracked()
+                || ed.sel_rev.get_untracked() != serial
+                || ed.sink.borrow().composing
+            {
+                return;
+            }
+            let outcome = {
+                let mut st = ed.st.borrow_mut();
+                if st.buffer.version() != version
+                    || st.buffer.external_epoch != epoch
+                    || st.selections != selections
+                {
+                    return;
+                }
+                st.editing(1, |e| e.delete_copied(line_wise))
+            };
+            ed.after(outcome);
+        });
     }
 
     /// Pastes `text` (what the sink reports a paste of).
