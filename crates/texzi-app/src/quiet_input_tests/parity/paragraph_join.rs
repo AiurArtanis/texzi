@@ -235,3 +235,20 @@ fn setext_join_keeps_the_right_soft_lines_minority_crlf() {
         run_case(&case, "mixed");
     }
 }
+
+#[test]
+fn setext_join_keeps_both_minority_breaks_and_the_neighbor() {
+    let source = "`a`\n=\n\n`b`\n&amp;\n\nN";
+    let original = "`a`\r\n=\n\n`b`\r\n&amp;\n\nN";
+    let expected = "`ab`\r\n&amp;\r\n=\n\nN";
+    for (key, caret) in [("delete", 2), ("backspace", 8)] {
+        let case = json!({
+            "id":"P85-setext-two-minority-breaks", "source":source, "originalDisk":original,
+            "caretByte":caret, "exactKeySequence":true, "requiresEdit":true,
+            "steps":[{"key":key,"ownUndo":true,"save":true}],
+            "stageDisks":{"step-1-save":expected,"save-final":expected,"undo-0":original,"redo-1":expected},
+            "finalDisk":expected,"untouchedSuffix":"\n\nN",
+        });
+        run_case(&case, "mixed");
+    }
+}

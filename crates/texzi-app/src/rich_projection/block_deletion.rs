@@ -217,12 +217,26 @@ fn join(
                     // in place and move the underline only if its EOL is safe.
                     if body.uniform_eol().is_none() {
                         let eols = body.eols();
-                        let can_move = |byte| {
+                        let ending = |byte| {
                             let line = body.line_column(byte).ok()?.0.checked_sub(1)?;
-                            Some(*eols.get(line)? == body.dominant_eol())
+                            eols.get(line).copied()
                         };
-                        if !can_move(tail_start)? {
-                            if !can_move(left_body.end)? {
+                        let soft = ending(tail_start)?;
+                        if soft != body.dominant_eol() {
+                            let underline = ending(left_body.end)?;
+                            if underline == soft {
+                                // Both physical breaks can stay in place. Swap
+                                // the text between them and after the second.
+                                let marker = closing.strip_prefix('\n')?;
+                                edits.push((
+                                    seam.start..left_body.end,
+                                    format!("{last}{pad}{}", "`".repeat(width)),
+                                ));
+                                edits.push((left_body.end + 1..tail_start, tail[1..].to_owned()));
+                                edits.push((tail_start + 1..right.source.end, marker.to_owned()));
+                                return verify_join(source, next, edits);
+                            }
+                            if underline != body.dominant_eol() {
                                 return None;
                             }
                             edits.push((
