@@ -449,7 +449,7 @@ fn menu(shell: Rc<Shell>, target: Target) -> View {
     let closable = shell.clone();
     let close = shell.clone();
     let others = shell.clone();
-    local_glass_surface(px(12.0))
+    view()
         .p(px(5.0))
         .child(dynamic(move || {
             let shell = lock.clone();
@@ -550,6 +550,7 @@ pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> impl 
     nsh_base::context_menu()
         .margin(px(5.0))
         .popup_class("w-[156px] rounded-xl")
+        .popup_decoration(|_| local_glass_surface(px(12.0)))
         .disabled(move || interactions_blocked(&disabled))
         .trigger(trigger)
         .child(dynamic(move || menu(shell.clone(), target)))
