@@ -358,13 +358,9 @@ fn toolbar_icon_button(
                             .group_hover(|s| s.text_color(highlight))
                             .group_active(|s| s.text_color(highlight));
                     }
-                    if selected() {
-                        style
-                            .text_color(color("iris"))
-                            .group_active(|s| s.text_color(color("ink-1")))
-                    } else {
-                        style
-                    }
+                    style
+                        .text_color(color(if selected() { "iris" } else { "ink-1" }))
+                        .group_active(|s| s.text_color(color("ink-1")))
                 })
                 .child(crate::origami_icons::state_glyph(tool.glyph, 16.0, active)),
         )

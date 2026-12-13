@@ -286,6 +286,13 @@ fn persistent_format_ink_follows_palette_and_releases_after_press_or_toggle() {
                 );
                 ui.assert_ink(HOVERED, ink("ink-1"));
                 assert_ne!(ui.style.background_color, ink("selected-bg"));
+                ui.assert_ink(0, ink("ink-1"));
+                ui.assert_ink(PRESSED, ink("ink-1"));
+                assert!(
+                    ui.core
+                        .component_event(ui.button, EventKind::Press, &EventPayload::None)
+                );
+                ui.assert_ink(0, ink("iris"));
             }
         }
     }
