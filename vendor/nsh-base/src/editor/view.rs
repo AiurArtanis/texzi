@@ -1612,8 +1612,7 @@ fn composition(ed: Ed, lh: impl Fn() -> Points + Clone + 'static) -> impl IntoEl
         let (text_, tail, at) = {
             let st = ed.st.borrow();
             let text_ = st.composition.clone()?;
-            let head = st.primary_head();
-            (text_, st.row_after(head), st.caret_point(head))
+            (text_, st.row_after_caret(), st.primary_caret_point())
         };
         if std::env::var_os("TEXZI_TRACE_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
             log::info!(
@@ -1666,7 +1665,7 @@ fn sink(ed: Ed, lh: impl Fn() -> Points + Clone + 'static) -> impl IntoElement {
             ed.sel_rev.get();
             let caret = {
                 let st = ed.st.borrow();
-                st.caret_point(st.primary_head())
+                st.primary_caret_point()
             };
             let at = ed.in_editor(caret);
             let size = ed.viewport.get();

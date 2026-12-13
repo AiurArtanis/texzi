@@ -15,10 +15,12 @@ pub struct ExternalSnapshot {
     pub rope: Rope,
     pub selections: ExternalSelections,
     pub rectangular: bool,
+    /// One visual end affinity per rectangle slot, empty for ordinary selections.
+    pub wrap_ends: Vec<bool>,
 }
 impl ExternalSnapshot {
     pub(crate) fn internal_selections(&self) -> super::types::Selections {
-        self.selections.internal(self.rectangular)
+        self.selections.internal(self.rectangular, &self.wrap_ends)
     }
 }
 pub struct ExternalUpdate {
@@ -90,6 +92,18 @@ pub trait ExternalDocument {
         snapshot.rectangular = true;
         Ok(snapshot)
     }
+    /// Owners that retain rectangle geometry in history can keep the
+    /// upstream ends separately from document insertion affinity.
+    fn select_rectangle_with_wraps(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+        pointer: bool,
+        _wrap_ends: &[bool],
+    ) -> Result<ExternalSnapshot, String> {
+        self.select_rectangle(revision, epoch, selections, pointer)
+    }
     fn can_history(&self) -> (bool, bool);
     fn fence(&self);
     fn track(&self);
@@ -111,11 +125,19 @@ impl ExternalSelections {
             primary: s.primary_index(),
         }
     }
-    pub(crate) fn internal(&self, rectangular: bool) -> super::types::Selections {
+    pub(crate) fn internal(
+        &self,
+        rectangular: bool,
+        wrap_ends: &[bool],
+    ) -> super::types::Selections {
         super::types::Selections::from_ranges(
             self.ranges
                 .iter()
-                .map(|&(a, h)| super::types::Selection::new(a, h))
+                .enumerate()
+                .map(|(i, &(a, h))| super::types::Selection {
+                    ends_at_wrap: rectangular && wrap_ends.get(i) == Some(&true),
+                    ..super::types::Selection::new(a, h)
+                })
                 .collect(),
             self.primary,
             rectangular,

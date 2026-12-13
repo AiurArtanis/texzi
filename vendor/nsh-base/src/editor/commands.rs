@@ -729,6 +729,7 @@ impl Editing<'_> {
                     anchor,
                     head,
                     goal: Some(goal),
+                    ends_at_wrap: false,
                 }
             })
             .collect();
@@ -842,6 +843,7 @@ impl Editing<'_> {
             anchor: offset,
             head: offset,
             goal: Some(goal),
+            ends_at_wrap: false,
         });
         self.replace_selections(selections)
     }

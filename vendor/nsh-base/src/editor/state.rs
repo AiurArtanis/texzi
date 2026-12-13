@@ -718,10 +718,31 @@ impl State {
         Pt::new(x, self.line_height() * row as f32)
     }
 
-    /// What follows `offset` on its row, as shown.
-    pub(crate) fn row_after(&self, offset: usize) -> String {
-        let before = self.buffer.snapshot();
-        let (row, _) = self.display.layout(&before).locate(offset);
+    fn selection_location(&self, slot: Selection) -> (usize, Points) {
+        let (row, x) = self.display.locate(&self.buffer, slot.head);
+        // The same byte may no longer wrap after a resize or cross-view Undo.
+        if self.selections.is_rectangular()
+            && slot.ends_at_wrap
+            && slot.head == slot.end()
+            && row > 0
+            && !self.display.row(row).first
+            && self.display.row(row).range.start == slot.head
+            && self.display.row(row - 1).range.end == slot.head
+        {
+            return (row - 1, self.display.x_in(&self.buffer, row - 1, slot.head));
+        }
+        (row, x)
+    }
+
+    pub(crate) fn primary_caret_point(&self) -> Pt<Points> {
+        let (row, x) = self.selection_location(self.selections.primary());
+        Pt::new(x, self.line_height() * row as f32)
+    }
+
+    /// Text following the primary caret on its visual row.
+    pub(crate) fn row_after_caret(&self) -> String {
+        let offset = self.primary_head();
+        let (row, _) = self.selection_location(self.selections.primary());
         let end = self.display.row(row).range.end;
         let tab = " ".repeat(self.display.tab_size().max(1) as usize);
         self.buffer.slice(offset.min(end)..end).replace('\t', &tab)
@@ -1246,26 +1267,11 @@ impl State {
     /// a line tall).
     pub(crate) fn caret_points(&self, rows: Range<usize>) -> Vec<Pt<Points>> {
         let lh = self.line_height();
-        let all = self.selections.all();
-        all.iter()
-            .enumerate()
-            .filter_map(|(index, selection)| {
-                let head = selection.head;
-                let (mut row, mut x) = self.display.locate(&self.buffer, head);
-                // At a shared soft wrap, the earlier rectangle slot ends on
-                // the previous visual row. Resolve against today's layout,
-                // including after Undo, without changing byte affinity.
-                if self.selections.is_rectangular()
-                    && selection.end() == head
-                    && all.get(index + 1).is_some_and(|next| next.start() == head)
-                    && row > 0
-                    && !self.display.row(row).first
-                    && self.display.row(row).range.start == head
-                    && self.display.row(row - 1).range.end == head
-                {
-                    row -= 1;
-                    x = self.display.x_in(&self.buffer, row, head);
-                }
+        self.selections
+            .all()
+            .iter()
+            .filter_map(|&slot| {
+                let (row, x) = self.selection_location(slot);
                 rows.contains(&row).then(|| Pt::new(x, lh * row as f32))
             })
             .collect()

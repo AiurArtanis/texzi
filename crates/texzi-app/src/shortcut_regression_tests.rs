@@ -605,6 +605,12 @@ fn rectangle_session(
             assert!(!ordinary.rectangular);
             assert_eq!(ordinary.selections.ranges, [(1, 1), (2, 2), (20, 20)]);
             out.push(measure(&core, &[]));
+            let peer = {
+                let source = source.clone();
+                super::reading_column_tests::inspect(&mut core, move || {
+                    source.sibling_source().unwrap()
+                })
+            };
             // Identical bytes and primary, but opposite sides of one wrap.
             // Also exercise a nonempty row whose far endpoint is the seam.
             for (y, left, end, start, point) in [
@@ -612,16 +618,32 @@ fn rectangle_session(
                 (21., 46., 50., 2, (40., 20.)),
                 (1., 0., 55.5, 0, (if reverse { 0. } else { 50. }, 0.)),
             ] {
+                let prior = source.snapshot().unwrap();
+                let other = peer.snapshot().unwrap();
+                let depth = history();
                 let (from, to) = if reverse { (end, left) } else { (left, end) };
                 native(&mut core, "texziRectangleBegin", from, y);
                 native(&mut core, "texziRectangleMove", to, y);
                 native(&mut core, "texziRectangleEnd", to, y);
                 settle(&mut core);
+                let selected = source.snapshot().unwrap();
+                assert_eq!(selected.revision, prior.revision);
+                assert_eq!(history(), depth);
+                let other_after = peer.snapshot().unwrap();
+                assert_eq!(other_after.view_epoch, other.view_epoch);
+                assert_eq!(other_after.selections, other.selections);
+                assert_eq!(other_after.wrap_ends, other.wrap_ends);
+                if y == 21. {
+                    assert_eq!(selected.selections, prior.selections);
+                    assert_eq!(prior.wrap_ends, [true]);
+                    assert_eq!(selected.view_epoch, prior.view_epoch + 1);
+                }
                 let check = |core: &Core<ApproxTextEngine>| {
                     let snapshot = source.snapshot().unwrap();
                     assert!(snapshot.rectangular);
                     assert_eq!(snapshot.rope, before.rope);
                     assert_eq!(snapshot.selections.ranges, [range(start, 2)]);
+                    assert_eq!(snapshot.wrap_ends, [y == 1.]);
                     let painted = measure(core, if start == 0 { &[0.] } else { &[] });
                     let sink = core.measure(input).unwrap().page;
                     let base = core.measure(rows).unwrap().page;

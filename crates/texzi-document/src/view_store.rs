@@ -294,6 +294,7 @@ impl Store {
                         .iter()
                         .map(|sel| {
                             Ok(Selection {
+                                ends_at_wrap: false,
                                 anchor: map(sel.anchor, &mut snaps)?,
                                 head: map(sel.head, &mut snaps)?,
                             })

@@ -200,6 +200,7 @@ fn illegal_selection_after_origin_or_stale_epoch_does_not_publish() {
 fn normalize_overlap_duplicates_primary_and_multiselect_inverse() {
     let (mut st, s, a, _) = setup("abcdef");
     let sel = |a, b| Selection {
+        ends_at_wrap: false,
         anchor: Anchor {
             position: SourceByte::at(&s, a),
             affinity: Affinity::Before,

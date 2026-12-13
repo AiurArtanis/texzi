@@ -33,6 +33,9 @@ pub(crate) struct Selection {
     /// started), so a caret passing a short line comes back to its column;
     /// any other movement or edit clears it.
     pub(crate) goal: Option<Points>,
+    /// For a rectangular slot, its greater byte was hit on the preceding
+    /// side of a soft wrap (both endpoints if empty).
+    pub(crate) ends_at_wrap: bool,
 }
 
 impl Selection {
@@ -42,6 +45,7 @@ impl Selection {
             anchor: at,
             head: at,
             goal: None,
+            ends_at_wrap: false,
         }
     }
 
@@ -51,6 +55,7 @@ impl Selection {
             anchor,
             head,
             goal: None,
+            ends_at_wrap: false,
         }
     }
 
@@ -85,6 +90,7 @@ impl Selection {
             anchor: self.anchor,
             head,
             goal: None,
+            ends_at_wrap: false,
         }
     }
 }
@@ -188,6 +194,9 @@ impl Selections {
     pub(crate) fn clear_rectangle(&mut self) {
         if self.rectangular {
             self.rectangular = false;
+            for s in &mut self.all {
+                s.ends_at_wrap = false;
+            }
             self.normalize();
         }
     }
@@ -239,7 +248,7 @@ impl Selections {
         self.map(|s| Selection {
             anchor: s.anchor.min(len),
             head: s.head.min(len),
-            goal: s.goal,
+            ..s
         });
     }
 

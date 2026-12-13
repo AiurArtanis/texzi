@@ -16,6 +16,9 @@ pub struct Anchor {
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
+    /// A rectangle's high byte belongs to the preceding visual row if still
+    /// at a soft wrap. Independent of insertion affinity; carried by Undo.
+    pub ends_at_wrap: bool,
     pub anchor: Anchor,
     pub head: Anchor,
 }
@@ -25,7 +28,11 @@ impl Selection {
             position: SourceByte::at(s, offset),
             affinity: Affinity::After,
         };
-        Self { anchor: p, head: p }
+        Self {
+            anchor: p,
+            head: p,
+            ends_at_wrap: false,
+        }
     }
     pub fn range(&self) -> std::ops::Range<usize> {
         self.anchor.position.offset.min(self.head.position.offset)
@@ -159,6 +166,7 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
                 };
                 *last = if reverse {
                     Selection {
+                        ends_at_wrap: false,
                         anchor: right,
                         head: left,
                     }
@@ -166,6 +174,7 @@ pub fn normalize_selections(s: &Snapshot, input: SelectionSet) -> Result<Selecti
                     Selection::caret(s, start)
                 } else {
                     Selection {
+                        ends_at_wrap: false,
                         anchor: left,
                         head: right,
                     }

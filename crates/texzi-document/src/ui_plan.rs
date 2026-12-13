@@ -66,6 +66,7 @@ impl Store {
                 selections: after
                     .into_iter()
                     .map(|(a, h)| Selection {
+                        ends_at_wrap: false,
                         anchor: Anchor {
                             position: SourceByte::at(&preview, a),
                             affinity: Affinity::After,

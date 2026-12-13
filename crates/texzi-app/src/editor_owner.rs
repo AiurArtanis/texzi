@@ -428,6 +428,15 @@ impl NativeView {
             view_epoch: v.epoch,
             rope: s.body.source().clone(),
             rectangular: v.selection.rectangular,
+            wrap_ends: if v.selection.rectangular {
+                v.selection
+                    .selections
+                    .iter()
+                    .map(|s| s.ends_at_wrap)
+                    .collect()
+            } else {
+                Vec::new()
+            },
             selections: ExternalSelections {
                 primary: v.selection.primary,
                 ranges: v
@@ -530,7 +539,7 @@ impl ExternalDocument for NativeView {
         epoch: u64,
         selections: ExternalSelections,
     ) -> Result<ExternalSnapshot, String> {
-        self.apply_selection(revision, epoch, selections, false, false)
+        self.apply_selection(revision, epoch, selections, false, None)
     }
     fn select_from_pointer(
         &self,
@@ -538,7 +547,7 @@ impl ExternalDocument for NativeView {
         epoch: u64,
         selections: ExternalSelections,
     ) -> Result<ExternalSnapshot, String> {
-        self.apply_selection(revision, epoch, selections, true, false)
+        self.apply_selection(revision, epoch, selections, true, None)
     }
     fn select_rectangle(
         &self,
@@ -547,7 +556,17 @@ impl ExternalDocument for NativeView {
         selections: ExternalSelections,
         pointer: bool,
     ) -> Result<ExternalSnapshot, String> {
-        self.apply_selection(revision, epoch, selections, pointer, true)
+        self.apply_selection(revision, epoch, selections, pointer, Some(&[]))
+    }
+    fn select_rectangle_with_wraps(
+        &self,
+        revision: u64,
+        epoch: u64,
+        selections: ExternalSelections,
+        pointer: bool,
+        wrap_ends: &[bool],
+    ) -> Result<ExternalSnapshot, String> {
+        self.apply_selection(revision, epoch, selections, pointer, Some(wrap_ends))
     }
     fn can_history(&self) -> (bool, bool) {
         let s = self.owner.store.borrow();
@@ -577,7 +596,7 @@ impl NativeView {
         epoch: u64,
         selections: ExternalSelections,
         pointer: bool,
-        rectangular: bool,
+        wrap_ends: Option<&[bool]>,
     ) -> Result<ExternalSnapshot, String> {
         let mut store = self.owner.store.borrow_mut();
         let v = store.view(self.view).map_err(err)?;
@@ -592,11 +611,13 @@ impl NativeView {
             &s,
             doc::SelectionSet {
                 primary: selections.primary,
-                rectangular,
+                rectangular: wrap_ends.is_some(),
                 selections: selections
                     .ranges
                     .into_iter()
-                    .map(|(a, h)| doc::Selection {
+                    .enumerate()
+                    .map(|(i, (a, h))| doc::Selection {
+                        ends_at_wrap: wrap_ends.and_then(|w| w.get(i)) == Some(&true),
                         anchor: doc::Anchor {
                             position: doc::SourceByte::at(&s, a),
                             affinity: doc::Affinity::After,

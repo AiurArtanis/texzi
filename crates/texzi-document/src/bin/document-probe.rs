@@ -75,6 +75,7 @@ fn selections(v: &Value, s: &Snapshot) -> Result<SelectionSet> {
             Affinity::After
         };
         selections.push(Selection {
+            ends_at_wrap: false,
             anchor: Anchor {
                 position: SourceByte::at(s, a),
                 affinity: affinity(item.get("anchor_affinity"), aa)?,

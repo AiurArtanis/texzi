@@ -1650,8 +1650,16 @@ impl Ed {
                 let epoch = st.buffer.external_epoch;
                 let selections = super::ExternalSelections::from_internal(&st.selections);
                 let rectangular = st.selections.is_rectangular();
-                let result = if rectangular {
-                    ext.0.select_rectangle(revision, epoch, selections, pointer)
+                let wrap_ends = rectangular.then(|| {
+                    st.selections
+                        .all()
+                        .iter()
+                        .map(|s| s.ends_at_wrap)
+                        .collect::<Vec<_>>()
+                });
+                let result = if let Some(ends) = &wrap_ends {
+                    ext.0
+                        .select_rectangle_with_wraps(revision, epoch, selections, pointer, ends)
                 } else if pointer {
                     ext.0.select_from_pointer(revision, epoch, selections)
                 } else {
@@ -1663,6 +1671,8 @@ impl Ed {
                         if super::ExternalSelections::from_internal(&st.selections)
                             != snapshot.selections
                             || rectangular != snapshot.rectangular
+                            || (!snapshot.wrap_ends.is_empty()
+                                && wrap_ends.as_ref() != Some(&snapshot.wrap_ends))
                         {
                             st.selections = snapshot.internal_selections();
                         }
@@ -1714,7 +1724,7 @@ impl Ed {
     pub(crate) fn show_caret(&self) {
         let (point, lh) = {
             let st = self.st.borrow();
-            (st.caret_point(st.primary_head()), st.line_height())
+            (st.primary_caret_point(), st.line_height())
         };
         self.scroll_into_view(point, lh);
     }
@@ -1784,23 +1794,20 @@ impl Ed {
             && y > top
         {
             let line_height = state.line_height().0.max(1.0);
-            let caret = keep_visible_caret
-                .then(|| {
-                    let byte = state.primary_head();
-                    (byte, state.caret_point(byte).y + top)
-                })
-                .filter(|(_, caret_top)| {
-                    *caret_top >= y
-                        && *caret_top + px(line_height) <= y + self.viewport.get_untracked().height
-                });
-            if let Some((byte, caret_top)) = caret {
-                Some((byte, y - caret_top))
-            } else {
-                let row = (((y - top).0 / line_height).floor() as usize)
-                    .min(state.display.row_count() - 1);
-                let delta = ((y - top).0 - row as f32 * line_height).clamp(0.0, line_height);
-                Some((state.display.row(row).range.start, px(delta)))
+            if keep_visible_caret {
+                let caret_top = state.primary_caret_point().y + top;
+                if caret_top >= y
+                    && caret_top + px(line_height) <= y + self.viewport.get_untracked().height
+                {
+                    let offset = y - caret_top;
+                    reflow(state);
+                    return Some(state.primary_caret_point().y + top + offset);
+                }
             }
+            let row =
+                (((y - top).0 / line_height).floor() as usize).min(state.display.row_count() - 1);
+            let delta = ((y - top).0 - row as f32 * line_height).clamp(0.0, line_height);
+            Some((state.display.row(row).range.start, px(delta)))
         } else {
             None
         };

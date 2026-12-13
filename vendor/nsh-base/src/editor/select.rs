@@ -245,7 +245,11 @@ pub(crate) fn block(
     let all: Vec<Selection> = (top..=bottom)
         .map(|row| {
             let at = |x: Points| layout.rectangle_offset_at(row, x.max(px(0.0)));
-            Selection::new(at(anchor.1), at(head.1))
+            let mut slot = Selection::new(at(anchor.1), at(head.1));
+            slot.ends_at_wrap = row < last
+                && slot.end() == layout.row_range(row).end
+                && slot.end() == layout.row_range(row + 1).start;
+            slot
         })
         .collect();
     let primary = if head.0 >= anchor.0 { all.len() - 1 } else { 0 };
@@ -518,7 +522,13 @@ mod tests {
         assert_eq!(ranges(&wrapped.block_selection(left, beyond_right)), [0..5]);
 
         let reversed = wrapped.block_selection(beyond_right, left);
-        assert_eq!(reversed.all(), &[Selection::new(5, 0)]);
+        assert_eq!(
+            reversed.all(),
+            &[Selection {
+                ends_at_wrap: true,
+                ..Selection::new(5, 0)
+            }]
+        );
         let across_rows = wrapped.block_selection(left, at(52.0, 21.0));
         assert_eq!(ranges(&across_rows), [0..5, 5..10]);
         assert_eq!(across_rows.primary_index(), 1);
