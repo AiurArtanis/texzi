@@ -229,7 +229,7 @@ fn join(
                             if underline == soft {
                                 // Keep both physical breaks in place. Trailing
                                 // space belongs at the end of the joined heading.
-                                if !matches!(trailing, "" | " ") {
+                                if !trailing.bytes().all(|byte| matches!(byte, b' ' | b'\t')) {
                                     return None;
                                 }
                                 edits.push((
