@@ -1292,6 +1292,35 @@ mod tests {
         }
     }
 
+    fn break_then_outdent(continuation: &str) {
+        let tail = format!("{continuation}\n\nTail __Keep__\n");
+        let original = format!("- first\n  - beta{tail}");
+        let broken = format!("- first\n  - be\\\n    ta{tail}");
+        let lifted = format!("- first\n- be\\\n  ta{tail}");
+        let case = serde_json::json!({
+            "id":"P85-break-then-outdent", "source":original, "caretByte":14,
+            "exactKeySequence":true, "requiresEdit":true,
+            "steps":[
+                {"key":"shift+enter","ownUndo":true,"raw":broken,
+                 "path":"doc/bulletList/listItem/bulletList/listItem/paragraph"},
+                {"key":"shift+tab","ownUndo":true,"raw":lifted,
+                 "path":"doc/bulletList/listItem/paragraph"}
+            ],
+            "untouchedSuffix":tail, "final":lifted,
+        });
+        crate::quiet_input_tests::run_case(&case, "\n");
+    }
+
+    #[test]
+    fn outdent_after_hard_break_keeps_lazy_continuation() {
+        break_then_outdent("\nlazy text");
+    }
+
+    #[test]
+    fn outdent_after_hard_break_without_lazy_continuation() {
+        break_then_outdent("");
+    }
+
     #[test]
     fn mounted_list_hard_break_preserves_source_and_reopens_with_one_undo() {
         let cases: Vec<serde_json::Value> =
