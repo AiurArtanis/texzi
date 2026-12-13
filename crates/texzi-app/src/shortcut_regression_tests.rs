@@ -408,7 +408,7 @@ fn rectangle_session(
         let keys = settle(&mut core).3.unwrap();
         press(&mut core, &keys, "ctrl+c");
         let copied = settle(&mut core).4;
-        let measure = |core: &Core<ApproxTextEngine>, rectangle: bool| {
+        let measure = |core: &Core<ApproxTextEngine>, ys: &[f32]| {
             let base = core.measure(rows).unwrap().page;
             let mut painted = fills
                 .borrow()
@@ -424,13 +424,6 @@ fn rectangle_session(
                 .collect::<Vec<_>>();
             painted.sort_by(|a, b| a.0.total_cmp(&b.0));
             eprintln!("selection (y,x,width)={painted:?}");
-            let ys: &[f32] = if !rectangle {
-                &[]
-            } else if right == 65. {
-                &[20., 40.]
-            } else {
-                &[40.]
-            };
             assert_eq!(painted.iter().map(|p| p.0).collect::<Vec<_>>(), ys);
             let mut positions = carets
                 .borrow()
@@ -445,7 +438,10 @@ fn rectangle_session(
             positions
         };
         if let Some(out) = observed.as_mut() {
-            out.push(measure(&core, true));
+            out.push(measure(
+                &core,
+                if right == 65. { &[20., 40.] } else { &[40.] },
+            ));
         }
         let wide = right > 60.;
         let range = |a, b| if reverse { (b, a) } else { (a, b) };
@@ -583,7 +579,10 @@ fn rectangle_session(
             assert_eq!(restored.selections, selected.selections, "{case}");
             assert_eq!(history(), (0, 1), "{case}");
             if let Some(out) = observed.as_mut() {
-                out.push(measure(&core, true));
+                out.push(measure(
+                    &core,
+                    if right == 65. { &[20., 40.] } else { &[40.] },
+                ));
             }
         }
         press(&mut core, &keys, "escape");
@@ -605,7 +604,44 @@ fn rectangle_session(
             let ordinary = source.snapshot().unwrap();
             assert!(!ordinary.rectangular);
             assert_eq!(ordinary.selections.ranges, [(1, 1), (2, 2), (20, 20)]);
-            out.push(measure(&core, false));
+            out.push(measure(&core, &[]));
+            // Identical bytes and primary, but opposite sides of one wrap.
+            // Also exercise a nonempty row whose far endpoint is the seam.
+            for (y, left, end, start, point) in [
+                (1., 46., 55.5, 2, (50., 0.)),
+                (21., 46., 50., 2, (40., 20.)),
+                (1., 0., 55.5, 0, (if reverse { 0. } else { 50. }, 0.)),
+            ] {
+                let (from, to) = if reverse { (end, left) } else { (left, end) };
+                native(&mut core, "texziRectangleBegin", from, y);
+                native(&mut core, "texziRectangleMove", to, y);
+                native(&mut core, "texziRectangleEnd", to, y);
+                settle(&mut core);
+                let check = |core: &Core<ApproxTextEngine>| {
+                    let snapshot = source.snapshot().unwrap();
+                    assert!(snapshot.rectangular);
+                    assert_eq!(snapshot.rope, before.rope);
+                    assert_eq!(snapshot.selections.ranges, [range(start, 2)]);
+                    let painted = measure(core, if start == 0 { &[0.] } else { &[] });
+                    let sink = core.measure(input).unwrap().page;
+                    let base = core.measure(rows).unwrap().page;
+                    let anchor = (sink.x.0 - base.x.0, sink.y.0 - base.y.0);
+                    eprintln!(
+                        "single y={y} range={:?} painted={painted:?} input={anchor:?}",
+                        snapshot.selections.ranges
+                    );
+                    assert_eq!(painted, [point]);
+                    assert_eq!(anchor, point);
+                };
+                check(&core);
+                change(&mut core, "X");
+                let keys = settle(&mut core).3.unwrap();
+                assert_eq!(history(), (1, 0));
+                press(&mut core, &keys, "ctrl+z");
+                settle(&mut core);
+                assert_eq!(history(), (0, 1));
+                check(&core);
+            }
         }
         return;
     }
