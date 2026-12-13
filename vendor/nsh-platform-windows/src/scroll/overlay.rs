@@ -248,6 +248,67 @@ mod tests {
     use super::*;
     use nsh_core::geometry::{bounds, point, px, size};
 
+    #[test]
+    fn mouse_release_uses_the_final_thumb_for_overlay_hover() {
+        use crate::input::{PointerEvent, PointerKind, pointer};
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        for (release_x, expected_width) in [(100.0, 4.0), (295.0, 6.0)] {
+            let surface = Surface::new(Default::default());
+            surface.without_shader_renderer();
+            let frame = bounds(point(px(0.0), px(0.0)), size(px(300.0), px(400.0)));
+            surface.root.state_mut().frame = frame;
+            let apply = |item: MountItem| surface.mounter.borrow_mut().apply(&surface, &item);
+            apply(MountItem::Create {
+                id: 2,
+                kind: ViewKind::Scroll,
+            });
+            apply(MountItem::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            });
+            let view = surface.view(2).unwrap();
+            {
+                let mut state = view.state_mut();
+                state.frame = frame;
+                let scroll = state.scroll.as_mut().unwrap();
+                scroll.content = size(px(300.0), px(800.0));
+                scroll.indicator = true;
+            }
+            configure(&view, &serde_json::json!([false, false, 1, 2, 3, 4]));
+            let width = || view.state().overlay_scrollbar.as_ref().unwrap().width();
+            let mouse = |kind, x, y, buttons, time| {
+                pointer(
+                    &surface,
+                    PointerEvent {
+                        kind,
+                        x,
+                        y,
+                        button: 0,
+                        buttons,
+                        pointer: 1,
+                        touch: false,
+                        pen: false,
+                        time,
+                        clicks: 1,
+                        modifiers: Default::default(),
+                    },
+                );
+            };
+            mouse(PointerKind::Move, 295.0, 100.0, 0, 0.0);
+            assert_eq!(width(), 6.0);
+            assert!(!crate::scroll::grabs_thumb(&view, 295.0, 300.0));
+            mouse(PointerKind::Down, 295.0, 100.0, 1, 0.01);
+            mouse(PointerKind::Move, 295.0, 300.0, 1, 0.02);
+            assert_eq!(width(), 8.0);
+            mouse(PointerKind::Up, release_x, 300.0, 0, 0.03);
+            assert!(crate::scroll::grabs_thumb(&view, 295.0, 300.0));
+            assert!(!crate::scroll::grabs_thumb(&view, 295.0, 100.0));
+            assert_eq!(width(), expected_width, "release at x={release_x}");
+        }
+    }
+
     fn appearance(always: bool, high_contrast: bool) -> Appearance {
         Appearance {
             always,
