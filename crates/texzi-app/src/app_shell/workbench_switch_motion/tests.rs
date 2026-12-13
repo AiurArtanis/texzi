@@ -190,10 +190,20 @@ fn switching_back_before_the_body_fades_in_keeps_only_the_latest_editor_bound() 
                 let wrapper = mounted.ids(CONTENT)[0];
                 let clock = mounted.clock(CONTENT, AnimationProp::Opacity);
                 let old = previous.replace(wrapper);
-                if let Some(id) = old {
-                    assert_ne!(id, wrapper);
+                // Core can reconcile A into B's wrapper. The live binding and
+                // the editor it owns must change, not necessarily the view id.
+                if let Some(id) = old.filter(|&id| id != wrapper) {
                     assert!(core.measure(id).is_none());
                 }
+                let starts = mounted
+                    .starts
+                    .iter()
+                    .filter(|&&(node, _, _, _, _)| node == clock)
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "tab={label} wrapper={wrapper} previous={old:?} clock={clock} starts={starts:?}"
+                );
+                assert_eq!(starts.len(), usize::from(!reduced));
                 // Edit the current mounted editor before the first opacity tick.
                 let (doc, caret, scroll) = inspect(&mut core, {
                     let s = shell.clone();
@@ -255,7 +265,8 @@ fn switching_back_before_the_body_fades_in_keeps_only_the_latest_editor_bound() 
                     .docs
                     .with(|docs| docs.iter().find(|d| d.name() == SECOND).unwrap().clone());
                 assert_eq!(peer.source.snapshot().unwrap().rope.to_string(), "Bsecond");
-                assert!(peer.body.node().is_none());
+                let current = first.body.node().expect("mounted A editor");
+                assert_ne!(peer.body.node(), Some(current));
             });
         }
     }

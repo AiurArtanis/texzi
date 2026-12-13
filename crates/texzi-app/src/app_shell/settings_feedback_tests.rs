@@ -626,6 +626,18 @@ fn the_settings_tab_context_menu_splits_only_after_selecting_the_direction() {
     let _entered = runtime.enter();
     let mut ui = Mounted::with_root(1200.0, 1.0, Root::new::<SettingsJoinFixture>(|| ()));
     let shell = JOIN_SHELL.take().unwrap();
+    use nsh_core::desktop::{WindowMode, WindowPlacement, WindowState};
+    let size = size(px(1200.), px(620.));
+    let bounds = Bounds::new(Point::default(), size);
+    let mut window = WindowState::new(bounds, WindowPlacement::new(WindowMode::Normal, bounds));
+    window.focused = true;
+    ui.core.set_environment(Environment {
+        os: Os::Windows,
+        window: size,
+        window_state: Some(window),
+        ..Default::default()
+    });
+    ui.pump();
     let check = |ui: &mut Mounted, pane: Option<tab_drag::Edge>| {
         let s = shell.clone();
         inspect(&mut ui.core, move || {
@@ -651,6 +663,19 @@ fn the_settings_tab_context_menu_splits_only_after_selecting_the_direction() {
             trigger = ui.parents[&trigger];
         }
         let rect = ui.core.measure(trigger).unwrap();
+        let gates = inspect(&mut ui.core, {
+            let s = shell.clone();
+            move || {
+                (
+                    tab_actions::interactions_blocked(&s),
+                    tab_actions::split_available(&s, tab_actions::Target::Settings),
+                )
+            }
+        });
+        eprintln!(
+            "cancel={cancel} tab={tab} trigger={trigger} size={:?} blocked/available={gates:?}",
+            rect.frame.size
+        );
         let anchor = context_menu_anchor(rect.frame.size, false);
         let event = ContextMenuEvent::new(anchor, rect.page + anchor, Default::default(), None);
         assert!(ui.core.component_event(
@@ -659,8 +684,19 @@ fn the_settings_tab_context_menu_splits_only_after_selecting_the_direction() {
             &EventPayload::ContextMenu(event)
         ));
         ui.pump();
-        ui.next_display_frame();
+        for (&id, &role) in &ui.roles {
+            if matches!(role, AccessibilityRole::Menu | AccessibilityRole::Menuitem)
+                || ui.labels.get(&id).is_some_and(|s| s.contains("拆分"))
+            {
+                eprintln!(
+                    "menu id={id} role={role:?} label={:?} size={:?}",
+                    ui.labels.get(&id),
+                    ui.core.measure(id).map(|r| r.frame.size)
+                );
+            }
+        }
         check(&mut ui, None);
+        assert_eq!(gates, (false, true));
         let item = unique(&ui, "左右拆分", AccessibilityRole::Menuitem);
         assert!(ui.core.listens(item, EventKind::Press));
         if cancel {
