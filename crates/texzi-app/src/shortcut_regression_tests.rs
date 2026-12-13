@@ -304,25 +304,79 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
         let range = |a, b| if reverse { (b, a) } else { (a, b) };
         let ranges = vec![(2, 2), range(2, if wide { 13 } else { 2 }), range(19, 20)];
         let expected = if wide { "\n👩‍💻\nf" } else { "\n\nf" };
-        let mut edited = vec![];
-        for action in ["delete", "type", "paste", "ctrl+x", "single-paste"] {
+        assert_eq!(selected.selections.ranges, ranges);
+        assert_eq!(selected.selections.primary, if reverse { 0 } else { 2 });
+        assert_eq!(copied, [expected]);
+        let kept = if wide { "" } else { "👩‍💻" };
+        let change = |core: &mut Core<ApproxTextEngine>, text: &str| {
+            assert!(core.component_event(
+                input,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: text.into(),
+                    count: 1
+                }
+            ));
+        };
+        for (action, piece, last) in [
+            ("delete", "", ""),
+            ("type", "X", "X"),
+            ("paste", "AB", "C"),
+            ("ctrl+x", "", ""),
+            ("single-paste", "X", "X"),
+            ("equal-lines", "AA", "C"),
+            ("combining", "A\u{301}", "C"),
+            ("api", "X", "X"),
+            ("ime", "中", "中"),
+        ] {
+            let prior = source.snapshot().unwrap().revision;
             match action {
                 "delete" | "ctrl+x" => press(&mut core, &keys, action),
-                "type" => assert!(core.component_event(
-                    input,
-                    EventKind::ChangeText,
-                    &EventPayload::Text {
-                        text: "X".into(),
-                        count: 1
-                    }
-                )),
-                _ => assert!(core.component_event(
-                    input,
-                    EventKind::Paste,
-                    &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new(
-                        if action == "paste" { "A\nB\nC" } else { "X" }
-                    )))
-                )),
+                "type" => change(&mut core, "X"),
+                "api" => super::reading_column_tests::inspect(&mut core, move || {
+                    reference
+                        .api::<nsh_base::editor::EditorApi>()
+                        .unwrap()
+                        .insert("X".into());
+                }),
+                "ime" => {
+                    let composition = |composing, text: &str| {
+                        EventPayload::Map(vec![
+                            ("composing", PayloadValue::Bool(composing)),
+                            ("text", PayloadValue::Str(text.into())),
+                        ])
+                    };
+                    assert!(core.component_event(
+                        input,
+                        EventKind::CompositionChange,
+                        &composition(true, "zhi")
+                    ));
+                    change(&mut core, "zhi");
+                    settle(&mut core);
+                    let during = source.snapshot().unwrap();
+                    assert_eq!(during.revision, prior);
+                    assert_eq!(during.rope, before.rope);
+                    assert_eq!(during.selections, selected.selections);
+                    change(&mut core, "中");
+                    assert!(core.component_event(
+                        input,
+                        EventKind::CompositionChange,
+                        &composition(false, "")
+                    ));
+                }
+                _ => {
+                    let payload = match action {
+                        "paste" => "A\nB\nC",
+                        "equal-lines" => "A\nA\nC",
+                        "combining" => "A\n\u{301}\nC",
+                        _ => "X",
+                    };
+                    assert!(core.component_event(
+                        input,
+                        EventKind::Paste,
+                        &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new(payload)))
+                    ));
+                }
             }
             let (_, _, _, map, clipboard) = settle(&mut core);
             if action == "ctrl+x" {
@@ -330,7 +384,26 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
             }
             keys = map.unwrap();
             let after = source.snapshot().unwrap();
-            edited.push(after.rope.to_string());
+            let wanted = format!("\ti{piece}{kept}\nabcde{last}");
+            let shape_ok = if matches!(action, "paste" | "equal-lines" | "combining") {
+                let end = 2 + piece.len();
+                let tail = wanted.len();
+                after.selections.ranges == [(end, end), (tail, tail)]
+                    && after.selections.primary == if reverse { 0 } else { 1 }
+            } else {
+                true
+            };
+            if after.rope.to_string() != wanted || !shape_ok {
+                failures.push(format!(
+                    "{right} reverse={reverse} {action}: {:?} {:?}",
+                    after.rope.to_string(),
+                    after.selections
+                ));
+            }
+            if after.revision == prior {
+                assert_eq!(after.selections, selected.selections);
+                continue;
+            }
             assert!(!after.rectangular);
             press(&mut core, &keys, "ctrl+z");
             keys = settle(&mut core).3.unwrap();
@@ -344,24 +417,6 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
         let escaped = source.snapshot().unwrap();
         assert!(!escaped.rectangular);
         assert_eq!(escaped.selections.ranges.len(), 1);
-        let kept = if wide { "" } else { "👩‍💻" };
-        let wanted = [
-            format!("\ti{kept}\nabcde"),
-            format!("\tiX{kept}\nabcdeX"),
-            format!("\tiAB{kept}\nabcdeC"),
-            format!("\ti{kept}\nabcde"),
-            format!("\tiX{kept}\nabcdeX"),
-        ];
-        if selected.selections.ranges != ranges
-            || selected.selections.primary != if reverse { 0 } else { 2 }
-            || copied != [expected]
-            || edited != wanted
-        {
-            failures.push(format!(
-                "{right} reverse={reverse}: {:?} copy={copied:?} edited={edited:?}",
-                selected.selections
-            ));
-        }
         return;
     }
     if let Some(reverse) = wrap_reverse {
