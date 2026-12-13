@@ -63,6 +63,7 @@ struct Mounted {
     rich_scrollers: HashSet<NodeId>,
     pointer_targets: HashSet<NodeId>,
     keys: Option<Arc<Keymap>>,
+    focus_requests: Vec<NodeId>,
 }
 
 impl Mounted {
@@ -74,6 +75,10 @@ impl Mounted {
                 let mut scrolls = Vec::new();
                 for item in batch.items {
                     match item {
+                        MountItem::Command {
+                            id,
+                            command: Command::Focus,
+                        } => self.focus_requests.push(id),
                         MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::Events { id, events }
                             if events.contains(EventKind::PressDown)
@@ -826,6 +831,20 @@ impl PointerGesture {
 
 #[test]
 fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_editors() {
+    mouse_selection(&[false, true], false);
+}
+
+#[test]
+fn holding_inside_a_rich_selection_restores_focus_without_recentering() {
+    mouse_selection(&[true], true);
+}
+
+#[test]
+fn pressing_inside_a_source_selection_restores_focus_without_recentering() {
+    mouse_selection(&[false], true);
+}
+
+fn mouse_selection(editors: &[bool], refocus: bool) {
     use nsh_core::{
         platform::{Idiom, InputModality},
         time::{Clock, now},
@@ -839,7 +858,7 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
     let _entered = runtime.enter();
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
-    for rich in [false, true] {
+    for &rich in editors {
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
             os: nsh_core::platform::Os::Windows,
@@ -926,6 +945,108 @@ fn typewriter_mouse_selection_preserves_scroll_until_keyboard_input_in_both_edit
             scroll > 100.0,
             "the editor starts scrolled into the document"
         );
+        if refocus {
+            for _ in 0..6 {
+                mounted.key(&mut core, "shift+right");
+                mounted.settle(&mut core);
+            }
+            let selected = observe(&mut core);
+            assert_eq!(selected.2, [(offset(24, 1), offset(24, 7))]);
+            let other = docs[usize::from(!rich)].clone();
+            let other_body = inspect(&mut core, move || other.body.node().unwrap());
+            let other_input = mounted.input(other_body);
+            let focus = |core: &mut Core<ApproxTextEngine>, old, new| {
+                core.set_states(old, 0);
+                core.component_event(old, EventKind::Blur, &EventPayload::None);
+                core.set_states(new, FOCUSED);
+                assert!(core.component_event(new, EventKind::Focus, &EventPayload::None));
+            };
+            // Scroll feedback without a caret change leaves a keyboard selection.
+            let pane = pointer.path.iter().position(|id| *id == body).unwrap();
+            let scroller =
+                pointer.path[..pane]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|id| {
+                        mounted.contents.get(id).is_some_and(|c| {
+                            c.height > core.measure(*id).unwrap().frame.size.height
+                        }) && core.scroll_listener(*id).is_some()
+                    })
+                    .unwrap();
+            let shifted = selected.0 - 64.0;
+            super::super::tab_scroll_tests::acknowledge_scroll(
+                &mut core,
+                scroller,
+                Point::new(px(0.0), px(shifted)),
+            );
+            mounted.settle(&mut core);
+            focus(&mut core, input, other_input);
+            mounted.settle(&mut core);
+            let before = observe(&mut core);
+            eprintln!("rich={rich} selected={selected:?} blurred={before:?}");
+            assert!((before.0 - shifted).abs() <= 1.0);
+            assert_eq!(before.2, selected.2);
+            let editing = |core: &mut Core<ApproxTextEngine>| {
+                let doc = doc.clone();
+                inspect(core, move || doc.editing_focus.get())
+            };
+            assert_eq!(editing(&mut core), None);
+            let at = point(&mut core, pointer.path[0], offset(24, 4));
+            let viewport = mounted.editor_viewport(&core, body, &pointer.path);
+            assert!(at.y > viewport.origin.y && at.y < viewport.origin.y + viewport.size.height);
+            assert!(
+                (at.y - viewport.origin.y - viewport.size.height * 0.5)
+                    .0
+                    .abs()
+                    > 30.0
+            );
+            mounted.focus_requests.clear();
+            pointer.press(&mut core, at, 1);
+            mounted.settle(&mut core);
+            assert!(
+                mounted.focus_requests.contains(&input),
+                "focus requests {:?}",
+                mounted.focus_requests
+            );
+            assert_eq!(mounted.input(body), input);
+            focus(&mut core, other_input, input);
+            for frame in 1..=2 {
+                mounted.settle(&mut core);
+                assert_eq!(editing(&mut core), Some(rich));
+                let held = observe(&mut core);
+                eprintln!("rich={rich} held={frame} {held:?}");
+                assert_eq!(held.1, revision);
+                if rich {
+                    assert_eq!(held.2, before.2);
+                } else {
+                    assert_eq!(held.2, [(offset(24, 4), offset(24, 4))]);
+                }
+                assert!(
+                    (held.0 - before.0).abs() <= 1.0,
+                    "focus jumped while held: {before:?} -> {held:?}"
+                );
+            }
+            pointer.release(&mut core, at, 1);
+            mounted.settle(&mut core);
+            let released = observe(&mut core);
+            assert!((released.0 - before.0).abs() <= 1.0);
+            mounted.key(&mut core, "right");
+            mounted.settle(&mut core);
+            let moved = observe(&mut core);
+            assert_ne!(moved.2, released.2);
+            assert_eq!(moved.1, revision);
+            assert!(
+                moved.0 > before.0 + 10.0,
+                "keyboard did not center: {moved:?}"
+            );
+            let d = doc.clone();
+            let (distance, line) = inspect(&mut core, move || {
+                measure(&d, rich, "keyboard after refocus")
+            });
+            assert!(distance <= line);
+            continue;
+        }
         let click = point(&mut core, pointer.path[0], offset(26, 7));
         pointer.press(&mut core, click, 1);
         mounted.settle(&mut core);
