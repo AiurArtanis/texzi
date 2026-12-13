@@ -1324,19 +1324,24 @@ mod tests {
     }
 
     #[test]
-    fn registry_write_failure_is_reported_as_an_os_error() {
+    fn registry_install_preflight_reports_the_first_native_read_error() {
         let scratch = Scratch::new();
         let expected = ExpectedExe::in_directory(&scratch.directory).unwrap();
         // The native key path cannot fit in a Windows UNICODE_STRING (byte length is u16).
         let classes = format!(r"{}\{}", scratch.key, "x".repeat(32_768));
         let registry = Registry { classes: &classes };
+        let native = Key::open(&registry.key(VERBS[0]))
+            .err()
+            .expect("the first verb path exceeds the native length limit")
+            .raw_os_error()
+            .expect("RegOpenKeyExW error code");
         let error = registry.install(&expected).unwrap_err();
-        assert_eq!(error.operation, "无法写入右键入口");
+        assert_eq!(error.operation, "无法读取右键入口");
         assert_eq!(
             error.target,
             format!(r"HKCU\{} · (默认)", registry.key(VERBS[0]))
         );
-        assert!(error.source.raw_os_error().is_some());
+        assert_eq!(error.source.raw_os_error(), Some(native));
         let icon = MenuValue::new(&format!(r"{}\{}", scratch.key, VERBS[1]), Some(ICON));
         let error = icon.error("无法读取右键入口", io::Error::from_raw_os_error(5));
         assert_eq!(
