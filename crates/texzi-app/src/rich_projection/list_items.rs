@@ -722,16 +722,14 @@ fn indentation(
         if line.starts_with(required_indent) && !line.trim_matches([' ', '\t']).is_empty() {
             if add {
                 edits.push((at..at, padding.clone()));
-            } else {
-                if line.starts_with(&padding) {
-                    edits.push((at..at + amount, String::new()));
-                } else if line.starts_with([' ', '\t'])
-                    || !lazy_lines.as_ref().is_some_and(|lines| lines.contains(&at))
-                {
-                    return None;
-                }
-                // An unindented continuation in the item's own Markdown
-                // paragraph has no indentation columns to remove.
+            } else if line.starts_with(&padding) {
+                edits.push((at..at + amount, String::new()));
+            } else if line.trim_start_matches(' ').starts_with('\t')
+                || !lazy_lines.as_ref().is_some_and(|lines| lines.contains(&at))
+            {
+                // Only a continuation inside the item's first Markdown paragraph
+                // may keep fewer spaces than the lift. Never guess tab columns.
+                return None;
             }
         }
         at += line.len() + 1;
@@ -1332,6 +1330,11 @@ mod tests {
     #[test]
     fn outdent_after_hard_break_keeps_lazy_continuation() {
         break_then_outdent("\nlazy text");
+    }
+
+    #[test]
+    fn outdent_after_hard_break_keeps_one_space_lazy_continuation() {
+        break_then_outdent("\n lazy text");
     }
 
     #[test]
