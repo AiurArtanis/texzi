@@ -253,10 +253,10 @@ fn setext_join_keeps_both_minority_breaks_and_the_neighbor() {
     }
 }
 
-fn setext_space_case(key: &str, caret: usize) {
-    let source = "`a` \n=\n\n`b`\n&amp;\n";
-    let original = "`a` \r\n=\n\n`b`\r\n&amp;\n";
-    let expected = "`ab`\r\n&amp; \r\n=\n";
+fn setext_space_case(key: &str, caret: usize, trailing: &str) {
+    let source = format!("`a`{trailing}\n=\n\n`b`\n&amp;\n");
+    let original = format!("`a`{trailing}\r\n=\n\n`b`\r\n&amp;\n");
+    let expected = format!("`ab`\r\n&amp;{trailing}\r\n=\n");
     let case = json!({
         "id":"P85-setext-space", "source":source, "originalDisk":original,
         "caretByte":caret, "exactKeySequence":true, "requiresEdit":true,
@@ -269,10 +269,30 @@ fn setext_space_case(key: &str, caret: usize) {
 
 #[test]
 fn delete_keeps_setext_trailing_space_and_both_crlfs() {
-    setext_space_case("delete", 2);
+    setext_space_case("delete", 2, " ");
 }
 
 #[test]
 fn backspace_keeps_setext_trailing_space_and_both_crlfs() {
-    setext_space_case("backspace", 9);
+    setext_space_case("backspace", 9, " ");
+}
+
+#[test]
+fn delete_keeps_setext_double_space_and_both_crlfs() {
+    setext_space_case("delete", 2, "  ");
+}
+
+#[test]
+fn backspace_keeps_setext_double_space_and_both_crlfs() {
+    setext_space_case("backspace", 10, "  ");
+}
+
+#[test]
+fn delete_keeps_setext_tab_and_both_crlfs() {
+    setext_space_case("delete", 2, "\t");
+}
+
+#[test]
+fn backspace_keeps_setext_tab_and_both_crlfs() {
+    setext_space_case("backspace", 9, "\t");
 }
