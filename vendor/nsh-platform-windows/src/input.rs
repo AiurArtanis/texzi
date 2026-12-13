@@ -2240,7 +2240,26 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
             let (vx, vy) = p.velocity.velocity();
             crate::scroll::drag_end(surface, &view, vx, vy);
         }
-        Mode::Thumb(view, _) => crate::scroll::thumb_end(surface, &view),
+        Mode::Thumb(view, _) => {
+            crate::scroll::thumb_end(surface, &view);
+            // Move hit-tests before dragging. Up can move the thumb again,
+            // so refresh just this overlay against the final position.
+            if !cancelled && p.key == Key::Mouse && view.state().overlay_scrollbar.is_some() {
+                let inside = pick(&surface.input_root(), p.x, p.y, true)
+                    .is_some_and(|hit| holds(&view, &hit.view));
+                let position = inside.then(|| {
+                    let (x, y) = local(&view, p.x, p.y);
+                    point(Points(x), Points(y))
+                });
+                crate::scroll::overlay::hover(&view, position);
+                let mut hovered = surface.input.overlay_hovered.borrow_mut();
+                if !inside {
+                    hovered.retain(|v| v != &view);
+                } else if !hovered.contains(&view) {
+                    hovered.push(view);
+                }
+            }
+        }
         Mode::VirtualThumb(view, drag) => {
             drag.finish(surface, cancelled);
             crate::scroll::thumb_end(surface, &view)
