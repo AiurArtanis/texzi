@@ -61,6 +61,8 @@ thread_local! {
     static RECTANGLE_SOURCE: RefCell<Option<Rc<NativeView>>> = const { RefCell::new(None) };
 }
 
+const CARET_INK: nsh_core::Color = nsh_core::Color(0xab13cdff);
+
 #[component]
 fn SourceRectangleFixture() -> impl IntoElement {
     let text = format!(
@@ -88,7 +90,20 @@ fn SourceRectangleFixture() -> impl IntoElement {
     let source = NativeView::fixture(&text);
     RECTANGLE_SOURCE.with(|slot| *slot.borrow_mut() = Some(source.clone()));
     provide_context(source.buffer());
+    let mut styles = nsh_base::editor::EditorStyles::default();
+    if seam {
+        // Identify only the editor's painted carets without setting any geometry.
+        styles.caret = Some(
+            nsh_core::element::Style::default()
+                .with(
+                    nsh_core::StyleKey::BackgroundColor,
+                    nsh_core::PropertyValue::Color(Some(CARET_INK)),
+                )
+                .into(),
+        );
+    }
     nsh_base::editor::editor()
+        .styles(styles)
         .middle_button_rectangle(true)
         .soft_wrap(wrapped)
         .component_ref(&reference)
@@ -177,6 +192,43 @@ fn wrapped_rectangle_keeps_the_live_input_value_across_edits_undo_and_compositio
 }
 
 fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &[RectangleAction])>) {
+    rectangle_session(wrap_reverse, seam, None);
+}
+
+type CaretFrames = Vec<Vec<(f32, f32)>>;
+
+#[test]
+fn wrapped_rectangle_paints_each_row_before_and_after_undo() {
+    let mut failures = vec![];
+    for reverse in [false, true] {
+        for right in [55.5, 65.] {
+            let mut frames = vec![];
+            rectangle_session(
+                Some(reverse),
+                Some((right, &RECTANGLE_ACTIONS[..1])),
+                Some(&mut frames),
+            );
+            let expected = vec![
+                (50., 0.),
+                (if !reverse && right == 65. { 72. } else { 40. }, 20.),
+                (if reverse { 50. } else { 60. }, 40.),
+            ];
+            eprintln!("reverse={reverse} right={right} selected/undo/ordinary={frames:?}");
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[2], [(40., 0.), (40., 20.), (60., 40.)]);
+            if frames[0] != expected || frames[1] != expected {
+                failures.push((reverse, right, frames));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+fn rectangle_session(
+    wrap_reverse: Option<bool>,
+    seam: Option<(f32, &[RectangleAction])>,
+    mut observed: Option<&mut CaretFrames>,
+) {
     use nsh_core::{
         element::JsEvent,
         time::{Clock, now},
@@ -209,6 +261,7 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &[RectangleA
     // a non-stale controlled update for that same sink replaces it.
     let value = RefCell::new(String::new());
     let changes = Cell::new(0u32);
+    let carets = RefCell::new(BTreeSet::new());
     let mut settle = |core: &mut Core<ApproxTextEngine>| {
         let mut scrolls = Vec::new();
         let mut clipboard = Vec::new();
@@ -217,6 +270,14 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &[RectangleA
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     match item {
+                        MountItem::ViewStyle { id, style }
+                            if style.background_color == CARET_INK =>
+                        {
+                            carets.borrow_mut().insert(id);
+                        }
+                        MountItem::Delete { id } => {
+                            carets.borrow_mut().remove(&id);
+                        }
                         MountItem::ViewProps { id, props }
                             if props.test_id.as_deref()
                                 == Some("texzi.source.rectangle-selection") =>
@@ -331,6 +392,23 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &[RectangleA
         let keys = settle(&mut core).3.unwrap();
         press(&mut core, &keys, "ctrl+c");
         let copied = settle(&mut core).4;
+        let measure = |core: &Core<ApproxTextEngine>| {
+            let base = core.measure(rows).unwrap().page;
+            let mut positions = carets
+                .borrow()
+                .iter()
+                .map(|&id| {
+                    let frame = core.measure(id).unwrap();
+                    assert_eq!(frame.frame.size, Size::new(px(2.), px(20.)));
+                    (frame.page.x.0 - base.x.0 + 1., frame.page.y.0 - base.y.0)
+                })
+                .collect::<Vec<_>>();
+            positions.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
+            positions
+        };
+        if let Some(out) = observed.as_mut() {
+            out.push(measure(&core));
+        }
         let wide = right > 60.;
         let range = |a, b| if reverse { (b, a) } else { (a, b) };
         let ranges = vec![(2, 2), range(2, if wide { 13 } else { 2 }), range(19, 20)];
@@ -466,12 +544,31 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &[RectangleA
             assert!(restored.rectangular, "{case}");
             assert_eq!(restored.selections, selected.selections, "{case}");
             assert_eq!(history(), (0, 1), "{case}");
+            if let Some(out) = observed.as_mut() {
+                out.push(measure(&core));
+            }
         }
         press(&mut core, &keys, "escape");
         settle(&mut core);
         let escaped = source.snapshot().unwrap();
         assert!(!escaped.rectangular);
         assert_eq!(escaped.selections.ranges.len(), 1);
+        if let Some(out) = observed {
+            super::reading_column_tests::inspect(&mut core, move || {
+                use nsh_base::editor::{EditorApi, EditorPosition, EditorSelection};
+                reference.api::<EditorApi>().unwrap().set_selections(
+                    [(0, 1), (0, 2), (1, 6)]
+                        .into_iter()
+                        .map(|(line, col)| EditorSelection::caret(EditorPosition::new(line, col)))
+                        .collect(),
+                );
+            });
+            settle(&mut core);
+            let ordinary = source.snapshot().unwrap();
+            assert!(!ordinary.rectangular);
+            assert_eq!(ordinary.selections.ranges, [(1, 1), (2, 2), (20, 20)]);
+            out.push(measure(&core));
+        }
         return;
     }
     if let Some(reverse) = wrap_reverse {
