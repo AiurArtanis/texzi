@@ -1246,13 +1246,27 @@ impl State {
     /// a line tall).
     pub(crate) fn caret_points(&self, rows: Range<usize>) -> Vec<Pt<Points>> {
         let lh = self.line_height();
-        self.selections
-            .all()
-            .iter()
-            .map(|s| self.caret_point(s.head))
-            .filter(|p| {
-                let row = (p.y.0 / lh.0.max(1.0)).round() as usize;
-                rows.contains(&row)
+        let all = self.selections.all();
+        all.iter()
+            .enumerate()
+            .filter_map(|(index, selection)| {
+                let head = selection.head;
+                let (mut row, mut x) = self.display.locate(&self.buffer, head);
+                // At a shared soft wrap, the earlier rectangle slot ends on
+                // the previous visual row. Resolve against today's layout,
+                // including after Undo, without changing byte affinity.
+                if self.selections.is_rectangular()
+                    && selection.end() == head
+                    && all.get(index + 1).is_some_and(|next| next.start() == head)
+                    && row > 0
+                    && !self.display.row(row).first
+                    && self.display.row(row).range.start == head
+                    && self.display.row(row - 1).range.end == head
+                {
+                    row -= 1;
+                    x = self.display.x_in(&self.buffer, row, head);
+                }
+                rows.contains(&row).then(|| Pt::new(x, lh * row as f32))
             })
             .collect()
     }

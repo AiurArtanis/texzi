@@ -61,6 +61,7 @@ thread_local! {
     static RECTANGLE_SOURCE: RefCell<Option<Rc<NativeView>>> = const { RefCell::new(None) };
 }
 
+const SELECTION_INK: nsh_core::Color = nsh_core::Color(0x13abcdff);
 const CARET_INK: nsh_core::Color = nsh_core::Color(0xab13cdff);
 
 #[component]
@@ -98,6 +99,14 @@ fn SourceRectangleFixture() -> impl IntoElement {
                 .with(
                     nsh_core::StyleKey::BackgroundColor,
                     nsh_core::PropertyValue::Color(Some(CARET_INK)),
+                )
+                .into(),
+        );
+        styles.selection = Some(
+            nsh_core::element::Style::default()
+                .with(
+                    nsh_core::StyleKey::BackgroundColor,
+                    nsh_core::PropertyValue::Color(Some(SELECTION_INK)),
                 )
                 .into(),
         );
@@ -262,6 +271,7 @@ fn rectangle_session(
     let value = RefCell::new(String::new());
     let changes = Cell::new(0u32);
     let carets = RefCell::new(BTreeSet::new());
+    let fills = RefCell::new(BTreeSet::new());
     let mut settle = |core: &mut Core<ApproxTextEngine>| {
         let mut scrolls = Vec::new();
         let mut clipboard = Vec::new();
@@ -275,7 +285,13 @@ fn rectangle_session(
                         {
                             carets.borrow_mut().insert(id);
                         }
-                        MountItem::Delete { id } => {
+                        MountItem::ViewStyle { id, style }
+                            if style.background_color == SELECTION_INK =>
+                        {
+                            fills.borrow_mut().insert(id);
+                        }
+                        MountItem::Remove { id } | MountItem::Delete { id } => {
+                            fills.borrow_mut().remove(&id);
                             carets.borrow_mut().remove(&id);
                         }
                         MountItem::ViewProps { id, props }
@@ -392,8 +408,30 @@ fn rectangle_session(
         let keys = settle(&mut core).3.unwrap();
         press(&mut core, &keys, "ctrl+c");
         let copied = settle(&mut core).4;
-        let measure = |core: &Core<ApproxTextEngine>| {
+        let measure = |core: &Core<ApproxTextEngine>, rectangle: bool| {
             let base = core.measure(rows).unwrap().page;
+            let mut painted = fills
+                .borrow()
+                .iter()
+                .map(|&id| {
+                    let frame = core.measure(id).unwrap();
+                    (
+                        frame.page.y.0 - base.y.0,
+                        frame.page.x.0 - base.x.0,
+                        frame.frame.size.width.0,
+                    )
+                })
+                .collect::<Vec<_>>();
+            painted.sort_by(|a, b| a.0.total_cmp(&b.0));
+            eprintln!("selection (y,x,width)={painted:?}");
+            let ys: &[f32] = if !rectangle {
+                &[]
+            } else if right == 65. {
+                &[20., 40.]
+            } else {
+                &[40.]
+            };
+            assert_eq!(painted.iter().map(|p| p.0).collect::<Vec<_>>(), ys);
             let mut positions = carets
                 .borrow()
                 .iter()
@@ -407,7 +445,7 @@ fn rectangle_session(
             positions
         };
         if let Some(out) = observed.as_mut() {
-            out.push(measure(&core));
+            out.push(measure(&core, true));
         }
         let wide = right > 60.;
         let range = |a, b| if reverse { (b, a) } else { (a, b) };
@@ -545,7 +583,7 @@ fn rectangle_session(
             assert_eq!(restored.selections, selected.selections, "{case}");
             assert_eq!(history(), (0, 1), "{case}");
             if let Some(out) = observed.as_mut() {
-                out.push(measure(&core));
+                out.push(measure(&core, true));
             }
         }
         press(&mut core, &keys, "escape");
@@ -567,7 +605,7 @@ fn rectangle_session(
             let ordinary = source.snapshot().unwrap();
             assert!(!ordinary.rectangular);
             assert_eq!(ordinary.selections.ranges, [(1, 1), (2, 2), (20, 20)]);
-            out.push(measure(&core));
+            out.push(measure(&core, false));
         }
         return;
     }
