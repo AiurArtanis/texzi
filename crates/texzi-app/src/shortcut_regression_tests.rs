@@ -55,6 +55,7 @@ fn SavePickerFixture() -> impl IntoElement {
 const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
 
 thread_local! {
+    static SEAM_RECTANGLE: Cell<bool> = const { Cell::new(false) };
     static WRAPPED_RECTANGLE: Cell<bool> = const { Cell::new(false) };
     static RECTANGLE_EDITOR: Cell<Option<ComponentRef<nsh_base::editor::Editor>>> = const { Cell::new(None) };
     static RECTANGLE_SOURCE: RefCell<Option<Rc<NativeView>>> = const { RefCell::new(None) };
@@ -67,7 +68,17 @@ fn SourceRectangleFixture() -> impl IntoElement {
         format!("{}\n", "wide line ".repeat(20)).repeat(48)
     );
     let wrapped = WRAPPED_RECTANGLE.take();
-    let text = if wrapped {
+    let seam = SEAM_RECTANGLE.take();
+    let text = if seam {
+        provide_context(nsh_base::editor::EditorTextAdvance(|_, text| {
+            if text == "👩‍💻" {
+                px(32.)
+            } else {
+                px(10. * text.chars().count() as f32)
+            }
+        }));
+        "\ti👩‍💻\nabcdef".to_owned()
+    } else if wrapped {
         format!("a\t中{}\ntail", "abcdef".repeat(10))
     } else {
         text
@@ -83,7 +94,7 @@ fn SourceRectangleFixture() -> impl IntoElement {
         .component_ref(&reference)
         .font_family(Some(SharedString::from("monospace")))
         .font_size(px(16.0))
-        .line_height(px(24.0))
+        .line_height(px(if seam { 20. } else { 24.0 }))
         .line_numbers(false)
         .folding(false)
         .size_full()
@@ -91,16 +102,27 @@ fn SourceRectangleFixture() -> impl IntoElement {
 
 #[test]
 fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_release() {
-    rectangle_gesture(None);
+    rectangle_gesture(None, None);
 }
 
 #[test]
 fn wrapped_rectangle_includes_the_last_glyph_in_both_directions() {
-    rectangle_gesture(Some(false));
-    rectangle_gesture(Some(true));
+    rectangle_gesture(Some(false), None);
+    rectangle_gesture(Some(true), None);
 }
 
-fn rectangle_gesture(wrap_reverse: Option<bool>) {
+#[test]
+fn wrapped_rectangle_preserves_visual_rows_at_a_shared_source_boundary() {
+    let mut failures = vec![];
+    for reverse in [false, true] {
+        for right in [55.5, 65.] {
+            rectangle_gesture(Some(reverse), Some((right, &mut failures)));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<String>)>) {
     use nsh_core::{
         element::JsEvent,
         time::{Clock, now},
@@ -114,7 +136,8 @@ fn rectangle_gesture(wrap_reverse: Option<bool>) {
     let _entered = runtime.enter();
     let clock = Clock::manual(SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
-    let viewport = Size::new(px(240.0), px(120.0));
+    SEAM_RECTANGLE.set(seam.is_some());
+    let viewport = Size::new(px(if seam.is_some() { 84. } else { 240. }), px(120.0));
     let mut core = Core::new(ApproxTextEngine, viewport);
     core.set_task_runtime(runtime.handle().clone());
     core.set_environment(Environment {
@@ -213,6 +236,94 @@ fn rectangle_gesture(wrap_reverse: Option<bool>) {
         ));
     };
     let reference = RECTANGLE_EDITOR.take().unwrap();
+    if let Some((right, failures)) = seam {
+        let reverse = wrap_reverse.unwrap();
+        let frame = core.measure(rows).unwrap().frame;
+        assert_eq!(frame.size.width, px(80.));
+        super::reading_column_tests::inspect(&mut core, move || {
+            use nsh_base::editor::{EditorApi, EditorPosition, EditorRange};
+            let api = reference.api::<EditorApi>().unwrap();
+            let bounds = api.range_bounds(EditorRange::new(
+                EditorPosition::new(0, 0),
+                EditorPosition::new(1, 6),
+            ));
+            assert_eq!(
+                bounds
+                    .iter()
+                    .map(|b| b.page_bounds.size.width.0)
+                    .collect::<Vec<_>>(),
+                [50., 72., 60.]
+            );
+        });
+        let (mut a, mut b) = ((46., 1.), (right, 41.));
+        if reverse {
+            std::mem::swap(&mut a, &mut b);
+        }
+        native(&mut core, "texziRectangleBegin", a.0, a.1);
+        native(&mut core, "texziRectangleMove", b.0, b.1);
+        native(&mut core, "texziRectangleEnd", b.0, b.1);
+        let selected = source.snapshot().unwrap();
+        assert!(selected.rectangular);
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        let mut keys = settle(&mut core).3.unwrap();
+        press(&mut core, &keys, "ctrl+c");
+        let copied = settle(&mut core).4;
+        let wide = right > 60.;
+        let range = |a, b| if reverse { (b, a) } else { (a, b) };
+        let ranges = vec![(2, 2), range(2, if wide { 13 } else { 2 }), range(19, 20)];
+        let expected = if wide { "\n👩‍💻\nf" } else { "\n\nf" };
+        let mut edited = vec![];
+        for action in ["delete", "type", "paste"] {
+            match action {
+                "delete" => press(&mut core, &keys, "delete"),
+                "type" => assert!(core.component_event(
+                    input,
+                    EventKind::ChangeText,
+                    &EventPayload::Text {
+                        text: "X".into(),
+                        count: 1
+                    }
+                )),
+                _ => assert!(core.component_event(
+                    input,
+                    EventKind::Paste,
+                    &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new("A\nB\nC")))
+                )),
+            }
+            keys = settle(&mut core).3.unwrap();
+            let after = source.snapshot().unwrap();
+            edited.push(after.rope.to_string());
+            assert!(!after.rectangular);
+            press(&mut core, &keys, "ctrl+z");
+            keys = settle(&mut core).3.unwrap();
+            let restored = source.snapshot().unwrap();
+            assert_eq!(restored.rope, before.rope);
+            assert!(restored.rectangular);
+            assert_eq!(restored.selections, selected.selections);
+        }
+        press(&mut core, &keys, "escape");
+        settle(&mut core);
+        let escaped = source.snapshot().unwrap();
+        assert!(!escaped.rectangular);
+        assert_eq!(escaped.selections.ranges.len(), 1);
+        let kept = if wide { "" } else { "👩‍💻" };
+        let wanted = [
+            format!("\ti{kept}\nabcde"),
+            format!("\tiX{kept}\nabcdeX"),
+            format!("\tiAB{kept}\nabcdeC"),
+        ];
+        if selected.selections.ranges != ranges
+            || selected.selections.primary != if reverse { 0 } else { 2 }
+            || copied != [expected]
+            || edited != wanted
+        {
+            failures.push(format!(
+                "{right} reverse={reverse}: {:?} copy={copied:?} edited={edited:?}",
+                selected.selections
+            ));
+        }
+        return;
+    }
     if let Some(reverse) = wrap_reverse {
         use nsh_base::editor::{EditorApi, EditorPosition, EditorRange};
         let (end, x) = super::reading_column_tests::inspect(&mut core, move || {
