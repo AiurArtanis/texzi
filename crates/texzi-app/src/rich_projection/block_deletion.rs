@@ -104,8 +104,16 @@ fn join(
     };
     let (left_body, left_mark, left_code) = body(left, false)?;
     let (right_body, right_mark, right_code) = body(right, true)?;
-    if paragraphs {
-        if left.source.end != left_body.end || right.source.start != right_body.start {
+    let heading_code = kind == "heading"
+        && right.node.ty().name() == "paragraph"
+        && left_pos.parent_offset == left.node.content().size()
+        && right_pos.parent_offset == 0
+        && left_code.is_some()
+        && right_code.is_some();
+    if paragraphs || heading_code {
+        if (paragraphs && left.source.end != left_body.end)
+            || right.source.start != right_body.start
+        {
             return None;
         }
         if let (Some(a), Some(b)) = (left_code, right_code) {
@@ -142,6 +150,14 @@ fn join(
                     end..end + b.width + usize::from(b.padding),
                     format!("{pad}{}", "`".repeat(width)),
                 ));
+            }
+            if heading_code {
+                // The seam consumed the ATX closing hashes or Setext underline.
+                // Put that exact suffix after the joined heading's new body.
+                let closing = source.get(left_body.end..left.source.end)?;
+                if source.get(right_body.end..right.source.end)? != closing {
+                    edits.push((right_body.end..right.source.end, closing.to_owned()));
+                }
             }
             return verify_join(source, next, edits);
         }

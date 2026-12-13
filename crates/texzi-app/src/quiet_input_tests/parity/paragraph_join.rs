@@ -69,8 +69,16 @@ fn join_heading_code(key: &str) {
     } else {
         source.find('乙').unwrap()
     };
-    for eol in ["\n", "\r\n"] {
-        let disk = |text: &str| format!("\u{feff}{}", text.replace('\n', eol));
+    for eol in ["\n", "\r\n", "mixed"] {
+        let disk = |text: &str| {
+            let body = if eol == "mixed" {
+                text.replace("\n\n邻", "\n\r\n邻")
+                    .replace("###\n\n", "###\r\n\n")
+            } else {
+                text.replace('\n', eol)
+            };
+            format!("\u{feff}{body}")
+        };
         let original = disk(source);
         let expected = disk(joined);
         let case = json!({
