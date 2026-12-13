@@ -145,16 +145,28 @@ fn ordinary_selection_still_merges_duplicate_carets_and_rectangles_merge_overlap
 
 #[test]
 fn wrapped_rectangle_preserves_visual_rows_at_a_shared_source_boundary() {
-    let mut failures = vec![];
+    // ChangeText reports the entire input sink. An earlier typed character
+    // may still be in it after Undo, so start every operation on a fresh mount.
     for reverse in [false, true] {
         for right in [55.5, 65.] {
-            rectangle_gesture(Some(reverse), Some((right, &mut failures)));
+            for (action, piece, last) in [
+                ("delete", "", ""),
+                ("type", "X", "X"),
+                ("paste", "AB", "C"),
+                ("ctrl+x", "", ""),
+                ("single-paste", "X", "X"),
+                ("equal-lines", "AA", "C"),
+                ("combining", "A\u{301}", "C"),
+                ("api", "X", "X"),
+                ("ime", "中", "中"),
+            ] {
+                rectangle_gesture(Some(reverse), Some((right, action, piece, last)));
+            }
         }
     }
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
-fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<String>)>) {
+fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &str, &str, &str)>) {
     use nsh_core::{
         element::JsEvent,
         time::{Clock, now},
@@ -268,7 +280,7 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
         ));
     };
     let reference = RECTANGLE_EDITOR.take().unwrap();
-    if let Some((right, failures)) = seam {
+    if let Some((right, action, piece, last)) = seam {
         let reverse = wrap_reverse.unwrap();
         let frame = core.measure(rows).unwrap().frame;
         assert_eq!(frame.size.width, px(80.));
@@ -297,7 +309,7 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
         let selected = source.snapshot().unwrap();
         assert!(selected.rectangular);
         assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
-        let mut keys = settle(&mut core).3.unwrap();
+        let keys = settle(&mut core).3.unwrap();
         press(&mut core, &keys, "ctrl+c");
         let copied = settle(&mut core).4;
         let wide = right > 60.;
@@ -318,100 +330,82 @@ fn rectangle_gesture(wrap_reverse: Option<bool>, seam: Option<(f32, &mut Vec<Str
                 }
             ));
         };
-        for (action, piece, last) in [
-            ("delete", "", ""),
-            ("type", "X", "X"),
-            ("paste", "AB", "C"),
-            ("ctrl+x", "", ""),
-            ("single-paste", "X", "X"),
-            ("equal-lines", "AA", "C"),
-            ("combining", "A\u{301}", "C"),
-            ("api", "X", "X"),
-            ("ime", "中", "中"),
-        ] {
-            let prior = source.snapshot().unwrap().revision;
-            match action {
-                "delete" | "ctrl+x" => press(&mut core, &keys, action),
-                "type" => change(&mut core, "X"),
-                "api" => super::reading_column_tests::inspect(&mut core, move || {
-                    reference
-                        .api::<nsh_base::editor::EditorApi>()
-                        .unwrap()
-                        .insert("X".into());
-                }),
-                "ime" => {
-                    let composition = |composing, text: &str| {
-                        EventPayload::Map(vec![
-                            ("composing", PayloadValue::Bool(composing)),
-                            ("text", PayloadValue::Str(text.into())),
-                        ])
-                    };
-                    assert!(core.component_event(
-                        input,
-                        EventKind::CompositionChange,
-                        &composition(true, "zhi")
-                    ));
-                    change(&mut core, "zhi");
-                    settle(&mut core);
-                    let during = source.snapshot().unwrap();
-                    assert_eq!(during.revision, prior);
-                    assert_eq!(during.rope, before.rope);
-                    assert_eq!(during.selections, selected.selections);
-                    change(&mut core, "中");
-                    assert!(core.component_event(
-                        input,
-                        EventKind::CompositionChange,
-                        &composition(false, "")
-                    ));
-                }
-                _ => {
-                    let payload = match action {
-                        "paste" => "A\nB\nC",
-                        "equal-lines" => "A\nA\nC",
-                        "combining" => "A\n\u{301}\nC",
-                        _ => "X",
-                    };
-                    assert!(core.component_event(
-                        input,
-                        EventKind::Paste,
-                        &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new(payload)))
-                    ));
-                }
-            }
-            let (_, _, _, map, clipboard) = settle(&mut core);
-            if action == "ctrl+x" {
-                assert_eq!(clipboard, [expected]);
-            }
-            keys = map.unwrap();
-            let after = source.snapshot().unwrap();
-            let wanted = format!("\ti{piece}{kept}\nabcde{last}");
-            let shape_ok = if matches!(action, "paste" | "equal-lines" | "combining") {
-                let end = 2 + piece.len();
-                let tail = wanted.len();
-                after.selections.ranges == [(end, end), (tail, tail)]
-                    && after.selections.primary == if reverse { 0 } else { 1 }
-            } else {
-                true
-            };
-            if after.rope.to_string() != wanted || !shape_ok {
-                failures.push(format!(
-                    "{right} reverse={reverse} {action}: {:?} {:?}",
-                    after.rope.to_string(),
-                    after.selections
+        let prior = selected.revision;
+        match action {
+            "delete" | "ctrl+x" => press(&mut core, &keys, action),
+            "type" => change(&mut core, "X"),
+            "api" => super::reading_column_tests::inspect(&mut core, move || {
+                reference
+                    .api::<nsh_base::editor::EditorApi>()
+                    .unwrap()
+                    .insert("X".into());
+            }),
+            "ime" => {
+                let composition = |composing, text: &str| {
+                    EventPayload::Map(vec![
+                        ("composing", PayloadValue::Bool(composing)),
+                        ("text", PayloadValue::Str(text.into())),
+                    ])
+                };
+                assert!(core.component_event(
+                    input,
+                    EventKind::CompositionChange,
+                    &composition(true, "zhi")
+                ));
+                change(&mut core, "zhi");
+                settle(&mut core);
+                let during = source.snapshot().unwrap();
+                assert_eq!(during.revision, prior);
+                assert_eq!(during.rope, before.rope);
+                assert_eq!(during.selections, selected.selections);
+                change(&mut core, "中");
+                assert!(core.component_event(
+                    input,
+                    EventKind::CompositionChange,
+                    &composition(false, "")
                 ));
             }
-            if after.revision == prior {
-                assert_eq!(after.selections, selected.selections);
-                continue;
+            _ => {
+                let payload = match action {
+                    "paste" => "A\nB\nC",
+                    "equal-lines" => "A\nA\nC",
+                    "combining" => "A\n\u{301}\nC",
+                    _ => "X",
+                };
+                assert!(core.component_event(
+                    input,
+                    EventKind::Paste,
+                    &EventPayload::Paste(Box::new(nsh_core::PasteEvent::new(payload)))
+                ));
             }
-            assert!(!after.rectangular);
-            press(&mut core, &keys, "ctrl+z");
-            keys = settle(&mut core).3.unwrap();
-            let restored = source.snapshot().unwrap();
-            assert_eq!(restored.rope, before.rope);
-            assert!(restored.rectangular);
-            assert_eq!(restored.selections, selected.selections);
         }
+        let (_, _, _, map, clipboard) = settle(&mut core);
+        if action == "ctrl+x" {
+            assert_eq!(clipboard, [expected]);
+        }
+        let keys = map.unwrap();
+        let after = source.snapshot().unwrap();
+        let wanted = format!("\ti{piece}{kept}\nabcde{last}");
+        let shape_ok = if matches!(action, "paste" | "equal-lines" | "combining") {
+            let end = 2 + piece.len();
+            let tail = wanted.len();
+            after.selections.ranges == [(end, end), (tail, tail)]
+                && after.selections.primary == if reverse { 0 } else { 1 }
+        } else {
+            true
+        };
+        let case = format!("right={right}, reverse={reverse}, action={action}");
+        assert_eq!(after.rope.to_string(), wanted, "{case}");
+        assert!(shape_ok, "{case}: {:?}", after.selections);
+        assert_eq!(after.revision, prior + 1, "{case}");
+        assert!(!after.rectangular, "{case}");
+        press(&mut core, &keys, "ctrl+z");
+        let keys = settle(&mut core).3.unwrap();
+        let restored = source.snapshot().unwrap();
+        assert_eq!(restored.rope, before.rope, "{case}");
+        assert!(restored.rectangular, "{case}");
+        assert_eq!(restored.selections, selected.selections, "{case}");
+        assert_eq!(source.can_history(), (false, true), "{case}");
         press(&mut core, &keys, "escape");
         settle(&mut core);
         let escaped = source.snapshot().unwrap();
