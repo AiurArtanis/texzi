@@ -155,6 +155,8 @@ struct RichLayout {
 struct Mounted {
     core: Core<DWriteTextEngine>,
     labels: HashMap<NodeId, String>,
+    parents: HashMap<NodeId, NodeId>,
+    roles: HashMap<NodeId, AccessibilityRole>,
     keys: Option<Arc<Keymap>>,
     change_count: u32,
     settings_scroll: Option<NodeId>,
@@ -191,6 +193,8 @@ impl Mounted {
         let mut mounted = Self {
             core,
             labels: HashMap::new(),
+            parents: HashMap::new(),
+            roles: HashMap::new(),
             keys: None,
             change_count: 0,
             settings_scroll: None,
@@ -221,7 +225,14 @@ impl Mounted {
                         MountItem::ScrollContent { id, size } => {
                             self.scroll_content.insert(id, size);
                         }
+                        MountItem::Insert { parent, child, .. } => {
+                            self.parents.insert(child, parent);
+                        }
+                        MountItem::Remove { id } => {
+                            self.parents.remove(&id);
+                        }
                         MountItem::ViewProps { id, props } => {
+                            self.roles.insert(id, props.accessibility.role);
                             if props.test_id.as_deref() == Some("texzi.settings.scroll") {
                                 self.settings_scroll = Some(id);
                             }
@@ -233,6 +244,8 @@ impl Mounted {
                             }
                         }
                         MountItem::Delete { id } => {
+                            self.parents.remove(&id);
+                            self.roles.remove(&id);
                             self.labels.remove(&id);
                             self.tagged.remove(&id);
                             self.scroll_content.remove(&id);
@@ -590,6 +603,111 @@ fn SettingsJoinFixture() -> impl IntoElement {
     shell.add_with_mode(NativeView::fixture(PLAIN_BODY), None, Some(false));
     JOIN_SHELL.set(Some(shell.clone()));
     render_shell(shell)
+}
+
+#[test]
+fn the_settings_tab_context_menu_splits_only_after_selecting_the_direction() {
+    use super::reading_column_tests::inspect;
+    use nsh_core::{ContextMenuEvent, PressEvent, input::context_menu_anchor};
+
+    fn unique(ui: &Mounted, label: &str, role: AccessibilityRole) -> NodeId {
+        let mut found = ui.labels.iter().filter_map(|(&id, name)| {
+            (name == label && ui.roles.get(&id) == Some(&role) && ui.core.measure(id).is_some())
+                .then_some(id)
+        });
+        let id = found.next().unwrap_or_else(|| panic!("missing {label}"));
+        assert!(found.next().is_none(), "duplicate {label}");
+        id
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = runtime.enter();
+    let mut ui = Mounted::with_root(1200.0, 1.0, Root::new::<SettingsJoinFixture>(|| ()));
+    let shell = JOIN_SHELL.take().unwrap();
+    let check = |ui: &mut Mounted, pane: Option<tab_drag::Edge>| {
+        let s = shell.clone();
+        inspect(&mut ui.core, move || {
+            assert!(s.settings_active());
+            assert_eq!(s.settings_pane.get(), pane);
+            assert!(s.split.get().is_none());
+            s.primary().unwrap().body.node()
+        })
+    };
+    ui.press("设置");
+    let tab = unique(&ui, "设置标签", AccessibilityRole::Button);
+    ui.press("设置标签");
+    ui.next_display_frame();
+    let search = ui.labeled("搜索设置");
+    let scroll = ui.settings_scroll.unwrap();
+    for cancel in [true, false] {
+        check(&mut ui, None);
+        assert_eq!(unique(&ui, "设置标签", AccessibilityRole::Button), tab);
+        // The accessible button is inside the context-menu trigger. Walk up
+        // to the nearest listener just as Windows show_context_menu does.
+        let mut trigger = tab;
+        while !ui.core.listens(trigger, EventKind::ContextMenu) {
+            trigger = ui.parents[&trigger];
+        }
+        let rect = ui.core.measure(trigger).unwrap();
+        let anchor = context_menu_anchor(rect.frame.size, false);
+        let event = ContextMenuEvent::new(anchor, rect.page + anchor, Default::default(), None);
+        assert!(ui.core.component_event(
+            trigger,
+            EventKind::ContextMenu,
+            &EventPayload::ContextMenu(event)
+        ));
+        ui.pump();
+        ui.next_display_frame();
+        check(&mut ui, None);
+        let item = unique(&ui, "左右拆分", AccessibilityRole::Menuitem);
+        assert!(ui.core.listens(item, EventKind::Press));
+        if cancel {
+            let popup = ui
+                .roles
+                .iter()
+                .find_map(|(&id, &role)| {
+                    (role == AccessibilityRole::Menu && ui.core.listens(id, EventKind::Cancel))
+                        .then_some(id)
+                })
+                .unwrap();
+            assert!(
+                ui.core
+                    .component_event(popup, EventKind::Cancel, &EventPayload::None)
+            );
+            ui.pump();
+            ui.next_display_frame();
+            assert!(ui.core.measure(item).is_none());
+            continue;
+        }
+        ui.focus_commands.clear();
+        let b = ui.core.measure(item).unwrap();
+        let position = point(b.frame.size.width * 0.5, b.frame.size.height * 0.5);
+        assert!(ui.core.component_event(
+            item,
+            EventKind::Press,
+            &EventPayload::Press(PressEvent {
+                position,
+                page_position: b.page + position,
+                clicks: 1,
+                ..Default::default()
+            })
+        ));
+        ui.pump();
+        ui.next_display_frame();
+        let body = check(&mut ui, Some(tab_drag::Edge::Right)).unwrap();
+        assert_eq!(ui.settings_scroll, Some(scroll));
+        assert_eq!(ui.focus_commands.last(), Some(&search));
+        let left = ui.core.measure(body).unwrap();
+        let right = ui.core.measure(scroll).unwrap();
+        assert!(left.frame.size.width.0 > 0. && right.frame.size.width.0 > 0.);
+        assert!(left.page.x + left.frame.size.width <= right.page.x);
+        eprintln!(
+            "settings tab={tab} trigger={trigger} item={item} left={:?} right={:?} focus={search}",
+            left.frame, right.frame
+        );
+    }
 }
 
 #[test]
