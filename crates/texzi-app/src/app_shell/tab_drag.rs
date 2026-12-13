@@ -98,7 +98,7 @@ fn return_outline() -> View {
         .border_color(|| color("iris"))
         .rounded(px(6.0))
         .when(motion, |v| {
-            v.scale(move || if expanded.get() { 1.04 } else { 1.0 })
+            v.scale(move || if expanded.get() { 1.04_f32 } else { 1.0_f32 })
                 .on_layout(move |_: &Bounds<Points>| {
                     if expanded.get_untracked() {
                         expanded.set(false);
