@@ -131,6 +131,9 @@ pub(crate) struct Ed {
     /// The last text copied from carets (whole lines), to paste it as
     /// lines again.
     line_copy: Rc<RefCell<Option<String>>>,
+    // Clipboard text alone cannot distinguish a line cut from a later
+    // linear copy of the same bytes.
+    clipboard_serial: Rc<Cell<u64>>,
     /// Whether a highlighting pass is scheduled.
     highlighting: Rc<Cell<bool>>,
     pub(crate) vscroll: ElementRef,
@@ -233,6 +236,7 @@ impl Ed {
             sink: Rc::default(),
             drag: Rc::default(),
             line_copy: Rc::default(),
+            clipboard_serial: Rc::default(),
             highlighting: Rc::default(),
             vscroll: element_ref(),
             hscroll: element_ref(),
@@ -1113,13 +1117,31 @@ impl Ed {
 
     // The clipboard.
 
+    fn next_clipboard_write(&self) -> u64 {
+        let serial = self.clipboard_serial.get().wrapping_add(1);
+        self.clipboard_serial.set(serial);
+        serial
+    }
+
     pub(crate) fn copy(&self) {
         let (text, line_wise) = self.st.borrow_mut().editing(1, |e| e.copy_selections());
         if text.is_empty() {
             return;
         }
-        *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        let line = line_wise.then(|| text.clone());
+        if os() == Os::Windows {
+            let write = self.next_clipboard_write();
+            let answer = set_clipboard(text);
+            let ed = self.clone();
+            spawn(async move {
+                if answer.await == ClipboardWrite::Written && ed.clipboard_serial.get() == write {
+                    *ed.line_copy.borrow_mut() = line;
+                }
+            });
+        } else {
+            *self.line_copy.borrow_mut() = line;
+            drop(set_clipboard(text));
+        }
     }
 
     pub(crate) fn cut(&self) {
@@ -1158,10 +1180,14 @@ impl Ed {
         }
         let serial = self.sel_rev.get_untracked();
         let line = line_wise.then(|| text.clone());
+        let write = self.next_clipboard_write();
         let answer = set_clipboard(text);
         let ed = self.clone();
         spawn(async move {
-            if answer.await != ClipboardWrite::Written || ed.input.node() != Some(input) {
+            if answer.await != ClipboardWrite::Written
+                || ed.clipboard_serial.get() != write
+                || ed.input.node() != Some(input)
+            {
                 return;
             }
             *ed.line_copy.borrow_mut() = line;
