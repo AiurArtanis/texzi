@@ -193,3 +193,27 @@ fn backspace_joins_setext_code_without_changing_the_underline_eol() {
 fn delete_joins_setext_code_without_changing_the_underline_eol() {
     join_setext_code("delete", 19);
 }
+
+fn join_setext_soft_line(key: &str, caret: usize) {
+    let original = "`a`\n=\n\n`b`\n&amp;";
+    let expected = "`ab`\n&amp;\n=";
+    assert_eq!((original.len(), expected.len()), (16, 12));
+    let case = json!({
+        "id":"P85-setext-soft-join", "source":original, "originalDisk":original,
+        "caretByte":caret, "exactKeySequence":true, "requiresEdit":true,
+        "steps":[{"key":key,"ownUndo":true,"save":true}],
+        "stageDisks":{"step-1-save":expected,"save-final":expected,"undo-0":original,"redo-1":expected},
+        "finalDisk":expected,
+    });
+    run_case(&case, "\n");
+}
+
+#[test]
+fn backspace_joins_setext_code_with_a_soft_line() {
+    join_setext_soft_line("backspace", 8);
+}
+
+#[test]
+fn delete_joins_setext_code_with_a_soft_line() {
+    join_setext_soft_line("delete", 2);
+}
