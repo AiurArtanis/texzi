@@ -70,6 +70,9 @@ fn join_code_paragraphs(key: &str, eol: &str) {
         ("` a `", "` b `", "` ab `"),
         ("`` a` ``", "`` `b ``", "``` a``b ```"),
         ("` a`", "`b `", "`  ab  `"),
+        ("`a\nb`", "`c`", "`a\nbc`"),
+        ("` a\nb `", "` c `", "` a\nbc `"),
+        ("`a`", "`b\nc`", "`ab\nc`"),
     ] {
         let prefix = "__keep__ left ";
         let suffix = " right __end__\n\nTail &amp;";
