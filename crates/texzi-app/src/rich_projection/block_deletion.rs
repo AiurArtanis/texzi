@@ -223,16 +223,23 @@ fn join(
                         };
                         let soft = ending(tail_start)?;
                         if soft != body.dominant_eol() {
-                            let underline = ending(left_body.end)?;
+                            let (trailing, marker) = closing.split_once('\n')?;
+                            let first_lf = left_body.end + trailing.len();
+                            let underline = ending(first_lf)?;
                             if underline == soft {
-                                // Both physical breaks can stay in place. Swap
-                                // the text between them and after the second.
-                                let marker = closing.strip_prefix('\n')?;
+                                // Keep both physical breaks in place. Trailing
+                                // space belongs at the end of the joined heading.
+                                if !matches!(trailing, "" | " ") {
+                                    return None;
+                                }
                                 edits.push((
-                                    seam.start..left_body.end,
+                                    seam.start..first_lf,
                                     format!("{last}{pad}{}", "`".repeat(width)),
                                 ));
-                                edits.push((left_body.end + 1..tail_start, tail[1..].to_owned()));
+                                edits.push((
+                                    first_lf + 1..tail_start,
+                                    format!("{}{trailing}", &tail[1..]),
+                                ));
                                 edits.push((tail_start + 1..right.source.end, marker.to_owned()));
                                 return verify_join(source, next, edits);
                             }

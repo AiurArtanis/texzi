@@ -252,3 +252,27 @@ fn setext_join_keeps_both_minority_breaks_and_the_neighbor() {
         run_case(&case, "mixed");
     }
 }
+
+fn setext_space_case(key: &str, caret: usize) {
+    let source = "`a` \n=\n\n`b`\n&amp;\n";
+    let original = "`a` \r\n=\n\n`b`\r\n&amp;\n";
+    let expected = "`ab`\r\n&amp; \r\n=\n";
+    let case = json!({
+        "id":"P85-setext-space", "source":source, "originalDisk":original,
+        "caretByte":caret, "exactKeySequence":true, "requiresEdit":true,
+        "steps":[{"key":key,"ownUndo":true,"save":true}],
+        "stageDisks":{"step-1-save":expected,"save-final":expected,"undo-0":original,"redo-1":expected},
+        "finalDisk":expected,"untouchedSuffix":"=\n",
+    });
+    run_case(&case, "mixed");
+}
+
+#[test]
+fn delete_keeps_setext_trailing_space_and_both_crlfs() {
+    setext_space_case("delete", 2);
+}
+
+#[test]
+fn backspace_keeps_setext_trailing_space_and_both_crlfs() {
+    setext_space_case("backspace", 9);
+}
