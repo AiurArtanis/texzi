@@ -1,6 +1,9 @@
 use super::*;
+use crate::origami::{PaletteId, palette_sample};
 use nsh_core::{
-    ApproxTextEngine, Color, Core, MountItem, NodeId, TransformKind, ViewStyle,
+    ApproxTextEngine, Color, Core, EventKind, EventPayload, MountItem, NodeId, TransformKind,
+    ViewStyle,
+    canvas::{CanvasOp, Paint},
     element::{Environment, Root},
     platform::InputModality,
     tailwind::{
@@ -19,6 +22,7 @@ const FOCUS: Color = Color(0x5b50_e6ff);
 struct FixtureProps {
     selected: bool,
     contrast: bool,
+    index: usize,
 }
 
 #[component]
@@ -31,7 +35,9 @@ fn ToolbarActionFixture(props: FixtureProps) -> impl IntoElement {
         );
         crate::origami::install(Default::default);
     }
-    toolbar_icon_button(TOOLS[0], move || props.selected)
+    let selected = signal(props.selected);
+    toolbar_icon_button(TOOLS[props.index], move || selected.get())
+        .on_press(move |_: &()| selected.update(|value| *value = !*value))
 }
 
 struct Mounted {
@@ -39,6 +45,7 @@ struct Mounted {
     button: NodeId,
     face: NodeId,
     style: ViewStyle,
+    strokes: Vec<Color>,
 }
 
 impl Mounted {
@@ -47,6 +54,17 @@ impl Mounted {
     }
 
     fn with_contrast(dark: bool, reduce_motion: bool, selected: bool, contrast: bool) -> Self {
+        Self::mount(dark, reduce_motion, selected, contrast, 0, None)
+    }
+
+    fn mount(
+        dark: bool,
+        reduce_motion: bool,
+        selected: bool,
+        contrast: bool,
+        index: usize,
+        palette: Option<PaletteId>,
+    ) -> Self {
         let size = Size::new(px(100.0), px(100.0));
         let mut core = Core::new(ApproxTextEngine, size);
         core.set_environment(Environment {
@@ -69,14 +87,29 @@ impl Mounted {
         ] {
             tokens.set_color(name, value.into());
         }
+        if let Some(palette) = palette {
+            for name in [
+                "iris",
+                "ink-1",
+                "selected-bg",
+                "iris-border",
+                "foreground",
+                "accent-foreground",
+                "sidebar-accent-foreground",
+            ] {
+                tokens.set_color(name, palette_sample(palette, name));
+            }
+        }
         core.set_tokens(tokens);
         core.mount_root(&Root::new::<ToolbarActionFixture>(move || FixtureProps {
             selected,
             contrast,
+            index,
         }));
 
         let mut button = None;
         let mut face = None;
+        let mut strokes = Vec::new();
         let mut styles = HashMap::new();
         for _ in 0..4 {
             core.run_component_tasks();
@@ -84,7 +117,7 @@ impl Mounted {
                 for item in batch.items {
                     match item {
                         MountItem::ViewProps { id, props }
-                            if props.accessibility.label.as_deref() == Some("粗体") =>
+                            if props.accessibility.label.as_deref() == Some(TOOLS[index].label) =>
                         {
                             button = Some(id);
                         }
@@ -94,6 +127,7 @@ impl Mounted {
                         {
                             face = Some(id);
                         }
+                        MountItem::Canvas { drawing, .. } => strokes = stroke_colors(&drawing.ops),
                         MountItem::ViewStyle { id, style } => {
                             styles.insert(id, *style);
                         }
@@ -107,18 +141,26 @@ impl Mounted {
             core,
             button: button.expect("mounted toolbar button"),
             face,
+            strokes,
             style: styles.remove(&face).expect("initial toolbar paint"),
         }
     }
 
     fn set_states(&mut self, states: u16) -> &ViewStyle {
         self.core.set_states(self.button, states);
-        if let Some(batch) = self.core.commit() {
-            for item in batch.items {
-                if let MountItem::ViewStyle { id, style } = item
-                    && id == self.face
-                {
-                    self.style = *style;
+        for _ in 0..4 {
+            self.core.run_component_tasks();
+            if let Some(batch) = self.core.commit() {
+                for item in batch.items {
+                    match item {
+                        MountItem::ViewStyle { id, style } if id == self.face => {
+                            self.style = *style
+                        }
+                        MountItem::Canvas { drawing, .. } => {
+                            self.strokes = stroke_colors(&drawing.ops)
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -201,5 +243,68 @@ fn rich_toolbar_high_contrast_press_stays_visible_without_motion() {
         assert_inset_ring(focused_press, 3.0, Color(0x000000ff));
         assert_inset_ring(ui.set_states(FOCUSED), 2.0, Color(0xffff00ff));
         assert_eq!(ui.core.measure(ui.button).unwrap().frame, frame);
+    }
+}
+
+fn stroke_colors(ops: &[CanvasOp]) -> Vec<Color> {
+    ops.iter()
+        .filter_map(|op| match op {
+            CanvasOp::StrokeStyle(Paint::Color(value)) => Some(*value),
+            _ => None,
+        })
+        .collect()
+}
+
+impl Mounted {
+    fn assert_ink(&mut self, states: u16, expected: Color) {
+        self.set_states(states);
+        assert!(
+            !self.strokes.is_empty() && self.strokes.iter().all(|ink| *ink == expected),
+            "states={states} expected={expected:?} strokes={:?}",
+            self.strokes
+        );
+    }
+}
+
+#[test]
+fn persistent_format_ink_follows_palette_and_releases_after_press_or_toggle() {
+    for palette in PaletteId::ALL {
+        for dark in [false, true] {
+            let ink = |name| {
+                let pair = palette_sample(palette, name);
+                Color::from(if dark { pair.dark } else { pair.light })
+            };
+            for index in 0..TOOLS.len() {
+                let mut ui = Mounted::mount(dark, true, true, false, index, Some(palette));
+                ui.assert_ink(0, ink("iris"));
+                ui.assert_ink(HOVERED, ink("iris"));
+                ui.assert_ink(HOVERED | PRESSED, ink("ink-1"));
+                ui.assert_ink(HOVERED, ink("iris"));
+                assert!(
+                    ui.core
+                        .component_event(ui.button, EventKind::Press, &EventPayload::None)
+                );
+                ui.assert_ink(HOVERED, ink("ink-1"));
+                assert_ne!(ui.style.background_color, ink("selected-bg"));
+            }
+        }
+    }
+}
+
+#[test]
+fn contrast_format_ink_tracks_highlight_and_window_backgrounds() {
+    for selected in [false, true] {
+        let mut ui = Mounted::with_contrast(false, true, selected, true);
+        let rest = if selected {
+            Color(0x000000ff)
+        } else {
+            Color(0xffffffff)
+        };
+        ui.assert_ink(0, rest);
+        for state in [HOVERED, PRESSED, HOVERED | PRESSED] {
+            ui.assert_ink(state, Color(0x000000ff));
+            assert_eq!(ui.style.background_color, Color(0xffff00ff));
+        }
+        ui.assert_ink(0, rest);
     }
 }
