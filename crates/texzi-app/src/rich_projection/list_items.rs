@@ -712,6 +712,7 @@ fn indentation(
     amount: usize,
     add: bool,
     required_indent: &str,
+    lazy_lines: Option<Range<usize>>,
 ) -> Option<Vec<Edit>> {
     let mut edits = Vec::new();
     let mut at = span.start;
@@ -722,10 +723,15 @@ fn indentation(
             if add {
                 edits.push((at..at, padding.clone()));
             } else {
-                if !line.starts_with(&padding) {
+                if line.starts_with(&padding) {
+                    edits.push((at..at + amount, String::new()));
+                } else if line.starts_with([' ', '\t'])
+                    || !lazy_lines.as_ref().is_some_and(|lines| lines.contains(&at))
+                {
                     return None;
                 }
-                edits.push((at..at + amount, String::new()));
+                // An unindented continuation in the item's own Markdown
+                // paragraph has no indentation columns to remove.
             }
         }
         at += line.len() + 1;
@@ -893,6 +899,7 @@ fn hoist_branching_list(
             amount,
             false,
             "",
+            None,
         )?);
     }
     verified(projection, next, edits)
@@ -961,6 +968,7 @@ fn join_adjacent_items(
         left_column.abs_diff(right_column),
         left_column > right_column,
         &" ".repeat(right_column),
+        None,
     )?);
     verified(projection, next, edits)
 }
@@ -1131,9 +1139,14 @@ pub(super) fn transaction_edits(
                     |child| child.indent,
                 );
                 if let Some(amount) = column.checked_sub(item.indent).filter(|n| *n > 0) {
-                    if let Some(edits) =
-                        indentation(item.span.clone(), &projection.source, amount, true, "")
-                    {
+                    if let Some(edits) = indentation(
+                        item.span.clone(),
+                        &projection.source,
+                        amount,
+                        true,
+                        "",
+                        None,
+                    ) {
                         let first = candidates.len();
                         indent_candidates(
                             &projection.source,
@@ -1192,9 +1205,14 @@ pub(super) fn transaction_edits(
             if let Some(parent) = item.parent {
                 let parent = &items[parent];
                 if let Some(amount) = item.indent.checked_sub(parent.indent).filter(|n| *n > 0) {
-                    if let Some(edits) =
-                        indentation(item.span.clone(), &projection.source, amount, false, "")
-                    {
+                    if let Some(edits) = indentation(
+                        item.span.clone(),
+                        &projection.source,
+                        amount,
+                        false,
+                        "",
+                        Some(item.body.end + 1..item.paragraph_source_end),
+                    ) {
                         indent_candidates(
                             &projection.source,
                             item,
