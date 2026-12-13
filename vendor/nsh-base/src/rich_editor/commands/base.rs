@@ -1204,13 +1204,14 @@ fn joins_multiline_code(before: &Node, after: &Node) -> bool {
         return false;
     };
     let has_lf = |node: &Node| node.text().is_some_and(|text| text.contains('\n'));
+    let has_line_ending = |node: &Node| node.text().is_some_and(|text| text.contains(['\r', '\n']));
     before.ty().name() == "paragraph"
         && before.same_markup(after)
         && left.same_markup(right)
         && left.marks().iter().any(|m| m.ty.spec().code)
         && (has_lf(left) || has_lf(right))
-        && !before.content().iter().rev().skip(1).any(has_lf)
-        && !after.content().iter().skip(1).any(has_lf)
+        && !before.content().iter().rev().skip(1).any(has_line_ending)
+        && !after.content().iter().skip(1).any(has_line_ending)
 }
 
 fn join_maybe_clear(state: &EditorState, pos: &ResolvedPos, dispatch: &mut Dispatch<'_>) -> bool {
