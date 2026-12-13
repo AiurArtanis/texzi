@@ -217,3 +217,21 @@ fn backspace_joins_setext_code_with_a_soft_line() {
 fn delete_joins_setext_code_with_a_soft_line() {
     join_setext_soft_line("delete", 2);
 }
+
+#[test]
+fn setext_join_keeps_the_right_soft_lines_minority_crlf() {
+    let source = "`a`\n=\n\n`b`\n&amp;";
+    let original = "`a`\n=\n\n`b`\r\n&amp;";
+    let expected = "`ab`\r\n&amp;\n=";
+    assert_eq!((original.len(), expected.len()), (17, 13));
+    for (key, caret) in [("delete", 2), ("backspace", 8)] {
+        let case = json!({
+            "id":"P85-setext-mixed-soft-join", "source":source, "originalDisk":original,
+            "caretByte":caret, "exactKeySequence":true, "requiresEdit":true,
+            "steps":[{"key":key,"ownUndo":true,"save":true}],
+            "stageDisks":{"step-1-save":expected,"save-final":expected,"undo-0":original,"redo-1":expected},
+            "finalDisk":expected,
+        });
+        run_case(&case, "mixed");
+    }
+}

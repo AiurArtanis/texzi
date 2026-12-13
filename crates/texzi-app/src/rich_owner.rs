@@ -537,6 +537,15 @@ impl RichOwner {
         let empty_exit = tr
             .get_meta("texziQuietEmptyExit")
             .and_then(|v| usize::try_from(v.as_u64()?).ok());
+        let soft_join = if tr.steps.len() == 2 && old.selection().empty() {
+            self.native.current_body().and_then(|body| {
+                self.projection
+                    .borrow()
+                    .preserve_setext_soft_line(&mut tr, &body)
+            })
+        } else {
+            None
+        };
         let (next, applied) = old.apply_transaction(tr).map_err(|e| e.to_string())?;
         if self.commit_paragraph_drop(&current, &old, &next, &applied)? {
             return Ok(());
@@ -548,8 +557,9 @@ impl RichOwner {
         if !p.verified_resource_transaction(next.doc(), &applied)? {
             protect_raw_blocks(&p, &applied)?;
         }
-        let (mut edits, verified_projection) = match empty_exit
-            .and_then(|i| p.empty_exit(next.doc(), i))
+        let (mut edits, verified_projection) = match soft_join
+            .filter(|(_, verified)| applied.len() == 1 && &verified.doc == next.doc())
+            .or_else(|| empty_exit.and_then(|i| p.empty_exit(next.doc(), i)))
             .or_else(|| {
                 rule_input
                     .as_ref()

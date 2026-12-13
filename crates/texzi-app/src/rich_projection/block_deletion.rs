@@ -3,7 +3,8 @@
 use super::{Block, Projection, SourceEdit};
 use nsh_base::rich_editor::{
     model::Node,
-    transform::{ReplaceAroundStep, ReplaceStep, Step},
+    state::Transaction,
+    transform::{ReplaceAroundStep, ReplaceStep, Step, Transform},
 };
 use std::ops::Range;
 
@@ -17,7 +18,7 @@ pub(super) fn edit(
             return None;
         }
         if projection.blocks.len() == next.child_count() + 1 {
-            if let Some(joined) = join(projection, next, step) {
+            if let Some(joined) = join(projection, next, step, None) {
                 return Some(joined);
             }
             remove(projection, next, step)
@@ -30,6 +31,43 @@ pub(super) fn edit(
     Some((vec![edit], parsed))
 }
 
+impl Projection {
+    /// A structural join can append an automatic LF-to-hardBreak conversion.
+    /// Keep just the join when its original soft line round-trips as Setext.
+    pub(crate) fn preserve_setext_soft_line(
+        &self,
+        tr: &mut Transaction,
+        body: &texzi_document::Body,
+    ) -> Option<(Vec<SourceEdit>, Projection)> {
+        let [first, second] = tr.steps.as_slice() else {
+            return None;
+        };
+        let seam = first.as_any().downcast_ref::<ReplaceStep>()?;
+        let conversion = second.as_any().downcast_ref::<ReplaceStep>()?;
+        if !seam.structure
+            || seam.slice.size() != 0
+            || conversion.structure
+            || conversion.to.checked_sub(conversion.from) != Some(1)
+            || conversion.slice.open_start != 0
+            || conversion.slice.open_end != 0
+            || conversion.slice.content.child_count() != 1
+            || conversion.slice.content.child(0).ty().name() != "hardBreak"
+            || tr.selection_set()
+            || tr.stored_marks_set()
+            || !tr.is_generic()
+            || tr.before() != &self.doc
+        {
+            return None;
+        }
+        let mut joined = Transform::new(self.doc.clone());
+        joined.step(Box::new(seam.clone())).ok()?;
+        let verified = join(self, joined.doc(), seam, Some((conversion.from, body)))?;
+        // Retain the transaction's revision, origin and lazy selection mapping.
+        **tr = joined;
+        Some(verified)
+    }
+}
+
 /// Join adjacent textblocks without serializing their inline content. The
 /// surviving heading keeps its closing hashes or Setext underline, including
 /// when a selection removes some text on either side of the block boundary.
@@ -37,6 +75,7 @@ fn join(
     projection: &Projection,
     next: &Node,
     step: &ReplaceStep,
+    soft_line: Option<(usize, &texzi_document::Body)>,
 ) -> Option<(Vec<SourceEdit>, Projection)> {
     if step.structure && step.to.checked_sub(step.from) != Some(2) {
         return None;
@@ -71,6 +110,9 @@ fn join(
         return None;
     }
     let paragraphs = kind == "paragraph" && right.node.ty().name() == "paragraph";
+    if soft_line.is_some() && (kind != "heading" || right.node.ty().name() != "paragraph") {
+        return None;
+    }
     if paragraphs && !step.structure {
         return None;
     }
@@ -109,11 +151,23 @@ fn join(
     let heading_code = kind == "heading"
         && right.node.ty().name() == "paragraph"
         && !closing.contains('\r')
-        && (!setext || !source.get(right.source.clone())?.contains(['\n', '\r']))
+        && (!setext
+            || soft_line.is_some()
+            || !source.get(right.source.clone())?.contains(['\n', '\r']))
         && left_pos.parent_offset == left.node.content().size()
         && right_pos.parent_offset == 0
         && left_code.is_some()
         && right_code.is_some();
+    if let Some((at, _)) = soft_line {
+        if !setext
+            || !heading_code
+            || right.node.child_count() != 2
+            || step.from.checked_add(right.node.child(0).node_size())? != at
+            || !right.node.child(1).text()?.starts_with('\n')
+        {
+            return None;
+        }
+    }
     if paragraphs || heading_code {
         if (paragraphs && left.source.end != left_body.end)
             || right.source.start != right_body.start
@@ -149,9 +203,38 @@ fn join(
                 ));
             }
             if heading_code && setext {
-                // Keep the underline and its original line ending in place.
-                // Move only the single-line text, never a normalized newline.
-                let tail = source.get(end + b.width + usize::from(b.padding)..right.source.end)?;
+                let tail_start = end + b.width + usize::from(b.padding);
+                let tail = source.get(tail_start..right.source.end)?;
+                if let Some((_, body)) = soft_line {
+                    if !tail.starts_with('\n')
+                        || tail[1..].contains(['\n', '\r'])
+                        || last.contains(['\n', '\r'])
+                        || closing.matches('\n').count() != 1
+                    {
+                        return None;
+                    }
+                    // Input inserts the dominant EOL. Leave a minority soft LF
+                    // in place and move the underline only if its EOL is safe.
+                    if body.uniform_eol().is_none() {
+                        let eols = body.eols();
+                        let can_move = |byte| {
+                            let line = body.line_column(byte).ok()?.0.checked_sub(1)?;
+                            Some(*eols.get(line)? == body.dominant_eol())
+                        };
+                        if !can_move(tail_start)? {
+                            if !can_move(left_body.end)? {
+                                return None;
+                            }
+                            edits.push((
+                                seam.start..tail_start,
+                                format!("{last}{pad}{}", "`".repeat(width)),
+                            ));
+                            edits.push((right.source.end..right.source.end, closing.to_owned()));
+                            return verify_join(source, next, edits);
+                        }
+                    }
+                }
+                // Leave the underline and its original line ending untouched.
                 edits.push((
                     seam.start..left_body.end,
                     format!("{last}{pad}{}{tail}", "`".repeat(width)),
