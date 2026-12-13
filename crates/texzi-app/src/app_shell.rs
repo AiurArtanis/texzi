@@ -3181,10 +3181,22 @@ impl Shell {
     }
     fn restore_editor_focus(self: &Rc<Self>) {
         self.focus_active_page();
+        // Retry for a remounted editor only while the same page still owns
+        // the request. A panel opened in this frame has its own focus target.
+        let page = self.current();
+        let settings = self.settings_active();
+        let panel = self.panel.get_untracked();
         let s = self.clone();
         self.owner.run(|| {
             spawn(async move {
                 let _ = next_frame().await;
+                if s.modal.get()
+                    || s.panel.get_untracked() != panel
+                    || s.settings_active() != settings
+                    || s.current().as_ref().map(Rc::as_ptr) != page.as_ref().map(Rc::as_ptr)
+                {
+                    return;
+                }
                 s.focus_active_page();
             })
         });
