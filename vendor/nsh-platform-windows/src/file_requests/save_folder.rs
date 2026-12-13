@@ -1,5 +1,5 @@
 //! Initial folder for the workbench document Save dialog only.
-use super::{CoTaskMemFree, IShellItem, SIGDN_FILESYSPATH, item};
+use super::{CoTaskMemFree, IFileDialog, IShellItem, SIGDN_FILESYSPATH, item};
 use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
@@ -12,13 +12,13 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{E_INVALIDARG, HANDLE},
+        Foundation::{E_INVALIDARG, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE},
         Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FileIdInfo,
             GetFileInformationByHandleEx,
         },
     },
-    core::{Error, Result},
+    core::{Error, HRESULT, Result},
 };
 
 fn ordinary(path: &Path) -> Option<PathBuf> {
@@ -81,29 +81,58 @@ fn checked_item(expected: &File, folder: IShellItem) -> Result<IShellItem> {
         CoTaskMemFree(Some(name.0.cast()));
         path
     };
-    if identity(expected)? != identity(&directory(&path)?) {
+    if identity(expected)? != identity(&directory(&path)?)? {
         return Err(invalid());
     }
     Ok(folder)
 }
 
-pub(super) fn resolve(path: &Path) -> Result<IShellItem> {
-    match item(path) {
-        Ok(folder) => Ok(folder),
+pub(super) fn set_initial(dialog: &IFileDialog, path: &Path) -> Result<()> {
+    let folder = match item(path) {
+        Ok(folder) => folder,
         Err(original) => {
+            let expected = match directory(path) {
+                Ok(folder) => folder,
+                // The old parent disappeared. Leave the picker available
+                // so the user can still rescue the document elsewhere.
+                Err(e)
+                    if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
+                        .iter()
+                        .any(|code| e.code() == HRESULT::from_win32(code.0)) =>
+                {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             let Some(alias) = ordinary(path) else {
                 return Err(original);
             };
-            let expected = directory(path)?;
-            checked_item(&expected, item(&alias)?)
+            checked_item(&expected, item(&alias)?)?
         }
-    }
+    };
+    // SAFETY: the dialog and folder belong to the calling STA.
+    unsafe { dialog.SetFolder(&folder) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file_requests::with_com;
+    use crate::file_requests::{
+        CLSCTX_INPROC_SERVER, CoCreateInstance, FileSaveDialog, IFileSaveDialog, with_com,
+    };
+
+    fn initial_after(sentinel: &Path, parent: &Path) -> Result<IShellItem> {
+        // SAFETY: fresh dialog on this test STA, never shown. Establish a
+        // private starting point before reading any folder.
+        unsafe {
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetFolder(&item(sentinel)?)?;
+            checked_item(&directory(sentinel)?, dialog.GetFolder()?)?;
+            set_initial(&dialog, parent)?;
+            dialog.GetFolder()
+        }
+    }
 
     #[test]
     fn save_folder_uses_only_disk_and_unc_verbatim_aliases() {
@@ -136,6 +165,8 @@ mod tests {
             let root =
                 std::env::temp_dir().join(format!("texzi-保存-目录-😃-{}", std::process::id()));
             std::fs::create_dir(&root).unwrap();
+            let sentinel = root.join("sentinel");
+            std::fs::create_dir(&sentinel).unwrap();
             let result = with_com(|| -> Result<()> {
                 let original = root.canonicalize().unwrap();
                 let expected = directory(&original)?;
@@ -146,12 +177,15 @@ mod tests {
                     direct.as_ref().err().map(Error::code)
                 );
                 checked_item(&expected, item(&plain)?)?;
-                checked_item(&expected, resolve(&original)?)?;
-                checked_item(&expected, resolve(&plain)?)?;
-                assert!(checked_item(&expected, item(plain.parent().unwrap())?).is_err());
-                assert!(resolve(&original.join("absent")).is_err());
+                assert!(checked_item(&expected, item(&sentinel)?).is_err());
+                checked_item(&expected, initial_after(&sentinel, &original)?)?;
+                checked_item(&expected, initial_after(&sentinel, &plain)?)?;
+                for missing in [original.join("absent"), plain.join("absent")] {
+                    checked_item(&directory(&sentinel)?, initial_after(&sentinel, &missing)?)?;
+                }
                 Ok(())
             });
+            std::fs::remove_dir(&sentinel).unwrap();
             std::fs::remove_dir(&root).unwrap();
             result.unwrap().unwrap();
         })

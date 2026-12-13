@@ -409,16 +409,12 @@ fn pick_save_path_using(
             && document_type.is_some()
             && let Some(path) = directory.take()
         {
-            // This directory was explicitly supplied by the workbench.
-            // Do not silently substitute the Shell's last folder on failure.
-            save_folder::resolve(path)
-                .and_then(|folder| dialog.SetFolder(&folder))
-                .map_err(|error| {
-                    windows::core::Error::new(
-                        error.code(),
-                        format!("无法设置保存对话框的起始文件夹：{}", error.message()),
-                    )
-                })?;
+            save_folder::set_initial(&dialog, path).map_err(|error| {
+                windows::core::Error::new(
+                    error.code(),
+                    format!("无法设置保存对话框的起始文件夹：{}", error.message()),
+                )
+            })?;
         }
         configure(
             &dialog,
