@@ -45,7 +45,10 @@ struct Value {
 struct Ownership {
     before: Option<Value>,
     applied: Value,
-    confirmed: bool,
+    // Old true/false records mean managed/interrupted. Explicit null retires
+    // both actions and fails closed in older readers expecting a bool.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    confirmed: Option<bool>,
 }
 
 impl Value {
@@ -107,8 +110,11 @@ impl Ownership {
         if self.applied != Value::append_b(self.before.as_ref())? {
             return Err(io::Error::other("Texzi 的 Win+B 恢复记录无效"));
         }
+        let Some(confirmed) = self.confirmed else {
+            return Ok(None);
+        };
         if current == Some(&self.applied) {
-            return Ok(Some(if self.confirmed {
+            return Ok(Some(if confirmed {
                 Status::Managed
             } else {
                 Status::Interrupted
@@ -130,7 +136,7 @@ impl Ownership {
         // Keep the recovery information before changing the shared Windows value.
         save(&self)?;
         apply(self.before.as_ref(), Some(&self.applied))?;
-        self.confirmed = true;
+        self.confirmed = Some(true);
         save(&self)
     }
 
@@ -138,26 +144,29 @@ impl Ownership {
         &self,
         current: Option<&Value>,
         expected: Status,
-        persist: impl FnOnce(&Self) -> io::Result<()>,
+        mut persist: impl FnMut(&Self) -> io::Result<()>,
         apply: impl FnOnce(Option<&Value>, Option<&Value>) -> io::Result<()>,
         clear: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         let status = self.status(current)?;
-        if status.is_some_and(|actual| actual != expected) {
+        if self.confirmed.is_none() || status.is_some_and(|actual| actual != expected) {
             return Err(io::Error::other("Windows 快捷键恢复状态已变更，请重新读取"));
         }
-        // Even if Explorer is already restored, cleanup can fail and another
-        // writer may later recreate the exact same B entry.
-        if self.confirmed {
-            persist(&Self {
-                confirmed: false,
-                before: self.before.clone(),
-                applied: self.applied.clone(),
-            })?;
-        }
+        let mut record = Self {
+            confirmed: Some(false),
+            before: self.before.clone(),
+            applied: self.applied.clone(),
+        };
         if status.is_some() {
+            if self.confirmed == Some(true) {
+                persist(&record)?;
+            }
             apply(Some(&self.applied), self.before.as_ref())?;
         }
+        // We observed the original value or apply verified its readback.
+        // Revoke even explicit interrupted recovery before attempting deletion.
+        record.confirmed = None;
+        persist(&record)?;
         clear()
     }
 }
@@ -189,7 +198,7 @@ pub fn enable() -> io::Result<Status> {
     let own = Ownership {
         before,
         applied,
-        confirmed: false,
+        confirmed: Some(false),
     };
     own.enable(save_ownership, apply)?;
     Ok(Status::Managed)
@@ -502,7 +511,7 @@ mod tests {
             let own = Ownership {
                 before,
                 applied,
-                confirmed: true,
+                confirmed: Some(true),
             };
             assert_eq!(
                 own.status(Some(&own.applied)).unwrap(),
@@ -563,11 +572,11 @@ mod tests {
             let result = Ownership {
                 before: before.clone(),
                 applied: applied.clone(),
-                confirmed: false,
+                confirmed: Some(false),
             }
             .enable(
                 |own| {
-                    if own.confirmed {
+                    if own.confirmed == Some(true) {
                         assert_eq!(step.replace(3), 2);
                         return Err(io::Error::other("simulated failure saving confirmation"));
                     }
@@ -637,7 +646,7 @@ mod tests {
         let mut pending = Ownership {
             before: Some(value(REG_SZ, "CV")),
             applied: value(REG_SZ, "CVB"),
-            confirmed: false,
+            confirmed: Some(false),
         };
         for current in [
             None,
@@ -687,7 +696,7 @@ mod tests {
             let own = Ownership {
                 before: before.clone(),
                 applied: applied.clone(),
-                confirmed: true,
+                confirmed: Some(true),
             };
             let initial = serde_json::to_string(&own).unwrap();
             let journal = RefCell::new(Some(initial.clone()));
@@ -721,14 +730,15 @@ mod tests {
                     assert_eq!(current.as_ref(), expected);
                     assert_eq!(expected, Some(&applied));
                     assert_eq!(desired, before.as_ref());
-                    pending_at_cut.set(!reload().confirmed);
+                    pending_at_cut.set(reload().confirmed == Some(false));
                     current = desired.cloned();
                     Ok(())
                 },
                 || {
                     clears.set(clears.get() + 1);
+                    assert_eq!(reload().confirmed, None);
                     if already_restored {
-                        pending_at_cut.set(!reload().confirmed);
+                        pending_at_cut.set(true);
                     }
                     if cut == Cut::Clear {
                         return Err(io::Error::other("clear failed"));
@@ -758,12 +768,7 @@ mod tests {
             let reopened = reload();
             assert_eq!(reopened.status(current.as_ref()).unwrap(), None);
             current = Some(applied.clone()); // Recreated by a different writer after recovery.
-            let status = reopened.status(current.as_ref()).unwrap();
-            assert_eq!(
-                status,
-                Some(Status::Interrupted),
-                "stale ownership for {before:?}"
-            );
+            assert_eq!(reopened.status(current.as_ref()).unwrap(), None);
             assert!(
                 reopened
                     .restore(
@@ -838,6 +843,136 @@ mod tests {
             overwritten.is_empty(),
             "external B overwritten: {overwritten:?}"
         );
+    }
+
+    #[test]
+    fn cleanup_only_is_not_legacy_recovery_and_allows_a_fresh_enable() {
+        #[derive(Deserialize)]
+        struct Legacy {
+            confirmed: bool,
+        }
+        for confirmed in [true, false] {
+            let before = value(REG_SZ, "CV");
+            let applied = value(REG_SZ, "CVB");
+            let mut old =
+                serde_json::json!({"before": before, "applied": applied, "confirmed": confirmed});
+            let record: Ownership = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(
+                serde_json::from_value::<Legacy>(old.clone())
+                    .unwrap()
+                    .confirmed,
+                confirmed
+            );
+            old.as_object_mut().unwrap().remove("confirmed");
+            assert!(serde_json::from_value::<Ownership>(old).is_err());
+            let action = if confirmed {
+                Status::Managed
+            } else {
+                Status::Interrupted
+            };
+            assert_eq!(record.status(Some(&applied)).unwrap(), Some(action));
+            let mut journal = String::new();
+            record
+                .restore(
+                    Some(&before),
+                    action,
+                    |next| {
+                        journal = serde_json::to_string(next)?;
+                        Ok(())
+                    },
+                    refuse_write,
+                    || Err(io::Error::other("clear failed")),
+                )
+                .unwrap_err();
+            assert!(serde_json::from_str::<Legacy>(&journal).is_err());
+            let retired: Ownership = serde_json::from_str(&journal).unwrap();
+            for external in [
+                applied.clone(),
+                value(REG_EXPAND_SZ, "otherB"),
+                value(REG_SZ, "VX"),
+            ] {
+                assert_eq!(retired.status(Some(&external)).unwrap(), None);
+                for stale in [Status::Managed, Status::Interrupted] {
+                    assert!(
+                        retired
+                            .restore(
+                                Some(&external),
+                                stale,
+                                |_| panic!(),
+                                refuse_write,
+                                || panic!()
+                            )
+                            .is_err()
+                    );
+                }
+                let planned = plan_enable(Some(&external), |v| Ok(v.units.clone())).unwrap();
+                if has_b(&external.units) {
+                    assert!(planned.is_none());
+                } else {
+                    let fresh = Ownership {
+                        before: Some(external.clone()),
+                        applied: planned.unwrap(),
+                        confirmed: Some(false),
+                    };
+                    fresh
+                        .enable(
+                            |next| {
+                                journal = serde_json::to_string(next)?;
+                                Ok(())
+                            },
+                            |source, dest| {
+                                assert_eq!(source, Some(&external));
+                                assert_eq!(dest, Some(&value(REG_SZ, "VXB")));
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    let active: Ownership = serde_json::from_str(&journal).unwrap();
+                    assert_eq!(
+                        active.status(Some(&value(REG_SZ, "VXB"))).unwrap(),
+                        Some(Status::Managed)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn restore_does_not_seal_an_unverified_write_or_clear_on_failed_seal() {
+        let own = Ownership {
+            before: None,
+            applied: value(REG_SZ, "B"),
+            confirmed: Some(true),
+        };
+        for write_ok in [false, true] {
+            let mut stages = Vec::new();
+            let result = own.restore(
+                Some(&own.applied),
+                Status::Managed,
+                |next| {
+                    stages.push(next.confirmed);
+                    if next.confirmed.is_none() {
+                        return Err(io::Error::other("seal failed"));
+                    }
+                    Ok(())
+                },
+                |_, _| {
+                    if write_ok {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("write failed"))
+                    }
+                },
+                || panic!("must retain journal"),
+            );
+            if write_ok {
+                assert_eq!(result.unwrap_err().to_string(), "seal failed");
+                assert_eq!(stages, [Some(false), None]);
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), "write failed");
+                assert_eq!(stages, [Some(false)]);
+            }
+        }
     }
 
     #[test]
