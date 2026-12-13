@@ -781,6 +781,66 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_action_cannot_remove_a_recreated_b_after_cleanup_failed() {
+        let mut overwritten = Vec::new();
+        for already_restored in [true, false] {
+            for before in [Some(value(REG_SZ, "CV")), None] {
+                let applied = Value::append_b(before.as_ref()).unwrap();
+                let old =
+                    serde_json::json!({"before": before, "applied": applied, "confirmed": true});
+                let own: Ownership = serde_json::from_value(old).unwrap();
+                let mut journal = String::new();
+                let mut current = if already_restored {
+                    before.clone()
+                } else {
+                    Some(applied.clone())
+                };
+                let snapshot = current.clone();
+                let result = own.restore(
+                    snapshot.as_ref(),
+                    Status::Managed,
+                    |record| {
+                        journal = serde_json::to_string(record)?;
+                        Ok(())
+                    },
+                    |expected, desired| {
+                        assert_eq!(current.as_ref(), expected);
+                        current = desired.cloned();
+                        Ok(())
+                    },
+                    || Err(io::Error::other("clear failed")),
+                );
+                assert_eq!(result.unwrap_err().to_string(), "clear failed");
+                assert_eq!(current, before);
+                let stale: Ownership = serde_json::from_str(&journal).unwrap();
+                current = Some(applied.clone());
+                let snapshot = current.clone();
+                let status = stale.status(snapshot.as_ref()).unwrap();
+                let action = stale.restore(
+                    snapshot.as_ref(),
+                    Status::Interrupted,
+                    |_| Ok(()),
+                    |expected, desired| {
+                        assert_eq!(current.as_ref(), expected);
+                        current = desired.cloned();
+                        overwritten.push((already_restored, before.clone(), status));
+                        Ok(())
+                    },
+                    || Ok(()),
+                );
+                if current == snapshot {
+                    assert_eq!(status, None);
+                    assert!(action.is_err());
+                }
+            }
+        }
+        assert!(
+            overwritten.is_empty(),
+            "external B overwritten: {overwritten:?}"
+        );
+    }
+
+    #[test]
     fn restored_then_clear_failed_does_not_reclaim_external_b() {
         exercise_cleanup(false, Cut::Clear);
     }
