@@ -302,7 +302,7 @@ fn scrollbar_system_preference_follows_the_first_visible_commit() {
             SCROLLBAR_SAMPLE.set(self.0);
         }
     }
-    let _scrollbar = RestoreScrollbarSample(SCROLLBAR_SAMPLE.replace(Some(Some(false))));
+    let _scrollbar = RestoreScrollbarSample(SCROLLBAR_SAMPLE.replace(Some(None)));
     with_material_clock(|clock| {
         let reads = SCROLLBAR_READS.get();
         let visible = clock.environment(680.0, 480.0);
@@ -360,23 +360,34 @@ fn scrollbar_system_preference_follows_the_first_visible_commit() {
         assert_eq!(SCROLLBAR_READS.get(), reads);
         assert!(core.wants_frame());
         core.run_frame(clock.start + Duration::from_millis(16));
-        assert_eq!(pump(&mut core), [(scroll, true)]);
+        assert!(pump(&mut core).is_empty());
         assert_eq!(SCROLLBAR_READS.get(), reads + 1);
 
+        SCROLLBAR_SAMPLE.set(Some(Some(false)));
         clock.advance(1000, false);
         assert!(pump(&mut core).is_empty());
         clock.advance(2000, false);
         assert!(pump(&mut core).is_empty());
         assert_eq!(SCROLLBAR_READS.get(), reads + 1);
         core.run_frame(clock.start + Duration::from_millis(2000));
-        assert!(pump(&mut core).is_empty());
+        assert_eq!(pump(&mut core), [(scroll, true)]);
         assert_eq!(SCROLLBAR_READS.get(), reads + 2);
 
         SCROLLBAR_SAMPLE.set(Some(None));
         clock.advance(3000, false);
-        pump(&mut core);
+        assert!(pump(&mut core).is_empty());
         core.run_frame(clock.start + Duration::from_millis(3000));
-        assert_eq!(pump(&mut core), [(scroll, false)]);
+        assert!(
+            pump(&mut core).is_empty(),
+            "a failed read must retain the always-on preference"
+        );
         assert_eq!(SCROLLBAR_READS.get(), reads + 3);
+
+        SCROLLBAR_SAMPLE.set(Some(Some(true)));
+        clock.advance(4000, false);
+        assert!(pump(&mut core).is_empty());
+        core.run_frame(clock.start + Duration::from_millis(4000));
+        assert_eq!(pump(&mut core), [(scroll, false)]);
+        assert_eq!(SCROLLBAR_READS.get(), reads + 4);
     });
 }

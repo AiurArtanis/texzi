@@ -248,6 +248,116 @@ mod tests {
     use super::*;
     use nsh_core::geometry::{bounds, point, px, size};
 
+    use crate::input::{PointerEvent, PointerKind, pointer};
+    use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+    fn viewport(height: f32) -> (Rc<Surface>, NshView) {
+        let surface = Surface::new(Default::default());
+        surface.without_shader_renderer();
+        let frame = bounds(point(px(0.0), px(0.0)), size(px(300.0), px(400.0)));
+        surface.root.state_mut().frame = frame;
+        let apply = |item: MountItem| surface.mounter.borrow_mut().apply(&surface, &item);
+        apply(MountItem::Create {
+            id: 2,
+            kind: ViewKind::Scroll,
+        });
+        apply(MountItem::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        });
+        let view = surface.view(2).unwrap();
+        {
+            let mut state = view.state_mut();
+            state.frame = frame;
+            let scroll = state.scroll.as_mut().unwrap();
+            scroll.content = size(px(300.0), px(height));
+            scroll.indicator = true;
+        }
+        configure(&view, &serde_json::json!([false, false, 1, 2, 3, 4]));
+        (surface, view)
+    }
+
+    fn mouse(surface: &Rc<Surface>, kind: PointerKind, x: f32, y: f32, buttons: u8, time: f64) {
+        pointer(
+            surface,
+            PointerEvent {
+                kind,
+                x,
+                y,
+                button: 0,
+                buttons,
+                pointer: 1,
+                touch: false,
+                pen: false,
+                time,
+                clicks: 1,
+                modifiers: Default::default(),
+            },
+        );
+    }
+
+    #[test]
+    fn mouse_release_uses_the_final_thumb_for_overlay_hover() {
+        for (release_x, expected_width) in [(100.0, 4.0), (295.0, 6.0)] {
+            let (surface, view) = viewport(800.0);
+            let width = || view.state().overlay_scrollbar.as_ref().unwrap().width();
+            mouse(&surface, PointerKind::Move, 295.0, 100.0, 0, 0.0);
+            assert_eq!(width(), 6.0);
+            assert!(!crate::scroll::grabs_thumb(&view, 295.0, 300.0));
+            mouse(&surface, PointerKind::Down, 295.0, 100.0, 1, 0.01);
+            mouse(&surface, PointerKind::Move, 295.0, 300.0, 1, 0.02);
+            assert_eq!(width(), 8.0);
+            mouse(&surface, PointerKind::Up, release_x, 300.0, 0, 0.03);
+            assert!(crate::scroll::grabs_thumb(&view, 295.0, 300.0));
+            assert!(!crate::scroll::grabs_thumb(&view, 295.0, 100.0));
+            assert_eq!(width(), expected_width, "release at x={release_x}");
+        }
+    }
+
+    #[test]
+    fn a_late_rich_thumb_position_uses_the_current_mouse_for_hover() {
+        use nsh_core::EventPayload;
+        for leave in [true, false] {
+            let (surface, view) = viewport(10_000.0);
+            surface.record_events();
+            let marker = NshView::new(3, ViewKind::View);
+            marker.state_mut().props.test_id = Some("texzi.rich.thumb-target".into());
+            marker.insert_before(&view, None);
+            let width = || view.state().overlay_scrollbar.as_ref().unwrap().width();
+            mouse(&surface, PointerKind::Move, 295.0, 18.0, 0, 0.0);
+            assert_eq!(width(), 6.0);
+            mouse(&surface, PointerKind::Down, 295.0, 18.0, 1, 0.01);
+            mouse(&surface, PointerKind::Move, 295.0, 200.0, 1, 0.02);
+            assert_eq!(width(), 8.0);
+            mouse(&surface, PointerKind::Up, 295.0, 200.0, 0, 0.03);
+            let gesture = surface
+                .take_events()
+                .into_iter()
+                .find_map(|(id, _, event)| match event {
+                    EventPayload::Native { name, data } if id == 3 && &*name == "thumbBegin" => {
+                        data[0].as_u64()
+                    }
+                    _ => None,
+                })
+                .expect("virtual thumb captured");
+            assert_eq!(view.state().scroll.as_ref().unwrap().y.0, 0.0);
+            assert_eq!(width(), 4.0);
+            if leave {
+                mouse(&surface, PointerKind::Leave, 295.0, 200.0, 0, 0.04);
+            }
+            crate::scroll::rich_thumb::command(
+                &surface,
+                &view,
+                "texziApplyRichThumb",
+                &serde_json::json!([3, gesture, 1, 0.5]),
+            );
+            assert_eq!(view.state().scroll.as_ref().unwrap().y.0, 4800.0);
+            assert!(crate::scroll::grabs_thumb(&view, 295.0, 200.0));
+            assert_eq!(width(), if leave { 4.0 } else { 6.0 }, "leave={leave}");
+        }
+    }
+
     fn appearance(always: bool, high_contrast: bool) -> Appearance {
         Appearance {
             always,

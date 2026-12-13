@@ -212,7 +212,11 @@ fn visible_scroll_feedback(
     )
 }
 
-fn acknowledge_scroll(core: &mut Core<ApproxTextEngine>, id: NodeId, offset: Point<Points>) {
+pub(super) fn acknowledge_scroll(
+    core: &mut Core<ApproxTextEngine>,
+    id: NodeId,
+    offset: Point<Points>,
+) {
     let (_, content, viewport, _) = core.scroll_listener(id).expect("mounted scroll listener");
     assert!(viewport.width > px(0.0) && viewport.height > px(0.0));
     assert!(offset.x <= (content.width - viewport.width).max(px(0.0)));

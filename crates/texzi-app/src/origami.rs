@@ -575,8 +575,10 @@ impl VisualPreferences {
             spawn(async move {
                 // Keep WinRT activation out of the first visible window's commit.
                 let _ = next_frame().await;
-                if visible.get_untracked() {
-                    let show_scrollbars = read_auto_hide_scrollbars().await == Some(false);
+                if visible.get_untracked()
+                    && let Some(auto_hide) = read_auto_hide_scrollbars().await
+                {
+                    let show_scrollbars = !auto_hide;
                     let previous = current.get_untracked();
                     if previous.show_scrollbars != show_scrollbars {
                         current.set(SystemVisuals {

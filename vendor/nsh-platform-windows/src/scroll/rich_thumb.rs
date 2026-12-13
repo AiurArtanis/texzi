@@ -172,11 +172,15 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, name: &str, args: &
     grab.last_ticket = ticket;
     surface.input.rich_thumb.set(Some(grab));
     let host = Host::new(surface, view);
-    if let Some((actual, applied)) = host.scroll_mut(|s, size| {
+    if let Some((actual, applied, moved)) = host.scroll_mut(|s, size| {
+        let previous = s.y;
         let max = s.max(size).y.0.max(0.0);
         s.y = Points(fraction.clamp(0.0, 1.0) as f32 * max);
-        (s.reported(size), s.applied)
+        (s.reported(size), s.applied, s.y != previous)
     }) {
+        if moved {
+            crate::input::refresh_thumb_hover(surface, view);
+        }
         host.moved(actual);
         host.report(actual, applied);
         event(
