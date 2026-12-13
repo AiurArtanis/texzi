@@ -1608,8 +1608,10 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
             }
             Decision::Commit if claim.released().map_err(|error| error.to_string())? => {
                 verify_settings_workspace(shell, claim.payload())?;
+                // Only an explicit opt-out may skip the recovery barrier.
+                // The snapshot writers reject an unavailable session.
                 if let Some(doc) = &expected
-                    && session_recovery::can_keep_drafts(shell)
+                    && session_recovery::enabled(shell)
                 {
                     if doc.source.shared_draft_id().is_some() {
                         session_recovery::finish_shared_handoff(shell)

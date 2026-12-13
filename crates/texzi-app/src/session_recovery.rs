@@ -872,7 +872,7 @@ pub(super) fn retained_draft_message(shell: &Shell, reason: &str) -> String {
         .unwrap_or_else(|| "%LOCALAPPDATA%\\texzi\\recovery".into());
     format!("{reason} · 草稿仍保存在恢复记录 {path}")
 }
-fn enabled(shell: &Shell) -> bool {
+pub(super) fn enabled(shell: &Shell) -> bool {
     shell.settings.effective(settings::RESTORE, None).0 == true
 }
 
