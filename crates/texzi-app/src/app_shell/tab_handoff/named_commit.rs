@@ -15,6 +15,8 @@ const PEER: &str =
 const RIGHT: f32 = 735.0;
 const UNAVAILABLE: &str =
     "app_shell::tab_handoff::named_commit::unavailable_recovery_keeps_the_dirty_source";
+const WRITE_FAILURE: &str =
+    "app_shell::tab_handoff::named_commit::failed_recovery_write_keeps_the_dirty_source";
 const HEALTHY: &str =
     "app_shell::tab_handoff::named_commit::enabled_recovery_snapshots_the_draft_before_completion";
 
@@ -22,7 +24,7 @@ fn receiver_recovery(s: &Shell) {
     let case = std::env::var(CASE).unwrap();
     // The original protocol-only cases deliberately opt out. A missing
     // session alone must never stand in for this preference.
-    let restore = matches!(case.as_str(), UNAVAILABLE | HEALTHY);
+    let restore = matches!(case.as_str(), UNAVAILABLE | WRITE_FAILURE | HEALTHY);
     assert!(
         s.settings
             .apply(settings::RESTORE, None, Some(restore.into()))
@@ -33,13 +35,17 @@ fn receiver_recovery(s: &Shell) {
         fs::write(&profile, b"not a directory").unwrap();
         let error = session_recovery::claim_update_fixture(s, &profile).unwrap_err();
         eprintln!("RECEIVER recovery claim failed {:?}", error.kind());
-    } else if case == HEALTHY {
+    } else if matches!(case.as_str(), HEALTHY | WRITE_FAILURE) {
         fs::create_dir(&profile).unwrap();
         let path = session_recovery::claim_update_fixture(s, &profile).unwrap();
         assert!(!path.exists());
+        if case == WRITE_FAILURE {
+            // A real session, but the snapshot temporary cannot be created.
+            fs::create_dir(path.with_extension("tmp")).unwrap();
+        }
     }
     let session = s.session.borrow().is_some();
-    assert_eq!(session, case == HEALTHY);
+    assert_eq!(session, matches!(case.as_str(), HEALTHY | WRITE_FAILURE));
     eprintln!("RECEIVER restore={restore} session={session}");
 }
 
@@ -244,7 +250,10 @@ fn NamedWindow() -> impl IntoElement {
             let retained =
                 document(&s, Target::Document(doc.id)).is_some_and(|d| Rc::ptr_eq(&d, &doc));
             eprintln!("SOURCE retained={retained} notice={}", s.notice.get());
-            if std::env::var(CASE).as_deref() == Ok(UNAVAILABLE) {
+            if matches!(
+                std::env::var(CASE).as_deref(),
+                Ok(UNAVAILABLE | WRITE_FAILURE)
+            ) {
                 assert_eq!(doc.source.current_body().unwrap().to_utf8(), DRAFT);
                 eprintln!(
                     "SOURCE after draft={DRAFT:?} scroll={:?}",
@@ -310,9 +319,17 @@ fn NamedWindow() -> impl IntoElement {
                 named_bytes(DRAFT, paired())
             );
             assert_eq!(doc.source.snapshot().unwrap().selections.ranges, [(3, 3)]);
-            if std::env::var(CASE).as_deref() == Ok(UNAVAILABLE) && result.is_err() {
+            if matches!(
+                std::env::var(CASE).as_deref(),
+                Ok(UNAVAILABLE | WRITE_FAILURE)
+            ) && result.is_err()
+            {
                 assert_eq!(REPLACE.get(), Some(false));
-                assert!(matches!(&result, Err(error) if error == "本窗口无法写入恢复记录"));
+                if std::env::var(CASE).as_deref() == Ok(UNAVAILABLE) {
+                    assert!(matches!(&result, Err(error) if error == "本窗口无法写入恢复记录"));
+                } else {
+                    assert!(matches!(&result, Err(error) if error.contains("os error")));
+                }
                 eprintln!("RECEIVER refused before COMPLETED");
                 DONE.set(true);
                 return;
@@ -460,12 +477,26 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
     if drag {
         assert_eq!(log.matches("RESPONDER detach-preview=1 end").count(), 1);
     }
-    if name == UNAVAILABLE {
-        assert!(log.contains("RECEIVER restore=true session=false"));
-        assert_eq!(
-            fs::read(dir.join("receiver-recovery")).unwrap(),
-            b"not a directory"
-        );
+    let refused = matches!(name, UNAVAILABLE | WRITE_FAILURE);
+    if refused {
+        if name == WRITE_FAILURE {
+            assert!(log.contains("RECEIVER restore=true session=true"));
+            assert!(
+                fs::read_dir(dir.join("receiver-recovery"))
+                    .unwrap()
+                    .all(|entry| entry
+                        .unwrap()
+                        .path()
+                        .extension()
+                        .is_none_or(|ext| ext != "json"))
+            );
+        } else {
+            assert!(log.contains("RECEIVER restore=true session=false"));
+            assert_eq!(
+                fs::read(dir.join("receiver-recovery")).unwrap(),
+                b"not a directory"
+            );
+        }
         assert!(
             log.contains("RECEIVER refused before COMPLETED")
                 && !log.contains("BEFORE_COMPLETED")
@@ -481,12 +512,12 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
     }
     assert_eq!(
         log.contains("RETURN_OUTLINE"),
-        replace || launch_failure || name == UNAVAILABLE
+        replace || launch_failure || refused
     );
     if launch_failure {
         assert!(log.contains("simulated launch failure") && log.contains("SOURCE retained=true"));
         assert!(!log.contains("AFTER_ACCEPTED_RELEASED"));
-    } else if name != UNAVAILABLE {
+    } else if !refused {
         assert!(log.contains("AFTER_ACCEPTED_RELEASED") && log.contains("same_bytes=true"));
     }
     assert_eq!(fs::read(dir.join("origin.md")).unwrap(), original);
@@ -500,7 +531,7 @@ fn run(replace: bool, launch_failure: bool, drag_case: Option<&str>) {
     if replace {
         assert_eq!(fs::read(dir.join("old.md")).unwrap(), ORIGINAL);
         assert!(log.contains("RECEIVER FINAL=Abort") && log.contains("SOURCE retained=true"));
-    } else if !launch_failure && name != UNAVAILABLE {
+    } else if !launch_failure && !refused {
         assert!(log.contains("RECEIVER FINAL=Commit") && log.contains("SOURCE retained=false"));
     }
     let temp = std::env::temp_dir().canonicalize().unwrap();
@@ -540,4 +571,9 @@ fn unavailable_recovery_keeps_the_dirty_source() {
 #[test]
 fn enabled_recovery_snapshots_the_draft_before_completion() {
     run(false, false, Some(HEALTHY))
+}
+
+#[test]
+fn failed_recovery_write_keeps_the_dirty_source() {
+    run(false, false, Some(WRITE_FAILURE))
 }
