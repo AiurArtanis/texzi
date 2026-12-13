@@ -384,6 +384,56 @@ fn emphasis_delimiter<'a>(
     matches!(mark, "*" | "_" | "**" | "__").then_some(mark)
 }
 
+/// A start-to-start deletion lifts both endpoints to root boundaries.
+/// Keep the following block's own line, including any authored indentation.
+pub(super) fn complete_sections(
+    projection: &Projection,
+    next: &Node,
+    step: &ReplaceStep,
+) -> Option<(SourceEdit, Projection)> {
+    if step.structure || step.slice.content.child_count() != 0 || step.from >= step.to {
+        return None;
+    }
+    let from = projection.doc.resolve(step.from).ok()?;
+    let to = projection.doc.resolve(step.to).ok()?;
+    if from.depth != 0 || to.depth != 0 {
+        return None;
+    }
+    let blocks = projection.blocks.get(from.index(0)..=to.index(0))?;
+    let [heading, body @ .., retained] = blocks else {
+        return None;
+    };
+    if body.is_empty()
+        || heading.node.ty().name() != "heading"
+        || blocks[1..]
+            .iter()
+            .any(|b| b.node.ty().name() != "paragraph")
+        || blocks
+            .iter()
+            .any(|b| b.has_source_action() || b.frontmatter.is_some() || b.source.is_empty())
+    {
+        return None;
+    }
+
+    let source = &projection.source;
+    for pair in blocks.windows(2) {
+        let gap = source.get(pair[0].source.end..pair[1].source.start)?;
+        if !gap.contains('\n') || !gap.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')) {
+            return None;
+        }
+    }
+    let start = line_start(source, heading.source.start);
+    if !horizontal(source.get(start..heading.source.start)?) {
+        return None;
+    }
+    verify(
+        projection,
+        next,
+        start..line_start(source, retained.source.start),
+        String::new(),
+    )
+}
+
 fn remove(
     projection: &Projection,
     next: &Node,
@@ -548,4 +598,19 @@ fn horizontal(text: &str) -> bool {
 
 fn newlines(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|byte| byte == b'\n')
+}
+
+#[test]
+fn complete_sections_do_not_claim_definitions_or_raw_blocks() {
+    let manager = super::manager();
+    for hidden in ["[ref]: /hidden", "<custom>raw</custom>"] {
+        let source = format!("## Heading ##\n\nBody\n\n{hidden}\n\nTail");
+        let projection = Projection::parse(manager.schema(), source).unwrap();
+        let mut tr = Transform::new(projection.doc.clone());
+        let end =
+            projection.doc.content().size() - projection.blocks.last().unwrap().node.node_size();
+        tr.delete(0, end).unwrap();
+        let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+        assert!(complete_sections(&projection, tr.doc(), step).is_none());
+    }
 }

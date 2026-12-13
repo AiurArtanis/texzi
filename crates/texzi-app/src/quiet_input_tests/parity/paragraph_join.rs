@@ -325,3 +325,15 @@ fn delete_two_complete_blocks_backward() {
 fn delete_two_complete_plain_blocks() {
     delete_complete_blocks("plain", false);
 }
+
+#[test]
+fn delete_two_complete_blocks_keeps_the_next_lines_indent() {
+    let tail = "  Tail __keep__\n";
+    let case = json!({
+        "id":"P85-complete-blocks-indent", "source":format!("## Heading ##\n\nBody &amp;\n\n{tail}"),
+        "caretByte":3, "endByte":29, "exactKeySequence":true, "requiresEdit":true,
+        "steps":[{"key":"delete","ownUndo":true,"raw":tail,"selection":[1,1]}],
+        "untouchedSuffix":tail, "final":tail,
+    });
+    run_case(&case, "\n");
+}

@@ -586,6 +586,14 @@ impl Projection {
             *projection = Some(verified);
             return Ok(vec![edit]);
         }
+        if let [tr] = applied
+            && let [step] = tr.steps.as_slice()
+            && let Some(step) = step.as_any().downcast_ref::<ReplaceStep>()
+            && let Some((edit, verified)) = block_deletion::complete_sections(self, next, step)
+        {
+            *projection = Some(verified);
+            return Ok(vec![edit]);
+        }
         if let [step] = steps.as_slice()
             && let Some((edits, verified)) = block_deletion::edit(self, next, step.as_ref())
         {
