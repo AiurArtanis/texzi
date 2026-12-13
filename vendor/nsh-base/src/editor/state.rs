@@ -1212,6 +1212,16 @@ impl State {
         rows: Range<usize>,
         newline: bool,
     ) -> Vec<Rect> {
+        self.paint_range(range, rows, newline, false)
+    }
+
+    fn paint_range(
+        &self,
+        range: Range<usize>,
+        rows: Range<usize>,
+        newline: bool,
+        rectangular: bool,
+    ) -> Vec<Rect> {
         let mut out = Vec::new();
         if range.is_empty() && !newline {
             return out;
@@ -1230,7 +1240,8 @@ impl State {
             }
             let start = range.start.max(info.range.start);
             let end = range.end.min(info.range.end);
-            let x0 = if start <= info.range.start {
+            // A rectangle selects cells on this row, not its synthetic indent.
+            let x0 = if !rectangular && start <= info.range.start {
                 px(0.0)
             } else {
                 self.display.x_in(&self.buffer, row, start)
@@ -1258,7 +1269,10 @@ impl State {
             if s.is_empty() {
                 continue;
             }
-            out.extend(self.range_rects(s.range(), rows.clone(), true));
+            let rectangular = self.selections.is_rectangular();
+            // Reflow can split a rectangle slot across several rows, but
+            // the gesture never selected a line break between those rows.
+            out.extend(self.paint_range(s.range(), rows.clone(), !rectangular, rectangular));
         }
         out
     }

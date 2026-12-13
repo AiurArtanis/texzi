@@ -408,7 +408,12 @@ fn rectangle_session(
         let keys = settle(&mut core).3.unwrap();
         press(&mut core, &keys, "ctrl+c");
         let copied = settle(&mut core).4;
-        let measure = |core: &Core<ApproxTextEngine>, ys: &[f32]| {
+        let expected_fills: &[(f32, f32, f32)] = if right == 65. {
+            &[(20., 40., 32.), (40., 50., 10.)]
+        } else {
+            &[(40., 50., 10.)]
+        };
+        let measure = |core: &Core<ApproxTextEngine>, expected: &[(f32, f32, f32)]| {
             let base = core.measure(rows).unwrap().page;
             let mut painted = fills
                 .borrow()
@@ -424,7 +429,7 @@ fn rectangle_session(
                 .collect::<Vec<_>>();
             painted.sort_by(|a, b| a.0.total_cmp(&b.0));
             eprintln!("selection (y,x,width)={painted:?}");
-            assert_eq!(painted.iter().map(|p| p.0).collect::<Vec<_>>(), ys);
+            assert_eq!(painted, expected);
             let mut positions = carets
                 .borrow()
                 .iter()
@@ -438,10 +443,7 @@ fn rectangle_session(
             positions
         };
         if let Some(out) = observed.as_mut() {
-            out.push(measure(
-                &core,
-                if right == 65. { &[20., 40.] } else { &[40.] },
-            ));
+            out.push(measure(&core, expected_fills));
         }
         let wide = right > 60.;
         let range = |a, b| if reverse { (b, a) } else { (a, b) };
@@ -579,10 +581,7 @@ fn rectangle_session(
             assert_eq!(restored.selections, selected.selections, "{case}");
             assert_eq!(history(), (0, 1), "{case}");
             if let Some(out) = observed.as_mut() {
-                out.push(measure(
-                    &core,
-                    if right == 65. { &[20., 40.] } else { &[40.] },
-                ));
+                out.push(measure(&core, expected_fills));
             }
         }
         press(&mut core, &keys, "escape");
@@ -611,6 +610,23 @@ fn rectangle_session(
                     source.sibling_source().unwrap()
                 })
             };
+            // A linear selection still covers the continuation indentation.
+            super::reading_column_tests::inspect(&mut core, move || {
+                use nsh_base::editor::{EditorApi, EditorPosition, EditorSelection};
+                reference
+                    .api::<EditorApi>()
+                    .unwrap()
+                    .set_selections(vec![EditorSelection::new(
+                        EditorPosition::new(0, 0),
+                        EditorPosition::new(0, 7),
+                    )]);
+            });
+            settle(&mut core);
+            assert!(!source.snapshot().unwrap().rectangular);
+            assert_eq!(
+                measure(&core, &[(0., 0., 60.), (20., 0., 72.)]),
+                [(72., 20.)]
+            );
             // Identical bytes and primary, but opposite sides of one wrap.
             // Also exercise a nonempty row whose far endpoint is the seam.
             for (y, left, end, start, point) in [
@@ -644,7 +660,7 @@ fn rectangle_session(
                     assert_eq!(snapshot.rope, before.rope);
                     assert_eq!(snapshot.selections.ranges, [range(start, 2)]);
                     assert_eq!(snapshot.wrap_ends, [y == 1.]);
-                    let painted = measure(core, if start == 0 { &[0.] } else { &[] });
+                    let painted = measure(core, if start == 0 { &[(0., 0., 50.)] } else { &[] });
                     let sink = core.measure(input).unwrap().page;
                     let base = core.measure(rows).unwrap().page;
                     let anchor = (sink.x.0 - base.x.0, sink.y.0 - base.y.0);
@@ -664,6 +680,22 @@ fn rectangle_session(
                 assert_eq!(history(), (0, 1));
                 check(&core);
             }
+            // The selected last line now wraps after d. No extra cell at the seam.
+            native(&mut core, "texziRectangleBegin", 0., 41.);
+            native(&mut core, "texziRectangleMove", 62., 41.);
+            native(&mut core, "texziRectangleEnd", 62., 41.);
+            settle(&mut core);
+            assert_eq!(measure(&core, &[(40., 0., 60.)]), [(60., 40.)]);
+            core.set_viewport(Size::new(px(49.), px(120.)));
+            settle(&mut core);
+            assert_eq!(core.measure(rows).unwrap().frame.size.width, px(45.));
+            let resized = source.snapshot().unwrap();
+            assert!(resized.rectangular);
+            assert_eq!(resized.selections.ranges, [(14, 20)]);
+            assert_eq!(
+                measure(&core, &[(40., 0., 40.), (60., 0., 20.)]),
+                [(20., 60.)]
+            );
         }
         return;
     }
