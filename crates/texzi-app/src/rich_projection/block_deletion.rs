@@ -105,9 +105,11 @@ fn join(
     let (left_body, left_mark, left_code) = body(left, false)?;
     let (right_body, right_mark, right_code) = body(right, true)?;
     let closing = source.get(left_body.end..left.source.end)?;
+    let setext = closing.contains('\n');
     let heading_code = kind == "heading"
         && right.node.ty().name() == "paragraph"
-        && !closing.contains(['\n', '\r'])
+        && !closing.contains('\r')
+        && (!setext || !source.get(right.source.clone())?.contains(['\n', '\r']))
         && left_pos.parent_offset == left.node.content().size()
         && right_pos.parent_offset == 0
         && left_code.is_some()
@@ -146,6 +148,17 @@ fn join(
                     format!("{}{pad}", "`".repeat(width)),
                 ));
             }
+            if heading_code && setext {
+                // Keep the underline and its original line ending in place.
+                // Move only the single-line text, never a normalized newline.
+                let tail = source.get(end + b.width + usize::from(b.padding)..right.source.end)?;
+                edits.push((
+                    seam.start..left_body.end,
+                    format!("{last}{pad}{}{tail}", "`".repeat(width)),
+                ));
+                edits.push((left.source.end..right.source.end, String::new()));
+                return verify_join(source, next, edits);
+            }
             edits.push((seam, String::new()));
             if b.width < width || padded && !b.padding {
                 edits.push((
@@ -154,8 +167,7 @@ fn join(
                 ));
             }
             if heading_code {
-                // Move only a single-line ATX suffix. A Setext underline
-                // owns a line ending that the normalized source cannot recover.
+                // Move only the single-line ATX suffix.
                 if source.get(right_body.end..right.source.end)? != closing {
                     edits.push((right_body.end..right.source.end, closing.to_owned()));
                 }

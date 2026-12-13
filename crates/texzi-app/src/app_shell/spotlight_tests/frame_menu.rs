@@ -311,3 +311,80 @@ fn mounted_frame_menu_opens_from_chrome_and_runs_the_real_layout_command() {
     harness.with_shell(|shell| assert!(shell.is_bookshelf()));
     assert_eq!(harness.state().current.as_deref(), Some(FIRST));
 }
+
+fn settings_return(open_find: bool) {
+    use nsh_base::editor::{EditorApi, ExternalDocument};
+
+    let (mut h, _) = scene(false);
+    let origin = h.state().current_path.unwrap();
+    h.run("texzi.settings.open");
+    advance_frame(&mut h);
+    advance_frame(&mut h);
+    rich_origin::checked(&mut h, |s| assert!(s.settings_active()));
+    h.focus_log.clear();
+    let tab = h.first_tab.expect("mounted original document tab");
+    assert!(
+        h.core
+            .component_event(tab, EventKind::Press, &EventPayload::None)
+    );
+    h.settle();
+    assert_eq!(h.state().current_path.as_ref(), Some(&origin));
+
+    // Commit the remount without running the deferred focus frame.
+    let check_body = |s: &Rc<Shell>| {
+        assert!(!s.settings_active());
+        let doc = s.current().unwrap();
+        let snap = doc.source.snapshot().unwrap();
+        assert_eq!(snap.rope.to_string(), "first file");
+        assert_eq!(snap.selections.ranges, [(0, 0)]);
+        assert_eq!(
+            doc.reference.api::<EditorApi>().unwrap().scroll_offset().y,
+            px(0.0)
+        );
+    };
+    rich_origin::checked(&mut h, check_body);
+    let query = open_find.then(|| {
+        h.run("texzi.find.open");
+        assert_eq!(h.state().panel, "find");
+        let query = h.find_input.expect("mounted autofocus Find input");
+        assert!(
+            h.core
+                .component_event(query, EventKind::Focus, &EventPayload::None)
+        );
+        h.settle();
+        query
+    });
+    let prior = std::mem::take(&mut h.focus_log);
+    h.focus_request = None;
+    h.core.run_frame(Instant::now());
+    h.settle();
+    let requests = std::mem::take(&mut h.focus_log);
+    assert_eq!(h.find_input, query);
+    assert_eq!(h.state().current_path.as_ref(), Some(&origin));
+    assert_eq!(h.state().panel, if open_find { "find" } else { "" });
+    rich_origin::checked(&mut h, check_body);
+    // Resolve the actual post-remount sink only after recording the frame.
+    h.focus_request = None;
+    h.with_shell(|s| s.focus_group(1));
+    let body = h.focus_request.expect("live document sink");
+    eprintln!("settings-return before={prior:?} frame={requests:?} body={body:?} query={query:?}");
+    if let Some(query) = query {
+        assert_ne!(body, query);
+        assert!(
+            requests.iter().all(|&id| id == query),
+            "unexpected focus requests {requests:?}"
+        );
+    } else {
+        assert_eq!(requests.last(), Some(&body));
+    }
+}
+
+#[test]
+fn returning_from_settings_yields_the_deferred_frame_to_find() {
+    settings_return(true);
+}
+
+#[test]
+fn returning_from_settings_without_find_still_focuses_the_document() {
+    settings_return(false);
+}
