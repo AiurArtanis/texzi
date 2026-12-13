@@ -163,6 +163,13 @@ fn assert_far_heading(mounted: &Mounted, prose: NodeId, from: usize) {
         mounted.outline_requests
     );
     assert_eq!(title, Some("Chapter 17"));
+    // A default Scroll is a separate Windows Pane, which stops the
+    // surrounding control from collecting this heading into its name.
+    let scope = mounted.parents[leaf];
+    assert_ne!(scope, prose);
+    let access = &mounted.scroll_access[&scope];
+    assert_eq!(access.accessible, Some(false), "measurement pane {scope:?}");
+    assert!(!access.hidden, "keep the heading text accessible");
     for event in ["create", "measure", "text", "layout"] {
         assert!(events.contains(&event), "missing {event}");
     }

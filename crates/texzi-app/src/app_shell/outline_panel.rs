@@ -1571,6 +1571,8 @@ mod tests {
         scroll_requests: Vec<(NodeId, Points, bool)>,
         outline_requests: Vec<(NodeId, serde_json::Value)>,
         measures: Vec<NodeId>,
+        parents: BTreeMap<NodeId, NodeId>,
+        scroll_access: BTreeMap<NodeId, nsh_core::Accessibility>,
         text_events: Vec<(NodeId, &'static str)>,
         text_mounts: BTreeMap<NodeId, String>,
         inputs: BTreeSet<NodeId>,
@@ -1586,6 +1588,9 @@ mod tests {
                     for item in batch.items {
                         match item {
                             MountItem::ViewProps { id, props } => {
+                                if let Some(access) = self.scroll_access.get_mut(&id) {
+                                    *access = props.accessibility.clone();
+                                }
                                 if props.test_id.as_deref() == Some(RESIZE) {
                                     self.handles.insert(id, props.accessibility.clone());
                                 }
@@ -1624,8 +1629,22 @@ mod tests {
                             } => {
                                 self.text_events.push((id, "create"));
                             }
-                            MountItem::Remove { id } => self.text_events.push((id, "remove")),
+                            MountItem::Create {
+                                id,
+                                kind: nsh_core::ViewKind::Scroll,
+                            } => {
+                                self.scroll_access.insert(id, Default::default());
+                            }
+                            MountItem::Insert { parent, child, .. } => {
+                                self.parents.insert(child, parent);
+                            }
+                            MountItem::Remove { id } => {
+                                self.parents.remove(&id);
+                                self.text_events.push((id, "remove"));
+                            }
                             MountItem::Delete { id } => {
+                                self.parents.remove(&id);
+                                self.scroll_access.remove(&id);
                                 self.text_events.push((id, "delete"));
                                 self.inputs.remove(&id);
                                 self.handles.remove(&id);
