@@ -9,6 +9,7 @@
 //! recovery confirmation's save picker answers its own waiting task.
 
 mod checked_trash;
+mod save_folder;
 mod save_types;
 
 pub use checked_trash::recycle_workspace_folder;
@@ -403,11 +404,23 @@ fn pick_save_path_using(
         {
             dialog.SetFileName(&HSTRING::from(name.as_str()))?;
         }
+        let mut directory = request.directory.as_ref();
+        if !confirm_in_picker
+            && document_type.is_some()
+            && let Some(path) = directory.take()
+        {
+            save_folder::set_initial(&dialog, path).map_err(|error| {
+                windows::core::Error::new(
+                    error.code(),
+                    format!("无法设置保存对话框的起始文件夹：{}", error.message()),
+                )
+            })?;
+        }
         configure(
             &dialog,
             request.title.as_deref(),
             request.button_label.as_deref(),
-            request.directory.as_ref(),
+            directory,
             &request.filters,
             if document_type.is_none() {
                 first_extension(&request.filters)
