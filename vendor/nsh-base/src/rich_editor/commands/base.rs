@@ -1197,6 +1197,22 @@ fn join_adjacent(tr: &mut Transaction, is_joinable: &(dyn Fn(&Node, &Node) -> bo
     }
 }
 
+// A line ending inside a code span is literal text. Promoting it to a
+// hard break would split the mark and introduce a second, unrelated edit.
+fn joins_multiline_code(before: &Node, after: &Node) -> bool {
+    let (Some(left), Some(right)) = (before.last_child(), after.first_child()) else {
+        return false;
+    };
+    let has_lf = |node: &Node| node.text().is_some_and(|text| text.contains('\n'));
+    before.ty().name() == "paragraph"
+        && before.same_markup(after)
+        && left.same_markup(right)
+        && left.marks().iter().any(|m| m.ty.spec().code)
+        && (has_lf(left) || has_lf(right))
+        && !before.content().iter().rev().skip(1).any(has_lf)
+        && !after.content().iter().skip(1).any(has_lf)
+}
+
 fn join_maybe_clear(state: &EditorState, pos: &ResolvedPos, dispatch: &mut Dispatch<'_>) -> bool {
     let (Some(before), Some(after)) = (pos.node_before(), pos.node_after()) else {
         return false;
@@ -1226,7 +1242,12 @@ fn join_maybe_clear(state: &EditorState, pos: &ResolvedPos, dispatch: &mut Dispa
     }
     if dispatch.is_some() {
         let mut tr = state.tr();
-        if tr.join(pos.pos, 1).is_err() {
+        let joined = if pos.depth == 0 && joins_multiline_code(&before, &after) {
+            tr.join_preserving_soft_breaks(pos.pos, 1)
+        } else {
+            tr.join(pos.pos, 1)
+        };
+        if joined.is_err() {
             return false;
         }
         send(dispatch, tr);
