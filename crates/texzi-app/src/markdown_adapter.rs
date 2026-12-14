@@ -4,7 +4,7 @@
 use crate::rich_projection::Projection;
 use nsh_base::rich_editor::{
     model::Node,
-    state::{Transaction, TransactionOrigin},
+    state::{Selection, Transaction, TransactionOrigin},
     transform::{AddMarkStep, ReplaceStep},
 };
 use std::ops::Range;
@@ -43,6 +43,13 @@ impl Projection {
     }
 }
 
+pub(crate) enum InputBasis<'a> {
+    // The selection before applying any transaction or appended plugin steps.
+    Selection(&'a Selection),
+    // RichOwner replays the literal part of a real inputRule$ without an origin.
+    Rule(Range<usize>),
+}
+
 /// The only child of a plain paragraph has one text spelling per mapped
 /// boundary (which can span an entire entity or escape). Exclude marked
 /// seams, atom edges, generated heading spaces and structural replacements.
@@ -50,9 +57,7 @@ pub(super) fn intent_scope(
     p: &Projection,
     target: &Node,
     applied: &[Transaction],
-    // The literal first half of inputRule$ is synthesized by the owner from
-    // the actual input event. It carries no NSH origin of its own.
-    rule_input: Option<Range<usize>>,
+    basis: InputBasis<'_>,
 ) -> Option<Vec<Range<usize>>> {
     let [tr] = applied else { return None };
     let [step] = &tr.steps[..] else { return None };
@@ -60,7 +65,20 @@ pub(super) fn intent_scope(
         return None;
     }
     let (start, end, add_mark) = if let Some(step) = step.as_any().downcast_ref::<ReplaceStep>() {
-        if rule_input != Some(step.from..step.to)
+        // The NSH cut handler uses delete_selection without setting an
+        // origin. Its complete, nonempty old selection is independent evidence.
+        // An arbitrary untagged ReplaceStep carries no such grant.
+        let witnessed = match basis {
+            InputBasis::Rule(range) => range == (step.from..step.to),
+            InputBasis::Selection(selection) => {
+                tr.origin().is_none()
+                    && selection.as_text().is_some()
+                    && !selection.empty()
+                    && (step.from, step.to) == (selection.from(), selection.to())
+                    && step.slice.content.child_count() == 0
+            }
+        };
+        if !witnessed
             && !matches!(
                 tr.origin(),
                 Some(TransactionOrigin::Input | TransactionOrigin::Paste)

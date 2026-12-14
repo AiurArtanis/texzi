@@ -114,7 +114,7 @@ impl RichOwner {
 mod tests {
     use super::*;
     use crate::editor_owner::NativeView;
-    use crate::markdown_adapter::intent_scope;
+    use crate::markdown_adapter::{InputBasis, intent_scope};
     use nsh_base::rich_editor::state::TransactionOrigin;
     use nsh_core::prelude::signal;
 
@@ -134,7 +134,13 @@ mod tests {
             tr.add_mark(from, to, state.schema().mark(name, None).unwrap())
                 .unwrap();
             let (next, applied) = state.apply_transaction(tr).unwrap();
-            let scopes = intent_scope(&projection, next.doc(), &applied, None).unwrap();
+            let scopes = intent_scope(
+                &projection,
+                next.doc(),
+                &applied,
+                InputBasis::Selection(state.selection()),
+            )
+            .unwrap();
             assert_eq!(scopes, [6..6, 10..10]);
             let wrong = PreparedChange::prepare(
                 owner
@@ -151,7 +157,15 @@ mod tests {
             );
         }
         let (unchanged, selection_only) = state.apply_transaction(state.tr()).unwrap();
-        assert!(intent_scope(&projection, unchanged.doc(), &selection_only, None).is_none());
+        assert!(
+            intent_scope(
+                &projection,
+                unchanged.doc(),
+                &selection_only,
+                InputBasis::Selection(state.selection())
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -168,7 +182,13 @@ mod tests {
         tr.insert_text("C", Some(3), Some(4));
         let (next, applied) = right.apply_transaction(tr).unwrap();
         let projection = b.projection.borrow();
-        let scopes = intent_scope(&projection, next.doc(), &applied, None).unwrap();
+        let scopes = intent_scope(
+            &projection,
+            next.doc(),
+            &applied,
+            InputBasis::Selection(right.selection()),
+        )
+        .unwrap();
         let edits = projection.transaction_edits(next.doc(), &applied).unwrap();
         let candidate = Projection::parse(right.schema(), "A&amp;C".into()).unwrap();
         let result = b.commit_projected(
@@ -193,5 +213,44 @@ mod tests {
         assert_eq!(after.selections, before.selections);
         assert_eq!(after.rope, "A&amp;B");
         assert_eq!(b.native.can_history(), (false, false));
+    }
+
+    #[test]
+    fn untagged_cut_is_bound_to_the_actual_previous_selection() {
+        use nsh_base::rich_editor::state::TextSelection;
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let owner = RichOwner::new(NativeView::fixture("A&amp;B"), signal(String::new())).unwrap();
+        let initial = owner.session.state();
+        let mut tr = initial.tr();
+        tr.set_selection(TextSelection::create(initial.doc(), 3, Some(2)));
+        let state = initial.apply(tr).unwrap();
+        let mut cut = state.tr();
+        cut.delete_selection();
+        assert!(cut.origin().is_none());
+        let (next, applied) = state.apply_transaction(cut).unwrap();
+        let projection = owner.projection.borrow();
+        let scope = |selection| {
+            intent_scope(
+                &projection,
+                next.doc(),
+                &applied,
+                InputBasis::Selection(selection),
+            )
+        };
+        assert_eq!(scope(state.selection()).unwrap(), [1..6]);
+        assert!(scope(initial.selection()).is_none());
+        let mut replacement = state.tr();
+        replacement.insert_text("b", None, None);
+        let (other, steps) = state.apply_transaction(replacement).unwrap();
+        assert!(
+            intent_scope(
+                &projection,
+                other.doc(),
+                &steps,
+                InputBasis::Selection(state.selection())
+            )
+            .is_none()
+        );
     }
 }

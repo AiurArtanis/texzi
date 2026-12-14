@@ -28,6 +28,7 @@ mod reading_marks;
 mod slash;
 use crate::{
     editor_owner::{CursorFeedback, NativeView},
+    markdown_adapter::InputBasis,
     rich_links::{self, LinkTarget},
     rich_projection::{FrontmatterField, Projection, manager},
 };
@@ -618,7 +619,12 @@ impl RichOwner {
             let previous_cells = self.selected_cells_checkpoint(old.selection());
             let mut binding = self.change_base(&current)?;
             let mut typed_fallback = None;
-            let mut scope = crate::markdown_adapter::intent_scope(&p, next.doc(), &applied, None);
+            let mut scope = crate::markdown_adapter::intent_scope(
+                &p,
+                next.doc(),
+                &applied,
+                InputBasis::Selection(old.selection()),
+            );
             'input_format: {
                 let Some(meta) =
                     rule_input.filter(|m| m["text"].as_str().is_some_and(|t| !t.is_empty()))
@@ -662,7 +668,7 @@ impl RichOwner {
                             &p,
                             typed_state.doc(),
                             &typed_applied,
-                            Some(from..to),
+                            InputBasis::Rule(from..to),
                         );
                         edits = input_edits;
                         projected = typed_projection;
@@ -726,7 +732,7 @@ impl RichOwner {
                             &p,
                             typed_state.doc(),
                             &typed_applied,
-                            Some(from..to),
+                            InputBasis::Rule(from..to),
                         ),
                         input_edits,
                         ExternalSelections {
