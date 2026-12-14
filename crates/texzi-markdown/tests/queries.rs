@@ -29,3 +29,13 @@ fn outline_reports_budget_and_truncation_separately() {
         Err(outline::OutlineError::Limited)
     );
 }
+
+#[test]
+fn wiki_slugs_and_literal_headings_preserve_first_match_in_both_orders() {
+    for source in ["# A B\n\n# A-B", "# A-B\n\n# A B"] {
+        let index = WikiIndex::new(source);
+        assert_eq!(index.heading("  a-B "), Some(2));
+        assert_eq!(index.heading("A B"), source.find("A B"));
+        assert_eq!(index.heading("a b c"), None);
+    }
+}

@@ -83,9 +83,10 @@ async fn open(
 
     let target = match destination {
         WikiDestination::Current => {
-            if !place_at_heading(origin, link.heading(), current).await? {
+            let Some(destination) = resolve_heading(origin, link.heading(), current).await? else {
                 return Ok(());
-            }
+            };
+            destination.apply(origin)?;
             origin.clone()
         }
         WikiDestination::ExternalPdf(path) => {
@@ -112,6 +113,21 @@ async fn open(
             if !listed.editable_body_ready() {
                 return Err("Wiki 链接目标尚不可定位正文".into());
             }
+            // Resolve the heading in the live Store before changing either group.
+            let target_current = || {
+                current()
+                    && match listed_at(shell, &path) {
+                        Some(doc) => !new && Rc::ptr_eq(&doc, &listed),
+                        None => new,
+                    }
+            };
+            // A sibling allocates two Store views. Never provision it for
+            // unresolved headings or requests retired during the async read.
+            let Some(destination) =
+                resolve_heading(&listed, link.heading(), target_current).await?
+            else {
+                return Ok(());
+            };
             let target = if second {
                 let view = shell.secondary_document_view(&listed)?;
                 if listed.displayed_rich() {
@@ -121,17 +137,7 @@ async fn open(
             } else {
                 listed.clone()
             };
-            // Resolve the heading in the live Store before changing either group.
-            let target_current = || {
-                current()
-                    && match listed_at(shell, &path) {
-                        Some(doc) => !new && Rc::ptr_eq(&doc, &listed),
-                        None => new,
-                    }
-            };
-            if !place_at_heading(&target, link.heading(), target_current).await? {
-                return Ok(());
-            }
+            destination.apply(&target)?;
             batch(|| {
                 if new {
                     shell.docs.update(|docs| docs.push(listed));
@@ -204,13 +210,20 @@ fn read_document(shell: &Shell, path: &Path) -> Result<Rc<Document>, String> {
     Ok(shell.unlisted_document(native, Some(path.to_owned()), None))
 }
 
-async fn place_at_heading(
+enum HeadingDestination {
+    Unspecified,
+    At { revision: u64, byte: usize },
+}
+
+// None means the request was retired. A link to a file without a fragment
+// deliberately keeps the existing selection.
+async fn resolve_heading(
     document: &Document,
     heading: Option<&str>,
     current: impl Fn() -> bool,
-) -> Result<bool, String> {
+) -> Result<Option<HeadingDestination>, String> {
     let Some(heading) = heading else {
-        return Ok(true);
+        return Ok(Some(HeadingDestination::Unspecified));
     };
     if document.gate.busy() {
         return Err("请先完成或取消中文组合".into());
@@ -233,34 +246,42 @@ async fn place_at_heading(
                     && live_epoch == epoch
             })
         {
-            return Ok(false);
+            return Ok(None);
         }
         lookup
             .map_err(|error| error.to_string())?
             .ok_or("暂时无法解析 Wiki 链接标题")?
     };
     let byte = byte.ok_or_else(|| format!("找不到 Wiki 链接标题 · {heading}"))?;
-    if !rich {
-        document
-            .source
-            .find_select(snapshot.revision.0, &[byte..byte])?;
-        return Ok(true);
+    Ok(Some(HeadingDestination::At {
+        revision: snapshot.revision.0,
+        byte,
+    }))
+}
+
+impl HeadingDestination {
+    fn apply(self, document: &Document) -> Result<(), String> {
+        let Self::At { revision, byte } = self else {
+            return Ok(());
+        };
+        if !document.displayed_rich() {
+            document.source.find_select(revision, &[byte..byte])?;
+            return Ok(());
+        }
+        let pos = document
+            .gate
+            .with_visible_projection(revision, |projection| projection.rich_position(byte))
+            .flatten()
+            .ok_or("暂时无法在富文本定位此 Wiki 链接标题")?;
+        let session = document.gate.session();
+        let state = session.state();
+        let mut transaction = state.tr();
+        transaction.set_selection(TextSelection::create(state.doc(), pos, None));
+        session
+            .dispatch(transaction)
+            .map_err(|error| error.to_string())?;
+        Ok(())
     }
-    let pos = document
-        .gate
-        .with_visible_projection(snapshot.revision.0, |projection| {
-            projection.rich_position(byte)
-        })
-        .flatten()
-        .ok_or("暂时无法在富文本定位此 Wiki 链接标题")?;
-    let session = document.gate.session();
-    let state = session.state();
-    let mut transaction = state.tr();
-    transaction.set_selection(TextSelection::create(state.doc(), pos, None));
-    session
-        .dispatch(transaction)
-        .map_err(|error| error.to_string())?;
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -358,7 +379,9 @@ mod tests {
         )?;
         let before_request = existing.source.snapshot()?;
         require(
-            !place_at_heading(&existing, Some("活跃 标题"), || false).await?,
+            resolve_heading(&existing, Some("活跃 标题"), || false)
+                .await?
+                .is_none(),
             "a retired cold heading request must be discarded",
         )?;
         require(
@@ -384,6 +407,16 @@ mod tests {
         let keeps_left = || shell.primary().is_some_and(|doc| Rc::ptr_eq(&doc, &left));
         let current_is_origin = || shell.current().is_some_and(|doc| Rc::ptr_eq(&doc, &origin));
 
+        let view_count = || {
+            existing.source.inspect(|store, id| {
+                store
+                    .read_document(store.view(id).unwrap().doc)
+                    .unwrap()
+                    .views
+                    .len()
+            })
+        };
+        let before_views = view_count();
         for position in [2, 3, 5] {
             let link = &index.links()[position];
             require(
@@ -393,6 +426,10 @@ mod tests {
             require(
                 current_is_origin() && keeps_left(),
                 "invalid target changed either pane",
+            )?;
+            require(
+                view_count() == before_views,
+                "invalid navigation leaked a Store view",
             )?;
         }
         open(&shell, &origin, true, &index.links()[4], || true).await?;

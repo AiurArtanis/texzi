@@ -1,6 +1,6 @@
 //! Index authored Wiki text and headings. Resolving a target is a host operation.
 use markdown::mdast::Node;
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WikiLink {
@@ -41,7 +41,7 @@ impl WikiLink {
 #[derive(Default)]
 pub struct WikiIndex {
     links: Vec<WikiLink>,
-    headings: Vec<(String, usize)>,
+    headings: HashMap<String, usize>,
 }
 
 impl WikiIndex {
@@ -74,9 +74,7 @@ impl WikiIndex {
     /// Returns a source byte within the heading's content.
     pub fn heading(&self, name: &str) -> Option<usize> {
         let key = name.trim().to_lowercase();
-        self.headings.iter().find_map(|(label, byte)| {
-            (label == &key || label.replace(' ', "-") == key).then_some(*byte)
-        })
+        self.headings.get(&key).copied()
     }
 
     fn collect(&mut self, source: &str, node: &Node, in_cell: bool) {
@@ -95,7 +93,13 @@ impl WikiIndex {
                 if !label.is_empty()
                     && let Some(start) = first_text_start(node)
                 {
-                    self.headings.push((label, start));
+                    // A generated slug can shadow a later literal heading.
+                    if label.contains(' ') {
+                        self.headings
+                            .entry(label.replace(' ', "-"))
+                            .or_insert(start);
+                    }
+                    self.headings.entry(label).or_insert(start);
                 }
             }
             _ => {}
