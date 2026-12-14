@@ -416,6 +416,35 @@ fn release(shell: &Rc<Shell>, position: Point<Points>) {
 pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View {
     let here = element_ref();
     shell.tab_drag.refs.borrow_mut().push((target, here));
+    let tabs = shell.clone();
+    let selected = computed(move || {
+        !tabs.is_bookshelf()
+            && match target {
+                Target::Settings => tabs.settings_active(),
+                Target::Document(id) => {
+                    !tabs.settings_active() && !tabs.second_active.get() && tabs.active.get() == id
+                }
+                Target::Secondary(id) => {
+                    !tabs.settings_active()
+                        && tabs.second_active.get()
+                        && tabs.visible_split().is_some_and(|doc| doc.id == id)
+                }
+            }
+    });
+    // Resolve against the layout of this commit, including the new tab and
+    // any controls that were added to the strip. Never track user scrolling.
+    effect(move || {
+        if selected.get() {
+            nsh_core::element::after_render(move || {
+                if selected.try_get() == Some(true) {
+                    here.reveal(nsh_core::RevealOptions {
+                        animated: false,
+                        ..Default::default()
+                    });
+                }
+            });
+        }
+    });
     let dead = shell.clone();
     cleanup(move || {
         dead.tab_drag

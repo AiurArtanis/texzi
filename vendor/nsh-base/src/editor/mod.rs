@@ -68,6 +68,20 @@ pub use touch::EditorRect;
 
 use self::controller::Ed;
 
+/// An in-memory reading position for remounting a source view after a
+/// typography change. Does not own the editor, document or selection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EditorScrollAnchor {
+    offset: Point<Points>,
+    line_height: Points,
+    width: Points,
+    height: Points,
+    rows_top: Points,
+    first: EditorPosition,
+    delta: Points,
+    caret: Option<Points>,
+}
+
 /// An optional width-only measurement from the host's text engine. The
 /// source editor supplies the same canvas font and repeated grapheme that
 /// its default canvas measurement uses for subpixel advances.
@@ -107,6 +121,8 @@ pub struct EditorProps {
     pub auto_focus: Prop<bool>,
     /// Sets the initial scroll offset when this view mounts.
     pub initial_scroll_offset: Prop<Option<Point<Points>>>,
+    /// Reproject a detached source view if the line height changed.
+    pub initial_scroll_anchor: Prop<Option<EditorScrollAnchor>>,
     /// Optional automation ID of the native input used for keys and IME.
     pub keyboard_input_id: Prop<Option<SharedString>>,
     /// Select a rectangle by dragging the middle mouse button over the editor rows.
@@ -712,6 +728,32 @@ impl EditorApi {
     /// How far the text is scrolled, down and to the right.
     pub fn scroll_offset(&self) -> Point<Points> {
         self.ed.scroll_offset()
+    }
+
+    /// Remember a fully visible caret, or the reading row when the user
+    /// deliberately scrolled away from the insertion point.
+    pub fn scroll_anchor(&self) -> Option<EditorScrollAnchor> {
+        let height = self.ed.viewport.get_untracked().height;
+        if height <= px(0.0) || self.initial_scroll_pending() {
+            return None;
+        }
+        let offset = self.ed.scroll_offset();
+        let rows_top = self.ed.rows_top.get_untracked();
+        let state = self.ed.st.borrow();
+        let line_height = state.line_height();
+        let first = self.visible_range().start;
+        let delta = offset.y - rows_top - state.caret_point(state.offset_of(first)).y;
+        let y = state.primary_caret_point().y + rows_top - offset.y;
+        Some(EditorScrollAnchor {
+            offset,
+            line_height,
+            width: self.ed.text_width.get_untracked(),
+            height,
+            rows_top,
+            first,
+            delta,
+            caret: (y >= px(0.0) && y + line_height <= height).then_some(y),
+        })
     }
 
     /// True until the laid-out scroll views report their startup offsets.

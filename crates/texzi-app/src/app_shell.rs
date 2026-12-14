@@ -321,6 +321,7 @@ struct Document {
     wrap: Signal<Option<bool>>,
     tab_size: Signal<Option<u32>>,
     retained_scroll: Signal<Option<(bool, f32, f32)>>,
+    source_anchor: Cell<Option<nsh_base::editor::EditorScrollAnchor>>,
     folded_blocks: RefCell<Option<(u64, Vec<u32>)>>,
     auto_save: Rc<auto_save::State>,
     pending_mode: Signal<Option<bool>>,
@@ -1482,6 +1483,20 @@ impl Shell {
                     + 64.0
     }
 
+    fn bookshelf_path_row(&self) -> bool {
+        // The title menu can still fit when there is no longer room between
+        // the workspace group and the shelf controls for a usable leaf.
+        const BOOKSHELF_ACTIONS: f32 = 28.0 + workbench_chrome::SPLIT_CONTROL_WIDTH + 4.0 + 28.0;
+        const PATH_MIN: f32 = 208.0;
+        self.is_bookshelf()
+            && (self.compact_menu()
+                || self.title_room()
+                    - TITLE_ICON_WIDTH
+                    - self.title_workspace_slot()
+                    - BOOKSHELF_ACTIONS
+                    < PATH_MIN)
+    }
+
     fn title_workspace_slot(&self) -> f32 {
         if self.compact_menu() {
             return TITLE_COMPACT_WORKSPACE;
@@ -1697,6 +1712,7 @@ impl Shell {
             wrap,
             tab_size: self.owner.run(|| signal(None)),
             retained_scroll: self.owner.run(|| signal(None)),
+            source_anchor: Cell::new(None),
             folded_blocks: RefCell::new(None),
             auto_save: self.owner.run(|| Rc::new(auto_save::State::new())),
             pending_mode: self.owner.run(|| signal(None)),
@@ -3131,6 +3147,7 @@ impl Shell {
             wrap,
             tab_size: doc.tab_size,
             retained_scroll: signal(None),
+            source_anchor: Cell::new(None),
             folded_blocks: RefCell::new(None),
             auto_save: doc.auto_save.clone(),
             pending_mode: signal(None),
@@ -4543,6 +4560,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.active_line = Some("bg-(--paper-active-line)".into());
                 let editor = nsh_base::editor::editor()
                     .initial_scroll_offset(initial_scroll)
+                    .initial_scroll_anchor(source_restore.source_anchor.get())
                     .middle_button_rectangle(true)
                     .native_overlay_scrollbar(true)
                     .read_only(move || handoff.get())
@@ -5267,7 +5285,7 @@ fn title_bar(
                     .child(when(
                         {
                             let shell = shelf_path.clone();
-                            move || shell.is_bookshelf() && !shell.compact_menu()
+                            move || shell.is_bookshelf() && !shell.bookshelf_path_row()
                         },
                         move || breadcrumbs::render_title(shelf_path.clone()),
                     )),
@@ -5275,7 +5293,7 @@ fn title_bar(
             .child(when(
                 {
                     let shell = shelf_switch.clone();
-                    move || shell.is_bookshelf() && !shell.compact_menu()
+                    move || shell.is_bookshelf() && !shell.bookshelf_path_row()
                 },
                 move || {
                     bookshelf_controls(shelf_switch.clone()).accessibility_elements_hidden(
@@ -5413,12 +5431,12 @@ impl ActivityRailLayout {
         } else {
             (metric("rail"), 3.0, 4.0)
         };
-        let second_row = if !shell.compact_menu() {
-            0.0
-        } else if shell.is_bookshelf() {
+        let second_row = if shell.bookshelf_path_row() {
             COMPACT_BOOKSHELF_HEIGHT
-        } else {
+        } else if shell.compact_menu() {
             metric("tabTrack")
+        } else {
+            0.0
         };
         let after_primary = height - metric("title") - metric("status");
         let slots = 5.0 * slot;
@@ -6575,7 +6593,7 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
             move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
         ))
         .child(when(
-            move || !zen.get() && compact_shelf.is_bookshelf() && compact_shelf.compact_menu(),
+            move || !zen.get() && compact_shelf.bookshelf_path_row(),
             move || compact_bookshelf_row(shelf_strip.clone(), rail),
         ))
         .child(

@@ -9,7 +9,7 @@ pub(super) const OMNIBAR_HEIGHT: f32 = 29.0 + OMNIBAR_DIVIDER;
 pub(super) const OMNIBAR_ID: &str = "texzi.workbench.omnibar";
 pub(super) const OMNIBAR_SPLIT_ID: &str = "texzi.workbench.omnibar.split";
 const OMNIBAR_SPLIT_SIZE: f32 = 24.0;
-const SPLIT_CONTROL_WIDTH: f32 = 48.0;
+pub(super) const SPLIT_CONTROL_WIDTH: f32 = 48.0;
 
 fn direction(down: bool) -> (&'static str, &'static str, &'static str) {
     if down {

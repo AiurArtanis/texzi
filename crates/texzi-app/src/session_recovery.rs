@@ -202,6 +202,11 @@ pub(super) fn keep_scroll(doc: &Document) {
     // A newly mounted editor's seeded offset is provisional until layout and
     // scroll feedback. A rapid second switch keeps the last detached position.
     if let Some((x, y)) = recovery_scroll_position(doc) {
+        doc.source_anchor.set(
+            doc.reference
+                .api::<EditorApi>()
+                .and_then(|api| api.scroll_anchor()),
+        );
         doc.retained_scroll.set(Some((doc.displayed_rich(), x, y)));
     }
 }
