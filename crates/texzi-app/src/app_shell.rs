@@ -4780,33 +4780,26 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         .child(when(
             move || show_switch.get(),
             move || {
-                let y = move || {
-                    if shelf.get() {
-                        7.5
-                    } else if path_mode.get() {
-                        2.5
-                    } else {
-                        workbench_chrome::OMNIBAR_HEIGHT + 7.5
-                    }
-                };
+                // Move the measured hit target with the icons, including UIA bounds.
+                let in_path = mode_switch::progress(path_mode, 180);
                 mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, mode_space)
                     .absolute()
-                    .right(px(8.0))
-                    .top_0()
-                    .z_index(5)
-                    .translate_y(move || DefiniteLength::from(px(y())))
-                    .translate_x(move || {
-                        DefiniteLength::from(px(if path_mode.get() { -30.0 } else { 0.0 }))
-                    })
-                    .transition_transform()
-                    .duration(move || {
-                        if nsh_core::element::reduce_motion() || shelf.get() {
-                            0.0_f32
+                    .right(move || {
+                        px(if shelf.get() {
+                            8.0
                         } else {
-                            180.0
-                        }
+                            8.0 + 30.0 * in_path.get()
+                        })
                     })
-                    .ease_bezier(0.22, 1.0, 0.36, 1.0)
+                    .top(move || {
+                        px(if shelf.get() {
+                            7.5
+                        } else {
+                            let rich_top = workbench_chrome::OMNIBAR_HEIGHT + 7.5;
+                            rich_top + (2.5 - rich_top) * in_path.get()
+                        })
+                    })
+                    .z_index(5)
                     .style_when(move || document_chrome() == 0.0, |v| v.invisible())
             },
         ))

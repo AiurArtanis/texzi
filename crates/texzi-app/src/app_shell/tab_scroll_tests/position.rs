@@ -332,6 +332,10 @@ fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
             assert_eq!((start.2, start.3), (56., 24.));
             let split = (!shelf).then(|| id_for(&m, workbench_chrome::OMNIBAR_SPLIT_ID));
             let before = split.map(|id| bounds(&core, id));
+            if let Some((x, y, _, _)) = before {
+                assert_eq!(x - start.0 - start.2, 6.);
+                assert!((y - start.1).abs() <= 1.);
+            }
             let document = inspect(&mut core, |s| s.current().unwrap());
             let revision = document.source.snapshot().unwrap().revision;
             assert!(core.component_event(
@@ -387,6 +391,13 @@ fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
                     "mode request {label} {shelf} {width}"
                 );
                 assert_eq!(control, id_for(&m, "texzi.editor.mode-toggle"));
+                let end = bounds(&core, control);
+                if !shelf && want {
+                    assert_eq!(end.0 - start.0, 30.);
+                    assert!((end.1 - start.1 - workbench_chrome::OMNIBAR_HEIGHT - 5.).abs() <= 1.);
+                } else {
+                    assert_eq!(end, start);
+                }
                 assert_eq!(before, split.map(|id| bounds(&core, id)));
             }
             assert_eq!(document.source.snapshot().unwrap().revision, revision);

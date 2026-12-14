@@ -194,26 +194,31 @@ fn mounted_toolbox_tile_hover_covers_enabled_and_disabled_button_edges() {
             "{label} should be an icon"
         );
         let y = geometry.page.y + px(16.0);
-        let expected: Vec<_> = std::iter::once(title).chain(reason).collect();
+        let mut expected = vec![label];
+        if let Some((_, keys)) = title.split_once(" (") {
+            expected.push(keys.trim_end_matches(')'));
+        }
+        expected.extend(reason);
         for (site, offset) in [
             ("center", 16.0),
             ("left-inner-0.5", 0.5),
             ("right-inner-2", 30.0),
         ] {
-            workbench.advance(350);
+            workbench.advance(351);
             workbench.pointer_events.clear();
             workbench.hover(Some(point(geometry.page.x + px(offset), y)));
-            workbench.advance(499);
+            workbench.advance(679);
             assert!(
                 workbench.tooltip_text().is_empty(),
                 "early tooltip for {label} {site}"
             );
-            workbench.advance(1);
+            workbench.advance(201);
             let actual = workbench.tooltip_text();
             let entered = workbench.pointer_events.clone();
             workbench.pointer_events.clear();
             workbench.hover(None);
             let left = workbench.pointer_events.clone();
+            workbench.advance(90);
             assert!(
                 workbench.tooltip_text().is_empty(),
                 "stale tooltip for {label} {site}"
@@ -259,7 +264,7 @@ fn mounted_toolbox_tile_hover_covers_enabled_and_disabled_button_edges() {
             button.page.x + button.frame.size.width / 2.0,
             button.page.y + px(16.0),
         )));
-        workbench.advance(550);
+        workbench.advance(1000);
         assert!(
             workbench.tooltip_text().is_empty(),
             "non-icon {width} DIP tooltip"
@@ -302,11 +307,12 @@ fn mounted_table_insert_tiles_explain_composition_and_restore_the_same_buttons()
             let help_text = state.hint.clone();
             let geometry = w.core.measure(button).unwrap();
             let at = point(geometry.page.x + px(16.0), geometry.page.y + px(16.0));
-            w.advance(350);
+            w.advance(351);
             w.hover(Some(at));
-            w.advance(500);
+            w.advance(900);
             observed.push((name, disabled, help_text, w.tooltip_text()));
             w.hover(None);
+            w.advance(90);
             assert!(w.tooltip_text().is_empty());
 
             let why = composing.then(|| "请先完成或取消中文组合".to_owned());

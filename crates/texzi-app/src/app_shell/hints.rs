@@ -14,6 +14,7 @@ pub(super) enum Group {
     Mode,
     Title,
     Controls,
+    Toolbox,
 }
 #[derive(Clone, Copy)]
 struct Warm(Stored<Option<(Group, Instant)>>);
@@ -74,8 +75,33 @@ pub(super) fn with_label<L: Fn() -> &'static str + 'static, F: Fn() -> bool + 's
     command: &'static str,
     enabled: F,
 ) -> impl IntoElement + use<L, F> {
+    content(
+        group,
+        glyph,
+        enabled,
+        move || SharedString::from(label()),
+        move || binding(command).map(SharedString::from),
+        || None,
+    )
+}
+
+pub(super) fn content<F, L, K, R>(
+    group: Group,
+    glyph: &str,
+    enabled: F,
+    label: L,
+    shortcut: K,
+    reason: R,
+) -> impl IntoElement + use<F, L, K, R>
+where
+    F: Fn() -> bool + 'static,
+    L: Fn() -> SharedString + 'static,
+    K: Fn() -> Option<SharedString> + 'static,
+    R: Fn() -> Option<SharedString> + 'static,
+{
     let motion = crate::origami_icons::hover_duration(glyph);
     let warm = use_context::<Warm>();
+    let enabled = computed(enabled);
     let epoch = stored(0_u64);
     let mounted = signal(false);
     let visible = signal(false);
@@ -96,7 +122,7 @@ pub(super) fn with_label<L: Fn() -> &'static str + 'static, F: Fn() -> bool + 's
     };
     overlay()
         .hint(Duration::ZERO)
-        .hint_open(move || Some(mounted.get() && enabled()))
+        .hint_open(move || Some(mounted.get() && enabled.get()))
         .placement(Placement::Top)
         .margin(px(8.0))
         .offset(px(9.0))
@@ -108,6 +134,9 @@ pub(super) fn with_label<L: Fn() -> &'static str + 'static, F: Fn() -> bool + 's
         })
         .on_hint_show(move |reason: &HintReason| {
             let id = ticket();
+            if !enabled.get_untracked() {
+                return;
+            }
             let last = warm
                 .and_then(|w| w.0.get())
                 .map(|(g, at)| (g, now().saturating_duration_since(at)));
@@ -115,6 +144,9 @@ pub(super) fn with_label<L: Fn() -> &'static str + 'static, F: Fn() -> bool + 's
             spawn(async move {
                 timer(Duration::from_millis(ms)).await;
                 if epoch.try_with(|n| *n) != Some(id) {
+                    return;
+                }
+                if !enabled.get_untracked() {
                     return;
                 }
                 mounted.set(true);
@@ -180,12 +212,14 @@ pub(super) fn with_label<L: Fn() -> &'static str + 'static, F: Fn() -> bool + 's
                         .style_when(move || side.get() == Placement::Left, |v| v.right(px(-3.0)))
                         .style_when(move || side.get() == Placement::Right, |v| v.left(px(-3.0))),
                 )
+                .max_w(px(260.0))
+                .flex_wrap()
                 .child(text(label).text_size(px(11.5)))
                 .child(dynamic(move || {
                     if !mounted.get() {
                         return None;
                     }
-                    binding(command).map(|keys| {
+                    shortcut().map(|keys| {
                         text(keys)
                             .font_family("Cascadia Mono, Consolas, monospace")
                             .text_size(px(11.0))
@@ -194,6 +228,12 @@ pub(super) fn with_label<L: Fn() -> &'static str + 'static, F: Fn() -> bool + 's
                             .border(px(1.0))
                             .border_color(|| color("paper"))
                     })
+                }))
+                .child(dynamic(move || {
+                    if !mounted.get() {
+                        return None;
+                    }
+                    reason().map(|message| text(message).text_size(px(11.5)).max_w(px(240.0)))
                 })),
         )
 }

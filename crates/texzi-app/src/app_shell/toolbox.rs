@@ -523,10 +523,8 @@ fn toolbox_button(
     let label = label.into();
     let button_label = label.clone();
     let key = key.map(|key| SharedString::from(key.to_owned()));
-    let hint = key.as_ref().map_or_else(
-        || label.clone(),
-        |key| SharedString::from(format!("{label} ({key})")),
-    );
+    let hint = label.clone();
+    let hint_key = key.clone();
     let accessible_key = key.clone();
     nsh_base::button()
         .w_full()
@@ -542,6 +540,14 @@ fn toolbox_button(
         .items_center()
         .app_class(TOOLBOX_CONTROL_STATES)
         .accessibility_label(label)
+        .child(hints::content(
+            hints::Group::Toolbox,
+            icon,
+            move || tier.get() == ToolboxTier::Tiles,
+            move || hint.clone(),
+            move || hint_key.clone(),
+            move || blocked.get(),
+        ))
         .accessibility_hint(move || match (blocked.get(), accessible_key.as_ref()) {
             (Some(reason), Some(key)) => Some(SharedString::from(format!("{key} · {reason}"))),
             (reason, None) => reason,
@@ -552,8 +558,6 @@ fn toolbox_button(
                 .min_w(px(0.0))
                 .flex_1()
                 .flex_row()
-                // The tooltip lives on this view. In icon-only mode its hit
-                // box fills the tile, with the original padding inside it.
                 .style_when(
                     move || tier.get() == ToolboxTier::Tiles,
                     |style| style.h_full().px(px(4.0)),
@@ -567,24 +571,6 @@ fn toolbox_button(
                 })
                 .items_center()
                 .justify_center()
-                .tooltip(
-                    nsh_base::tooltip()
-                        .disabled(move || tier.get() != ToolboxTier::Tiles)
-                        .child(
-                            view()
-                                .max_w(px(240.0))
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .gap(px(3.0))
-                                .child(local_glass_surface(px(8.0)))
-                                .child(text(hint))
-                                .child(dynamic(move || {
-                                    blocked
-                                        .get()
-                                        .map(|reason| text(reason).text_color(secondary_foreground))
-                                })),
-                        ),
-                )
                 .child(glyph(icon, 14.0))
                 .child(when(
                     move || tier.get() != ToolboxTier::Tiles,
