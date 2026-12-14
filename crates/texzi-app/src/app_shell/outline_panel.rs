@@ -1,10 +1,8 @@
 use super::*;
 use crate::editor_owner::SearchScope;
-use markdown::{ParseOptions, mdast};
-use std::{collections::BTreeSet, ops::Range, time::Duration};
+use std::{collections::BTreeSet, time::Duration};
+use texzi_markdown::outline::{self, Entry, MAX_BYTES};
 
-const MAX_BYTES: usize = 256 * 1024;
-const MAX_ITEMS: usize = 512;
 const OUTLINE_BREAKPOINT: f32 = 600.0;
 const OUTLINE_MIN_WIDTH: f32 = 180.0;
 const OUTLINE_MAX_WIDTH: f32 = 340.0;
@@ -15,17 +13,6 @@ const OUTLINE_HEADER: f32 = 30.0;
 const RAIL_WIDTH: f32 = 40.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Entry {
-    title: String,
-    span: Range<usize>,
-    content: usize,
-    level: u8,
-    parent: Option<usize>,
-    depth: usize,
-    branch: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 enum Outline {
     Loading,
     Limited,
@@ -33,100 +20,11 @@ enum Outline {
     Ready(u64, Vec<Entry>, bool),
 }
 
-fn walk(root: &mdast::Node, mut visit: impl FnMut(&mdast::Node) -> bool) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if !visit(node) {
-            break;
-        }
-        if let Some(children) = node.children() {
-            stack.extend(children.iter().rev());
-        }
-    }
-}
-
-fn heading_text(heading: &mdast::Heading, source: &str) -> (String, Option<usize>) {
-    let mut title = String::new();
-    let mut first = None;
-    for child in &heading.children {
-        walk(child, |node| {
-            let (label, skip) = match node {
-                mdast::Node::Text(node) => (node.value.as_str(), 0),
-                mdast::Node::InlineCode(node) => {
-                    let start = node.position.as_ref().map(|p| p.start.offset);
-                    let skip = start
-                        .and_then(|start| source.get(start..))
-                        .map_or(0, |raw| raw.bytes().take_while(|&ch| ch == b'`').count());
-                    (node.value.as_str(), skip)
-                }
-                mdast::Node::Image(node) => (node.alt.as_str(), 0),
-                mdast::Node::Break(_) => (" ", 0),
-                _ => return true,
-            };
-            if first.is_none() && !label.trim().is_empty() {
-                first = node.position().map(|position| position.start.offset + skip);
-            }
-            title.push_str(label);
-            true
-        });
-    }
-    let caption = title
-        .split(['\r', '\n'])
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    (caption, first)
-}
-
 fn extract(source: &str) -> Result<(Vec<Entry>, bool), Outline> {
-    if source.len() > MAX_BYTES {
-        return Err(Outline::Limited);
-    }
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut truncated = false;
-    let mut options = ParseOptions::gfm();
-    options.constructs.frontmatter = true;
-    options.constructs.math_flow = true;
-    let ast = markdown::to_mdast(source, &options).map_err(|_| Outline::Unavailable)?;
-    let mut ancestors = Vec::<(u8, usize)>::new();
-    walk(&ast, |node| {
-        let mdast::Node::Heading(heading) = node else {
-            return true;
-        };
-        let Some(pos) = &heading.position else {
-            return true;
-        };
-        if entries.len() >= MAX_ITEMS {
-            truncated = true;
-            return false;
-        }
-        let (title, first) = heading_text(heading, source);
-        while ancestors
-            .last()
-            .is_some_and(|(level, _)| *level >= heading.depth)
-        {
-            ancestors.pop();
-        }
-        let parent = ancestors.last().map(|(_, index)| *index);
-        if let Some(index) = parent {
-            entries[index].branch = true;
-        }
-        let span = pos.start.offset..pos.end.offset;
-        let content = first.unwrap_or(span.start);
-        ancestors.push((heading.depth, entries.len()));
-        entries.push(Entry {
-            title,
-            span,
-            content,
-            level: heading.depth,
-            parent,
-            depth: ancestors.len() - 1,
-            branch: false,
-        });
-        true
-    });
-    Ok((entries, truncated))
+    outline::extract(source).map_err(|error| match error {
+        outline::OutlineError::Limited => Outline::Limited,
+        outline::OutlineError::Unavailable => Outline::Unavailable,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

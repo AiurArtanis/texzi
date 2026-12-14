@@ -2,6 +2,7 @@ use super::{Document, EditorApi, LARGE_BYTES, RichEditorApi, Shell};
 use crate::{
     editor_owner::PreparedFile,
     rich_owner::{WikiDestination, WikiError, WikiIndex, WikiLink},
+    rich_projection::markdown_wiki::WikiTarget,
 };
 use nsh_base::rich_editor::state::TextSelection;
 use nsh_core::prelude::*;
