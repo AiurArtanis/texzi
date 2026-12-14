@@ -623,7 +623,7 @@ fn the_settings_tab_context_menu_splits_only_after_selecting_the_direction() {
         let id = found.next().unwrap_or_else(|| {
             panic!(
                 "missing {label}, mounted controls: {:?}",
-                self.labels.values()
+                ui.labels.values()
             )
         });
         assert!(found.next().is_none(), "duplicate {label}");
