@@ -520,11 +520,20 @@ impl Ed {
                 return;
             }
             let apple = matches!(os(), Os::Ios | Os::MacOs);
+            let reserved = ed.props.application_shortcuts.get();
+            let owned = |stroke: &str| {
+                use nsh_core::keymap::Keystroke;
+                !reserved.is_empty()
+                    && Keystroke::parse_with(stroke, apple).is_ok_and(|key| {
+                        let canonical = key.to_string();
+                        reserved.iter().any(|item| item.as_str() == canonical)
+                    })
+            };
             // Escape is bound below, only while it has carets or a
             // selection to collapse.
             for binding in keymap::default_bindings(apple)
                 .into_iter()
-                .filter(|b| b.command != Command::SingleSelection)
+                .filter(|b| b.command != Command::SingleSelection && !owned(b.keys))
             {
                 let e = ed.clone();
                 let command = binding.command;
@@ -540,6 +549,9 @@ impl Ed {
                 );
             }
             for binding in keymap::editor_bindings(apple) {
+                if owned(binding.keys) {
+                    continue;
+                }
                 let e = ed.clone();
                 let command = binding.command;
                 on_key_with(binding.keys, always(binding.repeat), move |_| {

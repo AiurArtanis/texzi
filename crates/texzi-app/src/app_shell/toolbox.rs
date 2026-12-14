@@ -191,7 +191,7 @@ impl Shell {
 }
 
 pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
-    let registry = crate::native_menu::commands();
+    let registry = shell.settings.app_shortcuts().commands();
     let focused = signal(None::<usize>);
     let measurement = Cell::new(None::<ToolboxTier>);
     let tier = signal(ToolboxTier::Full);

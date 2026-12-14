@@ -1,4 +1,5 @@
 //! The rendered workbench's real Command keymap and controlled query.
+mod custom_shortcuts;
 mod frame_menu;
 mod list_indent;
 mod live_material;
@@ -300,12 +301,14 @@ impl Harness {
                         }
                     }
                     match item {
-                        MountItem::AccessibilityLabel { id, label }
-                            if self.option_nodes.contains(&id) =>
-                        {
+                        MountItem::AccessibilityLabel { id, label } => {
                             if let Some(label) = label.as_deref() {
-                                self.options.insert(id, label.to_owned());
+                                self.control_labels.insert(id, label.to_owned());
+                                if self.option_nodes.contains(&id) {
+                                    self.options.insert(id, label.to_owned());
+                                }
                             } else {
+                                self.control_labels.remove(&id);
                                 self.options.remove(&id);
                             }
                         }

@@ -321,31 +321,39 @@ pub fn application_shortcuts() -> Vec<nsh_core::prelude::SharedString> {
 }
 
 pub fn install(
+    bindings: &crate::shortcuts::Shortcuts,
     run: Rc<dyn Fn(&str)>,
     blocked: impl Fn(&str) -> Option<String>,
     checks: &[(&str, bool)],
 ) {
-    set_application_menu(groups(&run, &blocked, checks));
+    set_application_menu(groups(bindings, &run, &blocked, checks));
 }
 
 pub(super) fn groups(
+    bindings: &crate::shortcuts::Shortcuts,
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
     checks: &[(&str, bool)],
 ) -> Vec<MenuItem> {
     MenuGroup::ALL
         .into_iter()
-        .map(|group| MenuItem::submenu(group.label(), entries(group, run, blocked, checks)))
+        .map(|group| {
+            MenuItem::submenu(
+                group.label(),
+                entries(bindings, group, run, blocked, checks),
+            )
+        })
         .collect()
 }
 
 pub(super) fn entries(
+    bindings: &crate::shortcuts::Shortcuts,
     group: MenuGroup,
     run: &Rc<dyn Fn(&str)>,
     blocked: &impl Fn(&str) -> Option<String>,
     checks: &[(&str, bool)],
 ) -> Vec<MenuItem> {
-    let commands = commands();
+    let commands = bindings.commands();
     let mut entries = Vec::new();
     let mut separator = false;
     for &id in group.commands() {

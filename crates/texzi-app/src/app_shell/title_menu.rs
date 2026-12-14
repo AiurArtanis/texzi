@@ -416,7 +416,7 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
 }
 
 fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
-    let commands = crate::native_menu::commands();
+    let commands = shell.settings.app_shortcuts().commands();
     if group == MenuGroup::Mode {
         use super::writing_modes::Mode;
         return menu_surface()

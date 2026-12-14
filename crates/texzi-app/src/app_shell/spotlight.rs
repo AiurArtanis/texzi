@@ -19,20 +19,9 @@ fn spotlight_commands() -> Vec<crate::native_menu::Command> {
             {
                 return None;
             }
-            let shell_keys = SHELL_SHORTCUTS
-                .iter()
-                .filter(|(_, id)| *id == command.id)
-                .map(|(key, _)| crate::native_menu::shortcut_label(key))
-                .collect::<Vec<_>>();
-            if !shell_keys.is_empty() {
-                command.keys = shell_keys;
-            } else if command.id == "texzi.group.focusIndex" {
-                command.keys = vec!["Ctrl+1".into(), "Ctrl+2".into()];
-            } else {
-                command
-                    .keys
-                    .retain(|key| !key.chars().any(char::is_whitespace));
-            }
+            command
+                .keys
+                .retain(|key| !key.chars().any(char::is_whitespace));
             Some(command)
         })
         .collect()
@@ -445,6 +434,8 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     }
                 })
                 .items(move || {
+                    let mut registry=registry.clone();
+                    command_shell.settings.app_shortcuts().apply(&mut registry);
                     if !files {
                         let folded = query.with(|query| query.trim().to_lowercase());
                         return palette_commands(&command_shell, &registry, &folded, false);

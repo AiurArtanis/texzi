@@ -45,22 +45,15 @@ impl Action {
 #[derive(Clone, Copy)]
 struct Entry {
     title: &'static str,
-    key: &'static str,
     icon: &'static str,
     action: Action,
 }
 
 use Action::{Blitz, Command, Layout};
 
-const fn entry(
-    title: &'static str,
-    key: &'static str,
-    icon: &'static str,
-    action: Action,
-) -> Entry {
+const fn entry(title: &'static str, icon: &'static str, action: Action) -> Entry {
     Entry {
         title,
-        key,
         icon,
         action,
     }
@@ -70,34 +63,29 @@ const SECTIONS: &[&[Entry]] = &[
     &[
         entry(
             "framecontext.newFile",
-            "Ctrl+N",
             "file-plus",
             Command("texzi.file.new"),
         ),
         entry(
             "framecontext.openFile",
-            "Ctrl+O",
             "markdown-doc",
             Command("texzi.file.open"),
         ),
         entry(
             "framecontext.openFolder",
-            "Ctrl+Shift+O",
             "folder-open",
             Command("texzi.folder.open"),
         ),
     ],
     &[
-        entry("framecontext.blitz", "", "blitz-bolt", Blitz),
+        entry("framecontext.blitz", "blitz-bolt", Blitz),
         entry(
             "spotlight.title",
-            "Ctrl+K",
             "command",
             Command("texzi.navigation.spotlight"),
         ),
         entry(
             "framecontext.splitEditorRight",
-            "Ctrl+\\",
             "split-view",
             Command("texzi.group.splitRight"),
         ),
@@ -105,25 +93,21 @@ const SECTIONS: &[&[Entry]] = &[
     &[
         entry(
             "framecontext.modernLayout",
-            "",
             "layout-modern",
             Layout("modern"),
         ),
         entry(
             "framecontext.bookshelfLayout",
-            "",
             "layout-bookshelf",
             Layout("bookshelf"),
         ),
         entry(
             "framecontext.toggleSidebar",
-            "Ctrl+[",
             "sidebar-toggle",
             Command("texzi.sidebar.toggle"),
         ),
         entry(
             "framecontext.zenMode",
-            "F11",
             "zen-focus",
             Command("texzi.view.toggleZen"),
         ),
@@ -131,13 +115,11 @@ const SECTIONS: &[&[Entry]] = &[
     &[
         entry(
             "framecontext.appearanceAndSettings",
-            "Ctrl+,",
             "settings",
             Command("texzi.settings.open"),
         ),
         entry(
             "framecontext.closeWorkspace",
-            "",
             "close",
             Command("texzi.folder.close"),
         ),
@@ -187,7 +169,6 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                 }
                 for Entry {
                     title,
-                    key,
                     icon,
                     action,
                 } in section.iter().copied()
@@ -202,8 +183,10 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                             .as_str()
                             .map(crate::native_menu::shortcut_label)
                             .unwrap_or_default()
+                    } else if let Command(id) = action {
+                        shell.settings.shortcut_hint(id).unwrap_or_default()
                     } else {
-                        key.into()
+                        String::new()
                     };
                     let checked = match action {
                         Layout(layout) => {

@@ -87,6 +87,10 @@ pub const DOCUMENT_ROW_NATIVE_PREFIX: &str = "texzi.editor.document-ink.";
 /// which the app restyles (`classes`, `styles`).
 #[derive(Clone, Copy, PartialEq, Props)]
 pub struct EditorProps {
+    /// Commands whose default strokes have been reassigned by the host.
+    /// Empty by default, so embedded editors keep their own keymaps.
+    #[prop(default)]
+    pub application_shortcuts: Prop<Vec<SharedString>>,
     /// The text, when the app controls it (set it again from `onChange`).
     /// A new value replaces the text as an edit undo takes back.
     pub value: Prop<Option<SharedString>>,

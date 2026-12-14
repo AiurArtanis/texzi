@@ -60,13 +60,21 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
             let icon_state = selected.clone();
             let name = mode.label();
             let detail = match mode {
-                Mode::Typewriter => crate::i18n::text("writingmodes.keepTheCurrentLineCentered"),
-                Mode::Spotlight => crate::i18n::text("writingmodes.highlightTheCurrentParagraph"),
-                Mode::Zen => crate::i18n::text("writingmodes.fullScreenWritingF11"),
+                Mode::Typewriter => {
+                    crate::i18n::text("writingmodes.keepTheCurrentLineCentered").to_owned()
+                }
+                Mode::Spotlight => {
+                    crate::i18n::text("writingmodes.highlightTheCurrentParagraph").to_owned()
+                }
+                Mode::Zen => crate::i18n::text("writingmodes.fullScreenWritingF11").to_owned(),
             };
+            let detail = shell
+                .settings
+                .shortcut_hint(mode.command())
+                .map_or_else(|| detail.clone(), |key| format!("{detail} · {key}"));
             nsh_base::button()
                 .accessibility_label(name)
-                .accessibility_hint(detail)
+                .accessibility_hint(detail.clone())
                 .selected(selected)
                 .app_class(CONTROL_STATES)
                 .flex_row()
