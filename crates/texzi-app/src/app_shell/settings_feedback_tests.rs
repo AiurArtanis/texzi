@@ -305,7 +305,12 @@ impl Mounted {
         self.labels
             .iter()
             .find_map(|(&id, name)| (name == label).then_some(id))
-            .unwrap_or_else(|| panic!("missing {label}"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {label}, mounted controls: {:?}",
+                    self.labels.values()
+                )
+            })
     }
 
     fn tagged(&self, tag: &str) -> Option<NodeId> {
@@ -615,7 +620,12 @@ fn the_settings_tab_context_menu_splits_only_after_selecting_the_direction() {
             (name == label && ui.roles.get(&id) == Some(&role) && ui.core.measure(id).is_some())
                 .then_some(id)
         });
-        let id = found.next().unwrap_or_else(|| panic!("missing {label}"));
+        let id = found.next().unwrap_or_else(|| {
+            panic!(
+                "missing {label}, mounted controls: {:?}",
+                self.labels.values()
+            )
+        });
         assert!(found.next().is_none(), "duplicate {label}");
         id
     }
