@@ -56,6 +56,7 @@ fn TabScrollWorkbench() -> impl IntoElement {
 
 #[derive(Default)]
 struct Mounts {
+    ids: BTreeMap<NodeId, String>,
     apply_initial: bool,
     labels: BTreeMap<NodeId, String>,
     created: BTreeSet<NodeId>,
@@ -73,6 +74,9 @@ impl Mounts {
                 for item in batch.items {
                     match item {
                         MountItem::ViewProps { id, props } => {
+                            if let Some(name) = props.test_id {
+                                self.ids.insert(id, name.to_string());
+                            }
                             if let Some(label) = props.accessibility.label {
                                 self.labels.insert(id, label.to_string());
                             }
@@ -87,6 +91,7 @@ impl Mounts {
                         MountItem::Delete { id } => {
                             self.labels.remove(&id);
                             self.created.remove(&id);
+                            self.ids.remove(&id);
                         }
                         MountItem::Create {
                             id,

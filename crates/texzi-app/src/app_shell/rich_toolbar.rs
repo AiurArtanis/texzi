@@ -43,12 +43,7 @@ const TOOLS: [Tool; 4] = [
 const LINK_GLYPH: &str = "link";
 const LINK_COMMAND: &str = "texzi.markdown.insertLink";
 
-pub(super) fn toolbar(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
-    second: bool,
-    wide: Memo<bool>,
-) -> impl IntoElement {
+pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let visible = doc.clone();
     when(
         move || can_show_mode_button(&visible),
@@ -179,7 +174,7 @@ pub(super) fn toolbar(
                             ))
                     },
                 ))
-                .child(mode_button(shell.clone(), doc.clone(), second, Some(wide)))
+                .child(view().w(px(mode_switch::WIDTH)).flex_shrink_0())
         },
     )
 }
@@ -313,6 +308,12 @@ fn toolbar_icon_button(
         .disabled(disabled)
         .app_class("group")
         .accessibility_label(tool.label)
+        .child(hints::bubble(
+            hints::Group::Format,
+            tool.glyph,
+            tool.label,
+            tool.id,
+        ))
         .selected(active.clone())
         .child(
             // The painted face scales without changing the button's hit area.

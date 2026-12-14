@@ -150,9 +150,16 @@ fn check_pane(width: f32, group: u8, zen: bool, plain: bool, regex_error: bool) 
     let origin = if zen {
         assert!(toolbar.is_none());
         0.0 // In the Zen fixture the active paper fills the root, without a breadcrumb.
-    } else if plain {
+    } else if plain || group == 2 {
+        // Source mode now shares its selector with the path row. Only the
+        // rich pane reserves a separate toolbar band.
         assert!(toolbar.is_none());
-        let bar = rect("fixture omnibar");
+        let bar = labels
+            .iter()
+            .filter(|(_, name)| name.as_str() == "fixture omnibar")
+            .filter_map(|(&id, _)| core.measure(id))
+            .find(|r| left >= r.page.x.0 - 1.0 && right <= r.page.x.0 + r.frame.size.width.0 + 1.0)
+            .expect("source pane path row");
         bar.page.y.0 + bar.frame.size.height.0
     } else {
         let bar = toolbar.expect("visible toolbar in the same editor group");

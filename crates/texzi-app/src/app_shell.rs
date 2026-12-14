@@ -15,11 +15,13 @@ mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+mod hints;
 #[cfg(all(test, windows))]
 mod icon_slot_tests;
 mod language_picker;
 mod large_file;
 mod line_endings;
+mod mode_switch;
 pub(crate) mod notifications;
 mod outline_panel;
 #[cfg(all(test, windows))]
@@ -4168,9 +4170,19 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let reading_progress = fullscreen_zen::reading_progress(&s);
     let document_chrome = fullscreen_zen::document_chrome_fraction(&s);
     let has_toolbar = computed(move || can_show_mode_button(&toolbar_visible_doc));
-    let toolbar_visible = computed(move || !zen.get() && has_toolbar.get());
+    let switch_shell = s.clone();
+    let switch_doc = doc.clone();
+    let shelf = computed({
+        let s = s.clone();
+        move || s.is_bookshelf()
+    });
+    let show_switch = computed(move || !zen.get() && has_toolbar.get());
+    let shelf_open = computed(move || shelf.get() && rich_mode.get() && show_switch.get());
+    let shelf_progress = mode_switch::progress(shelf_open, 220);
+    let toolbar_visible =
+        computed(move || show_switch.get() && (rich_mode.get() || shelf_progress.get() > 0.0));
     let toolbar_inset = computed(move || {
-        px(if has_toolbar.get() {
+        px(if has_toolbar.get() && (rich_mode.get() || shelf.get()) {
             rich_toolbar::HEIGHT * document_chrome()
         } else {
             0.0
@@ -4239,7 +4251,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         width: px(0.0),
         height: px(0.0),
     });
-    let wide_paper = computed(move || paper_size.get().width.0 >= 600.0 && !zen.get());
+    let path_mode = computed(move || !shelf.get() && !rich_mode.get());
+    let mode_space = computed(move || {
+        paper_size.get().width.0 - 16.0 - if path_mode.get() { 30.0 } else { 0.0 }
+    });
     let table_display_width = computed(move || {
         let width = paper_size.get().width.0 - horizontal_inset.get() * 2.0 - gutter_width();
         (width > 0.0 && !zen.get()).then(|| px(width))
@@ -4739,18 +4754,68 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             )
                             .style_when(move || document_chrome() == 0.0, |style| style.invisible())
                             .z_index(4)
+                            .style_when(
+                                move || shelf.get(),
+                                |v| {
+                                    v.left(move || {
+                                        px((paper_size.get().width.0 - 72.0).max(0.0)
+                                            * (1.0 - shelf_progress.get()))
+                                    })
+                                    .overflow_hidden()
+                                },
+                            )
+                            .style_when(
+                                move || !rich_mode.get(),
+                                |v| {
+                                    v.pointer_events(PointerEvents::None)
+                                        .accessibility_elements_hidden(true)
+                                },
+                            )
                             .child(rich_toolbar::toolbar(
                                 toolbar_shell.clone(),
                                 toolbar_doc.clone(),
                                 second,
-                                wide_paper,
                             ))
                     },
                 )),
         )
+        .child(when(
+            move || show_switch.get(),
+            move || {
+                let y = move || {
+                    if shelf.get() {
+                        7.5
+                    } else if path_mode.get() {
+                        2.5
+                    } else {
+                        workbench_chrome::OMNIBAR_HEIGHT + 7.5
+                    }
+                };
+                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, mode_space)
+                    .absolute()
+                    .right(px(8.0))
+                    .top_0()
+                    .z_index(5)
+                    .translate_y(move || DefiniteLength::from(px(y())))
+                    .translate_x(move || {
+                        DefiniteLength::from(px(if path_mode.get() { -30.0 } else { 0.0 }))
+                    })
+                    .transition_transform()
+                    .duration(move || {
+                        if nsh_core::element::reduce_motion() || shelf.get() {
+                            0.0_f32
+                        } else {
+                            180.0
+                        }
+                    })
+                    .ease_bezier(0.22, 1.0, 0.36, 1.0)
+                    .style_when(move || document_chrome() == 0.0, |v| v.invisible())
+            },
+        ))
 }
 
 fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+    let mode = doc.clone();
     view()
         .test_id(workbench_chrome::OMNIBAR_ID)
         .h(px(workbench_chrome::OMNIBAR_HEIGHT))
@@ -4770,6 +4835,10 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
                 .min_w(px(0.0))
                 .child(breadcrumbs::render_document(shell.clone(), doc)),
         )
+        .child(when(
+            move || can_show_mode_button(&mode) && !mode.displayed_rich(),
+            || view().w(px(mode_switch::WIDTH)).flex_shrink_0(),
+        ))
         .child(workbench_chrome::omnibar_split_control(shell))
 }
 
@@ -4794,115 +4863,11 @@ fn can_show_mode_button(doc: &Document) -> bool {
         && (doc.is_markdown() || doc.displayed_rich() || doc.pending_mode.get().is_some())
 }
 
-const MODE_CONTROLS_TOP: f32 = 12.0;
-
-fn mode_capsule_height() -> f32 {
-    metric("modeHeight") + 4.0
-}
-
-fn mode_capsule_width(labelled: bool) -> f32 {
-    let segment = if labelled { 64.0 } else { metric("modeWidth") };
-    segment * 2.0 + 6.0
-}
-
-fn mode_button(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
-    second: bool,
-    labelled: Option<Memo<bool>>,
-) -> View {
+fn mode_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
     let pending = doc.pending_mode;
     let focus = doc
         .auto_save
         .control_focus(move || pending.get_untracked().is_some());
-    if let Some(labelled) = labelled {
-        let material = shell.clone();
-        return view()
-            .element_ref(&focus)
-            .test_id("texzi.editor.mode-toggle")
-            .relative()
-            .w(move || px(mode_capsule_width(labelled.get())))
-            .h(px(mode_capsule_height()))
-            .flex_row()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
-            .child(local_glass_surface_when(px(9.0), move || {
-                material.mode_glass_allowed()
-            }))
-            .children([true, false].into_iter().map(|rich| {
-                let doc = doc.clone();
-                let selected = doc.clone();
-                let tone = doc.clone();
-                let enabled = doc.clone();
-                let name = doc.clone();
-                let shell = shell.clone();
-                icon_button(
-                    if rich { FORMAT_ICON } else { SOURCE_ICON },
-                    if rich {
-                        "切换到富文本"
-                    } else {
-                        "切换到纯文本"
-                    },
-                    metric("modeWidth"),
-                    15.0,
-                )
-                .w(move || {
-                    px(if labelled.get() {
-                        64.0
-                    } else {
-                        metric("modeWidth")
-                    })
-                })
-                .h(px(metric("modeHeight")))
-                .flex_row()
-                .gap(px(4.0))
-                .border(border_width)
-                .border_color(move || {
-                    if tone.displayed_rich() == rich {
-                        color("iris-border")
-                    } else {
-                        rgba(0).into()
-                    }
-                })
-                .bg(move || {
-                    if selected.displayed_rich() == rich {
-                        selected_surface()
-                    } else {
-                        rgba(0).into()
-                    }
-                })
-                .accessibility_label(move || {
-                    Some(SharedString::from(match (rich, name.displayed_rich()) {
-                        (true, true) => "富文本模式",
-                        (true, false) => "切换到富文本",
-                        (false, true) => "切换到纯文本",
-                        (false, false) => "纯文本模式",
-                    }))
-                })
-                .selected({
-                    let doc = doc.clone();
-                    move || doc.displayed_rich() == rich
-                })
-                .disabled(move || {
-                    enabled.pending_mode.get().is_some()
-                        || (rich
-                            && !enabled.displayed_rich()
-                            && enabled.source.disk_len() > large_file::SOURCE_ONLY_BYTES)
-                })
-                .on_press(move |_: &()| {
-                    if doc.displayed_rich() != rich {
-                        shell.leave_editor_document(Some(doc.id));
-                        shell.second_active.set(second);
-                        shell.choose_editor_mode(doc.clone(), rich);
-                    }
-                })
-                .child(when(labelled, move || {
-                    text(if rich { "富文本" } else { "纯文本" }).text_size(px(11.0))
-                }))
-            }));
-    }
 
     let selected = doc.clone();
     let name = doc.clone();
@@ -5246,6 +5211,12 @@ fn title_bar(
                 view().flex_shrink_0().window_drag(false).child(
                     icon_button_base(TITLE_WORKSPACE_BUTTON)
                         .accessibility_label("切换侧边栏")
+                        .child(hints::bubble(
+                            hints::Group::Title,
+                            "sidebar-toggle",
+                            "切换侧边栏",
+                            "texzi.sidebar.toggle",
+                        ))
                         .child(crate::origami_icons::state_glyph(
                             "sidebar-toggle",
                             18.0,
@@ -5578,6 +5549,16 @@ fn activity_icon(
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
                 .accessibility_label(label)
+                .child(hints::bubble(
+                    hints::Group::Rail,
+                    path,
+                    label,
+                    match path {
+                        SETTINGS_ICON => "texzi.settings.open",
+                        SEARCH_ICON => "texzi.find.inFolder",
+                        _ => "",
+                    },
+                ))
                 .child(dynamic(move || {
                     let size = if compact.get() {
                         18.0
@@ -5658,6 +5639,16 @@ fn icon_button(
 ) -> nsh_base::ButtonElement {
     icon_button_base(target)
         .accessibility_label(label)
+        .child(hints::bubble(
+            hints::Group::Controls,
+            path,
+            label,
+            match path {
+                COMMAND_ICON => "texzi.navigation.spotlight",
+                ADD_ICON => "texzi.file.new",
+                _ => "",
+            },
+        ))
         .child(shell_glyph(path, glyph))
 }
 
@@ -5857,7 +5848,21 @@ const TAB_CLOSE_GROUP: &str = "workbench-tab";
 fn workbench_layout_button(shell: Rc<Shell>) -> impl IntoElement {
     let name = shell.clone();
     let icon = shell.clone();
+    let state = shell.clone();
     icon_button_base(28.0)
+        .child(hints::with_label(
+            hints::Group::Controls,
+            "layout-switch",
+            move || {
+                if state.is_bookshelf() {
+                    "切换到现代布局"
+                } else {
+                    "切换到书架布局"
+                }
+            },
+            "",
+            || true,
+        ))
         .accessibility_label(move || {
             Some(SharedString::from(if name.is_bookshelf() {
                 "切换到现代布局"
@@ -6290,6 +6295,7 @@ fn compact_bookshelf_row(shell: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> im
 }
 
 fn render_shell(s: Rc<Shell>) -> impl IntoElement {
+    hints::install();
     let preferences = s.settings.clone();
     crate::origami::install(move || preferences.palette());
     s.bind_writing_focus_anchor(s.library_launcher);

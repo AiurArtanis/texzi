@@ -299,3 +299,84 @@ fn activated_tabs_reveal_settings_reopen_new_and_retained_documents() {
         TEST_SHELL.take();
     }
 }
+
+// The overlay may grow to the left, but it must not relayout either neighbour.
+#[test]
+fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let _entered = rt.enter();
+    for shelf in [false, true] {
+        for width in [335., 960.] {
+            let (mut core, mut m) = scene(shelf, width, 16, &rt);
+            let id_for = |m: &Mounts, name: &str| {
+                *m.ids
+                    .iter()
+                    .find(|(_, s)| s.as_str() == name)
+                    .unwrap_or_else(|| panic!("missing {name}"))
+                    .0
+            };
+            let control = id_for(&m, "texzi.editor.mode-toggle");
+            let bounds = |c: &Core<ApproxTextEngine>, id| {
+                let b = c.measure(id).unwrap();
+                (
+                    b.page.x.0,
+                    b.page.y.0,
+                    b.frame.size.width.0,
+                    b.frame.size.height.0,
+                )
+            };
+            let start = bounds(&core, control);
+            assert_eq!((start.2, start.3), (56., 24.));
+            let split = (!shelf).then(|| id_for(&m, workbench_chrome::OMNIBAR_SPLIT_ID));
+            let before = split.map(|id| bounds(&core, id));
+            let document = inspect(&mut core, |s| s.current().unwrap());
+            let revision = document.source.snapshot().unwrap().revision;
+            assert!(core.component_event(
+                control,
+                EventKind::MouseEnter,
+                &EventPayload::Mouse(nsh_core::MouseEvent::default())
+            ));
+            m.pump(&mut core);
+            let open = bounds(&core, control);
+            eprintln!("shelf={shelf} w={width} start={start:?} open={open:?} split={before:?}");
+            assert_eq!(open.2, 158.);
+            assert!((open.0 + open.2 - start.0 - start.2).abs() <= 1.);
+            assert_eq!(before, split.map(|id| bounds(&core, id)));
+            assert!(core.component_event(
+                control,
+                EventKind::MouseLeave,
+                &EventPayload::Mouse(nsh_core::MouseEvent::default())
+            ));
+            m.pump(&mut core);
+            assert_eq!(start, bounds(&core, control));
+            for (label, want) in [("切换到富文本", true), ("切换到纯文本", false)] {
+                m.press(&mut core, label);
+                for _ in 0..6 {
+                    core.run_frame(std::time::Instant::now());
+                    m.pump(&mut core);
+                }
+                assert!(
+                    inspect(&mut core, move |s| {
+                        let doc = s.current().unwrap();
+                        doc.pending_mode.get().is_none()
+                            && doc.displayed_rich() == want
+                            && if want {
+                                doc.rich_reference.api::<RichEditorApi>().is_some()
+                            } else {
+                                doc.reference.api::<EditorApi>().is_some()
+                            }
+                    }),
+                    "mode request {label} {shelf} {width}"
+                );
+                assert_eq!(control, id_for(&m, "texzi.editor.mode-toggle"));
+                assert_eq!(before, split.map(|id| bounds(&core, id)));
+            }
+            assert_eq!(document.source.snapshot().unwrap().revision, revision);
+            assert!(!document.source.is_dirty().unwrap());
+            TEST_SHELL.take();
+        }
+    }
+}

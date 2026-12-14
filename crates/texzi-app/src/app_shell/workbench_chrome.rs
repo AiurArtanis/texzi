@@ -69,6 +69,13 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
         .role(AccessibilityRole::Button)
         .focusable(true)
         .label(move || direction(preferred.get()).2)
+        .child(hints::with_label(
+            hints::Group::Title,
+            SPLIT_ICON,
+            move || direction(preferred.get()).2,
+            "",
+            || true,
+        ))
         .disabled(disabled)
         .on_long_press(hold_direction)
         .on_press(move || {
@@ -151,9 +158,7 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
                         "collapse" => open.set(false),
                         _ => {}
                     })
-                    .tooltip(nsh_base::tooltip().child(text(move || {
-                        format!("{} · Shift+F10 选择拆分方向", direction(preferred.get()).2)
-                    }))),
+                    .hint("Shift+F10 选择拆分方向"),
             )
             .on_open_change(move |event: &nsh_base::ContextMenuEvents| {
                 if let nsh_base::ContextMenuEvents::OpenChange(shown, _) = event {
@@ -185,6 +190,12 @@ fn split_control_with_layout(shell: Rc<Shell>, compact: bool) -> View {
                 .app_class(CONTROL_STATES)
                 .role(AccessibilityRole::Button)
                 .label("选择拆分方向")
+                .child(hints::bubble(
+                    hints::Group::Title,
+                    "chevron-down",
+                    "选择拆分方向",
+                    "",
+                ))
                 .disabled(disabled)
                 .child(crate::origami_icons::state_glyph(
                     CHEVRON_DOWN_ICON,

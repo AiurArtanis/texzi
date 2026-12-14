@@ -183,7 +183,7 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
                 .child(dynamic(move || {
                     let doc = mode_shell.current()?;
                     can_show_mode_button(&doc).then(|| {
-                        mode_button(mode_shell.clone(), doc, mode_shell.second_active.get(), None).into_element()
+                        mode_button(mode_shell.clone(), doc, mode_shell.second_active.get()).into_element()
                     })
                 }))
         )

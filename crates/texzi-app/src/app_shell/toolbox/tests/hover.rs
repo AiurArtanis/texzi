@@ -322,3 +322,109 @@ fn mounted_table_insert_tiles_explain_composition_and_restore_the_same_buttons()
     }
     assert_eq!(observed, expected);
 }
+
+#[component]
+fn HintWorkbench() -> impl IntoElement {
+    hints::install();
+    let root = element_ref();
+    HINT_ROOT.set(Some(root));
+    view()
+        .element_ref(&root)
+        .size_full()
+        .p(px(22.))
+        .flex_row()
+        .children(
+            [("甲", "texzi.settings.open"), ("乙", "")].map(|(label, id)| {
+                nsh_base::button()
+                    .w(px(40.))
+                    .h(px(30.))
+                    .accessibility_label(label)
+                    .child(hints::bubble(hints::Group::Rail, "", label, id))
+            }),
+        )
+}
+
+thread_local! {
+    static HINT_ROOT:Cell<Option<ElementRef>>=const {Cell::new(None)};
+}
+
+#[test]
+fn workbench_hints_require_a_visible_neighbour_and_cancel_on_leave() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _rt = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _time = clock.enter();
+    let client = size(px(335.), px(480.));
+    let mut core = Core::new(ApproxTextEngine, client);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: client,
+        ..Default::default()
+    });
+    core.set_input_modality(InputModality::Pointer);
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::of::<HintWorkbench>().tokens(crate::origami::initial_tokens()));
+    let mut labels = Labels::default();
+    let pump = |delay: u64, labels: &mut Labels, core: &mut Core<ApproxTextEngine>| {
+        clock.advance_to(now() + Duration::from_millis(delay));
+        settle_events(core, labels, now, |_, _| {});
+    };
+    pump(0, &mut labels, &mut core);
+    let root = HINT_ROOT.take().unwrap();
+    let root_id = inspect(&mut core, move || root.node().unwrap());
+    let visible = |name: &str, labels: &Labels, core: &Core<ApproxTextEngine>| {
+        labels.visible_text.iter().any(|(&node, value)| {
+            if value != name {
+                return false;
+            }
+            let mut current = node;
+            while let Some(&parent) = labels.parents.get(&current) {
+                if current == root_id {
+                    return false;
+                }
+                if parent == ROOT_ID {
+                    return core.measure(current).is_some();
+                }
+                current = parent;
+            }
+            false
+        })
+    };
+    let hover = |target: Option<&str>, labels: &Labels, core: &mut Core<ApproxTextEngine>| {
+        let at = target.map(|label| {
+            let item = core.measure(labels.one(label)).unwrap();
+            point(item.page.x + px(12.), item.page.y + px(12.))
+        });
+        run(core, move || {
+            root.hover_at(at.map(|p| {
+                let mut event = MouseEvent::default();
+                event.page_position = p;
+                event
+            }))
+        });
+    };
+    for (target, delay, expected) in [
+        (Some("甲"), 350, None),
+        (None, 360, None),
+        (Some("乙"), 679, None),
+        (Some("乙"), 1, Some("乙")),
+        (None, 100, None),
+        (Some("甲"), 139, None),
+        (Some("甲"), 1, Some("甲")),
+        (None, 100, None),
+    ] {
+        hover(target, &labels, &mut core);
+        pump(0, &mut labels, &mut core);
+        pump(delay, &mut labels, &mut core);
+        for candidate in ["甲", "乙"] {
+            assert_eq!(
+                visible(candidate, &labels, &core),
+                expected == Some(candidate),
+                "{target:?}/{delay}/{candidate}"
+            );
+        }
+    }
+}
