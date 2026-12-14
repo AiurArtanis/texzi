@@ -56,7 +56,7 @@ const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
 
 thread_local! {
     static SHORT_COPY_SAMPLE: Cell<bool> = const { Cell::new(false) };
-    static TAB_RECTANGLE: Cell<Option<bool>> = const { Cell::new(None) };
+    static TAB_RECTANGLE: Cell<Option<TabCase>> = const { Cell::new(None) };
     static SEAM_RECTANGLE: Cell<bool> = const { Cell::new(false) };
     static WRAPPED_RECTANGLE: Cell<bool> = const { Cell::new(false) };
     static RECTANGLE_EDITOR: Cell<Option<ComponentRef<nsh_base::editor::Editor>>> = const { Cell::new(None) };
@@ -74,12 +74,16 @@ fn SourceRectangleFixture() -> impl IntoElement {
     );
     let wrapped = WRAPPED_RECTANGLE.take();
     let seam = SEAM_RECTANGLE.take();
-    let tab = TAB_RECTANGLE.take().is_some();
-    let text = if tab {
+    let tab = TAB_RECTANGLE.take();
+    let text = if let Some(case) = tab {
         provide_context(nsh_base::editor::EditorTextAdvance(|_, text| {
             px(tab_run_width(text))
         }));
-        "中\t甲乙\n中  甲乙".to_owned()
+        match case {
+            TabCase::Edges => "\t\n中甲\t\n😀\t乙",
+            _ => "中\t甲乙\n中  甲乙",
+        }
+        .to_owned()
     } else if SHORT_COPY_SAMPLE.take() {
         "ab\ncd".to_owned()
     } else if seam {
@@ -102,7 +106,7 @@ fn SourceRectangleFixture() -> impl IntoElement {
     RECTANGLE_SOURCE.with(|slot| *slot.borrow_mut() = Some(source.clone()));
     provide_context(source.buffer());
     let mut styles = nsh_base::editor::EditorStyles::default();
-    if seam || tab {
+    if seam || tab.is_some() {
         // Identify only the editor's painted carets without setting any geometry.
         styles.caret = Some(
             nsh_core::element::Style::default()
@@ -128,7 +132,7 @@ fn SourceRectangleFixture() -> impl IntoElement {
         .component_ref(&reference)
         .font_family(Some(SharedString::from("monospace")))
         .font_size(px(16.0))
-        .line_height(px(if seam || tab { 20. } else { 24.0 }))
+        .line_height(px(if seam || tab.is_some() { 20. } else { 24.0 }))
         .line_numbers(false)
         .folding(false)
         .size_full()
@@ -210,10 +214,18 @@ fn wrapped_rectangle_keeps_the_live_input_value_across_edits_undo_and_compositio
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TabCase {
+    Narrow(bool),
+    Wide,
+    Edges,
+}
+
 fn tab_run_width(text: &str) -> f32 {
     text.chars()
         .map(|ch| match ch {
             '中' => 17.,
+            '😀' => 17.25,
             '甲' | '乙' => 20.,
             _ => 10.,
         })
@@ -222,13 +234,25 @@ fn tab_run_width(text: &str) -> f32 {
 
 #[test]
 fn rectangle_tab_hit_matches_mounted_text_forward() {
-    TAB_RECTANGLE.set(Some(false));
+    TAB_RECTANGLE.set(Some(TabCase::Narrow(false)));
     rectangle_session(None, None, None, None);
 }
 
 #[test]
 fn rectangle_tab_hit_matches_mounted_text_backward() {
-    TAB_RECTANGLE.set(Some(true));
+    TAB_RECTANGLE.set(Some(TabCase::Narrow(true)));
+    rectangle_session(None, None, None, None);
+}
+
+#[test]
+fn rectangle_wide_enough_for_both_tab_and_spaces_copies_both_glyphs() {
+    TAB_RECTANGLE.set(Some(TabCase::Wide));
+    rectangle_session(None, None, None, None);
+}
+
+#[test]
+fn rectangle_tab_only_trailing_and_fractional_spacers_preserve_text() {
+    TAB_RECTANGLE.set(Some(TabCase::Edges));
     rectangle_session(None, None, None, None);
 }
 
@@ -323,14 +347,14 @@ fn rectangle_session(
         cut_case,
         Some(CutCase::TwoCuts | CutCase::CopyAfterCut | CutCase::FailedCopy)
     );
-    let tab_reverse = TAB_RECTANGLE.get();
+    let tab_case = TAB_RECTANGLE.get();
     SHORT_COPY_SAMPLE.set(short);
     SEAM_RECTANGLE.set(seam.is_some());
     let viewport = Size::new(px(if seam.is_some() { 84. } else { 240. }), px(120.0));
     let mut core = Core::new(ApproxTextEngine, viewport);
     core.set_task_runtime(runtime.handle().clone());
     core.set_environment(Environment {
-        clipboard_write_result: cut_case.is_some() || seam.is_some() || tab_reverse.is_some(),
+        clipboard_write_result: cut_case.is_some() || seam.is_some() || tab_case.is_some(),
         os: Os::Windows,
         window: viewport,
         ..Default::default()
@@ -345,6 +369,7 @@ fn rectangle_session(
     // a non-stale controlled update for that same sink replaces it.
     let value = RefCell::new(String::new());
     let changes = Cell::new(0u32);
+    let labels = RefCell::new(std::collections::BTreeMap::new());
     let runs = RefCell::new(std::collections::BTreeMap::new());
     let carets = RefCell::new(BTreeSet::new());
     let fills = RefCell::new(BTreeSet::new());
@@ -356,9 +381,18 @@ fn rectangle_session(
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     match item {
-                        MountItem::Text { id, text, .. } if tab_reverse.is_some() => {
-                            runs.borrow_mut()
-                                .insert(id, text.visible_text().into_owned());
+                        MountItem::Text { id, text, .. } if tab_case.is_some() => {
+                            runs.borrow_mut().insert(id, text);
+                        }
+                        MountItem::AccessibilityLabel { id, label } if tab_case.is_some() => {
+                            labels.borrow_mut().insert(id, label);
+                        }
+                        MountItem::ViewProps { id, props } if tab_case.is_some() => {
+                            if props.test_id.as_deref() == Some("texzi.source.rectangle-selection")
+                            {
+                                rows = Some(id);
+                            }
+                            labels.borrow_mut().insert(id, props.accessibility.label);
                         }
                         MountItem::ViewStyle { id, style }
                             if style.background_color == CARET_INK =>
@@ -372,6 +406,7 @@ fn rectangle_session(
                         }
                         MountItem::Remove { id } | MountItem::Delete { id } => {
                             runs.borrow_mut().remove(&id);
+                            labels.borrow_mut().remove(&id);
                             fills.borrow_mut().remove(&id);
                             carets.borrow_mut().remove(&id);
                         }
@@ -464,31 +499,72 @@ fn rectangle_session(
             &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
         );
     };
-    if let Some(reverse) = tab_reverse {
-        // Measure both mounted display strings with the fixture's advances,
-        // independently of the editor's selection and hit-testing geometry.
+    if let Some(case) = tab_case {
+        // Observe the actual inline attachments. The displayed character
+        // advances come from the fixture, independent of the hit geometry.
         let mut drawn = Vec::new();
-        for (&id, text) in runs.borrow().iter() {
-            if !text.contains('甲') {
+        for (&id, run) in runs.borrow().iter() {
+            let text = run.visible_text().into_owned();
+            if text.is_empty() {
                 continue;
             }
             let page = core.measure(id).unwrap().page;
-            let x = page.x.0 - origin.x.0;
-            let (prefix, _) = text.split_once('甲').unwrap();
-            let left = x + tab_run_width(prefix);
+            let attachments: Vec<_> = run
+                .attachments
+                .iter()
+                .map(|a| (a.index, a.width.0, a.height.0))
+                .collect();
+            let name = labels
+                .borrow()
+                .get(&id)
+                .and_then(|label| label.as_deref())
+                .unwrap_or(&text)
+                .to_owned();
             drawn.push((
                 page.y.0 - origin.y.0,
-                text.clone(),
-                left,
-                left + tab_run_width("甲"),
+                page.x.0 - origin.x.0,
+                run.text.clone(),
+                attachments,
+                name,
             ));
         }
         drawn.sort_by(|a, b| a.0.total_cmp(&b.0));
         eprintln!("origin={origin:?} rows={drawn:?}");
+        if case == TabCase::Edges {
+            assert_eq!(drawn.len(), 3);
+            assert_eq!(drawn[0].2, "    ");
+            assert!(drawn[0].3.is_empty());
+            assert_eq!(drawn[1].3, [(2, 3., 0.)]);
+            assert_eq!(drawn[1].4, "中甲 ");
+            assert_eq!(drawn[2].3, [(2, 22.75, 0.)]);
+            assert_eq!(drawn[2].4, "😀  乙");
+            assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+            let keys = settle(&mut core).3.unwrap();
+            press(&mut core, &keys, "ctrl+a");
+            let keys = settle(&mut core).3.unwrap();
+            press(&mut core, &keys, "ctrl+c");
+            let copied = settle(&mut core).4;
+            answer(&mut core, true);
+            settle(&mut core);
+            assert_eq!(copied, ["\t\n中甲\t\n😀\t乙"]);
+            assert_eq!(source.snapshot().unwrap().rope, before.rope);
+            return;
+        }
         assert_eq!(drawn.len(), 2);
         assert_eq!((drawn[0].0, drawn[1].0), (0., 20.));
-        assert_eq!(drawn[1].1, "中  甲乙");
-        let (mut a, mut b) = ((37.5, 1.), (48.5, 21.));
+        assert_eq!(drawn[0].2, "中\u{fffc}甲乙");
+        assert_eq!(drawn[0].3, [(1, 23., 0.)]);
+        assert_eq!(drawn[0].4, "中  甲乙");
+        assert_eq!(drawn[1].2, "中  甲乙");
+        assert!(drawn[1].3.is_empty());
+        let tab_x = drawn[0].1 + tab_run_width("中") + drawn[0].3[0].1;
+        let spaces_x = drawn[1].1 + tab_run_width("中  ");
+        assert_eq!((tab_x, spaces_x), (40., 37.));
+        let reverse = case == TabCase::Narrow(true);
+        let (mut a, mut b) = (
+            (37.5, 1.),
+            (if case == TabCase::Wide { 51. } else { 48.5 }, 21.),
+        );
         if reverse {
             std::mem::swap(&mut a, &mut b);
         }
@@ -536,18 +612,22 @@ fn rectangle_session(
         assert_eq!(restored.rope, before.rope);
         assert!(restored.rectangular);
         assert_eq!(restored.selections, selected.selections);
-        let ranges = if reverse {
-            [(4, 4), (19, 16)]
+        if case == TabCase::Wide {
+            assert_eq!(selected.selections.ranges, [(4, 7), (16, 19)]);
+            assert_eq!(copied, ["甲\n甲"]);
+            assert_eq!(deleted.rope.to_string(), "中\t乙\n中  乙");
+            assert_eq!(painted, [(0., tab_x, 20.), (20., spaces_x, 20.)]);
         } else {
-            [(4, 4), (16, 19)]
-        };
-        assert_eq!(selected.selections.ranges, ranges);
-        assert_eq!(copied, ["\n甲"]);
-        assert_eq!(deleted.rope.to_string(), "中\t甲乙\n中  乙");
-        assert_eq!(painted, [(20., 37., 20.)]);
-        assert_eq!((drawn[1].2, drawn[1].3), (37., 57.));
-        // Four ten-DIP spaces define the tab stop, even after a 17-DIP prefix.
-        assert_eq!((drawn[0].2, drawn[0].3), (40., 60.));
+            let ranges = if reverse {
+                [(4, 4), (19, 16)]
+            } else {
+                [(4, 4), (16, 19)]
+            };
+            assert_eq!(selected.selections.ranges, ranges);
+            assert_eq!(copied, ["\n甲"]);
+            assert_eq!(deleted.rope.to_string(), "中\t甲乙\n中  乙");
+            assert_eq!(painted, [(20., spaces_x, 20.)]);
+        }
         return;
     }
     if let Some(case) = cut_case {
