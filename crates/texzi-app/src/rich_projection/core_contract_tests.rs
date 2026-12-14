@@ -151,3 +151,35 @@ fn full_document_parse_work_per_rich_replacement() {
         }));
     }
 }
+
+#[test]
+fn composition_before_a_heading_rule_keeps_the_original_undo_boundaries() {
+    let tail = "\n\nTail __keep__\n";
+    for cancel in [false, true] {
+        let mut steps = vec![
+            json!({"text":"#","raw":format!("#abc{tail}")}),
+            json!({"composing":true,"value":"x","unpublished":true}),
+            json!({"sink":"#x","unpublished":true}),
+            json!({"sink":if cancel {"#"} else {"# "},"unpublished":true}),
+        ];
+        if cancel {
+            steps.push(json!({"composing":false,"value":"","unpublished":true}));
+        } else {
+            steps.extend([
+                json!({"composing":false,"value":"","raw":format!("# abc{tail}"),"path":"doc/heading"}),
+                json!({"undo":true,"path":"doc/paragraph","raw":format!("#&#32;abc{tail}")}),
+                json!({"undo":true,"raw":format!("abc{tail}")}),
+                json!({"undo":false,"raw":format!("#&#32;abc{tail}")}),
+                json!({"undo":false,"raw":format!("# abc{tail}")}),
+            ]);
+        }
+        let case = json!({
+            "id":format!("core-ime-heading-cancel-{cancel}"),"source":format!("|abc{tail}"),
+            "bom":true, "requiresEdit":true,"steps":steps,
+            "final":format!("{}{tail}",if cancel { "#abc" } else { "# abc" }),
+        });
+        for eol in ["\n", "\r\n"] {
+            crate::quiet_input_tests::run_case(&case, eol);
+        }
+    }
+}
