@@ -81,7 +81,7 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
             return;
         }
         if snapshot.body.len_bytes() == 0 {
-            reset("0 字".into());
+            reset(crate::i18n::text("zen.0Characters").into());
             requested.set(Some(target));
             return;
         }
@@ -89,14 +89,14 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
             // A sibling can publish a Store revision before its rich projection
             // is ready. The projection's revision signal wakes this observer.
             let Some(root) = doc.gate.visible_text_root(target.revision) else {
-                return reset("正在统计…".into());
+                return reset(crate::i18n::text("zen.counting").into());
             };
             Input::Rich(root)
         } else {
             Input::Source(snapshot.body)
         };
         requested.set(Some(target));
-        label.set("正在统计…".into());
+        label.set(crate::i18n::text("zen.counting").into());
         pending.set(Some((target, queue.submit(input))));
     });
     let results = jobs.clone();
@@ -110,7 +110,7 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
                 if let Some(count) = results.take(generation)
                     && target.current_in(&shell)
                 {
-                    label.set(format!("{count} 字"));
+                    label.set(crate::i18n::format("zen.characters", &[("count", &count)]));
                     pending.set(None);
                 }
             });
@@ -165,7 +165,7 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
                                 .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
                         }))
                         .child(when(move || lines.with(Option::is_some), move || {
-                            text(move || lines.get().map_or_else(String::new, |count| format!("· {count} 行")))
+                            text(move || lines.get().map_or_else(String::new, |count| crate::i18n::format("zen.lines", &[("count", &count)])))
                                 .tabular_nums()
                                 .flex_shrink_0()
                                 .text_color(secondary_foreground)
@@ -183,7 +183,7 @@ pub(super) fn footer(shell: Rc<Shell>) -> impl IntoElement {
                 .child(dynamic(move || {
                     let doc = mode_shell.current()?;
                     can_show_mode_button(&doc).then(|| {
-                        mode_button(mode_shell.clone(), doc, mode_shell.second_active.get(), None).into_element()
+                        mode_button(mode_shell.clone(), doc, mode_shell.second_active.get()).into_element()
                     })
                 }))
         )

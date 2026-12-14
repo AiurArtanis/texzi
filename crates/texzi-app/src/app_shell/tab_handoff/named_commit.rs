@@ -260,7 +260,11 @@ fn NamedWindow() -> impl IntoElement {
                     session_recovery::scroll_position(&doc)
                 );
                 if retained {
-                    assert!(s.notice.get().starts_with("原标签已保留"));
+                    assert!(
+                        s.notice
+                            .get()
+                            .starts_with(crate::i18n::text("handoff.originalTabKept"))
+                    );
                     assert!(session_recovery::EditorView::capture(&doc) == initial_view);
                     assert_eq!(session_recovery::scroll_position(&doc), initial_scroll);
                     assert_eq!(doc.source.snapshot().unwrap().view_epoch, typed.view_epoch);
@@ -326,7 +330,9 @@ fn NamedWindow() -> impl IntoElement {
             {
                 assert_eq!(REPLACE.get(), Some(false));
                 if std::env::var(CASE).as_deref() == Ok(UNAVAILABLE) {
-                    assert!(matches!(&result, Err(error) if error == "本窗口无法写入恢复记录"));
+                    assert!(
+                        matches!(&result, Err(error) if error == crate::i18n::text("handoff.cannotSaveRecoveryDetailsForThisWindow"))
+                    );
                 } else {
                     assert!(matches!(&result, Err(error) if error.contains("os error")));
                 }
@@ -337,7 +343,9 @@ fn NamedWindow() -> impl IntoElement {
             assert_eq!(REPLACE.get(), None);
             match result {
                 Ok(Received::Confirmed) => eprintln!("RECEIVER FINAL=Commit"),
-                Err(error) if error == "标签交接已取消" => eprintln!("RECEIVER FINAL=Abort"),
+                Err(error) if error == crate::i18n::text("handoff.tabTransferCanceled") => {
+                    eprintln!("RECEIVER FINAL=Abort")
+                }
                 _ => panic!("receiver never saw a terminal decision"),
             }
         }

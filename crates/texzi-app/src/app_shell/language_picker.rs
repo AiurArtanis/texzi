@@ -80,20 +80,20 @@ pub(super) fn install(shell: &Rc<Shell>) {
 
 fn label(doc: &Document) -> String {
     if doc.displayed_rich() {
-        return "Markdown · 富文本".to_owned();
+        return crate::i18n::text("language.markdownRichText").to_owned();
     }
     match doc.source_language() {
         Some(language) if language == super::source_highlight::MARKDOWN => {
-            "Markdown · 纯文本".to_owned()
+            crate::i18n::text("language.markdownPlainText").to_owned()
         }
         Some(language) => language.choice_label().to_owned(),
-        None => "纯文本".to_owned(),
+        None => crate::i18n::text("shell.plainText").to_owned(),
     }
 }
 
 pub(super) fn status_button(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
     let name = label(&doc);
-    let description = format!("选择语言模式（当前：{name}）");
+    let description = crate::i18n::format("language.choose", &[("name", &name)]);
     let compact = shell.compact_menu();
     let active_panel = shell.panel;
     let focus = doc
@@ -193,7 +193,9 @@ fn apply(shell: &Rc<Shell>, target: &Rc<Target>, mode: LanguageMode) {
         .iter()
         .any(|pane| pane.gate.busy() || pane.pending_mode.get().is_some())
     {
-        shell.notice.set("请先完成当前编辑或模式切换".into());
+        shell
+            .notice
+            .set(crate::i18n::text("language.finishEditingOrSwitchingModesFirst").into());
         return;
     }
 
@@ -238,11 +240,16 @@ fn items(doc: &Document) -> Vec<CommandItem> {
     LanguageMode::choices()
         .map(|mode| {
             let label = match mode {
-                LanguageMode::Automatic => format!(
-                    "自动识别 · {}",
-                    automatic.map_or("纯文本", |language| language.choice_label())
+                LanguageMode::Automatic => crate::i18n::format(
+                    "syntax.automatic",
+                    &[(
+                        "language",
+                        &automatic.map_or(crate::i18n::text("shell.plainText"), |language| {
+                            language.choice_label()
+                        }),
+                    )],
                 ),
-                LanguageMode::PlainText => "纯文本".to_owned(),
+                LanguageMode::PlainText => crate::i18n::text("shell.plainText").to_owned(),
                 LanguageMode::Override(language) => language.choice_label().to_owned(),
             };
             CommandItem::new(mode.id(), label)
@@ -302,7 +309,7 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                         .element_ref(&focus)
                         .relative()
                         .role(AccessibilityRole::Group)
-                        .label("当前文档语言模式")
+                        .label(crate::i18n::text("language.currentLanguageMode"))
                         .pb(move || px(padding()))
                         .child(local_glass_surface(px(12.0)))
                         .child(
@@ -314,7 +321,7 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                                 .px(px(10.0))
                                 .pt(move || px(if compact() { 0.0 } else { 6.0 }))
                                 .child(
-                                    text("选择语言模式")
+                                    text(crate::i18n::text("language.selectLanguageMode"))
                                         .text_size(px(font_size("label")))
                                         .text_color(description),
                                 )
@@ -323,8 +330,13 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                                         .h(move || px(if compact() { 20.0 } else { 22.0 }))
                                         .px(px(6.0))
                                         .app_class(CONTROL_STATES)
-                                        .accessibility_label("取消语言选择")
-                                        .child(text("取消").text_color(description))
+                                        .accessibility_label(crate::i18n::text(
+                                            "language.cancelLanguageSelection",
+                                        ))
+                                        .child(
+                                            text(crate::i18n::text("common.cancel"))
+                                                .text_color(description),
+                                        )
                                         .on_press(move |_: &()| escape(&close)),
                                 ),
                         )
@@ -335,9 +347,11 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                                 .query(move || Some(query.get()))
                                 .auto_focus(true)
                                 .clear_query_on_escape(false)
-                                .placeholder("筛选语言模式…")
-                                .search_accessibility_label("筛选语言模式")
-                                .accessibility_label("语言模式")
+                                .placeholder(crate::i18n::text("language.filterLanguageModes"))
+                                .search_accessibility_label(crate::i18n::text(
+                                    "language.filterLanguageModesLabel",
+                                ))
+                                .accessibility_label(crate::i18n::text("language.languageMode"))
                                 .search_class("h-full flex-1 min-w-0 p-0 border-0 bg-transparent")
                                 .search_style(move |style| style.placeholder_color(description))
                                 .search_bar_class(INPUT_FOCUS_WITHIN)
@@ -397,10 +411,12 @@ fn panel(shell: Rc<Shell>, trigger: ElementRef) -> impl IntoElement {
                                         .overflow_hidden()
                                         .px(px(14.0))
                                         .child(
-                                            text("没有匹配的语言模式")
-                                                .text_size(px(font_size("meta")))
-                                                .text_color(description)
-                                                .accessibility_live_region(|| LiveRegion::Polite),
+                                            text(crate::i18n::text(
+                                                "language.noMatchingLanguageModes",
+                                            ))
+                                            .text_size(px(font_size("meta")))
+                                            .text_color(description)
+                                            .accessibility_live_region(|| LiveRegion::Polite),
                                         ),
                                 ),
                         ),

@@ -69,10 +69,12 @@ pub(super) enum CheckError {
 impl CheckError {
     pub(super) fn message(self) -> &'static str {
         match self {
-            Self::Network => "无法连接发布服务。请检查网络后重试。",
-            Self::InvalidRelease => "发布版本或来源无效。",
-            Self::WrongPackage => "此版本没有符合当前安装形态的 Windows x64 更新包。",
-            Self::InvalidChecksum => "发布包的 SHA-256 校验清单不匹配。",
+            Self::Network => crate::i18n::text("release.couldNotConnectToTheTryAgain"),
+            Self::InvalidRelease => crate::i18n::text("release.invalidReleaseVersionOrSource"),
+            Self::WrongPackage => crate::i18n::text("release.noWindowsX64UpdateIsInstallationType"),
+            Self::InvalidChecksum => {
+                crate::i18n::text("release.theReleasePackageDoesNot256Manifest")
+            }
         }
     }
 }

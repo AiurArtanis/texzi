@@ -56,6 +56,9 @@ fn TabScrollWorkbench() -> impl IntoElement {
 
 #[derive(Default)]
 struct Mounts {
+    keys: Option<std::sync::Arc<nsh_core::keymap::Keymap>>,
+    ids: BTreeMap<NodeId, String>,
+    apply_initial: bool,
     labels: BTreeMap<NodeId, String>,
     created: BTreeSet<NodeId>,
     initial_scrolls: Vec<(NodeId, Point<Points>)>,
@@ -71,7 +74,11 @@ impl Mounts {
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     match item {
+                        MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::ViewProps { id, props } => {
+                            if let Some(name) = props.test_id {
+                                self.ids.insert(id, name.to_string());
+                            }
                             if let Some(label) = props.accessibility.label {
                                 self.labels.insert(id, label.to_string());
                             }
@@ -86,6 +93,7 @@ impl Mounts {
                         MountItem::Delete { id } => {
                             self.labels.remove(&id);
                             self.created.remove(&id);
+                            self.ids.remove(&id);
                         }
                         MountItem::Create {
                             id,
@@ -104,6 +112,10 @@ impl Mounts {
                         } => {
                             if self.created.contains(&id) {
                                 self.initial_scrolls.push((id, point(x, y)));
+                                // Mirror the native scroll before async row measurements run.
+                                if self.apply_initial {
+                                    core.set_scroll_offset(id, point(x, y), u32::MAX);
+                                }
                             }
                             self.scrolls.push((id, point(x, y)));
                         }
@@ -516,3 +528,5 @@ fn shared_text_panes_keep_independent_carets_and_scroll_in_both_layouts() {
         TEST_SHELL.take();
     }
 }
+
+mod position;

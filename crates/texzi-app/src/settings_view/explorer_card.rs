@@ -15,19 +15,29 @@ struct Presentation {
 fn presentation(state: explorer_menu::MenuState) -> Presentation {
     use explorer_menu::MenuState::{Healthy, NotInstalled, Partial, PathMismatch};
     let (status, tone, install, remove) = match state {
-        NotInstalled => ("未启用", "muted-readable", Some("启用右键入口"), None),
-        Healthy => ("已启用", "success-fg", None, Some("移除右键入口")),
+        NotInstalled => (
+            crate::i18n::text("explorer.off"),
+            "muted-readable",
+            Some(crate::i18n::text("explorer.enableContextMenu")),
+            None,
+        ),
+        Healthy => (
+            crate::i18n::text("explorer.on"),
+            "success-fg",
+            None,
+            Some(crate::i18n::text("explorer.removeContextMenu")),
+        ),
         Partial => (
-            "部分缺失 · 需修复",
+            crate::i18n::text("explorer.incompleteRepairRequired"),
             "warning-fg",
-            Some("修复右键入口"),
-            Some("移除"),
+            Some(crate::i18n::text("explorer.repairContextMenu")),
+            Some(crate::i18n::text("explorer.remove")),
         ),
         PathMismatch => (
-            "路径已变更 · 需更新",
+            crate::i18n::text("explorer.pathChangedUpdateRequired"),
             "warning-fg",
-            Some("更新为当前路径"),
-            Some("移除"),
+            Some(crate::i18n::text("explorer.useCurrentPath")),
+            Some(crate::i18n::text("explorer.remove")),
         ),
     };
     Presentation {
@@ -41,17 +51,20 @@ fn presentation(state: explorer_menu::MenuState) -> Presentation {
 fn entry_details(label: &str, entry: &MenuEntry) -> Option<String> {
     let reason = match entry.state {
         MenuEntryState::Healthy => return None,
-        MenuEntryState::Missing => "缺失".into(),
+        MenuEntryState::Missing => crate::i18n::text("explorer.missing").into(),
         MenuEntryState::Invalid if !entry.invalid_values.is_empty() => {
             let values = entry
                 .invalid_values
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>();
-            format!("注册记录损坏 · {}", values.join("；"))
+            crate::i18n::format(
+                "explorer.corruptRegistration",
+                &[("entries", &values.join("；"))],
+            )
         }
-        MenuEntryState::Invalid => "注册记录损坏".into(),
-        MenuEntryState::PathMismatch => "旧路径".into(),
+        MenuEntryState::Invalid => crate::i18n::text("explorer.invalidRegistryEntry").into(),
+        MenuEntryState::PathMismatch => crate::i18n::text("explorer.previousPath").into(),
     };
     Some(match &entry.registered_exe {
         Some(path) => format!("{label} · {reason} · {path}"),
@@ -83,7 +96,10 @@ fn refresh(current: Signal<Option<MenuStatus>>, error: Signal<Option<String>>) {
         }
         Err(failure) => {
             current.set(None);
-            error.set(Some(format!("未能读取右键入口 · {failure}")));
+            error.set(Some(crate::i18n::format(
+                "explorer.readFailed",
+                &[("failure", &failure)],
+            )));
         }
     }
 }
@@ -101,7 +117,10 @@ fn change(current: Signal<Option<MenuStatus>>, error: Signal<Option<String>>, in
         }
         Err(failure) => {
             refresh(current, error);
-            error.set(Some(format!("未能更新右键入口 · {failure}")));
+            error.set(Some(crate::i18n::format(
+                "explorer.updateFailed",
+                &[("failure", &failure)],
+            )));
         }
     }
 }
@@ -129,9 +148,12 @@ pub(super) fn ExplorerMenuCard() -> impl IntoElement {
             || border_width().0 > 1.0,
             |style| style.rounded(px(CARD_RADIUS)).bg(recessed_surface),
         )
-        .child(text("资源管理器右键入口").font_weight(FontWeight::SEMIBOLD))
         .child(
-            text("为当前 Windows 用户添加「在 Texzi 中打开」，支持文件夹和文件夹空白处。")
+            text(crate::i18n::text("explorer.explorerContextMenu"))
+                .font_weight(FontWeight::SEMIBOLD),
+        )
+        .child(
+            text(crate::i18n::text("explorer.addOpenInTexziToWindowsUser"))
                 .text_color(super::secondary_foreground),
         )
         .child(dynamic(move || {
@@ -141,7 +163,10 @@ pub(super) fn ExplorerMenuCard() -> impl IntoElement {
         }))
         .child(dynamic(move || {
             let Some(status) = current.get() else {
-                return action("重试读取", move || refresh(current, error)).into_element();
+                return action(crate::i18n::text("shell.retryReading"), move || {
+                    refresh(current, error)
+                })
+                .into_element();
             };
             let state = presentation(status.state);
             let mut details = view()
@@ -149,8 +174,11 @@ pub(super) fn ExplorerMenuCard() -> impl IntoElement {
                 .child(text(state.status).text_color(move || color(state.tone)));
             if state.remove.is_some() && state.tone == "warning-fg" {
                 for (label, entry) in [
-                    ("文件夹右键", &status.folder),
-                    ("文件夹空白处右键", &status.background),
+                    (crate::i18n::text("explorer.folder"), &status.folder),
+                    (
+                        crate::i18n::text("explorer.folderBackground"),
+                        &status.background,
+                    ),
                 ] {
                     if let Some(description) = entry_details(label, entry) {
                         details = details

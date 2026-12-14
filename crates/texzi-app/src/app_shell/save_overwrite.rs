@@ -19,12 +19,12 @@ pub(super) fn ask(
     host: &ElementRef,
     path: String,
 ) -> impl Future<Output = Result<bool, String>> + use<> {
-    const DESCRIPTION: &str = "保存将替换此文件的内容。";
+    let description = crate::i18n::text("dialog.replaceDescription");
     let options = nsh_base::alert_dialog()
-        .title("覆盖已有文件？")
-        .description(DESCRIPTION)
-        .cancel("continue", "取消覆盖")
-        .destructive("overwrite", "覆盖文件")
+        .title(crate::i18n::text("saveoverwrite.replaceExistingFile"))
+        .description(description)
+        .cancel("continue", crate::i18n::text("saveoverwrite.cancel"))
+        .destructive("overwrite", crate::i18n::text("saveoverwrite.replaceFile"))
         .close_on_escape(true)
         .close_on_backdrop_press(true);
     #[cfg(not(test))]
@@ -34,7 +34,7 @@ pub(super) fn ask(
     #[cfg(test)]
     {
         let _ = host;
-        let answer = options.description(format!("{path}\n{DESCRIPTION}")).show();
+        let answer = options.description(format!("{path}\n{description}")).show();
         async move { Ok(answer.await?.action.as_deref() == Some("overwrite")) }
     }
 }
@@ -44,11 +44,14 @@ pub(super) fn failure(
     message: String,
 ) -> impl Future<Output = Result<Option<String>, String>> + use<> {
     let options = nsh_base::alert_dialog()
-        .title("保存失败")
-        .description(format!("{message}\n保存未完成，编辑内容仍在。"))
-        .action("retry", "重试")
-        .action("save-as", "另存为")
-        .cancel("cancel", "取消")
+        .title(crate::i18n::text("saveoverwrite.saveFailed"))
+        .description(crate::i18n::format(
+            "dialog.incomplete",
+            &[("message", &message)],
+        ))
+        .action("retry", crate::i18n::text("common.retry"))
+        .action("save-as", crate::i18n::text("common.saveAs"))
+        .cancel("cancel", crate::i18n::text("common.cancel"))
         .close_on_escape(true);
     #[cfg(not(test))]
     {

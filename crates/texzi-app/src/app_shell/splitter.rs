@@ -311,8 +311,8 @@ fn handle(separator: Rc<Separator>) -> View {
         });
 
     let label = match axis {
-        Axis::Horizontal => "左右编辑组分隔线",
-        Axis::Vertical => "上下编辑组分隔线",
+        Axis::Horizontal => crate::i18n::text("splitter.verticalEditorDivider"),
+        Axis::Vertical => crate::i18n::text("splitter.horizontalEditorDivider"),
     };
     let focused = separator.clone();
     let blurred = separator.clone();

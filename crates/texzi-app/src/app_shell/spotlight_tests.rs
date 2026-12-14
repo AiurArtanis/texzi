@@ -1,4 +1,5 @@
 //! The rendered workbench's real Command keymap and controlled query.
+mod custom_shortcuts;
 mod frame_menu;
 mod list_indent;
 mod live_material;
@@ -300,12 +301,14 @@ impl Harness {
                         }
                     }
                     match item {
-                        MountItem::AccessibilityLabel { id, label }
-                            if self.option_nodes.contains(&id) =>
-                        {
+                        MountItem::AccessibilityLabel { id, label } => {
                             if let Some(label) = label.as_deref() {
-                                self.options.insert(id, label.to_owned());
+                                self.control_labels.insert(id, label.to_owned());
+                                if self.option_nodes.contains(&id) {
+                                    self.options.insert(id, label.to_owned());
+                                }
                             } else {
+                                self.control_labels.remove(&id);
                                 self.options.remove(&id);
                             }
                         }
@@ -1617,4 +1620,73 @@ fn spotlight_file_result_focuses_second_same_named_tab_without_dismantling_pair(
         (pair.primary, pair.secondary, false)
     );
     assert!(after_pair.second_active);
+}
+
+#[test]
+fn ui_language_switches_in_place_with_native_menus_and_accessible_labels() {
+    use nsh_base::editor::{ExternalDocument, ExternalSelections};
+    let mut h = Harness::new_at(Size::new(px(1100.0), px(720.0)));
+    assert!(h.press("escape").consumed());
+    assert_eq!(h.state().current.as_deref(), Some(FIRST));
+    let original = ExternalSelections {
+        ranges: vec![(6, 2)],
+        primary: 0,
+    };
+    let selection = original.clone();
+    rich_origin::checked(&mut h, move |shell| {
+        let doc = shell.current().unwrap();
+        let snap = doc.source.snapshot().unwrap();
+        doc.source
+            .select(snap.revision, snap.view_epoch, selection)
+            .unwrap();
+    });
+    h.run("texzi.settings.open");
+    let general = h
+        .control_labels
+        .iter()
+        .find_map(|(&id, label)| (label == "常用").then_some(id))
+        .expect("General category");
+    assert!(
+        h.core
+            .component_event(general, EventKind::Press, &EventPayload::None)
+    );
+    h.settle();
+    for (button, heading, group, menu, name) in [
+        (
+            "English",
+            "Interface Language",
+            "General",
+            "&File",
+            "New Text File",
+        ),
+        ("简体中文", "界面语言", "常用", "文件(&F)", "新建文本"),
+    ] {
+        let target = h
+            .control_labels
+            .iter()
+            .find_map(|(&id, label)| (label == button).then_some(id))
+            .unwrap_or_else(|| panic!("missing {button}: {:?}", h.control_labels.values()));
+        assert!(
+            h.core
+                .component_event(target, EventKind::Press, &EventPayload::None)
+        );
+        h.settle();
+        assert!(
+            h.texts.values().any(|s| s == heading),
+            "missing {heading}: {:?}",
+            h.texts.values()
+        );
+        assert!(h.control_labels.values().any(|s| s == group));
+        assert!(h.installed_menu.as_ref().unwrap().iter().any(|entry| matches!(entry,
+            MenuItem::Submenu { label,items,.. } if label == menu && items.iter().any(|entry| matches!(entry,MenuItem::Action(a) if a.label.starts_with(name))))));
+        assert!(h.state().settings);
+        let selection = original.clone();
+        rich_origin::checked(&mut h, move |shell| {
+            let doc = shell.selected_document().unwrap();
+            assert_eq!(doc.name(), FIRST);
+            assert_eq!(doc.source.snapshot().unwrap().selections, selection);
+            assert!(!doc.source.is_dirty().unwrap());
+            assert!(!doc.gate.rich_mode.get());
+        });
+    }
 }

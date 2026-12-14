@@ -43,12 +43,7 @@ const TOOLS: [Tool; 4] = [
 const LINK_GLYPH: &str = "link";
 const LINK_COMMAND: &str = "texzi.markdown.insertLink";
 
-pub(super) fn toolbar(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
-    second: bool,
-    wide: Memo<bool>,
-) -> impl IntoElement {
+pub(super) fn toolbar(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let visible = doc.clone();
     when(
         move || can_show_mode_button(&visible),
@@ -63,7 +58,7 @@ pub(super) fn toolbar(
             let paint = computed(sticky_toolbar_paint);
             view()
                 .role(AccessibilityRole::Group)
-                .label("编辑工具栏")
+                .label(|| crate::i18n::text("richtoolbar.editingToolbar"))
                 .test_id("texzi.rich.sticky-toolbar")
                 .bg(move || {
                     if rich.get() {
@@ -179,7 +174,7 @@ pub(super) fn toolbar(
                             ))
                     },
                 ))
-                .child(mode_button(shell.clone(), doc.clone(), second, Some(wide)))
+                .child(view().w(px(mode_switch::WIDTH)).flex_shrink_0())
         },
     )
 }
@@ -309,10 +304,25 @@ fn toolbar_icon_button(
 ) -> nsh_base::ButtonElement {
     let selected = active.clone();
     let unavailable = disabled.clone();
+    let label = move || match tool.id {
+        "texzi.markdown.bold" => crate::i18n::text("richtoolbar.bold"),
+        "texzi.markdown.italic" => crate::i18n::text("richtoolbar.italic"),
+        "texzi.markdown.strikethrough" => crate::i18n::text("richtoolbar.strikethrough"),
+        "texzi.markdown.inlineCode" => crate::i18n::text("richtoolbar.inlineCode"),
+        "texzi.markdown.insertLink" => crate::i18n::text("richtoolbar.insertOrEditLink"),
+        _ => tool.label,
+    };
     icon_button_base(29.0)
         .disabled(disabled)
         .app_class("group")
-        .accessibility_label(tool.label)
+        .accessibility_label(move || Some(SharedString::from(label())))
+        .child(hints::with_label(
+            hints::Group::Format,
+            tool.glyph,
+            label,
+            tool.id,
+            || true,
+        ))
         .selected(active.clone())
         .child(
             // The painted face scales without changing the button's hit area.
@@ -477,7 +487,12 @@ pub(super) fn format_availability<'a>(
     {
         return ids
             .iter()
-            .map(|&id| (id, Err("请先完成当前编辑操作。".into())))
+            .map(|&id| {
+                (
+                    id,
+                    Err(crate::i18n::text("richtoolbar.finishTheCurrentEditFirst").into()),
+                )
+            })
             .collect();
     }
     let _ = doc.gate.selection_view().has_selection();

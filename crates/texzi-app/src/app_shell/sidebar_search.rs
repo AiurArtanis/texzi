@@ -34,19 +34,19 @@ impl Flags {
         format!(
             "{} · {} · {}",
             if self.regex {
-                "正则表达式"
+                crate::i18n::text("folderSearch.regularExpression")
             } else {
-                "普通文字"
+                crate::i18n::text("find.plain")
             },
             if self.options.whole_word {
-                "整词"
+                crate::i18n::text("folderSearch.wholeWords")
             } else {
-                "任意位置"
+                crate::i18n::text("folderSearch.anywhere")
             },
             if self.options.case_sensitive {
-                "区分大小写"
+                crate::i18n::text("find.case")
             } else {
-                "不区分大小写"
+                crate::i18n::text("find.ignoreCase")
             }
         )
     }
@@ -117,7 +117,8 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
     s.sidebar_selected.set(None);
     if query.is_empty() || s.search_composing.get() {
         s.search_origin.set(None);
-        s.search_notice.set("请输入查找文字".into());
+        s.search_notice
+            .set(crate::i18n::text("findJob.enterSearchText").into());
         return;
     }
     let generation = s.search_generation.get();
@@ -126,7 +127,8 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
     let cancel = Arc::new(AtomicBool::new(false));
     s.search_cancel.replace(Some(cancel.clone()));
     s.searching.set(true);
-    s.search_notice.set("正在搜索文件夹…".into());
+    s.search_notice
+        .set(crate::i18n::text("folderSearch.searchingFolder").into());
     let weak = Rc::downgrade(s);
     let start = move || {
         let Some(s) = weak.upgrade() else { return };
@@ -149,7 +151,9 @@ pub(super) fn run_folder(s: &Rc<Shell>, debounce: bool) {
                         s.search_notice.set(report.status());
                         s.hits.set(report.hits);
                     }
-                    Err(e) => s.search_notice.set(format!("目录搜索失败：{e}").into()),
+                    Err(e) => s
+                        .search_notice
+                        .set(crate::i18n::format("folderSearch.error", &[("e", &e)]).into()),
                 }
             });
         });
@@ -355,34 +359,47 @@ impl SearchReport {
 
     pub(super) fn status(&self) -> SearchStatus {
         let completion = if self.cancelled {
-            "已取消"
+            crate::i18n::text("folderSearch.canceled")
         } else {
-            "搜索完成"
+            crate::i18n::text("folderSearch.searchComplete")
         };
-        let mut summary = self
-            .failure
-            .clone()
-            .unwrap_or_else(|| format!("{completion} · 命中 {} 处", self.hits.len()));
+        let mut summary = self.failure.clone().unwrap_or_else(|| {
+            crate::i18n::format(
+                "folderSearch.summary",
+                &[("completion", &completion), ("count", &self.hits.len())],
+            )
+        });
         if self.limited {
-            summary.push_str(" · 结果不完整");
+            summary.push_str(crate::i18n::text("folderSearch.incompleteResults"));
         }
-        let counts = format!(
-            "已读 {} 个 UTF-8 文本 · 跳过 {} 项",
-            self.scanned, self.skipped
+        let counts = crate::i18n::format(
+            "folderSearch.counts",
+            &[("scanned", &self.scanned), ("skipped", &self.skipped)],
         );
-        let budget = format!(
-            "上限 {FOLDER_SEARCH_ENTRIES} 项 · {FOLDER_SEARCH_HITS} 处 · {} MiB/文件",
-            FOLDER_SEARCH_BYTES / (1024 * 1024)
+        let budget = crate::i18n::format(
+            "folderSearch.limits",
+            &[
+                ("FOLDER_SEARCH_ENTRIES", &FOLDER_SEARCH_ENTRIES),
+                ("FOLDER_SEARCH_HITS", &FOLDER_SEARCH_HITS),
+                ("size", &(FOLDER_SEARCH_BYTES / (1024 * 1024))),
+            ],
         );
-        let mut detail = format!(
-            "二进制或非 UTF-8 {} · 超限 {} · 忽略 {}",
-            self.unsupported, self.large, self.ignored
+        let mut detail = crate::i18n::format(
+            "folderSearch.detail",
+            &[
+                ("unsupported", &self.unsupported),
+                ("large", &self.large),
+                ("ignored", &self.ignored),
+            ],
         );
         let other = self
             .skipped
             .saturating_sub(self.unsupported + self.large + self.ignored);
         if other > 0 {
-            detail.push_str(&format!(" · 链接或不可读 {other}"));
+            detail.push_str(&crate::i18n::format(
+                "folderSearch.other",
+                &[("other", &other)],
+            ));
         }
         if !self.errors.is_empty() {
             detail.push('\n');
@@ -394,6 +411,10 @@ impl SearchReport {
             budget,
             detail,
             limited: self.limited && !self.cancelled,
+            no_matches: !self.limited
+                && !self.cancelled
+                && self.failure.is_none()
+                && self.hits.is_empty(),
         }
     }
 }

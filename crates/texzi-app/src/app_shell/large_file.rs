@@ -1,5 +1,7 @@
 use super::session_recovery::{ArchiveLocation, ArchiveState};
 use super::*;
+mod page_editor;
+pub(super) mod pages;
 use crate::editor_owner::{
     MAX_EDIT_BYTES, PrepareError, PreparedFile, SourcePreparation, line_limit_message,
 };
@@ -60,19 +62,28 @@ impl ImportProgress {
 
     fn label(self, total: u64) -> String {
         match self {
-            Self::PreparingPreview => "正在准备首屏预览…".into(),
-            Self::Queued => "等待完整加载…".into(),
-            Self::VerifyingSource => "正在校验原文件…".into(),
-            Self::RestoringDraft => "正在准备恢复草稿…".into(),
+            Self::PreparingPreview => crate::i18n::text("large.preparingPreview").into(),
+            Self::Queued => crate::i18n::text("large.waitingForFullDocument").into(),
+            Self::VerifyingSource => crate::i18n::text("large.verifyingOriginalFile").into(),
+            Self::RestoringDraft => crate::i18n::text("large.preparingRecoveryDraft").into(),
             Self::PreparingSource(SourcePreparation::Reading(read)) => {
                 self.read_percent(total).map_or_else(
-                    || "正在读取文件…".into(),
-                    |percent| format!("正在读取 · {read} / {total} B · {percent}%"),
+                    || crate::i18n::text("large.readingFile").into(),
+                    |percent| {
+                        crate::i18n::format(
+                            "large.progress",
+                            &[("read", &read), ("total", &total), ("percent", &percent)],
+                        )
+                    },
                 )
             }
-            Self::PreparingSource(SourcePreparation::Decoding) => "正在解码文件…".into(),
-            Self::PreparingSource(SourcePreparation::Building) => "正在构建编辑模型…".into(),
-            Self::Attaching => "正在打开编辑视图…".into(),
+            Self::PreparingSource(SourcePreparation::Decoding) => {
+                crate::i18n::text("large.decodingFile").into()
+            }
+            Self::PreparingSource(SourcePreparation::Building) => {
+                crate::i18n::text("large.buildingEditorModel").into()
+            }
+            Self::Attaching => crate::i18n::text("large.openingEditor").into(),
         }
     }
 }
@@ -180,6 +191,9 @@ impl InspectorMessage {
 }
 
 pub(super) struct LargeFile {
+    editing: Signal<Option<Rc<page_editor::Session>>>,
+    indexing: Signal<bool>,
+    writing: Signal<bool>,
     source: Arc<FileSource>,
     choice: Cell<Option<Encoding>>,
     limited_encodings: RefCell<Vec<Encoding>>,
@@ -246,6 +260,9 @@ impl LargeFile {
         let len = source.len;
         let automatic = prefs.auto_import(len, restored_draft.is_some());
         Rc::new(Self {
+            editing: signal_with(None, SignalEquals::Never),
+            indexing: signal(false),
+            writing: signal(false),
             source,
             choice: Cell::new(None),
             limited_encodings: RefCell::new(Vec::new()),
@@ -262,7 +279,7 @@ impl LargeFile {
             page: signal(None),
             byte_preview: signal(None),
             message: signal(InspectorMessage::info(if automatic {
-                "正在准备首屏…"
+                crate::i18n::text("large.preparingFirstPage")
             } else {
                 ""
             })),
@@ -275,21 +292,37 @@ impl LargeFile {
     }
 
     pub(super) fn status(&self) -> String {
+        if let Some(s) = self.editing.get() {
+            return s.status();
+        }
+        if self.indexing.get() {
+            return crate::i18n::text("paging.building").into();
+        }
         if self.restored_draft.get().is_some()
             && matches!(
                 self.import_state.get(),
                 ImportState::Idle | ImportState::Cancelled
             )
         {
-            return "待恢复草稿 · 原文件预览只读".into();
+            return crate::i18n::text("large.recoveryDraftPendingReadOnlyOriginal").into();
         }
         match self.import_state.get() {
-            ImportState::Loading => "正在加载完整文档 · 预览只读".into(),
-            ImportState::Cancelling => "正在取消完整加载 · 预览只读".into(),
-            ImportState::Cancelled => "已取消完整加载 · 预览只读".into(),
-            ImportState::LineLimit => "行数超限 · 只读分页".into(),
-            ImportState::BytePreview => "无法安全解码 · 只读字节预览".into(),
-            ImportState::Idle => format!("大文件 · 只读分页 · {}", self.size_label()),
+            ImportState::Loading => {
+                crate::i18n::text("large.loadingFullDocumentReadOnlyPreview").into()
+            }
+            ImportState::Cancelling => {
+                crate::i18n::text("large.cancelingFullLoadReadOnlyPreview").into()
+            }
+            ImportState::Cancelled => {
+                crate::i18n::text("large.fullLoadCanceledReadOnlyPreview").into()
+            }
+            ImportState::LineLimit => {
+                crate::i18n::text("large.lineLimitExceededReadOnlyPages").into()
+            }
+            ImportState::BytePreview => {
+                crate::i18n::text("large.cannotDecodeSafelyReadOnlyBytes").into()
+            }
+            ImportState::Idle => crate::i18n::format("large.size", &[("size", &self.size_label())]),
         }
     }
 
@@ -308,7 +341,7 @@ impl LargeFile {
         } else {
             InspectorMessage::error(session_recovery::retained_draft_message(
                 shell,
-                &format!("草稿未能载入（{reason}）"),
+                &crate::i18n::format("large.draftReason", &[("reason", &reason)]),
             ))
         });
     }
@@ -341,13 +374,17 @@ impl LargeFile {
         let cancel = Arc::new(AtomicBool::new(false));
         *self.page_cancel.borrow_mut() = Some(cancel.clone());
         self.reading.set(true);
-        self.message.set(InspectorMessage::info("正在读取字节页…"));
+        self.message.set(InspectorMessage::info(crate::i18n::text(
+            "large.readingBytes",
+        )));
         let file = self.clone();
         owner.run(|| {
             spawn(async move {
                 let result = blocking(move || {
                     if cancel.load(Ordering::Relaxed) {
-                        return Err(std::io::Error::other("读取已取消"));
+                        return Err(std::io::Error::other(crate::i18n::text(
+                            "large.readCanceled",
+                        )));
                     }
                     source.byte_preview(start)
                 })
@@ -416,6 +453,8 @@ impl LargeFile {
     }
 
     pub(super) fn close(&self) {
+        self.editing.set(None);
+        self.indexing.set(false);
         self.cancel_import();
         self.cancel_read();
         self.reader.borrow_mut().take();
@@ -444,8 +483,9 @@ impl LargeFile {
                 }
                 let mut from = reader.scan_start(pos);
                 let mut sampled_at = Instant::now();
-                view.message.set(InspectorMessage::info(format!(
-                    "正在校准 {label} 字符边界 · 已到字节 {from}"
+                view.message.set(InspectorMessage::info(crate::i18n::format(
+                    "large.calibrationFrom",
+                    &[("label", &label), ("from", &from)],
                 )));
                 loop {
                     let scan = reader.clone();
@@ -458,8 +498,9 @@ impl LargeFile {
                             from = at;
                             if sampled_at.elapsed() >= PROGRESS_INTERVAL {
                                 sampled_at = Instant::now();
-                                view.message.set(InspectorMessage::info(format!(
-                                    "正在校准 {label} 字符边界 · 已到字节 {at}"
+                                view.message.set(InspectorMessage::info(crate::i18n::format(
+                                    "large.calibrationAt",
+                                    &[("label", &label), ("at", &at)],
                                 )));
                             }
                             // Yield between bounded reads, with a visible and cancellable operation.
@@ -475,12 +516,18 @@ impl LargeFile {
                         }
                         Ok(Err(e)) => {
                             view.message
-                                .set(InspectorMessage::error(format!("校准失败：{e}")));
+                                .set(InspectorMessage::error(crate::i18n::format(
+                                    "large.calibrationFailed",
+                                    &[("e", &e)],
+                                )));
                             break;
                         }
                         Err(e) => {
                             view.message
-                                .set(InspectorMessage::error(format!("校准未完成：{e}")));
+                                .set(InspectorMessage::error(crate::i18n::format(
+                                    "large.calibrationInterrupted",
+                                    &[("e", &e)],
+                                )));
                             break;
                         }
                     }
@@ -492,7 +539,11 @@ impl LargeFile {
 
     fn load(self: &Rc<Self>, owner: Owner, pos: LinePosition, encoding: Option<Encoding>) {
         let from_byte_preview = self.import_state.get() == ImportState::BytePreview;
-        if self.reading.get() || (from_byte_preview && encoding.is_none()) {
+        if self.indexing.get()
+            || self.editing.get().is_some()
+            || self.reading.get()
+            || (from_byte_preview && encoding.is_none())
+        {
             return;
         }
         let current = self.reader.borrow().clone();
@@ -501,9 +552,9 @@ impl LargeFile {
                 .as_ref()
                 .is_some_and(|reader| reader.first != 0 && reader.encoding != selected)
             {
-                self.message.set(InspectorMessage::error(
-                    "所选编码与文件 BOM 不一致，已保留当前编码和页面。",
-                ));
+                self.message.set(InspectorMessage::error(crate::i18n::text(
+                    "large.encodingDoesNotMatchThePageUnchanged",
+                )));
                 return;
             }
             if !from_byte_preview {
@@ -523,8 +574,9 @@ impl LargeFile {
         let ordinary_source = self.restored_draft.get_untracked().is_none();
         let first_page = self.page.with(Option::is_none) && pos == LinePosition::First;
         self.reading.set(true);
-        self.message
-            .set(InspectorMessage::info("正在读取请求的页面…"));
+        self.message.set(InspectorMessage::info(crate::i18n::text(
+            "large.readingRequestedPage",
+        )));
         let view = self.clone();
         owner.run(|| {
             spawn(async move {
@@ -545,7 +597,7 @@ impl LargeFile {
                             if ordinary_source && is_binary_text(&page.data.text) {
                                 return Err(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
-                                    "按此编码解码时文本含空字符",
+                                    crate::i18n::text("large.nullCharactersDetectedInThisEncoding"),
                                 ).into());
                             }
                             Ok(VisiblePage::from_lines(page, &reader))
@@ -581,20 +633,20 @@ impl LargeFile {
                 view.page_cancel.borrow_mut().take();
                 match result {
                     Ok(Ok(ReadPage::Bytes(_))) if from_byte_preview => {
-                        view.message.set(InspectorMessage::error("所选编码不能安全读取原文件，已保留字节页。"));
+                        view.message.set(InspectorMessage::error(crate::i18n::text("large.cannotReadFileSafelyWithViewRetained")));
                     }
                     Ok(Ok(ReadPage::Bytes(preview))) => view.show_byte_preview(preview),
                     Ok(Ok(ReadPage::Text(reader, Err(LineReadError::Calibrate(target)), _))) => {
                         view.pending_seek.set(Some((pos, target)));
                         view.message.set(InspectorMessage::info(
-                            "当前编码在请求位置的字符边界不确定，可校准后定位。",
+                            crate::i18n::text("large.characterBoundaryUncertainCalibrateBeforeNavigating"),
                         ));
                         *view.reader.borrow_mut() = Some(reader);
                     }
                     Ok(Ok(ReadPage::Text(reader, Err(LineReadError::File(error)), preview))) => {
                         let message = if let Some(preview) = preview {
                             view.byte_preview.set(Some(Rc::new(preview)));
-                            format!("当前编码无法读取首屏，显示只读字节预览：{error}")
+                            crate::i18n::format("large.bytePreview", &[("error", &error)])
                         } else {
                             error.to_string()
                         };
@@ -612,10 +664,10 @@ impl LargeFile {
                     }
                     Ok(Err(e)) => view
                         .message
-                        .set(InspectorMessage::error(format!("读取失败：{e}"))),
+                        .set(InspectorMessage::error(crate::i18n::format("large.readFailed", &[("e", &e)]))),
                     Err(e) => view
                         .message
-                        .set(InspectorMessage::error(format!("读取任务未完成：{e}"))),
+                        .set(InspectorMessage::error(crate::i18n::format("large.readIncomplete", &[("e", &e)]))),
                 }
             })
         });
@@ -665,6 +717,8 @@ fn available_page(shell: &Shell) -> Option<Rc<LargeFile>> {
     }
     shell.current()?.large.clone().filter(|file| {
         !file.reading.get()
+            && !file.editing_pages()
+            && !file.indexing.get()
             && file.import_state.get() != ImportState::BytePreview
             && file.page.with(Option::is_none)
     })
@@ -722,7 +776,8 @@ impl Shell {
     ) -> Rc<Document> {
         let size = source.len;
         let prefs = PagingSettings::for_shell(self);
-        let automatic = prefs.auto_import(size, restored_draft.is_some());
+        let recover_pages = restored_draft.is_none() && pages::has_record(&path);
+        let automatic = !recover_pages && prefs.auto_import(size, restored_draft.is_some());
         self.remember(&path);
         let id = self.next.get();
         self.next.set(id + 1);
@@ -756,7 +811,11 @@ impl Shell {
             (doc, large)
         });
         self.show_new(doc.clone());
-        if automatic || restored_archive || limited_encoding.is_some() {
+        if recover_pages {
+            large
+                .message
+                .set(InspectorMessage::info(crate::i18n::text("paging.reopen")));
+        } else if automatic || restored_archive || limited_encoding.is_some() {
             large.load(self.owner, LinePosition::First, None);
         }
         if automatic && !restored_archive {
@@ -766,6 +825,9 @@ impl Shell {
     }
 
     fn queue_import(self: &Rc<Self>, doc: Rc<Document>, large: Rc<LargeFile>) {
+        if large.indexing.get() || large.editing.get().is_some() {
+            return;
+        }
         if large.len > MAX_EDIT_BYTES {
             large
                 .message
@@ -965,9 +1027,12 @@ impl Shell {
                                     .current()
                                     .is_some_and(|current| Rc::ptr_eq(&current, &doc))
                             {
-                                shell
-                                    .notice
-                                    .set("原文件无法重新关联 · 草稿已恢复到未命名标签".into());
+                                shell.notice.set(
+                                    crate::i18n::text(
+                                        "large.originalFileUnavailableDraftRestoredAsUntitled",
+                                    )
+                                    .into(),
+                                );
                             }
                         }
                         Err(PrepareError::LineLimit(encoding)) => {
@@ -993,10 +1058,10 @@ impl Shell {
                             let message = if job.large.restored_draft.get_untracked().is_some() {
                                 session_recovery::retained_draft_message(
                                     &shell,
-                                    &format!("草稿未能载入（{error}）"),
+                                    &crate::i18n::format("large.draftError", &[("error", &error)]),
                                 )
                             } else {
-                                format!("完整编辑加载失败：{error}")
+                                crate::i18n::format("large.loadFailed", &[("error", &error)])
                             };
                             job.large.message.set(InspectorMessage::error(message));
                         }
@@ -1010,7 +1075,10 @@ impl Shell {
 }
 
 fn byte_range_label(start: u64, end: u64, total: u64) -> String {
-    format!("字节 [{start}, {end}) / {total} B")
+    crate::i18n::format(
+        "large.range",
+        &[("start", &start), ("end", &end), ("total", &total)],
+    )
 }
 
 fn grouped_bytes(value: u64) -> String {
@@ -1027,23 +1095,20 @@ fn grouped_bytes(value: u64) -> String {
 
 fn page_position(page: &VisiblePage) -> String {
     if page.limited {
-        return format!("安全分段 · 涉及 {} 行", page.rows);
+        return crate::i18n::format("large.segment", &[("rows", &page.rows)]);
     }
     let caption = if page.start == page.first {
-        "首页"
+        crate::i18n::text("large.firstPage")
     } else if !page.has_next {
-        "末页"
+        crate::i18n::text("large.lastPage")
     } else {
-        "当前页"
+        crate::i18n::text("large.currentPage")
     };
-    format!("{caption} · {} 行", page.rows)
+    crate::i18n::format("large.rows", &[("caption", &caption), ("rows", &page.rows)])
 }
 
 fn byte_limit_message() -> String {
-    format!(
-        "文件超过 {} MiB 完整编辑预算，可只读分页查看。",
-        MAX_EDIT_BYTES / MIB
-    )
+    crate::i18n::format("large.byteLimit", &[("limit", &(MAX_EDIT_BYTES / MIB))])
 }
 
 fn action(label: &'static str, click: impl Fn() + 'static) -> nsh_base::ButtonElement {
@@ -1067,6 +1132,10 @@ fn action_caption(
         .text_size(px(font_size("meta")))
         .app_class(CONTROL_STATES)
         .accessibility_label(label)
+        .child(
+            matches!(caption, "‹" | "›" | "×")
+                .then(|| hints::bubble(hints::Group::Paging, "", label, "")),
+        )
         .child(text(caption))
         .on_press(move |_: &()| click())
 }
@@ -1088,7 +1157,9 @@ fn act_on_archive(
     let Some(location) = session_recovery::archive_location(shell, preview).filter(|archive| {
         archive.state == ArchiveState::Written && archive.matches_original(original)
     }) else {
-        feedback.set(Some(InspectorMessage::error("恢复记录位置不可用")));
+        feedback.set(Some(InspectorMessage::error(crate::i18n::text(
+            "large.recoveryLocationUnavailable",
+        ))));
         return;
     };
     shell.owner.run(|| {
@@ -1097,18 +1168,22 @@ fn act_on_archive(
                 Ok(Ok(path)) => path,
                 Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
                     missing.try_set(true);
-                    feedback.try_set(Some(InspectorMessage::error("找不到恢复记录文件")));
+                    feedback.try_set(Some(InspectorMessage::error(crate::i18n::text(
+                        "large.recoveryFileNotFound",
+                    ))));
                     return;
                 }
                 Ok(Err(error)) => {
-                    feedback.try_set(Some(InspectorMessage::error(format!(
-                        "无法定位恢复记录文件 · {error}"
+                    feedback.try_set(Some(InspectorMessage::error(crate::i18n::format(
+                        "large.recordMissing",
+                        &[("error", &error)],
                     ))));
                     return;
                 }
                 Err(error) => {
-                    feedback.try_set(Some(InspectorMessage::error(format!(
-                        "无法核对恢复记录位置 · {error}"
+                    feedback.try_set(Some(InspectorMessage::error(crate::i18n::format(
+                        "large.recordVerify",
+                        &[("error", &error)],
                     ))));
                     return;
                 }
@@ -1117,23 +1192,28 @@ fn act_on_archive(
                 ArchiveAction::Copy => {
                     match nsh_core::element::set_clipboard(display_path(&path)).await {
                         nsh_core::element::ClipboardWrite::Written => {
-                            InspectorMessage::info("已复制恢复记录路径")
+                            InspectorMessage::info(crate::i18n::text("large.recoveryPathCopied"))
                         }
-                        _ => InspectorMessage::error("无法复制恢复记录路径 · 系统剪贴板未确认写入"),
+                        _ => InspectorMessage::error(crate::i18n::text(
+                            "large.clipboardDidNotConfirmTheCopy",
+                        )),
                     }
                 }
                 ArchiveAction::OpenDirectory => {
                     let Some(parent) = path.parent() else {
-                        feedback.try_set(Some(InspectorMessage::error(
-                            "无法打开恢复记录所在目录 · 缺少父目录",
-                        )));
+                        feedback.try_set(Some(InspectorMessage::error(crate::i18n::text(
+                            "large.cannotOpenRecoveryFolderNoParentFolder",
+                        ))));
                         return;
                     };
                     match nsh_core::element::open_path(parent.to_owned()).await {
-                        Ok(()) => InspectorMessage::info("已打开恢复记录所在目录"),
-                        Err(error) => {
-                            InspectorMessage::error(format!("无法打开恢复记录所在目录 · {error}"))
+                        Ok(()) => {
+                            InspectorMessage::info(crate::i18n::text("large.recoveryFolderOpened"))
                         }
+                        Err(error) => InspectorMessage::error(crate::i18n::format(
+                            "large.recordFolder",
+                            &[("error", &error)],
+                        )),
                     }
                 }
             };
@@ -1159,10 +1239,16 @@ fn archive_banner(
         let copy = shell.clone();
         let location = shell.clone();
         let status = match &archive.state {
-            ArchiveState::Writing => "正在写入恢复记录".into(),
-            ArchiveState::Unavailable => "恢复记录位置不可用".into(),
-            ArchiveState::Written => "草稿已保存在恢复记录中，原文件只读".into(),
-            ArchiveState::Failed(error) => format!("无法写入恢复记录 · {error}"),
+            ArchiveState::Writing => crate::i18n::text("large.writingRecoveryRecord").into(),
+            ArchiveState::Unavailable => {
+                crate::i18n::text("large.recoveryLocationUnavailable").into()
+            }
+            ArchiveState::Written => {
+                crate::i18n::text("large.draftSavedInRecoveryOriginalReadOnly").into()
+            }
+            ArchiveState::Failed(error) => {
+                crate::i18n::format("large.recordWrite", &[("error", &error)])
+            }
         };
         let failed = matches!(archive.state, ArchiveState::Failed(_));
         let wide_paths = archive.clone();
@@ -1177,8 +1263,8 @@ fn archive_banner(
                 .gap(px(6.0))
                 .child(
                     action_caption(
-                        "复制恢复记录路径",
-                        "⧉ 复制恢复记录路径",
+                        crate::i18n::text("large.copyRecoveryPath"),
+                        crate::i18n::text("large.copyRecoveryPathLabel"),
                         move || {
                             let original = original.get_untracked();
                             act_on_archive(
@@ -1194,7 +1280,7 @@ fn archive_banner(
                     .h(px(27.0)),
                 )
                 .child(
-                    action("打开所在目录", move || {
+                    action(crate::i18n::text("large.openFolder"), move || {
                         let original = original.get_untracked();
                         act_on_archive(
                             &location,
@@ -1226,7 +1312,7 @@ fn archive_banner(
                 .border_color(|| color("apricot-border"))
                 .bg(|| color("apricot-soft"))
                 .role(AccessibilityRole::Group)
-                .label("草稿归档")
+                .label(crate::i18n::text("large.draftArchive"))
                 .style_when(
                     move || side_by_side.get(),
                     |style| style.flex_row().items_center().justify_between(),
@@ -1253,7 +1339,8 @@ fn archive_banner(
                                 .child(
                                     text(move || {
                                         if missing.get() {
-                                            "找不到恢复记录文件".to_owned()
+                                            crate::i18n::text("large.recoveryFileNotFound")
+                                                .to_owned()
                                         } else {
                                             status.clone()
                                         }
@@ -1317,11 +1404,11 @@ fn archive_paths(
         .original
         .as_deref()
         .map(display_path)
-        .unwrap_or_else(|| "无原文件路径".into());
+        .unwrap_or_else(|| crate::i18n::text("large.noOriginalPath").into());
     let record = if written {
         display_path(&archive.record)
     } else {
-        "恢复记录位置不可用".into()
+        crate::i18n::text("large.recoveryLocationUnavailable").into()
     };
     let record_tail = if written {
         // Keep the recognizable recovery-directory suffix while retaining the full path in UIA.
@@ -1340,8 +1427,8 @@ fn archive_paths(
     } else {
         record.clone()
     };
-    let record_label = format!("恢复记录 · {record}");
-    let original_label = format!("原文件 · {original}");
+    let record_label = crate::i18n::format("large.record", &[("record", &record)]);
+    let original_label = crate::i18n::format("large.original", &[("original", &original)]);
     view()
         .min_w(px(0.0))
         .max_w(relative(1.0))
@@ -1379,9 +1466,9 @@ fn archive_paths(
                         .on_press(move |_: &()| full.update(|full| *full = !*full))
                         .child(text(move || {
                             if full.get() {
-                                "收起路径"
+                                crate::i18n::text("large.hidePaths")
                             } else {
-                                "显示完整路径"
+                                crate::i18n::text("large.showFullPaths")
                             }
                         })),
                 ),
@@ -1443,8 +1530,10 @@ fn import_progress_track(progress: Signal<ImportProgress>, total: u64) -> impl I
         .accessibility_label(move || {
             let stage = progress.get();
             let label = stage.read_amount(total).map_or_else(
-                || format!("完整加载阶段，{}", stage.label(total)),
-                |read| format!("源文件读取进度，已读 {read} 字节，共 {total} 字节"),
+                || crate::i18n::format("large.stage", &[("stage", &stage.label(total))]),
+                |read| {
+                    crate::i18n::format("large.readBytes", &[("read", &read), ("total", &total)])
+                },
             );
             Some(SharedString::from(label))
         })
@@ -1475,7 +1564,9 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
     let state = file.import_state;
     let terminal = computed(move || state.get() == ImportState::BytePreview);
     dynamic(move || {
-        Some(if terminal.get() {
+        Some(if let Some(session) = file.editing.get() {
+            page_editor::render(shell.clone(), doc.clone(), file.clone(), session).into_element()
+        } else if terminal.get() {
             byte_preview_view(
                 file.clone(),
                 shell.owner,
@@ -1507,16 +1598,16 @@ fn byte_preview_view(
         let file = file.clone();
         move || match offset.with(|value| value.trim().parse::<u64>()) {
             Ok(at) if at < file.len => file.load_byte_preview(owner, at),
-            _ => message.set(InspectorMessage::error(
-                "请输入文件范围内的十进制字节偏移。",
-            )),
+            _ => message.set(InspectorMessage::error(crate::i18n::text(
+                "large.enterADecimalByteOffsetTheFile",
+            ))),
         }
     };
     let submit = go.clone();
     let jump_input = form_input()
-        .label("只读字节页偏移")
+        .label(crate::i18n::text("large.readOnlyByteOffset"))
         .w(px(125.0))
-        .placeholder("字节偏移…")
+        .placeholder(crate::i18n::text("large.byteOffset"))
         .value(move || offset.get())
         .on_change(move |value: &str| offset.set(value.into()))
         .on_submit(move |_: &str| submit());
@@ -1560,15 +1651,20 @@ fn byte_preview_view(
                 .flex_wrap()
                 .gap(px(8.0))
                 .p(px(10.0))
-                .child(text("无法安全解码 · 只读字节预览").label("无法安全解码 · 只读字节预览"))
+                .child(
+                    text(crate::i18n::text("large.cannotDecodeSafelyReadOnlyBytes"))
+                        .label(crate::i18n::text("large.cannotDecodeSafelyReadOnlyBytes")),
+                )
                 .child(text(move || {
                     bytes.with(|bytes| {
                         bytes.as_deref().map_or_else(String::new, |page| {
-                            format!(
-                                "字节 [{}, {}) / {} B",
-                                page.start,
-                                page.start + page.shown,
-                                page.total
+                            crate::i18n::format(
+                                "large.range",
+                                &[
+                                    ("start", &page.start),
+                                    ("end", &(page.start + page.shown)),
+                                    ("total", &page.total),
+                                ],
                             )
                         })
                     })
@@ -1580,21 +1676,29 @@ fn byte_preview_view(
                 .flex_wrap()
                 .gap(px(6.0))
                 .px(px(10.0))
-                .child(navigate("首页", false, |_| 0))
-                .child(navigate("上一页", false, |page| {
-                    page.start.saturating_sub(BYTE_PREVIEW_BYTES as u64)
-                }))
-                .child(navigate("下一页", true, |page| page.start + page.shown))
-                .child(navigate("末页", true, |page| {
-                    page.total.saturating_sub(1)
-                }))
+                .child(navigate(crate::i18n::text("large.firstPage"), false, |_| 0))
+                .child(navigate(
+                    crate::i18n::text("large.previousPage"),
+                    false,
+                    |page| page.start.saturating_sub(BYTE_PREVIEW_BYTES as u64),
+                ))
+                .child(navigate(
+                    crate::i18n::text("large.nextPage"),
+                    true,
+                    |page| page.start + page.shown,
+                ))
+                .child(navigate(
+                    crate::i18n::text("large.lastPage"),
+                    true,
+                    |page| page.total.saturating_sub(1),
+                ))
                 .child(jump_input)
-                .child(action("转到", go).disabled(move || reading.get())),
+                .child(action(crate::i18n::text("large.go"), go).disabled(move || reading.get())),
         )
         .child(show_encodings.then(|| {
             view()
                 .role(AccessibilityRole::Group)
-                .label("用指定编码读取原文件")
+                .label(crate::i18n::text("large.readOriginalWithEncoding"))
                 .flex_row()
                 .flex_wrap()
                 .gap(px(6.0))
@@ -1612,7 +1716,9 @@ fn byte_preview_view(
                     .component_ref(&reference)
                     .default_value(Some(preview.text.clone().into()))
                     .read_only(true)
-                    .accessibility_label("只读十六进制字节与可打印字符")
+                    .accessibility_label(crate::i18n::text(
+                        "large.readOnlyHexAndPrintableCharacters",
+                    ))
                     .soft_wrap(false)
                     .on_focus(move |_: &()| second_active.set(false))
                     .flex_1()
@@ -1640,8 +1746,9 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
     let size = file.size_label();
     let name = doc.name();
     let original = doc.path;
-    let inspector_label = format!("大文件导入检视舱，{name}");
+    let inspector_label = crate::i18n::format("large.inspector", &[("name", &name)]);
     let open = file.clone();
+    let edit = file.clone();
     let start = shell.clone();
     let import = file.clone();
     let cancel = file.clone();
@@ -1674,7 +1781,10 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                     .label(move || {
                         page.with(|page| {
                             page.as_ref().map_or_else(String::new, |p| {
-                                format!("当前编码 · {}", encoding_name(p.encoding))
+                                crate::i18n::format(
+                                    "large.currentEncoding",
+                                    &[("encoding", &encoding_name(p.encoding))],
+                                )
                             })
                         })
                     })
@@ -1685,17 +1795,22 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                 .child(
                     text(move || {
                         range().map_or_else(String::new, |(start, end)| {
-                            format!(
-                                "字节 [{}, {}) / {} B",
-                                grouped_bytes(start),
-                                grouped_bytes(end),
-                                grouped_bytes(bytes),
+                            crate::i18n::format(
+                                "large.range",
+                                &[
+                                    ("start", &grouped_bytes(start)),
+                                    ("end", &grouped_bytes(end)),
+                                    ("total", &grouped_bytes(bytes)),
+                                ],
                             )
                         })
                     })
                     .label(move || {
                         range().map_or_else(String::new, |(start, end)| {
-                            format!("从 {start} 字节到 {end} 字节之前，源文件共 {bytes} 字节")
+                            crate::i18n::format(
+                                "large.rangeLabel",
+                                &[("start", &start), ("end", &end), ("bytes", &bytes)],
+                            )
                         })
                     })
                     .min_w(px(0.0))
@@ -1754,9 +1869,9 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                     move || {
                         text(move || {
                             if import_state.get() == ImportState::Cancelling {
-                                "正在取消完整加载"
+                                crate::i18n::text("large.cancelingFullLoad")
                             } else {
-                                "已取消完整加载"
+                                crate::i18n::text("large.fullLoadCanceled")
                             }
                         })
                         .text_size(px(font_size("meta")))
@@ -1789,7 +1904,7 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                             .text_size(px(font_size("meta")))
                             .text_color(|| color("ink-1"))
                             .child(crate::origami_icons::glyph("lock-readonly", 14.0))
-                            .child(text("只读分页"))
+                            .child(text(crate::i18n::text("search.readOnlyPages")))
                     },
                 ))
                 .child(when(
@@ -1807,11 +1922,12 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                             .text_color(description)
                     },
                 ))
+                .child(page_editor::entry(edit, owner))
                 .child(when(
                     move || page.with(Option::is_none),
                     move || {
                         let open = open.clone();
-                        action("只读分页查看", move || {
+                        action(crate::i18n::text("large.viewReadOnlyPages"), move || {
                             open.load(owner, LinePosition::First, None);
                         })
                         .h(px(26.0))
@@ -1829,7 +1945,7 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                         let start = start.clone();
                         let doc = doc.clone();
                         let import = import.clone();
-                        action("尝试完整编辑", move || {
+                        action(crate::i18n::text("large.tryFullEditing"), move || {
                             start.queue_import(doc.clone(), import.clone());
                         })
                         .h(px(26.0))
@@ -1845,7 +1961,7 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                     move || {
                         let cancel = cancel.clone();
                         let shell = cancel_shell.clone();
-                        action("取消完整加载", move || {
+                        action(crate::i18n::text("large.cancelFullLoad"), move || {
                             shell.cancel_full_import(&cancel)
                         })
                         .h(px(26.0))
@@ -1854,7 +1970,12 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                         .text_color(|| color("error-fg"))
                     },
                 ))
-                .child(action_caption("关闭文件", "×", move || close.close_tab(id)).h(px(26.0))),
+                .child(
+                    action_caption(crate::i18n::text("large.closeFile"), "×", move || {
+                        close.close_tab(id)
+                    })
+                    .h(px(26.0)),
+                ),
         );
 
     let navigator = file.clone();
@@ -1881,10 +2002,12 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
         let file = file.clone();
         move || match input.get().trim().parse::<u64>() {
             Ok(at) if at < bytes => file.load(owner, LinePosition::At(at), None),
-            _ => file.message.set(InspectorMessage::error(format!(
-                "请输入 0 至 {} 之间的字节位置",
-                bytes.saturating_sub(1),
-            ))),
+            _ => file
+                .message
+                .set(InspectorMessage::error(crate::i18n::format(
+                    "large.requestByteOffset",
+                    &[("last", &bytes.saturating_sub(1))],
+                ))),
         }
     };
     let codec_file = file.clone();
@@ -1922,10 +2045,16 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
-                    .child(navigate("首页", false, |_| LinePosition::First))
-                    .child(navigate("上一页", false, |p| {
-                        LinePosition::Previous(p.start)
-                    }))
+                    .child(navigate(
+                        crate::i18n::text("large.firstPage"),
+                        false,
+                        |_| LinePosition::First,
+                    ))
+                    .child(navigate(
+                        crate::i18n::text("large.previousPage"),
+                        false,
+                        |p| LinePosition::Previous(p.start),
+                    ))
                     .child(
                         text(move || {
                             page.with(|page| {
@@ -1939,27 +2068,31 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                         .text_size(px(font_size("meta")))
                         .text_color(|| color("ink-1")),
                     )
-                    .child(navigate("下一页", true, |p| LinePosition::Next(p.end)))
-                    .child(navigate("末页", true, |_| LinePosition::Last))
+                    .child(navigate(crate::i18n::text("large.nextPage"), true, |p| {
+                        LinePosition::Next(p.end)
+                    }))
+                    .child(navigate(crate::i18n::text("large.lastPage"), true, |_| {
+                        LinePosition::Last
+                    }))
                     .child(
                         form_input()
-                            .label("文件字节位置")
+                            .label(crate::i18n::text("large.bytePosition"))
                             .h(px(23.0))
                             .w(px(132.0))
                             .max_w(relative(1.0))
                             .tabular_nums()
                             .rounded(px(6.0))
                             .text_color(|| color("ink-1"))
-                            .placeholder("字节偏移…")
+                            .placeholder(crate::i18n::text("large.byteOffset"))
                             .value(move || input.get())
                             .on_change(move |s: &str| input.set(s.into()))
                             .on_submit(move |_: &str| jump_submit()),
                     )
                     .child(
-                        action("转到", jump_button)
+                        action(crate::i18n::text("large.go"), jump_button)
                             .bg(|| color("selected-bg"))
                             .text_color(|| color("selected-text"))
-                            .accessibility_hint("转到填入的文件字节位置"),
+                            .accessibility_hint(crate::i18n::text("large.goToBytePosition")),
                     )
             },
         ))
@@ -1971,9 +2104,9 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                 .items_center()
                 .gap(px(4.0))
                 .role(AccessibilityRole::Group)
-                .label("分页编码")
+                .label(crate::i18n::text("large.pageEncoding"))
                 .child(
-                    text("编码")
+                    text(crate::i18n::text("large.encoding"))
                         .text_size(px(font_size("meta")))
                         .text_color(description),
                 )
@@ -1991,13 +2124,19 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                 .flex_row()
                 .flex_wrap()
                 .gap(px(8.0))
-                .child(action("校准并定位", move || begin.calibrate(owner)))
-                .child(action("取消定位", move || {
-                    cancel.cancel_read();
-                    cancel
-                        .message
-                        .set(InspectorMessage::info("已取消定位，保留当前页"));
-                }))
+                .child(action(
+                    crate::i18n::text("large.calibrateAndGo"),
+                    move || begin.calibrate(owner),
+                ))
+                .child(action(
+                    crate::i18n::text("large.cancelNavigation"),
+                    move || {
+                        cancel.cancel_read();
+                        cancel.message.set(InspectorMessage::info(crate::i18n::text(
+                            "large.navigationCanceledCurrentPageRetained",
+                        )));
+                    },
+                ))
         }
     });
 
@@ -2037,22 +2176,28 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                                 ))
                                 .child(controls)
                                 .child(when(
-                                    move || page_reading.get()
-                                        && pending_seek.get().is_none()
-                                        && import_state.get() != ImportState::Loading,
+                                    move || {
+                                        page_reading.get()
+                                            && pending_seek.get().is_none()
+                                            && import_state.get() != ImportState::Loading
+                                    },
                                     move || {
                                         let file = page_reader.clone();
-                                        action("取消读页", move || {
+                                        action(crate::i18n::text("large.cancelRead"), move || {
                                             file.cancel_read();
-                                            file.message.set(InspectorMessage::info("已取消读页"));
+                                            file.message.set(InspectorMessage::info(
+                                                crate::i18n::text("large.readCanceledLabel"),
+                                            ));
                                         })
                                     },
                                 ))
                                 .child(when(
                                     move || page.with(|p| p.as_ref().is_some_and(|p| p.limited)),
-                                    move || text("安全分段预览 · 本段达到行长或页大小保护范围，可用上一页或下一页继续阅读。")
-                                        .text_size(px(font_size("meta")))
-                                        .text_color(description),
+                                    move || {
+                                        text(crate::i18n::text("large.safePreviewLongLineOrOrNext"))
+                                            .text_size(px(font_size("meta")))
+                                            .text_color(description)
+                                    },
                                 ))
                                 .child(when(bytes > MAX_EDIT_BYTES, || {
                                     text(byte_limit_message())
@@ -2089,7 +2234,8 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
         .child(dynamic(move || {
             let Some(page) = file.page.get() else {
                 return has_raw.get().then(|| {
-                    byte_preview_view(file.clone(), owner, body, reference, focus, false).into_element()
+                    byte_preview_view(file.clone(), owner, body, reference, focus, false)
+                        .into_element()
                 });
             };
             let mut classes = nsh_base::editor::EditorClasses::default();
@@ -2110,7 +2256,7 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                     .font_size(px(14.0))
                     .line_height(px(24.0))
                     .classes(classes)
-                    .accessibility_label("只读分页正文，行号从当前页开始")
+                    .accessibility_label(crate::i18n::text("large.readOnlyPageLineNumbersThisPage"))
                     .soft_wrap(false)
                     .on_focus(move |_: &()| focus.set(false))
                     .flex_1()

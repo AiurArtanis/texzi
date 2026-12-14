@@ -49,16 +49,19 @@ impl ResourceControls {
     }
     pub fn begin(&self, kind: ResourceKind) -> Result<(), String> {
         if self.gate.busy() {
-            return Err("请先完成或取消中文组合，再编辑属性".into());
+            return Err(crate::i18n::text(
+                "resource.finishOrCancelCompositionBeforeEditingProperties",
+            )
+            .into());
         }
         if !self.gate.rich_mode.get() {
-            return Err("请先切换到正文模式".into());
+            return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
         }
         let snapshot = self.source.snapshot()?;
         let state = self.gate.session().state();
         let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;
         if &projection.doc != state.doc() {
-            return Err("正文版本已变化，请稍后重新打开属性".into());
+            return Err(crate::i18n::text("resource.contentChangedReopenProperties").into());
         }
         let target = if kind == ResourceKind::Link {
             projection.link_target(&state)?
@@ -104,18 +107,23 @@ impl ResourceControls {
     }
     pub fn apply(&self) -> Result<(), String> {
         if self.gate.busy() {
-            return Err("请先完成或取消中文组合，再应用属性".into());
+            return Err(crate::i18n::text(
+                "resource.finishOrCancelCompositionBeforeApplyingProperties",
+            )
+            .into());
         }
         if !self.gate.rich_mode.get() {
-            return Err("模式已变化，请重新打开属性".into());
+            return Err(crate::i18n::text("resource.modeChangedReopenProperties").into());
         }
         let snapshot = self.source.snapshot()?;
         let session = self.gate.session();
         let state = session.state();
         let draft_guard = self.draft.borrow();
-        let draft = draft_guard.as_ref().ok_or("请先打开链接或图片属性")?;
+        let draft = draft_guard
+            .as_ref()
+            .ok_or(crate::i18n::text("resource.openLinkOrImagePropertiesFirst"))?;
         if snapshot.revision != draft.revision || state.doc() != &draft.doc {
-            return Err("属性面板版本已过期，请取消后重新打开".into());
+            return Err(crate::i18n::text("resource.propertiesAreOutOfDateAndReopen").into());
         }
         let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;
         let title = self.title.get();
@@ -168,20 +176,20 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
         let empty_selection = modal.empty_selection.get();
         let image = modal.kind.get() == ResourceKind::Image;
         let address_label = if image {
-            "图片地址（本地或远程）"
+            crate::i18n::text("resource.imageUrlOrLocalPath")
         } else {
-            "链接地址"
+            crate::i18n::text("resource.linkUrl")
         };
         let status = modal.gate.status;
         Some(
             nsh_base::dialog()
                 .label(if image {
-                    "图片属性"
+                    crate::i18n::text("shell.imageProperties")
                 } else {
                     if create {
-                        "插入链接"
+                        crate::i18n::text("resource.insertLink")
                     } else {
-                        "链接属性"
+                        crate::i18n::text("resource.linkProperties")
                     }
                 })
                 .on_cancel(move |_: &()| {
@@ -196,20 +204,22 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                         .bg(crate::app_shell::background)
                         .text_color(crate::app_shell::foreground)
                         .child(text(if image {
-                            "图片属性"
+                            crate::i18n::text("shell.imageProperties")
                         } else {
                             if create {
-                                "插入链接"
+                                crate::i18n::text("resource.insertLink")
                             } else {
-                                "链接属性"
+                                crate::i18n::text("resource.linkProperties")
                             }
                         }))
                         .child(when(create, move || {
-                            let body = box_view().gap(px(4.0)).child(text("链接文字"));
+                            let body = box_view()
+                                .gap(px(4.0))
+                                .child(text(crate::i18n::text("resource.linkText")));
                             if empty_selection {
                                 body.child(
                                     form_input()
-                                        .label("链接文字")
+                                        .label(crate::i18n::text("resource.linkText"))
                                         .auto_focus(true)
                                         .value(move || link_text.get())
                                         .on_change(move |value: &str| link_text.set(value.into())),
@@ -217,12 +227,16 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                                 .into_element()
                             } else {
                                 body.child(text(move || link_text.get()))
-                                    .child(text("所选文字及原格式保持不变。"))
+                                    .child(text(crate::i18n::text(
+                                        "resource.selectedTextAndFormattingWillBePreserved",
+                                    )))
                                     .into_element()
                             }
                         }))
                         .child(when(modal.reference, || {
-                            text("此修改会更新相应引用定义，并用于它的所有引用。")
+                            text(crate::i18n::text(
+                                "resource.thisUpdatesTheReferenceDefinitionItsUses",
+                            ))
                         }))
                         .child(text(address_label))
                         .child(
@@ -233,17 +247,20 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                                 .on_change(move |v: &str| url.set(v.into())),
                         )
                         .child(when(image, move || {
-                            box_view().gap(px(4.0)).child(text("替代文本")).child(
-                                form_input()
-                                    .label("替代文本")
-                                    .value(move || alt.get())
-                                    .on_change(move |v: &str| alt.set(v.into())),
-                            )
+                            box_view()
+                                .gap(px(4.0))
+                                .child(text(crate::i18n::text("insert.altText")))
+                                .child(
+                                    form_input()
+                                        .label(crate::i18n::text("insert.altText"))
+                                        .value(move || alt.get())
+                                        .on_change(move |v: &str| alt.set(v.into())),
+                                )
                         }))
-                        .child(text("标题（可留空）"))
+                        .child(text(crate::i18n::text("insert.titleOptional")))
                         .child(
                             form_input()
-                                .label("标题（可留空）")
+                                .label(crate::i18n::text("insert.titleOptional"))
                                 .value(move || title.get())
                                 .on_change(move |v: &str| title.set(v.into())),
                         )
@@ -254,7 +271,7 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                                 .gap(px(8.0))
                                 .child(
                                     center_action(nsh_base::button())
-                                        .child(text("取消"))
+                                        .child(text(crate::i18n::text("common.cancel")))
                                         .on_press(move |_: &()| {
                                             cancel.cancel();
                                             cancel_focus();
@@ -262,7 +279,7 @@ pub fn dialog(controls: Rc<ResourceControls>, focus: Rc<dyn Fn()>) -> impl IntoE
                                 )
                                 .child(
                                     center_action(nsh_base::button())
-                                        .child(text("应用"))
+                                        .child(text(crate::i18n::text("code.apply")))
                                         .on_press(move |_: &()| {
                                             let result = apply.apply();
                                             let done = result.is_ok();

@@ -416,6 +416,32 @@ fn release(shell: &Rc<Shell>, position: Point<Points>) {
 pub(super) fn decorate(shell: Rc<Shell>, target: Target, trigger: View) -> View {
     let here = element_ref();
     shell.tab_drag.refs.borrow_mut().push((target, here));
+    let tabs = shell.clone();
+    let selected = computed(move || {
+        !tabs.is_bookshelf()
+            && match target {
+                Target::Settings => tabs.settings_active(),
+                Target::Document(id) => {
+                    !tabs.settings_active() && !tabs.second_active.get() && tabs.active.get() == id
+                }
+                Target::Secondary(id) => {
+                    !tabs.settings_active()
+                        && tabs.second_active.get()
+                        && tabs.visible_split().is_some_and(|doc| doc.id == id)
+                }
+            }
+    });
+    // Resolve against the layout of this commit, including the new tab and
+    // any controls that were added to the strip. Never track user scrolling.
+    effect(move || {
+        if selected.get() {
+            nsh_core::element::after_render(move || {
+                if selected.try_get() == Some(true) {
+                    here.reveal(nsh_core::RevealOptions::default().animated(false));
+                }
+            });
+        }
+    });
     let dead = shell.clone();
     cleanup(move || {
         dead.tab_drag
@@ -554,7 +580,7 @@ fn detach_preview(shell: &Shell, drag: Drag) -> impl IntoElement {
     const HEIGHT: f32 = 112.0;
     let window = nsh_core::element::window();
     let name = match drag.source {
-        Target::Settings => "设置".into(),
+        Target::Settings => crate::i18n::text("common.settings").into(),
         Target::Document(id) => shell.docs.with(|docs| {
             docs.iter()
                 .find(|doc| doc.id == id)
@@ -585,7 +611,9 @@ fn detach_preview(shell: &Shell, drag: Drag) -> impl IntoElement {
         .border(px(1.5))
         .border_color(|| color("iris"))
         .bg(|| color("paper"))
-        .child(text("拖出为独立 Texzi 窗口").font_weight(FontWeight::SEMIBOLD))
+        .child(
+            text(crate::i18n::text("tab.moveToANewTexziWindow")).font_weight(FontWeight::SEMIBOLD),
+        )
         .child(
             text(name)
                 .min_w(px(0.0))
@@ -593,7 +621,7 @@ fn detach_preview(shell: &Shell, drag: Drag) -> impl IntoElement {
                 .text_overflow(EllipsizeMode::Tail),
         )
         .child(
-            text("松手移动 · Esc 取消")
+            text(crate::i18n::text("tab.releaseToMoveEscToToCancel"))
                 .text_size(px(font_size("meta")))
                 .text_color(secondary_foreground),
         )

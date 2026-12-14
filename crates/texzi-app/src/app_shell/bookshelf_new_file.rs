@@ -18,9 +18,12 @@ pub(super) fn directory_row(
     folder: PathBuf,
     disclosure: nsh_base::ButtonElement,
 ) -> View {
-    let label = format!(
-        "在 {} 中新建文件",
-        folder.file_name().unwrap_or_default().to_string_lossy()
+    let label = crate::i18n::format(
+        "shelf.newIn",
+        &[(
+            "folder",
+            &folder.file_name().unwrap_or_default().to_string_lossy(),
+        )],
     );
     let trigger = element_ref();
     let disabled = shell.clone();
@@ -72,7 +75,7 @@ fn start(shell: &Rc<Shell>, root: PathBuf, folder: PathBuf, trigger: ElementRef)
                     trigger.focus();
                 }
                 Ok(false) => shell.restore_editor_focus(),
-                Err(error) => shell.explain("无法新建文件", &error),
+                Err(error) => shell.explain(crate::i18n::text("library.cannotCreateFile"), &error),
             }
         });
     });
@@ -85,12 +88,12 @@ async fn create_file(shell: &Rc<Shell>, root: PathBuf, folder: PathBuf) -> Resul
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
     if !current_workspace(shell, &root) {
-        return Err("当前工作区已改变，请重新选择目录。".into());
+        return Err(crate::i18n::text("library.workspaceChangedSelectAFolderAgain").into());
     }
     let dialog = save_path_dialog(None, false)
-        .title("在书库目录中新建文件")
+        .title(crate::i18n::text("library.createFileInLibraryFolder"))
         .directory(destination.folder.path.clone())
-        .button_label("创建");
+        .button_label(crate::i18n::text("library.create"));
     let Some(chosen) = shell
         .save_dialog(|| save_overwrite::pick(&shell.draft_dialog_host, dialog))
         .await?
@@ -98,14 +101,14 @@ async fn create_file(shell: &Rc<Shell>, root: PathBuf, folder: PathBuf) -> Resul
         return Ok(false);
     };
     if !current_workspace(shell, &root) {
-        return Err("当前工作区已改变，请重新选择目录。".into());
+        return Err(crate::i18n::text("library.workspaceChangedSelectAFolderAgain").into());
     }
     let (path, _directories) = blocking(move || destination.approve(&chosen))
         .await
         .map_err(|error| error.to_string())?
         .map_err(|error| error.to_string())?;
     if !current_workspace(shell, &root) || shell.folder_replace.reserves(&path, None) {
-        return Err("工作区或目标已改变，请重新选择目录。".into());
+        return Err(crate::i18n::text("library.workspaceOrTargetChangedSelectFolderAgain").into());
     }
 
     let encoding = shell.preference(settings::DEFAULT_ENCODING);
@@ -118,7 +121,9 @@ async fn create_file(shell: &Rc<Shell>, root: PathBuf, folder: PathBuf) -> Resul
             .save_file(path.clone(), false, false)
             .await
             .map_err(|error| match error {
-                SaveError::Encoding => "无法按当前编码创建文件。".into(),
+                SaveError::Encoding => {
+                    crate::i18n::text("library.cannotCreateFileWithThisEncoding").into()
+                }
                 SaveError::Other(error) => error,
             })?;
     let doc = shell.add_with_mode(source, Some(path.clone()), None);
@@ -153,7 +158,9 @@ impl Directory {
         let directory = open_directory(&self.path, false)?;
         if FileIdentity::of(&directory)? != self.identity || self.path.canonicalize()? != self.path
         {
-            return Err(io::Error::other("书库目录已被移动或替换。"));
+            return Err(io::Error::other(crate::i18n::text(
+                "library.libraryFolderMovedOrReplaced",
+            )));
         }
         Ok(directory)
     }
@@ -171,7 +178,9 @@ fn open_directory(path: &Path, allow_rename: bool) -> io::Result<File> {
         .open(path)?;
     let metadata = directory.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other("请选择书库中的普通文件夹。"));
+        return Err(io::Error::other(crate::i18n::text(
+            "library.selectARegularFolderInTheLibrary",
+        )));
     }
     Ok(directory)
 }
@@ -186,7 +195,9 @@ impl Destination {
         let workspace = Directory::capture(workspace)?;
         let selected = Directory::capture(folder)?;
         if selected.path != folder || !selected.path.starts_with(&workspace.path) {
-            return Err(io::Error::other("所选目录已改变或不在当前书库中。"));
+            return Err(io::Error::other(crate::i18n::text(
+                "library.folderChangedOrOutsideThisLibrary",
+            )));
         }
         Ok(Self {
             workspace,
@@ -203,15 +214,19 @@ impl Destination {
                     .iter()
                     .any(|&byte| matches!(byte, 0 | b':'))
             })
-            .ok_or_else(|| io::Error::other("请输入有效的新文件名。"))?;
+            .ok_or_else(|| io::Error::other(crate::i18n::text("library.enterAValidFileName")))?;
         let parent = selected
             .parent()
             .filter(|_| selected.is_absolute())
-            .ok_or_else(|| io::Error::other("请选择书库目录中的位置。"))?;
+            .ok_or_else(|| {
+                io::Error::other(crate::i18n::text("library.chooseALocationInTheLibrary"))
+            })?;
         let workspace = self.workspace.hold()?;
         let folder = self.folder.hold()?;
         if parent.canonicalize()? != self.folder.path {
-            return Err(io::Error::other("请在刚才选中的书库目录中创建文件。"));
+            return Err(io::Error::other(crate::i18n::text(
+                "library.createThisFileInTheLibraryFolder",
+            )));
         }
         Ok((self.folder.path.join(file), (workspace, folder)))
     }

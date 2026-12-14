@@ -227,7 +227,7 @@ pub(super) fn exit_pill(shell: Rc<Shell>) -> impl IntoElement {
             }))
             .child(
                 nsh_base::button()
-                    .accessibility_label("退出禅模式")
+                    .accessibility_label(crate::i18n::text("zen.exitZenMode"))
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
@@ -235,8 +235,17 @@ pub(super) fn exit_pill(shell: Rc<Shell>) -> impl IntoElement {
                     .h(px(30.0))
                     .rounded_full()
                     .app_class(CONTROL_STATES)
-                    .child(text("退出禅模式").text_size(px(font_size("meta"))))
-                    .child(shortcut_cap("F11"))
+                    .child(
+                        text(crate::i18n::text("zen.exitZenMode")).text_size(px(font_size("meta"))),
+                    )
+                    .child(dynamic({
+                        let settings = shell.settings.clone();
+                        move || {
+                            settings
+                                .shortcut_hint(crate::native_menu::ZEN_COMMAND)
+                                .map(shortcut_cap)
+                        }
+                    }))
                     .on_press({
                         let shell = shell.clone();
                         move |_: &()| shell.run("texzi.view.exitZen")
@@ -376,7 +385,8 @@ impl Shell {
                 }
                 self.abort_writing_origin(created);
                 self.finish_writing_transition(epoch);
-                self.notice.set("当前窗口尚未就绪，无法切换禅模式。".into());
+                self.notice
+                    .set(crate::i18n::text("zen.windowIsNotReadyForZenMode").into());
                 return;
             };
             let current_session = self.zen_window.native.get();
@@ -389,7 +399,7 @@ impl Shell {
                 } else if let Some(session) = current_session {
                     nsh_platform_windows::exit_zen_full_screen(host, session).map(|()| None)
                 } else {
-                    Err("全屏会话已失效")
+                    Err(crate::i18n::text("zen.fullScreenSessionExpired"))
                 };
                 (focus, result)
             });
@@ -445,9 +455,10 @@ impl Shell {
                     shell.abort_zen_transition(enter, epoch, created);
                     return;
                 }
-                let (focus, result) = run_on_main_thread(switch_window)
-                    .await
-                    .unwrap_or((None, Err("窗口线程未响应")));
+                let (focus, result) = run_on_main_thread(switch_window).await.unwrap_or((
+                    None,
+                    Err(crate::i18n::text("zen.windowThreadDidNotRespond")),
+                ));
                 let Some(shell) = weak.upgrade() else {
                     return;
                 };
@@ -460,8 +471,15 @@ impl Shell {
                     }
                     Err(reason) => {
                         shell.abort_zen_transition(enter, epoch, created);
-                        let action = if enter { "进入" } else { "退出" };
-                        shell.notice.set(format!("未能{action}禅模式（{reason}）"));
+                        let action = if enter {
+                            crate::i18n::text("zen.enter")
+                        } else {
+                            crate::i18n::text("zen.exit")
+                        };
+                        shell.notice.set(crate::i18n::format(
+                            "zen.transition",
+                            &[("action", &action), ("reason", &reason)],
+                        ));
                     }
                 }
             });

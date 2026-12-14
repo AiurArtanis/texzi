@@ -153,6 +153,14 @@ fn paint(svg: &str) -> ImageSrc {
     ImageSrc::svg_markup(&markup)
 }
 
+pub(crate) fn hover_duration(id: &str) -> u64 {
+    motion::MOTION
+        .binary_search_by_key(&id, |(name, _, _)| *name)
+        .ok()
+        .and_then(|index| Strip::read(motion::MOTION[index].1, Motion::HoverOff))
+        .map_or(0, |track| track.duration.as_millis() as u64)
+}
+
 fn icon(id: &str, size: f32, duotone: bool, active: impl Fn() -> bool + Clone + 'static) -> Svg {
     let (outline, colored) = assets(id);
     let use_duotone = move || duotone && tokens().number("workbench-high-contrast") != Some(1.0);

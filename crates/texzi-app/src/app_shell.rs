@@ -15,11 +15,13 @@ mod frame_context;
 mod frontmatter_card;
 mod fullscreen_zen;
 mod goto_line;
+mod hints;
 #[cfg(all(test, windows))]
 mod icon_slot_tests;
 mod language_picker;
 mod large_file;
 mod line_endings;
+mod mode_switch;
 pub(crate) mod notifications;
 mod outline_panel;
 #[cfg(all(test, windows))]
@@ -116,6 +118,7 @@ mod minimap;
 mod session_recovery;
 #[path = "settings_view.rs"]
 mod settings_view;
+mod shortcut_routes;
 
 #[cfg(test)]
 pub(super) fn settings_material_fixture() -> impl IntoElement {
@@ -179,6 +182,7 @@ struct OpenedFolderMatch {
 
 #[derive(Clone, PartialEq, Default)]
 struct SearchStatus {
+    no_matches: bool,
     summary: String,
     counts: String,
     budget: String,
@@ -207,32 +211,40 @@ impl SearchStatus {
         limits: crate::quick_open::ScanLimits,
     ) -> Self {
         let completion = if report.cancelled {
-            "扫描已取消"
+            crate::i18n::text("shell.scanCanceled")
         } else {
-            "扫描结束"
+            crate::i18n::text("shell.scanComplete")
         };
         let summary = if report.limited {
-            format!("{completion} · 结果不完整")
+            crate::i18n::format("scan.incomplete", &[("completion", &completion)])
         } else {
             completion.to_owned()
         };
-        let counts = format!(
-            "{} 个候选 · 检查 {} · 跳过 {}",
-            report.files.len(),
-            report.scanned,
-            report.skipped,
+        let counts = crate::i18n::format(
+            "scan.counts",
+            &[
+                ("candidates", &report.files.len()),
+                ("scanned", &report.scanned),
+                ("skipped", &report.skipped),
+            ],
         );
-        let budget = format!(
-            "上限 {} 项、{} 个文件候选。",
-            limits.max_entries, limits.max_files
+        let budget = crate::i18n::format(
+            "scan.budget",
+            &[
+                ("entries", &limits.max_entries),
+                ("files", &limits.max_files),
+            ],
         );
-        let mut detail = String::from("不跟随链接。");
+        let mut detail = String::from(crate::i18n::text("shell.linksAreSkipped"));
         if !report.errors.is_empty() {
             detail.push('\n');
             detail.push_str(&report.errors.join("\n"));
         }
         if report.errors_omitted > 0 {
-            detail.push_str(&format!("\n另有 {} 个错误未展开。", report.errors_omitted));
+            detail.push_str(&crate::i18n::format(
+                "scan.omitted",
+                &[("count", &report.errors_omitted)],
+            ));
         }
         Self {
             summary,
@@ -240,6 +252,7 @@ impl SearchStatus {
             budget,
             detail,
             limited: report.limited && !report.cancelled,
+            no_matches: false,
         }
     }
 }
@@ -264,9 +277,9 @@ fn display_path(path: &Path) -> String {
 
 fn save_path_dialog(original: Option<&Path>, save_as: bool) -> SaveDialog {
     let mut dialog = SaveDialog::new().title(if save_as || original.is_some() {
-        "另存为新文件"
+        crate::i18n::text("shell.saveAsNewFile")
     } else {
-        "保存新文件"
+        crate::i18n::text("shell.saveNewFile")
     });
     if let Some(path) = original {
         if let Some(parent) = path.parent() {
@@ -277,10 +290,17 @@ fn save_path_dialog(original: Option<&Path>, save_as: bool) -> SaveDialog {
                 .extension()
                 .map(|ext| format!(".{}", ext.to_string_lossy()))
                 .unwrap_or_default();
-            dialog = dialog.file_name(format!("{}-副本{extension}", stem.to_string_lossy()));
+            dialog = dialog.file_name(crate::i18n::format(
+                "document.copy",
+                &[("stem", &stem.to_string_lossy()), ("extension", &extension)],
+            ));
         }
     }
-    nsh_platform_windows::with_document_save_types(dialog)
+    if crate::i18n::current() == crate::i18n::Language::English {
+        nsh_platform_windows::with_english_document_save_types(dialog)
+    } else {
+        nsh_platform_windows::with_document_save_types(dialog)
+    }
 }
 
 async fn original_save_alias(
@@ -321,6 +341,7 @@ struct Document {
     wrap: Signal<Option<bool>>,
     tab_size: Signal<Option<u32>>,
     retained_scroll: Signal<Option<(bool, f32, f32)>>,
+    source_anchor: Cell<Option<nsh_base::editor::EditorScrollAnchor>>,
     folded_blocks: RefCell<Option<(u64, Vec<u32>)>>,
     auto_save: Rc<auto_save::State>,
     pending_mode: Signal<Option<bool>>,
@@ -338,7 +359,7 @@ impl Document {
     fn needs_close_confirmation(&self) -> bool {
         self.large.as_ref().map_or_else(
             || self.source.is_dirty().unwrap_or(true),
-            |large| large.restored_draft.get().is_some(),
+            |large| large.restored_draft.get().is_some() || large.page_dirty(),
         )
     }
 
@@ -414,7 +435,10 @@ impl Document {
     }
 
     fn untitled_name(&self) -> String {
-        format!("未命名-{}", self.untitled_number.get().unwrap_or(self.id))
+        crate::i18n::format(
+            "document.untitled",
+            &[("number", &self.untitled_number.get().unwrap_or(self.id))],
+        )
     }
 }
 
@@ -485,39 +509,45 @@ impl FormatAction {
 const COPY_MARKDOWN: &str = "texzi.markdown.copyMarkdown";
 
 const FORMAT_ACTIONS: &[(&str, FormatAction)] = &[
-    ("粗体", FormatAction::Command("texzi.markdown.bold")),
-    ("斜体", FormatAction::Command("texzi.markdown.italic")),
     (
-        "删除线",
+        "richtoolbar.bold",
+        FormatAction::Command("texzi.markdown.bold"),
+    ),
+    (
+        "richtoolbar.italic",
+        FormatAction::Command("texzi.markdown.italic"),
+    ),
+    (
+        "richtoolbar.strikethrough",
         FormatAction::Command("texzi.markdown.strikethrough"),
     ),
     (
-        "行内代码",
+        "richtoolbar.inlineCode",
         FormatAction::Command("texzi.markdown.inlineCode"),
     ),
-    ("段落样式", FormatAction::Paragraph),
-    ("当前块操作", FormatAction::BlockActions),
-    ("插入或编辑链接", FormatAction::Link),
-    ("图片属性", FormatAction::Image),
-    ("表格操作", FormatAction::Table),
-    ("代码语言", FormatAction::CodeLanguage),
-    ("退出代码块", FormatAction::ExitCode),
-    ("缩进", FormatAction::Indent(false)),
-    ("反缩进", FormatAction::Indent(true)),
+    ("shell.paragraphStyle", FormatAction::Paragraph),
+    ("shell.blockActions", FormatAction::BlockActions),
+    ("richtoolbar.insertOrEditLink", FormatAction::Link),
+    ("shell.imageProperties", FormatAction::Image),
+    ("shell.tableActions", FormatAction::Table),
+    ("shell.codeLanguage", FormatAction::CodeLanguage),
+    ("shell.exitCodeBlock", FormatAction::ExitCode),
+    ("shell.indent", FormatAction::Indent(false)),
+    ("shell.outdent", FormatAction::Indent(true)),
     (
-        "整理本文中英文空格",
+        "shell.normalizeChineseAndEnglishSpacing",
         FormatAction::Command("texzi.markdown.spaceCjk"),
     ),
     (
-        "上移 Markdown 块",
+        "shell.moveMarkdownBlockUp",
         FormatAction::Command("texzi.markdown.moveBlockUp"),
     ),
     (
-        "下移 Markdown 块",
+        "shell.moveMarkdownBlockDown",
         FormatAction::Command("texzi.markdown.moveBlockDown"),
     ),
     (
-        "复制为 Markdown（未选文字时复制整篇）",
+        "shell.copyAsMarkdownEntireDocumentIsSelected",
         FormatAction::Command(COPY_MARKDOWN),
     ),
 ];
@@ -571,30 +601,15 @@ mod shell_task_tests;
 #[path = "shortcut_regression_tests.rs"]
 mod shortcut_regression_tests;
 
-// Keep application shortcuts in the engine keymap as well as the native menu.
-// A consumed command stops the Windows menu-shortcut fallback, so this does
-// not dispatch a second Open request.
+// Reduced editor fixtures have no settings or Shell, so mount the default
+// window commands with the same priority as the full workbench.
+#[cfg(test)]
 fn bind_shell_shortcuts(run: Rc<dyn Fn(&str)>) {
     for &(key, id) in SHELL_SHORTCUTS {
         let run = run.clone();
         on_key_with(
             key,
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                // The workspace owns find history, including after its panel closes.
-                over_focused: matches!(
-                    id,
-                    "texzi.find.next"
-                        | "texzi.find.previous"
-                        | "texzi.navigation.spotlight"
-                        | "texzi.settings.open"
-                        | "texzi.view.openPagedPreview"
-                        | "texzi.folder.open"
-                        | "texzi.sidebar.toggle"
-                        | "texzi.group.splitDown"
-                ),
-                ..Default::default()
-            },
+            shortcut_routes::binding_options(id, false, false),
             move |_| run(id),
         );
     }
@@ -1010,6 +1025,7 @@ impl Shell {
             && doc.displayed_rich() == rich
         {
             if self.settings_pane.get().is_some() {
+                self.settings_view.cancel_recording();
                 self.settings_tab.set(SettingsTab::Inactive);
             }
             self.leave_editor_document(Some(doc.id));
@@ -1053,7 +1069,7 @@ impl Shell {
             self.notifications.post(
                 "workbench-layout",
                 notifications::Severity::Warning,
-                "布局设置未保存",
+                crate::i18n::Message::Resource("shell.layoutNotSaved"),
                 error,
                 None,
             );
@@ -1070,7 +1086,7 @@ impl Shell {
             self.notifications.post(
                 "split-axis",
                 notifications::Severity::Warning,
-                "分屏方向未保存",
+                crate::i18n::Message::Resource("shell.splitDirectionNotSaved"),
                 error,
                 None,
             );
@@ -1147,7 +1163,7 @@ impl Shell {
             self.notifications.post(
                 "theme",
                 notifications::Severity::Warning,
-                "主题设置未保存",
+                crate::i18n::Message::Resource("shell.themeNotSaved"),
                 error,
                 None,
             );
@@ -1155,12 +1171,15 @@ impl Shell {
     }
 
     fn new() -> Rc<Self> {
+        let settings = Rc::new(settings::Settings::new());
+        let language = settings.clone();
+        crate::i18n::provide(computed(move || language.ui_language()));
         let s = Rc::new(Self {
             owner: Owner::current(),
             window: current_window(),
             docs: signal(vec![]),
             active: signal(0),
-            settings: Rc::new(settings::Settings::new()),
+            settings,
             settings_view: Rc::new(settings_view::SettingsView::new()),
             settings_tab: signal(SettingsTab::Closed),
             session: RefCell::new(None),
@@ -1292,29 +1311,6 @@ impl Shell {
         goto_line::install(&s);
         language_picker::install(&s);
         text_transform_panel::install(&s);
-        let mode_shell = Rc::downgrade(&s);
-        effect(move || {
-            let Some(shell) = mode_shell.upgrade() else {
-                return;
-            };
-            if shell.markdown_body_accepts_mode_key() {
-                on_key_with(
-                    "mod+e",
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        for_focus: true,
-                        over_focused: true,
-                        repeat: false,
-                        ..Default::default()
-                    },
-                    move |_| {
-                        if shell.markdown_body_accepts_mode_key() {
-                            shell.run("texzi.markdown.toggleSource");
-                        }
-                    },
-                );
-            }
-        });
         let title_shell = Rc::downgrade(&s);
         effect(move || {
             if let Some(shell) = title_shell.upgrade() {
@@ -1367,19 +1363,37 @@ impl Shell {
             let _ = menus.active.get();
             let _ = menus.docs.get();
             let run = menus.clone();
+            let mut bindings = menus.settings.app_shortcuts();
+            // F11 is reserved by NSH's binding parser. Its native accelerator
+            // stays the only route, including during a recording.
+            if menus.settings_view.recording().is_some() {
+                bindings
+                    .0
+                    .insert(crate::native_menu::ZEN_COMMAND, vec!["f11".into()]);
+            }
             crate::native_menu::install(
-                Rc::new(move |id| run.run(id)),
-                |id| menus.blocked(id),
+                &bindings,
+                Rc::new(move |id| {
+                    if run.settings_view.recording().is_some() {
+                        if id == crate::native_menu::ZEN_COMMAND {
+                            run.settings_view.record(&run.settings, "f11");
+                        }
+                        return;
+                    }
+                    run.run(id)
+                }),
+                |id| {
+                    if menus.settings_view.recording().is_some()
+                        && id == crate::native_menu::ZEN_COMMAND
+                    {
+                        None
+                    } else {
+                        menus.blocked(id)
+                    }
+                },
                 &menus.writing_mode_checks(),
             );
         });
-        let shortcuts = s.clone();
-        bind_shell_shortcuts(Rc::new(move |id| {
-            if id != "texzi.navigation.spotlight" || shortcuts.open_title_menu.with(Option::is_none)
-            {
-                shortcuts.run(id);
-            }
-        }));
         let menus = s.clone();
         on_key(crate::native_menu::MENU_KEY, move |_| {
             menus.show_title_menu(None)
@@ -1396,14 +1410,6 @@ impl Shell {
             );
         }
         title_menu::bind_group_navigation(s.clone());
-        for index in 1..=8u8 {
-            let s = s.clone();
-            on_key(&format!("mod+{index}"), move |_| {
-                if !s.modal.get() && !s.current().is_some_and(|d| d.gate.busy()) {
-                    s.focus_group(index);
-                }
-            });
-        }
         let escape = s.clone();
         on_key("escape", move |_| escape.handle_escape());
         let source_escape = {
@@ -1440,6 +1446,7 @@ impl Shell {
                 },
             );
         });
+        shortcut_routes::install(&s);
         s
     }
     fn add_blank(&self) {
@@ -1480,6 +1487,20 @@ impl Shell {
                     + TITLE_MENU_WIDTH * MenuGroup::ALL.len() as f32
                     + TITLE_SEARCH_GAP
                     + 64.0
+    }
+
+    fn bookshelf_path_row(&self) -> bool {
+        // The title menu can still fit when there is no longer room between
+        // the workspace group and the shelf controls for a usable leaf.
+        const BOOKSHELF_ACTIONS: f32 = 28.0 + workbench_chrome::SPLIT_CONTROL_WIDTH + 4.0 + 28.0;
+        const PATH_MIN: f32 = 208.0;
+        self.is_bookshelf()
+            && (self.compact_menu()
+                || self.title_room()
+                    - TITLE_ICON_WIDTH
+                    - self.title_workspace_slot()
+                    - BOOKSHELF_ACTIONS
+                    < PATH_MIN)
     }
 
     fn title_workspace_slot(&self) -> f32 {
@@ -1580,8 +1601,16 @@ impl Shell {
         let blocked = |id: &str| self.blocked(id);
         let checks = self.writing_mode_checks();
         let mut entries = match group {
-            Some(group) => crate::native_menu::entries(group, &run, &blocked, &checks),
-            None => crate::native_menu::groups(&run, &blocked, &checks),
+            Some(group) => crate::native_menu::entries(
+                &self.settings.app_shortcuts(),
+                group,
+                &run,
+                &blocked,
+                &checks,
+            ),
+            None => {
+                crate::native_menu::groups(&self.settings.app_shortcuts(), &run, &blocked, &checks)
+            }
         };
         if group.is_none() && self.compact_menu() {
             use nsh_core::element::desktop::MenuItem;
@@ -1590,14 +1619,20 @@ impl Shell {
             let files = self.clone();
             let search = self.clone();
             entries.push(MenuItem::separator());
-            entries.push(MenuItem::new("资源管理器").on_select(move || files.toggle_files()));
+            entries.push(
+                MenuItem::new(crate::i18n::text("titlemenu.explorer"))
+                    .on_select(move || files.toggle_files()),
+            );
             if blocked("texzi.find.inFolder").is_none() {
                 entries.push(
-                    MenuItem::new("文件夹搜索")
+                    MenuItem::new(crate::i18n::text("titlemenu.folderSearch"))
                         .on_select(move || search.run("texzi.find.inFolder")),
                 );
             }
-            entries.push(MenuItem::new("设置").on_select(move || settings.show_settings()));
+            entries.push(
+                MenuItem::new(crate::i18n::text("common.settings"))
+                    .on_select(move || settings.show_settings()),
+            );
         }
         let at = point(
             px(TITLE_ICON_WIDTH
@@ -1697,6 +1732,7 @@ impl Shell {
             wrap,
             tab_size: self.owner.run(|| signal(None)),
             retained_scroll: self.owner.run(|| signal(None)),
+            source_anchor: Cell::new(None),
             folded_blocks: RefCell::new(None),
             auto_save: self.owner.run(|| Rc::new(auto_save::State::new())),
             pending_mode: self.owner.run(|| signal(None)),
@@ -1847,76 +1883,77 @@ impl Shell {
             return text_transform_panel::command_block_reason(self);
         }
         if id == crate::native_menu::OUTLINE_COMMAND && !outline_panel::command_available(self) {
-            return Some("请先打开 Markdown 富文本或代码文档。".into());
+            return Some(crate::i18n::text("shell.openRichMarkdownOrADocumentFirst").into());
         }
         if id == "texzi.view.openPagedPreview" && !large_file::current_page_available(self) {
             return Some(NO_PAGED_PREVIEW.into());
         }
         if id == "texzi.view.toggleFullScreen" && self.zen_window.changing.get() {
-            return Some("正在切换禅模式。".into());
+            return Some(crate::i18n::text("shell.switchingZenMode").into());
         }
         if id == "texzi.view.toggleFullScreen" && self.zen.get() {
-            return Some("请先退出禅模式。".into());
+            return Some(crate::i18n::text("shell.exitZenModeFirst").into());
         }
         if self.settings_blocks_command(id) {
-            return Some("请先切回文档".into());
+            return Some(crate::i18n::text("shell.switchBackToADocumentFirst").into());
         }
         if self.current().is_some_and(|doc| !doc.editable_body_ready())
             && large_file::requires_editable(id)
+            && !self
+                .current()
+                .is_some_and(|doc| doc.large.as_ref().is_some_and(|file| file.page_command(id)))
         {
-            return Some("此标签尚未载入完整编辑模型，分页内容仅供查看和复制。".into());
+            return Some(crate::i18n::text("shell.theFullDocumentIsNotAndCopied").into());
         }
         if id == line_endings::COMMAND {
             let doc = match self.current() {
                 Some(doc) => doc,
-                None => return Some("没有活动文档".into()),
+                None => return Some(crate::i18n::text("shell.noActiveDocument").into()),
             };
             if [self.primary(), self.split.get()]
                 .into_iter()
                 .flatten()
                 .any(|view| view.id == doc.id && view.gate.busy())
             {
-                return Some("请先完成或取消中文组合".into());
+                return Some(crate::i18n::text("draftclose.finishOrCancelCompositionFirst").into());
             }
         }
         if find_panel::Toggle::command(id).is_some() && !find_panel::is_open(&self.panel.get()) {
-            return Some("请先打开文内查找".into());
+            return Some(crate::i18n::text("shell.openFindFirst").into());
         }
         if id == "texzi.editor.toggleWrap"
             && self.current().is_some_and(|doc| doc.source_wrap_limited())
         {
-            return Some("大文档已暂时关闭自动换行，设置保持原值。".into());
+            return Some(crate::i18n::text("shell.wrappingIsTemporarilyOffForIsUnchanged").into());
         }
         if matches!(id, "texzi.markdown.toggleSource" | COPY_MARKDOWN)
             && !self.current().is_some_and(|doc| doc.is_markdown())
         {
-            return Some("当前文档未采用 Markdown 语言模式。".into());
+            return Some(crate::i18n::text("shell.thisDocumentIsNotInMarkdownMode").into());
         }
         if self.current().is_some_and(|d| d.gate.busy()) {
-            return Some("请先完成或取消中文组合".into());
+            return Some(crate::i18n::text("draftclose.finishOrCancelCompositionFirst").into());
         }
         if id == crate::rich_links::OPEN_COMMAND {
             return self.current().map_or_else(
-                || Some("没有活动文档".into()),
+                || Some(crate::i18n::text("shell.noActiveDocument").into()),
                 |doc| doc.gate.current_link_block_reason(),
             );
         }
         if matches!(id, "texzi.group.splitRight" | "texzi.group.splitDown")
             && self.split.get().is_some()
         {
-            return Some(
-                "当前实现只有两个编辑组，继续新建组尚未完成；本次未新增组，也不改变原分屏方向。"
-                    .into(),
-            );
+            return Some(crate::i18n::text("shell.onlyTwoEditorGroupsAreUnchanged").into());
         }
         if self.routes_rich_command(id) {
             let doc = match self.current() {
                 Some(doc) => doc,
-                None => return Some("没有活动文档".into()),
+                None => return Some(crate::i18n::text("shell.noActiveDocument").into()),
             };
             return crate::rich_commands::availability(&doc.gate, &doc.source, id, true).err();
         }
-        (!supported(id)).then(|| "此命令尚未完成接线，当前文档保持原样。".into())
+        (!supported(id))
+            .then(|| crate::i18n::text("shell.thisCommandIsUnavailableYourNotChanged").into())
     }
     fn explain(self: &Rc<Self>, title: &str, message: &str) {
         self.notice.set(message.into());
@@ -1935,7 +1972,7 @@ impl Shell {
                 nsh_base::alert_dialog()
                     .title(title.to_owned())
                     .description(message.to_owned())
-                    .action("ok", "知道了")
+                    .action("ok", crate::i18n::text("shell.ok"))
                     .close_on_escape(true)
                     .show()
             },
@@ -1964,7 +2001,7 @@ impl Shell {
         }
         self.quick_scanning.set(false);
         if explain {
-            let message = "已取消目录扫描；已打开和最近文件仍可选择";
+            let message = crate::i18n::text("shell.scanCanceledOpenAndRecentRemainAvailable");
             self.quick_notice.set(message.into());
             self.notice.set(message.into());
         }
@@ -1975,14 +2012,14 @@ impl Shell {
         self.quick_origin.set(root.clone());
         let Some(root) = root else {
             self.quick_notice
-                .set("未打开文件夹；可搜索已打开和本次会话最近文件".into());
+                .set(crate::i18n::text("shell.noFolderOpenSearchOpenThisSession").into());
             return;
         };
         let cancel = Arc::new(AtomicBool::new(false));
         *self.quick_cancel.borrow_mut() = Some(cancel.clone());
         self.quick_scanning.set(true);
         self.quick_notice
-            .set("正在列出当前文件夹的文件；可以先搜索已打开和最近文件".into());
+            .set(crate::i18n::text("shell.scanningThisFolderOpenAndAlreadyAvailable").into());
         let worker_root = root.clone();
         let worker_cancel = cancel.clone();
         let limits = crate::quick_open::ScanLimits::default();
@@ -2017,21 +2054,24 @@ impl Shell {
         match result {
             Ok(report) => {
                 if let Some(error) = report.errors.first() {
-                    self.notice.set(format!("部分目录候选无法读取：{error}"));
+                    self.notice
+                        .set(crate::i18n::format("shell.scanError", &[("error", &error)]));
                 }
                 if report.limited && !report.cancelled {
                     self.notifications.post_scoped_warning(
                         "quick-scan-limit",
                         root,
-                        "目录扫描已达上限",
-                        "已达到目录扫描上限，部分结果未列出。",
+                        crate::i18n::Message::Resource("shell.folderScanLimitReached"),
+                        crate::i18n::Message::Resource(
+                            "shell.folderScanLimitReachedSomeWereOmitted",
+                        ),
                     );
                 }
                 self.quick_notice.set(SearchStatus::quick(&report, limits));
                 self.quick_files.set(report.files);
             }
             Err(error) => {
-                let message = format!("目录候选扫描失败：{error}");
+                let message = crate::i18n::format("shell.scanFailed", &[("error", &error)]);
                 self.quick_notice.set(message.clone().into());
                 self.notice.set(message);
             }
@@ -2041,12 +2081,12 @@ impl Shell {
         let path = match path.canonicalize() {
             Ok(p) => p,
             Err(e) => {
-                self.explain("无法打开文件", &e.to_string());
+                self.explain(crate::i18n::text("shell.cannotOpenFile"), &e.to_string());
                 return;
             }
         };
         if let Err(error) = self.open_canonical_file(path) {
-            self.explain("读取失败", &error);
+            self.explain(crate::i18n::text("shell.readFailed"), &error);
         } else {
             self.close_navigation_drawer();
         }
@@ -2071,7 +2111,7 @@ impl Shell {
         defer_restored_rich: bool,
     ) -> Result<Rc<Document>, String> {
         if self.folder_replace.reserves(&path, None) || self.handoff_pending.get() {
-            return Err("此文件正在执行替换、撤回或标签交接，请稍后再打开。".into());
+            return Err(crate::i18n::text("shell.waitForReplacementUndoOrThisFile").into());
         }
         let opened = save_status::opened_document(self, &path).or_else(|| {
             let destination = file_location::FileLocation::pin(&path).ok()?;
@@ -2090,20 +2130,21 @@ impl Shell {
             if texzi_document::files::paged::FileSource::open(&path)
                 .is_ok_and(|file| self.folder_replace.reserves(&path, Some(&file)))
             {
-                return Err("此文件正在执行跨文件替换或撤回，请稍后再打开。".into());
+                return Err(crate::i18n::text("shell.waitForCrossFileReplacementThisFile").into());
             }
             self.remember(&path);
             if !self.focus_open_document(doc.id) {
-                return Err("当前窗口暂不能切换已打开的标签。".into());
+                return Err(crate::i18n::text("shell.thisWindowCannotSwitchTabsRightNow").into());
             }
             return Ok(doc);
         }
         let file =
             texzi_document::files::paged::FileSource::open(&path).map_err(|e| e.to_string())?;
         if self.folder_replace.reserves(&path, Some(&file)) {
-            return Err("此文件正在执行跨文件替换或撤回，请稍后再打开。".into());
+            return Err(crate::i18n::text("shell.waitForCrossFileReplacementThisFile").into());
         }
         if file.len >= LARGE_BYTES
+            || large_file::pages::has_record(&path)
             || restored_view.is_some()
                 && session_recovery::restoring_archived_original(self, self.next.get(), &path)
         {
@@ -2159,7 +2200,10 @@ impl Shell {
     fn open_folder(self: &Rc<Self>, path: &Path) {
         match resolve_workspace_root(path) {
             Ok(path) => self.show_folder(path),
-            Err(error) => self.explain("无法打开文件夹", &error.to_string()),
+            Err(error) => self.explain(
+                crate::i18n::text("shell.cannotOpenFolder"),
+                &error.to_string(),
+            ),
         }
     }
 
@@ -2209,20 +2253,23 @@ impl Shell {
         self.failed_root.set(None);
         let shell = Rc::downgrade(self);
         let reopen = previous_root.map(|path| {
-            notifications::Action::new("重新打开文件夹", move || {
-                if let Some(shell) = shell.upgrade()
-                    && shell.root.get().is_none()
-                    && shell.failed_root.get().is_none()
-                {
-                    shell.load_window_workspace(&path, false);
-                }
-            })
+            notifications::Action::new(
+                crate::i18n::Message::Resource("shell.reopenFolder"),
+                move || {
+                    if let Some(shell) = shell.upgrade()
+                        && shell.root.get().is_none()
+                        && shell.failed_root.get().is_none()
+                    {
+                        shell.load_window_workspace(&path, false);
+                    }
+                },
+            )
         });
         self.notifications.post(
             "workspace-close",
             notifications::Severity::Info,
-            "已关闭文件夹",
-            "已打开标签保持不变。",
+            crate::i18n::Message::Resource("shell.folderClosed"),
+            crate::i18n::Message::Resource("shell.openTabsAreUnchanged"),
             reopen,
         );
     }
@@ -2278,7 +2325,7 @@ impl Shell {
             self.notifications.post(
                 "startup-targets",
                 notifications::Severity::Error,
-                "部分启动目标未打开或定位",
+                crate::i18n::Message::Resource("shell.someLaunchTargetsCouldNotOrLocated"),
                 failures.join("\n"),
                 None,
             );
@@ -2329,7 +2376,10 @@ impl Shell {
             |root| self.show_folder(root),
         );
         if !outcome.failures.is_empty() {
-            self.explain("部分拖入项未打开", &outcome.failures.join("\n"));
+            self.explain(
+                crate::i18n::text("shell.someDroppedItemsCouldNotBeOpened"),
+                &outcome.failures.join("\n"),
+            );
         }
         outcome
     }
@@ -2356,16 +2406,26 @@ impl Shell {
                         }
                     }
                 }
-                Ok(None) => s.notice.set("已取消打开，文档保持不变".into()),
+                Ok(None) => s
+                    .notice
+                    .set(crate::i18n::text("shell.openCanceledDocumentUnchanged").into()),
                 Err(e) => s.explain(
-                    "原生打开请求失败",
-                    &format!("{e}\n未读取或写入文件；原生文件请求仍待修复。"),
+                    crate::i18n::text("shell.nativeOpenRequestFailed"),
+                    &crate::i18n::format("shell.openFailure", &[("e", &e)]),
                 ),
             },
         );
     }
     fn save(self: &Rc<Self>, all: bool, save_as: bool) {
         if self.saving_explicitly.get() {
+            return;
+        }
+        if !all
+            && let Some(doc) = self.current()
+            && let Some(file) = &doc.large
+            && file.editing_pages()
+        {
+            file.save_current_page(self, save_as);
             return;
         }
         let targets = if all {
@@ -2384,7 +2444,8 @@ impl Shell {
                 .collect()
         };
         if targets.is_empty() {
-            self.notice.set("没有待保存的文档".into());
+            self.notice
+                .set(crate::i18n::text("shell.noDocumentToSave").into());
             return;
         }
         if targets.iter().any(|doc| doc.gate.busy())
@@ -2392,7 +2453,8 @@ impl Shell {
                 split.gate.busy() && targets.iter().any(|doc| doc.id == split.id)
             })
         {
-            self.notice.set("请先完成或取消中文组合".into());
+            self.notice
+                .set(crate::i18n::text("draftclose.finishOrCancelCompositionFirst").into());
             return;
         }
         let shell = self.clone();
@@ -2405,7 +2467,7 @@ impl Shell {
                 let result = shell.save_documents(targets, save_as).await;
                 shell.saving_explicitly.set(false);
                 if let Err(error) = result {
-                    shell.explain("保存失败", &error);
+                    shell.explain(crate::i18n::text("saveoverwrite.saveFailed"), &error);
                 }
             })
         });
@@ -2427,7 +2489,7 @@ impl Shell {
         let mut saved = 0;
         for doc in targets {
             if doc.large.is_some() {
-                return Err("只读分页或尚在加载的文件不能保存".into());
+                return Err(crate::i18n::text("shell.cannotSaveReadOnlyPagesStillLoading").into());
             }
             let original = doc.path.get();
             let mut choose_path = save_as || original.is_none();
@@ -2484,10 +2546,13 @@ impl Shell {
                     || texzi_document::files::paged::FileSource::open(path)
                         .is_ok_and(|file| self.folder_replace.reserves(path, Some(&file)))
                 {
-                    return Err("此文件正在执行跨文件替换或撤回，请稍后再保存。".into());
+                    return Err(
+                        crate::i18n::text("shell.waitForCrossFileReplacementBeforeSaving").into(),
+                    );
                 }
                 let replace = original.as_deref() == Some(path.as_path());
-                let pending_notice = format!("正在保存 {}", doc.name());
+                let pending_notice =
+                    crate::i18n::format("document.saving", &[("name", &doc.name())]);
                 self.notice.set(pending_notice.clone());
                 let result = match (&alias, &overwrite) {
                     (Some(proof), _) => {
@@ -2588,9 +2653,11 @@ impl Shell {
             .owner
             .run(|| {
                 nsh_base::alert_dialog()
-                    .title("当前编码无法保存部分字符")
-                    .action("utf8", "改存 UTF-8")
-                    .cancel("cancel", "取消")
+                    .title(crate::i18n::text(
+                        "shell.someCharactersCannotBeSavedThisEncoding",
+                    ))
+                    .action("utf8", crate::i18n::text("shell.saveAsUtf8"))
+                    .cancel("cancel", crate::i18n::text("common.cancel"))
                     .close_on_escape(true)
                     .show()
             })
@@ -2600,9 +2667,9 @@ impl Shell {
     fn show_cancelled_save(self: &Rc<Self>, saved: usize) {
         self.restore_editor_focus();
         self.notice.set(if saved == 0 {
-            "已取消保存".into()
+            crate::i18n::text("shell.saveCanceled").into()
         } else {
-            format!("已保存 {saved} 个文档，已取消剩余保存")
+            crate::i18n::format("shell.saveCancelled", &[("saved", &saved)])
         });
     }
     fn record_save(&self, doc: &Document, path: &Path, revision: Option<u64>, newer_edits: bool) {
@@ -2625,18 +2692,29 @@ impl Shell {
             return;
         }
         if self.folder_replace.in_progress() {
-            self.notice.set("跨文件替换或撤回完成后可关闭窗口。".into());
+            self.notice
+                .set(crate::i18n::text("shell.waitForCrossFileReplacementTheWindow").into());
             return;
         }
         if self.saving_explicitly.get() {
-            self.notice.set("保存完成后可关闭窗口".into());
+            self.notice
+                .set(crate::i18n::text("shell.waitForSavingToFinishTheWindow").into());
             return;
         }
         if self.auto_saving.get().is_some() {
-            self.notice.set("自动保存完成后可关闭窗口".into());
+            self.notice
+                .set(crate::i18n::text("shell.waitForAutoSaveToTheWindow").into());
             return;
         }
         if self.updates.handle_close(self) {
+            return;
+        }
+        if let Some(doc) = self.docs.with(|ds| {
+            ds.iter()
+                .find(|doc| doc.large.as_ref().is_some_and(|file| file.page_dirty()))
+                .cloned()
+        }) {
+            self.confirm_paged_close(doc, true);
             return;
         }
         let dirty = self.docs.with(|ds| {
@@ -2654,14 +2732,19 @@ impl Shell {
         // Its cleanup must not cancel the first pending confirmation.
         if session_recovery::can_keep_drafts(self) {
             let dialog = nsh_base::alert_dialog()
-                .title("关闭前保留未保存内容")
-                .description(format!(
-                    "{}\n可以将修改保留为恢复草稿，或放弃修改。",
-                    dirty.join("、")
+                .title(crate::i18n::text(
+                    "draftclose.keepUnsavedChangesBeforeClosing",
                 ))
-                .cancel("continue", "继续编辑")
-                .destructive("discard", "放弃并关闭")
-                .action("keep-drafts", "保留草稿并关闭")
+                .description(crate::i18n::format(
+                    "dialog.keepDrafts",
+                    &[("files", &dirty.join("、"))],
+                ))
+                .cancel("continue", crate::i18n::text("draftclose.keepEditing"))
+                .destructive("discard", crate::i18n::text("draftclose.discardAndClose"))
+                .action(
+                    "keep-drafts",
+                    crate::i18n::text("draftclose.keepDraftAndClose"),
+                )
                 .close_on_escape(true);
             await_shell_modal(
                 &self.owner,
@@ -2680,7 +2763,10 @@ impl Shell {
                         Ok(Some(Discard)) => s.finish_close(true),
                         Ok(_) => s.restore_editor_focus(),
                         Err(error) => {
-                            s.notice.set(format!("未能确认关闭窗口 · {error}"));
+                            s.notice.set(crate::i18n::format(
+                                "shell.closeFailed",
+                                &[("error", &error)],
+                            ));
                             s.restore_editor_focus();
                         }
                     }
@@ -2693,13 +2779,15 @@ impl Shell {
             self.modal.clone(),
             || {
                 nsh_base::alert_dialog()
-                    .title("关闭前保留未保存内容")
-                    .description(format!(
-                        "{}\n关闭将丢失这些未保存的修改。",
-                        dirty.join("、")
+                    .title(crate::i18n::text(
+                        "draftclose.keepUnsavedChangesBeforeClosing",
                     ))
-                    .cancel("cancel", "继续编辑")
-                    .destructive("discard", "放弃并关闭")
+                    .description(crate::i18n::format(
+                        "dialog.loseChanges",
+                        &[("files", &dirty.join("、"))],
+                    ))
+                    .cancel("cancel", crate::i18n::text("draftclose.keepEditing"))
+                    .destructive("discard", crate::i18n::text("draftclose.discardAndClose"))
                     .close_on_escape(true)
                     .show()
             },
@@ -2712,7 +2800,8 @@ impl Shell {
     fn close_with_drafts(self: &Rc<Self>) {
         let shell = self.clone();
         self.modal.set(true);
-        self.notice.set("正在保留草稿…".into());
+        self.notice
+            .set(crate::i18n::text("shell.keepingDraft").into());
         self.owner.run(|| {
             spawn(async move {
                 let result = session_recovery::finish_retaining_drafts(&shell).await;
@@ -2720,7 +2809,10 @@ impl Shell {
                 match result {
                     Ok(()) => shell.window.close(),
                     Err(error) => {
-                        shell.notice.set(format!("草稿未能保留 · {error}"));
+                        shell.notice.set(crate::i18n::format(
+                            "shell.draftFailed",
+                            &[("error", &error)],
+                        ));
                         shell.restore_editor_focus();
                     }
                 }
@@ -2730,7 +2822,10 @@ impl Shell {
     fn finish_close(self: &Rc<Self>, discard_dirty: bool) {
         match session_recovery::finish(self, discard_dirty) {
             Ok(()) => self.window.close(),
-            Err(error) if discard_dirty => self.explain("无法更新恢复记录", &error.to_string()),
+            Err(error) if discard_dirty => self.explain(
+                crate::i18n::text("shell.cannotUpdateRecoveryRecord"),
+                &error.to_string(),
+            ),
             Err(error) => {
                 log::warn!("关闭时未能写入会话记录：{error}");
                 self.window.close();
@@ -2770,12 +2865,14 @@ impl Shell {
             return;
         }
         if self.saving_explicitly.get() {
-            self.notice.set("保存完成后可关闭标签".into());
+            self.notice
+                .set(crate::i18n::text("shell.waitForSavingToFinishTheTab").into());
             tab_actions::close_finished(self, target, false);
             return;
         }
         if self.auto_saving.get() == Some(id) {
-            self.notice.set("自动保存完成后可关闭此标签".into());
+            self.notice
+                .set(crate::i18n::text("shell.waitForAutoSaveToThisTab").into());
             tab_actions::close_finished(self, target, false);
             return;
         }
@@ -2784,7 +2881,8 @@ impl Shell {
             return;
         };
         if doc.gate.busy() {
-            self.notice.set("请先完成或取消中文组合".into());
+            self.notice
+                .set(crate::i18n::text("draftclose.finishOrCancelCompositionFirst").into());
             tab_actions::close_finished(self, target, false);
             return;
         }
@@ -2803,6 +2901,10 @@ impl Shell {
             return;
         }
         if doc.needs_close_confirmation() {
+            if doc.large.as_ref().is_some_and(|file| file.page_dirty()) {
+                self.confirm_paged_close(doc, false);
+                return;
+            }
             if doc.large.is_some() || doc.source.is_recovered_draft() {
                 self.confirm_recovered_close(doc);
                 return;
@@ -2831,7 +2933,7 @@ impl Shell {
                 self.closed.borrow_mut().push(closed);
             }
             self.notice
-                .set("此文件正在执行跨文件替换或撤回，请稍后再重新打开。".into());
+                .set(crate::i18n::text("shell.waitForCrossFileReplacementThisFileLabel").into());
             return;
         }
         match closed {
@@ -2847,7 +2949,7 @@ impl Shell {
                         .and_then(|path| self.open_canonical_with_view(path, Some(view)));
                     if let Err(error) = opened {
                         self.closed.borrow_mut().push(ClosedTab::Document(doc));
-                        self.explain("无法重新打开文件", &error);
+                        self.explain(crate::i18n::text("shell.cannotReopenFile"), &error);
                     }
                     return;
                 }
@@ -2875,10 +2977,12 @@ impl Shell {
                     .and_then(|path| self.open_canonical_file(path));
                 if let Err(error) = result {
                     self.closed.borrow_mut().push(ClosedTab::File(path));
-                    self.explain("无法重新打开文件", &error);
+                    self.explain(crate::i18n::text("shell.cannotReopenFile"), &error);
                 }
             }
-            None => self.notice.set("没有已关闭标签".into()),
+            None => self
+                .notice
+                .set(crate::i18n::text("shell.noClosedTabs").into()),
         }
     }
 
@@ -2941,7 +3045,14 @@ impl Shell {
         find_panel::navigate(self, previous);
     }
     fn source_action(&self, command: EditorCommand) -> Result<(), String> {
-        let doc = self.current().ok_or("没有活动文档")?;
+        let doc = self
+            .current()
+            .ok_or(crate::i18n::text("shell.noActiveDocument"))?;
+        if let Some(file) = &doc.large
+            && file.editing_pages()
+        {
+            return file.page_action(command, &doc);
+        }
         if command == EditorCommand::Undo || command == EditorCommand::Redo {
             return doc.gate.shell_history(command == EditorCommand::Undo);
         }
@@ -2979,17 +3090,17 @@ impl Shell {
             }
             if transferred && result.is_ok() {
                 self.notice
-                    .set("此操作已切换到纯文本；继续使用同一正文和撤销历史。".into());
+                    .set(crate::i18n::text("shell.switchedToPlainTextWithUndoHistory").into());
             }
             return result;
         }
         if doc.gate.rich_mode.get() {
-            return Err("请先切换到纯文本再执行此操作；当前富文本与选区已保留。".into());
+            return Err(crate::i18n::text("shell.switchToPlainTextFirstWerePreserved").into());
         }
         let api = doc
             .reference
             .api::<EditorApi>()
-            .ok_or("源码编辑区尚未就绪")?;
+            .ok_or(crate::i18n::text("shell.sourceEditorIsNotReady"))?;
         api.run(command);
         api.focus();
         Ok(())
@@ -2997,7 +3108,7 @@ impl Shell {
     fn split_editor(self: &Rc<Self>, down: bool) {
         if self.split.get().is_some() || self.settings_pane.get().is_some() {
             self.notice
-                .set("继续新建编辑组尚未完成，已保留当前两组和原布局".into());
+                .set(crate::i18n::text("shell.onlyTwoGroupsAreSupportedIsUnchanged").into());
             return;
         }
         let Some(doc) = self.current() else {
@@ -3048,7 +3159,8 @@ impl Shell {
             || document.gate.busy()
             || active.gate.busy()
         {
-            self.notice.set("所选标签当前不能拆分。".into());
+            self.notice
+                .set(crate::i18n::text("shell.thisTabCannotBeSplitRightNow").into());
             return;
         }
         if id == active.id {
@@ -3086,7 +3198,7 @@ impl Shell {
         let second = match self.secondary_document_view(doc) {
             Ok(second) => second,
             Err(e) => {
-                self.explain("无法拆分", &e);
+                self.explain(crate::i18n::text("shell.cannotSplit"), &e);
                 return None;
             }
         };
@@ -3131,6 +3243,7 @@ impl Shell {
             wrap,
             tab_size: doc.tab_size,
             retained_scroll: signal(None),
+            source_anchor: Cell::new(None),
             folded_blocks: RefCell::new(None),
             auto_save: doc.auto_save.clone(),
             pending_mode: signal(None),
@@ -3143,12 +3256,15 @@ impl Shell {
     }
     fn focus_group(&self, index: u8) {
         if index > 2 {
-            self.notice
-                .set(format!("编辑组 {index} 不存在，未创建新文档"));
+            self.notice.set(crate::i18n::format(
+                "shell.missingGroup",
+                &[("index", &index)],
+            ));
             return;
         }
         if index == 2 && self.visible_split().is_none() {
-            self.notice.set("编辑组 2 不存在，未创建新文档".into());
+            self.notice
+                .set(crate::i18n::text("shell.group2DoesNotExistWasCreated").into());
             return;
         }
         let next = if index == 2 {
@@ -3248,6 +3364,9 @@ impl Shell {
     }
 
     fn handle_escape(self: &Rc<Self>) {
+        if self.settings_view.cancel_recording() {
+            return;
+        }
         if self.escape_blocked() {
             return;
         }
@@ -3440,7 +3559,8 @@ impl Shell {
             return;
         }
         if self.current().is_some_and(|d| d.gate.busy()) {
-            self.notice.set("请先完成或取消中文组合".into());
+            self.notice
+                .set(crate::i18n::text("draftclose.finishOrCancelCompositionFirst").into());
             return;
         }
         if let Some(reason) = self.blocked(id) {
@@ -3458,7 +3578,7 @@ impl Shell {
                 }
                 return;
             }
-            self.explain("此动作暂不可用", &reason);
+            self.explain(crate::i18n::text("shell.actionUnavailable"), &reason);
             return;
         }
         self.owner.run(|| action(self));
@@ -3484,7 +3604,8 @@ impl Shell {
         self.quick_scope.set(scope);
         self.quick_composing.set(false);
         self.quick_files.set(vec![]);
-        self.quick_notice.set("正在准备文件候选".into());
+        self.quick_notice
+            .set(crate::i18n::text("shell.preparingFileResults").into());
         self.panel.set(SPOTLIGHT_PANEL.into());
     }
     fn routes_rich_command(&self, id: &str) -> bool {
@@ -3549,32 +3670,52 @@ impl Shell {
                 self.zen_window.reveal_folder_search();
                 self.panel.set("folder".into());
             }
-            "texzi.file.new"=>self.add_blank(),"texzi.file.open"=>self.pick(false),"texzi.folder.open"=>self.pick(true),
-            "texzi.file.save" => self.save(false,false),
-            "texzi.file.saveAs" => self.save(false,true),
+            "texzi.file.new" => self.add_blank(),
+            "texzi.file.open" => self.pick(false),
+            "texzi.folder.open" => self.pick(true),
+            "texzi.file.save" => self.save(false, false),
+            "texzi.file.saveAs" => self.save(false, true),
             line_endings::COMMAND => line_endings::open(self),
-            "texzi.file.saveAll" => self.save(true,false),
-            "texzi.folder.close"=>self.close_workspace(),
-            "texzi.window.close"=>self.close_window(),"texzi.tab.close"=> {
+            "texzi.file.saveAll" => self.save(true, false),
+            "texzi.folder.close" => self.close_workspace(),
+            "texzi.window.close" => self.close_window(),
+            "texzi.tab.close" => {
                 let target = if self.settings_active() {
                     tab_actions::Target::Settings
-                } else if let Some(doc) = self.visible_split().filter(|_| self.second_active.get()) {
+                } else if let Some(doc) = self.visible_split().filter(|_| self.second_active.get())
+                {
                     tab_actions::Target::Secondary(doc.id)
                 } else {
                     tab_actions::Target::Document(self.active.get())
                 };
                 tab_actions::request_close(self, target);
+            }
+            "texzi.window.new" => match session_recovery::spawn_blank_window() {
+                Ok(()) => self.notifications.post(
+                    "new-window",
+                    notifications::Severity::Success,
+                    crate::i18n::Message::Resource("shell.openedANewTexziWindow"),
+                    "",
+                    None,
+                ),
+                Err(e) => self.explain(
+                    crate::i18n::text("shell.cannotOpenANewWindow"),
+                    &e.to_string(),
+                ),
             },
-            "texzi.window.new"=>match session_recovery::spawn_blank_window(){Ok(())=>self.notifications.post("new-window", notifications::Severity::Success, "已启动新的 Texzi 窗口", "", None),Err(e)=>self.explain("新建窗口失败",&e.to_string())},
-            "texzi.group.splitRight"|"texzi.group.splitDown"=>self.split_editor(id.ends_with("Down")),
-            "texzi.group.joinAll"=>{
+            "texzi.group.splitRight" | "texzi.group.splitDown" => {
+                self.split_editor(id.ends_with("Down"))
+            }
+            "texzi.group.joinAll" => {
                 self.leave_second_group();
                 self.settings_pane.set(None);
-                self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());
-            },
-            "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
-            "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
-            "texzi.sidebar.toggle"=> {
+                self.notice.set(
+                    crate::i18n::text("shell.mergedIntoOneGroupDocumentHistoryUnchanged").into(),
+                );
+            }
+            "texzi.tab.reopenClosed" => self.reopen_closed_tab(),
+            "texzi.tab.next" | "texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
+            "texzi.sidebar.toggle" => {
                 workspace_motion::library_transition();
                 if self.toolbox_visible() {
                     self.dismiss_toolbox();
@@ -3586,40 +3727,92 @@ impl Shell {
                         self.restore_editor_focus();
                     }
                 }
-            },
-            "texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前纯文本视图：自动换行已开启"}else{"当前纯文本视图：自动换行已关闭"}.into());},
-            "texzi.view.pageZoomIn" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::In); },
-            "texzi.view.pageZoomOut" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::Out); },
-            "texzi.view.pageZoomReset" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::Reset); },
-            "texzi.view.toggleZen"=>self.toggle_zen(),
-            crate::native_menu::TYPEWRITER_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Typewriter),
-            crate::native_menu::WRITING_SPOTLIGHT_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Spotlight),
+            }
+            "texzi.editor.toggleWrap" => {
+                if let Some(doc) = self.current() {
+                    let wrap = !self.source_wrap(&doc);
+                    doc.wrap.set(Some(wrap));
+                    self.notice.set(
+                        if wrap {
+                            crate::i18n::text("shell.wordWrapOnInThisTextView")
+                        } else {
+                            crate::i18n::text("shell.wordWrapOffInThisTextView")
+                        }
+                        .into(),
+                    );
+                }
+            }
+            "texzi.view.pageZoomIn" => {
+                workspace_motion::page_zoom(self, workspace_motion::Zoom::In);
+            }
+            "texzi.view.pageZoomOut" => {
+                workspace_motion::page_zoom(self, workspace_motion::Zoom::Out);
+            }
+            "texzi.view.pageZoomReset" => {
+                workspace_motion::page_zoom(self, workspace_motion::Zoom::Reset);
+            }
+            "texzi.view.toggleZen" => self.toggle_zen(),
+            crate::native_menu::TYPEWRITER_COMMAND => {
+                self.toggle_writing_mode(writing_modes::Mode::Typewriter)
+            }
+            crate::native_menu::WRITING_SPOTLIGHT_COMMAND => {
+                self.toggle_writing_mode(writing_modes::Mode::Spotlight)
+            }
             crate::native_menu::OUTLINE_COMMAND => outline_panel::toggle(self),
-            "texzi.view.exitZen"=>self.set_zen(false),
-            "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
-            "texzi.commandPalette.open"=>self.open_spotlight(QuickScope::Commands),
-            "texzi.navigation.spotlight"=>self.open_spotlight(QuickScope::All),
-            "texzi.navigation.quickOpen"=>self.open_spotlight(QuickScope::Files),
-            "texzi.settings.open"=>{self.settings_view.open_appearance();self.open_settings(true);},
-            "texzi.view.openPagedPreview"=>large_file::show_current_page(self),
+            "texzi.view.exitZen" => self.set_zen(false),
+            "texzi.view.toggleFullScreen" => self.toggle_plain_full_screen(),
+            "texzi.commandPalette.open" => self.open_spotlight(QuickScope::Commands),
+            "texzi.navigation.spotlight" => self.open_spotlight(QuickScope::All),
+            "texzi.navigation.quickOpen" => self.open_spotlight(QuickScope::Files),
+            "texzi.settings.open" => {
+                self.settings_view.open_appearance();
+                self.open_settings(true);
+            }
+            "texzi.view.openPagedPreview" => large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
             text_transform_panel::COMMAND => text_transform_panel::open(self),
-            crate::rich_links::OPEN_COMMAND => if let Some(doc) = self.current()
-                && let Err(message) = doc.gate.open_current_link()
-            {
-                self.notice.set(message);
-            },
-            "texzi.group.focusIndex"=>self.panel.set("groups".into()),
-            "texzi.markdown.toggleSource"=>if let Some(doc)=self.current(){let target = !doc.displayed_rich(); self.choose_editor_mode(doc, target);},
-            "texzi.find.open"=>find_panel::open(self,false),
-            "texzi.find.next"=>self.find(false),"texzi.find.previous"=>self.find(true),"texzi.find.close"=>self.close_panel(),
-            "texzi.find.replaceOne"|"texzi.find.replaceAll"=>find_panel::replace(self,id.ends_with("All")),
-            "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get())=>find_panel::select_all(self),
-            "texzi.find.selectAllMatches"=>find_panel::select_all(self),
-            "texzi.appearance.light"=>self.set_theme("light"),"texzi.appearance.dark"=>self.set_theme("dark"),
-            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开命令面板（Spotlight）。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出禅模式。Esc 先处理当前编辑操作或浮层，空闲时退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
-            "texzi.help.about"=>self.explain("关于 texzi","texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。"),
-            _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
+            crate::rich_links::OPEN_COMMAND => {
+                if let Some(doc) = self.current()
+                    && let Err(message) = doc.gate.open_current_link()
+                {
+                    self.notice.set(message);
+                }
+            }
+            "texzi.group.focusIndex" => self.panel.set("groups".into()),
+            "texzi.markdown.toggleSource" => {
+                if let Some(doc) = self.current() {
+                    let target = !doc.displayed_rich();
+                    self.choose_editor_mode(doc, target);
+                }
+            }
+            "texzi.find.open" => find_panel::open(self, false),
+            "texzi.find.next" => self.find(false),
+            "texzi.find.previous" => self.find(true),
+            "texzi.find.close" => self.close_panel(),
+            "texzi.find.replaceOne" | "texzi.find.replaceAll" => {
+                find_panel::replace(self, id.ends_with("All"))
+            }
+            "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get()) => {
+                find_panel::select_all(self)
+            }
+            "texzi.find.selectAllMatches" => find_panel::select_all(self),
+            "texzi.appearance.light" => self.set_theme("light"),
+            "texzi.appearance.dark" => self.set_theme("dark"),
+            "texzi.help.guide" => self.explain(
+                crate::i18n::text("shell.userGuide"),
+                &shortcut_routes::guide(&self.settings),
+            ),
+            "texzi.help.about" => self.explain(
+                crate::i18n::text("shell.aboutTexzi"),
+                crate::i18n::text("shell.texziANativeWindowsEditorCodeSnippets"),
+            ),
+            _ => {
+                if let Some(command) = source_command(id) {
+                    if let Err(e) = self.source_action(command) {
+                        self.notice.set(e);
+                    }
+                }
+            }
         }
     }
     fn markdown_body_accepts_mode_key(&self) -> bool {
@@ -3787,7 +3980,8 @@ impl Shell {
                     return;
                 }
                 let code_block = doc.controls.code.can_indent_here();
-                let actions = FORMAT_ACTIONS.iter().copied().map(|(label, action)| {
+                let actions = FORMAT_ACTIONS.iter().copied().map(|(key, action)| {
+                    let label = crate::i18n::text(key);
                     let action = match action {
                         FormatAction::Indent(outdent) if !code_block => {
                             FormatAction::Command(if outdent {
@@ -3869,8 +4063,10 @@ impl Shell {
                 let entries = std::iter::once(None)
                     .chain((1..=8).map(Some))
                     .map(|width| {
-                        let label = width
-                            .map_or_else(|| "继承设置".to_owned(), |width| format!("{width} 列"));
+                        let label = width.map_or_else(
+                            || crate::i18n::text("shell.useSettings").to_owned(),
+                            |width| crate::i18n::format("shell.columns", &[("width", &width)]),
+                        );
                         let label = if width == selected {
                             format!("✓ {label}")
                         } else {
@@ -4071,6 +4267,8 @@ fn source_editor_unmounted(laid_out: Signal<bool>, focus: Signal<Option<bool>>) 
 }
 
 fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    let shortcut_settings = s.settings.clone();
+    let shortcut_table = computed(move || shortcut_settings.app_shortcuts());
     let handoff = s.handoff_pending;
     let spacing = s.settings.clone();
     let spacing_gate = doc.gate.clone();
@@ -4151,9 +4349,19 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
     let reading_progress = fullscreen_zen::reading_progress(&s);
     let document_chrome = fullscreen_zen::document_chrome_fraction(&s);
     let has_toolbar = computed(move || can_show_mode_button(&toolbar_visible_doc));
-    let toolbar_visible = computed(move || !zen.get() && has_toolbar.get());
+    let switch_shell = s.clone();
+    let switch_doc = doc.clone();
+    let shelf = computed({
+        let s = s.clone();
+        move || s.is_bookshelf()
+    });
+    let show_switch = computed(move || !zen.get() && has_toolbar.get());
+    let shelf_open = computed(move || shelf.get() && rich_mode.get() && show_switch.get());
+    let shelf_progress = mode_switch::progress(shelf_open, 220);
+    let toolbar_visible =
+        computed(move || show_switch.get() && (rich_mode.get() || shelf_progress.get() > 0.0));
     let toolbar_inset = computed(move || {
-        px(if has_toolbar.get() {
+        px(if has_toolbar.get() && (rich_mode.get() || shelf.get()) {
             rich_toolbar::HEIGHT * document_chrome()
         } else {
             0.0
@@ -4222,7 +4430,10 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
         width: px(0.0),
         height: px(0.0),
     });
-    let wide_paper = computed(move || paper_size.get().width.0 >= 600.0 && !zen.get());
+    let path_mode = computed(move || !shelf.get() && !rich_mode.get());
+    let mode_space = computed(move || {
+        paper_size.get().width.0 - 16.0 - if path_mode.get() { 30.0 } else { 0.0 }
+    });
     let table_display_width = computed(move || {
         let width = paper_size.get().width.0 - horizontal_inset.get() * 2.0 - gutter_width();
         (width > 0.0 && !zen.get()).then(|| px(width))
@@ -4290,8 +4501,8 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                     ))
                     .child(
                         text(move || match (dirty.get(), path.with(Option::is_some)) {
-                            (true, _) => "未保存",
-                            (false, true) => "已保存",
+                            (true, _) => crate::i18n::text("savestatus.unsaved"),
+                            (false, true) => crate::i18n::text("savestatus.saved"),
                             (false, false) => "",
                         })
                         .text_color(move || {
@@ -4450,12 +4661,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             .unwrap_or_default()
                                     })
                                     .on_block_menu_request(block_menu)
-                                    .application_shortcuts({
-                                        let mut strokes =
-                                            crate::native_menu::application_shortcuts();
-                                        strokes.push("mod+e".into());
-                                        strokes
-                                    })
+                                    .application_shortcuts(move || shortcut_table.with(shortcut_routes::rich_keys))
                                     .content_padding(move || {
                                         let progress = reading_progress();
                                         let inset = px(rich_padding());
@@ -4542,7 +4748,9 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());
                 classes.active_line = Some("bg-(--paper-active-line)".into());
                 let editor = nsh_base::editor::editor()
+                    .application_shortcuts(move || shortcut_table.with(shortcut_routes::retired_editor_keys))
                     .initial_scroll_offset(initial_scroll)
+                    .initial_scroll_anchor(source_restore.source_anchor.get())
                     .middle_button_rectangle(true)
                     .native_overlay_scrollbar(true)
                     .read_only(move || handoff.get())
@@ -4721,18 +4929,59 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             )
                             .style_when(move || document_chrome() == 0.0, |style| style.invisible())
                             .z_index(4)
+                            .style_when(
+                                move || shelf.get(),
+                                |v| {
+                                    v.left(move || {
+                                        px((paper_size.get().width.0 - 72.0).max(0.0)
+                                            * (1.0 - shelf_progress.get()))
+                                    })
+                                    .overflow_hidden()
+                                },
+                            )
+                            .style_when(
+                                move || !rich_mode.get(),
+                                |v| v.pointer_events(PointerEvents::None),
+                            )
+                            .accessibility_elements_hidden(move || !rich_mode.get())
                             .child(rich_toolbar::toolbar(
                                 toolbar_shell.clone(),
                                 toolbar_doc.clone(),
                                 second,
-                                wide_paper,
                             ))
                     },
                 )),
         )
+        .child(when(
+            move || show_switch.get(),
+            move || {
+                // Move the measured hit target with the icons, including UIA bounds.
+                let in_path = mode_switch::progress(path_mode, 180);
+                mode_switch::toggle(switch_shell.clone(), switch_doc.clone(), second, mode_space)
+                    .absolute()
+                    .right(move || {
+                        px(if shelf.get() {
+                            8.0
+                        } else {
+                            8.0 + 30.0 * in_path.get()
+                        })
+                    })
+                    .top(move || {
+                        px(if shelf.get() {
+                            7.5
+                        } else {
+                            let rich_top = workbench_chrome::OMNIBAR_HEIGHT + 7.5;
+                            rich_top + (2.5 - rich_top) * in_path.get()
+                        })
+                    })
+                    .z_index(5)
+                    .style_when(move || document_chrome() == 0.0, |v| v.invisible())
+            },
+        ))
 }
 
 fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
+    let mode = doc.clone();
     view()
         .test_id(workbench_chrome::OMNIBAR_ID)
         .h(px(workbench_chrome::OMNIBAR_HEIGHT))
@@ -4752,6 +5001,15 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
                 .min_w(px(0.0))
                 .child(breadcrumbs::render_document(shell.clone(), doc)),
         )
+        .child(when(
+            move || can_show_mode_button(&mode) && !mode.displayed_rich(),
+            || {
+                view()
+                    .test_id("texzi.path.mode-slot")
+                    .w(px(mode_switch::WIDTH))
+                    .flex_shrink_0()
+            },
+        ))
         .child(workbench_chrome::omnibar_split_control(shell))
 }
 
@@ -4776,115 +5034,11 @@ fn can_show_mode_button(doc: &Document) -> bool {
         && (doc.is_markdown() || doc.displayed_rich() || doc.pending_mode.get().is_some())
 }
 
-const MODE_CONTROLS_TOP: f32 = 12.0;
-
-fn mode_capsule_height() -> f32 {
-    metric("modeHeight") + 4.0
-}
-
-fn mode_capsule_width(labelled: bool) -> f32 {
-    let segment = if labelled { 64.0 } else { metric("modeWidth") };
-    segment * 2.0 + 6.0
-}
-
-fn mode_button(
-    shell: Rc<Shell>,
-    doc: Rc<Document>,
-    second: bool,
-    labelled: Option<Memo<bool>>,
-) -> View {
+fn mode_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
     let pending = doc.pending_mode;
     let focus = doc
         .auto_save
         .control_focus(move || pending.get_untracked().is_some());
-    if let Some(labelled) = labelled {
-        let material = shell.clone();
-        return view()
-            .element_ref(&focus)
-            .test_id("texzi.editor.mode-toggle")
-            .relative()
-            .w(move || px(mode_capsule_width(labelled.get())))
-            .h(px(mode_capsule_height()))
-            .flex_row()
-            .flex_shrink_0()
-            .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
-            .child(local_glass_surface_when(px(9.0), move || {
-                material.mode_glass_allowed()
-            }))
-            .children([true, false].into_iter().map(|rich| {
-                let doc = doc.clone();
-                let selected = doc.clone();
-                let tone = doc.clone();
-                let enabled = doc.clone();
-                let name = doc.clone();
-                let shell = shell.clone();
-                icon_button(
-                    if rich { FORMAT_ICON } else { SOURCE_ICON },
-                    if rich {
-                        "切换到富文本"
-                    } else {
-                        "切换到纯文本"
-                    },
-                    metric("modeWidth"),
-                    15.0,
-                )
-                .w(move || {
-                    px(if labelled.get() {
-                        64.0
-                    } else {
-                        metric("modeWidth")
-                    })
-                })
-                .h(px(metric("modeHeight")))
-                .flex_row()
-                .gap(px(4.0))
-                .border(border_width)
-                .border_color(move || {
-                    if tone.displayed_rich() == rich {
-                        color("iris-border")
-                    } else {
-                        rgba(0).into()
-                    }
-                })
-                .bg(move || {
-                    if selected.displayed_rich() == rich {
-                        selected_surface()
-                    } else {
-                        rgba(0).into()
-                    }
-                })
-                .accessibility_label(move || {
-                    Some(SharedString::from(match (rich, name.displayed_rich()) {
-                        (true, true) => "富文本模式",
-                        (true, false) => "切换到富文本",
-                        (false, true) => "切换到纯文本",
-                        (false, false) => "纯文本模式",
-                    }))
-                })
-                .selected({
-                    let doc = doc.clone();
-                    move || doc.displayed_rich() == rich
-                })
-                .disabled(move || {
-                    enabled.pending_mode.get().is_some()
-                        || (rich
-                            && !enabled.displayed_rich()
-                            && enabled.source.disk_len() > large_file::SOURCE_ONLY_BYTES)
-                })
-                .on_press(move |_: &()| {
-                    if doc.displayed_rich() != rich {
-                        shell.leave_editor_document(Some(doc.id));
-                        shell.second_active.set(second);
-                        shell.choose_editor_mode(doc.clone(), rich);
-                    }
-                })
-                .child(when(labelled, move || {
-                    text(if rich { "富文本" } else { "纯文本" }).text_size(px(11.0))
-                }))
-            }));
-    }
 
     let selected = doc.clone();
     let name = doc.clone();
@@ -4899,41 +5053,46 @@ fn mode_button(
         .h(px(metric("modeHeight")))
         .flex_shrink_0()
         .child(
-            icon_button(SOURCE_ICON, "切换到纯文本", metric("modeWidth"), 18.0)
-                .size_full()
-                .flex_row()
-                .gap(px(3.0))
-                .child(
-                    text(move || {
-                        if label.displayed_rich() {
-                            "纯文本"
-                        } else {
-                            "富文本"
-                        }
-                    })
-                    .text_size(px(11.0)),
-                )
-                .bg(move || {
-                    selected_surface().opacity(if backdrop.displayed_rich() { 0.0 } else { 0.35 })
-                })
-                .accessibility_label(move || {
-                    Some(SharedString::from(if name.displayed_rich() {
-                        "切换到纯文本"
+            icon_button(
+                SOURCE_ICON,
+                crate::i18n::text("shell.switchToPlainText"),
+                metric("modeWidth"),
+                18.0,
+            )
+            .size_full()
+            .flex_row()
+            .gap(px(3.0))
+            .child(
+                text(move || {
+                    if label.displayed_rich() {
+                        crate::i18n::text("shell.plainText")
                     } else {
-                        "切换到富文本"
-                    }))
+                        crate::i18n::text("shell.richText")
+                    }
                 })
-                .selected(move || !selected.displayed_rich())
-                .disabled(move || {
-                    disabled.pending_mode.get().is_some()
-                        || (!disabled.displayed_rich()
-                            && disabled.source.disk_len() > large_file::SOURCE_ONLY_BYTES)
-                })
-                .on_press(move |_: &()| {
-                    shell.leave_editor_document(Some(doc.id));
-                    shell.second_active.set(second);
-                    shell.choose_editor_mode(doc.clone(), !doc.displayed_rich());
-                }),
+                .text_size(px(11.0)),
+            )
+            .bg(move || {
+                selected_surface().opacity(if backdrop.displayed_rich() { 0.0 } else { 0.35 })
+            })
+            .accessibility_label(move || {
+                Some(SharedString::from(if name.displayed_rich() {
+                    crate::i18n::text("shell.switchToPlainText")
+                } else {
+                    crate::i18n::text("shell.switchToRichText")
+                }))
+            })
+            .selected(move || !selected.displayed_rich())
+            .disabled(move || {
+                disabled.pending_mode.get().is_some()
+                    || (!disabled.displayed_rich()
+                        && disabled.source.disk_len() > large_file::SOURCE_ONLY_BYTES)
+            })
+            .on_press(move |_: &()| {
+                shell.leave_editor_document(Some(doc.id));
+                shell.second_active.set(second);
+                shell.choose_editor_mode(doc.clone(), !doc.displayed_rich());
+            }),
         )
 }
 
@@ -4946,7 +5105,7 @@ fn format_button(shell: Rc<Shell>, doc: Rc<Document>, second: bool) -> View {
     view()
         .element_ref(&anchor)
         .role(AccessibilityRole::Button)
-        .label("格式命令")
+        .label(crate::i18n::text("shell.formattingCommands"))
         .accessibility_state(nsh_core::AccessibilityState {
             has_popup: true,
             ..Default::default()
@@ -5109,7 +5268,10 @@ pub(crate) fn view_shell(startup: &StartupMode) -> impl IntoElement {
         .as_ref()
         .filter(|_| recovery.as_ref().is_ok_and(|claimed| *claimed));
     if let Err(error) = recovery {
-        shell.notice.set(format!("无法启用会话恢复 · {error}"));
+        shell.notice.set(crate::i18n::format(
+            "shell.recoveryFailed",
+            &[("error", &error)],
+        ));
     }
     match startup {
         StartupMode::Explicit(request) => shell.open_launch_request(request),
@@ -5210,24 +5372,35 @@ fn title_bar(
                     .on_layout(move |bounds: &Bounds<Points>| quick_trigger.set(Some(*bounds)))
                     .window_drag(false)
                     .child(
-                        icon_button(COMMAND_ICON, SPOTLIGHT_LABEL, TITLE_WORKSPACE_BUTTON, 18.0)
-                            .style_when(
-                                move || is_quick_panel(&panel.get()),
-                                |style| style.bg(|| color("iris-soft")),
-                            )
-                            .on_press(move |_: &()| {
-                                if is_quick_panel(&search.panel.get()) {
-                                    search.close_panel();
-                                } else {
-                                    search.run("texzi.navigation.spotlight");
-                                }
-                            }),
+                        icon_button(
+                            COMMAND_ICON,
+                            crate::i18n::registry_text("spotlight.title", SPOTLIGHT_LABEL),
+                            TITLE_WORKSPACE_BUTTON,
+                            18.0,
+                        )
+                        .style_when(
+                            move || is_quick_panel(&panel.get()),
+                            |style| style.bg(|| color("iris-soft")),
+                        )
+                        .on_press(move |_: &()| {
+                            if is_quick_panel(&search.panel.get()) {
+                                search.close_panel();
+                            } else {
+                                search.run("texzi.navigation.spotlight");
+                            }
+                        }),
                     ),
             )
             .child(
                 view().flex_shrink_0().window_drag(false).child(
                     icon_button_base(TITLE_WORKSPACE_BUTTON)
-                        .accessibility_label("切换侧边栏")
+                        .accessibility_label(crate::i18n::text("shell.toggleSidebar"))
+                        .child(hints::bubble(
+                            hints::Group::Title,
+                            "sidebar-toggle",
+                            crate::i18n::text("shell.toggleSidebar"),
+                            "texzi.sidebar.toggle",
+                        ))
                         .child(crate::origami_icons::state_glyph(
                             "sidebar-toggle",
                             18.0,
@@ -5267,7 +5440,7 @@ fn title_bar(
                     .child(when(
                         {
                             let shell = shelf_path.clone();
-                            move || shell.is_bookshelf() && !shell.compact_menu()
+                            move || shell.is_bookshelf() && !shell.bookshelf_path_row()
                         },
                         move || breadcrumbs::render_title(shelf_path.clone()),
                     )),
@@ -5275,7 +5448,7 @@ fn title_bar(
             .child(when(
                 {
                     let shell = shelf_switch.clone();
-                    move || shell.is_bookshelf() && !shell.compact_menu()
+                    move || shell.is_bookshelf() && !shell.bookshelf_path_row()
                 },
                 move || {
                     bookshelf_controls(shelf_switch.clone()).accessibility_elements_hidden(
@@ -5319,7 +5492,7 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
                 .justify_center()
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
-                .label("打开的文件")
+                .label(crate::i18n::text("shell.openFiles"))
                 .child(shell_glyph(FILES_ICON, 16.0)),
         )
         .child(dynamic(move || {
@@ -5368,7 +5541,7 @@ fn open_files_popup(shell: Rc<Shell>) -> impl IntoElement {
                         .h(px(30.0))
                         .px(px(7.0))
                         .app_class(CONTROL_STATES)
-                        .child(text("设置"))
+                        .child(text(crate::i18n::text("common.settings")))
                         .on_select(move |_: &()| settings.show_settings())
                         .into_element(),
                 );
@@ -5413,12 +5586,12 @@ impl ActivityRailLayout {
         } else {
             (metric("rail"), 3.0, 4.0)
         };
-        let second_row = if !shell.compact_menu() {
-            0.0
-        } else if shell.is_bookshelf() {
+        let second_row = if shell.bookshelf_path_row() {
             COMPACT_BOOKSHELF_HEIGHT
-        } else {
+        } else if shell.compact_menu() {
             metric("tabTrack")
+        } else {
+            0.0
         };
         let after_primary = height - metric("title") - metric("status");
         let slots = 5.0 * slot;
@@ -5466,7 +5639,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
     .pb(move || px(rail.get().bottom))
     .child(activity_icon(
         "explorer",
-        "资源管理器",
+        crate::i18n::text("titlemenu.explorer"),
         34.0,
         compact,
         Some(files_ref),
@@ -5478,9 +5651,9 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
     ))
     .child(dynamic(move || {
         let label = if search_state.root.with(Option::is_some) {
-            "在文件夹中搜索"
+            crate::i18n::text("shell.searchInFolder")
         } else {
-            "当前文件搜索"
+            crate::i18n::text("shell.searchCurrentFile")
         };
         let panel = search_state.panel;
         let search = search.clone();
@@ -5496,7 +5669,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
     }))
     .child(activity_icon(
         TOOLBOX_ICON,
-        "文字工具箱",
+        crate::i18n::text("titlemenu.textToolbox"),
         32.0,
         compact,
         None,
@@ -5505,7 +5678,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
     ))
     .child(activity_icon(
         "blitz-bolt",
-        "闪写",
+        crate::i18n::text("framecontext.blitz"),
         34.0,
         compact,
         None,
@@ -5524,7 +5697,7 @@ fn activity_bar(s: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> impl IntoElemen
     )
     .child(activity_icon(
         SETTINGS_ICON,
-        "设置",
+        crate::i18n::text("common.settings"),
         34.0,
         compact,
         None,
@@ -5560,6 +5733,16 @@ fn activity_icon(
                 .rounded(px(6.0))
                 .app_class(CONTROL_STATES)
                 .accessibility_label(label)
+                .child(hints::bubble(
+                    hints::Group::Rail,
+                    path,
+                    label,
+                    match path {
+                        SETTINGS_ICON => "texzi.settings.open",
+                        SEARCH_ICON => "texzi.find.inFolder",
+                        _ => "",
+                    },
+                ))
                 .child(dynamic(move || {
                     let size = if compact.get() {
                         18.0
@@ -5640,6 +5823,16 @@ fn icon_button(
 ) -> nsh_base::ButtonElement {
     icon_button_base(target)
         .accessibility_label(label)
+        .child(hints::bubble(
+            hints::Group::Controls,
+            path,
+            label,
+            match path {
+                COMMAND_ICON => "texzi.navigation.spotlight",
+                ADD_ICON => "texzi.file.new",
+                _ => "",
+            },
+        ))
         .child(shell_glyph(path, glyph))
 }
 
@@ -5750,18 +5943,22 @@ fn file_sidebar_with_top(
                     .items_center()
                     .justify_between()
                     .child(
-                        text("资源管理器")
+                        text(crate::i18n::text("titlemenu.explorer"))
                             .text_size(px(font_size("meta")))
                             .text_color(|| color("ink-2"))
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(compact.then(|| {
-                        icon_button(CLOSE_ICON, "关闭资源管理器", 24.0, 12.0).on_press(
-                            move |_: &()| {
-                                close.close_navigation_drawer();
-                                close.restore_editor_focus();
-                            },
+                        icon_button(
+                            CLOSE_ICON,
+                            crate::i18n::text("shell.closeExplorer"),
+                            24.0,
+                            12.0,
                         )
+                        .on_press(move |_: &()| {
+                            close.close_navigation_drawer();
+                            close.restore_editor_focus();
+                        })
                     }))
                     .into_element(),
             )
@@ -5806,9 +6003,9 @@ fn file_sidebar_with_top(
                 160.0
             };
             let label = if toolbox {
-                "调整文字工具箱宽度"
+                crate::i18n::text("shell.resizeTextToolbox")
             } else {
-                "调整资源管理器宽度"
+                crate::i18n::text("shell.resizeExplorer")
             };
             let start = stored(0.0_f32);
             let visible = drag_start_width.clone();
@@ -5839,12 +6036,26 @@ const TAB_CLOSE_GROUP: &str = "workbench-tab";
 fn workbench_layout_button(shell: Rc<Shell>) -> impl IntoElement {
     let name = shell.clone();
     let icon = shell.clone();
+    let state = shell.clone();
     icon_button_base(28.0)
+        .child(hints::with_label(
+            hints::Group::Controls,
+            "layout-switch",
+            move || {
+                if state.is_bookshelf() {
+                    crate::i18n::text("shell.switchToModernLayout")
+                } else {
+                    crate::i18n::text("shell.switchToBookshelfLayout")
+                }
+            },
+            "",
+            || true,
+        ))
         .accessibility_label(move || {
             Some(SharedString::from(if name.is_bookshelf() {
-                "切换到现代布局"
+                crate::i18n::text("shell.switchToModernLayout")
             } else {
-                "切换到书架布局"
+                crate::i18n::text("shell.switchToBookshelfLayout")
             }))
         })
         .child(crate::origami_icons::state_glyph(
@@ -5937,7 +6148,7 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                         "ink-1"
                     })
                 })
-                .accessibility_label("设置标签")
+                .accessibility_label(crate::i18n::text("shell.settingsTab"))
                 .element_ref(&tab_focus)
                 .selected(move || settings_tab.get() == SettingsTab::Active)
                 .on_press(move |_: &()| {
@@ -5946,7 +6157,9 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                     }
                 })
                 .child(shell_glyph(SETTINGS_ICON, 14.0))
-                .child(text("设置").text_size(px(font_size("label")))),
+                .child(
+                    text(crate::i18n::text("common.settings")).text_size(px(font_size("label"))),
+                ),
         )
         .child(when(locked, tab_actions::lock_badge))
         .child(when(
@@ -5955,7 +6168,7 @@ fn settings_tab_button(shell: Rc<Shell>) -> View {
                 let close = close.clone();
                 tab_close_button(
                     shell.clone(),
-                    "关闭设置标签",
+                    crate::i18n::text("shell.closeSettingsTab"),
                     move || settings_tab.get() == SettingsTab::Active,
                     move || tab_actions::request_close(&close, target),
                 )
@@ -6035,7 +6248,10 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 .child(dynamic(move || {
                     let current = &tab_kind;
                     if current.large.is_some() || current.source.disk_len() >= LARGE_BYTES {
-                        Some(large_file_chip("大文件".into()).into_element())
+                        Some(
+                            large_file_chip(crate::i18n::text("shell.largeFile").into())
+                                .into_element(),
+                        )
                     } else {
                         current.path.with(|path| {
                             path.as_deref()
@@ -6065,7 +6281,7 @@ fn document_tab(s: Rc<Shell>, tab_document: Rc<Document>) -> View {
                 let close = close.clone();
                 tab_close_button(
                     close.clone(),
-                    "关闭此标签",
+                    crate::i18n::text("shell.closeThisTab"),
                     move || active.get() == id && settings_tab.get() != SettingsTab::Active,
                     move || tab_actions::request_close(&close, target),
                 )
@@ -6124,7 +6340,7 @@ fn tab_bar(s: Rc<Shell>) -> impl IntoElement {
             ),
         ))
         .child(
-            icon_button(ADD_ICON, "新建标签", 32.0, 16.0)
+            icon_button(ADD_ICON, crate::i18n::text("shell.newTab"), 32.0, 16.0)
                 .ml(px(4.0))
                 .on_press(move |_: &()| new_tab.run("texzi.file.new")),
         )
@@ -6272,6 +6488,8 @@ fn compact_bookshelf_row(shell: Rc<Shell>, rail: Memo<ActivityRailLayout>) -> im
 }
 
 fn render_shell(s: Rc<Shell>) -> impl IntoElement {
+    hints::install();
+    hints::install_keys(&s.settings);
     let preferences = s.settings.clone();
     crate::origami::install(move || preferences.palette());
     s.bind_writing_focus_anchor(s.library_launcher);
@@ -6379,7 +6597,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                     !window_metrics::sidebar_is_drawer(s.content_width()) && s.inline_sidebar_open()
                 }
             },
-            move || file_sidebar(side.clone(), false),
+            move || {
+                let side = side.clone();
+                crate::i18n::chrome(move || file_sidebar(side.clone(), false))
+            },
         ))
         .child(
             view()
@@ -6572,10 +6793,13 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         })
         .child(when(
             move || !zen.get(),
-            move || title_bar(toolbar.clone(), quick_trigger, menu_bounds),
+            move || {
+                let toolbar = toolbar.clone();
+                crate::i18n::chrome(move || title_bar(toolbar.clone(), quick_trigger, menu_bounds))
+            },
         ))
         .child(when(
-            move || !zen.get() && compact_shelf.is_bookshelf() && compact_shelf.compact_menu(),
+            move || !zen.get() && compact_shelf.bookshelf_path_row(),
             move || compact_bookshelf_row(shelf_strip.clone(), rail),
         ))
         .child(
@@ -6594,7 +6818,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                 )
                 .child(when(
                     move || !zen.get(),
-                    move || activity_bar(activity.clone(), rail),
+                    move || {
+                        let activity = activity.clone();
+                        crate::i18n::chrome(move || activity_bar(activity.clone(), rail))
+                    },
                 ))
                 .child(workspace)
                 .child(when(
@@ -6616,7 +6843,10 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
         )
         .child(when(
             move || !zen.get(),
-            move || status_bar(status_shell.clone()),
+            move || {
+                let status_shell = status_shell.clone();
+                crate::i18n::chrome(move || status_bar(status_shell.clone()))
+            },
         ))
         .child(when(move || zen.get(), {
             let shell = s.clone();
@@ -6654,12 +6884,12 @@ fn render_shell(s: Rc<Shell>) -> impl IntoElement {
                             .py(|| px(6.0 + border_width().0))
                             .child(local_glass_surface(px(16.0)))
                             .child(
-                                text("禅模式")
+                                text(crate::i18n::text("framecontext.zenMode"))
                                     .text_size(px(font_size("meta")))
                                     .text_color(|| color("iris")),
                             )
                             .child(
-                                text(NO_PAGED_PREVIEW)
+                                text(localized_status(NO_PAGED_PREVIEW))
                                     .text_size(px(font_size("label")))
                                     .number_of_lines(1),
                             )
@@ -6725,6 +6955,19 @@ const LARGE_IMPORT_COMPLETE: &str = "大文件加载完成 · 可编辑";
 const SAME_DOCUMENT_SPLIT_NOTICE: &str = "同一文档已拆分为两个独立视图，共享正文与撤销历史";
 const STATUS_INSET: f32 = 12.0;
 
+fn localized_status(message: &str) -> &str {
+    match message {
+        NO_PAGED_PREVIEW => crate::i18n::text("shell.noPreview"),
+        goto_line::STALE_TARGET => crate::i18n::text("goto.expired"),
+        SAME_DOCUMENT_SPLIT_NOTICE => crate::i18n::text("shell.splitViews"),
+        LARGE_IMPORT_COMPLETE => crate::i18n::text("shell.largeComplete"),
+        LARGE_SOURCE_NO_HIGHLIGHT => crate::i18n::text("shell.largeNoHighlight"),
+        LARGE_SOURCE_NO_WRAP => crate::i18n::text("shell.largeNoWrap"),
+        text_transform_panel::UNDO_NOTICE => crate::i18n::text("shell.undoTransform"),
+        _ => message,
+    }
+}
+
 fn workbench_status(document: &Shell) -> (String, &'static str) {
     let mut message = document.notice.get();
     let current = document.current();
@@ -6746,9 +6989,19 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
     }
     let large = current.as_ref().and_then(|doc| doc.large.as_ref());
     let important = |message: &str| {
-        ["失败", "未能", "无法", "错误"]
-            .iter()
-            .any(|part| message.contains(part))
+        [
+            "失败",
+            "未能",
+            "无法",
+            "错误",
+            "failed",
+            "Failed",
+            "Cannot ",
+            "Could not ",
+            "Error",
+        ]
+        .iter()
+        .any(|part| message.contains(part))
     };
     let tone = if important(&message) {
         "error-fg"
@@ -6757,6 +7010,7 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
     } else {
         "muted-readable"
     };
+    let message = localized_status(&message).to_owned();
     let message = if let Some(large) = large {
         let archived = current.as_ref().is_some_and(|doc| {
             session_recovery::archive_location(document, doc.id).is_some_and(|location| {
@@ -6767,7 +7021,7 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
             })
         });
         let state = if archived {
-            format!("{} · 草稿已归档", large.status())
+            crate::i18n::format("shell.archived", &[("state", &large.status())])
         } else {
             large.status()
         };
@@ -6792,14 +7046,18 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
         .filter(|doc| doc.large.is_none() && !doc.displayed_rich())
     {
         let hints = if doc.source_wrap_limited() {
-            document
-                .compact_menu()
-                .then(|| format!("{LARGE_SOURCE_NO_HIGHLIGHT} · {LARGE_SOURCE_NO_WRAP}"))
+            document.compact_menu().then(|| {
+                format!(
+                    "{} · {}",
+                    localized_status(LARGE_SOURCE_NO_HIGHLIGHT),
+                    localized_status(LARGE_SOURCE_NO_WRAP)
+                )
+            })
         } else if doc.source_editor_laid_out.get() {
             doc.reference
                 .api::<EditorApi>()
                 .and_then(|editor| editor.first_highlight_limit_line())
-                .map(|_| "长行 · 局部无高亮".to_owned())
+                .map(|_| crate::i18n::text("shell.longLinePartialHighlighting").to_owned())
         } else {
             None
         };
@@ -6807,7 +7065,10 @@ fn workbench_status(document: &Shell) -> (String, &'static str) {
             return if important(&message) {
                 (format!("{message} · {hints}"), tone)
             } else if import_complete {
-                (format!("{hints} · {LARGE_IMPORT_COMPLETE}"), "warning-fg")
+                (
+                    format!("{hints} · {}", localized_status(LARGE_IMPORT_COMPLETE)),
+                    "warning-fg",
+                )
             } else {
                 (hints, "warning-fg")
             };
@@ -6917,17 +7178,24 @@ fn status_bar(shell: Rc<Shell>) -> impl IntoElement {
             let label_doc = doc.clone();
             let resize_doc = doc.clone();
             if doc.source_wrap_limited() {
-                fields = fields.child(text(LARGE_SOURCE_NO_HIGHLIGHT).number_of_lines(1));
-                fields = fields.child(text(LARGE_SOURCE_NO_WRAP).number_of_lines(1));
+                fields = fields
+                    .child(text(localized_status(LARGE_SOURCE_NO_HIGHLIGHT)).number_of_lines(1));
+                fields =
+                    fields.child(text(localized_status(LARGE_SOURCE_NO_WRAP)).number_of_lines(1));
             }
             fields = fields.child(
                 center_action(nsh_base::button())
                     .element_ref(&anchor)
-                    .accessibility_label("当前文档缩进宽度")
+                    .accessibility_label(crate::i18n::text("shell.documentIndentWidth"))
                     .disabled(shell.settings_active())
                     .child(
-                        text(move || format!("空格：{}", label_shell.tab_size(&label_doc)))
-                            .number_of_lines(1),
+                        text(move || {
+                            crate::i18n::format(
+                                "document.spaces",
+                                &[("count", &label_shell.tab_size(&label_doc))],
+                            )
+                        })
+                        .number_of_lines(1),
                     )
                     .on_press(move |_: &()| {
                         activate.show_tab_size_menu(resize_doc.clone(), anchor)
@@ -7032,7 +7300,7 @@ fn tree_rows(
     errors: &mut Vec<String>,
 ) {
     if depth > 24 || rows.len() >= 1000 {
-        errors.push("已达到目录显示预算；可关闭部分目录后重试".into());
+        errors.push(crate::i18n::text("shell.folderDisplayLimitReachedCollapseAndRetry").into());
         return;
     }
     let entries = match std::fs::read_dir(root) {
@@ -7060,7 +7328,7 @@ fn tree_rows(
     });
     for entry in entries {
         if rows.len() >= 1000 {
-            errors.push("已显示 1000 项；其余未加载".into());
+            errors.push(crate::i18n::text("shell.showingTheFirst1000000Items").into());
             break;
         }
         let path = entry.path();
@@ -7080,7 +7348,10 @@ fn tree_rows(
             if std::fs::symlink_metadata(&path)
                 .is_ok_and(|m| m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0)
             {
-                errors.push(format!("{}：链接或重解析点未展开", path.display()));
+                errors.push(crate::i18n::format(
+                    "scan.link",
+                    &[("path", &path.display())],
+                ));
             } else {
                 tree_rows(&path, expanded, depth + 1, rows, errors);
             }
@@ -7092,19 +7363,19 @@ fn failed_workspace(shell: Rc<Shell>, failure: WorkspaceIssue) -> AnyElement {
     let choose = shell.clone();
     let path = display_path(&failure.path);
     let title = if failure.recovered {
-        "工作区目录暂不可用"
+        crate::i18n::text("shell.workspaceFolderUnavailable")
     } else {
         failure.reason
     };
     let retry_label = if failure.recovered {
-        "重试读取"
+        crate::i18n::text("shell.retryReading")
     } else {
-        "重试"
+        crate::i18n::text("common.retry")
     };
     let close_label = if failure.recovered {
-        "关闭工作区"
+        crate::i18n::text("framecontext.closeWorkspace")
     } else {
-        "关闭提示"
+        crate::i18n::text("shell.dismiss")
     };
     let mut card = view()
         .p(px(10.0))
@@ -7138,7 +7409,7 @@ fn failed_workspace(shell: Rc<Shell>, failure: WorkspaceIssue) -> AnyElement {
             )
             .child(
                 center_action(nsh_base::button())
-                    .child(text("重新选择文件夹"))
+                    .child(text(crate::i18n::text("shell.chooseAnotherFolder")))
                     .on_press(move |_: &()| choose.run("texzi.folder.open")),
             )
             .child(
@@ -7174,12 +7445,12 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
             .p(px(10.0))
             .gap(px(7.0))
             .child(
-                text("未打开文件夹")
+                text(crate::i18n::text("shell.noFolderOpen"))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(font_size("label"))),
             )
             .child(
-                text("打开工作区以查看文件")
+                text(crate::i18n::text("shell.openAWorkspaceToViewFiles"))
                     .text_color(secondary_foreground)
                     .text_size(px(font_size("meta"))),
             )
@@ -7194,7 +7465,7 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                     .bg(|| color("control-face"))
                     .text_color(|| color("control-text"))
                     .app_class(CONTROL_STATES)
-                    .child(text("打开文件夹"))
+                    .child(text(crate::i18n::text("workspacemenu.openFolder")))
                     .on_press(move |_: &()| open.run("texzi.folder.open")),
             );
         return empty.into_element();
@@ -7276,9 +7547,15 @@ fn folder(s: Rc<Shell>, bookshelf: bool) -> AnyElement {
                             .app_class(CONTROL_STATES)
                             .accessibility_label(move || {
                                 Some(SharedString::from(if dirty.get() {
-                                    format!("{accessible_name}（未保存）")
+                                    crate::i18n::format(
+                                        "shell.accessDirty",
+                                        &[("accessible_name", &accessible_name)],
+                                    )
                                 } else if opened_in_desk.get() {
-                                    format!("{accessible_name}（已在案头打开）")
+                                    crate::i18n::format(
+                                        "shell.onDesk",
+                                        &[("accessible_name", &accessible_name)],
+                                    )
                                 } else {
                                     accessible_name.clone()
                                 }))
@@ -7442,9 +7719,9 @@ fn palette_commands(
                 .keywords([command.id.clone(), command.group.clone()])
                 .keywords(command.keywords.iter().cloned())
                 .group(if spotlight && reason.is_some() {
-                    "命令 · 当前不可用".to_owned()
+                    crate::i18n::text("shell.commandUnavailable").to_owned()
                 } else if spotlight {
-                    format!("命令 · {}", command.group)
+                    crate::i18n::format("shell.commandGroup", &[("group", &command.group)])
                 } else {
                     command.group.clone()
                 })
@@ -7531,9 +7808,9 @@ fn scan_detail_button(label: &'static str, expanded: Signal<bool>) -> impl IntoE
         .child(
             text(move || {
                 if expanded.get() {
-                    "收起详情"
+                    crate::i18n::text("notifications.hideDetails")
                 } else {
-                    "详情"
+                    crate::i18n::text("shell.details")
                 }
             })
             .text_size(px(font_size("meta"))),
@@ -7551,7 +7828,7 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
     let opened = || -> Result<_, String> {
         let path = hit.path.canonicalize().map_err(|e| e.to_string())?;
         if !path.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
-            return Err("文件已移出当前工作区，请重新搜索".into());
+            return Err(crate::i18n::text("shell.fileMovedOutsideTheWorkspaceSearchAgain").into());
         }
         let matches = |doc: &Rc<Document>| {
             doc.path.with(|p| {
@@ -7568,12 +7845,12 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
             shell.open_canonical_with_view(path, None)?
         };
         if !doc.editable_body_ready() {
-            return Err("文件已改为只读分页，请按当前文件状态查看".into());
+            return Err(crate::i18n::text("shell.fileNowOpensAsReadCurrentStatus").into());
         }
         let (snapshot, _) = doc.source.search_snapshot()?;
         let range = hit
             .verified_range(&snapshot.body)
-            .ok_or("正文已变化，请重新搜索")?;
+            .ok_or(crate::i18n::text("shell.contentChangedSearchAgain"))?;
         doc.gate.to_source();
         if doc.gate.rich_mode.get() {
             return Err(doc.gate.status.get());
@@ -7596,7 +7873,7 @@ fn open_folder_result(shell: &Rc<Shell>, hit: &SearchHit) {
         Err(error) => {
             shell
                 .search_notice
-                .set(format!("定位搜索结果失败：{error}").into());
+                .set(crate::i18n::format("shell.locateFailed", &[("error", &error)]).into());
             return;
         }
     };
@@ -7634,7 +7911,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
     let close = s.clone();
     let mut panel = view().p(px(8.0)).gap(px(8.0)).bg(frame).child(
         center_action(nsh_base::button())
-            .child(text("关闭面板（Esc）"))
+            .child(text(crate::i18n::text("shell.closePanelEsc")))
             .on_press(move |_: &()| close.close_panel()),
     );
     if mode == "groups" {
@@ -7644,7 +7921,7 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
         panel = panel
             .child(
                 center_action(nsh_base::button())
-                    .child(text("编辑组 1"))
+                    .child(text(crate::i18n::text("shell.editorGroup1")))
                     .on_press(move |_: &()| {
                         first.focus_group(1);
                         first.panel.set(String::new());
@@ -7653,9 +7930,9 @@ fn panel(s: Rc<Shell>) -> Option<AnyElement> {
             .child(
                 center_action(nsh_base::button())
                     .child(text(if exists {
-                        "编辑组 2"
+                        crate::i18n::text("shell.editorGroup2")
                     } else {
-                        "编辑组 2（不存在）"
+                        crate::i18n::text("shell.editorGroup2Missing")
                     }))
                     .disabled(!exists)
                     .on_press(move |_: &()| {

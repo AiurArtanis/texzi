@@ -245,13 +245,14 @@ fn schedule(shell: &Rc<Shell>, doc: &Document, generation: u64, delay: Duration)
                         state.blurred.set(false);
                         let info = match error {
                             SaveError::Encoding => {
-                                "当前编码无法保存部分字符，请手动保存并检查编码。".into()
+                                crate::i18n::text("autoSave.encodingError").into()
                             }
                             SaveError::Other(info) => info,
                         };
-                        shell
-                            .notice
-                            .set(format!("已暂停 {} 的自动保存 · {info}", doc.name()));
+                        shell.notice.set(crate::i18n::format(
+                            "autoSave.paused",
+                            &[("name", &doc.name()), ("info", &info)],
+                        ));
                     }
                 }
                 shell.auto_saving.set(None);

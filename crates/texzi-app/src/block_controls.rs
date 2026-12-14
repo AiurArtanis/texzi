@@ -40,16 +40,19 @@ impl BlockControls {
     }
     fn ready(&self) -> Result<(u64, Projection, EditorState, usize), String> {
         if self.gate.busy() {
-            return Err("请先完成或取消中文组合，再修改段落样式".into());
+            return Err(crate::i18n::text(
+                "paragraph.finishOrCancelCompositionBeforeParagraphStyle",
+            )
+            .into());
         }
         if !self.gate.rich_mode.get() {
-            return Err("请先切换到正文模式".into());
+            return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
         }
         let snapshot = self.source.snapshot()?;
         let state = self.gate.session().state();
         let p = Projection::parse(state.schema(), snapshot.rope.to_string())?;
         if &p.doc != state.doc() {
-            return Err("正文版本已变化，请重新打开段落样式".into());
+            return Err(crate::i18n::text("paragraph.contentChangedReopenParagraphStyle").into());
         }
         let from = state.selection().resolved_from();
         let to = state.selection().resolved_to();
@@ -57,7 +60,7 @@ impl BlockControls {
             || !from.same_parent(to)
             || !matches!(from.parent().ty().name(), "heading" | "paragraph")
         {
-            return Err("请把光标或选区放在同一个独立段落或标题中".into());
+            return Err(crate::i18n::text("paragraph.placeTheCaretOrSelectionOrHeading").into());
         }
         let position = from.before(from.depth);
         let mut base = 0;
@@ -67,13 +70,16 @@ impl BlockControls {
             at == position && !block.opaque && &block.node == from.parent()
         });
         if !supported {
-            return Err("此嵌套块的段落样式请在源码中修改".into());
+            return Err(crate::i18n::text("paragraph.editTheParagraphStyleOfInSource").into());
         }
         Ok((snapshot.revision, p, state, position))
     }
     pub fn begin(&self) -> Result<(), String> {
         let (revision, p, state, position) = self.ready()?;
-        let node = state.doc().node_at(position).ok_or("当前段落已变化")?;
+        let node = state
+            .doc()
+            .node_at(position)
+            .ok_or(crate::i18n::text("paragraph.theCurrentParagraphChanged"))?;
         self.current.set(
             node.attrs()
                 .get("level")
@@ -98,7 +104,7 @@ impl BlockControls {
             at == position && node.ty().name() == "heading" && !atx
         });
         self.info.set(if setext {
-            "此标题采用下划线形式；选择标题 3–6 会改用 # 形式，正文保持原样。".into()
+            crate::i18n::text("paragraph.thisHeadingUsesAnUnderlineTheText").into()
         } else {
             String::new()
         });
@@ -122,7 +128,10 @@ impl BlockControls {
         position: usize,
         level: Option<u8>,
     ) -> Result<Transaction, String> {
-        let old = state.doc().node_at(position).ok_or("当前段落已变化")?;
+        let old = state
+            .doc()
+            .node_at(position)
+            .ok_or(crate::i18n::text("paragraph.theCurrentParagraphChanged"))?;
         let mut tr = state.tr();
         if old.ty().name() == "heading" && level.is_some() {
             tr.set_node_attribute(position, "level", serde_json::json!(level.unwrap()))
@@ -135,7 +144,7 @@ impl BlockControls {
                 } else {
                     "paragraph"
                 })
-                .ok_or("段落样式尚未启用")?;
+                .ok_or(crate::i18n::text("paragraph.paragraphStylesAreNotEnabled"))?;
             let mut attrs = old.attrs().clone();
             attrs.remove("level");
             if let Some(level) = level {
@@ -149,23 +158,28 @@ impl BlockControls {
     }
     pub fn apply_level(&self, level: Option<u8>) -> Result<(), String> {
         if level.is_some_and(|n| !(1..=6).contains(&n)) {
-            return Err("标题级别必须为 H1–H6".into());
+            return Err(crate::i18n::text("paragraph.chooseAHeadingLevelFromToH6").into());
         }
         let (revision, p, state, position) = self.ready()?;
         let guard = self.draft.borrow();
-        let draft = guard.as_ref().ok_or("请先打开段落样式")?;
+        let draft = guard
+            .as_ref()
+            .ok_or(crate::i18n::text("paragraph.openParagraphStyleFirst"))?;
         if revision != draft.revision
             || state.revision() != draft.state_revision
             || state.doc() != &draft.doc
             || position != draft.position
             || self.gate.session() != draft.session
         {
-            return Err("段落样式的原选区已过期，请取消后重新打开".into());
+            return Err(crate::i18n::text(
+                "paragraph.selectionExpiredCancelAndReopenParagraphStyle",
+            )
+            .into());
         }
         let actual = state
             .doc()
             .node_at(position)
-            .ok_or("当前段落已变化")?
+            .ok_or(crate::i18n::text("paragraph.theCurrentParagraphChanged"))?
             .attrs()
             .get("level")
             .and_then(|v| v.as_u64())
@@ -183,7 +197,9 @@ impl BlockControls {
                 raw.replace_range(range.clone(), text);
             }
             if Projection::parse(state.schema(), raw)?.doc != *next.doc() {
-                return Err("此段落样式暂不能保真往返，请在源码中修改".into());
+                return Err(
+                    crate::i18n::text("paragraph.useSourceToPreserveThisParagraphStyle").into(),
+                );
             }
             self.gate.status.set(String::new());
             self.gate
@@ -223,9 +239,9 @@ pub fn dialog(controls: Rc<BlockControls>, focus: Rc<dyn Fn()>) -> impl IntoElem
             let choose = modal.clone();
             let choose_focus = focus.clone();
             let label = if n == 0 {
-                "正文 (P)".into()
+                crate::i18n::text("paragraph.paragraphP").into()
             } else {
-                format!("标题 {n} (H{n})")
+                crate::i18n::format("paragraph.heading", &[("n", &n)])
             };
             choices = choices.child(
                 center_action(nsh_base::button())
@@ -244,7 +260,7 @@ pub fn dialog(controls: Rc<BlockControls>, focus: Rc<dyn Fn()>) -> impl IntoElem
         let info = modal.info;
         Some(
             nsh_base::dialog()
-                .label("段落样式")
+                .label(crate::i18n::text("shell.paragraphStyle"))
                 .on_cancel(move |_: &()| {
                     dismiss.cancel();
                     dismiss_focus();
@@ -256,13 +272,13 @@ pub fn dialog(controls: Rc<BlockControls>, focus: Rc<dyn Fn()>) -> impl IntoElem
                         .gap(px(8.0))
                         .bg(crate::app_shell::background)
                         .text_color(crate::app_shell::foreground)
-                        .child(text("段落样式"))
+                        .child(text(crate::i18n::text("shell.paragraphStyle")))
                         .child(text(move || info.get()))
                         .child(choices)
                         .child(text(move || status.get()))
                         .child(
                             center_action(nsh_base::button())
-                                .child(text("取消"))
+                                .child(text(crate::i18n::text("common.cancel")))
                                 .on_press(move |_: &()| {
                                     cancel.cancel();
                                     cancel_focus();

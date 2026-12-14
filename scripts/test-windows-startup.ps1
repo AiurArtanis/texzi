@@ -69,6 +69,28 @@ function Invoke-Control([string]$Description, [scriptblock]$Find) {
 function Invoke-Named([string]$Name) {
     Invoke-Control $Name { Find-Named $Name }
 }
+function Find-SelectedItemPattern([string]$Name, [Windows.Automation.ControlType]$Type, [bool]$Selected) {
+    $condition = [Windows.Automation.AndCondition]::new(
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, $Type),
+        [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $Name))
+    $items = $workbench.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)
+    if ($items.Count -ne 1) { return }
+    $item = $items[0]
+    $rect = $item.Current.BoundingRectangle
+    if (!$item.Current.IsEnabled -or $item.Current.IsOffscreen -or $rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { return }
+    $pattern = $null
+    if ($item.TryGetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern) -and
+        $null -ne $pattern -and $pattern.Current.IsSelected -eq $Selected) { $pattern }
+}
+function Select-EditorMode([string]$Name, [string]$SelectedName) {
+    $choice = Wait-For $Name {
+        Find-SelectedItemPattern $Name ([Windows.Automation.ControlType]::RadioButton) $false
+    }
+    $choice.Select()
+    Wait-For $SelectedName {
+        Find-SelectedItemPattern $SelectedName ([Windows.Automation.ControlType]::RadioButton) $true
+    } | Out-Null
+}
 function Has-Text([string]$Text) {
     $nodes = $workbench.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
     foreach ($node in $nodes) {
@@ -150,7 +172,7 @@ try {
         $workbench.FindFirst([Windows.Automation.TreeScope]::Descendants, $commandPanelButton)
     } | Out-Null
     $phase = 'Markdown source and autosave'
-    Invoke-Named '切换到纯文本'
+    Select-EditorMode '切换到纯文本' '纯文本模式'
     Wait-For 'Markdown source' { (Find-Named '切换到富文本') -and (Has-Text 'TEXZI-STARTUP-HEADING') } | Out-Null
     Edit-AndWaitForSave $markdown
     $saved = [IO.File]::ReadAllText($markdown)
@@ -158,7 +180,7 @@ try {
         throw 'The Markdown source edit did not preserve the rest of the document.'
     }
     $phase = 'formatted Markdown'
-    Invoke-Named '切换到富文本'
+    Select-EditorMode '切换到富文本' '富文本模式'
     Wait-For 'formatted Markdown body' { (Find-Named '格式命令') -and (Has-Text 'TEXZI-STARTUP-BODY') } | Out-Null
     $phase = '20 MiB import and autosave'
     Invoke-Control 'the large.txt file tree item' {
@@ -174,6 +196,9 @@ try {
             throw 'The 20 MiB edit did not add the expected byte and preserve the complete original text.'
         }
     } finally { $stream.Dispose() }
+    Wait-For 'the saved large file tab to be visible and selected' {
+        Find-SelectedItemPattern 'large.txt（已保存）' ([Windows.Automation.ControlType]::Button) $true
+    } | Out-Null
     $phase = 'clean process exit'
     if (![TexziStartup]::Close($handle)) { throw 'Failed to request close on the workbench.' }
     if (!$proc.WaitForExit(15000) -or $proc.ExitCode -ne 0) { throw 'The workbench did not exit cleanly.' }

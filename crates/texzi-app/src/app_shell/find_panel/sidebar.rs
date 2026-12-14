@@ -39,7 +39,9 @@ pub(super) fn scan_ranges(
         Some(
             scope
                 .as_ref()
-                .ok_or("请先在此编辑组的正文中选择文字")?
+                .ok_or(crate::i18n::text(
+                    "findSidebar.selectTextInThisEditorGroupFirst",
+                ))?
                 .borrow()
                 .ranges(revision)?,
         )
@@ -65,7 +67,9 @@ pub(super) fn scan_ranges(
     let (header, content) = if let Some(span) = cached {
         (span, None)
     } else {
-        let data = frontmatter_card::search_content(doc, visibility).ok_or("笔记属性尚未就绪")?;
+        let data = frontmatter_card::search_content(doc, visibility).ok_or(crate::i18n::text(
+            "findSidebar.notePropertiesAreNotReadyYet",
+        ))?;
         (data.source.clone(), Some(data))
     };
     let body = selected
@@ -81,16 +85,20 @@ pub(super) fn scan_ranges(
                         let start = if r.start <= header.end {
                             1
                         } else {
-                            p.rich_position(r.start).ok_or("选区起点暂不能映射至正文")?
+                            p.rich_position(r.start).ok_or(crate::i18n::text(
+                                "findSidebar.cannotMapTheStartOfTheEditor",
+                            ))?
                         };
-                        let end = p.rich_position(r.end).ok_or("选区终点暂不能映射至正文")?;
+                        let end = p
+                            .rich_position(r.end)
+                            .ok_or(crate::i18n::text("findSidebar.cannotMapTheEndOfTheEditor"))?;
                         if start < end {
                             body.push(start..end);
                         }
                     }
                     Ok::<_, String>(body)
                 })
-                .ok_or("正文尚未就绪")?
+                .ok_or(crate::i18n::text("findSidebar.theEditorIsNotReadyYet"))?
         })
         .transpose()?;
     Ok((
@@ -227,19 +235,26 @@ pub(in crate::app_shell) fn sidebar_toggle(s: &Rc<Shell>, which: Toggle) {
 pub(in crate::app_shell) fn sidebar_scope(s: &Shell) -> (bool, bool, String) {
     let st = &s.find_panel;
     let Some(doc) = s.current() else {
-        return (false, false, "没有活动文件".into());
+        return (
+            false,
+            false,
+            crate::i18n::text("search.noActiveFile").into(),
+        );
     };
     if !doc.editable_body_ready() {
-        return (false, false, "只读分页未加载全文，无法搜索整个文件".into());
+        return (
+            false,
+            false,
+            crate::i18n::text("findSidebar.fullFileSearchIsUnavailablePagePreview").into(),
+        );
     }
     (
         st.scoped.get(),
         st.has_scope.get(),
         if !st.has_scope.get() && !st.scoped.get() {
-            format!(
-                "{} · {} · 先选正文可限定选区",
-                doc.name(),
-                st.scope_summary(&doc)
+            crate::i18n::format(
+                "find.limitHint",
+                &[("name", &doc.name()), ("scope", &st.scope_summary(&doc))],
             )
         } else {
             format!("{} · {}", doc.name(), st.scope_summary(&doc))
@@ -296,7 +311,8 @@ pub(in crate::app_shell) fn sidebar_cancel(s: &Shell) {
     st.set_index(None);
     st.current.take();
     st.clear_marks();
-    st.status.set("已取消当前文件搜索".into());
+    st.status
+        .set(crate::i18n::text("findSidebar.searchInTheCurrentFileCanceled").into());
 }
 
 pub(in crate::app_shell) type ChooseHit = Rc<dyn Fn(&SearchHit)>;

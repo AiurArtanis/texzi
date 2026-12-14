@@ -142,14 +142,22 @@ impl Controller {
                         active.notifications.post(
                             "updates.available",
                             notifications::Severity::Info,
-                            format!("发现更新 v{}", offer.version),
-                            "打开关于与更新可查看下载方式。",
-                            Some(notifications::Action::new("查看更新", move || {
-                                if let Some(shell) = goto.upgrade() {
-                                    shell.settings_view.open_updates();
-                                    shell.open_settings(true);
-                                }
-                            })),
+                            crate::i18n::Message::template(
+                                "updates.available",
+                                &[("version", &offer.version)],
+                            ),
+                            crate::i18n::Message::Resource(
+                                "updates.openAboutUpdatesForDownloadOptions",
+                            ),
+                            Some(notifications::Action::new(
+                                crate::i18n::Message::Resource("updates.viewUpdate"),
+                                move || {
+                                    if let Some(shell) = goto.upgrade() {
+                                        shell.settings_view.open_updates();
+                                        shell.open_settings(true);
+                                    }
+                                },
+                            )),
                         );
                     }
                     State::Available(offer)
@@ -162,13 +170,16 @@ impl Controller {
                         active.notifications.post(
                             "updates.check-failed",
                             notifications::Severity::Error,
-                            "无法检查更新",
+                            crate::i18n::Message::Resource("updates.cannotCheckForUpdates"),
                             error.message(),
-                            Some(notifications::Action::new("重试", move || {
-                                if let Some(shell) = retry.upgrade() {
-                                    shell.updates.check(&shell, false);
-                                }
-                            })),
+                            Some(notifications::Action::new(
+                                crate::i18n::Message::Resource("common.retry"),
+                                move || {
+                                    if let Some(shell) = retry.upgrade() {
+                                        shell.updates.check(&shell, false);
+                                    }
+                                },
+                            )),
                         );
                     }
                     State::Failed(error.message().into())
@@ -218,7 +229,7 @@ impl Controller {
         }) {
             shell
                 .notice
-                .set(format!("无法记住更新选择：{error}").into());
+                .set(crate::i18n::format("updates.choiceFailed", &[("error", &error)]).into());
             return;
         }
         self.state.set(State::Idle);
@@ -285,16 +296,16 @@ impl Controller {
             shell.notifications.post(
                 "updates.result-missing",
                 notifications::Severity::Warning,
-                "无法确认更新结果",
-                "没有可领取的更新恢复记录。请在设置中核对当前版本。",
+                crate::i18n::Message::Resource("updates.cannotVerifyUpdateResult"),
+                crate::i18n::Message::Resource("updates.noRecoveryRecordCheckYourInSettings"),
                 None,
             );
         } else if self.install_result(shell).is_some() {
             shell.notifications.post(
                 "updates.recovery-ready",
                 notifications::Severity::Info,
-                "更新结果已就绪",
-                "重新打开 Texzi 可查看结果并恢复更新前的工作区。",
+                crate::i18n::Message::Resource("updates.updateResultReady"),
+                crate::i18n::Message::Resource("updates.reopenTexziToSeeTheWorkspace"),
                 None,
             );
         } else if attempt_worker_status(&attempt) != WorkerStatus::Exited {
@@ -307,16 +318,16 @@ impl Controller {
         } else if let Some(recovery) = interrupted_checkpoint(&attempt) {
             let message = match recovery {
                 InterruptedRecovery::MissingReceipt => {
-                    "更新助手未留下完成回执。请关闭此窗口并重新打开 Texzi，以恢复更新前的工作区。"
+                    crate::i18n::text("updates.noCompletionRecordFromTheYourWorkspace")
                 }
                 InterruptedRecovery::OtherHelperReceipt => {
-                    "收到的回执不属于本次更新。请关闭此窗口并重新打开 Texzi，以恢复更新前的工作区。"
+                    crate::i18n::text("updates.updateRecordMismatchCloseThisYourWorkspace")
                 }
             };
             shell.notifications.post(
                 "updates.recovery-ready",
                 notifications::Severity::Warning,
-                "无法确认更新结果",
+                crate::i18n::Message::Resource("updates.cannotVerifyUpdateResult"),
                 message,
                 None,
             );
@@ -345,21 +356,24 @@ impl Controller {
             (true, _, None) => shell.notifications.post(
                 "updates.installed",
                 notifications::Severity::Success,
-                "已安装更新",
-                format!("当前版本 v{}。", env!("CARGO_PKG_VERSION")),
+                crate::i18n::Message::Resource("updates.updateInstalled"),
+                crate::i18n::Message::template(
+                    "updates.current",
+                    &[("version", &env!("CARGO_PKG_VERSION"))],
+                ),
                 None,
             ),
             (installed, failure, relaunch) => {
-                let message = failure
-                    .or(relaunch)
-                    .unwrap_or_else(|| "Windows 未确认更新完成。".into());
+                let message = failure.or(relaunch).unwrap_or_else(|| {
+                    crate::i18n::text("updates.windowsDidNotConfirmTheUpdate").into()
+                });
                 self.state.set(State::Failed(message.clone()));
                 let title = if uncertain {
-                    "待确认更新结果"
+                    crate::i18n::text("updates.updateUnconfirmed")
                 } else if installed {
-                    "已安装更新，未能自动启动"
+                    crate::i18n::text("updates.updateInstalledAutomaticRestartFailed")
                 } else {
-                    "更新未安装"
+                    crate::i18n::text("updates.updateNotInstalled")
                 };
                 shell.notifications.post(
                     "updates.install-result",
@@ -390,16 +404,16 @@ impl Controller {
         };
         let message = match recovery {
             InterruptedRecovery::MissingReceipt => {
-                "更新助手未留下完成回执。已读取更新前的恢复记录，请核对草稿和当前版本。"
+                crate::i18n::text("updates.noCompletionRecordRecoveryDataAndVersion")
             }
             InterruptedRecovery::OtherHelperReceipt => {
-                "收到的回执不属于本次更新。已读取更新前的恢复记录，请核对草稿和当前版本。"
+                crate::i18n::text("updates.updateRecordMismatchRecoveryDataAndVersion")
             }
         };
         shell.notifications.post(
             "updates.result-missing",
             notifications::Severity::Warning,
-            "无法确认更新结果",
+            crate::i18n::Message::Resource("updates.cannotVerifyUpdateResult"),
             message,
             None,
         );
@@ -438,7 +452,11 @@ impl Controller {
         spawn(async move {
             let result = blocking(move || update_msix::download(offer, &cancel, &received.bytes))
                 .await
-                .unwrap_or_else(|_| Err("更新下载任务中断。".to_owned().into()));
+                .unwrap_or_else(|_| {
+                    Err(crate::i18n::text("updates.downloadInterrupted")
+                        .to_owned()
+                        .into())
+                });
             controller.finish_download(shell.upgrade().as_ref(), id, result);
         });
     }
@@ -460,14 +478,19 @@ impl Controller {
                     shell.notifications.post(
                         READY_NOTICE_KEY,
                         notifications::Severity::Success,
-                        "更新已就绪",
-                        "更新包已验证，重启前可保留编辑草稿。",
-                        Some(notifications::Action::new("查看更新", move || {
-                            if let Some(shell) = open.upgrade() {
-                                shell.settings_view.open_updates();
-                                shell.open_settings(true);
-                            }
-                        })),
+                        crate::i18n::Message::Resource("updates.updateReady"),
+                        crate::i18n::Message::Resource(
+                            "updates.packageVerifiedKeepDraftsBeforeRestarting",
+                        ),
+                        Some(notifications::Action::new(
+                            crate::i18n::Message::Resource("updates.viewUpdate"),
+                            move || {
+                                if let Some(shell) = open.upgrade() {
+                                    shell.settings_view.open_updates();
+                                    shell.open_settings(true);
+                                }
+                            },
+                        )),
                     );
                 }
                 State::Ready(Arc::new(update))
@@ -485,15 +508,21 @@ impl Controller {
                     shell.notifications.post(
                         CHECKSUM_NOTICE_KEY,
                         notifications::Severity::Error,
-                        "更新包完整性校验失败",
-                        format!("{error} 已中止升级，当前版本可继续使用。"),
-                        Some(notifications::Action::new("重试下载", move || {
-                            if let (Some(controller), Some(shell)) =
-                                (controller.upgrade(), active.upgrade())
-                            {
-                                controller.retry_checksum(&shell, id);
-                            }
-                        })),
+                        crate::i18n::Message::Resource("updates.packageVerificationFailed"),
+                        crate::i18n::Message::template(
+                            "updates.cancelUpgrade",
+                            &[("error", &error)],
+                        ),
+                        Some(notifications::Action::new(
+                            crate::i18n::Message::Resource("updates.retryDownload"),
+                            move || {
+                                if let (Some(controller), Some(shell)) =
+                                    (controller.upgrade(), active.upgrade())
+                                {
+                                    controller.retry_checksum(&shell, id);
+                                }
+                            },
+                        )),
                     );
                 }
                 State::ChecksumFailed { error, offer }
@@ -520,15 +549,15 @@ impl Controller {
             || shell.auto_saving.get().is_some()
             || shell.folder_replace.in_progress()
         {
-            shell
-                .notice
-                .set("请先结束正在进行的编辑或文件操作，再安装更新。".into());
+            shell.notice.set(
+                crate::i18n::text("updates.finishEditingAndFileOperationsBeforeInstalling").into(),
+            );
             return;
         }
         if shell.blitz.blocks_restart() {
             shell
                 .notice
-                .set("请先处理闪写草稿并关闭闪写窗口，再安装更新。".into());
+                .set(crate::i18n::text("updates.resolveYourBlitzDraftAndBeforeInstalling").into());
             return;
         }
         // Busy operations can defer an exit update. Once preparation is
@@ -569,14 +598,18 @@ impl Controller {
                     || owner.saving_explicitly.get()
                     || owner.auto_saving.get().is_some()
                 {
-                    return Err("预检期间编辑或文件操作发生变化，更新已停在原处。".into());
+                    return Err(crate::i18n::text(
+                        "updates.editingOrFileActivityChangedUpdatePaused",
+                    )
+                    .into());
                 }
                 let family = crate::update_deploy::installed_family()?;
                 // Persist the recovery pointer only after its checkpoint is durable.
-                let checkpoint_written =
-                    super::session_recovery::finish_for_update(&owner)
-                        .await
-                        .map_err(|error| format!("未能保留更新前的工作区和草稿：{error}"))?;
+                let checkpoint_written = super::session_recovery::finish_for_update(&owner)
+                    .await
+                    .map_err(|error| {
+                    crate::i18n::format("updates.draftFailure", &[("error", &error)])
+                })?;
                 let mut previous = None;
                 owner
                     .settings
@@ -605,9 +638,13 @@ impl Controller {
                             reserved = true;
                         }
                     })
-                    .map_err(|error| format!("未能记录更新结果的位置：{error}"))?;
+                    .map_err(|error| {
+                        crate::i18n::format("updates.locationFailure", &[("error", &error)])
+                    })?;
                 if !reserved {
-                    return Err("已有一个更新仍在等待 Windows 完成。".into());
+                    return Err(
+                        crate::i18n::text("updates.windowsIsStillProcessingAnotherUpdate").into(),
+                    );
                 }
                 if let Some(previous) = previous {
                     crate::update_deploy::retire_stage(
@@ -639,12 +676,15 @@ impl Controller {
                         owner.notifications.dismiss_source(READY_NOTICE_KEY);
                         controller.state.set(State::Available(update.offer.clone()));
                         let shell = Rc::downgrade(&owner);
-                        Some(notifications::Action::new("查看更新", move || {
-                            if let Some(shell) = shell.upgrade() {
-                                shell.settings_view.open_updates();
-                                shell.open_settings(true);
-                            }
-                        }))
+                        Some(notifications::Action::new(
+                            crate::i18n::Message::Resource("updates.viewUpdate"),
+                            move || {
+                                if let Some(shell) = shell.upgrade() {
+                                    shell.settings_view.open_updates();
+                                    shell.open_settings(true);
+                                }
+                            },
+                        ))
                     } else {
                         controller.state.set(State::Ready(update));
                         None
@@ -653,7 +693,7 @@ impl Controller {
                     owner.notifications.post(
                         "updates.restart-failed",
                         notifications::Severity::Error,
-                        "更新未安装",
+                        crate::i18n::Message::Resource("updates.updateNotInstalled"),
                         error,
                         action,
                     );
@@ -674,13 +714,14 @@ impl Controller {
             shell.modal.clone(),
             move || {
                 nsh_base::alert_dialog()
-                    .title("重启安装更新")
-                    .description(format!(
-                        "未保存的文档：{count} 份。安装前会保留恢复草稿，原文与设置继续可用。"
-                    ))
-                    .cancel("cancel", "继续编辑")
-                    .action("on-exit", "退出时自动更新")
-                    .action("restart", "保存草稿并立即重启")
+                    .title(crate::i18n::text("updates.restartToUpdate"))
+                    .description(crate::i18n::format("updates.unsaved", &[("count", &count)]))
+                    .cancel("cancel", crate::i18n::text("draftclose.keepEditing"))
+                    .action("on-exit", crate::i18n::text("updates.updateOnExit"))
+                    .action(
+                        "restart",
+                        crate::i18n::text("updates.saveDraftsAndRestartNow"),
+                    )
                     .close_on_escape(true)
                     .show()
             },
@@ -688,7 +729,9 @@ impl Controller {
                 Some("restart") => controller.apply(&target, update.clone()),
                 Some("on-exit") => {
                     controller.on_exit.set(Some(update.clone()));
-                    target.notice.set("退出此窗口时安装更新。".into());
+                    target
+                        .notice
+                        .set(crate::i18n::text("updates.installWhenThisWindowCloses").into());
                 }
                 _ => target.restore_editor_focus(),
             },
@@ -851,13 +894,17 @@ fn quietly_deferred(shell: &Shell, version: &semver::Version) -> bool {
 
 fn last_checked(shell: &Shell) -> String {
     let Some(checked) = shell.settings.update_preferences().last_check else {
-        return "上次检查：尚未检查".into();
+        return crate::i18n::text("updates.lastCheckedNever").into();
     };
     match now().saturating_sub(checked) {
-        0..60 => "上次检查：刚刚".into(),
-        seconds @ 60..3600 => format!("上次检查：{} 分钟前", seconds / 60),
-        seconds @ 3600..86400 => format!("上次检查：{} 小时前", seconds / 3600),
-        seconds => format!("上次检查：{} 天前", seconds / 86400),
+        0..60 => crate::i18n::text("updates.lastCheckedJustNow").into(),
+        seconds @ 60..3600 => {
+            crate::i18n::format("updates.minutes", &[("minutes", &(seconds / 60))])
+        }
+        seconds @ 3600..86400 => {
+            crate::i18n::format("updates.hours", &[("hours", &(seconds / 3600))])
+        }
+        seconds => crate::i18n::format("updates.days", &[("days", &(seconds / 86400))]),
     }
 }
 
@@ -912,13 +959,16 @@ fn progress(received: Arc<Progress>, total: u64) -> impl IntoElement {
         .child(text(move || {
             let (received, speed) = measurement.get();
             if received >= total {
-                return "正在核验 SHA-256、安装包身份和签名…".into();
+                return crate::i18n::text("updates.verifyingSha256PackageIdentityAndSignature")
+                    .into();
             }
-            format!(
-                "已下载 {:.1} / {:.1} MiB · {:.0} KiB/s",
-                received as f64 / 1_048_576.0,
-                total as f64 / 1_048_576.0,
-                speed as f64 / 1024.0
+            crate::i18n::format(
+                "updates.downloadStats",
+                &[
+                    ("received", &format!("{:.1}", received as f64 / 1_048_576.0)),
+                    ("total", &format!("{:.1}", total as f64 / 1_048_576.0)),
+                    ("speed", &format!("{:.0}", speed as f64 / 1024.0)),
+                ],
             )
         }))
         .child(
@@ -946,22 +996,24 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
         .rounded(px(11.0))
         .border(px(1.0))
         .border_color(|| color("divider-hairline"))
-        .child(text("关于与更新").font_weight(FontWeight::SEMIBOLD))
+        .child(text(crate::i18n::text("updates.aboutUpdates")).font_weight(FontWeight::SEMIBOLD))
         .child(text(format!(
             "Texzi v{} · {}",
             env!("CARGO_PKG_VERSION"),
             match distribution {
-                Distribution::Portable => "便携版（手动更新）",
-                Distribution::Installed => "安装版",
+                Distribution::Portable => crate::i18n::text("updates.portableManualUpdates"),
+                Distribution::Installed => crate::i18n::text("updates.installed"),
             }
         )))
         .child(text(move || last_checked(&checked)).text_size(px(font_size("meta"))))
         .child(dynamic(move || {
             let model = controller.clone();
             let check_shell = shell.clone();
-            let check = action("检查更新", Some("update-download"), move || {
-                model.check(&check_shell, false)
-            });
+            let check = action(
+                crate::i18n::text("updates.checkForUpdates"),
+                Some("update-download"),
+                move || model.check(&check_shell, false),
+            );
             match controller.state.get() {
                 State::Idle => check.into_element(),
                 State::Checking => {
@@ -984,14 +1036,21 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                             |style| style.animate_pulse(),
                                         ),
                                 )
-                                .child(text("正在检查更新…")),
+                                .child(text(crate::i18n::text("updates.checking"))),
                         )
-                        .child(action("取消", None, move || cancel.cancel()))
+                        .child(action(
+                            crate::i18n::text("common.cancel"),
+                            None,
+                            move || cancel.cancel(),
+                        ))
                         .into_element()
                 }
                 State::Current => view()
                     .gap(px(8.0))
-                    .child(text("已是最新版本").text_color(|| color("success-fg")))
+                    .child(
+                        text(crate::i18n::text("updates.upToDate"))
+                            .text_color(|| color("success-fg")),
+                    )
                     .child(check)
                     .into_element(),
                 State::Available(offer) => {
@@ -1012,8 +1071,11 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                     view()
                         .gap(px(8.0))
                         .child(
-                            text(format!("发现新版本 v{}", offer.version))
-                                .font_weight(FontWeight::SEMIBOLD),
+                            text(crate::i18n::format(
+                                "updates.newVersion",
+                                &[("version", &offer.version)],
+                            ))
+                            .font_weight(FontWeight::SEMIBOLD),
                         )
                         .child(
                             text(format!(
@@ -1030,8 +1092,12 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                 .gap(px(6.0))
                                 .child(action(
                                     match distribution {
-                                        Distribution::Portable => "前往下载压缩包",
-                                        Distribution::Installed => "立即下载更新",
+                                        Distribution::Portable => {
+                                            crate::i18n::text("updates.downloadZip")
+                                        }
+                                        Distribution::Installed => {
+                                            crate::i18n::text("updates.downloadUpdate")
+                                        }
                                     },
                                     Some("update-download"),
                                     move || match distribution {
@@ -1040,12 +1106,16 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                                             .download(&download_shell, install_offer.clone()),
                                     },
                                 ))
-                                .child(action("跳过此版本", None, move || {
-                                    skip.dismiss(&skip_shell, &skip_version, true)
-                                }))
-                                .child(action("稍后提醒", None, move || {
-                                    later.dismiss(&later_shell, &later_version, false)
-                                })),
+                                .child(action(
+                                    crate::i18n::text("updates.skipThisVersion"),
+                                    None,
+                                    move || skip.dismiss(&skip_shell, &skip_version, true),
+                                ))
+                                .child(action(
+                                    crate::i18n::text("updates.remindMeLater"),
+                                    None,
+                                    move || later.dismiss(&later_shell, &later_version, false),
+                                )),
                         )
                         .into_element()
                 }
@@ -1053,9 +1123,16 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                     let cancel = controller.clone();
                     view()
                         .gap(px(8.0))
-                        .child(text(format!("正在下载 v{}", offer.version)))
+                        .child(text(crate::i18n::format(
+                            "updates.downloading",
+                            &[("version", &offer.version)],
+                        )))
                         .child(progress(received, offer.bytes))
-                        .child(action("取消", None, move || cancel.cancel()))
+                        .child(action(
+                            crate::i18n::text("common.cancel"),
+                            None,
+                            move || cancel.cancel(),
+                        ))
                         .into_element()
                 }
                 State::Ready(update) => {
@@ -1065,40 +1142,52 @@ pub(super) fn card(shell: Rc<Shell>) -> impl IntoElement {
                     view()
                         .gap(px(8.0))
                         .child(
-                            text(format!("v{} 已就绪 · 待重启更新", update.offer.version))
-                                .text_color(|| color("success-fg")),
+                            text(crate::i18n::format(
+                                "updates.restartPending",
+                                &[("version", &update.offer.version)],
+                            ))
+                            .text_color(|| color("success-fg")),
                         )
                         .child(action(
-                            "重启更新…",
+                            crate::i18n::text("updates.restartToUpdateLabel"),
                             Some("update-restart"),
                             move || ready.confirm(&restart, update.clone()),
                         ))
                         .child(controller.on_exit.with(Option::is_some).then(|| {
-                            action("取消退出时更新", None, move || {
-                                queued.on_exit.set(None)
-                            })
+                            action(
+                                crate::i18n::text("updates.cancelUpdateOnExit"),
+                                None,
+                                move || queued.on_exit.set(None),
+                            )
                         }))
                         .into_element()
                 }
-                State::Applying => text("正在保护会话并准备安装更新…").into_element(),
+                State::Applying => text(crate::i18n::text(
+                    "updates.preservingYourSessionAndPreparingTheUpdate",
+                ))
+                .into_element(),
                 State::Failed(error) | State::ChecksumFailed { error, .. } => {
                     let model = controller.clone();
                     let retry_shell = shell.clone();
                     view()
                         .gap(px(8.0))
                         .child(text(error).text_color(|| color("error-fg")))
-                        .child(text("当前版本可继续使用，文档和用户设置仍可用。"))
+                        .child(text(crate::i18n::text(
+                            "updates.keepUsingThisVersionWithAndSettings",
+                        )))
                         .child(
                             view()
                                 .flex_row()
                                 .flex_wrap()
                                 .gap(px(6.0))
-                                .child(action("重试", None, move || {
+                                .child(action(crate::i18n::text("common.retry"), None, move || {
                                     model.check(&retry_shell, false)
                                 }))
-                                .child(action("手动下载", Some("update-download"), || {
-                                    open_release(RELEASE_PAGE.into())
-                                })),
+                                .child(action(
+                                    crate::i18n::text("updates.manualDownload"),
+                                    Some("update-download"),
+                                    || open_release(RELEASE_PAGE.into()),
+                                )),
                         )
                         .into_element()
                 }

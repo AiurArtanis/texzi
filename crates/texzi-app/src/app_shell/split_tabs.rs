@@ -98,7 +98,7 @@ fn paired(shell: Rc<Shell>, first: Rc<Document>, second: Rc<Document>, shelf: bo
                 .max_w(relative(1.0))
                 .focusable(true)
                 .role(AccessibilityRole::Group)
-                .label(OPEN_PAIR)
+                .label(crate::i18n::registry_text("splittabs.openPairedEditorGroups", OPEN_PAIR))
                 .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
                 .on_press(move || {
                     if activate.handoff_pending.get() || activate.modal.get() {
@@ -297,9 +297,9 @@ fn side(
             tab_close_button(
                 shell.clone(),
                 if second {
-                    "关闭编辑组 2"
+                    crate::i18n::text("splittabs.closeEditorGroup2")
                 } else {
-                    "关闭编辑组 1 的标签"
+                    crate::i18n::text("splittabs.closeTabInEditorGroup1")
                 },
                 selected,
                 move || tab_actions::request_close(&close, target),

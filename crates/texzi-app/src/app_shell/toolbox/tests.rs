@@ -80,6 +80,7 @@ struct ButtonState {
 
 #[derive(Default)]
 struct Labels {
+    keys: Option<std::sync::Arc<nsh_core::keymap::Keymap>>,
     names: BTreeMap<NodeId, String>,
     buttons: BTreeMap<NodeId, ButtonState>,
     visible_text: BTreeMap<NodeId, String>,
@@ -126,6 +127,7 @@ fn settle_events(
         if let Some(batch) = core.commit() {
             for item in batch.items {
                 match item {
+                    MountItem::Keymap(keys) => labels.keys = Some(keys),
                     MountItem::ViewProps { id, props } => {
                         if let Some(label) = props
                             .accessibility

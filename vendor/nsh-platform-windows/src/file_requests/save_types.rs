@@ -30,6 +30,19 @@ pub fn with_document_save_types(mut dialog: SaveDialog) -> SaveDialog {
     dialog
 }
 
+fn english_document_filters() -> [FileFilter; 3] {
+    let mut filters = document_filters();
+    filters[1].name = "Plain Text".into();
+    filters[2].name = "All Files".into();
+    filters
+}
+
+/// The translated picker keeps exactly the same type order and extensions.
+pub fn with_english_document_save_types(mut dialog: SaveDialog) -> SaveDialog {
+    dialog.filters = english_document_filters().into();
+    dialog
+}
+
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SaveType {
@@ -51,7 +64,7 @@ impl SaveType {
 
 pub(super) fn initial_type(request: &SaveDialog) -> Option<SaveType> {
     let filters = document_filters();
-    if request.filters != filters {
+    if request.filters != filters && request.filters != english_document_filters() {
         return None;
     }
     Some(match request.file_name.as_deref() {
@@ -194,6 +207,29 @@ impl IFileDialogEvents_Impl for SaveTypeEvents_Impl {
 mod tests {
     use super::*;
     use windows::Win32::UI::Shell::{FOS_OVERWRITEPROMPT, FileSaveDialog, IFileSaveDialog};
+
+    #[test]
+    fn ui_language_keeps_native_picker_order_and_user_extensions() {
+        for name in [
+            None,
+            Some("guide.MARKDOWN"),
+            Some("文件.txt"),
+            Some("draft.log"),
+            Some("LICENSE"),
+        ] {
+            let mut dialog = SaveDialog::new();
+            dialog.file_name = name.map(str::to_owned);
+            let en = with_english_document_save_types(dialog);
+            let expected = with_document_save_types(SaveDialog::new());
+            let mut original = expected;
+            original.file_name = name.map(str::to_owned);
+            assert_eq!(en.file_name, original.file_name);
+            assert!(initial_type(&en).is_some() && initial_type(&en) == initial_type(&original));
+            let mut reordered = en;
+            reordered.filters.swap(0, 1);
+            assert!(initial_type(&reordered).is_none());
+        }
+    }
 
     #[test]
     fn document_picker_initial_type_is_selected_on_the_native_dialog() {

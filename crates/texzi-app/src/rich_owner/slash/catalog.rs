@@ -24,14 +24,14 @@ pub(super) fn items(query: &str, empty: bool) -> Vec<SlashItem> {
     let catalog: &[(SlashKind, &str, &[&str])] = &[
         (
             Text,
-            "文本",
+            crate::i18n::text("slash.text"),
             &[
                 "正文", "文字", "text", "zhengwen", "zw", "wenben", "wb", "wenzi", "wz",
             ],
         ),
         (
             Heading(1),
-            "一级标题",
+            crate::i18n::text("slash.heading1"),
             &[
                 "yijibiaoti",
                 "yjbt",
@@ -44,7 +44,7 @@ pub(super) fn items(query: &str, empty: bool) -> Vec<SlashItem> {
         ),
         (
             Heading(2),
-            "二级标题",
+            crate::i18n::text("slash.heading2"),
             &[
                 "erjibiaoti",
                 "ejbt",
@@ -57,7 +57,7 @@ pub(super) fn items(query: &str, empty: bool) -> Vec<SlashItem> {
         ),
         (
             Heading(3),
-            "三级标题",
+            crate::i18n::text("slash.heading3"),
             &[
                 "sanjibiaoti",
                 "sjbt",
@@ -70,35 +70,59 @@ pub(super) fn items(query: &str, empty: bool) -> Vec<SlashItem> {
         ),
         (
             Heading(4),
-            "四级标题",
+            crate::i18n::text("slash.heading4"),
             &["sijibiaoti", "sjbt", "标题4", "heading4", "header4", "h4"],
         ),
         (
             Heading(5),
-            "五级标题",
+            crate::i18n::text("slash.heading5"),
             &["wujibiaoti", "wjbt", "标题5", "heading5", "header5", "h5"],
         ),
         (
             Ordered,
-            "有序列表",
+            crate::i18n::text("slash.numberedList"),
             &["youxuliebiao", "yxlb", "numbered", "ordered", "list"],
         ),
         (
             Bullet,
-            "无序列表",
+            crate::i18n::text("slash.bulletedList"),
             &["wuxuliebiao", "wxlb", "bullet", "unordered", "list"],
         ),
-        (Todo, "任务", &["todo", "renwu", "rw"]),
-        (Code, "代码块", &["code", "daimakuai", "dmk"]),
-        (Quote, "引用", &["quote", "yinyong", "yy", "cite"]),
+        (
+            Todo,
+            crate::i18n::text("slash.task"),
+            &["todo", "renwu", "rw"],
+        ),
+        (
+            Code,
+            crate::i18n::text("slash.codeBlock"),
+            &["code", "daimakuai", "dmk"],
+        ),
+        (
+            Quote,
+            crate::i18n::text("slash.blockQuote"),
+            &["quote", "yinyong", "yy", "cite"],
+        ),
         (
             Divider,
-            "分隔线",
+            crate::i18n::text("slash.divider"),
             &["分割线", "divider", "fengexian", "fgx", "line"],
         ),
-        (Link, "链接", &["lianjie", "lj", "link", "url", "hyperlink"]),
-        (Image, "图片", &["image", "tupian", "tp"]),
-        (Table, "表格", &["table", "biaoge", "bg"]),
+        (
+            Link,
+            crate::i18n::text("slash.link"),
+            &["lianjie", "lj", "link", "url", "hyperlink"],
+        ),
+        (
+            Image,
+            crate::i18n::text("slash.image"),
+            &["image", "tupian", "tp"],
+        ),
+        (
+            Table,
+            crate::i18n::text("slash.table"),
+            &["table", "biaoge", "bg"],
+        ),
     ];
     // The normal workbench has one accessible row per command. Retain Quiet's
     // group search terms and ordering without importing its icon grid.
@@ -113,7 +137,8 @@ pub(super) fn items(query: &str, empty: bool) -> Vec<SlashItem> {
         } else {
             &["基础", "basic", "jichu", "jc"]
         };
-        let names = || std::iter::once(label).chain(terms.iter().copied());
+        let normalized = label.to_lowercase();
+        let names = || std::iter::once(normalized.as_str()).chain(terms.iter().copied());
         let rank = if names().any(|t| t.starts_with(&q)) {
             0
         } else if group.iter().any(|t| t.starts_with(&q)) {

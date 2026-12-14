@@ -34,26 +34,26 @@ impl RecoveredClose {
     }
 
     fn dialog(&self) -> nsh_base::AlertDialogOptions {
-        let title = format!("关闭未保存标签「{}」？", self.draft.name());
+        let title = crate::i18n::format("dialog.closeDirty", &[("name", &self.draft.name())]);
         if self.revision.is_none() {
             return nsh_base::alert_dialog()
                 .title(title)
-                .description(
-                    "此恢复草稿尚不能编辑。可继续查看预览，或放弃草稿。完整正文可编辑后可另存。",
-                )
-                .cancel("continue", "继续编辑")
-                .destructive("discard", "放弃并关闭")
+                .description(crate::i18n::text(
+                    "draftclose.thisRecoveryDraftIsNotEditable",
+                ))
+                .cancel("continue", crate::i18n::text("draftclose.keepEditing"))
+                .destructive("discard", crate::i18n::text("draftclose.discardAndClose"))
                 .close_on_escape(true);
         }
         nsh_base::alert_dialog()
             .title(title)
-            .description(
-                "此标签来自上次会话的恢复记录。你可以继续编辑、另存为文件，或放弃这份草稿。",
-            )
-            .action("save-as", "另存为…")
-            .destructive("discard", "放弃并关闭")
+            .description(crate::i18n::text(
+                "draftclose.thisDraftWasRecoveredFromYour",
+            ))
+            .action("save-as", crate::i18n::text("draftclose.saveAs"))
+            .destructive("discard", crate::i18n::text("draftclose.discardAndClose"))
             // Windows focuses the last regular action. Enter must continue editing.
-            .action("continue", "继续编辑")
+            .action("continue", crate::i18n::text("draftclose.keepEditing"))
             .close_on_escape(true)
     }
 
@@ -67,9 +67,9 @@ impl RecoveredClose {
         };
         nsh_platform_windows::RecoveredDraftDetails {
             badge: Some(if editable {
-                "恢复草稿 · 尚未另存为文件".into()
+                crate::i18n::text("draftclose.recoveryDraftNotSavedToA").into()
             } else {
-                "恢复草稿 · 只读预览".into()
+                crate::i18n::text("draftclose.recoveryDraftReadOnlyPreview").into()
             }),
             document: None,
             summary,
@@ -85,9 +85,18 @@ fn draft_summary(draft: &Document) -> (Option<String>, Option<String>) {
     };
     // Restored text is stored in UTF-8 in memory. These are draft bytes,
     // independent of the encoding the user may choose when saving a copy.
-    let stats = format!("{} 行 · {} B", body.logical_line_count(), body.len_bytes());
+    let stats = crate::i18n::format(
+        "draftclose.stats",
+        &[
+            ("lines", &body.logical_line_count()),
+            ("bytes", &body.len_bytes()),
+        ],
+    );
     if body.len_bytes() == 0 {
-        return (Some("空草稿".into()), Some(stats));
+        return (
+            Some(crate::i18n::text("draftclose.emptyDraft").into()),
+            Some(stats),
+        );
     }
     let mut first_line = body.source().chars().take_while(|&ch| ch != '\n');
     let mut excerpt: String = first_line
@@ -109,17 +118,22 @@ impl Shell {
         let target = tab_actions::Target::Document(draft.id);
         let allow_recovery = revision.is_some() && session_recovery::can_keep_drafts(self);
         let mut dialog = nsh_base::alert_dialog()
-            .title("关闭前保留未保存内容")
+            .title(crate::i18n::text(
+                "draftclose.keepUnsavedChangesBeforeClosing",
+            ))
             .description(if allow_recovery {
-                "可以将修改保留为恢复草稿，或放弃修改。"
+                crate::i18n::text("draftclose.keepTheseChangesAsARecovery")
             } else {
-                "此窗口无法保留恢复草稿。关闭会丢失未保存的修改。"
+                crate::i18n::text("draftclose.thisWindowCannotKeepARecovery")
             })
-            .cancel("continue", "继续编辑")
-            .destructive("discard", "放弃并关闭")
+            .cancel("continue", crate::i18n::text("draftclose.keepEditing"))
+            .destructive("discard", crate::i18n::text("draftclose.discardAndClose"))
             .close_on_escape(true);
         if allow_recovery {
-            dialog = dialog.action("keep-drafts", "保留草稿并关闭");
+            dialog = dialog.action(
+                "keep-drafts",
+                crate::i18n::text("draftclose.keepDraftAndClose"),
+            );
         }
         self.modal.set(true);
         let shell = self.clone();
@@ -136,16 +150,19 @@ impl Shell {
                     && draft.needs_close_confirmation();
                 let result = match choice {
                     Ok(Some(RecoveredDraftChoice::Discard)) if live => {
-                        session_recovery::remove_closed_tab(&shell, draft.id)
-                            .map(|()| Some(format!("已放弃草稿：{name}")))
+                        session_recovery::remove_closed_tab(&shell, draft.id).map(|()| {
+                            Some(crate::i18n::format("draft.discarded", &[("name", &name)]))
+                        })
                     }
                     Ok(Some(RecoveredDraftChoice::KeepDrafts)) if live && allow_recovery => {
                         session_recovery::retain_closed_tab(&shell, &draft)
                             .await
-                            .map(|()| Some(format!("已保留恢复草稿：{name}")))
+                            .map(|()| Some(crate::i18n::format("draft.kept", &[("name", &name)])))
                     }
                     Ok(Some(RecoveredDraftChoice::Discard | RecoveredDraftChoice::KeepDrafts)) => {
-                        Err(std::io::Error::other("标签状态已变化，请重新确认"))
+                        Err(std::io::Error::other(crate::i18n::text(
+                            "draftclose.tabChangedConfirmAgain",
+                        )))
                     }
                     Ok(_) => Ok(None),
                     Err(error) => Err(std::io::Error::other(error)),
@@ -159,7 +176,10 @@ impl Shell {
                         closed = true;
                     }
                     Ok(None) => {}
-                    Err(error) => shell.explain("无法关闭未保存标签", &error.to_string()),
+                    Err(error) => shell.explain(
+                        crate::i18n::text("draftclose.cannotCloseUnsavedTab"),
+                        &error.to_string(),
+                    ),
                 }
                 shell.restore_editor_focus();
                 tab_actions::close_finished(&shell, target, closed);
@@ -220,7 +240,8 @@ impl Shell {
     pub(super) fn confirm_recovered_close(self: &Rc<Self>, draft: Rc<Document>) {
         let active = self.current();
         if active.as_ref().is_some_and(|doc| doc.gate.busy()) {
-            self.notice.set("请先完成或取消中文组合".into());
+            self.notice
+                .set(crate::i18n::text("draftclose.finishOrCancelCompositionFirst").into());
             return;
         }
         let pending = RecoveredClose {
@@ -243,7 +264,10 @@ impl Shell {
                 let target = tab_actions::Target::Document(pending.draft.id);
                 tab_actions::close_finished(&shell, target, !tab_actions::exists(&shell, target));
                 if let Err(error) = result {
-                    shell.explain("无法关闭恢复草稿", &error);
+                    shell.explain(
+                        crate::i18n::text("draftclose.cannotCloseRecoveryDraft"),
+                        &error,
+                    );
                 } else if !shell.current().is_some_and(|doc| doc.gate.busy()) {
                     shell.restore_editor_focus();
                 }
@@ -261,8 +285,9 @@ impl Shell {
                             pending.draft.source.dirty_revision() == Some(revision)
                         }) =>
                 {
-                    session_recovery::remove_closed_tab(self, pending.draft.id)
-                        .map_err(|error| format!("无法更新恢复记录：{error}"))?;
+                    session_recovery::remove_closed_tab(self, pending.draft.id).map_err(
+                        |error| crate::i18n::format("draft.updateFailed", &[("error", &error)]),
+                    )?;
                     self.remove_tab(pending.draft.id, CloseHistory::Forget);
                     return Ok(());
                 }
@@ -281,20 +306,25 @@ impl Shell {
                     self.record_save(&pending.draft, &path, Some(written_revision), newer);
                     let location = display_path(&path);
                     if !pending.can_close_written_revision(self, written_revision) {
-                        self.notice.set(format!(
-                            "已保存所选版本到 {location}，当前草稿或活动编辑组已变化，草稿保持打开"
+                        self.notice.set(crate::i18n::format(
+                            "draft.savedVersion",
+                            &[("location", &location)],
                         ));
                         return Ok(());
                     }
                     session_recovery::remove_closed_tab(self, pending.draft.id).map_err(
                         |error| {
-                            format!(
-                                "副本已保存到 {location}。无法更新恢复记录，草稿保持打开：{error}"
+                            crate::i18n::format(
+                                "draft.savedCopy",
+                                &[("location", &location), ("error", &error)],
                             )
                         },
                     )?;
                     self.remove_tab(pending.draft.id, CloseHistory::SavedCopy(path));
-                    self.notice.set(format!("已另存为 {location}，已关闭草稿"));
+                    self.notice.set(crate::i18n::format(
+                        "draft.savedAs",
+                        &[("location", &location)],
+                    ));
                     return Ok(());
                 }
                 _ => return Ok(()),
@@ -339,7 +369,7 @@ impl Shell {
         pending: &RecoveredClose,
         revision: u64,
     ) -> Result<Option<(PathBuf, u64)>, String> {
-        const CHANGED: &str = "草稿内容或活动编辑组已变化。请重新发起另存为。";
+        let changed = crate::i18n::text("draftclose.theDraftOrActiveEditorGroup");
         while pending.can_close_written_revision(self, revision) {
             let picker = save_path_dialog(pending.original.as_deref(), true);
             #[cfg(not(test))]
@@ -355,21 +385,24 @@ impl Shell {
             #[cfg(test)]
             let chosen = self.owner.run(|| pick_save_path(picker)).await?;
             let Some(path) = chosen else {
-                self.notice.set("已取消另存，草稿保持打开".into());
+                self.notice
+                    .set(crate::i18n::text("draftclose.saveAsCanceledDraftRemainsOpen").into());
                 return Ok(None);
             };
             let mut use_utf8 = false;
             let write_error = loop {
                 if !pending.can_close_written_revision(self, revision) {
-                    return Err(CHANGED.into());
+                    return Err(changed.into());
                 }
                 if pending.original.as_ref().is_some_and(|original| {
                     display_path(original).eq_ignore_ascii_case(&display_path(&path))
                 }) {
-                    break "请选择原文件以外的新文件名。".into();
+                    break crate::i18n::text("draftclose.chooseADifferentFileNameFrom").into();
                 }
-                self.notice
-                    .set(format!("正在另存 {}…", pending.draft.name()));
+                self.notice.set(crate::i18n::format(
+                    "draftclose.saving",
+                    &[("name", &pending.draft.name())],
+                ));
                 match pending
                     .draft
                     .source
@@ -377,10 +410,13 @@ impl Shell {
                     .await
                 {
                     Ok(Some(written)) => return Ok(Some((path, written))),
-                    Ok(None) => return Err(CHANGED.into()),
+                    Ok(None) => return Err(changed.into()),
                     Err(SaveError::Encoding) => {
                         if !self.confirm_save_as_utf8().await? {
-                            self.notice.set("已取消另存，草稿保持打开".into());
+                            self.notice.set(
+                                crate::i18n::text("draftclose.saveAsCanceledDraftRemainsOpen")
+                                    .into(),
+                            );
                             return Ok(None);
                         }
                         use_utf8 = true;
@@ -388,17 +424,22 @@ impl Shell {
                     Err(SaveError::Other(error)) => break error,
                 }
             };
-            self.notice.set("另存失败，草稿保持打开".into());
+            self.notice
+                .set(crate::i18n::text("draftclose.saveAsFailedDraftRemainsOpen").into());
             let answer = self
                 .owner
                 .run(|| {
                     nsh_base::alert_dialog()
-                        .title("另存失败")
-                        .description(format!(
-                            "{write_error}\n请选择尚不存在的文件名。草稿仍可继续编辑。"
+                        .title(crate::i18n::text("draftclose.saveAsFailed"))
+                        .description(crate::i18n::format(
+                            "draft.writeError",
+                            &[("write_error", &write_error)],
                         ))
-                        .action("choose", "另选位置")
-                        .cancel("back", "返回确认")
+                        .action(
+                            "choose",
+                            crate::i18n::text("draftclose.chooseAnotherLocation"),
+                        )
+                        .cancel("back", crate::i18n::text("draftclose.back"))
                         .close_on_escape(true)
                         .show()
                 })
@@ -407,6 +448,6 @@ impl Shell {
                 return Ok(None);
             }
         }
-        Err(CHANGED.into())
+        Err(changed.into())
     }
 }

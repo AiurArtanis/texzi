@@ -13,7 +13,7 @@ mod save_folder;
 mod save_types;
 
 pub use checked_trash::recycle_workspace_folder;
-pub use save_types::with_document_save_types;
+pub use save_types::{with_document_save_types, with_english_document_save_types};
 
 use std::{
     future::Future,

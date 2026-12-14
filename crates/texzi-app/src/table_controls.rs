@@ -97,7 +97,7 @@ pub(crate) fn action_transaction(
     action: TableAction,
 ) -> Result<Transaction, String> {
     if block >= state.doc().child_count() {
-        return Err("表格位置已失效".into());
+        return Err(crate::i18n::text("table.tablePositionExpired").into());
     }
     let table_pos = (0..block).map(|i| state.doc().child(i).node_size()).sum();
     action_at_table(state, block, table_pos, row, col, action, false)
@@ -116,8 +116,9 @@ pub(crate) fn action_at_table(
         .doc()
         .node_at(table_pos)
         .filter(|node| node.ty().name() == "table")
-        .ok_or("表格位置已失效")?;
-    let position = cell_in_table(&old, table_pos, row, col).ok_or("表格位置已失效")?;
+        .ok_or(crate::i18n::text("table.tablePositionExpired"))?;
+    let position = cell_in_table(&old, table_pos, row, col)
+        .ok_or(crate::i18n::text("table.tablePositionExpired"))?;
     let rows = old.child_count();
     let columns = old.child(0).child_count();
     if nested
@@ -132,7 +133,7 @@ pub(crate) fn action_at_table(
         ) || action == TableAction::DeleteRow && rows == 1
             || action == TableAction::DeleteColumn && columns == 1)
     {
-        return Err("引用中的表格必须保留一行和一列。".into());
+        return Err(crate::i18n::text("table.aQuotedTableMustKeepOneColumn").into());
     }
     if columns == 0
         || (0..rows).any(|r| {
@@ -150,7 +151,7 @@ pub(crate) fn action_at_table(
                 })
         })
     {
-        return Err("该表格包含跨行、跨列或复杂内容，请编辑源码".into());
+        return Err(crate::i18n::text("table.editMergedOrComplexTablesInSource").into());
     }
     if action == TableAction::CancelHeader {
         return cancel_header_transaction(state, block, row, col, &old);
@@ -181,9 +182,9 @@ pub(crate) fn action_at_table(
         Some(command) => {
             let mut result = None;
             if !command(&selected, Some(&mut |made| result = Some(made))) {
-                return Err("此表格操作当前不可用".into());
+                return Err(crate::i18n::text("table.thisTableActionIsUnavailable").into());
             }
-            let made = result.ok_or("表格命令没有生成事务")?;
+            let made = result.ok_or(crate::i18n::text("table.noTableChangeWasApplied"))?;
             let mut rebased = state.tr();
             for step in &made.steps {
                 rebased
@@ -231,7 +232,10 @@ pub(crate) fn action_at_table(
             _ => {}
         }
         let header = action == TableAction::Header || row_has_header(old.child(0));
-        let table = tr.doc().node_at(table_pos).ok_or("表格结果位置无效")?;
+        let table = tr
+            .doc()
+            .node_at(table_pos)
+            .ok_or(crate::i18n::text("table.invalidTableResultPosition"))?;
         let mut row_pos = table_pos + 1;
         for r in 0..table.child_count() {
             let rich_row = table.child(r);
@@ -244,7 +248,10 @@ pub(crate) fn action_at_table(
                     "tableCell"
                 };
                 if cell.ty().name() != name {
-                    let ty = state.schema().node_type(name).ok_or("缺少表格单元格类型")?;
+                    let ty = state
+                        .schema()
+                        .node_type(name)
+                        .ok_or(crate::i18n::text("table.missingTableCellType"))?;
                     tr.set_node_markup(cell_pos, Some(ty), Some(cell.attrs().clone()), None)
                         .map_err(|e| e.to_string())?;
                 }
@@ -259,15 +266,18 @@ pub(crate) fn action_at_table(
             }
             row_pos += rich_row.node_size();
         }
-        let current = tr.doc().node_at(table_pos).ok_or("表格结果位置无效")?;
+        let current = tr
+            .doc()
+            .node_at(table_pos)
+            .ok_or(crate::i18n::text("table.invalidTableResultPosition"))?;
         let target_row = if action == TableAction::Header {
             0
         } else {
             row.min(current.child_count() - 1)
         };
         let target_col = col.min(current.child(0).child_count() - 1);
-        let caret =
-            cell_in_table(&current, table_pos, target_row, target_col).ok_or("表格结果位置无效")?;
+        let caret = cell_in_table(&current, table_pos, target_row, target_col)
+            .ok_or(crate::i18n::text("table.invalidTableResultPosition"))?;
         tr.set_selection(TextSelection::create(tr.doc(), caret, None));
     }
     stamp_action(&mut tr, block, row, col, action);
@@ -310,13 +320,15 @@ fn cancel_header_transaction(
 ) -> Result<Transaction, String> {
     let rich_row = table.child(row);
     if !row_has_header(rich_row) {
-        return Err("当前行没有表头单元格".into());
+        return Err(crate::i18n::text("table.thisRowHasNoHeaderCells").into());
     }
     let ordinary = state
         .schema()
         .node_type("tableCell")
-        .ok_or("缺少普通单元格类型")?;
-    let mut at = cell_position(state.doc(), block, row, 0).ok_or("表格位置已失效")? - 2;
+        .ok_or(crate::i18n::text("table.missingStandardCellType"))?;
+    let mut at = cell_position(state.doc(), block, row, 0)
+        .ok_or(crate::i18n::text("table.tablePositionExpired"))?
+        - 2;
     let mut tr = state.tr();
     for column in 0..rich_row.child_count() {
         let cell = rich_row.child(column);
@@ -424,19 +436,23 @@ impl TableControls {
 
     fn begin_with_target(&self, use_active_cell: bool) -> Result<(), String> {
         if self.gate.busy() {
-            return Err("请先完成或取消中文组合，再编辑表格".into());
+            return Err(crate::i18n::text("table.finishOrCancelCompositionBeforeATable").into());
         }
         if !self.gate.rich_mode.get() {
-            return Err("请先切换到正文模式".into());
+            return Err(crate::i18n::text("paragraph.switchToRichTextFirst").into());
         }
         let state = self.gate.session().state();
         let snapshot = self.source.snapshot()?;
         let projection = Projection::parse(state.schema(), snapshot.rope.to_string())?;
         if &projection.doc != state.doc() {
-            return Err("表格版本已变化，请重新打开面板".into());
+            return Err(crate::i18n::text("table.tableChangedReopenThePanel").into());
         }
-        let rect = selected_rect(&state).ok_or("请先将光标放在表格单元格中")?;
-        let table_pos = rect.table_start.checked_sub(1).ok_or("表格位置已失效")?;
+        let rect =
+            selected_rect(&state).ok_or(crate::i18n::text("table.placeTheCaretInACellFirst"))?;
+        let table_pos = rect
+            .table_start
+            .checked_sub(1)
+            .ok_or(crate::i18n::text("table.tablePositionExpired"))?;
         let boundary = state
             .doc()
             .resolve(table_pos)
@@ -444,9 +460,10 @@ impl TableControls {
         let block = boundary.index(0);
         let nested = boundary.depth > 0;
         if nested && (!use_active_cell || !table_container_supported(&boundary)) {
-            return Err("当前嵌套表格需要在纯文本视图编辑。".into());
+            return Err(crate::i18n::text("table.editNestedTablesInPlainText").into());
         }
-        let active = active_header_cell(&state, &rect).ok_or("表格选区位置已失效")?;
+        let active = active_header_cell(&state, &rect)
+            .ok_or(crate::i18n::text("table.tableSelectionExpired"))?;
         let (row, column) = if use_active_cell {
             (active.top, active.left)
         } else {
@@ -455,7 +472,7 @@ impl TableControls {
         let header_cell = (active.top, active.left);
         let cell = cell_in_table(&rect.table, table_pos, active.top, active.left)
             .and_then(|position| position.checked_sub(2))
-            .ok_or("无法定位当前表格单元格")?;
+            .ok_or(crate::i18n::text("table.cannotLocateTheCurrentCell"))?;
         let header_action = if row_has_header(rect.table.child(active.top)) {
             TableAction::CancelHeader
         } else {
@@ -518,13 +535,17 @@ impl TableControls {
     ) -> [(&'static str, &'static str, TableAction, bool); ACTIONS.len()] {
         let draft = self.draft.borrow();
         ACTIONS.map(|(label, short, action)| {
+            let label =
+                crate::i18n::registry_text(&format!("tableDialog.{}", action.name()), label);
+            let short =
+                crate::i18n::registry_text(&format!("tableDialog.{}.short", action.name()), short);
             if action != TableAction::Header {
                 return (label, short, action, true);
             }
             match draft.as_ref() {
                 Some(draft) if draft.header_action == TableAction::CancelHeader => (
-                    "取消当前行表头",
-                    "取消表头",
+                    crate::i18n::text("table.removeHeaderFromCurrentRow"),
+                    crate::i18n::text("table.removeHeader"),
                     TableAction::CancelHeader,
                     draft.header_enabled,
                 ),
@@ -536,16 +557,18 @@ impl TableControls {
 
     pub(crate) fn apply(&self, action: TableAction) -> Result<(), String> {
         if self.gate.busy() {
-            return Err("请先完成或取消中文组合，再应用表格操作".into());
+            return Err(crate::i18n::text("table.finishOrCancelCompositionBeforeTheTable").into());
         }
         if !self.gate.rich_mode.get() {
-            return Err("模式已变化，请重新打开表格面板".into());
+            return Err(crate::i18n::text("table.modeChangedReopenTheTablePanel").into());
         }
         let snapshot = self.source.snapshot()?;
         let session = self.gate.session();
         let state = session.state();
         let draft_guard = self.draft.borrow();
-        let draft = draft_guard.as_ref().ok_or("请先打开表格面板")?;
+        let draft = draft_guard
+            .as_ref()
+            .ok_or(crate::i18n::text("table.openTheTablePanelFirst"))?;
         if snapshot.revision != draft.revision
             || self
                 .anchor
@@ -553,11 +576,13 @@ impl TableControls {
                 .is_none_or(|target| target.revision != state.revision())
             || state.doc() != &draft.doc
         {
-            return Err("表格面板版本已过期，请取消后重新打开".into());
+            return Err(crate::i18n::text("table.tablePanelIsOutOfAndReopen").into());
         }
         let (row, column) = if matches!(action, TableAction::Header | TableAction::CancelHeader) {
             if action != draft.header_action || !draft.header_enabled {
-                return Err("当前行不能保真切换表头，请编辑源码".into());
+                return Err(
+                    crate::i18n::text("table.editThisHeaderInSourcePreserveFormatting").into(),
+                );
             }
             draft.header_cell
         } else {
@@ -631,10 +656,10 @@ pub fn dialog(
             .gap(px(6.0))
             .bg(crate::app_shell::background)
             .text_color(crate::app_shell::foreground)
-            .child(text("表格操作"))
-            .child(text(
-                "对当前单元格所在行或列操作；删除最后一行或列会留下可输入的空段。",
-            ));
+            .child(text(crate::i18n::text("shell.tableActions")))
+            .child(text(crate::i18n::text(
+                "table.actionsApplyToTheCurrentEmptyParagraph",
+            )));
         for (label, _, action, enabled) in controls.buttons() {
             let apply = controls.clone();
             let focus = return_focus.clone();
@@ -662,7 +687,7 @@ pub fn dialog(
         }
         Some(
             nsh_base::dialog()
-                .label("表格操作")
+                .label(crate::i18n::text("shell.tableActions"))
                 .on_cancel(move |_: &()| {
                     dismiss.cancel();
                     dismiss_focus();
@@ -675,7 +700,7 @@ pub fn dialog(
                         .child(
                             body.child(text(move || status.get())).child(
                                 center_action(nsh_base::button())
-                                    .child(text("取消"))
+                                    .child(text(crate::i18n::text("common.cancel")))
                                     .on_press(move |_: &()| {
                                         cancel.cancel();
                                         cancel_focus();

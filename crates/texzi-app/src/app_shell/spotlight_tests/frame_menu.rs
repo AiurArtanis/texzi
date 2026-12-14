@@ -388,3 +388,26 @@ fn returning_from_settings_yields_the_deferred_frame_to_find() {
 fn returning_from_settings_without_find_still_focuses_the_document() {
     settings_return(false);
 }
+
+#[test]
+fn custom_shortcuts_frame_menu_reads_remapped_and_cleared_labels() {
+    let mut harness = Harness::new_at(Size::new(px(960.), px(640.)));
+    assert!(harness.press("escape").consumed());
+    rich_origin::checked(&mut harness, |shell| {
+        let old = shell.settings.app_shortcuts();
+        let (new, _) = old.assign("texzi.navigation.spotlight", vec!["ctrl+alt+k".into()]);
+        let (new, _) = new.assign("texzi.file.new", vec![]);
+        assert!(shell.settings.save_shortcuts(&old, &new));
+    });
+    let menu = open(&mut harness, "texzi.frame.title");
+    let shown = |key: &str| {
+        harness
+            .texts
+            .iter()
+            .any(|(&id, text)| text == key && harness.is_exposed_within(id, menu))
+    };
+    assert!(shown("Ctrl+Alt+K"));
+    assert!(shown("Ctrl+O"));
+    assert!(!shown("Ctrl+N"));
+    assert!(!shown("Ctrl+K"));
+}

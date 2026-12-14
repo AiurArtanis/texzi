@@ -4,7 +4,7 @@ use same_file::Handle;
 use std::{
     fmt,
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
@@ -30,18 +30,72 @@ impl fmt::Display for PostReplaceConflict {
 }
 impl std::error::Error for PostReplaceConflict {}
 
+pub(super) enum Contents<'a> {
+    Bytes(&'a [u8]),
+    Stream {
+        len: u64,
+        emit: &'a dyn Fn(&mut dyn Write) -> io::Result<()>,
+    },
+}
+
+impl Contents<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(bytes) => bytes.len() as u64,
+            Self::Stream { len, .. } => *len,
+        }
+    }
+
+    fn matches(&self, file: &mut File) -> io::Result<bool> {
+        struct Compare<'a> {
+            file: &'a mut File,
+            buffer: Vec<u8>,
+            equal: bool,
+        }
+
+        impl Write for Compare<'_> {
+            fn write(&mut self, next: &[u8]) -> io::Result<usize> {
+                if self.equal {
+                    for part in next.chunks(self.buffer.len()) {
+                        self.file.read_exact(&mut self.buffer[..part.len()])?;
+                        if self.buffer[..part.len()] != *part {
+                            self.equal = false;
+                            break;
+                        }
+                    }
+                }
+                Ok(next.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut comparison = Compare {
+            file,
+            buffer: vec![0; crate::files::IMPORT_CHUNK],
+            equal: true,
+        };
+        match self {
+            Self::Bytes(bytes) => comparison.write_all(bytes)?,
+            Self::Stream { emit, .. } => emit(&mut comparison)?,
+        }
+        Ok(comparison.equal)
+    }
+}
 pub(super) struct Staged<'a> {
     identity: Witness,
-    bytes: &'a [u8],
+    contents: Contents<'a>,
 }
 
 impl<'a> Staged<'a> {
-    pub(super) fn pin(path: &Path, bytes: &'a [u8], exact: bool) -> io::Result<Self> {
+    pub(super) fn pin(path: &Path, contents: Contents<'a>, exact: bool) -> io::Result<Self> {
         // ReplaceFileW opens its incoming file exclusively for data access.
         // A metadata-only witness holds its identity across the rename.
         Ok(Self {
             identity: Witness::new(identity_file(path)?, exact)?,
-            bytes,
+            contents,
         })
     }
 
@@ -51,7 +105,7 @@ impl<'a> Staged<'a> {
         backup: &Path,
         previous: Previous<'_>,
     ) -> io::Result<Option<SaveFileIdentity>> {
-        let written = self.bytes.len();
+        let written = self.contents.len() as usize;
         let displaced = match delete_handle(backup, FILE_READ_ATTRIBUTES) {
             Ok(file) => file,
             Err(error) => {
@@ -97,15 +151,11 @@ impl<'a> Staged<'a> {
 
     fn withdraw_if_unchanged(&self, path: &Path) -> io::Result<bool> {
         let mut file = delete_handle(path, FILE_GENERIC_READ)?;
-        if !self.identity.matches(&file)? || file.metadata()?.len() != self.bytes.len() as u64 {
+        if !self.identity.matches(&file)?
+            || file.metadata()?.len() != self.contents.len()
+            || !self.contents.matches(&mut file)?
+        {
             return Ok(false);
-        }
-        let mut buffer = vec![0; crate::files::IMPORT_CHUNK];
-        for expected in self.bytes.chunks(buffer.len()) {
-            file.read_exact(&mut buffer[..expected.len()])?;
-            if &buffer[..expected.len()] != expected {
-                return Ok(false);
-            }
         }
         mark_delete(&file)?;
         Ok(true)

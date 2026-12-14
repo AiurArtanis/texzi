@@ -204,10 +204,32 @@ impl Ed {
         state.set_language(language, syntax);
         state.reported = Some((state.buffer.version(), text));
         let sel_history = SelectionHistory::new(&state.selections);
-        let initial_scroll = props
+        let mut initial_scroll = props
             .initial_scroll_offset
             .get_untracked()
             .unwrap_or_default();
+        // Seed the very first scroll command from the new typography. A
+        // restored session or a same-size switch keeps its exact pixel offset.
+        let mut initial_width = px(0.0);
+        if let Some(anchor) = props.initial_scroll_anchor.get_untracked()
+            && anchor.offset == initial_scroll
+            && anchor.line_height != state.line_height()
+        {
+            if props.soft_wrap.get_untracked() && anchor.width > px(0.0) {
+                initial_width = anchor.width;
+                state.display.set_wrap_width(Some(initial_width));
+            }
+            state.display.rebuild(&state.buffer);
+            let h = state.line_height();
+            let y = match anchor.caret {
+                Some(old_y) => {
+                    let y = old_y.min((anchor.height - h).max(px(0.0)));
+                    state.primary_caret_point().y - y
+                }
+                None => state.caret_point(state.offset_of(anchor.first)).y + anchor.delta.min(h),
+            };
+            initial_scroll.y = (anchor.rows_top + y).max(px(0.0));
+        }
         let initial_x = if props.soft_wrap.get_untracked() {
             InitialScroll::Settled
         } else {
@@ -227,7 +249,7 @@ impl Ed {
             initial_x: signal(initial_x),
             initial_y: signal(initial_y),
             viewport: signal(Size::default()),
-            text_width: signal(px(0.0)),
+            text_width: signal(initial_width),
             text_viewport_span: signal((0.0, 0.0)),
             rows_top: signal(px(0.0)),
             focused: signal(false),
@@ -520,11 +542,20 @@ impl Ed {
                 return;
             }
             let apple = matches!(os(), Os::Ios | Os::MacOs);
+            let reserved = ed.props.application_shortcuts.get();
+            let owned = |stroke: &str| {
+                use nsh_core::keymap::Keystroke;
+                !reserved.is_empty()
+                    && Keystroke::parse_with(stroke, apple).is_ok_and(|key| {
+                        let canonical = key.to_string();
+                        reserved.iter().any(|item| item.as_str() == canonical)
+                    })
+            };
             // Escape is bound below, only while it has carets or a
             // selection to collapse.
             for binding in keymap::default_bindings(apple)
                 .into_iter()
-                .filter(|b| b.command != Command::SingleSelection)
+                .filter(|b| b.command != Command::SingleSelection && !owned(b.keys))
             {
                 let e = ed.clone();
                 let command = binding.command;
@@ -540,6 +571,9 @@ impl Ed {
                 );
             }
             for binding in keymap::editor_bindings(apple) {
+                if owned(binding.keys) {
+                    continue;
+                }
                 let e = ed.clone();
                 let command = binding.command;
                 on_key_with(binding.keys, always(binding.repeat), move |_| {

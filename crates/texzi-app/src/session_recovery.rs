@@ -202,6 +202,11 @@ pub(super) fn keep_scroll(doc: &Document) {
     // A newly mounted editor's seeded offset is provisional until layout and
     // scroll feedback. A rapid second switch keeps the last detached position.
     if let Some((x, y)) = recovery_scroll_position(doc) {
+        doc.source_anchor.set(
+            doc.reference
+                .api::<EditorApi>()
+                .and_then(|api| api.scroll_anchor()),
+        );
         doc.retained_scroll.set(Some((doc.displayed_rich(), x, y)));
     }
 }
@@ -1376,6 +1381,12 @@ pub(super) fn claim_update_fixture(shell: &Shell, directory: &Path) -> io::Resul
 }
 
 pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<bool> {
+    if shell.docs.with(|docs| {
+        docs.iter()
+            .any(|doc| doc.large.as_ref().is_some_and(|file| file.page_dirty()))
+    }) {
+        return Err(io::Error::other(crate::i18n::text("paging.updateDraft")));
+    }
     let session = shell
         .session
         .borrow()

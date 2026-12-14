@@ -55,8 +55,10 @@ impl LinkTarget {
 
     pub(crate) fn accessible_name(&self) -> String {
         match &self.label {
-            Some(label) => format!("链接：{label} → {}（按 Ctrl+回车打开）", self.href),
-            None => format!("自动链接：{}（按 Ctrl+回车打开）", self.href),
+            Some(label) => {
+                crate::i18n::format("link.open", &[("label", &label), ("href", &self.href)])
+            }
+            None => crate::i18n::format("link.automatic", &[("href", &self.href)]),
         }
     }
 }
@@ -71,9 +73,11 @@ pub(crate) enum OpenError {
 impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Protocol => f.write_str("仅支持打开 HTTP 或 HTTPS 链接"),
-            Self::Address => f.write_str("链接地址无效，无法打开"),
-            Self::MissingProtocol => f.write_str("原文未写出 HTTP 或 HTTPS 前缀，请先明确链接地址"),
+            Self::Protocol => f.write_str(crate::i18n::text("link.onlyHttpAndHttpsLinksBeOpened")),
+            Self::Address => f.write_str(crate::i18n::text("link.invalidLinkAddress")),
+            Self::MissingProtocol => {
+                f.write_str(crate::i18n::text("link.includeAnExplicitHttpOrPrefixFirst"))
+            }
         }
     }
 }
@@ -277,8 +281,8 @@ fn decorate(
             (
                 "data-link-title".into(),
                 title.map_or_else(
-                    || Value::from("Ctrl + 单击打开"),
-                    |title| Value::from(format!("Ctrl + 单击打开 · {title}")),
+                    || Value::from(crate::i18n::text("link.ctrlClickToOpen")),
+                    |title| Value::from(crate::i18n::format("link.click", &[("title", &title)])),
                 ),
             ),
             ("data-link-href".into(), Value::from(target.href)),

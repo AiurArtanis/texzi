@@ -14,7 +14,7 @@ impl Action {
     fn blocked(self, shell: &Shell) -> Option<String> {
         match self {
             Self::Command("texzi.folder.close") if shell.root.with(Option::is_none) => {
-                Some("没有打开的工作区".into())
+                Some(crate::i18n::text("framecontext.noWorkspaceOpen").into())
             }
             Self::Command(command) => shell.blocked(command),
             _ => None,
@@ -45,22 +45,15 @@ impl Action {
 #[derive(Clone, Copy)]
 struct Entry {
     title: &'static str,
-    key: &'static str,
     icon: &'static str,
     action: Action,
 }
 
 use Action::{Blitz, Command, Layout};
 
-const fn entry(
-    title: &'static str,
-    key: &'static str,
-    icon: &'static str,
-    action: Action,
-) -> Entry {
+const fn entry(title: &'static str, icon: &'static str, action: Action) -> Entry {
     Entry {
         title,
-        key,
         icon,
         action,
     }
@@ -68,59 +61,68 @@ const fn entry(
 
 const SECTIONS: &[&[Entry]] = &[
     &[
-        entry("新建文件", "Ctrl+N", "file-plus", Command("texzi.file.new")),
         entry(
-            "打开文件…",
-            "Ctrl+O",
+            "framecontext.newFile",
+            "file-plus",
+            Command("texzi.file.new"),
+        ),
+        entry(
+            "framecontext.openFile",
             "markdown-doc",
             Command("texzi.file.open"),
         ),
         entry(
-            "打开文件夹…",
-            "Ctrl+Shift+O",
+            "framecontext.openFolder",
             "folder-open",
             Command("texzi.folder.open"),
         ),
     ],
     &[
-        entry("闪写", "", "blitz-bolt", Blitz),
+        entry("framecontext.blitz", "blitz-bolt", Blitz),
         entry(
-            SPOTLIGHT_LABEL,
-            "Ctrl+K",
+            "spotlight.title",
             "command",
             Command("texzi.navigation.spotlight"),
         ),
         entry(
-            "向右拆分编辑组",
-            "Ctrl+\\",
+            "framecontext.splitEditorRight",
             "split-view",
             Command("texzi.group.splitRight"),
         ),
     ],
     &[
-        entry("现代布局", "", "layout-modern", Layout("modern")),
-        entry("书架布局", "", "layout-bookshelf", Layout("bookshelf")),
         entry(
-            "展开／收起侧边栏",
-            "Ctrl+[",
+            "framecontext.modernLayout",
+            "layout-modern",
+            Layout("modern"),
+        ),
+        entry(
+            "framecontext.bookshelfLayout",
+            "layout-bookshelf",
+            Layout("bookshelf"),
+        ),
+        entry(
+            "framecontext.toggleSidebar",
             "sidebar-toggle",
             Command("texzi.sidebar.toggle"),
         ),
         entry(
-            "禅模式",
-            "F11",
+            "framecontext.zenMode",
             "zen-focus",
             Command("texzi.view.toggleZen"),
         ),
     ],
     &[
         entry(
-            "外观与设置…",
-            "Ctrl+,",
+            "framecontext.appearanceAndSettings",
             "settings",
             Command("texzi.settings.open"),
         ),
-        entry("关闭工作区", "", "close", Command("texzi.folder.close")),
+        entry(
+            "framecontext.closeWorkspace",
+            "close",
+            Command("texzi.folder.close"),
+        ),
     ],
 ];
 
@@ -167,11 +169,11 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                 }
                 for Entry {
                     title,
-                    key,
                     icon,
                     action,
                 } in section.iter().copied()
                 {
+                    let title = crate::i18n::text(title);
                     let shell = shell.clone();
                     let available = shell.clone();
                     let icon_shell = shell.clone();
@@ -181,8 +183,10 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                             .as_str()
                             .map(crate::native_menu::shortcut_label)
                             .unwrap_or_default()
+                    } else if let Command(id) = action {
+                        shell.settings.shortcut_hint(id).unwrap_or_default()
                     } else {
-                        key.into()
+                        String::new()
                     };
                     let checked = match action {
                         Layout(layout) => {

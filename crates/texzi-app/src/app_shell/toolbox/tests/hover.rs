@@ -194,26 +194,31 @@ fn mounted_toolbox_tile_hover_covers_enabled_and_disabled_button_edges() {
             "{label} should be an icon"
         );
         let y = geometry.page.y + px(16.0);
-        let expected: Vec<_> = std::iter::once(title).chain(reason).collect();
+        let mut expected = vec![label];
+        if let Some((_, keys)) = title.split_once(" (") {
+            expected.push(keys.trim_end_matches(')'));
+        }
+        expected.extend(reason);
         for (site, offset) in [
             ("center", 16.0),
             ("left-inner-0.5", 0.5),
             ("right-inner-2", 30.0),
         ] {
-            workbench.advance(350);
+            workbench.advance(351);
             workbench.pointer_events.clear();
             workbench.hover(Some(point(geometry.page.x + px(offset), y)));
-            workbench.advance(499);
+            workbench.advance(679);
             assert!(
                 workbench.tooltip_text().is_empty(),
                 "early tooltip for {label} {site}"
             );
-            workbench.advance(1);
+            workbench.advance(201);
             let actual = workbench.tooltip_text();
             let entered = workbench.pointer_events.clone();
             workbench.pointer_events.clear();
             workbench.hover(None);
             let left = workbench.pointer_events.clone();
+            workbench.advance(90);
             assert!(
                 workbench.tooltip_text().is_empty(),
                 "stale tooltip for {label} {site}"
@@ -259,7 +264,7 @@ fn mounted_toolbox_tile_hover_covers_enabled_and_disabled_button_edges() {
             button.page.x + button.frame.size.width / 2.0,
             button.page.y + px(16.0),
         )));
-        workbench.advance(550);
+        workbench.advance(1000);
         assert!(
             workbench.tooltip_text().is_empty(),
             "non-icon {width} DIP tooltip"
@@ -302,11 +307,12 @@ fn mounted_table_insert_tiles_explain_composition_and_restore_the_same_buttons()
             let help_text = state.hint.clone();
             let geometry = w.core.measure(button).unwrap();
             let at = point(geometry.page.x + px(16.0), geometry.page.y + px(16.0));
-            w.advance(350);
+            w.advance(351);
             w.hover(Some(at));
-            w.advance(500);
+            w.advance(900);
             observed.push((name, disabled, help_text, w.tooltip_text()));
             w.hover(None);
+            w.advance(90);
             assert!(w.tooltip_text().is_empty());
 
             let why = composing.then(|| "请先完成或取消中文组合".to_owned());
@@ -321,4 +327,155 @@ fn mounted_table_insert_tiles_explain_composition_and_restore_the_same_buttons()
         assert_eq!(rich_selection(&mut w.core, &doc), selection);
     }
     assert_eq!(observed, expected);
+}
+
+#[component]
+fn HintWorkbench() -> impl IntoElement {
+    hints::install();
+    let root = element_ref();
+    HINT_ROOT.set(Some(root));
+    view()
+        .element_ref(&root)
+        .size_full()
+        .p(px(22.))
+        .flex_row()
+        .children(
+            [("甲", "texzi.settings.open"), ("乙", "")].map(|(label, id)| {
+                nsh_base::button()
+                    .w(px(40.))
+                    .h(px(30.))
+                    .accessibility_label(label)
+                    .child(hints::bubble(hints::Group::Rail, "", label, id))
+            }),
+        )
+}
+
+thread_local! {
+    static HINT_ROOT:Cell<Option<ElementRef>>=const {Cell::new(None)};
+}
+
+#[test]
+fn workbench_hints_require_a_visible_neighbour_and_cancel_on_leave() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let _rt = runtime.enter();
+    let clock = Clock::manual(SystemTime::UNIX_EPOCH);
+    let _time = clock.enter();
+    let client = size(px(335.), px(480.));
+    let mut core = Core::new(ApproxTextEngine, client);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: client,
+        ..Default::default()
+    });
+    core.set_input_modality(InputModality::Pointer);
+    core.set_task_runtime(runtime.handle().clone());
+    core.mount_root(&Root::of::<HintWorkbench>().tokens(crate::origami::initial_tokens()));
+    let mut labels = Labels::default();
+    let pump = |delay: u64, labels: &mut Labels, core: &mut Core<ApproxTextEngine>| {
+        clock.advance_to(now() + Duration::from_millis(delay));
+        settle_events(core, labels, now, |_, _| {});
+    };
+    pump(0, &mut labels, &mut core);
+    let root = HINT_ROOT.take().unwrap();
+    let root_id = inspect(&mut core, move || root.node().unwrap());
+    let visible = |name: &str, labels: &Labels, core: &Core<ApproxTextEngine>| {
+        labels.visible_text.iter().any(|(&node, value)| {
+            if value != name {
+                return false;
+            }
+            let mut current = node;
+            while let Some(&parent) = labels.parents.get(&current) {
+                if current == root_id {
+                    return false;
+                }
+                if parent == ROOT_ID {
+                    return core.measure(current).is_some();
+                }
+                current = parent;
+            }
+            false
+        })
+    };
+    let hover = |target: Option<&str>, labels: &Labels, core: &mut Core<ApproxTextEngine>| {
+        let at = target.map(|label| {
+            let item = core.measure(labels.one(label)).unwrap();
+            point(item.page.x + px(12.), item.page.y + px(12.))
+        });
+        run(core, move || {
+            root.hover_at(at.map(|p| {
+                let mut event = MouseEvent::default();
+                event.page_position = p;
+                event
+            }))
+        });
+    };
+    for (target, delay, expected) in [
+        (Some("甲"), 350, None),
+        (None, 360, None),
+        (Some("乙"), 679, None),
+        (Some("乙"), 1, Some("乙")),
+        (None, 100, None),
+        (Some("甲"), 139, None),
+        (Some("甲"), 1, Some("甲")),
+        (None, 100, None),
+        (Some("甲"), 140, None),
+        (None, 550, None),
+    ] {
+        hover(target, &labels, &mut core);
+        pump(0, &mut labels, &mut core);
+        pump(delay, &mut labels, &mut core);
+        for candidate in ["甲", "乙"] {
+            assert_eq!(
+                visible(candidate, &labels, &core),
+                expected == Some(candidate),
+                "{target:?}/{delay}/{candidate}"
+            );
+        }
+    }
+
+    core.set_input_modality(InputModality::Keyboard);
+    let id = labels.one("甲");
+    core.set_states(id, nsh_core::tailwind::state::FOCUSED);
+    pump(0, &mut labels, &mut core);
+    pump(219, &mut labels, &mut core);
+    assert!(!visible("甲", &labels, &core));
+    pump(1, &mut labels, &mut core);
+    assert!(visible("甲", &labels, &core));
+    let esc = nsh_core::keymap::Keystroke::parse_with("escape", false).unwrap();
+    let command = labels
+        .keys
+        .as_ref()
+        .unwrap()
+        .find(esc, false, false)
+        .fired()
+        .expect("open tooltip installs Escape");
+    assert!(core.component_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(nsh_core::PayloadValue::Number(command as f64))
+    ));
+    pump(0, &mut labels, &mut core);
+    assert!(!visible("甲", &labels, &core));
+    core.set_states(id, 0);
+    core.set_input_modality(InputModality::Pointer);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: client,
+        reduce_motion: true,
+        ..Default::default()
+    });
+    pump(0, &mut labels, &mut core);
+    hover(Some("乙"), &labels, &mut core);
+    pump(0, &mut labels, &mut core);
+    pump(259, &mut labels, &mut core);
+    assert!(!visible("乙", &labels, &core));
+    pump(1, &mut labels, &mut core);
+    assert!(visible("乙", &labels, &core));
+    hover(None, &labels, &mut core);
+    pump(0, &mut labels, &mut core);
+    assert!(!visible("乙", &labels, &core));
 }

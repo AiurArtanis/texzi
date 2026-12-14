@@ -106,12 +106,17 @@ pub(crate) enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptySelection => f.write_str("请先在正文选择文字"),
-            Self::InvalidSelection => f.write_str("选区边界无效，请重新选择文字"),
-            Self::EmptyPattern => f.write_str("请输入正则表达式"),
+            Self::EmptySelection => f.write_str(crate::i18n::text("transform.empty")),
+            Self::InvalidSelection => f.write_str(crate::i18n::text("transform.invalidSelection")),
+            Self::EmptyPattern => f.write_str(crate::i18n::text("transform.emptyPattern")),
             Self::Regex(error) => error.fmt(f),
-            Self::Document(texzi_document::Error::Cancelled) => f.write_str("已取消文本处理"),
-            Self::Document(error) => write!(f, "无法预览文本处理：{error:?}"),
+            Self::Document(texzi_document::Error::Cancelled) => {
+                f.write_str(crate::i18n::text("transform.cancel"))
+            }
+            Self::Document(error) => f.write_str(&crate::i18n::format(
+                "transform.error",
+                &[("error", &format!("{error:?}"))],
+            )),
         }
     }
 }

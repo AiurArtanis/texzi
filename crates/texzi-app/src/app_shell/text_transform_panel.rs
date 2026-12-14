@@ -247,19 +247,19 @@ impl Drop for State {
 
 pub(super) fn command_block_reason(shell: &Shell) -> Option<String> {
     if shell.settings_active() {
-        return Some("请先切换到可编辑文档".into());
+        return Some(crate::i18n::text("transform.switchToAnEditableDocumentFirst").into());
     }
     let Some(doc) = shell.current() else {
-        return Some("请先打开一个可编辑文档".into());
+        return Some(crate::i18n::text("transform.openAnEditableDocumentFirst").into());
     };
     if !doc.editable_body_ready() {
-        return Some("分页或只读文档无法进行批量文本处理".into());
+        return Some(crate::i18n::text("transform.textToolsArenTAvailableOnlyFiles").into());
     }
     if doc.pending_mode.get().is_some() {
-        return Some("请等待编辑模式切换完成".into());
+        return Some(crate::i18n::text("transform.waitForTheEditorToSwitchModes").into());
     }
     if doc.gate.busy() {
-        return Some("请先完成或取消中文组合".into());
+        return Some(crate::i18n::text("transform.finishOrCancelTextCompositionFirst").into());
     }
     None
 }
@@ -290,7 +290,9 @@ pub(super) fn install(shell: &Rc<Shell>) {
                 state.invalidate();
                 // The captured pane can have closed, so also expose the reason
                 // on the current workbench when no editor overlay is mounted.
-                shell.notice.set(STALE.into());
+                shell
+                    .notice
+                    .set(crate::i18n::registry_text("transform.expired", STALE).into());
             });
         }
     });
@@ -479,9 +481,9 @@ fn begin(shell: &Rc<Shell>, target: &Rc<Target>, limit: usize) {
     shell.owner.run(|| {
         spawn(async move {
             let result = blocking(move || {
-                let _guard = serial.lock().map_err(|_| "文本预览线程已退出".to_owned())?;
+                let _guard = serial.lock().map_err(|_| None)?;
                 text_transforms::preview(snapshot, scope, operation, limit, worker_cancel)
-                    .map_err(|error| error.to_string())
+                    .map_err(Some)
             })
             .await;
             let Some(shell) = weak.upgrade() else { return };
@@ -513,7 +515,12 @@ fn begin(shell: &Rc<Shell>, target: &Rc<Target>, limit: usize) {
                             limit,
                         })));
                     }
-                    Ok(Err(error)) => state.error.set(Some(error)),
+                    Ok(Err(Some(error))) => state
+                        .error
+                        .set(Some(super::find_panel::display_status(error.to_string()))),
+                    Ok(Err(None)) => state.error.set(Some(
+                        crate::i18n::text("transform.theTextPreviewWorkerStopped").to_owned(),
+                    )),
                     Err(error) => state.error.set(Some(error.to_string())),
                 }
             });
@@ -532,14 +539,17 @@ fn scope_caption(shell: &Shell, target: &Target, form: &Form) -> String {
         .and_then(|doc| doc.source.search_snapshot().ok())
         .filter(|(snapshot, epoch)| matches_snapshot(&stamp, snapshot, *epoch))
     else {
-        return STALE.into();
+        return crate::i18n::registry_text("transform.expired", STALE).into();
     };
     if !form.selected_only {
-        return format!("整个文档（共 {} 行）", snapshot.body.logical_line_count());
+        return crate::i18n::format(
+            "transform.whole",
+            &[("count", &snapshot.body.logical_line_count())],
+        );
     }
     let scope = stamp.scope(true);
     let Ok(ranges) = text_transforms::resolved_ranges(&snapshot, &scope, &form.operation()) else {
-        return "仅选区 · 请先在正文选择文字".into();
+        return crate::i18n::text("transform.selectionOnlySelectTextInEditorFirst").into();
     };
     let mut lines = 0;
     let mut last_counted = 0;
@@ -549,7 +559,7 @@ fn scope_caption(shell: &Shell, target: &Target, form: &Form) -> String {
             snapshot.body.line_column(range.start),
             snapshot.body.line_column(range.end),
         ) else {
-            return "仅选区".into();
+            return crate::i18n::text("transform.selectionOnly").into();
         };
         let last = last - usize::from(column == 1 && last > first);
         lines += (last + 1).saturating_sub(first.max(last_counted + 1));
@@ -557,9 +567,18 @@ fn scope_caption(shell: &Shell, target: &Target, form: &Form) -> String {
         first_last = (first, last);
     }
     match ranges.len() {
-        1 if first_last.0 == first_last.1 => format!("已选 1 行（第 {} 行）", first_last.0),
-        1 => format!("已选 {lines} 行（第 {}–{} 行）", first_last.0, first_last.1),
-        count => format!("已选 {lines} 行（{count} 段）"),
+        1 if first_last.0 == first_last.1 => {
+            crate::i18n::format("transform.one", &[("first", &first_last.0)])
+        }
+        1 => crate::i18n::format(
+            "transform.many",
+            &[
+                ("lines", &lines),
+                ("first", &first_last.0),
+                ("last", &first_last.1),
+            ],
+        ),
+        count => crate::i18n::format("transform.ranges", &[("lines", &lines), ("count", &count)]),
     }
 }
 
@@ -614,7 +633,7 @@ fn apply(shell: &Rc<Shell>, target: &Rc<Target>) {
                     if changed {
                         UNDO_NOTICE
                     } else {
-                        "该操作没有产生文本改动"
+                        crate::i18n::text("transform.noTextWasChanged")
                     }
                     .into(),
                 );
@@ -789,7 +808,7 @@ fn option(
         .app_class(CONTROL_STATES)
         .accessibility_label(move || {
             let caption = if form.with(active) {
-                format!("{label}，已选")
+                crate::i18n::format("transform.selected", &[("label", &label)])
             } else {
                 label.into()
             };
@@ -825,21 +844,21 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
             .child(option(
                 &shell,
                 &target,
-                "降序",
+                crate::i18n::text("transform.descending"),
                 |f| f.sort.descending,
                 |f| f.sort.descending = !f.sort.descending,
             ))
             .child(option(
                 &shell,
                 &target,
-                "忽略大小写",
+                crate::i18n::text("transform.ignoreCase"),
                 |f| f.sort.ignore_case,
                 |f| f.sort.ignore_case = !f.sort.ignore_case,
             ))
             .child(option(
                 &shell,
                 &target,
-                "自然数字序",
+                crate::i18n::text("transform.natural"),
                 |f| f.sort.natural,
                 |f| f.sort.natural = !f.sort.natural,
             )),
@@ -847,14 +866,14 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
             .child(option(
                 &shell,
                 &target,
-                "忽略首尾空白",
+                crate::i18n::text("transform.trim"),
                 |f| f.dedup.ignore_surrounding_whitespace,
                 |f| f.dedup.ignore_surrounding_whitespace = !f.dedup.ignore_surrounding_whitespace,
             ))
             .child(option(
                 &shell,
                 &target,
-                "仅去相邻重复",
+                crate::i18n::text("transform.adjacent"),
                 |f| f.dedup.adjacent_only,
                 |f| f.dedup.adjacent_only = !f.dedup.adjacent_only,
             )),
@@ -862,21 +881,21 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
             .child(option(
                 &shell,
                 &target,
-                "去除行尾空白",
+                crate::i18n::text("transform.trailing"),
                 |f| f.whitespace == WhitespaceOperation::TrimLineEnd,
                 |f| f.whitespace = WhitespaceOperation::TrimLineEnd,
             ))
             .child(option(
                 &shell,
                 &target,
-                "删除空行",
+                crate::i18n::text("transform.deleteBlank"),
                 |f| f.whitespace == WhitespaceOperation::RemoveBlankLines,
                 |f| f.whitespace = WhitespaceOperation::RemoveBlankLines,
             ))
             .child(option(
                 &shell,
                 &target,
-                "合并连续空行",
+                crate::i18n::text("transform.mergeBlank"),
                 |f| f.whitespace == WhitespaceOperation::CollapseBlankLines,
                 |f| f.whitespace = WhitespaceOperation::CollapseBlankLines,
             )),
@@ -896,8 +915,8 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
                 .gap(px(5.0))
                 .child(
                     form_input()
-                        .label("正则表达式")
-                        .placeholder("正则表达式")
+                        .label(crate::i18n::text("transform.pattern"))
+                        .placeholder(crate::i18n::text("transform.pattern"))
                         .submit_behavior(SubmitBehavior::Submit)
                         .value(move || form.with(|f| f.regex.pattern.clone()))
                         .on_change(move |value: &str| {
@@ -920,8 +939,8 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
                 )
                 .child(
                     form_input()
-                        .label("替换内容")
-                        .placeholder("替换内容，可使用 $1")
+                        .label(crate::i18n::text("transform.replacement"))
+                        .placeholder(crate::i18n::text("transform.replaceHint"))
                         .submit_behavior(SubmitBehavior::Submit)
                         .value(move || form.with(|f| f.regex.replacement.clone()))
                         .on_change(move |value: &str| {
@@ -947,14 +966,14 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
                         .child(option(
                             &shell,
                             &target,
-                            "区分大小写",
+                            crate::i18n::text("transform.case"),
                             |f| f.regex.case_sensitive,
                             |f| f.regex.case_sensitive = !f.regex.case_sensitive,
                         ))
                         .child(option(
                             &shell,
                             &target,
-                            "整词",
+                            crate::i18n::text("transform.wholeWord"),
                             |f| f.regex.whole_word,
                             |f| f.regex.whole_word = !f.regex.whole_word,
                         )),
@@ -966,9 +985,12 @@ fn settings(shell: Rc<Shell>, target: Rc<Target>, kind: Kind) -> AnyElement {
 
 fn diff_row(row: &Row) -> View {
     let caption = if row.line == row.last_line {
-        format!("第 {} 行", row.line)
+        crate::i18n::format("transform.line", &[("line", &row.line)])
     } else {
-        format!("第 {}–{} 行", row.line, row.last_line)
+        crate::i18n::format(
+            "transform.lines",
+            &[("start", &row.line), ("end", &row.last_line)],
+        )
     };
     view()
         .gap(px(2.0))
@@ -990,14 +1012,14 @@ fn diff_row(row: &Row) -> View {
         .child(
             text(match &row.after {
                 Some(after) => format!("+ {after}"),
-                None => "已删除该行".into(),
+                None => crate::i18n::text("transform.deleted").into(),
             })
             .number_of_lines(3)
             .text_color(|| color("success-fg"))
             .text_size(px(11.0)),
         )
         .child(row.hidden_changes.then(|| {
-            text("后段有改动，预览已省略")
+            text(crate::i18n::text("transform.omitted"))
                 .text_size(px(11.0))
                 .text_color(|| color("ink-2"))
         }))
@@ -1007,19 +1029,26 @@ fn results(shell: &Rc<Shell>, target: &Rc<Target>, display: &Display) -> View {
     let stats = display.stats;
     let status = if stats.affected_lines == 0 {
         if stats.matches == 0 {
-            "该操作不会产生任何文本改动".into()
+            crate::i18n::text("transform.unchanged").into()
         } else {
-            format!("找到 {} 处匹配，正文保持原样", stats.matches)
+            crate::i18n::format("transform.noChange", &[("count", &stats.matches)])
         }
     } else if stats.matches > 0 {
-        format!(
-            "影响 {} 行 · 匹配 {} 处 · 改写 {} 处",
-            stats.affected_lines, stats.matches, stats.replacements
+        crate::i18n::format(
+            "transform.changes",
+            &[
+                ("lines", &stats.affected_lines),
+                ("matches", &stats.matches),
+                ("edits", &stats.replacements),
+            ],
         )
     } else {
-        format!(
-            "影响 {} 行 · 删除 {} 行",
-            stats.affected_lines, stats.deleted_lines
+        crate::i18n::format(
+            "transform.removed",
+            &[
+                ("lines", &stats.affected_lines),
+                ("count", &stats.deleted_lines),
+            ],
         )
     };
     let mut result = view()
@@ -1041,15 +1070,14 @@ fn results(shell: &Rc<Shell>, target: &Rc<Target>, display: &Display) -> View {
             .map(|row| row.last_line - row.line + 1)
             .sum();
         let remaining = stats.affected_lines.saturating_sub(shown_lines);
-        result = result.child(text(format!(
-            "仅展示前 {} 条变化 · 另有 {} 行",
-            display.rows.len(),
-            remaining,
+        result = result.child(text(crate::i18n::format(
+            "transform.moreLines",
+            &[("shown", &display.rows.len()), ("remaining", &remaining)],
         )));
         if display.limit < MORE_PREVIEW_ROWS {
             let (more, origin) = (shell.clone(), target.clone());
             result = result.child(
-                button("展开更多差异")
+                button(crate::i18n::text("transform.more"))
                     .on_press(move |_: &()| begin(&more, &origin, MORE_PREVIEW_ROWS)),
             );
         }
@@ -1070,7 +1098,7 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
     let (scope_shell, scope_target) = (shell.clone(), target.clone());
     let preview = {
         let (shell, target) = (shell.clone(), target.clone());
-        button("预览更改")
+        button(crate::i18n::text("transform.preview"))
             .element_ref(&state.initial_focus)
             .disabled({
                 let shell = shell.clone();
@@ -1080,7 +1108,7 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
     };
     let accept = {
         let (shell, target) = (shell.clone(), target.clone());
-        button("应用更改")
+        button(crate::i18n::text("transform.apply"))
             .disabled({
                 let shell = shell.clone();
                 move || {
@@ -1103,28 +1131,28 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                 .child(option(
                     &shell,
                     &target,
-                    "按行排序",
+                    crate::i18n::text("transform.sortLines"),
                     |f| f.kind == Kind::Sort,
                     |f| f.kind = Kind::Sort,
                 ))
                 .child(option(
                     &shell,
                     &target,
-                    "行去重",
+                    crate::i18n::text("transform.dedup"),
                     |f| f.kind == Kind::Deduplicate,
                     |f| f.kind = Kind::Deduplicate,
                 ))
                 .child(option(
                     &shell,
                     &target,
-                    "空白整理",
+                    crate::i18n::text("transform.whitespace"),
                     |f| f.kind == Kind::Whitespace,
                     |f| f.kind = Kind::Whitespace,
                 ))
                 .child(option(
                     &shell,
                     &target,
-                    "正则替换",
+                    crate::i18n::text("transform.replace"),
                     |f| f.kind == Kind::Regex,
                     |f| f.kind = Kind::Regex,
                 )),
@@ -1134,7 +1162,7 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                 .child(option(
                     &shell,
                     &target,
-                    "整个文档",
+                    crate::i18n::text("transform.entire"),
                     |f| !f.selected_only,
                     |f| f.selected_only = false,
                 ))
@@ -1142,7 +1170,7 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
                     option(
                         &shell,
                         &target,
-                        "仅选区",
+                        crate::i18n::text("transform.selection"),
                         |f| f.selected_only,
                         |f| f.selected_only = true,
                     )
@@ -1151,7 +1179,7 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
         )
         .child(when(
             move || form.with(|f| f.selected_only) && kind.get() != Kind::Regex,
-            || text("行处理会覆盖选区触及的完整行。").text_size(px(11.0)),
+            || text(crate::i18n::text("transform.lineScope")).text_size(px(11.0)),
         ))
         .child(
             text(move || form.with(|form| scope_caption(&scope_shell, &scope_target, form)))
@@ -1164,7 +1192,10 @@ fn editable_panel(shell: Rc<Shell>, target: Rc<Target>) -> View {
         .child(option_row().child(preview).child(accept))
         .child(when(
             move || busy.get(),
-            || text("正在准备预览…").accessibility_live_region(|| LiveRegion::Polite),
+            || {
+                text(crate::i18n::text("transform.preparing"))
+                    .accessibility_live_region(|| LiveRegion::Polite)
+            },
         ))
         .child(dynamic(move || {
             display
@@ -1178,46 +1209,104 @@ fn panel(shell: Rc<Shell>, target: Rc<Target>) -> AnyElement {
     let stale = state.stale;
     let error = state.error;
     let rich = target.stamp;
-    let caption = format!("组 {} · {}", if target.second { 2 } else { 1 }, target.name);
+    let caption = crate::i18n::format(
+        "transform.group",
+        &[
+            ("index", &if target.second { 2 } else { 1 }),
+            ("name", &target.name),
+        ],
+    );
     let (cancel_shell, cancel_target) = (shell.clone(), target.clone());
     let (body_shell, body_target) = (shell.clone(), target.clone());
-    view().absolute().top(px(36.0)).bottom(px(8.0)).left(px(8.0)).right(px(8.0))
-        .items_center().z_index(4).pointer_events(PointerEvents::BoxNone)
+    view()
+        .absolute()
+        .top(px(36.0))
+        .bottom(px(8.0))
+        .left(px(8.0))
+        .right(px(8.0))
+        .items_center()
+        .z_index(4)
+        .pointer_events(PointerEvents::BoxNone)
         .child(
-            view().relative().w(px(520.0)).max_w(relative(1.0)).max_h(relative(1.0)).min_h(px(0.0))
-                .role(AccessibilityRole::Group).label("复杂文本处理预览")
+            view()
+                .relative()
+                .w(px(520.0))
+                .max_w(relative(1.0))
+                .max_h(relative(1.0))
+                .min_h(px(0.0))
+                .role(AccessibilityRole::Group)
+                .label(crate::i18n::text("transform.previewLabel"))
                 .child(local_glass_surface(px(13.0)))
                 .child(
                     scroll().min_h(px(0.0)).max_h(relative(1.0)).child(
-                        view().p(px(10.0)).gap(px(7.0))
-                            .child(option_row()
-                                .justify_between()
-                                .child(text("复杂文本处理").font_weight(FontWeight::SEMIBOLD))
-                                .child(button("取消").on_press(move |_: &()| close(&cancel_shell, &cancel_target))))
-                            .child(text(caption).number_of_lines(1).text_color(|| color("ink-2")))
+                        view()
+                            .p(px(10.0))
+                            .gap(px(7.0))
+                            .child(
+                                option_row()
+                                    .justify_between()
+                                    .child(
+                                        text(crate::i18n::text("transform.title"))
+                                            .font_weight(FontWeight::SEMIBOLD),
+                                    )
+                                    .child(button(crate::i18n::text("common.cancel")).on_press(
+                                        move |_: &()| close(&cancel_shell, &cancel_target),
+                                    )),
+                            )
+                            .child(
+                                text(caption)
+                                    .number_of_lines(1)
+                                    .text_color(|| color("ink-2")),
+                            )
                             .child(dynamic(move || {
                                 if stale.get() {
-                                    let (refresh_shell, refresh_target) = (body_shell.clone(), body_target.clone());
-                                    let disabled = refresh_target.document(&refresh_shell).is_none();
-                                    view().gap(px(6.0))
-                                        .child(text(STALE).text_color(|| color("error-fg")).accessibility_live_region(|| LiveRegion::Polite))
-                                        .child(button("刷新预览范围").disabled(disabled)
-                                            .on_press(move |_: &()| refresh(&refresh_shell, &refresh_target)))
+                                    let (refresh_shell, refresh_target) =
+                                        (body_shell.clone(), body_target.clone());
+                                    let disabled =
+                                        refresh_target.document(&refresh_shell).is_none();
+                                    view()
+                                        .gap(px(6.0))
+                                        .child(
+                                            text(crate::i18n::registry_text(
+                                                "transform.expired",
+                                                STALE,
+                                            ))
+                                            .text_color(|| color("error-fg"))
+                                            .accessibility_live_region(|| LiveRegion::Polite),
+                                        )
+                                        .child(
+                                            button(crate::i18n::text("transform.refresh"))
+                                                .disabled(disabled)
+                                                .on_press(move |_: &()| {
+                                                    refresh(&refresh_shell, &refresh_target)
+                                                }),
+                                        )
                                 } else if rich.with(|stamp| stamp.rich) {
-                                    let (source_shell, source_target) = (body_shell.clone(), body_target.clone());
-                                    view().gap(px(6.0))
-                                        .child(text("此操作使用源码。切换视图后再确认范围和预览，正文与撤销历史会保留。"))
-                                        .child(button("切换到纯文本").element_ref(&source_shell.text_transform.initial_focus)
-                                            .on_press(move |_: &()| switch_to_source(&source_shell, &source_target)))
+                                    let (source_shell, source_target) =
+                                        (body_shell.clone(), body_target.clone());
+                                    view()
+                                        .gap(px(6.0))
+                                        .child(text(crate::i18n::text("transform.useSource")))
+                                        .child(
+                                            button(crate::i18n::text("transform.showSource"))
+                                                .element_ref(
+                                                    &source_shell.text_transform.initial_focus,
+                                                )
+                                                .on_press(move |_: &()| {
+                                                    switch_to_source(&source_shell, &source_target)
+                                                }),
+                                        )
                                 } else {
                                     editable_panel(body_shell.clone(), body_target.clone())
                                 }
                             }))
                             .child(when(
                                 move || error.with(Option::is_some),
-                                move || text(move || error.get().unwrap_or_default())
-                                    .text_color(|| color("error-fg"))
-                                    .accessibility_live_region(|| LiveRegion::Polite),
+                                move || {
+                                    text(move || error.get().unwrap_or_default())
+                                        .text_color(|| color("error-fg"))
+                                        .accessibility_live_region(|| LiveRegion::Polite)
+                                },
                             )),
                     ),
                 ),
