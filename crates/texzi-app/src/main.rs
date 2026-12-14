@@ -43,6 +43,7 @@ mod palette_icons;
 mod rich_links;
 #[cfg(windows)]
 mod settings;
+mod shortcuts;
 #[cfg(all(test, windows))]
 mod syntax_matrix_tests;
 #[cfg(windows)]

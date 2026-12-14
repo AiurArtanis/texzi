@@ -110,6 +110,8 @@ pub(super) fn install(shell: &Rc<Shell>) {
 }
 
 pub(super) fn status_button(shell: Rc<Shell>, position: CursorFeedback) -> nsh_base::ButtonElement {
+    let preferences = shell.settings.clone();
+    let label = position.accessibility_label();
     center_action(nsh_base::button())
         .h(px(20.0))
         .px(px(4.0))
@@ -117,7 +119,13 @@ pub(super) fn status_button(shell: Rc<Shell>, position: CursorFeedback) -> nsh_b
         .rounded(px(4.0))
         .app_class(CONTROL_STATES)
         .disabled(shell.settings_active())
-        .accessibility_label(format!("{}，快捷键 Ctrl+G", position.accessibility_label()))
+        .accessibility_label(move || {
+            Some(SharedString::from(
+                preferences
+                    .shortcut_hint(COMMAND)
+                    .map_or_else(|| label.clone(), |key| format!("{label}，快捷键 {key}")),
+            ))
+        })
         .child(text(position.caption(shell.compact_menu())).number_of_lines(1))
         .on_press(move |_: &()| shell.run(COMMAND))
 }

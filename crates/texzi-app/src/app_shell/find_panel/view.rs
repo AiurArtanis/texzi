@@ -582,21 +582,25 @@ fn toggle(
 fn bindings(s: &Rc<Shell>) {
     let shell = s.clone();
     effect(move || {
+        if !is_open(&shell.panel.get()) {
+            return;
+        }
         for (key, command) in [
             ("escape", "texzi.find.close"),
             ("shift+escape", "texzi.find.close"),
             ("shift+enter", "texzi.find.previous"),
-            ("alt+enter", "texzi.find.selectAllMatches"),
-            ("alt+c", "texzi.find.toggleCase"),
-            ("alt+w", "texzi.find.toggleWholeWord"),
-            ("alt+r", "texzi.find.toggleRegex"),
-            ("alt+l", "texzi.find.toggleSelection"),
-            ("mod+shift+1", "texzi.find.replaceOne"),
-            ("mod+alt+enter", "texzi.find.replaceAll"),
-        ] {
+        ]
+        .into_iter()
+        .map(|(key, id)| (key.to_owned(), id))
+        .chain({
+            let bindings = shell.settings.app_shortcuts();
+            crate::shortcuts::FIND.iter().flat_map(move |&(_, id)| {
+                bindings.0[id].clone().into_iter().map(move |key| (key, id))
+            })
+        }) {
             let s = shell.clone();
             on_key_with(
-                key,
+                &key,
                 KeyOptions {
                     when: nsh_core::keymap::When::Always,
                     pass_through: command == "texzi.find.close",

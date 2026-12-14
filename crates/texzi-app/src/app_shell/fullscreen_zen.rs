@@ -236,7 +236,14 @@ pub(super) fn exit_pill(shell: Rc<Shell>) -> impl IntoElement {
                     .rounded_full()
                     .app_class(CONTROL_STATES)
                     .child(text("退出禅模式").text_size(px(font_size("meta"))))
-                    .child(shortcut_cap("F11"))
+                    .child(dynamic({
+                        let settings = shell.settings.clone();
+                        move || {
+                            settings
+                                .shortcut_hint(crate::native_menu::ZEN_COMMAND)
+                                .map(shortcut_cap)
+                        }
+                    }))
                     .on_press({
                         let shell = shell.clone();
                         move |_: &()| shell.run("texzi.view.exitZen")

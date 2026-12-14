@@ -60,13 +60,17 @@ pub(super) fn settings_card(shell: Rc<Shell>) -> impl IntoElement {
             let icon_state = selected.clone();
             let name = mode.label();
             let detail = match mode {
-                Mode::Typewriter => "保持当前行居中",
-                Mode::Spotlight => "突出当前段落",
-                Mode::Zen => "全屏写作 · F11",
+                Mode::Typewriter => "保持当前行居中".to_owned(),
+                Mode::Spotlight => "突出当前段落".to_owned(),
+                Mode::Zen => "全屏写作".to_owned(),
             };
+            let detail = shell
+                .settings
+                .shortcut_hint(mode.command())
+                .map_or_else(|| detail.clone(), |key| format!("{detail} · {key}"));
             nsh_base::button()
                 .accessibility_label(name)
-                .accessibility_hint(detail)
+                .accessibility_hint(detail.clone())
                 .selected(selected)
                 .app_class(CONTROL_STATES)
                 .flex_row()

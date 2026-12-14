@@ -116,6 +116,7 @@ mod minimap;
 mod session_recovery;
 #[path = "settings_view.rs"]
 mod settings_view;
+mod shortcut_routes;
 
 #[cfg(test)]
 pub(super) fn settings_material_fixture() -> impl IntoElement {
@@ -571,30 +572,15 @@ mod shell_task_tests;
 #[path = "shortcut_regression_tests.rs"]
 mod shortcut_regression_tests;
 
-// Keep application shortcuts in the engine keymap as well as the native menu.
-// A consumed command stops the Windows menu-shortcut fallback, so this does
-// not dispatch a second Open request.
+// Reduced editor fixtures have no settings or Shell, so mount the default
+// window commands with the same priority as the full workbench.
+#[cfg(test)]
 fn bind_shell_shortcuts(run: Rc<dyn Fn(&str)>) {
     for &(key, id) in SHELL_SHORTCUTS {
         let run = run.clone();
         on_key_with(
             key,
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                // The workspace owns find history, including after its panel closes.
-                over_focused: matches!(
-                    id,
-                    "texzi.find.next"
-                        | "texzi.find.previous"
-                        | "texzi.navigation.spotlight"
-                        | "texzi.settings.open"
-                        | "texzi.view.openPagedPreview"
-                        | "texzi.folder.open"
-                        | "texzi.sidebar.toggle"
-                        | "texzi.group.splitDown"
-                ),
-                ..Default::default()
-            },
+            shortcut_routes::binding_options(id, false, false),
             move |_| run(id),
         );
     }
@@ -1010,6 +996,7 @@ impl Shell {
             && doc.displayed_rich() == rich
         {
             if self.settings_pane.get().is_some() {
+                self.settings_view.cancel_recording();
                 self.settings_tab.set(SettingsTab::Inactive);
             }
             self.leave_editor_document(Some(doc.id));
@@ -1292,29 +1279,6 @@ impl Shell {
         goto_line::install(&s);
         language_picker::install(&s);
         text_transform_panel::install(&s);
-        let mode_shell = Rc::downgrade(&s);
-        effect(move || {
-            let Some(shell) = mode_shell.upgrade() else {
-                return;
-            };
-            if shell.markdown_body_accepts_mode_key() {
-                on_key_with(
-                    "mod+e",
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        for_focus: true,
-                        over_focused: true,
-                        repeat: false,
-                        ..Default::default()
-                    },
-                    move |_| {
-                        if shell.markdown_body_accepts_mode_key() {
-                            shell.run("texzi.markdown.toggleSource");
-                        }
-                    },
-                );
-            }
-        });
         let title_shell = Rc::downgrade(&s);
         effect(move || {
             if let Some(shell) = title_shell.upgrade() {
@@ -1367,19 +1331,37 @@ impl Shell {
             let _ = menus.active.get();
             let _ = menus.docs.get();
             let run = menus.clone();
+            let mut bindings = menus.settings.app_shortcuts();
+            // F11 is reserved by NSH's binding parser. Its native accelerator
+            // stays the only route, including during a recording.
+            if menus.settings_view.recording().is_some() {
+                bindings
+                    .0
+                    .insert(crate::native_menu::ZEN_COMMAND, vec!["f11".into()]);
+            }
             crate::native_menu::install(
-                Rc::new(move |id| run.run(id)),
-                |id| menus.blocked(id),
+                &bindings,
+                Rc::new(move |id| {
+                    if run.settings_view.recording().is_some() {
+                        if id == crate::native_menu::ZEN_COMMAND {
+                            run.settings_view.record(&run.settings, "f11");
+                        }
+                        return;
+                    }
+                    run.run(id)
+                }),
+                |id| {
+                    if menus.settings_view.recording().is_some()
+                        && id == crate::native_menu::ZEN_COMMAND
+                    {
+                        None
+                    } else {
+                        menus.blocked(id)
+                    }
+                },
                 &menus.writing_mode_checks(),
             );
         });
-        let shortcuts = s.clone();
-        bind_shell_shortcuts(Rc::new(move |id| {
-            if id != "texzi.navigation.spotlight" || shortcuts.open_title_menu.with(Option::is_none)
-            {
-                shortcuts.run(id);
-            }
-        }));
         let menus = s.clone();
         on_key(crate::native_menu::MENU_KEY, move |_| {
             menus.show_title_menu(None)
@@ -1396,14 +1378,6 @@ impl Shell {
             );
         }
         title_menu::bind_group_navigation(s.clone());
-        for index in 1..=8u8 {
-            let s = s.clone();
-            on_key(&format!("mod+{index}"), move |_| {
-                if !s.modal.get() && !s.current().is_some_and(|d| d.gate.busy()) {
-                    s.focus_group(index);
-                }
-            });
-        }
         let escape = s.clone();
         on_key("escape", move |_| escape.handle_escape());
         let source_escape = {
@@ -1440,6 +1414,7 @@ impl Shell {
                 },
             );
         });
+        shortcut_routes::install(&s);
         s
     }
     fn add_blank(&self) {
@@ -1580,8 +1555,16 @@ impl Shell {
         let blocked = |id: &str| self.blocked(id);
         let checks = self.writing_mode_checks();
         let mut entries = match group {
-            Some(group) => crate::native_menu::entries(group, &run, &blocked, &checks),
-            None => crate::native_menu::groups(&run, &blocked, &checks),
+            Some(group) => crate::native_menu::entries(
+                &self.settings.app_shortcuts(),
+                group,
+                &run,
+                &blocked,
+                &checks,
+            ),
+            None => {
+                crate::native_menu::groups(&self.settings.app_shortcuts(), &run, &blocked, &checks)
+            }
         };
         if group.is_none() && self.compact_menu() {
             use nsh_core::element::desktop::MenuItem;
@@ -3248,6 +3231,9 @@ impl Shell {
     }
 
     fn handle_escape(self: &Rc<Self>) {
+        if self.settings_view.cancel_recording() {
+            return;
+        }
         if self.escape_blocked() {
             return;
         }
@@ -3549,32 +3535,48 @@ impl Shell {
                 self.zen_window.reveal_folder_search();
                 self.panel.set("folder".into());
             }
-            "texzi.file.new"=>self.add_blank(),"texzi.file.open"=>self.pick(false),"texzi.folder.open"=>self.pick(true),
-            "texzi.file.save" => self.save(false,false),
-            "texzi.file.saveAs" => self.save(false,true),
+            "texzi.file.new" => self.add_blank(),
+            "texzi.file.open" => self.pick(false),
+            "texzi.folder.open" => self.pick(true),
+            "texzi.file.save" => self.save(false, false),
+            "texzi.file.saveAs" => self.save(false, true),
             line_endings::COMMAND => line_endings::open(self),
-            "texzi.file.saveAll" => self.save(true,false),
-            "texzi.folder.close"=>self.close_workspace(),
-            "texzi.window.close"=>self.close_window(),"texzi.tab.close"=> {
+            "texzi.file.saveAll" => self.save(true, false),
+            "texzi.folder.close" => self.close_workspace(),
+            "texzi.window.close" => self.close_window(),
+            "texzi.tab.close" => {
                 let target = if self.settings_active() {
                     tab_actions::Target::Settings
-                } else if let Some(doc) = self.visible_split().filter(|_| self.second_active.get()) {
+                } else if let Some(doc) = self.visible_split().filter(|_| self.second_active.get())
+                {
                     tab_actions::Target::Secondary(doc.id)
                 } else {
                     tab_actions::Target::Document(self.active.get())
                 };
                 tab_actions::request_close(self, target);
+            }
+            "texzi.window.new" => match session_recovery::spawn_blank_window() {
+                Ok(()) => self.notifications.post(
+                    "new-window",
+                    notifications::Severity::Success,
+                    "已启动新的 Texzi 窗口",
+                    "",
+                    None,
+                ),
+                Err(e) => self.explain("新建窗口失败", &e.to_string()),
             },
-            "texzi.window.new"=>match session_recovery::spawn_blank_window(){Ok(())=>self.notifications.post("new-window", notifications::Severity::Success, "已启动新的 Texzi 窗口", "", None),Err(e)=>self.explain("新建窗口失败",&e.to_string())},
-            "texzi.group.splitRight"|"texzi.group.splitDown"=>self.split_editor(id.ends_with("Down")),
-            "texzi.group.joinAll"=>{
+            "texzi.group.splitRight" | "texzi.group.splitDown" => {
+                self.split_editor(id.ends_with("Down"))
+            }
+            "texzi.group.joinAll" => {
                 self.leave_second_group();
                 self.settings_pane.set(None);
-                self.notice.set("已合并为单组；同一文档内容与历史保持不变".into());
-            },
-            "texzi.tab.reopenClosed"=>self.reopen_closed_tab(),
-            "texzi.tab.next"|"texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
-            "texzi.sidebar.toggle"=> {
+                self.notice
+                    .set("已合并为单组；同一文档内容与历史保持不变".into());
+            }
+            "texzi.tab.reopenClosed" => self.reopen_closed_tab(),
+            "texzi.tab.next" | "texzi.tab.previous" => self.step_document_tab(id.ends_with("next")),
+            "texzi.sidebar.toggle" => {
                 workspace_motion::library_transition();
                 if self.toolbox_visible() {
                     self.dismiss_toolbox();
@@ -3586,40 +3588,89 @@ impl Shell {
                         self.restore_editor_focus();
                     }
                 }
-            },
-            "texzi.editor.toggleWrap"=>if let Some(doc)=self.current(){let wrap=!self.source_wrap(&doc);doc.wrap.set(Some(wrap));self.notice.set(if wrap{"当前纯文本视图：自动换行已开启"}else{"当前纯文本视图：自动换行已关闭"}.into());},
-            "texzi.view.pageZoomIn" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::In); },
-            "texzi.view.pageZoomOut" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::Out); },
-            "texzi.view.pageZoomReset" => { workspace_motion::page_zoom(self, workspace_motion::Zoom::Reset); },
-            "texzi.view.toggleZen"=>self.toggle_zen(),
-            crate::native_menu::TYPEWRITER_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Typewriter),
-            crate::native_menu::WRITING_SPOTLIGHT_COMMAND => self.toggle_writing_mode(writing_modes::Mode::Spotlight),
+            }
+            "texzi.editor.toggleWrap" => {
+                if let Some(doc) = self.current() {
+                    let wrap = !self.source_wrap(&doc);
+                    doc.wrap.set(Some(wrap));
+                    self.notice.set(
+                        if wrap {
+                            "当前纯文本视图：自动换行已开启"
+                        } else {
+                            "当前纯文本视图：自动换行已关闭"
+                        }
+                        .into(),
+                    );
+                }
+            }
+            "texzi.view.pageZoomIn" => {
+                workspace_motion::page_zoom(self, workspace_motion::Zoom::In);
+            }
+            "texzi.view.pageZoomOut" => {
+                workspace_motion::page_zoom(self, workspace_motion::Zoom::Out);
+            }
+            "texzi.view.pageZoomReset" => {
+                workspace_motion::page_zoom(self, workspace_motion::Zoom::Reset);
+            }
+            "texzi.view.toggleZen" => self.toggle_zen(),
+            crate::native_menu::TYPEWRITER_COMMAND => {
+                self.toggle_writing_mode(writing_modes::Mode::Typewriter)
+            }
+            crate::native_menu::WRITING_SPOTLIGHT_COMMAND => {
+                self.toggle_writing_mode(writing_modes::Mode::Spotlight)
+            }
             crate::native_menu::OUTLINE_COMMAND => outline_panel::toggle(self),
-            "texzi.view.exitZen"=>self.set_zen(false),
-            "texzi.view.toggleFullScreen"=>self.toggle_plain_full_screen(),
-            "texzi.commandPalette.open"=>self.open_spotlight(QuickScope::Commands),
-            "texzi.navigation.spotlight"=>self.open_spotlight(QuickScope::All),
-            "texzi.navigation.quickOpen"=>self.open_spotlight(QuickScope::Files),
-            "texzi.settings.open"=>{self.settings_view.open_appearance();self.open_settings(true);},
-            "texzi.view.openPagedPreview"=>large_file::show_current_page(self),
+            "texzi.view.exitZen" => self.set_zen(false),
+            "texzi.view.toggleFullScreen" => self.toggle_plain_full_screen(),
+            "texzi.commandPalette.open" => self.open_spotlight(QuickScope::Commands),
+            "texzi.navigation.spotlight" => self.open_spotlight(QuickScope::All),
+            "texzi.navigation.quickOpen" => self.open_spotlight(QuickScope::Files),
+            "texzi.settings.open" => {
+                self.settings_view.open_appearance();
+                self.open_settings(true);
+            }
+            "texzi.view.openPagedPreview" => large_file::show_current_page(self),
             goto_line::COMMAND => goto_line::open(self),
             text_transform_panel::COMMAND => text_transform_panel::open(self),
-            crate::rich_links::OPEN_COMMAND => if let Some(doc) = self.current()
-                && let Err(message) = doc.gate.open_current_link()
-            {
-                self.notice.set(message);
-            },
-            "texzi.group.focusIndex"=>self.panel.set("groups".into()),
-            "texzi.markdown.toggleSource"=>if let Some(doc)=self.current(){let target = !doc.displayed_rich(); self.choose_editor_mode(doc, target);},
-            "texzi.find.open"=>find_panel::open(self,false),
-            "texzi.find.next"=>self.find(false),"texzi.find.previous"=>self.find(true),"texzi.find.close"=>self.close_panel(),
-            "texzi.find.replaceOne"|"texzi.find.replaceAll"=>find_panel::replace(self,id.ends_with("All")),
-            "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get())=>find_panel::select_all(self),
-            "texzi.find.selectAllMatches"=>find_panel::select_all(self),
-            "texzi.appearance.light"=>self.set_theme("light"),"texzi.appearance.dark"=>self.set_theme("dark"),
-            "texzi.help.guide"=>self.explain("使用说明","文件菜单可新建、打开、保存和另存文档。左侧文字工具箱提供编辑和查找。外观菜单提供侧栏、自动换行和主题。\nCtrl+K 打开命令面板（Spotlight）。Ctrl+Shift+O 打开文件夹，Ctrl+[ 显示或隐藏侧边栏，Ctrl+Shift+\\ 向下拆分，Ctrl+, 定位外观主题设置。Ctrl+E 在活动 Markdown 正文切换富文本／纯文本。F11 进入或退出禅模式。Esc 先处理当前编辑操作或浮层，空闲时退出。\n文内查找：Ctrl+F 打开，可在查找内展开替换。F3 或 Shift+F3 前后查找。可限定整词、大小写和打开前的选区。富文本普通查找匹配可见正文，正则和替换使用纯文本视图。\n正则采用 PCRE2 的 UTF/UCP 规则，多行锚点默认开启；点号默认不跨换行。替换支持 $&、$0、$1–$99、${name} 和 $$。全部替换可一次撤销。编辑器右上可切换纯文本和富文本。"),
-            "texzi.help.about"=>self.explain("关于 texzi","texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。"),
-            _=>if let Some(command)=source_command(id){if let Err(e)=self.source_action(command){self.notice.set(e);}},
+            crate::rich_links::OPEN_COMMAND => {
+                if let Some(doc) = self.current()
+                    && let Err(message) = doc.gate.open_current_link()
+                {
+                    self.notice.set(message);
+                }
+            }
+            "texzi.group.focusIndex" => self.panel.set("groups".into()),
+            "texzi.markdown.toggleSource" => {
+                if let Some(doc) = self.current() {
+                    let target = !doc.displayed_rich();
+                    self.choose_editor_mode(doc, target);
+                }
+            }
+            "texzi.find.open" => find_panel::open(self, false),
+            "texzi.find.next" => self.find(false),
+            "texzi.find.previous" => self.find(true),
+            "texzi.find.close" => self.close_panel(),
+            "texzi.find.replaceOne" | "texzi.find.replaceAll" => {
+                find_panel::replace(self, id.ends_with("All"))
+            }
+            "texzi.multicursor.selectAllOccurrences" if find_panel::is_open(&self.panel.get()) => {
+                find_panel::select_all(self)
+            }
+            "texzi.find.selectAllMatches" => find_panel::select_all(self),
+            "texzi.appearance.light" => self.set_theme("light"),
+            "texzi.appearance.dark" => self.set_theme("dark"),
+            "texzi.help.guide" => self.explain("使用说明", &shortcut_routes::guide(&self.settings)),
+            "texzi.help.about" => self.explain(
+                "关于 texzi",
+                "texzi\n为日常文字、Markdown 与代码片段设计的 Windows 原生文本编辑器。",
+            ),
+            _ => {
+                if let Some(command) = source_command(id) {
+                    if let Err(e) = self.source_action(command) {
+                        self.notice.set(e);
+                    }
+                }
+            }
         }
     }
     fn markdown_body_accepts_mode_key(&self) -> bool {
@@ -4071,6 +4122,8 @@ fn source_editor_unmounted(laid_out: Signal<bool>, focus: Signal<Option<bool>>) 
 }
 
 fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
+    let shortcut_settings = s.settings.clone();
+    let shortcut_table = computed(move || shortcut_settings.app_shortcuts());
     let handoff = s.handoff_pending;
     let spacing = s.settings.clone();
     let spacing_gate = doc.gate.clone();
@@ -4450,12 +4503,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                                             .unwrap_or_default()
                                     })
                                     .on_block_menu_request(block_menu)
-                                    .application_shortcuts({
-                                        let mut strokes =
-                                            crate::native_menu::application_shortcuts();
-                                        strokes.push("mod+e".into());
-                                        strokes
-                                    })
+                                    .application_shortcuts(move || shortcut_table.with(shortcut_routes::rich_keys))
                                     .content_padding(move || {
                                         let progress = reading_progress();
                                         let inset = px(rich_padding());
@@ -4542,6 +4590,7 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                 classes.active_line_number = Some("text-(--iris) font-semibold".into());
                 classes.active_line = Some("bg-(--paper-active-line)".into());
                 let editor = nsh_base::editor::editor()
+                    .application_shortcuts(move || shortcut_table.with(shortcut_routes::retired_editor_keys))
                     .initial_scroll_offset(initial_scroll)
                     .middle_button_rectangle(true)
                     .native_overlay_scrollbar(true)

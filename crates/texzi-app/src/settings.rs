@@ -756,6 +756,7 @@ mod tests {
 }
 
 pub struct Settings {
+    shortcuts: Memo<crate::shortcuts::Shortcuts>,
     path: Option<PathBuf>,
     data: Signal<Value>,
     pending: Signal<Vec<PendingWrite>>,
@@ -830,9 +831,11 @@ impl Settings {
     }
 
     fn with_path(path: Option<PathBuf>) -> Self {
+        let data = signal(empty());
         let settings = Self {
             path,
-            data: signal(empty()),
+            shortcuts: computed(move || data.with(crate::shortcuts::Shortcuts::read)),
+            data,
             pending: signal(Vec::new()),
             error: signal(None),
         };
@@ -992,6 +995,43 @@ impl Settings {
             }
         });
         match result {
+            Ok(data) => {
+                self.data.set(data);
+                self.error.set(None);
+                true
+            }
+            Err(error) => {
+                self.error
+                    .set(Some(format!("设置未保存：{error}。请重试。")));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn app_shortcuts(&self) -> crate::shortcuts::Shortcuts {
+        self.shortcuts.get()
+    }
+
+    pub(crate) fn shortcut_hint(&self, id: &str) -> Option<String> {
+        self.shortcuts
+            .with(|keys| keys.labels(id).into_iter().next())
+    }
+
+    pub(crate) fn save_shortcuts(
+        &self,
+        before: &crate::shortcuts::Shortcuts,
+        next: &crate::shortcuts::Shortcuts,
+    ) -> bool {
+        match self.write_settings(|data| {
+            if crate::shortcuts::Shortcuts::read(data) != *before {
+                return Err(io::Error::other("快捷键已在另一窗口更改，请重试"));
+            }
+            data["appShortcuts"] = next.overrides();
+            if crate::shortcuts::Shortcuts::read(data) != *next {
+                return Err(io::Error::other("快捷键组合无效"));
+            }
+            Ok(())
+        }) {
             Ok(data) => {
                 self.data.set(data);
                 self.error.set(None);

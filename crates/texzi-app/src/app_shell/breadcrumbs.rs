@@ -214,12 +214,12 @@ fn menu_label(label: String) -> impl IntoElement {
         .text_overflow(EllipsizeMode::Tail)
 }
 
-fn note(label: &'static str) -> impl IntoElement {
+fn note(label: impl Into<SharedString>) -> impl IntoElement {
     nsh_base::menu_item()
         .h(px(28.0))
         .px(px(6.0))
         .disabled(true)
-        .child(text(label).text_color(secondary_foreground))
+        .child(text(label.into()).text_color(secondary_foreground))
 }
 
 fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> View {
@@ -259,7 +259,17 @@ fn directory_menu(shell: Rc<Shell>, scope: BrowseScope, directory: PathBuf) -> V
                         .into_element()
                 }
             }))
-            .child(clipped.then(|| note("项目过多，可用 Ctrl+K 继续搜索"))),
+            .child(clipped.then(|| {
+                note(
+                    shell
+                        .settings
+                        .shortcut_hint("texzi.navigation.spotlight")
+                        .map_or_else(
+                            || "项目过多，可在命令面板继续搜索".into(),
+                            |key| format!("项目过多，可用 {key} 继续搜索"),
+                        ),
+                )
+            })),
     }
 }
 

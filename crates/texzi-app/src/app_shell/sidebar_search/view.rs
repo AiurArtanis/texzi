@@ -555,6 +555,7 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
     let invalid = computed(move || message.with(|status| invalid_search_pattern(status)));
     let selected = s.sidebar_selected;
     let file_matches = move || !folder.get() && selected.with(Option::is_some);
+    let shortcuts = s.settings.clone();
     view()
         .flex_1()
         .min_h(px(0.0))
@@ -589,13 +590,23 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
                 ))
                 .child(text(move || message.get()).flex_1().min_w(px(0.0))),
         )
-        .child(when(file_matches, || {
-            text("F3 / Shift+F3")
-                .role(AccessibilityRole::Text)
-                .accessible(true)
-                .label("F3 下一处，Shift+F3 上一处")
-                .text_size(px(font_size("meta")))
-                .text_color(secondary_foreground)
+        .child(when(file_matches, move || {
+            let settings = shortcuts.clone();
+            dynamic(move || {
+                let hint = |id| {
+                    settings
+                        .shortcut_hint(id)
+                        .unwrap_or_else(|| "未绑定".to_owned())
+                };
+                let next = hint("texzi.find.next");
+                let previous = hint("texzi.find.previous");
+                text(format!("{next} / {previous}"))
+                    .role(AccessibilityRole::Text)
+                    .accessible(true)
+                    .label(format!("{next} 下一处，{previous} 上一处"))
+                    .text_size(px(font_size("meta")))
+                    .text_color(secondary_foreground)
+            })
         }))
         .child(
             scroll()

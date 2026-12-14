@@ -53,13 +53,9 @@ const COMMON: &[&str] = &[
     settings::RESTORE,
 ];
 
-struct Binding {
-    name: String,
-    id: &'static str,
-    key: String,
-    source: &'static str,
-    context: &'static str,
-}
+#[path = "settings_view/shortcuts.rs"]
+mod shortcut_editor;
+use shortcut_editor::Recorder;
 
 pub(super) struct SettingsView {
     section: Signal<&'static str>,
@@ -78,7 +74,7 @@ pub(super) struct SettingsView {
     field: ElementRef,
     pub search: ElementRef,
     composing_input: Signal<Option<&'static str>>,
-    bindings: Vec<Binding>,
+    recorder: Signal<Recorder>,
 }
 
 impl SettingsView {
@@ -89,56 +85,6 @@ impl SettingsView {
     }
 
     pub fn new() -> Self {
-        let names = native_menu::commands();
-        let rows = native_menu::SHELL_SHORTCUTS
-            .iter()
-            .map(|&(key, id)| {
-                (
-                    native_menu::shortcut_label(key),
-                    id,
-                    "窗口快捷键",
-                    "窗口聚焦，模态与组字优先",
-                )
-            })
-            .chain([(
-                native_menu::shortcut_label(native_menu::ZEN_STROKE),
-                native_menu::ZEN_COMMAND,
-                "窗口快捷键",
-                "窗口聚焦，模态与组字优先",
-            )])
-            .chain(
-                [
-                    (
-                        "texzi.markdown.toggleSource",
-                        "活动 Markdown 正文，模态与组字优先",
-                    ),
-                    (
-                        "texzi.markdown.copyMarkdown",
-                        "活动富文本正文，模态与组字优先",
-                    ),
-                    (
-                        "texzi.markdown.inlineCode",
-                        "可写富文本正文，模态与组字优先",
-                    ),
-                ]
-                .into_iter()
-                .filter_map(|(id, context)| {
-                    let command = names.iter().find(|command| command.id == id)?;
-                    Some((command.keys.first()?.clone(), id, "编辑器快捷键", context))
-                }),
-            );
-        let bindings = rows
-            .filter_map(|(key, id, source, context)| {
-                let name = names.iter().find(|command| command.id == id)?.name.clone();
-                Some(Binding {
-                    name,
-                    id,
-                    key,
-                    source,
-                    context,
-                })
-            })
-            .collect();
         Self {
             section: signal(CATEGORIES[0]),
             query: signal(String::new()),
@@ -170,7 +116,7 @@ impl SettingsView {
             field: element_ref(),
             search: element_ref(),
             composing_input: signal(None),
-            bindings,
+            recorder: signal(Recorder::Idle),
         }
     }
 
@@ -1062,6 +1008,17 @@ fn setting_description(id: &str) -> &'static str {
     }
 }
 
+fn current_description(settings: &settings::Settings, id: &str) -> String {
+    if id == settings::MARKDOWN_VIEW {
+        let key = settings
+            .shortcut_hint(crate::shortcuts::MODE)
+            .unwrap_or_else(|| "未绑定".to_owned());
+        setting_description(id).replace("Ctrl+E", &key)
+    } else {
+        setting_description(id).to_owned()
+    }
+}
+
 fn reset_action(
     settings: Rc<settings::Settings>,
     id: &'static str,
@@ -1138,6 +1095,7 @@ fn row(
         settings::DEFAULT_EOL | settings::AUTO_SAVE | settings::RESTORE
     );
     let palette_row = id == settings::PALETTE;
+    let description_settings = settings.clone();
     let reset = settings.clone();
     let reset_scope = state.clone();
     let font = settings.clone();
@@ -1214,7 +1172,7 @@ fn row(
                         )),
                 )
                 .child(
-                    text(setting_description(id))
+                    text(move || current_description(&description_settings, id))
                         .text_size(px(12.0))
                         .line_height(px(18.6))
                         .text_color(secondary_foreground),
@@ -1277,13 +1235,23 @@ pub(super) fn content(
     let retired = state.clone();
     cleanup(move || {
         update_composition(composing, SEARCH_INPUT, false);
+        retired.cancel_recording();
         retired.clear_handoff_drafts();
     });
     let notice = settings.error;
     let rows = state.clone();
     let search = state.clone();
     let term = computed(move || query.with(|query| query.trim().to_lowercase()));
-    let results = computed(move || matching_rows(&search, &term.get()));
+    let binding_settings = settings.clone();
+    let results = computed(move || matching_rows(&search, &binding_settings, &term.get()));
+    let recorder = state.clone();
+    let search_recorder = state.clone();
+    effect(move || {
+        recorder.query.get();
+        recorder.section.get();
+        recorder.transfer_pending.get();
+        recorder.cancel_recording();
+    });
     let section = state.section;
     let show_explorer = computed(move || {
         section.get() == "窗口与标签" && term.with(String::is_empty) && target.get().is_none()
@@ -1388,6 +1356,7 @@ pub(super) fn content(
                                     })
                                     .on_focus(move |_: &()| {
                                         if !transfer_pending.get_untracked() {
+                                            search_recorder.cancel_recording();
                                             draft_focus.set(None);
                                         }
                                     })
@@ -1530,26 +1499,7 @@ pub(super) fn content(
                             }
                         }
                     }
-                    for index in indices {
-                        let binding = &rows.bindings[index];
-                        items = items.child(
-                            view()
-                                .flex_row()
-                                .py(px(10.0))
-                                .gap(px(12.0))
-                                .border_b(border_width)
-                                .border_color(quiet_divider_color)
-                                .style_when(move || narrow.get(), |style| style.flex_col())
-                                .child(
-                                    view().flex_1().child(text(binding.name.clone())).child(
-                                        text(format!("{} · {}", binding.source, binding.context))
-                                            .text_size(px(font_size("meta")))
-                                            .text_color(secondary_foreground),
-                                    ),
-                                )
-                                .child(text(binding.key.clone())),
-                        );
-                    }
+                    items=items.child(shortcut_editor::rows(rows.clone(),settings.clone(),indices,narrow));
                     return items.into_element();
                 }
                 let SettingsRows::Fields(selected) = results else {
@@ -1593,7 +1543,7 @@ pub(super) fn content(
 #[derive(Clone, PartialEq)]
 enum SettingsRows {
     Fields(Vec<&'static str>),
-    Bindings(Vec<usize>),
+    Bindings(Vec<shortcut_editor::Row>),
 }
 
 impl SettingsRows {
@@ -1605,7 +1555,7 @@ impl SettingsRows {
     }
 }
 
-fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
+fn matching_rows(state: &SettingsView, settings: &settings::Settings, term: &str) -> SettingsRows {
     if let Some(id) = state.target.get()
         && !term.is_empty()
     {
@@ -1613,25 +1563,7 @@ fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
     }
     let category = state.section.get();
     if category == "快捷键" {
-        return SettingsRows::Bindings(
-            state
-                .bindings
-                .iter()
-                .enumerate()
-                .filter_map(|(index, binding)| {
-                    [
-                        binding.name.as_str(),
-                        binding.id,
-                        binding.key.as_str(),
-                        binding.context,
-                        binding.source,
-                    ]
-                    .iter()
-                    .any(|part| part.to_lowercase().contains(term))
-                    .then_some(index)
-                })
-                .collect(),
-        );
+        return SettingsRows::Bindings(shortcut_editor::matching(settings, term));
     }
     SettingsRows::Fields(
         settings::ENABLED
@@ -1647,11 +1579,11 @@ fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
                     };
                 }
                 let description = if *id == settings::AUTO_SAVE {
-                    spec["description"].as_str().unwrap()
+                    spec["description"].as_str().unwrap().to_owned()
                 } else {
-                    setting_description(id)
+                    current_description(settings, id)
                 };
-                [*id, spec["name"].as_str().unwrap(), description]
+                [*id, spec["name"].as_str().unwrap(), &description]
                     .iter()
                     .any(|part| part.to_lowercase().contains(term))
             })

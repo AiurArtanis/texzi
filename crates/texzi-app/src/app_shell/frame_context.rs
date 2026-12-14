@@ -45,22 +45,15 @@ impl Action {
 #[derive(Clone, Copy)]
 struct Entry {
     title: &'static str,
-    key: &'static str,
     icon: &'static str,
     action: Action,
 }
 
 use Action::{Blitz, Command, Layout};
 
-const fn entry(
-    title: &'static str,
-    key: &'static str,
-    icon: &'static str,
-    action: Action,
-) -> Entry {
+const fn entry(title: &'static str, icon: &'static str, action: Action) -> Entry {
     Entry {
         title,
-        key,
         icon,
         action,
     }
@@ -68,59 +61,36 @@ const fn entry(
 
 const SECTIONS: &[&[Entry]] = &[
     &[
-        entry("新建文件", "Ctrl+N", "file-plus", Command("texzi.file.new")),
-        entry(
-            "打开文件…",
-            "Ctrl+O",
-            "markdown-doc",
-            Command("texzi.file.open"),
-        ),
-        entry(
-            "打开文件夹…",
-            "Ctrl+Shift+O",
-            "folder-open",
-            Command("texzi.folder.open"),
-        ),
+        entry("新建文件", "file-plus", Command("texzi.file.new")),
+        entry("打开文件…", "markdown-doc", Command("texzi.file.open")),
+        entry("打开文件夹…", "folder-open", Command("texzi.folder.open")),
     ],
     &[
-        entry("闪写", "", "blitz-bolt", Blitz),
+        entry("闪写", "blitz-bolt", Blitz),
         entry(
             SPOTLIGHT_LABEL,
-            "Ctrl+K",
             "command",
             Command("texzi.navigation.spotlight"),
         ),
         entry(
             "向右拆分编辑组",
-            "Ctrl+\\",
             "split-view",
             Command("texzi.group.splitRight"),
         ),
     ],
     &[
-        entry("现代布局", "", "layout-modern", Layout("modern")),
-        entry("书架布局", "", "layout-bookshelf", Layout("bookshelf")),
+        entry("现代布局", "layout-modern", Layout("modern")),
+        entry("书架布局", "layout-bookshelf", Layout("bookshelf")),
         entry(
             "展开／收起侧边栏",
-            "Ctrl+[",
             "sidebar-toggle",
             Command("texzi.sidebar.toggle"),
         ),
-        entry(
-            "禅模式",
-            "F11",
-            "zen-focus",
-            Command("texzi.view.toggleZen"),
-        ),
+        entry("禅模式", "zen-focus", Command("texzi.view.toggleZen")),
     ],
     &[
-        entry(
-            "外观与设置…",
-            "Ctrl+,",
-            "settings",
-            Command("texzi.settings.open"),
-        ),
-        entry("关闭工作区", "", "close", Command("texzi.folder.close")),
+        entry("外观与设置…", "settings", Command("texzi.settings.open")),
+        entry("关闭工作区", "close", Command("texzi.folder.close")),
     ],
 ];
 
@@ -167,7 +137,6 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                 }
                 for Entry {
                     title,
-                    key,
                     icon,
                     action,
                 } in section.iter().copied()
@@ -181,8 +150,10 @@ pub(super) fn region(shell: Rc<Shell>, trigger: View) -> impl IntoElement {
                             .as_str()
                             .map(crate::native_menu::shortcut_label)
                             .unwrap_or_default()
+                    } else if let Command(id) = action {
+                        shell.settings.shortcut_hint(id).unwrap_or_default()
                     } else {
-                        key.into()
+                        String::new()
                     };
                     let checked = match action {
                         Layout(layout) => {
