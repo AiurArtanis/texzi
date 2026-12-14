@@ -431,16 +431,47 @@ fn collect_item_sources(
     Some(result)
 }
 
-/// A source revision has a single GFM interpretation for list structure.
-/// Retain just the exact empty-item boundaries, dropping the parser tree.
-/// Strict edit planning still asks for the structural witnesses it needs.
-pub(super) type EmptyItems = std::collections::BTreeMap<usize, Vec<(usize, usize)>>;
+/// Empty paragraphs have no text units. Record their two local coordinates while
+/// importing the list, so hit testing and sibling shifts never parse the document.
+/// Structural commands still obtain their own strict GFM witnesses.
+pub(super) fn index_empty_items(
+    blocks: &mut [Block],
+    source: &str,
+    imported: &mdast::Node,
+    frontmatter: bool,
+) {
+    fn needs_anchor(block: &Block) -> bool {
+        if block.opaque || !list_name(&block.node) {
+            return false;
+        }
+        let mut found = false;
+        block.node.descendants(&mut |node, _, _, _| {
+            found |= node.ty().name() == "paragraph" && node.content().size() == 0;
+            !found
+        });
+        found
+    }
 
-fn index_empty_items(projection: &Projection) -> Option<EmptyItems> {
-    let tree = source_lists(&projection.source)?;
-    let mut entries = EmptyItems::new();
-    let mut blocks = projection.blocks.iter().peekable();
-    for node in tree.children()? {
+    let mut pending = blocks.iter_mut().filter(|b| needs_anchor(b)).peekable();
+    if pending.peek().is_none() {
+        return;
+    }
+    // The rich importer additionally enables math and may have consumed a
+    // header or rewritten footnotes. Never infer GFM item spans from those.
+    let gfm;
+    let tree = if frontmatter || source.contains('$') || source.contains("[^") {
+        let Some(parsed) = source_lists(source) else {
+            return;
+        };
+        gfm = parsed;
+        &gfm
+    } else {
+        imported
+    };
+    let Some(children) = tree.children() else {
+        return;
+    };
+    for node in children {
         let mdast::Node::List(list) = node else {
             continue;
         };
@@ -448,44 +479,35 @@ fn index_empty_items(projection: &Projection) -> Option<EmptyItems> {
             continue;
         };
         let start = position.start.offset;
-        while blocks.peek().is_some_and(|b| b.source.start < start) {
-            blocks.next();
+        while pending.peek().is_some_and(|b| b.source.start < start) {
+            pending.next();
         }
-        let Some(block) = blocks
-            .peek()
-            .filter(|b| b.source.start == start && !b.opaque && list_name(&b.node))
-        else {
+        let Some(block) = pending.next_if(|b| b.source.start == start) else {
             continue;
         };
-        if let Some(items) =
-            collect_item_sources(block, &projection.source, list, LaterParagraphs::Reject)
-        {
-            let empty: Vec<_> = items
+        if let Some(items) = collect_item_sources(block, source, list, LaterParagraphs::Reject) {
+            let offsets = items
                 .into_iter()
                 .filter(|item| item.paragraph.is_empty() && item.head.body.is_empty())
-                .map(|item| (item.paragraph.start, item.head.body.start))
-                .collect();
-            if !empty.is_empty() {
-                entries.insert(start, empty);
-            }
+                .map(|item| {
+                    Some((
+                        item.paragraph.start,
+                        item.head.body.start.checked_sub(start)?,
+                    ))
+                })
+                .collect::<Option<Vec<_>>>();
+            block.list_empty_offsets = offsets.filter(|v| !v.is_empty()).map(Into::into);
         }
     }
-    Some(entries)
 }
 
-pub(super) fn empty_positions<'p>(
-    projection: &'p Projection,
-    block: &Block,
-) -> impl Iterator<Item = (usize, usize)> + 'p {
-    let positions = (!block.opaque && list_name(&block.node))
-        .then(|| {
-            projection
-                .empty_items
-                .get_or_init(|| index_empty_items(projection).unwrap_or_default())
-                .get(&block.source.start)
-        })
-        .flatten();
-    positions.into_iter().flatten().copied()
+pub(super) fn empty_positions(block: &Block) -> impl Iterator<Item = (usize, usize)> + '_ {
+    block
+        .list_empty_offsets
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|&(pos, offset)| (pos, block.source.start + offset))
 }
 
 fn verified(projection: &Projection, next: &Node, mut edits: Vec<Edit>) -> Option<Vec<Edit>> {
@@ -1333,7 +1355,7 @@ mod tests {
                             .map(|item| (item.paragraph.start, item.head.body.start))
                             .collect();
                     assert_eq!(
-                        super::empty_positions(&projection, block).collect::<Vec<_>>(),
+                        super::empty_positions(block).collect::<Vec<_>>(),
                         old,
                         "{source:?}"
                     );
@@ -1359,7 +1381,7 @@ mod tests {
         ] {
             let input = Projection::parse(manager.schema(), source.into()).unwrap();
             let empty_byte = source.find("\n\n尾").unwrap();
-            let (caret, _) = super::empty_positions(&input, &input.blocks[0])
+            let (caret, _) = super::empty_positions(&input.blocks[0])
                 .into_iter()
                 .find(|&(_, byte)| byte == empty_byte)
                 .expect("empty list item maps to its original marker line");

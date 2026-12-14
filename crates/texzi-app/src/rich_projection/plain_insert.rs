@@ -109,7 +109,6 @@ pub(super) fn project(
             doc: next.clone(),
             blocks,
             handle_siblings: Default::default(),
-            empty_items: Default::default(),
             footnote_index: Default::default(),
             resources: Default::default(),
             authored_resources: Default::default(),
@@ -265,6 +264,64 @@ mod tests {
                             .iter()
                             .map(|unit| (&unit.rich, &unit.source)))
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn shifting_a_list_reuses_its_empty_anchor_without_a_hidden_parse() {
+        use super::super::list_items::ITEM_SOURCE_INPUT;
+        let schema = super::super::manager().schema().clone();
+        for context in [
+            "",
+            "$x$\n\n",
+            "---\ntitle: a\n---\n\n",
+            "Ref[^n]\n\n[^n]: note\n\n",
+        ] {
+            for eol in ["\n", "\r\n"] {
+                let src = format!("{context}Alphabet\n\n- first\n- \n\nTail").replace('\n', eol);
+                ITEM_SOURCE_INPUT.set((0, 0));
+                let old = Projection::parse(&schema, src.clone()).unwrap();
+                // Math, metadata and footnotes deliberately take the separate
+                // source-list dialect once when importing an actual empty item.
+                assert_eq!(
+                    ITEM_SOURCE_INPUT.take(),
+                    if context.is_empty() {
+                        (0, 0)
+                    } else {
+                        (1, src.len())
+                    }
+                );
+                let anchor = src.find("- \n").or_else(|| src.find("- \r\n")).unwrap() + 2;
+                let before = old.rich_position(anchor).unwrap();
+                let mut expected = src;
+                let at = expected.find("Alphabet").unwrap() + 3;
+                expected.insert(at, '中');
+                let state = EditorState::create(
+                    EditorStateConfig::new(schema.clone()).doc(old.doc.clone()),
+                )
+                .unwrap();
+                let pos = old.rich_position(at).unwrap();
+                let mut tr = state.tr();
+                tr.insert_text("中", Some(pos), Some(pos));
+                let step = tr.steps[0].as_any().downcast_ref::<ReplaceStep>().unwrap();
+                let (_, updated) = project(&old, tr.doc(), step).expect("plain paragraph insert");
+                assert_eq!(updated.source, expected);
+                let moved = updated.rich_position(anchor + 3).unwrap();
+                assert_eq!(moved, before + 1);
+                assert_eq!(updated.source_position(moved), Some(anchor + 3));
+                let offsets = |p: &Projection| {
+                    p.blocks
+                        .iter()
+                        .find_map(|b| b.list_empty_offsets.clone())
+                        .unwrap()
+                };
+                assert!(std::sync::Arc::ptr_eq(&offsets(&old), &offsets(&updated)));
+                assert_eq!(ITEM_SOURCE_INPUT.take(), (0, 0));
+                let oracle = Projection::parse(&schema, expected).unwrap();
+                assert_eq!(updated.doc, oracle.doc);
+                assert_eq!(oracle.rich_position(anchor + 3), Some(moved));
+                assert_eq!(oracle.source_position(moved), Some(anchor + 3));
             }
         }
     }

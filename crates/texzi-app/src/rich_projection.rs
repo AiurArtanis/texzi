@@ -91,6 +91,7 @@ pub struct Block {
     text_map: text_map::TextMap,
     // Once read, clones share source-relative offsets for the same list bytes.
     list_item_offsets: ListItemOffsetCache,
+    list_empty_offsets: Option<Arc<[(usize, usize)]>>,
     table_cells: OnceLock<Arc<[table_rows::EmptyCell]>>,
 }
 impl Block {
@@ -148,7 +149,6 @@ pub struct Projection {
     pub doc: Node,
     pub blocks: Vec<Block>,
     handle_siblings: block_handles::HandleSiblings,
-    empty_items: OnceCell<list_items::EmptyItems>,
     footnote_index: OnceCell<texzi_markdown::references::FootnoteIndex>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
     authored_resources: OnceCell<Result<resources::AuthoredResources, String>>,
@@ -351,7 +351,7 @@ impl Projection {
                 return Some(base + found);
             }
             if (block.source.start..=block.source.end).contains(&byte)
-                && let Some((pos, _)) = list_items::empty_positions(self, block)
+                && let Some((pos, _)) = list_items::empty_positions(block)
                     .chain(table_rows::empty_positions(block, &self.source))
                     .find(|(_, at)| *at == byte)
             {
@@ -380,7 +380,7 @@ impl Projection {
                     .units
                     .endpoints()
                     .chain(
-                        list_items::empty_positions(self, block)
+                        list_items::empty_positions(block)
                             .chain(table_rows::empty_positions(block, &self.source))
                             .map(|(pos, byte)| (byte, pos)),
                     )
@@ -727,7 +727,7 @@ impl Projection {
                             if step.from == step.to {
                                 let mut base = 0;
                                 let empty_container = self.blocks.iter().any(|block| {
-                                    let empty = list_items::empty_positions(self, block)
+                                    let empty = list_items::empty_positions(block)
                                         .chain(table_rows::empty_positions(block, &self.source))
                                         .any(|(pos, _)| base + pos == step.from);
                                     base += block.node.node_size();
@@ -967,6 +967,7 @@ impl Projection {
                     frontmatter: Some(header.properties),
                     text_map: text_map::TextMap::default(),
                     list_item_offsets: Default::default(),
+                    list_empty_offsets: None,
                     table_cells: Default::default(),
                 });
                 continue;
@@ -1082,6 +1083,7 @@ impl Projection {
                 source: block_source,
                 text_map,
                 list_item_offsets: Default::default(),
+                list_empty_offsets: None,
                 table_cells: Default::default(),
                 node,
                 opaque,
@@ -1134,9 +1136,11 @@ impl Projection {
                 frontmatter: None,
                 text_map: text_map::TextMap::default(),
                 list_item_offsets: Default::default(),
+                list_empty_offsets: None,
                 table_cells: Default::default(),
             });
         }
+        list_items::index_empty_items(&mut blocks, &source, &tree, options.constructs.frontmatter);
         let doc = root(schema, blocks.iter().map(|b| b.node.clone()).collect())?;
         doc.check().map_err(message)?;
         if let (Some(ast), Some(import)) = (ast_started, import_started) {
@@ -1170,7 +1174,6 @@ impl Projection {
             doc,
             blocks,
             handle_siblings: Default::default(),
-            empty_items: Default::default(),
             footnote_index: Default::default(),
             resources: OnceCell::new(),
             authored_resources: Default::default(),
@@ -1343,6 +1346,7 @@ fn empty_block(schema: &Schema, at: usize) -> Result<Block, String> {
         frontmatter: None,
         text_map: text_map::TextMap::default(),
         list_item_offsets: Default::default(),
+        list_empty_offsets: None,
         table_cells: Default::default(),
     })
 }

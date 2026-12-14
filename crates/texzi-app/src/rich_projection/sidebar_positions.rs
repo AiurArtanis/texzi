@@ -14,8 +14,7 @@ impl Block {
             .last()
             .copied()
             .or_else(|| {
-                list_items::empty_positions(projection, self)
-                    .into_iter()
+                list_items::empty_positions(self)
                     .chain(table_rows::empty_positions(self, source))
                     .find_map(|(at, byte)| (at == position).then_some(byte))
             })
