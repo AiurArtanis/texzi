@@ -70,7 +70,8 @@ use self::controller::Ed;
 
 /// An in-memory reading position for remounting a source view after a
 /// typography change. Does not own the editor, document or selection.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, JsObject)]
+#[non_exhaustive]
 pub struct EditorScrollAnchor {
     offset: Point<Points>,
     line_height: Points,
