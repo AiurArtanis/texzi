@@ -1,5 +1,7 @@
 use super::session_recovery::{ArchiveLocation, ArchiveState};
 use super::*;
+mod page_editor;
+pub(super) mod pages;
 use crate::editor_owner::{
     MAX_EDIT_BYTES, PrepareError, PreparedFile, SourcePreparation, line_limit_message,
 };
@@ -189,6 +191,9 @@ impl InspectorMessage {
 }
 
 pub(super) struct LargeFile {
+    editing: Signal<Option<Rc<page_editor::Session>>>,
+    indexing: Signal<bool>,
+    writing: Signal<bool>,
     source: Arc<FileSource>,
     choice: Cell<Option<Encoding>>,
     limited_encodings: RefCell<Vec<Encoding>>,
@@ -255,6 +260,9 @@ impl LargeFile {
         let len = source.len;
         let automatic = prefs.auto_import(len, restored_draft.is_some());
         Rc::new(Self {
+            editing: signal_with(None, SignalEquals::Never),
+            indexing: signal(false),
+            writing: signal(false),
             source,
             choice: Cell::new(None),
             limited_encodings: RefCell::new(Vec::new()),
@@ -284,6 +292,12 @@ impl LargeFile {
     }
 
     pub(super) fn status(&self) -> String {
+        if let Some(s) = self.editing.get() {
+            return s.status();
+        }
+        if self.indexing.get() {
+            return crate::i18n::text("paging.building").into();
+        }
         if self.restored_draft.get().is_some()
             && matches!(
                 self.import_state.get(),
@@ -439,6 +453,8 @@ impl LargeFile {
     }
 
     pub(super) fn close(&self) {
+        self.editing.set(None);
+        self.indexing.set(false);
         self.cancel_import();
         self.cancel_read();
         self.reader.borrow_mut().take();
@@ -523,7 +539,11 @@ impl LargeFile {
 
     fn load(self: &Rc<Self>, owner: Owner, pos: LinePosition, encoding: Option<Encoding>) {
         let from_byte_preview = self.import_state.get() == ImportState::BytePreview;
-        if self.reading.get() || (from_byte_preview && encoding.is_none()) {
+        if self.indexing.get()
+            || self.editing.get().is_some()
+            || self.reading.get()
+            || (from_byte_preview && encoding.is_none())
+        {
             return;
         }
         let current = self.reader.borrow().clone();
@@ -697,6 +717,8 @@ fn available_page(shell: &Shell) -> Option<Rc<LargeFile>> {
     }
     shell.current()?.large.clone().filter(|file| {
         !file.reading.get()
+            && !file.editing_pages()
+            && !file.indexing.get()
             && file.import_state.get() != ImportState::BytePreview
             && file.page.with(Option::is_none)
     })
@@ -754,7 +776,8 @@ impl Shell {
     ) -> Rc<Document> {
         let size = source.len;
         let prefs = PagingSettings::for_shell(self);
-        let automatic = prefs.auto_import(size, restored_draft.is_some());
+        let recover_pages = restored_draft.is_none() && pages::has_record(&path);
+        let automatic = !recover_pages && prefs.auto_import(size, restored_draft.is_some());
         self.remember(&path);
         let id = self.next.get();
         self.next.set(id + 1);
@@ -788,7 +811,11 @@ impl Shell {
             (doc, large)
         });
         self.show_new(doc.clone());
-        if automatic || restored_archive || limited_encoding.is_some() {
+        if recover_pages {
+            large
+                .message
+                .set(InspectorMessage::info(crate::i18n::text("paging.reopen")));
+        } else if automatic || restored_archive || limited_encoding.is_some() {
             large.load(self.owner, LinePosition::First, None);
         }
         if automatic && !restored_archive {
@@ -798,6 +825,9 @@ impl Shell {
     }
 
     fn queue_import(self: &Rc<Self>, doc: Rc<Document>, large: Rc<LargeFile>) {
+        if large.indexing.get() || large.editing.get().is_some() {
+            return;
+        }
         if large.len > MAX_EDIT_BYTES {
             large
                 .message
@@ -1530,7 +1560,9 @@ pub(super) fn viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -
     let state = file.import_state;
     let terminal = computed(move || state.get() == ImportState::BytePreview);
     dynamic(move || {
-        Some(if terminal.get() {
+        Some(if let Some(session) = file.editing.get() {
+            page_editor::render(shell.clone(), doc.clone(), file.clone(), session).into_element()
+        } else if terminal.get() {
             byte_preview_view(
                 file.clone(),
                 shell.owner,
@@ -1712,6 +1744,7 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
     let original = doc.path;
     let inspector_label = crate::i18n::format("large.inspector", &[("name", &name)]);
     let open = file.clone();
+    let edit = file.clone();
     let start = shell.clone();
     let import = file.clone();
     let cancel = file.clone();
@@ -1885,6 +1918,7 @@ fn paged_viewer(shell: Rc<Shell>, doc: Rc<Document>, file: Rc<LargeFile>) -> imp
                             .text_color(description)
                     },
                 ))
+                .child(page_editor::entry(edit, owner))
                 .child(when(
                     move || page.with(Option::is_none),
                     move || {

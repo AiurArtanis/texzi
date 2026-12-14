@@ -1376,6 +1376,12 @@ pub(super) fn claim_update_fixture(shell: &Shell, directory: &Path) -> io::Resul
 }
 
 pub(super) async fn finish_for_update(shell: &Shell) -> io::Result<bool> {
+    if shell.docs.with(|docs| {
+        docs.iter()
+            .any(|doc| doc.large.as_ref().is_some_and(|file| file.page_dirty()))
+    }) {
+        return Err(io::Error::other(crate::i18n::text("paging.updateDraft")));
+    }
     let session = shell
         .session
         .borrow()

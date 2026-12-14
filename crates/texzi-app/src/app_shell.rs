@@ -356,7 +356,7 @@ impl Document {
     fn needs_close_confirmation(&self) -> bool {
         self.large.as_ref().map_or_else(
             || self.source.is_dirty().unwrap_or(true),
-            |large| large.restored_draft.get().is_some(),
+            |large| large.restored_draft.get().is_some() || large.page_dirty(),
         )
     }
 
@@ -1881,6 +1881,9 @@ impl Shell {
         }
         if self.current().is_some_and(|doc| !doc.editable_body_ready())
             && large_file::requires_editable(id)
+            && !self
+                .current()
+                .is_some_and(|doc| doc.large.as_ref().is_some_and(|file| file.page_command(id)))
         {
             return Some(crate::i18n::text("shell.theFullDocumentIsNotAndCopied").into());
         }
@@ -2123,6 +2126,7 @@ impl Shell {
             return Err(crate::i18n::text("shell.waitForCrossFileReplacementThisFile").into());
         }
         if file.len >= LARGE_BYTES
+            || large_file::pages::has_record(&path)
             || restored_view.is_some()
                 && session_recovery::restoring_archived_original(self, self.next.get(), &path)
         {
@@ -2396,6 +2400,14 @@ impl Shell {
     }
     fn save(self: &Rc<Self>, all: bool, save_as: bool) {
         if self.saving_explicitly.get() {
+            return;
+        }
+        if !all
+            && let Some(doc) = self.current()
+            && let Some(file) = &doc.large
+            && file.editing_pages()
+        {
+            file.save_current_page(self, save_as);
             return;
         }
         let targets = if all {
@@ -2679,6 +2691,14 @@ impl Shell {
         if self.updates.handle_close(self) {
             return;
         }
+        if let Some(doc) = self.docs.with(|ds| {
+            ds.iter()
+                .find(|doc| doc.large.as_ref().is_some_and(|file| file.page_dirty()))
+                .cloned()
+        }) {
+            self.confirm_paged_close(doc, true);
+            return;
+        }
         let dirty = self.docs.with(|ds| {
             ds.iter()
                 .filter(|d| d.needs_close_confirmation())
@@ -2863,6 +2883,10 @@ impl Shell {
             return;
         }
         if doc.needs_close_confirmation() {
+            if doc.large.as_ref().is_some_and(|file| file.page_dirty()) {
+                self.confirm_paged_close(doc, false);
+                return;
+            }
             if doc.large.is_some() || doc.source.is_recovered_draft() {
                 self.confirm_recovered_close(doc);
                 return;
@@ -3006,6 +3030,11 @@ impl Shell {
         let doc = self
             .current()
             .ok_or(crate::i18n::text("shell.noActiveDocument"))?;
+        if let Some(file) = &doc.large
+            && file.editing_pages()
+        {
+            return file.page_action(command, &doc);
+        }
         if command == EditorCommand::Undo || command == EditorCommand::Redo {
             return doc.gate.shell_history(command == EditorCommand::Undo);
         }
