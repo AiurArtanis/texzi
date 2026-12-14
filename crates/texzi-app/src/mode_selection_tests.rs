@@ -1,5 +1,6 @@
 //! FR-MD-10 through actual Source/Rich logical views and their single Store.
 use super::*;
+use nsh_base::editor::ExternalEditKind;
 
 const RAW: &str = "zero😀\r\n\r\nsecond &amp; end\n\n<custom>keep</custom>\r\n";
 
