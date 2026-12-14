@@ -371,10 +371,31 @@ impl Mounted {
         // Interface Language precedes the font rows. On short viewports the
         // font size field and its reset button can be outside the mounted band.
         let scroll = self.settings_scroll.expect("General settings scroller");
-        let viewport = self.core.measure(scroll).unwrap().frame.size;
-        self.core
-            .set_scroll_offset(scroll, point(px(0.0), px(viewport.height.0 * 0.65)), 0);
-        self.pump();
+        let viewport = self.core.measure(scroll).unwrap();
+        let height = viewport.frame.size.height.0;
+        let bottom = (self.scroll_content[&scroll].height.0 - height).max(0.0);
+        let mut offset = 0.0_f32;
+        loop {
+            self.core
+                .set_scroll_offset(scroll, point(px(0.0), px(offset)), 0);
+            self.pump();
+            if let Some((&node, _)) = self.labels.iter().find(|(_, label)| label.as_str() == name)
+                && let Some(field) = self.core.measure(node)
+            {
+                let center = field.page.y.0 + field.frame.size.height.0 * 0.5;
+                let target =
+                    (offset + center - viewport.page.y.0 - height * 0.5).clamp(0.0, bottom);
+                self.core
+                    .set_scroll_offset(scroll, point(px(0.0), px(target)), 0);
+                self.pump();
+                break;
+            }
+            assert!(
+                offset < bottom && height > 0.0,
+                "{name} missing at scroll end"
+            );
+            offset = (offset + height * 0.75).min(bottom);
+        }
         let field = self.labeled(name);
         let field = self.core.measure(field).unwrap();
         let viewport = self.core.measure(scroll).unwrap();
