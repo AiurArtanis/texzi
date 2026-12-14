@@ -46,6 +46,8 @@ fn repeated_empty_list_queries_measure_actual_gfm_input() {
         );
         if label == "ordinary" {
             assert_eq!((calls, bytes), (0, 0));
+        } else {
+            assert_eq!((calls, bytes), (1, source.len()));
         }
     }
 }

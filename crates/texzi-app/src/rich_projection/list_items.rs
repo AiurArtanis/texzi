@@ -436,6 +436,17 @@ thread_local! {
     pub(super) static ITEM_SOURCE_INPUT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+fn source_lists(source: &str) -> Option<mdast::Node> {
+    #[cfg(test)]
+    ITEM_SOURCE_INPUT.set({
+        let (calls, bytes) = ITEM_SOURCE_INPUT.get();
+        (calls + 1, bytes + source.len())
+    });
+    let mut tree = super::parse_import_gfm(source).ok()?;
+    align_list_families(&mut tree, source);
+    Some(tree)
+}
+
 fn item_sources(
     block: &Block,
     source: &str,
@@ -444,13 +455,7 @@ fn item_sources(
     if block.opaque || !list_name(&block.node) {
         return None;
     }
-    #[cfg(test)]
-    ITEM_SOURCE_INPUT.set({
-        let (calls, bytes) = ITEM_SOURCE_INPUT.get();
-        (calls + 1, bytes + source.len())
-    });
-    let mut tree = super::parse_import_gfm(source).ok()?;
-    align_list_families(&mut tree, source);
+    let tree = source_lists(source)?;
     let ast = tree.children()?.iter().find(|n| {
         n.position()
             .is_some_and(|p| p.start.offset == block.source.start)
@@ -458,6 +463,15 @@ fn item_sources(
     let mdast::Node::List(list) = ast else {
         return None;
     };
+    collect_item_sources(block, source, list, later_paragraphs)
+}
+
+fn collect_item_sources(
+    block: &Block,
+    source: &str,
+    list: &mdast::List,
+    later_paragraphs: LaterParagraphs,
+) -> Option<Vec<ItemSource>> {
     let mut result = Vec::new();
     collect(
         list,
@@ -471,13 +485,61 @@ fn item_sources(
     Some(result)
 }
 
-pub(super) fn empty_positions(block: &Block, source: &str) -> Vec<(usize, usize)> {
-    item_sources(block, source, LaterParagraphs::Reject)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|item| item.paragraph.is_empty() && item.body.is_empty())
-        .map(|item| (item.paragraph.start, item.body.start))
-        .collect()
+/// A source revision has a single GFM interpretation for list structure.
+/// Retain just the exact empty-item boundaries, dropping the parser tree.
+/// Strict edit planning still asks for the structural witnesses it needs.
+pub(super) type EmptyItems = std::collections::BTreeMap<usize, Vec<(usize, usize)>>;
+
+fn index_empty_items(projection: &Projection) -> Option<EmptyItems> {
+    let tree = source_lists(&projection.source)?;
+    let mut entries = EmptyItems::new();
+    let mut blocks = projection.blocks.iter().peekable();
+    for node in tree.children()? {
+        let mdast::Node::List(list) = node else {
+            continue;
+        };
+        let Some(position) = &list.position else {
+            continue;
+        };
+        let start = position.start.offset;
+        while blocks.peek().is_some_and(|b| b.source.start < start) {
+            blocks.next();
+        }
+        let Some(block) = blocks
+            .peek()
+            .filter(|b| b.source.start == start && !b.opaque && list_name(&b.node))
+        else {
+            continue;
+        };
+        if let Some(items) =
+            collect_item_sources(block, &projection.source, list, LaterParagraphs::Reject)
+        {
+            let empty: Vec<_> = items
+                .into_iter()
+                .filter(|item| item.paragraph.is_empty() && item.body.is_empty())
+                .map(|item| (item.paragraph.start, item.body.start))
+                .collect();
+            if !empty.is_empty() {
+                entries.insert(start, empty);
+            }
+        }
+    }
+    Some(entries)
+}
+
+pub(super) fn empty_positions<'p>(
+    projection: &'p Projection,
+    block: &Block,
+) -> impl Iterator<Item = (usize, usize)> + 'p {
+    let positions = (!block.opaque && list_name(&block.node))
+        .then(|| {
+            projection
+                .empty_items
+                .get_or_init(|| index_empty_items(projection).unwrap_or_default())
+                .get(&block.source.start)
+        })
+        .flatten();
+    positions.into_iter().flatten().copied()
 }
 
 fn verified(projection: &Projection, next: &Node, mut edits: Vec<Edit>) -> Option<Vec<Edit>> {
@@ -1379,6 +1441,37 @@ mod tests {
     }
 
     #[test]
+    fn empty_item_index_agrees_with_structural_mapping_after_source_shifts() {
+        let inputs = [
+            "- a\n- \n\n1. b\n2. \n\nend",
+            "- [X] a\n- [ ] \n  - b\n  - \n\ntail",
+            "---\ntitle: value\n---\n\n1) a\n2) \n\n> - held\n\n[ref]: ./guard",
+            "- item\n  ~~~\n  keep\n  ~~~\n- \n",
+        ];
+        let manager = manager();
+        for source in inputs {
+            for prefix in ["", "前😀文\n\n"] {
+                let source = format!("{prefix}{source}");
+                let projection = Projection::parse(manager.schema(), source.clone()).unwrap();
+                for block in &projection.blocks {
+                    let old: Vec<_> =
+                        super::item_sources(block, &source, super::LaterParagraphs::Reject)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|item| item.body.is_empty() && item.paragraph.is_empty())
+                            .map(|item| (item.paragraph.start, item.body.start))
+                            .collect();
+                    assert_eq!(
+                        super::empty_positions(&projection, block).collect::<Vec<_>>(),
+                        old,
+                        "{source:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn empty_nested_list_item_needs_a_separator_after_the_parent_paragraph() {
         let manager = manager();
         for (source, old, expected) in [
@@ -1395,7 +1488,7 @@ mod tests {
         ] {
             let input = Projection::parse(manager.schema(), source.into()).unwrap();
             let empty_byte = source.find("\n\n尾").unwrap();
-            let (caret, _) = super::empty_positions(&input.blocks[0], &input.source)
+            let (caret, _) = super::empty_positions(&input, &input.blocks[0])
                 .into_iter()
                 .find(|&(_, byte)| byte == empty_byte)
                 .expect("empty list item maps to its original marker line");

@@ -137,6 +137,7 @@ pub struct Projection {
     pub doc: Node,
     pub blocks: Vec<Block>,
     handle_siblings: block_handles::HandleSiblings,
+    empty_items: OnceCell<list_items::EmptyItems>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
     pub(crate) generated_spaces: GeneratedSpaces,
     pub(crate) literal_footnotes: Vec<usize>,
@@ -336,14 +337,10 @@ impl Projection {
             if let Some(found) = block.text_map.rich_position(byte) {
                 return Some(base + found);
             }
-            let table_positions = (block.source.start..=block.source.end)
-                .contains(&byte)
-                .then(|| table_rows::empty_positions(block, &self.source))
-                .unwrap_or_default();
-            if let Some((pos, _)) = list_items::empty_positions(block, &self.source)
-                .into_iter()
-                .chain(table_positions)
-                .find(|(_, at)| *at == byte)
+            if (block.source.start..=block.source.end).contains(&byte)
+                && let Some((pos, _)) = list_items::empty_positions(self, block)
+                    .chain(table_rows::empty_positions(block, &self.source))
+                    .find(|(_, at)| *at == byte)
             {
                 return Some(base + pos);
             }
@@ -371,8 +368,7 @@ impl Projection {
                     .iter()
                     .flat_map(|u| [(u.source.start, u.rich.start), (u.source.end, u.rich.end)])
                     .chain(
-                        list_items::empty_positions(block, &self.source)
-                            .into_iter()
+                        list_items::empty_positions(self, block)
                             .chain(table_rows::empty_positions(block, &self.source))
                             .map(|(pos, byte)| (byte, pos)),
                     )
@@ -752,8 +748,7 @@ impl Projection {
                             if step.from == step.to {
                                 let mut base = 0;
                                 let empty_container = self.blocks.iter().any(|block| {
-                                    let empty = list_items::empty_positions(block, &self.source)
-                                        .into_iter()
+                                    let empty = list_items::empty_positions(self, block)
                                         .chain(table_rows::empty_positions(block, &self.source))
                                         .any(|(pos, _)| base + pos == step.from);
                                     base += block.node.node_size();
@@ -1193,6 +1188,7 @@ impl Projection {
             doc,
             blocks,
             handle_siblings: Default::default(),
+            empty_items: Default::default(),
             resources: OnceCell::new(),
             literal_footnotes,
             generated_spaces: Default::default(),
@@ -1204,7 +1200,7 @@ impl Projection {
         for b in &self.blocks {
             let size = b.node.node_size();
             if pos <= base + size {
-                return b.source_byte(&self.source, pos - base);
+                return b.source_byte(self, pos - base);
             }
             base += size;
         }
