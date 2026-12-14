@@ -51,3 +51,103 @@ fn repeated_empty_list_queries_measure_actual_gfm_input() {
         }
     }
 }
+
+#[test]
+fn full_document_parse_work_per_rich_replacement() {
+    use super::FULL_PARSE_COUNT;
+    use crate::{editor_owner::NativeView, rich_owner::ModeGate};
+    use nsh_base::{
+        editor::ExternalDocument,
+        rich_editor::state::{TextSelection, TransactionOrigin},
+    };
+
+    let runtime = nsh_core::element::Runtime::default();
+    let _entered = runtime.enter();
+    let mut expected = String::new();
+    let filler = " unchanged words with space".repeat(16);
+    for row in 0..129 {
+        if row == 96 {
+            expected.push_str("[resource label][RefKey]\n\n[RefKey]: <./asset.md> 'keep'\n\n");
+        }
+        expected.push_str(&format!("row{row:03} abracadabra{filler}\n\n"));
+    }
+    // Keep the last numbered paragraph at the actual end of the document.
+    expected.truncate(expected.len() - 2);
+    let view = NativeView::fixture(&expected);
+    let gate = ModeGate::new(view.clone(), view.sibling().unwrap());
+    gate.to_rich();
+    assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    let session = gate.session();
+    let schema = session.state().schema().clone();
+    let mut full = Projection::parse(&schema, expected.clone()).unwrap();
+    let mut plain_counts = Vec::new();
+    for (case, row, input) in [
+        ("first", 0, "XY"),
+        ("middle", 64, "中文"),
+        ("last", 128, "END"),
+        ("markdown-asterisk", 32, "*"),
+    ] {
+        // Select "rac" between two word characters in the named paragraph.
+        let prefix = format!("row{row:03} ab");
+        let start = expected.find(&prefix).unwrap() + prefix.len();
+        let end = start + 3;
+        assert_eq!(&expected[start..end], "rac");
+        let from = full.rich_position(start).unwrap();
+        let to = full.rich_position(end).unwrap();
+        let state = session.state();
+        let mut select = state.tr();
+        select.set_selection(TextSelection::create(state.doc(), to, Some(from)));
+        session.dispatch(select).unwrap();
+        let before = gate.selection_view().snapshot().unwrap();
+        assert_eq!(before.selections.ranges, [(end, start)]);
+
+        let mut tr = session.state().tr();
+        tr.insert_text(input, None, None);
+        tr.set_origin(TransactionOrigin::Input);
+        // Count only this dispatch, excluding opening, selection and the full
+        // reconstruction used as an independent oracle after collecting it.
+        let count_before = FULL_PARSE_COUNT.get();
+        session.dispatch(tr).unwrap();
+        let count = FULL_PARSE_COUNT.get() - count_before;
+        eprintln!(
+            "PROJECTION_WORK subject={case} dispatches=1 source_bytes={} top_level_blocks={} replaced_bytes={} inserted_bytes={} full_parse_calls={count}",
+            expected.len(),
+            full.doc.child_count(),
+            end - start,
+            input.len(),
+        );
+        assert_eq!(gate.status.get(), "", "{case}");
+        if case == "markdown-asterisk" {
+            assert!(
+                count > 0,
+                "the Markdown punctuation must reach the full parser"
+            );
+            assert!(plain_counts.iter().all(|&ordinary| ordinary <= count));
+        } else {
+            plain_counts.push(count);
+        }
+        expected.replace_range(start..end, input);
+        assert_eq!(view.current_body().unwrap().to_utf8(), expected.as_bytes());
+        let after = gate.selection_view().snapshot().unwrap();
+        let caret = start + input.len();
+        assert_eq!(after.revision, before.revision + 1);
+        assert_eq!(after.selections.ranges, [(caret, caret)]);
+        full = Projection::parse(&schema, expected.clone()).unwrap();
+        let actual = session.state();
+        assert_eq!(actual.doc(), &full.doc, "{case}");
+        let rich_caret = full.rich_position(caret).unwrap();
+        assert_eq!(actual.selection().anchor(), rich_caret);
+        assert_eq!(actual.selection().head(), rich_caret);
+
+        let label_byte = expected.find("resource label").unwrap();
+        let label_pos = full.rich_position(label_byte + 1).unwrap();
+        let at = actual.doc().resolve(label_pos).unwrap();
+        let label = at.parent().child(0);
+        assert_eq!(label.text(), Some("resource label"));
+        assert!(label.marks().iter().any(|m| {
+            m.ty.name() == "link"
+                && m.attrs["href"].as_str() == Some("./asset.md")
+                && m.attrs["title"].as_str() == Some("keep")
+        }));
+    }
+}
