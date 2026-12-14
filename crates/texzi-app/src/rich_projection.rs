@@ -974,11 +974,11 @@ impl Projection {
         }
         let mut blocks = Vec::new();
         let children = tree.children().ok_or("missing Markdown root")?;
-        let definitions: Vec<_> = children
+        let definitions: references::Definitions<'_> = children
             .iter()
             .filter_map(|n| {
                 if let mdast::Node::Definition(d) = n {
-                    Some(d)
+                    Some((d.identifier.as_str(), d))
                 } else {
                     None
                 }

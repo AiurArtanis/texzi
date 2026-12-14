@@ -57,7 +57,7 @@ pub(super) fn import(
     schema: &Schema,
     ast: &mdast::Node,
     source: &str,
-    definitions: &[&mdast::Definition],
+    definitions: &super::references::Definitions<'_>,
 ) -> Option<Node> {
     let mut spans = Vec::new();
     tags(ast, &mut spans)?;

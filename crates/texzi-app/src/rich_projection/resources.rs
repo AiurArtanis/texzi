@@ -8,7 +8,7 @@ use nsh_base::rich_editor::{
     state::{EditorState, EditorStateConfig, TextSelection, Transaction, TransactionOrigin},
 };
 use serde_json::json;
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 const META: &str = "texzi.resource";
 
@@ -73,9 +73,9 @@ fn key(value: &str) -> String {
         .join(" ")
         .to_lowercase()
 }
-fn definitions<'a>(node: &'a mdast::Node, out: &mut Vec<&'a mdast::Definition>) {
+fn definitions<'a>(node: &'a mdast::Node, out: &mut HashMap<String, &'a mdast::Definition>) {
     if let mdast::Node::Definition(definition) = node {
-        out.push(definition);
+        out.entry(key(&definition.identifier)).or_insert(definition);
     }
     if let Some(children) = node.children() {
         for child in children {
@@ -83,7 +83,10 @@ fn definitions<'a>(node: &'a mdast::Node, out: &mut Vec<&'a mdast::Definition>) 
         }
     }
 }
-fn target(node: &mdast::Node, defs: &[&mdast::Definition]) -> Option<ResourceTarget> {
+fn target(
+    node: &mdast::Node,
+    defs: &HashMap<String, &mdast::Definition>,
+) -> Option<ResourceTarget> {
     let p = node.position()?;
     let (kind, url, title, alt, reference) = match node {
         mdast::Node::Link(link) => (
@@ -101,9 +104,7 @@ fn target(node: &mdast::Node, defs: &[&mdast::Definition]) -> Option<ResourceTar
             None,
         ),
         mdast::Node::LinkReference(link) => {
-            let definition = defs
-                .iter()
-                .find(|d| key(&d.identifier) == key(&link.identifier))?;
+            let definition = defs.get(&key(&link.identifier))?;
             (
                 ResourceKind::Link,
                 definition.url.clone(),
@@ -113,9 +114,7 @@ fn target(node: &mdast::Node, defs: &[&mdast::Definition]) -> Option<ResourceTar
             )
         }
         mdast::Node::ImageReference(image) => {
-            let definition = defs
-                .iter()
-                .find(|d| key(&d.identifier) == key(&image.identifier))?;
+            let definition = defs.get(&key(&image.identifier))?;
             (
                 ResourceKind::Image,
                 definition.url.clone(),
@@ -160,7 +159,7 @@ fn link_destination(values: &ResourceValues) -> Result<String, String> {
     let tree =
         markdown::to_mdast(&format!("[x]({destination})"), &parse_options()).map_err(message)?;
     let mut parsed = Vec::new();
-    targets(&tree, &[], &mut parsed);
+    targets(&tree, &HashMap::new(), &mut parsed);
     if !parsed
         .first()
         .is_some_and(|t| t.values.url == values.url && t.values.title == values.title)
@@ -189,7 +188,7 @@ fn format_node(node: &mdast::Node) -> bool {
 // and resource records, so a property form need not retain a second full AST.
 pub(super) struct AuthoredResources {
     targets: Vec<ResourceTarget>,
-    definitions: Vec<(String, Option<Range<usize>>)>,
+    definitions: HashMap<String, Option<Range<usize>>>,
     marks: Vec<AuthoredMark>,
 }
 
@@ -204,15 +203,15 @@ impl AuthoredResources {
         #[cfg(test)]
         AUTHORED_PARSES.set(AUTHORED_PARSES.get() + 1);
         let tree = markdown::to_mdast(source, &parse_options()).map_err(message)?;
-        let mut defs = Vec::new();
+        let mut defs = HashMap::new();
         definitions(&tree, &mut defs);
         let mut all = Vec::new();
         targets(&tree, &defs, &mut all);
         let definitions = defs
             .into_iter()
-            .map(|def| {
+            .map(|(name, def)| {
                 (
-                    key(&def.identifier),
+                    name,
                     def.position.as_ref().map(|p| p.start.offset..p.end.offset),
                 )
             })
@@ -356,7 +355,11 @@ fn creation_edits(
         ),
     ])
 }
-fn targets(node: &mdast::Node, defs: &[&mdast::Definition], out: &mut Vec<ResourceTarget>) {
+fn targets(
+    node: &mdast::Node,
+    defs: &HashMap<String, &mdast::Definition>,
+    out: &mut Vec<ResourceTarget>,
+) {
     if let Some(target) = target(node, defs) {
         out.push(target);
     }
@@ -451,7 +454,7 @@ fn edits(
     let check =
         markdown::to_mdast(&format!("[x]({destination})"), &parse_options()).map_err(message)?;
     let mut parsed = Vec::new();
-    targets(&check, &[], &mut parsed);
+    targets(&check, &HashMap::new(), &mut parsed);
     if !parsed
         .first()
         .is_some_and(|t| t.values.url == values.url && t.values.title == values.title)
@@ -462,12 +465,7 @@ fn edits(
     let mut changes = Vec::new();
     if let Some(id) = &actual.reference {
         if actual.values.url != values.url || actual.values.title != values.title {
-            let id = key(id);
-            let (_, span) = index
-                .definitions
-                .iter()
-                .find(|(name, _)| *name == id)
-                .ok_or("引用定义已不存在")?;
+            let span = index.definitions.get(&key(id)).ok_or("引用定义已不存在")?;
             let span = span.clone().ok_or("引用定义缺少源范围")?;
             let original = &p.source[span.clone()];
             let end = bracket_end(original, 1).ok_or("引用定义前缀不能映射")?;
@@ -756,7 +754,7 @@ impl Projection {
                 let tree = super::import_format()
                     .parse_mdast(&self.source, &parse_options())
                     .map_err(message)?;
-                let mut defs = Vec::new();
+                let mut defs = HashMap::new();
                 definitions(&tree, &mut defs);
                 let mut all = Vec::new();
                 targets(&tree, &defs, &mut all);

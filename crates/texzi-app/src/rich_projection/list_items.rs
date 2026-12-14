@@ -159,7 +159,7 @@ pub(super) fn import_empty_tasks(
     schema: &Schema,
     ast: &mdast::Node,
     source: &str,
-    definitions: &[&mdast::Definition],
+    definitions: &super::references::Definitions<'_>,
 ) -> Option<Node> {
     const PLACEHOLDER: &str = "\u{e000}";
     fn positions(node: &mdast::Node, source: &str, out: &mut Vec<usize>) -> Option<()> {

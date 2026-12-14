@@ -5,6 +5,7 @@ pub mod analysis;
 pub mod change;
 pub mod mapping;
 pub mod outline;
+pub mod references;
 pub mod wiki;
 
 use markdown::{ParseOptions, mdast::Node, message::Message};
