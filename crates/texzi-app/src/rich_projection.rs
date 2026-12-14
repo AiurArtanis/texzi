@@ -24,6 +24,8 @@ mod code_actions;
 mod copy_markdown;
 #[cfg(test)]
 mod core_contract_tests;
+#[cfg(test)]
+mod dependency_invalidation_tests;
 pub(crate) mod equations;
 mod fenced_input;
 mod folded_edits;
