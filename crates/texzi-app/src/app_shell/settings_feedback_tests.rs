@@ -363,12 +363,33 @@ impl Mounted {
         CARETS.take().unwrap()
     }
 
-    fn draft_size(&mut self, value: &str) -> (NodeId, EventPayload) {
+    fn show_font_size(&mut self) -> &'static str {
         self.press("设置");
-        assert!(!self.labels.values().any(|label| label == "当前文件夹"));
         let name = settings::definition(settings::FONT_SIZE)["name"]
             .as_str()
             .unwrap();
+        // Interface Language precedes the font rows. On short viewports the
+        // font size field and its reset button can be outside the mounted band.
+        let scroll = self.settings_scroll.expect("General settings scroller");
+        let viewport = self.core.measure(scroll).unwrap().frame.size;
+        self.core
+            .set_scroll_offset(scroll, point(px(0.0), px(viewport.height.0 * 0.65)), 0);
+        self.pump();
+        let field = self.labeled(name);
+        let field = self.core.measure(field).unwrap();
+        let viewport = self.core.measure(scroll).unwrap();
+        assert!(
+            field.page.y.0 >= viewport.page.y.0
+                && field.page.y.0 + field.frame.size.height.0
+                    <= viewport.page.y.0 + viewport.frame.size.height.0,
+            "font field {field:?} is not visible in {viewport:?}"
+        );
+        name
+    }
+
+    fn draft_size(&mut self, value: &str) -> (NodeId, EventPayload) {
+        let name = self.show_font_size();
+        assert!(!self.labels.values().any(|label| label == "当前文件夹"));
         let field = self.labeled(name);
         self.change_count += 1;
         let value = EventPayload::Text {
@@ -401,10 +422,7 @@ impl Mounted {
     }
 
     fn reset_size(&mut self) {
-        self.press("设置");
-        let name = settings::definition(settings::FONT_SIZE)["name"]
-            .as_str()
-            .unwrap();
+        let name = self.show_font_size();
         self.press(&format!("重置{name}"));
         self.press("设置");
     }
