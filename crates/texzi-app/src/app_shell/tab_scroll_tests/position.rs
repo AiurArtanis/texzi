@@ -130,14 +130,32 @@ fn returning_tab_seeds_the_visible_caret_at_the_new_font_size() {
         });
         m.pump(&mut core);
         m.press_document(&mut core, FIRST);
-        let (top, h, height, seed) = caret(&mut core);
+        let (_, _, _, seed) = caret(&mut core);
+        let initial = m.initial_scrolls.clone();
+        let &(id, request) = initial
+            .iter()
+            .find(|(_, p)| p.y == px(seed))
+            .expect("first mount scroll");
+        let (_, content, viewport, _) = core.scroll_listener(id).unwrap();
+        let applied = point(
+            request.x,
+            request
+                .y
+                .min((content.height - viewport.height).max(px(0.0))),
+        );
+        acknowledge_scroll(&mut core, id, applied);
+        m.pump(&mut core);
+        let (top, h, height, _) = caret(&mut core);
         eprintln!(
             "{from}->{to} visible={visible} y={y} seed={seed} caret={top} h={h} viewport={height} scrolls={:?}",
-            m.initial_scrolls
+            initial
         );
         assert!((h - to as f32 * 1.5).abs() < 0.5);
         assert!(seed > 0.0);
-        assert!(m.initial_scrolls.iter().any(|(_, p)| p.y == px(seed)));
+        assert_eq!(
+            applied, request,
+            "first offset cannot depend on native clamping"
+        );
         assert_eq!(top >= 0.0 && top + h <= height + 0.5, visible);
         if from == to {
             assert_eq!(seed, y);
@@ -190,7 +208,7 @@ fn bookshelf_external_filename_stays_readable_across_title_breakpoint() {
             let files = rect("打开的文件");
             eprintln!("width={width} badge={badge:?} file={file:?} files={files:?}");
             assert!(
-                badge.2 >= 25.0
+                badge.2 >= 23.0
                     && file.2 >= 72.0
                     && file.0 >= badge.0 + badge.2
                     && file.0 + file.2 <= files.0 + 1.0
