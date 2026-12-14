@@ -1,0 +1,97 @@
+"""Insert count sites in a *fresh archive* of an immutable Git object.
+
+Both arms use the same fixture and counters. Never edits the calling checkout.
+Usage: python overlay.py <revision> <new-isolated-output-directory>
+"""
+from pathlib import Path
+import hashlib
+import json
+import subprocess
+import sys
+import tarfile
+
+here = Path(__file__).resolve().parent
+repo = here.parents[1]
+dst = Path(sys.argv[2]).resolve()
+if not Path(sys.argv[2]).is_absolute() or dst.is_relative_to(repo):
+    raise ValueError("supply a new absolute directory outside the checkout")
+dst.mkdir(parents=True, exist_ok=False)
+
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", str(repo), *args]).decode().strip()
+
+
+def sha(p):
+    with p.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+pin = git("rev-parse", "--verify", "--end-of-options", sys.argv[1] + "^{commit}")
+archive = dst / "input.tar"
+git("archive", pin, "--format=tar", "-o", str(archive))
+source = dst / "source"
+with tarfile.open(archive) as files:
+    files.extractall(source, filter="data")
+app = source / "crates/texzi-app/src"
+mod = app / "rich_projection"
+fixture = mod / "projection_work.rs"
+with fixture.open("xb") as stream:
+    stream.write((here / "measure.rs").read_bytes())
+files = [app / "rich_projection.rs", mod / "plain_insert.rs", mod / "text_map.rs", mod / "local_patch.rs"]
+record = {"commit": pin, "tree": git("rev-parse", pin + "^{tree}"), "lock": sha(source / "Cargo.lock"),
+          "archive": sha(archive), "fixture": sha(fixture), "driver": sha(Path(__file__)),
+          "before": {p.name: sha(p) for p in files}, "hooks": []}
+
+
+def insert(path, anchor, counter, expected=1, after=False):
+    data = path.read_bytes()
+    key = anchor.encode()
+    count = data.count(key)
+    if count != expected:
+        raise ValueError((path, anchor, count))
+    code = ("\n#[cfg(test)] crate::rich_projection::projection_work::count(|w| {" + counter + "});\n").encode()
+    path.write_bytes(data.replace(key, (key + code) if after else (code + key)))
+    record["hooks"].append([path.name, anchor, counter, count, after])
+
+
+base, paragraph, mapping, patches = files
+with base.open("ab") as stream:
+    stream.write(b"\n#[cfg(test)] pub(crate) mod projection_work;\n")
+insert(base, "let mut tree = import_format()", "w.full_calls += 1; w.full_bytes += source.len();")
+insert(mapping, "let mut parsed = Vec::new();", "w.map_input_bytes += span.len(); w.map_builds += 1;")
+# The text units and inline objects are both available when the map is published.
+key = "Self {\n            units"
+eol = "\r\n" if b"\r\n" in mapping.read_bytes() else "\n"
+insert(mapping, key.replace("\n", eol), "w.map_units_built += units.len();")
+insert(paragraph, "let ast = super::import_format()", "w.local_calls += 1; w.local_bytes += paragraph.len(); w.paragraph_bytes += paragraph.len();")
+insert(paragraph, "for later in &mut blocks[index + 1..] {", "w.shifted_followers += 1; w.shifted_units += later.text_map.units.len();", after=True)
+insert(patches, "let mut raw = p.source.clone();", "w.candidate_source_clones += 1; w.candidate_clone_bytes += p.source.len();", expected=2)
+if "let source = plan.materialize();" in paragraph.read_text(encoding="utf8"):
+    insert(paragraph, "let source = plan.materialize();",
+           "if span.len() != current.source.len() { w.assembled_source_bytes += source.len(); }", after=True)
+else:
+    insert(paragraph, "let mut source = current.source.clone();",
+           "w.candidate_source_clones += 1; w.candidate_clone_bytes += current.source.len();")
+# Only the isolated candidate archive has shared, lazily rebased units.
+# Count actual translations made during dispatch, including non-follower units.
+shared = source / "crates/texzi-markdown/src/mapping/shared.rs"
+if shared.is_file():
+    core = shared.parents[1] / "lib.rs"
+    files.extend([core, shared])
+    record["before"].update({p.name: sha(p) for p in (core, shared)})
+    with core.open("ab") as stream:
+        stream.write(b"\nstd::thread_local! { pub static PROBE_OFFSETS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }\n")
+    point = b"fn translated(&self) -> Arc<Vec<Unit>> {"
+    assert shared.read_bytes().count(point) == 1
+    shared.write_bytes(shared.read_bytes().replace(
+        point, point + b"\ncrate::PROBE_OFFSETS.set(crate::PROBE_OFFSETS.get() + self.original.len());\n"))
+    body = "texzi_markdown::PROBE_OFFSETS.take()"
+else:
+    insert(mapping, "for unit in &mut self.units {", "w.eager_unit_offsets += self.units.len();")
+    body = "0"
+with base.open("ab") as stream:
+    stream.write(("#[cfg(test)] fn take_translated_units() -> usize { " + body + " }\n").encode())
+record["after"] = {p.name: sha(p) for p in files}
+(dst / "overlay.json").write_text(json.dumps(record, indent=2), encoding="utf8")
+print(pin, record["tree"], record["fixture"], source)
