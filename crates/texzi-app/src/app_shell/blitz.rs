@@ -877,6 +877,7 @@ impl Blitz {
     }
 
     fn header(self: &Rc<Self>) -> impl IntoElement + use<> {
+        let safety = self.show_safety;
         let close = self.clone();
         let title = self.clone();
         view()

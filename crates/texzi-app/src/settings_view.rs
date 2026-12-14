@@ -1183,7 +1183,6 @@ fn row(
     narrow: Signal<bool>,
     show_key: bool,
 ) -> impl IntoElement {
-    let spec = settings::definition(id);
     let source = settings.clone();
     let source_scope = state.clone();
     let source = computed(move || {
