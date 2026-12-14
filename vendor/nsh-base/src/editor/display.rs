@@ -343,6 +343,10 @@ impl DisplayMap {
                 tabs.push(TabSpan {
                     buffer: range.start + at,
                     display: display..text.len(),
+                    spacer: (!self.cells
+                        && width > 0.0
+                        && (width - spaces as f32 * space).abs() > 0.001)
+                        .then_some(Points(width)),
                 });
             } else {
                 text.push_str(grapheme);
@@ -572,9 +576,17 @@ struct TabSpan {
     buffer: usize,
     /// Its spaces in the row's text.
     display: Range<usize>,
+    /// Only a non-cell tab that whole spaces cannot draw at its tab stop.
+    spacer: Option<Points>,
 }
 
 impl RowText {
+    pub(crate) fn spacers(&self) -> impl Iterator<Item = (usize, Points)> + '_ {
+        self.tabs
+            .iter()
+            .filter_map(|tab| Some((tab.buffer, tab.spacer?)))
+    }
+
     /// `buffer_range` as a range of [`Self::text`], clamped to the row.
     pub(crate) fn display_range(&self, buffer_range: Range<usize>) -> Range<usize> {
         let start = self.display_offset(buffer_range.start);

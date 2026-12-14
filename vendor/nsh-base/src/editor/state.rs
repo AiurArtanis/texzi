@@ -55,6 +55,8 @@ impl Font {
 /// A span of a row's text and what styles it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Span {
+    /// Paint this tab as an inline spacer. Keep the expanded text for accessibility.
+    pub(crate) spacer: Option<Points>,
     pub(crate) text: String,
     pub(crate) token: Option<Token>,
     pub(crate) selected_keyword: bool,
@@ -917,6 +919,10 @@ impl State {
             let range = selection.range();
             cuts.extend([range.start, range.end]);
         }
+        for (at, _) in row_text.spacers() {
+            cuts.extend([at, at + 1]);
+        }
+        let mut spacers = row_text.spacers().peekable();
         cuts.retain(|c| *c >= info.range.start && *c <= info.range.end);
         cuts.sort_unstable();
         cuts.dedup();
@@ -968,9 +974,14 @@ impl State {
                 .iter()
                 .filter(|(_, r)| r.start <= start && r.end >= end)
                 .fold(SpanTags::default(), |all, (t, _)| all.union(*t));
+            let spacer = spacers
+                .next_if(|&(at, _)| at == start)
+                .map(|(_, width)| width);
             match spans.last_mut() {
                 Some(last)
-                    if last.token == token
+                    if spacer.is_none()
+                        && last.spacer.is_none()
+                        && last.token == token
                         && last.selected_keyword == selected_keyword
                         && last.decorations == decorations
                         && last.tags == tags =>
@@ -978,6 +989,7 @@ impl State {
                     last.text.push_str(&text);
                 }
                 _ => spans.push(Span {
+                    spacer,
                     text,
                     token,
                     selected_keyword,

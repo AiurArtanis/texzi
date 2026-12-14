@@ -1238,6 +1238,8 @@ fn rows(ed: Ed, lh: impl Fn() -> Points + Clone + 'static) -> impl IntoElement {
     )
 }
 
+const FOLD_SUFFIX: &str = " ⋯ ";
+
 /// The display row in `slot`.
 fn row_view(
     ed: Ed,
@@ -1331,6 +1333,20 @@ fn row_view(
     }
     line.child(
         row_text
+            // Padding attachments are silent. Keep the original expanded row
+            // name, including the fold placeholder, only where one is used.
+            .optional_label(move || {
+                content.with(|row| {
+                    if !row.spans.iter().any(|s| s.spacer.is_some()) {
+                        return None;
+                    }
+                    let mut name: String = row.spans.iter().map(|s| s.text.as_str()).collect();
+                    if row.folded {
+                        name.push_str(FOLD_SUFFIX);
+                    }
+                    Some(SharedString::from(name))
+                })
+            })
             .absolute()
             .top_0()
             .left(move || Length::from(indent()))
@@ -1383,7 +1399,13 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
     {
         let st = ed.st.borrow();
         for span in content.spans {
-            let mut el = text(span.text);
+            let mut el = if let Some(width) = span.spacer {
+                // The editor measured this advance in scaled DIP. A nested
+                // span keeps the token and decoration styles on its parent.
+                text("").child(text("").pl(width))
+            } else {
+                text(span.text)
+            };
             if let Some(token) = span.token {
                 *el.style() = token.style();
                 if let Some(color) = palette.as_ref().and_then(|palette| {
@@ -1444,7 +1466,7 @@ fn spans(ed: Ed, slot: ReadSignal<(usize, usize)>, content: RowContent) -> Vec<A
     }
     if content.folded {
         let ed = ed.clone();
-        let placeholder = text(" ⋯ ")
+        let placeholder = text(FOLD_SUFFIX)
             .text_color(move || theme().muted_foreground)
             .on_press(move || {
                 let line = ed.st.borrow().display.row(slot.get_untracked().1).line;
