@@ -1553,11 +1553,14 @@ fn dispatch_key(surface: &Rc<Surface>, event: KeyEvent, from_menu: bool) -> bool
     // The window's shortcuts (full screen, the dev host's reload) work
     // wherever the focus is.
     let shortcut = surface.shortcuts.borrow().iter().any(|f| f(&event));
+    // Right Alt may be typing a character on the current layout. Neither
+    // the application keymap nor its menu fallback owns that Ctrl+Alt pair.
+    let text_level = !MODIFIER_KEYS.contains(&event.vk) && crate::keyboard::alt_graph(&event);
     let handled = shortcut
         || crate::system::key(surface, &event)
         // The app's bindings come first (a focused view's raw path runs
         // them itself, once, through the same table).
-        || crate::keymap::key(surface, &event)
+        || (!text_level && crate::keymap::key(surface, &event))
         // The focused custom view's raw keys, and the capture rules that
         // take a key before the menu's shortcuts and the defaults.
         || crate::keyboard::press(surface, &event)
@@ -1569,7 +1572,7 @@ fn dispatch_key(surface: &Rc<Surface>, event: KeyEvent, from_menu: bool) -> bool
             }
             opened
         }
-        || (!from_menu && crate::chrome::shortcut(surface, &event))
+        || (!from_menu && !text_level && crate::chrome::shortcut(surface, &event))
         || crate::text_input::key(surface, &event)
         || crate::text::key(surface, &event)
         || crate::selectable_view::key(surface, &event)

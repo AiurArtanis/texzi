@@ -61,10 +61,14 @@ fn open(
         .destination(origin_path.as_deref())
         .map_err(|error| match error {
             WikiError::UnsavedDocument => {
-                "请先保存当前文档，再打开指向其它文件的 Wiki 链接".to_owned()
+                crate::i18n::text("wiki.saveThisDocumentBeforeFollowingAnotherFile").to_owned()
             }
-            WikiError::UnsupportedTarget => "此 Wiki 链接的目标不受支持".to_owned(),
-            WikiError::FileUnavailable => format!("找不到 Wiki 链接目标 · {}", link.label()),
+            WikiError::UnsupportedTarget => {
+                crate::i18n::text("wiki.unsupportedWikiLinkTarget").to_owned()
+            }
+            WikiError::FileUnavailable => {
+                crate::i18n::format("wiki.missing", &[("label", &link.label())])
+            }
         })?;
 
     let target = match destination {
@@ -81,7 +85,9 @@ fn open(
                     && let (Some(shell), Some(origin)) = (shell.upgrade(), origin.upgrade())
                     && active(&shell, &origin, second)
                 {
-                    shell.notice.set(format!("无法打开 PDF · {error}"));
+                    shell
+                        .notice
+                        .set(crate::i18n::format("wiki.pdf", &[("error", &error)]));
                 }
             });
             return Ok(());
@@ -104,7 +110,7 @@ fn open(
                 None => read_document(shell, &path)?,
             };
             if !listed.editable_body_ready() {
-                return Err("Wiki 链接目标尚不可定位正文".into());
+                return Err(crate::i18n::text("wiki.theDestinationTextIsNotAvailableYet").into());
             }
             let target = if second {
                 let view = shell.secondary_document_view(&listed)?;
@@ -180,13 +186,13 @@ fn place_at_heading(document: &Document, heading: Option<&str>) -> Result<(), St
         return Ok(());
     };
     if document.gate.busy() {
-        return Err("请先完成或取消中文组合".into());
+        return Err(crate::i18n::text("transform.finishOrCancelTextCompositionFirst").into());
     }
     let (snapshot, _) = document.source.search_snapshot()?;
     let source = snapshot.body.source().to_string();
     let byte = WikiIndex::new(&source)
         .heading(heading)
-        .ok_or_else(|| format!("找不到 Wiki 链接标题 · {heading}"))?;
+        .ok_or_else(|| crate::i18n::format("wiki.heading", &[("heading", &heading)]))?;
     if !document.displayed_rich() {
         return document
             .source
@@ -198,7 +204,7 @@ fn place_at_heading(document: &Document, heading: Option<&str>) -> Result<(), St
             projection.rich_position(byte)
         })
         .flatten()
-        .ok_or("暂时无法在富文本定位此 Wiki 链接标题")?;
+        .ok_or(crate::i18n::text("wiki.cannotNavigateToThisHeadingTextYet"))?;
     let session = document.gate.session();
     let state = session.state();
     let mut transaction = state.tr();

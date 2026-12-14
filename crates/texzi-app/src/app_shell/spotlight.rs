@@ -19,20 +19,9 @@ fn spotlight_commands() -> Vec<crate::native_menu::Command> {
             {
                 return None;
             }
-            let shell_keys = SHELL_SHORTCUTS
-                .iter()
-                .filter(|(_, id)| *id == command.id)
-                .map(|(key, _)| crate::native_menu::shortcut_label(key))
-                .collect::<Vec<_>>();
-            if !shell_keys.is_empty() {
-                command.keys = shell_keys;
-            } else if command.id == "texzi.group.focusIndex" {
-                command.keys = vec!["Ctrl+1".into(), "Ctrl+2".into()];
-            } else {
-                command
-                    .keys
-                    .retain(|key| !key.chars().any(char::is_whitespace));
-            }
+            command
+                .keys
+                .retain(|key| !key.chars().any(char::is_whitespace));
             Some(command)
         })
         .collect()
@@ -163,10 +152,13 @@ fn spotlight_scopes(
         .gap(px(4.0))
         .children(
             [
-                (QuickScope::All, "全部"),
-                (QuickScope::Files, "文件"),
-                (QuickScope::History, "历史"),
-                (QuickScope::Commands, "命令"),
+                (QuickScope::All, crate::i18n::text("spotlight.all")),
+                (QuickScope::Files, crate::i18n::text("spotlight.files")),
+                (QuickScope::History, crate::i18n::text("spotlight.history")),
+                (
+                    QuickScope::Commands,
+                    crate::i18n::text("spotlight.commands"),
+                ),
             ]
             .into_iter()
             .map(|(scope, label)| {
@@ -192,7 +184,10 @@ fn spotlight_scopes(
                     })
                     .app_class(CONTROL_STATES)
                     .selected(move || active.get() == scope)
-                    .accessibility_label(format!("搜索范围：{label}"))
+                    .accessibility_label(crate::i18n::format(
+                        "spotlight.scope",
+                        &[("label", &label)],
+                    ))
                     .child(text(label).text_size(px(font_size("meta"))))
                     .on_press(move |_: &()| {
                         if composing.get_untracked() {
@@ -278,11 +273,11 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 nsh_base::CommandItem::new(id, d.name())
                     .keywords(keywords)
                     .group(if !spotlight {
-                        "已打开"
+                        crate::i18n::text("spotlight.open")
                     } else if active == QuickScope::Files {
-                        "已打开文件"
+                        crate::i18n::text("spotlight.openFiles")
                     } else {
-                        "文件"
+                        crate::i18n::text("spotlight.files")
                     })
             })
             .collect::<Vec<_>>();
@@ -337,7 +332,11 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
             add(
                 path,
                 None,
-                if spotlight { "历史" } else { "最近打开" },
+                if spotlight {
+                    crate::i18n::text("spotlight.history")
+                } else {
+                    crate::i18n::text("spotlight.recentlyOpened")
+                },
                 spotlight,
             );
         }
@@ -350,7 +349,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     add(
                         file.path.clone(),
                         Some(file.display.clone()),
-                        "文件夹内文件",
+                        crate::i18n::text("spotlight.filesInFolder"),
                         false,
                     );
                 }
@@ -358,7 +357,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     add(
                         file.path.clone(),
                         Some(file.display.clone()),
-                        "工作区文件",
+                        crate::i18n::text("spotlight.workspaceFiles"),
                         false,
                     );
                 }
@@ -368,9 +367,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         file.path,
                         Some(file.display),
                         if spotlight {
-                            "文件"
+                            crate::i18n::text("spotlight.files")
                         } else {
-                            "当前文件夹"
+                            crate::i18n::text("settings.source.folder")
                         },
                         false,
                     );
@@ -435,6 +434,8 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     }
                 })
                 .items(move || {
+                    let mut registry=registry.clone();
+                    command_shell.settings.app_shortcuts().apply(&mut registry);
                     if !files {
                         let folded = query.with(|query| query.trim().to_lowercase());
                         return palette_commands(&command_shell, &registry, &folded, false);
@@ -452,7 +453,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     if active == QuickScope::All {
                         for id in QUICK_ACTIONS {
                             if let Some(item) = commands.iter().find(|item| item.id.as_ref() == id) {
-                                let mut item = item.clone().group("快捷操作");
+                                let mut item = item.clone().group(crate::i18n::text("spotlight.quickActions"));
                                 item.id = format!("action:{}", item.id).into();
                                 items.push(item);
                             }
@@ -464,20 +465,20 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     }
                     items.extend(commands.into_iter()
                         .filter(|item| active != QuickScope::All || !QUICK_ACTIONS.contains(&item.id.as_ref()))
-                        .map(|item| item.group("命令")));
-                    items.extend(settings.iter().cloned().map(|item| item.group("命令")));
+                        .map(|item| item.group(crate::i18n::text("spotlight.commands"))));
+                    items.extend(settings.iter().cloned().map(|item| item.group(crate::i18n::text("spotlight.commands"))));
                     items
                 })
                 .accessibility_label(match mode {
-                    "spotlight" => "文件、命令或设置搜索结果",
-                    "files" => "文件搜索结果",
-                    _ => "命令搜索结果",
+                    "spotlight" => crate::i18n::text("spotlight.filesCommandsOrSettings"),
+                    "files" => crate::i18n::text("spotlight.fileResults"),
+                    _ => crate::i18n::text("spotlight.commandResults"),
                 })
                 .query(move || Some(query.get().into()))
                 .placeholder(match mode {
-                    "spotlight" => "搜索文件、命令或设置…",
-                    "files" => "搜索文件…（> 查找命令）",
-                    _ => "搜索命令名称或 ID",
+                    "spotlight" => crate::i18n::text("spotlight.searchFilesCommandsOrSettings"),
+                    "files" => crate::i18n::text("spotlight.searchFilesForCommands"),
+                    _ => crate::i18n::text("spotlight.searchCommandsByNameOrId"),
                 })
                 .auto_focus(true)
                 .loading(move || {
@@ -519,9 +520,9 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 })
                 .when(!compact, |command| command.search_suffix(spotlight_shortcut_cap("Esc", spotlight)))
                 .search_accessibility_label(match mode {
-                    "spotlight" => SPOTLIGHT_LABEL,
-                    "files" => "搜索文件",
-                    _ => "搜索命令",
+                    "spotlight" => crate::i18n::registry_text("spotlight.title",SPOTLIGHT_LABEL),
+                    "files" => crate::i18n::text("spotlight.searchFiles"),
+                    _ => crate::i18n::text("spotlight.searchCommands"),
                 })
                 .list_style(move |style| style.max_h(px(list_limit())).min_h(px(0.0)))
                 .item_class("focus:bg-sidebar-accent focus:text-sidebar-accent-foreground disabled:text-(--control-disabled)")
@@ -608,7 +609,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                             view().flex_row().gap(px(3.0)).flex_shrink_0().children(caps)
                         }))
                 })
-                .empty(text("没有匹配结果").px(px(12.0)).py(px(3.0)).text_color(description))
+                .empty(text(crate::i18n::text("spotlight.noMatches")).px(px(12.0)).py(px(3.0)).text_color(description))
                 .on_query_focus(move |focused: &bool| {
                     query_focused.set(*focused);
                     if !focused {
@@ -636,14 +637,14 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                     }
                     let command = id.strip_prefix("action:").unwrap_or(id);
                     if spotlight && command == crate::rich_links::OPEN_COMMAND {
-                        return run.run_spotlight_origin_command(command, "链接所在的编辑视图已变化，请重新打开命令面板。");
+                        return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.theEditorForThisLinkChanged"));
                     }
                     if spotlight
                         && crate::rich_commands::list_indent_direction(command).is_some()
                         && (run.quick_focus_origin.borrow().as_ref().is_some_and(|origin| origin.rich)
                             || run.current().is_some_and(|doc| doc.displayed_rich()))
                     {
-                        return run.run_spotlight_origin_command(command, "列表所在的编辑视图已变化，请重新打开命令面板。");
+                        return run.run_spotlight_origin_command(command, crate::i18n::text("spotlight.theEditorForThisListChanged"));
                     }
                     let selected_path = file_candidates.with_untracked(|(_, _, paths)| paths.get(id).cloned());
                     run.hide_quick();
@@ -677,15 +678,15 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
         .child(spotlight.then(|| {
             view().flex_row().items_center().justify_between().gap(px(4.0))
                 .h(px(SPOTLIGHT_FOOTER_HEIGHT)).px(px(12.0))
-                .child(text(move || format!("{} 项结果", result_count.get().unwrap_or_default()))
+                .child(text(move || crate::i18n::format("spotlight.results",&[("count",&result_count.get().unwrap_or_default())]))
                     .text_color(description).text_size(px(font_size("meta"))).tabular_nums())
                 .child(text(move || {
                     if matches!(scope.get(), QuickScope::All | QuickScope::Files)
                         && notice.with(|status| status.limited)
                     {
-                        "部分结果未列出"
+                        crate::i18n::text("spotlight.someResultsWereOmitted")
                     } else {
-                        SCOPE_HELP
+                        crate::i18n::registry_text("spotlight.scopeHelp",SCOPE_HELP)
                     }
                 }).text_color(description).text_size(px(font_size("meta"))))
         }))
@@ -697,12 +698,12 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                 .border_t(border_width)
                 .border_color(|| color("chrome-edge"))
                 .child(view().flex_row().flex_wrap().items_center().justify_between().gap(px(4.0))
-                    .child(text("↑↓ 选择 · Enter 打开或执行 · Esc 关闭")
+                    .child(text(crate::i18n::text("spotlight.selectEnterOpenOrRunEsc"))
                         .text_color(description).text_size(px(font_size("meta"))))
                     .child(when(move || files && scanning.get(), move || {
                         let stop = stop.clone();
                         center_action(nsh_base::button()).flex_shrink_0()
-                            .child(text("取消目录扫描").text_size(px(font_size("meta"))))
+                            .child(text(crate::i18n::text("spotlight.cancelFolderScan")).text_size(px(font_size("meta"))))
                             .on_press(move |_: &()| stop.cancel_quick(true))
                     })))
                 .child(when(move || files && notice.with(|status| !status.summary.is_empty()), move || {
@@ -717,7 +718,7 @@ pub(super) fn quick_panel(s: Rc<Shell>, mode: &str) -> impl IntoElement + use<> 
                         .flex_1().min_w(px(0.0)).text_color(description).text_size(px(font_size("meta")))
                             .number_of_lines(1).text_overflow(EllipsizeMode::Tail))
                         .child(when(move || !short.get() && notice.with(|status| !status.detail.is_empty()),
-                            move || scan_detail_button("目录扫描详情", scan_details)))
+                            move || scan_detail_button(crate::i18n::text("spotlight.folderScanDetails"), scan_details)))
                 }))
                 .child(when(
                     move || files && !short.get() && scan_details.get() && notice.with(|status| !status.detail.is_empty()),

@@ -42,21 +42,44 @@ pub(super) enum VerifyError {
 impl VerifyError {
     pub(super) fn message(self) -> String {
         match self {
-            Self::Checksum => "下载文件的长度或 SHA-256 与发布记录不符。".into(),
-            Self::InvalidPackage => "更新包格式无效。".into(),
-            Self::WrongIdentity => "更新包的安装标识、签发者或架构不匹配。".into(),
-            Self::WrongVersion => "更新包与发布版本不符，或版本没有提高。".into(),
-            Self::UnknownSystem => "无法读取当前 Windows 的设备系列或版本，已停止更新。".into(),
-            Self::WrongDeviceFamily => "更新包不支持此 Windows 设备系列。".into(),
+            Self::Checksum => {
+                crate::i18n::text("updatePackage.theDownloadSizeOrShaTheRelease").into()
+            }
+            Self::InvalidPackage => {
+                crate::i18n::text("updatePackage.invalidUpdatePackageFormat").into()
+            }
+            Self::WrongIdentity => {
+                crate::i18n::text("updatePackage.thePackageIdentityPublisherOrNotMatch").into()
+            }
+            Self::WrongVersion => {
+                crate::i18n::text("updatePackage.thePackageDoesNotMatchNewerVersion").into()
+            }
+            Self::UnknownSystem => {
+                crate::i18n::text("updatePackage.cannotReadTheWindowsDeviceUpdateStopped").into()
+            }
+            Self::WrongDeviceFamily => {
+                crate::i18n::text("updatePackage.thePackageDoesNotSupportDeviceFamily").into()
+            }
             Self::WindowsTooOld {
                 minimum: [a, b, c, d],
                 current: [w, x, y, z],
-            } => {
-                format!("更新包要求 Windows {a}.{b}.{c}.{d} 或更高版本，当前为 {w}.{x}.{y}.{z}。")
-            }
-            Self::Untrusted(status) => {
-                format!("Windows 未能验证更新包的签名（0x{:08X}）。", status as u32)
-            }
+            } => crate::i18n::format(
+                "updatePackage.required",
+                &[
+                    ("a", &a),
+                    ("b", &b),
+                    ("c", &c),
+                    ("d", &d),
+                    ("w", &w),
+                    ("x", &x),
+                    ("y", &y),
+                    ("z", &z),
+                ],
+            ),
+            Self::Untrusted(status) => crate::i18n::format(
+                "updatePackage.signature",
+                &[("code", &format!("{:08X}", status as u32))],
+            ),
         }
     }
 }
@@ -333,7 +356,10 @@ pub(super) fn download(
             .header("User-Agent", concat!("Texzi/", env!("CARGO_PKG_VERSION")))
             .call()
             .map(|response| response.into_body().into_reader())
-            .map_err(|_| "无法下载更新，请检查网络。".to_owned())
+            .map_err(|_| {
+                crate::i18n::text("updatePackage.cannotDownloadTheUpdateCheckYourConnection")
+                    .to_owned()
+            })
     })
 }
 
@@ -343,18 +369,21 @@ fn stage_from<R: Read>(
     received: &AtomicU64,
     open: impl FnOnce(&str) -> Result<R, String>,
 ) -> Result<Staged, DownloadError> {
-    let current = Identity::current().ok_or_else(|| "无法确认当前安装包身份。".to_owned())?;
+    let current = Identity::current().ok_or_else(|| {
+        crate::i18n::text("updatePackage.couldNotVerifyTheInstalledPackageIdentity").to_owned()
+    })?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let time = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| "系统时间无效。".to_owned())?
+        .map_err(|_| crate::i18n::text("updatePackage.invalidSystemTime").to_owned())?
         .as_nanos();
     let path = std::env::temp_dir().join(format!(
         "texzi-update-{}-{time}-{}",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::create_dir(&path).map_err(|error| format!("无法创建更新下载目录：{error}"))?;
+    fs::create_dir(&path)
+        .map_err(|error| crate::i18n::format("updatePackage.download", &[("error", &error)]))?;
     let mut staged = Staged {
         directory: path,
         offer,
@@ -362,34 +391,35 @@ fn stage_from<R: Read>(
     };
     let assert_live = || {
         if cancelled.load(Ordering::Acquire) {
-            Err("已取消下载。".to_owned())
+            Err(crate::i18n::text("updatePackage.downloadCanceled").to_owned())
         } else {
             Ok(())
         }
     };
     assert_live()?;
     let mut stream = open(&staged.offer.source)?.take(staged.offer.bytes + 1);
-    let mut file =
-        File::create_new(staged.path()).map_err(|error| format!("无法暂存更新：{error}"))?;
+    let mut file = File::create_new(staged.path())
+        .map_err(|error| crate::i18n::format("updatePackage.stage", &[("error", &error)]))?;
     let mut block = [0; 64 * 1024];
     loop {
         assert_live()?;
         let count = stream
             .read(&mut block)
-            .map_err(|_| "更新下载中断。".to_owned())?;
+            .map_err(|_| crate::i18n::text("updatePackage.downloadInterrupted").to_owned())?;
         if count == 0 {
             break;
         }
         file.write_all(&block[..count])
-            .map_err(|error| format!("无法暂存更新：{error}"))?;
+            .map_err(|error| crate::i18n::format("updatePackage.stage", &[("error", &error)]))?;
         received.fetch_add(count as u64, Ordering::Release);
     }
     file.sync_all()
-        .map_err(|error| format!("无法同步暂存更新：{error}"))?;
+        .map_err(|error| crate::i18n::format("updatePackage.sync", &[("error", &error)]))?;
     drop(file);
     assert_live()?;
     staged.package_version = verify_payload(
-        File::open(staged.path()).map_err(|error| format!("无法读取暂存更新：{error}"))?,
+        File::open(staged.path())
+            .map_err(|error| crate::i18n::format("updatePackage.read", &[("error", &error)]))?,
         &current,
         &staged.offer,
     )

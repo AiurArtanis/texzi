@@ -26,11 +26,11 @@ pub(super) fn state_label(doc: &Document) -> &'static str {
 
 fn state(doc: &Document) -> (&'static str, &'static str) {
     if is_dirty(doc) {
-        ("未保存", "warning-fg")
+        (crate::i18n::text("savestatus.unsaved"), "warning-fg")
     } else if doc.path.with(Option::is_some) {
-        ("已保存", "success-fg")
+        (crate::i18n::text("savestatus.saved"), "success-fg")
     } else {
-        ("未落盘", "muted-readable")
+        (crate::i18n::text("savestatus.neverSaved"), "muted-readable")
     }
 }
 
@@ -163,14 +163,23 @@ fn full_document_label(doc: &Document) -> String {
 }
 
 pub(super) fn tab_accessibility_label(shell: &Shell, doc: &Document) -> String {
-    format!("{}（{}）", document_label(shell, doc), state_label(doc))
+    crate::i18n::format(
+        "document.tabLabel",
+        &[
+            ("name", &document_label(shell, doc)),
+            ("state", &state_label(doc)),
+        ],
+    )
 }
 
 pub(super) fn split_tab_accessibility_label(doc: &Document, group: u8) -> String {
-    format!(
-        "编辑组 {group}：{}（{}）",
-        full_document_label(doc),
-        state_label(doc)
+    crate::i18n::format(
+        "document.groupLabel",
+        &[
+            ("group", &group),
+            ("name", &full_document_label(doc)),
+            ("state", &state_label(doc)),
+        ],
     )
 }
 
@@ -180,13 +189,13 @@ pub(super) fn window_title(shell: &Shell) -> String {
         let prefix = if is_dirty(&doc) { "● " } else { "" };
         parts.push(format!("{prefix}{}", document_label(shell, &doc)));
     } else if shell.settings_active() {
-        parts.push("设置".to_owned());
+        parts.push(crate::i18n::text("common.settings").to_owned());
     }
     if let Some(root) = shell.recovery_workspace_path() {
         parts.push(filename(&root));
     }
     if parts.is_empty() {
-        return "texzi — 原生编辑".to_owned();
+        return crate::i18n::text("savestatus.texziNativeEditor").to_owned();
     }
     parts.push("texzi".to_owned());
     parts.join(" — ")
@@ -198,9 +207,9 @@ pub(super) fn primary(shell: Rc<Shell>) -> impl IntoElement {
         let (state, tone) = state(&doc);
         let group = if shell.split.with(Option::is_some) {
             if shell.second_active.get() {
-                "组 2 · "
+                crate::i18n::text("savestatus.group2")
             } else {
-                "组 1 · "
+                crate::i18n::text("savestatus.group1")
             }
         } else {
             ""
@@ -250,11 +259,11 @@ pub(super) fn primary(shell: Rc<Shell>) -> impl IntoElement {
 
 fn receipt_text(name: &str, receipt: &SaveReceipt) -> String {
     let newer = if receipt.newer_edits_at_completion {
-        " · 仍有较新的未保存修改"
+        crate::i18n::text("savestatus.newerChangesNotSaved")
     } else {
         ""
     };
-    format!("最近已保存：{name}{newer}")
+    crate::i18n::format("document.saved", &[("name", &name), ("newer", &newer)])
 }
 
 pub(super) fn secondary(shell: Rc<Shell>) -> impl IntoElement {

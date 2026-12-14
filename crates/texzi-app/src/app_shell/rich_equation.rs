@@ -209,15 +209,14 @@ pub(super) fn edit_entries(shell: Rc<Shell>, doc: Rc<Document>, second: bool) ->
                         .rounded(px(10.0))
                         .bg(|| color("pill-hover"))
                         .app_class(CONTROL_STATES)
-                        .accessibility_label("编辑公式")
+                        .accessibility_label(crate::i18n::text("equation.editEquation"))
                         .child(super::shell_glyph(
                             "formula-math",
                             ENTRY_ICON_SIZE.min(frame.size.width.0),
                         ))
-                        .child(
-                            (frame.size.width.0 >= ENTRY_LABEL_WIDTH)
-                                .then(|| text("编辑公式").text_size(px(11.0))),
-                        )
+                        .child((frame.size.width.0 >= ENTRY_LABEL_WIDTH).then(|| {
+                            text(crate::i18n::text("equation.editEquation")).text_size(px(11.0))
+                        }))
                         .on_press(move |_: &()| {
                             if active_editor(&shell, &doc, second)
                                 && !doc.controls.open()
@@ -382,7 +381,7 @@ fn form(
                         measured_height.set(bounds.size.height.0);
                     }
                 })
-                .label("公式编辑")
+                .label(crate::i18n::text("equation.equationEditor"))
                 .p(move || px(metrics.get().padding))
                 .gap(move || px(metrics.get().gap))
                 .child(local_glass_surface(px(8.0)))
@@ -405,7 +404,7 @@ fn form(
                             }
                         })
                         .child(
-                            text("编辑公式")
+                            text(crate::i18n::text("equation.editEquation"))
                                 .min_w(px(0.0))
                                 .text_size(px(12.0))
                                 .text_color(|| color("muted-readable")),
@@ -417,9 +416,11 @@ fn form(
                                 .h(move || px(metrics.get().header))
                                 .rounded(px(5.0))
                                 .app_class(CONTROL_STATES)
-                                .accessibility_label("完成公式编辑")
+                                .accessibility_label(crate::i18n::text(
+                                    "equation.finishEditingEquation",
+                                ))
                                 .disabled(move || composing.get())
-                                .child(text("完成"))
+                                .child(text(crate::i18n::text("equation.done")))
                                 .on_press(move |_: &()| {
                                     if !composing.get() && active.get_untracked() == Some(token) {
                                         finish(&done, token, Some(&draft.get_untracked()), error);
@@ -429,7 +430,7 @@ fn form(
                 )
                 .child(
                     form_input()
-                        .label("编辑 LaTeX 公式")
+                        .label(crate::i18n::text("equation.editLatexEquation"))
                         .on_key_press(move |key: &str| {
                             if key == "Escape" {
                                 field_cancel();

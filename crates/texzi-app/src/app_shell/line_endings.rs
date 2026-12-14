@@ -11,7 +11,7 @@ fn label(ending: Option<Eol>) -> &'static str {
         Some(Eol::Lf) => "LF",
         Some(Eol::CrLf) => "CRLF",
         Some(Eol::Cr) => "CR",
-        None => "混合行尾",
+        None => crate::i18n::text("eol.mixedLineEndings"),
     }
 }
 
@@ -19,7 +19,10 @@ pub(super) fn status_button(shell: Rc<Shell>, ending: Option<Eol>) -> impl IntoE
     center_action(nsh_base::button())
         .flex_shrink_0()
         .disabled(shell.settings_active())
-        .accessibility_label(format!("转换换行符（当前：{}）", label(ending)))
+        .accessibility_label(crate::i18n::format(
+            "eol.change",
+            &[("current", &label(ending))],
+        ))
         .child(text(label(ending)).number_of_lines(1))
         .on_press(move |_: &()| shell.run(COMMAND))
 }
@@ -58,7 +61,9 @@ fn confirm(shell: &Rc<Shell>, target: (u64, bool), ending: Eol) {
     }
     let Some(doc) = doc else {
         shell.close_panel();
-        shell.notice.set("活动文档已切换，请重新选择换行符".into());
+        shell
+            .notice
+            .set(crate::i18n::text("eol.activeDocumentChangedChooseLineEndingsAgain").into());
         return;
     };
     match doc.source.convert_line_endings(ending) {
@@ -82,7 +87,7 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
         .p(px(8.0))
         .gap(px(8.0))
         .bg(frame)
-        .child(text("转换换行符"));
+        .child(text(crate::i18n::text("eol.convertLineEndings")));
     if let Some((doc, target)) = active.zip(target)
         && let Some(body) = doc.source.current_body()
     {
@@ -91,20 +96,28 @@ pub(super) fn panel(shell: Rc<Shell>) -> AnyElement {
             let shell = shell.clone();
             center_action(nsh_base::button())
                 .disabled(ending == Some(choice))
-                .child(text(format!("转换为 {}", label(Some(choice)))))
+                .child(text(crate::i18n::format(
+                    "eol.convert",
+                    &[("choice", &label(Some(choice)))],
+                )))
                 .on_press(move |_: &()| confirm(&shell, target, choice))
         });
         content = content
-            .child(text(format!("{} · 当前：{}", doc.name(), label(ending))))
+            .child(text(crate::i18n::format(
+                "eol.current",
+                &[("name", &doc.name()), ("current", &label(ending))],
+            )))
             .child(view().flex_row().flex_wrap().gap(px(8.0)).children(choices));
     } else {
-        content = content.child(text("活动文档已切换，请重新选择换行符"));
+        content = content.child(text(crate::i18n::text(
+            "eol.activeDocumentChangedChooseLineEndingsAgain",
+        )));
     }
     content
         .child(
             center_action(nsh_base::button())
                 .element_ref(&shell.line_endings_cancel)
-                .child(text("取消"))
+                .child(text(crate::i18n::text("common.cancel")))
                 .on_press(move |_: &()| cancel.close_panel()),
         )
         .into_element()

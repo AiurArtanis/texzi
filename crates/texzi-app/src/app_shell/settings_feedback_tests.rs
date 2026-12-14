@@ -305,7 +305,12 @@ impl Mounted {
         self.labels
             .iter()
             .find_map(|(&id, name)| (name == label).then_some(id))
-            .unwrap_or_else(|| panic!("missing {label}"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {label}, mounted controls: {:?}",
+                    self.labels.values()
+                )
+            })
     }
 
     fn tagged(&self, tag: &str) -> Option<NodeId> {
@@ -358,12 +363,54 @@ impl Mounted {
         CARETS.take().unwrap()
     }
 
-    fn draft_size(&mut self, value: &str) -> (NodeId, EventPayload) {
+    fn show_font_size(&mut self) -> &'static str {
         self.press("设置");
-        assert!(!self.labels.values().any(|label| label == "当前文件夹"));
         let name = settings::definition(settings::FONT_SIZE)["name"]
             .as_str()
             .unwrap();
+        // Interface Language precedes the font rows. On short viewports the
+        // font size field and its reset button can be outside the mounted band.
+        let scroll = self.settings_scroll.expect("General settings scroller");
+        let viewport = self.core.measure(scroll).unwrap();
+        let height = viewport.frame.size.height.0;
+        let bottom = (self.scroll_content[&scroll].height.0 - height).max(0.0);
+        let mut offset = 0.0_f32;
+        loop {
+            self.core
+                .set_scroll_offset(scroll, point(px(0.0), px(offset)), 0);
+            self.pump();
+            if let Some((&node, _)) = self.labels.iter().find(|(_, label)| label.as_str() == name)
+                && let Some(field) = self.core.measure(node)
+            {
+                let center = field.page.y.0 + field.frame.size.height.0 * 0.5;
+                let target =
+                    (offset + center - viewport.page.y.0 - height * 0.5).clamp(0.0, bottom);
+                self.core
+                    .set_scroll_offset(scroll, point(px(0.0), px(target)), 0);
+                self.pump();
+                break;
+            }
+            assert!(
+                offset < bottom && height > 0.0,
+                "{name} missing at scroll end"
+            );
+            offset = (offset + height * 0.75).min(bottom);
+        }
+        let field = self.labeled(name);
+        let field = self.core.measure(field).unwrap();
+        let viewport = self.core.measure(scroll).unwrap();
+        assert!(
+            field.page.y.0 >= viewport.page.y.0
+                && field.page.y.0 + field.frame.size.height.0
+                    <= viewport.page.y.0 + viewport.frame.size.height.0,
+            "font field {field:?} is not visible in {viewport:?}"
+        );
+        name
+    }
+
+    fn draft_size(&mut self, value: &str) -> (NodeId, EventPayload) {
+        let name = self.show_font_size();
+        assert!(!self.labels.values().any(|label| label == "当前文件夹"));
         let field = self.labeled(name);
         self.change_count += 1;
         let value = EventPayload::Text {
@@ -396,10 +443,7 @@ impl Mounted {
     }
 
     fn reset_size(&mut self) {
-        self.press("设置");
-        let name = settings::definition(settings::FONT_SIZE)["name"]
-            .as_str()
-            .unwrap();
+        let name = self.show_font_size();
         self.press(&format!("重置{name}"));
         self.press("设置");
     }
@@ -615,7 +659,12 @@ fn the_settings_tab_context_menu_splits_only_after_selecting_the_direction() {
             (name == label && ui.roles.get(&id) == Some(&role) && ui.core.measure(id).is_some())
                 .then_some(id)
         });
-        let id = found.next().unwrap_or_else(|| panic!("missing {label}"));
+        let id = found.next().unwrap_or_else(|| {
+            panic!(
+                "missing {label}, mounted controls: {:?}",
+                ui.labels.values()
+            )
+        });
         assert!(found.next().is_none(), "duplicate {label}");
         id
     }

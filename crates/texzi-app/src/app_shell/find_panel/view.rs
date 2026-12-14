@@ -128,7 +128,7 @@ pub(in crate::app_shell) fn overlay(
                 .child(
                     center_action(view())
                         .role(AccessibilityRole::Button)
-                        .label("显示或收起替换")
+                        .label(crate::i18n::text("find.toggleReplace"))
                         .focusable(true)
                         .accessibility_state(move || AccessibilityState {
                             expanded: Some(mode.get() == "replace"),
@@ -187,8 +187,8 @@ pub(in crate::app_shell) fn overlay(
                             input()
                                 .element_ref(&input_ref)
                                 .auto_focus(true)
-                                .label("查找文字")
-                                .placeholder("查找文字")
+                                .label(crate::i18n::text("find.find"))
+                                .placeholder(crate::i18n::text("find.find"))
                                 .placeholder_color(secondary_foreground)
                                 .basis(px(66.0))
                                 .max_w(relative(1.0))
@@ -224,14 +224,29 @@ pub(in crate::app_shell) fn overlay(
                                 .app_class("font-semibold")
                                 .text_color(|| color("success-fg")),
                         )
-                        .child(toggle(&s, Toggle::Case, "match-case", "区分大小写"))
-                        .child(toggle(&s, Toggle::Word, "whole-word", "整词匹配"))
-                        .child(toggle(&s, Toggle::Regex, "regex", "正则表达式"))
+                        .child(toggle(
+                            &s,
+                            Toggle::Case,
+                            "match-case",
+                            crate::i18n::text("find.matchCase"),
+                        ))
+                        .child(toggle(
+                            &s,
+                            Toggle::Word,
+                            "whole-word",
+                            crate::i18n::text("find.wholeWord"),
+                        ))
+                        .child(toggle(
+                            &s,
+                            Toggle::Regex,
+                            "regex",
+                            crate::i18n::text("find.regularExpression"),
+                        ))
                         .child(toggle(
                             &s,
                             Toggle::Selection,
                             "selection-filter",
-                            "仅在选区内查找",
+                            crate::i18n::text("find.findInSelection"),
                         )),
                 );
             let button_group = || {
@@ -243,25 +258,25 @@ pub(in crate::app_shell) fn overlay(
             };
             let navigation = button_group()
                 .child(
-                    action("选中全部匹配")
+                    action(crate::i18n::text("find.selectAllMatches"))
                         .w(nav_width)
                         .child(text("≣"))
                         .on_press(move |_: &()| select_all(&all)),
                 )
                 .child(
-                    action("上一个")
+                    action(crate::i18n::text("find.previous"))
                         .w(nav_width)
                         .child(glyph("arrow-up", 13.0))
                         .on_press(move |_: &()| navigate(&prev, true)),
                 )
                 .child(
-                    action("下一个")
+                    action(crate::i18n::text("find.next"))
                         .w(nav_width)
                         .child(glyph("arrow-down", 13.0))
                         .on_press(move |_: &()| navigate(&next, false)),
                 )
                 .child(
-                    action("关闭文内查找")
+                    action(crate::i18n::text("find.closeFind"))
                         .w(nav_width)
                         .child(text("×"))
                         .on_press(move |_: &()| close.close_panel()),
@@ -279,7 +294,7 @@ pub(in crate::app_shell) fn overlay(
                 .w(px(metric("findWidth")))
                 .max_w(relative(1.0))
                 .role(AccessibilityRole::Group)
-                .label("文内查找")
+                .label(crate::i18n::text("find.findInDocument"))
                 .px(px(10.0))
                 .py(px(9.0))
                 .gap(px(7.0))
@@ -305,8 +320,8 @@ pub(in crate::app_shell) fn overlay(
                             .pl(move || px(if compact.get() { 0.0 } else { 28.0 }))
                             .child(
                                 input()
-                                    .label("替换为")
-                                    .placeholder("替换为")
+                                    .label(crate::i18n::text("find.replaceWith"))
+                                    .placeholder(crate::i18n::text("find.replaceWith"))
                                     .basis(px(80.0))
                                     .flex_grow(1.0)
                                     .min_w(px(80.0))
@@ -332,22 +347,21 @@ pub(in crate::app_shell) fn overlay(
                                         if replacement.find_panel.status.get() == "正在准备替换…"
                                         {
                                             replacement.find_panel.supersede();
-                                            replacement
-                                                .find_panel
-                                                .status
-                                                .set("替换内容已更新".into());
+                                            replacement.find_panel.status.set(
+                                                crate::i18n::text("find.replacementUpdated").into(),
+                                            );
                                         }
                                     }),
                             )
                             .child(replace_button(
-                                "替换当前",
-                                "替换",
+                                crate::i18n::text("find.replaceCurrent"),
+                                crate::i18n::text("find.replace"),
                                 s.clone(),
                                 "texzi.find.replaceOne",
                             ))
                             .child(replace_button(
-                                "全部替换",
-                                "全部替换",
+                                crate::i18n::text("find.replaceAll"),
+                                crate::i18n::text("find.replaceAll"),
                                 s.clone(),
                                 "texzi.find.replaceAll",
                             ))
@@ -365,11 +379,16 @@ pub(in crate::app_shell) fn overlay(
                         .text_color(crate::origami::local_glass_description("muted-readable"))
                         .text_size(px(11.0))
                         .child(
-                            text(move || format!("范围：{}", scope.find_panel.scope_summary(&doc)))
-                                .min_w(px(0.0))
-                                .max_w(relative(1.0)),
+                            text(move || {
+                                crate::i18n::format(
+                                    "find.scope",
+                                    &[("scope", &scope.find_panel.scope_summary(&doc))],
+                                )
+                            })
+                            .min_w(px(0.0))
+                            .max_w(relative(1.0)),
                         )
-                        .child(text("Enter 下一处").flex_shrink_0()),
+                        .child(text(crate::i18n::text("find.enterNext")).flex_shrink_0()),
                 )
                 .child(when(
                     move || is_message(&status.get()),
@@ -393,7 +412,11 @@ pub(in crate::app_shell) fn overlay(
                                         .font_weight(FontWeight::SEMIBOLD)
                                 },
                             ))
-                            .child(text(move || status.get()).flex_1().min_w(px(0.0)))
+                            .child(
+                                text(move || display_status(status.get()))
+                                    .flex_1()
+                                    .min_w(px(0.0)),
+                            )
                     },
                 ));
             view()
@@ -407,6 +430,53 @@ pub(in crate::app_shell) fn overlay(
                 .child(controls)
         },
     )
+}
+
+// The find engine uses a canonical status grammar for counts and wrapping.
+// Translate at the presentation boundary, after classification.
+pub(in crate::app_shell) fn display_status(status: String) -> String {
+    let key = match status.as_str() {
+        "正在准备替换…" => Some("find.replacing"),
+        "请输入查找文字" => Some("findJob.enterSearchText"),
+        "正在查找…" => Some("find.inProgress"),
+        "已找到匹配，正在计数…" => Some("find.pendingCount"),
+        "查找线程已退出" => Some("find.workerExit"),
+        "已取消查找" => Some("find.cancelled"),
+        "正则查找超过 2 秒，已停止本次计算" => Some("find.timeout"),
+        "搜索请求或结果超过资源额度" => Some("find.quota"),
+        "无法传送只读搜索快照" => Some("find.staging"),
+        "搜索快照的长度或 UTF-8 编码无效" => Some("find.invalidSubject"),
+        "无法启动隔离搜索进程" => Some("find.launch"),
+        "隔离搜索进程未能返回完整结果" => Some("find.incomplete"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        return crate::i18n::text(key).to_owned();
+    }
+    // The isolated worker sends a fixed diagnostic envelope. Preserve the
+    // engine's own text verbatim, including braces and the UTF-8 byte offset.
+    if let Some((byte, detail)) = status
+        .strip_prefix("正则表达式在字节 ")
+        .and_then(|value| value.strip_suffix('）'))
+        .and_then(|value| value.split_once(" 处有误（"))
+        .filter(|(byte, _)| byte.parse::<usize>().is_ok())
+    {
+        return crate::i18n::format("find.invalidRegex", &[("byte", &byte), ("detail", &detail)]);
+    }
+    if let Some((pos, total, wrapped)) = result_count(&status) {
+        let scope = match status.split_once(" · ").unwrap().0 {
+            "正文" => "find.visible",
+            "源码" => "find.source",
+            _ => "find.selection",
+        };
+        let suffix = if wrapped {
+            crate::i18n::text("find.wrapped")
+        } else {
+            ""
+        };
+        return format!("{} · {pos}/{total}{suffix}", crate::i18n::text(scope));
+    }
+    status
 }
 
 fn result_count(status: &str) -> Option<(&str, &str, bool)> {
@@ -438,8 +508,8 @@ fn match_count(status: &str) -> String {
         return format!("{matches} / {total}");
     }
     match status {
-        "正在查找…" => "查找中".into(),
-        "已找到匹配，正在计数…" => "计数中".into(),
+        "正在查找…" => crate::i18n::text("find.searching").into(),
+        "已找到匹配，正在计数…" => crate::i18n::text("find.counting").into(),
         _ => String::new(),
     }
 }
@@ -549,7 +619,7 @@ fn toggle(
         .selected(move || flag.get())
         .disabled(move || which == Toggle::Selection && !flag.get() && !available.get())
         .accessibility_hint(if which == Toggle::Selection {
-            "选择正文后可限定查找范围"
+            crate::i18n::text("find.selectTextToLimitTheSearchScope")
         } else {
             name
         })
@@ -582,21 +652,25 @@ fn toggle(
 fn bindings(s: &Rc<Shell>) {
     let shell = s.clone();
     effect(move || {
+        if !is_open(&shell.panel.get()) {
+            return;
+        }
         for (key, command) in [
             ("escape", "texzi.find.close"),
             ("shift+escape", "texzi.find.close"),
             ("shift+enter", "texzi.find.previous"),
-            ("alt+enter", "texzi.find.selectAllMatches"),
-            ("alt+c", "texzi.find.toggleCase"),
-            ("alt+w", "texzi.find.toggleWholeWord"),
-            ("alt+r", "texzi.find.toggleRegex"),
-            ("alt+l", "texzi.find.toggleSelection"),
-            ("mod+shift+1", "texzi.find.replaceOne"),
-            ("mod+alt+enter", "texzi.find.replaceAll"),
-        ] {
+        ]
+        .into_iter()
+        .map(|(key, id)| (key.to_owned(), id))
+        .chain({
+            let bindings = shell.settings.app_shortcuts();
+            crate::shortcuts::FIND.iter().flat_map(move |&(_, id)| {
+                bindings.0[id].clone().into_iter().map(move |key| (key, id))
+            })
+        }) {
             let s = shell.clone();
             on_key_with(
-                key,
+                &key,
                 KeyOptions {
                     when: nsh_core::keymap::When::Always,
                     pass_through: command == "texzi.find.close",
@@ -785,4 +859,30 @@ pub(in crate::app_shell) fn source_marks(s: &Shell, doc: &Rc<Document>) -> Vec<E
             d
         })
         .collect()
+}
+
+#[test]
+fn ui_language_preserves_search_classification_and_worker_details() {
+    use crate::i18n::Language;
+    let runtime = nsh_core::element::Runtime::default();
+    let _guard = runtime.enter();
+    let locale = nsh_core::prelude::global::<Language>();
+    let invalid = "正则表达式在字节 9 处有误（missing {byte}）";
+    let count = "选区 · 2/3 · 已回绕";
+    for language in [Language::Chinese, Language::English, Language::Chinese] {
+        locale.set(language);
+        assert!(invalid_search_pattern(invalid));
+        assert!(!invalid_search_pattern(count));
+        assert_eq!(match_count(count), "2 / 3");
+        let (error, wrapped) = match language {
+            Language::English => (
+                "Invalid regular expression at byte 9 (missing {byte})",
+                "Selection · 2/3 · Wrapped",
+            ),
+            Language::Chinese => (invalid, count),
+        };
+        assert_eq!(display_status(invalid.into()), error);
+        assert_eq!(display_status(count.into()), wrapped);
+        assert_eq!(display_status("文件夹{byte}.md".into()), "文件夹{byte}.md");
+    }
 }

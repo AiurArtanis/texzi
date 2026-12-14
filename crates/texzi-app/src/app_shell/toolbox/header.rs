@@ -1,8 +1,6 @@
 use super::*;
 use nsh_core::element::{font_scale, measure_text, tokens};
 
-const FULL_TITLE: &str = "文字工具箱";
-const SHORT_TITLE: &str = "工具箱";
 const FULL_PADDING: f32 = 16.0;
 const SHORT_PADDING: f32 = 8.0;
 const CLOSE_SIZE: f32 = 24.0;
@@ -19,17 +17,17 @@ pub(in crate::app_shell) fn sidebar_header(shell: Rc<Shell>) -> AnyElement {
         let size = font_size("meta") * font_scale();
         let font = format!("600 {size}px {family}");
         (
-            measure_text(&font, FULL_TITLE).0,
-            measure_text(&font, SHORT_TITLE).0,
+            measure_text(&font, crate::i18n::text("titlemenu.textToolbox")).0,
+            measure_text(&font, crate::i18n::text("toolbox.toolbox")).0,
         )
     });
     let title = computed(move || {
         let (full, short) = title_widths.get();
         let available = width.get() - CLOSE_SIZE - MIN_GAP;
         if full + 2.0 * FULL_PADDING <= available {
-            FULL_TITLE
+            crate::i18n::text("titlemenu.textToolbox")
         } else if short + 2.0 * SHORT_PADDING <= available {
-            SHORT_TITLE
+            crate::i18n::text("toolbox.toolbox")
         } else {
             ""
         }
@@ -43,11 +41,13 @@ pub(in crate::app_shell) fn sidebar_header(shell: Rc<Shell>) -> AnyElement {
         .flex_row()
         .items_center()
         .px(move || {
-            px(if title.get() == FULL_TITLE {
-                FULL_PADDING
-            } else {
-                SHORT_PADDING
-            })
+            px(
+                if title.get() == crate::i18n::text("titlemenu.textToolbox") {
+                    FULL_PADDING
+                } else {
+                    SHORT_PADDING
+                },
+            )
         })
         .gap(px(MIN_GAP))
         .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
@@ -62,8 +62,13 @@ pub(in crate::app_shell) fn sidebar_header(shell: Rc<Shell>) -> AnyElement {
             ),
         )
         .child(
-            icon_button(CLOSE_ICON, "关闭文字工具箱", CLOSE_SIZE, 12.0)
-                .on_press(move |_: &()| shell.dismiss_toolbox()),
+            icon_button(
+                CLOSE_ICON,
+                crate::i18n::text("toolbox.closeTextToolbox"),
+                CLOSE_SIZE,
+                12.0,
+            )
+            .on_press(move |_: &()| shell.dismiss_toolbox()),
         )
         .into_element()
 }

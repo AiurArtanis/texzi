@@ -142,7 +142,7 @@ impl FileSource {
         Ok(bytes)
     }
 
-    pub(super) fn read_at(&self, start: u64, bytes: &mut [u8]) -> io::Result<()> {
+    pub fn read_at(&self, start: u64, bytes: &mut [u8]) -> io::Result<()> {
         let mut file = self.lock()?;
         self.check(file.metadata()?)?;
         file.seek(SeekFrom::Start(start))?;
@@ -563,6 +563,48 @@ pub(super) mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn page_stream_failures_and_reassignment_leave_the_previous_file_intact() {
+        use crate::files::save::write_page_stream;
+        let input = Fixture::new(b"old");
+        let source = FileSource::open_for_writeback(&input.0).unwrap();
+        let emit = |out: &mut dyn Write| out.write_all(b"new");
+        for fail_write in [true, false] {
+            let result = write_page_stream(
+                &input.0,
+                Some(&source),
+                3,
+                &|out| {
+                    emit(out)?;
+                    if fail_write {
+                        return Err(io::Error::other("write"));
+                    }
+                    Ok(())
+                },
+                |_| Err(io::Error::other("checkpoint")),
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                if fail_write { "write" } else { "checkpoint" }
+            );
+            assert_eq!(fs::read(&input.0).unwrap(), b"old");
+        }
+        let displaced = Fixture::new(b"external");
+        let result = write_page_stream(&input.0, Some(&source), 3, &emit, |_| {
+            fs::rename(&displaced.0, &input.0)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&input.0).unwrap(), b"external");
+        let pinned = FileSource::open_for_writeback(&input.0).unwrap();
+        let id = write_page_stream(&input.0, Some(&pinned), 3, &emit, |_| Ok(())).unwrap();
+        assert_eq!(
+            id,
+            FileSource::open(&input.0).unwrap().save_identity().unwrap()
+        );
+        assert_eq!(fs::read(&input.0).unwrap(), b"new");
     }
 
     #[test]

@@ -444,6 +444,82 @@ fn write_validated_with(
     report_identity: bool,
     replace: impl FnOnce(&Path, &Path) -> io::Result<PathBuf>,
 ) -> io::Result<Option<SaveFileIdentity>> {
+    publish_with(
+        path,
+        checked::Contents::Bytes(bytes),
+        commit,
+        validate,
+        report_identity,
+        |file| file.write_all(bytes),
+        |_| Ok(()),
+        replace,
+    )
+}
+
+/// Write a bounded-memory output from a pinned source. As with ordinary checked
+/// writes, a pathname race is checked against the actual displaced file.
+pub fn write_page_stream(
+    path: &Path,
+    previous: Option<&FileSource>,
+    len: u64,
+    emit: &dyn Fn(&mut dyn Write) -> io::Result<()>,
+    before_publish: impl FnOnce(SaveFileIdentity) -> io::Result<()>,
+) -> io::Result<SaveFileIdentity> {
+    let identity = previous.map(FileSource::save_identity).transpose()?;
+    let canonical = match previous {
+        Some(source) => {
+            source.verify_path(path)?;
+            if path.symlink_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(saved_file_replaced());
+            }
+            Some(path.canonicalize()?)
+        }
+        None => None,
+    };
+    let commit = identity.map_or(Commit::Create, |identity| Commit::ReplacePinned {
+        previous: Previous::Exact(identity),
+        canonical_target: canonical.as_deref(),
+    });
+    publish_with(
+        canonical.as_deref().unwrap_or(path),
+        checked::Contents::Stream { len, emit },
+        commit,
+        |target| {
+            if let Some(source) = previous {
+                source.verify_path(path)?;
+                source.verify_path(target)?;
+                if target.symlink_metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                    || checked::exact_identity_at(target)? != identity.unwrap()
+                {
+                    return Err(saved_file_replaced());
+                }
+            }
+            Ok(())
+        },
+        true,
+        |file| {
+            emit(file)?;
+            if file.metadata()?.len() != len {
+                return Err(io::Error::other("分页保存长度与计算结果不符"));
+            }
+            Ok(())
+        },
+        |identity| before_publish(identity.ok_or_else(saved_file_replaced)?),
+        replace_with_backup,
+    )?
+    .ok_or_else(saved_file_replaced)
+}
+
+fn publish_with(
+    path: &Path,
+    contents: checked::Contents<'_>,
+    commit: Commit<'_>,
+    validate: impl FnOnce(&Path) -> io::Result<()>,
+    report_identity: bool,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    before_publish: impl FnOnce(Option<SaveFileIdentity>) -> io::Result<()>,
+    replace: impl FnOnce(&Path, &Path) -> io::Result<PathBuf>,
+) -> io::Result<Option<SaveFileIdentity>> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "缺少文件名"))?;
@@ -467,7 +543,7 @@ fn write_validated_with(
         return Err(alias_changed());
     }
     let (mut temp, mut file) = create_temp(&parent)?;
-    file.write_all(bytes).and_then(|()| file.sync_all())?;
+    write(&mut file).and_then(|()| file.sync_all())?;
     // Optional receipts identify the file we actually wrote. Publication
     // continues if the filesystem cannot supply this identity.
     let written_identity = report_identity
@@ -480,13 +556,15 @@ fn write_validated_with(
     let checked = match commit {
         Commit::ReplacePinned { previous, .. } => {
             let exact = matches!(previous, Previous::Exact(_));
-            Some((checked::Staged::pin(&temp.path, bytes, exact)?, previous))
+            Some((checked::Staged::pin(&temp.path, contents, exact)?, previous))
         }
         _ => None,
     };
+    before_publish(written_identity)?;
     validate(&target)?;
     if matches!(commit, Commit::Create) {
         move_file(&temp.path, &target)?;
+        temp.cleanup = false;
         return Ok(written_identity);
     }
     let backup = replace(&target, &temp.path)?;

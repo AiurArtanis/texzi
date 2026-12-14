@@ -41,10 +41,10 @@ impl Severity {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Info => "信息",
-            Self::Success => "成功",
-            Self::Warning => "警告",
-            Self::Error => "错误",
+            Self::Info => crate::i18n::text("notifications.information"),
+            Self::Success => crate::i18n::text("notifications.success"),
+            Self::Warning => crate::i18n::text("notifications.warning"),
+            Self::Error => crate::i18n::text("notifications.error"),
         }
     }
 
@@ -68,12 +68,12 @@ impl Severity {
 }
 
 pub(crate) struct Action {
-    label: String,
+    label: crate::i18n::Message,
     run: Box<dyn Fn()>,
 }
 
 impl Action {
-    pub(crate) fn new(label: impl Into<String>, run: impl Fn() + 'static) -> Self {
+    pub(crate) fn new(label: impl Into<crate::i18n::Message>, run: impl Fn() + 'static) -> Self {
         Self {
             label: label.into(),
             run: Box::new(run),
@@ -85,8 +85,8 @@ struct Notice {
     severity: Severity,
     key: &'static str,
     scope: Option<PathBuf>,
-    title: String,
-    body: String,
+    title: crate::i18n::Message,
+    body: crate::i18n::Message,
     action: Option<Action>,
 }
 
@@ -275,8 +275,8 @@ impl Center {
         self: &Rc<Self>,
         key: &'static str,
         severity: Severity,
-        title: impl Into<String>,
-        body: impl Into<String>,
+        title: impl Into<crate::i18n::Message>,
+        body: impl Into<crate::i18n::Message>,
         action: Option<Action>,
     ) {
         self.change(|queue| {
@@ -295,8 +295,8 @@ impl Center {
         self: &Rc<Self>,
         key: &'static str,
         scope: PathBuf,
-        title: impl Into<String>,
-        body: impl Into<String>,
+        title: impl Into<crate::i18n::Message>,
+        body: impl Into<crate::i18n::Message>,
     ) {
         self.change(|queue| {
             queue.insert(Notice {
@@ -577,14 +577,18 @@ fn card(
     });
 
     let severity = notice.severity;
-    let title_label = format!("{}：{}", severity.label(), notice.title);
-    let dismiss_label = format!("关闭通知：{}", notice.title);
-    let body = notice.body.clone();
+    let title = notice.title.render();
+    let title_label = crate::i18n::format(
+        "notice.title",
+        &[("severity", &severity.label()), ("title", &title)],
+    );
+    let dismiss_label = crate::i18n::format("notice.dismiss", &[("title", &title)]);
+    let body = notice.body.render();
     let needs_details = signal(false);
     let action = notice.action.as_ref().map(|action| {
         small_action(display)
-            .accessibility_label(action.label.clone())
-            .child(text(action.label.clone()))
+            .accessibility_label(action.label.render())
+            .child(text(action.label.render()))
             .on_press(move |_: &()| action_center.activate(id))
     });
     let close = small_action(display)
@@ -657,7 +661,7 @@ fn card(
                         .child(crate::origami_icons::glyph(severity.icon(), 14.0)),
                 )
                 .child(
-                    text(notice.title.clone())
+                    text(title.clone())
                         .font_weight(FontWeight::SEMIBOLD)
                         .number_of_lines(1)
                         .text_overflow(EllipsizeMode::Tail)
@@ -711,9 +715,9 @@ fn card(
                 small_action(display)
                     .child(text(move || {
                         if details.get().1 {
-                            "收起详情"
+                            crate::i18n::text("notifications.hideDetails")
                         } else {
-                            "展开详情"
+                            crate::i18n::text("notifications.showDetails")
                         }
                     }))
                     .on_press(move |_: &()| {
@@ -841,9 +845,12 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
                         |id| *id,
                         move |id, _| {
                             let current = id.get_untracked();
-                            row_center
-                                .notice(current)
-                                .map(|notice| card(row_center.clone(), current, notice, geometry))
+                            row_center.notice(current).map(|notice| {
+                                let center = row_center.clone();
+                                crate::i18n::chrome(move || {
+                                    card(center.clone(), current, notice.clone(), geometry)
+                                })
+                            })
                         },
                     )))
             },
@@ -873,15 +880,22 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
                             .min_w(px(0.0))
                             .justify_start()
                             .accessibility_label(move || {
-                                Some(SharedString::from(format!(
-                                    "还有 {} 条通知",
-                                    overflow.get()
+                                Some(SharedString::from(crate::i18n::format(
+                                    "notice.more",
+                                    &[("count", &overflow.get())],
                                 )))
                             })
-                            .accessibility_hint("翻阅折叠通知")
+                            .accessibility_hint(crate::i18n::text(
+                                "notifications.browseHiddenNotifications",
+                            ))
                             .child(
-                                text(move || format!("还有 {} 条通知", overflow.get()))
-                                    .number_of_lines(1),
+                                text(move || {
+                                    crate::i18n::format(
+                                        "notice.more",
+                                        &[("count", &overflow.get())],
+                                    )
+                                })
+                                .number_of_lines(1),
                             )
                             .on_press(move |_: &()| {
                                 if !browse.display.with_untracked(|state| state.collapsed) {
@@ -889,7 +903,10 @@ pub(super) fn layer(shell: Rc<Shell>) -> impl IntoElement {
                                 }
                             }),
                     )
-                    .child(clear_button(center.clone(), "全部清除"))
+                    .child(clear_button(
+                        center.clone(),
+                        crate::i18n::text("notifications.clearAll"),
+                    ))
             },
         ))
 }
@@ -903,12 +920,15 @@ pub(super) fn status_badge(center: Rc<Center>) -> impl IntoElement {
             view()
                 .test_id("texzi.notifications.collapsed")
                 .accessible(true)
-                .label(move || format!("{} 条通知暂时收起", count.get()))
+                .label(move || crate::i18n::format("notice.hidden", &[("count", &count.get())]))
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
                 .child(crate::origami_icons::glyph("bell-notice", 14.0))
-                .child(text(move || format!("{} 条通知", count.get())).number_of_lines(1))
+                .child(
+                    text(move || crate::i18n::format("notice.count", &[("count", &count.get())]))
+                        .number_of_lines(1),
+                )
         },
     )
 }

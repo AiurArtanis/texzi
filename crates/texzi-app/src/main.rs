@@ -32,6 +32,8 @@ mod code_highlight;
 #[cfg(all(test, windows))]
 mod cross_view_history_tests;
 #[cfg(windows)]
+mod i18n;
+#[cfg(windows)]
 mod native_menu;
 #[cfg(windows)]
 mod origami;
@@ -43,6 +45,7 @@ mod palette_icons;
 mod rich_links;
 #[cfg(windows)]
 mod settings;
+mod shortcuts;
 #[cfg(all(test, windows))]
 mod syntax_matrix_tests;
 #[cfg(windows)]

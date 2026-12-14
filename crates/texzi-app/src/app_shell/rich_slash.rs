@@ -187,7 +187,7 @@ impl SlashPicker {
                 .min_h(px(0.0))
                 .max_h(px(ROW_HEIGHT * max_rows))
                 .role(AccessibilityRole::Listbox)
-                .label("Markdown 插入命令")
+                .label(crate::i18n::text("slash.markdownInsertCommands"))
                 .children(rows);
             Some(
                 view()
@@ -197,7 +197,7 @@ impl SlashPicker {
                     .text_size(px(font_size("label")))
                     .child(local_glass_surface(px(8.0)))
                     .child(when(menu.items.is_empty(), || {
-                        text("没有匹配的命令")
+                        text(crate::i18n::text("slash.noMatchingCommands"))
                             .px(px(8.0))
                             .py(px(5.0))
                             .text_color(secondary_foreground)

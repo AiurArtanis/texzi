@@ -6,7 +6,7 @@ use crate::origami::{
     CONTROL_STATES, PaletteId, border_width, center_action, color, font_size, input_focus, metric,
     palette_ribbon, palette_sample,
 };
-use crate::{native_menu, settings};
+use crate::{i18n, native_menu, settings};
 use nsh_core::{
     AccessibilityRole, PointerEvents,
     element::{input, scroll},
@@ -42,6 +42,7 @@ const CATEGORIES: &[&str] = &[
     "关于与更新",
 ];
 const COMMON: &[&str] = &[
+    settings::UI_LANGUAGE,
     settings::THEME,
     settings::PALETTE,
     settings::FONT_FAMILY,
@@ -53,13 +54,9 @@ const COMMON: &[&str] = &[
     settings::RESTORE,
 ];
 
-struct Binding {
-    name: String,
-    id: &'static str,
-    key: String,
-    source: &'static str,
-    context: &'static str,
-}
+#[path = "settings_view/shortcuts.rs"]
+mod shortcut_editor;
+use shortcut_editor::Recorder;
 
 pub(super) struct SettingsView {
     section: Signal<&'static str>,
@@ -78,7 +75,7 @@ pub(super) struct SettingsView {
     field: ElementRef,
     pub search: ElementRef,
     composing_input: Signal<Option<&'static str>>,
-    bindings: Vec<Binding>,
+    recorder: Signal<Recorder>,
 }
 
 impl SettingsView {
@@ -89,56 +86,6 @@ impl SettingsView {
     }
 
     pub fn new() -> Self {
-        let names = native_menu::commands();
-        let rows = native_menu::SHELL_SHORTCUTS
-            .iter()
-            .map(|&(key, id)| {
-                (
-                    native_menu::shortcut_label(key),
-                    id,
-                    "窗口快捷键",
-                    "窗口聚焦，模态与组字优先",
-                )
-            })
-            .chain([(
-                native_menu::shortcut_label(native_menu::ZEN_STROKE),
-                native_menu::ZEN_COMMAND,
-                "窗口快捷键",
-                "窗口聚焦，模态与组字优先",
-            )])
-            .chain(
-                [
-                    (
-                        "texzi.markdown.toggleSource",
-                        "活动 Markdown 正文，模态与组字优先",
-                    ),
-                    (
-                        "texzi.markdown.copyMarkdown",
-                        "活动富文本正文，模态与组字优先",
-                    ),
-                    (
-                        "texzi.markdown.inlineCode",
-                        "可写富文本正文，模态与组字优先",
-                    ),
-                ]
-                .into_iter()
-                .filter_map(|(id, context)| {
-                    let command = names.iter().find(|command| command.id == id)?;
-                    Some((command.keys.first()?.clone(), id, "编辑器快捷键", context))
-                }),
-            );
-        let bindings = rows
-            .filter_map(|(key, id, source, context)| {
-                let name = names.iter().find(|command| command.id == id)?.name.clone();
-                Some(Binding {
-                    name,
-                    id,
-                    key,
-                    source,
-                    context,
-                })
-            })
-            .collect();
         Self {
             section: signal(CATEGORIES[0]),
             query: signal(String::new()),
@@ -170,7 +117,7 @@ impl SettingsView {
             field: element_ref(),
             search: element_ref(),
             composing_input: signal(None),
-            bindings,
+            recorder: signal(Recorder::Idle),
         }
     }
 
@@ -238,10 +185,10 @@ impl SettingsView {
 
 pub(super) fn spotlight_entries() -> impl Iterator<Item = nsh_base::CommandItem> {
     settings::ENABLED.iter().map(|&id| {
-        let name = settings::definition(id)["name"].as_str().unwrap();
+        let name = setting_name(id);
         nsh_base::CommandItem::new(format!("setting:{id}"), format!("{name} · {id}"))
             .keywords([id])
-            .group("设置")
+            .group(i18n::text("common.settings"))
     })
 }
 
@@ -310,6 +257,7 @@ fn palette_choice(
     palette: PaletteId,
     selected: impl Fn() -> bool + Clone + 'static,
 ) -> nsh_base::RadioElement {
+    let label = i18n::registry_text(&format!("palette.{}", palette.key()), palette.label());
     let chosen = selected.clone();
     let stroke = selected.clone();
     let checked = selected.clone();
@@ -328,7 +276,7 @@ fn palette_choice(
         .h(px(86.0))
         .p(|| px(7.0) + border_width())
         .gap(px(6.0))
-        .accessibility_label(palette.label())
+        .accessibility_label(label)
         // Paint the selection stroke without changing the preview's content box.
         .child(
             view()
@@ -396,7 +344,7 @@ fn palette_choice(
                 })),
         )
         .child(
-            text(palette.label())
+            text(label)
                 .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD),
         )
@@ -410,7 +358,7 @@ fn palette_choices(
     let read = settings.clone();
     let selected = computed(move || read.palette());
     nsh_base::radio_group()
-        .accessibility_label("主题配色")
+        .accessibility_label(i18n::text("settings.palette"))
         .w_full()
         .min_w(px(0.0))
         .flex_row()
@@ -460,7 +408,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             nsh_base::button()
                 .disabled(transfer_pending)
                 .h(px(if compact { 28.0 } else { 27.0 }))
-                .accessibility_label(category)
+                .accessibility_label(category_label(category))
                 .flex_shrink_0()
                 .px(px(12.0))
                 .justify_center()
@@ -491,10 +439,14 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
                 })
                 .selected(move || section.get() == category)
                 .child(icon.map(|(icon, size)| crate::origami_icons::glyph(icon, size)))
-                .child(text(category).text_size(px(font_size("label"))).style_when(
-                    move || section.get() == category,
-                    |style| style.font_weight(FontWeight::SEMIBOLD),
-                ))
+                .child(
+                    text(category_label(category))
+                        .text_size(px(font_size("label")))
+                        .style_when(
+                            move || section.get() == category,
+                            |style| style.font_weight(FontWeight::SEMIBOLD),
+                        ),
+                )
                 .on_press(move |_: &()| {
                     if transfer_pending.get_untracked() {
                         return;
@@ -528,7 +480,7 @@ pub(super) fn sidebar(state: Rc<SettingsView>, compact: bool) -> impl IntoElemen
             .border_r(border_width)
             .border_color(quiet_divider_color)
             .child(
-                text("设置分类")
+                text(i18n::text("settings.group"))
                     .pt(px(12.0))
                     .pb(px(6.0))
                     .px(px(16.0))
@@ -586,7 +538,7 @@ impl SettingsView {
         workspace: Option<&Path>,
     ) -> Result<(Handoff, Option<PathBuf>), &'static str> {
         let scope = if self.folder_scope.get_untracked() {
-            Some(workspace.ok_or("设置原工作区已不再打开。请重新打开原工作区后重试。")?)
+            Some(workspace.ok_or(crate::i18n::text("settings.unavailableFolder"))?)
         } else {
             None
         };
@@ -596,7 +548,7 @@ impl SettingsView {
                 if draft.root.as_deref().map(Path::as_os_str) != scope.map(Path::as_os_str)
                     || (scope.is_some() && !settings::folder_supported(id))
                 {
-                    return Err("请先在各自原范围处理未提交的设置，再拖出设置标签。");
+                    return Err(crate::i18n::text("settings.pendingChanges"));
                 }
                 drafts.insert(id.to_owned(), draft.text);
             }
@@ -729,7 +681,7 @@ fn commit_field(
         draft.set(None);
         settings
             .error
-            .set(Some("设置范围已改变，未提交原输入。".into()));
+            .set(Some(i18n::text("settings.scopeChanged").into()));
         return;
     }
     let value = pending.text.trim();
@@ -816,7 +768,7 @@ fn control(
             .border_color(quiet_control_edge)
             .rounded(px(7.0))
             .focus(input_focus)
-            .label(spec["name"].as_str().unwrap())
+            .label(setting_name(id))
             .value(move || {
                 let active_root = selected_root(&show_scope, root);
                 draft
@@ -889,18 +841,13 @@ fn control(
                 .unwrap()
                 .iter()
                 .map(move |option| {
-                    let label = match option["label"].as_str().unwrap() {
-                        "on" => "开启",
-                        "off" => "关闭",
-                        label => label,
-                    };
-                    let caption = match (id, label) {
-                        (settings::DEFAULT_EOL, "CRLF") => "CRLF (Windows)",
-                        (settings::DEFAULT_EOL, "LF") => "LF (Unix)",
-                        (settings::AUTO_SAVE, "延迟后") => "停止输入延迟后",
-                        (settings::RESTORE, "开启") => "开启恢复",
-                        _ => label,
-                    };
+                    let label = option_label(id, option);
+                    let option_id = option["value"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| option["value"].to_string());
+                    let caption =
+                        i18n::registry_text(&format!("setting.{id}.caption.{option_id}"), label);
                     let value = option["value"].clone();
                     let selected = value.clone();
                     let apply = settings.clone();
@@ -952,7 +899,7 @@ fn encoding_picker(
         if selected_root(&state, root) != scope {
             prefs
                 .error
-                .set(Some("设置范围已改变，未提交原选择。".into()));
+                .set(Some(i18n::text("settings.choiceChanged").into()));
             return;
         }
         prefs.apply(
@@ -975,12 +922,12 @@ fn encoding_picker(
                         .map(|option| {
                             nsh_base::SelectItem::new(
                                 option["value"].as_str().unwrap(),
-                                option["label"].as_str().unwrap(),
+                                option_label(settings::DEFAULT_ENCODING, option),
                             )
                         })
                         .collect::<Vec<_>>(),
                 )
-                .accessibility_label("新文件默认编码")
+                .accessibility_label(i18n::text("settings.encoding"))
                 .value(move || nsh_base::SelectValue::from(selected.get()))
                 .offset(px(4.0))
                 .margin(px(8.0))
@@ -1015,7 +962,7 @@ fn encoding_picker(
                                 options
                                     .iter()
                                     .find(|option| option["value"] == value.as_ref())
-                                    .and_then(|option| option["label"].as_str())
+                                    .map(|option| option_label(settings::DEFAULT_ENCODING, option))
                                     .unwrap_or_default()
                             })
                             .text_size(px(12.0))
@@ -1047,18 +994,52 @@ fn encoding_picker(
         )
 }
 
+fn setting_name(id: &str) -> &'static str {
+    i18n::registry_text(
+        &format!("setting.{id}.name"),
+        settings::definition(id)["name"].as_str().unwrap(),
+    )
+}
+
 fn setting_description(id: &str) -> &'static str {
-    match id {
-        settings::THEME => {
-            "跟随 Windows 系统明暗，或固定使用浅色或深色。系统高对比度优先使用系统颜色。"
-        }
-        settings::AUTO_SAVE => {
-            "关闭时只在显式保存时写原文件。未命名文档进入安全恢复区，不自动选择磁盘路径。"
-        }
-        settings::RESTORE => {
-            "下次启动恢复窗口、标签和未保存的临时文本。关闭此设置会保留已有恢复记录。"
-        }
-        _ => settings::definition(id)["description"].as_str().unwrap(),
+    i18n::registry_text(
+        &format!("setting.{id}.description"),
+        settings::definition(id)["description"].as_str().unwrap(),
+    )
+}
+
+fn option_label(id: &str, option: &'static serde_json::Value) -> &'static str {
+    let fallback = match option["label"].as_str().unwrap() {
+        "on" => i18n::text("common.enabled"),
+        "off" => i18n::text("common.disabled"),
+        label => label,
+    };
+    let value = option["value"].as_str().unwrap_or_default();
+    i18n::registry_text(&format!("setting.{id}.option.{value}"), fallback)
+}
+
+fn category_label(category: &'static str) -> &'static str {
+    match category {
+        "外观" => i18n::text("settings.category.appearance"),
+        "编辑器" => i18n::text("settings.category.editor"),
+        "文件与恢复" => i18n::text("settings.category.files"),
+        "常用" => i18n::text("settings.category.general"),
+        "Markdown" => i18n::text("settings.category.markdown"),
+        "快捷键" => i18n::text("settings.category.shortcuts"),
+        "关于与更新" => i18n::text("settings.category.updates"),
+        "窗口与标签" => i18n::text("settings.category.windows"),
+        _ => category,
+    }
+}
+
+fn current_description(settings: &settings::Settings, id: &str) -> String {
+    if id == settings::MARKDOWN_VIEW {
+        let key = settings
+            .shortcut_hint(crate::shortcuts::MODE)
+            .unwrap_or_else(|| crate::i18n::text("shortcuts.unbound").to_owned());
+        crate::i18n::format("setting.markdown.defaultView.description", &[("key", &key)])
+    } else {
+        setting_description(id).to_owned()
     }
 }
 
@@ -1068,14 +1049,14 @@ fn reset_action(
     state: Rc<SettingsView>,
     root: Signal<Option<PathBuf>>,
 ) -> nsh_base::ButtonElement {
-    let name = settings::definition(id)["name"].as_str().unwrap();
+    let name = setting_name(id);
     center_action(nsh_base::button())
         .min_h(px(16.0))
         .px(px(4.0))
         .rounded(px(4.0))
         .app_class(CONTROL_STATES)
         .text_color(secondary_foreground)
-        .accessibility_label(format!("重置{name}"))
+        .accessibility_label(i18n::format("settings.resetSetting", &[("name", &name)]))
         .disabled(state.transfer_pending)
         .on_press(move |_: &()| {
             if state.can_apply(root)
@@ -1085,7 +1066,7 @@ fn reset_action(
                 field.draft.set(None);
             }
         })
-        .child(text("重置此项").text_size(px(11.0)))
+        .child(text(i18n::text("settings.resetThis")).text_size(px(11.0)))
 }
 
 pub(super) const APPEARANCE_RESET_LABEL: &str = "恢复默认（柔光缎带 · 跟随系统）";
@@ -1103,7 +1084,10 @@ fn reset_appearance_action(
         .rounded(px(5.0))
         .app_class(CONTROL_STATES)
         .text_color(secondary_foreground)
-        .accessibility_label(APPEARANCE_RESET_LABEL)
+        .accessibility_label(i18n::registry_text(
+            "settings.resetAppearance",
+            APPEARANCE_RESET_LABEL,
+        ))
         .disabled(state.transfer_pending)
         .on_press(move |_: &()| {
             if state.can_apply(root) && selected_root(&state, root).is_none() {
@@ -1111,7 +1095,13 @@ fn reset_appearance_action(
             }
         })
         .child(crate::origami_icons::glyph("restore-draft", 14.0))
-        .child(text(APPEARANCE_RESET_LABEL).text_size(px(11.0)))
+        .child(
+            text(i18n::registry_text(
+                "settings.resetAppearance",
+                APPEARANCE_RESET_LABEL,
+            ))
+            .text_size(px(11.0)),
+        )
 }
 
 fn row(
@@ -1122,7 +1112,6 @@ fn row(
     narrow: Signal<bool>,
     show_key: bool,
 ) -> impl IntoElement {
-    let spec = settings::definition(id);
     let source = settings.clone();
     let source_scope = state.clone();
     let source = computed(move || {
@@ -1138,6 +1127,7 @@ fn row(
         settings::DEFAULT_EOL | settings::AUTO_SAVE | settings::RESTORE
     );
     let palette_row = id == settings::PALETTE;
+    let description_settings = settings.clone();
     let reset = settings.clone();
     let reset_scope = state.clone();
     let font = settings.clone();
@@ -1163,7 +1153,7 @@ fn row(
             row.element_ref(&state.field)
                 .focusable(true)
                 .role(AccessibilityRole::Group)
-                .label(spec["name"].as_str().unwrap())
+                .label(setting_name(id))
                 .app_class("focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring")
         })
         .style_when(move || palette_row || narrow.get(), |style| style.flex_col())
@@ -1184,8 +1174,9 @@ fn row(
                         .items_center()
                         .gap(px(8.0))
                         .child((id == settings::THEME).then(|| crate::origami_icons::theme_switch_glyph(16.0)))
+                        .child((id == settings::UI_LANGUAGE).then(|| crate::origami_icons::glyph("ui-language", 16.0)))
                         .child(
-                            text(if id == settings::THEME { "外观模式" } else { spec["name"].as_str().unwrap() })
+                            text(setting_name(id))
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD),
                         )
@@ -1203,7 +1194,7 @@ fn row(
                                 .py(px(1.0))
                                 .bg(move || color(if source.get() == "默认" { "paper-subtle" } else { "selected-bg" }))
                                 .child(
-                                    text(move || format!("来源 · {}", source.get()))
+                                    text(move || i18n::format("settings.sourceLabel", &[("source",&i18n::text(match source.get() {"默认"=>"settings.source.default","当前文件夹"=>"settings.source.folder",_=>"settings.source.user"}))]))
                                         .text_size(px(10.5))
                                         .text_color(move || color(if source.get() == "默认" { "ink-2" } else { "selected-text" })),
                                 ),
@@ -1214,7 +1205,7 @@ fn row(
                         )),
                 )
                 .child(
-                    text(setting_description(id))
+                    text(move || current_description(&description_settings, id))
                         .text_size(px(12.0))
                         .line_height(px(18.6))
                         .text_color(secondary_foreground),
@@ -1228,10 +1219,7 @@ fn row(
                             .0;
                         let stack = settings::source_font_stack(effective.as_str().unwrap());
                         let installed = nsh_platform_windows::installed_font_family(&stack);
-                        format!(
-                            "当前字体 · {}",
-                            installed.as_deref().unwrap_or("Windows 字形回退")
-                        )
+                        i18n::format("settings.currentFont", &[("font",&installed.as_deref().unwrap_or(i18n::text("settings.windowsGlyphFallback")))])
                     })
                     .text_size(px(font_size("meta")))
                     .text_color(secondary_foreground)
@@ -1241,7 +1229,7 @@ fn row(
             when(
                 move || !can_edit.get(),
                 || {
-                    text("此设置只支持用户范围")
+                    text(i18n::text("settings.userOnly"))
                         .text_size(px(12.0))
                         .text_color(secondary_foreground)
                 },
@@ -1270,20 +1258,43 @@ pub(super) fn content(
     narrow: Signal<bool>,
     shell: Option<Rc<super::Shell>>,
 ) -> impl IntoElement {
+    let composing = state.composing_input;
+    let retired = state.clone();
+    cleanup(move || {
+        update_composition(composing, SEARCH_INPUT, false);
+        retired.cancel_recording();
+        retired.clear_handoff_drafts();
+    });
+    crate::i18n::chrome(move || {
+        localized_content(settings.clone(), state.clone(), root, narrow, shell.clone())
+    })
+}
+
+fn localized_content(
+    settings: Rc<settings::Settings>,
+    state: Rc<SettingsView>,
+    root: Signal<Option<PathBuf>>,
+    narrow: Signal<bool>,
+    shell: Option<Rc<super::Shell>>,
+) -> impl IntoElement {
     let query = state.query;
     let target = state.target;
     let composing = state.composing_input;
     let transfer_pending = state.transfer_pending;
-    let retired = state.clone();
-    cleanup(move || {
-        update_composition(composing, SEARCH_INPUT, false);
-        retired.clear_handoff_drafts();
-    });
     let notice = settings.error;
     let rows = state.clone();
     let search = state.clone();
     let term = computed(move || query.with(|query| query.trim().to_lowercase()));
-    let results = computed(move || matching_rows(&search, &term.get()));
+    let binding_settings = settings.clone();
+    let results = computed(move || matching_rows(&search, &binding_settings, &term.get()));
+    let recorder = state.clone();
+    let search_recorder = state.clone();
+    effect(move || {
+        recorder.query.get();
+        recorder.section.get();
+        recorder.transfer_pending.get();
+        recorder.cancel_recording();
+    });
     let section = state.section;
     let show_explorer = computed(move || {
         section.get() == "窗口与标签" && term.with(String::is_empty) && target.get().is_none()
@@ -1338,7 +1349,7 @@ pub(super) fn content(
                             .items_center()
                             .gap(px(14.0))
                             .child(
-                                text("设置")
+                                text(i18n::text("common.settings"))
                                     .text_size(px(20.0))
                                     .font_weight(FontWeight::SEMIBOLD),
                             ),
@@ -1364,8 +1375,8 @@ pub(super) fn content(
                                     .auto_focus(!transfer_pending.get_untracked())
                                     .disabled(transfer_pending)
                                     .readonly(transfer_pending)
-                                    .label("搜索设置")
-                                    .placeholder("搜索设置项或键名…")
+                                    .label(i18n::text("settings.search"))
+                                    .placeholder(i18n::text("settings.searchHint"))
                                     .h_full()
                                     .flex_1()
                                     .min_w(px(0.0))
@@ -1388,6 +1399,7 @@ pub(super) fn content(
                                     })
                                     .on_focus(move |_: &()| {
                                         if !transfer_pending.get_untracked() {
+                                            search_recorder.cancel_recording();
                                             draft_focus.set(None);
                                         }
                                     })
@@ -1410,7 +1422,7 @@ pub(super) fn content(
                                         .child(
                                             text(move || {
                                                 results.with(|results| {
-                                                    format!("{} 项匹配", results.len())
+                                                    i18n::format("settings.matches", &[("count",&results.len())])
                                                 })
                                             })
                                             .text_color(|| color("success-fg"))
@@ -1458,7 +1470,7 @@ pub(super) fn content(
                     && if term.is_empty() {
                         category == "窗口与标签"
                     } else {
-                        ["写作模式", "打字机模式", "聚光灯模式", "禅模式"]
+                        ["写作模式", "打字机模式", "聚光灯模式", "禅模式", "writing modes", "typewriter mode", "spotlight mode", "zen mode"]
                             .iter()
                             .any(|label| label.contains(&term))
                     };
@@ -1466,16 +1478,16 @@ pub(super) fn content(
                     && if term.is_empty() {
                         category == "关于与更新"
                     } else {
-                        "关于与更新".contains(&term) || "检查更新".contains(&term)
+                        "关于与更新".contains(&term) || "检查更新".contains(&term) || "check for updates".contains(&term) || "about & updates".contains(&term)
                     };
                 let blitz = matches!(results, SettingsRows::Bindings(_))
                     && (term.is_empty()
-                        || ["闪写全局快捷键", settings::BLITZ_SHORTCUT, "win+b"]
+                        || [setting_name(settings::BLITZ_SHORTCUT), settings::BLITZ_SHORTCUT, "win+b"]
                             .iter()
                             .any(|label| label.to_lowercase().contains(&term)));
                 if results.len() == 0 && !show_explorer.get() && !writing && !updates && !blitz {
                     return if term.is_empty() {
-                        text("此分类暂未接入可调设置")
+                        text(i18n::text("settings.emptyCategory"))
                             .text_color(secondary_foreground)
                             .into_element()
                     } else {
@@ -1523,33 +1535,14 @@ pub(super) fn content(
                                 items = items.child(when(
                                     move || blitz.shortcut_available() == Some(false),
                                     || {
-                                        text("系统未注册此快捷键，请更改组合。")
+                                        text(crate::i18n::text("settings.notRegistered"))
                                             .text_color(|| color("warning-fg"))
                                     },
                                 ));
                             }
                         }
                     }
-                    for index in indices {
-                        let binding = &rows.bindings[index];
-                        items = items.child(
-                            view()
-                                .flex_row()
-                                .py(px(10.0))
-                                .gap(px(12.0))
-                                .border_b(border_width)
-                                .border_color(quiet_divider_color)
-                                .style_when(move || narrow.get(), |style| style.flex_col())
-                                .child(
-                                    view().flex_1().child(text(binding.name.clone())).child(
-                                        text(format!("{} · {}", binding.source, binding.context))
-                                            .text_size(px(font_size("meta")))
-                                            .text_color(secondary_foreground),
-                                    ),
-                                )
-                                .child(text(binding.key.clone())),
-                        );
-                    }
+                    items=items.child(shortcut_editor::rows(rows.clone(),settings.clone(),indices,narrow));
                     return items.into_element();
                 }
                 let SettingsRows::Fields(selected) = results else {
@@ -1593,7 +1586,7 @@ pub(super) fn content(
 #[derive(Clone, PartialEq)]
 enum SettingsRows {
     Fields(Vec<&'static str>),
-    Bindings(Vec<usize>),
+    Bindings(Vec<shortcut_editor::Row>),
 }
 
 impl SettingsRows {
@@ -1605,7 +1598,7 @@ impl SettingsRows {
     }
 }
 
-fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
+fn matching_rows(state: &SettingsView, settings: &settings::Settings, term: &str) -> SettingsRows {
     if let Some(id) = state.target.get()
         && !term.is_empty()
     {
@@ -1613,25 +1606,7 @@ fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
     }
     let category = state.section.get();
     if category == "快捷键" {
-        return SettingsRows::Bindings(
-            state
-                .bindings
-                .iter()
-                .enumerate()
-                .filter_map(|(index, binding)| {
-                    [
-                        binding.name.as_str(),
-                        binding.id,
-                        binding.key.as_str(),
-                        binding.context,
-                        binding.source,
-                    ]
-                    .iter()
-                    .any(|part| part.to_lowercase().contains(term))
-                    .then_some(index)
-                })
-                .collect(),
-        );
+        return SettingsRows::Bindings(shortcut_editor::matching(settings, term));
     }
     SettingsRows::Fields(
         settings::ENABLED
@@ -1647,13 +1622,19 @@ fn matching_rows(state: &SettingsView, term: &str) -> SettingsRows {
                     };
                 }
                 let description = if *id == settings::AUTO_SAVE {
-                    spec["description"].as_str().unwrap()
+                    spec["description"].as_str().unwrap().to_owned()
                 } else {
-                    setting_description(id)
+                    current_description(settings, id)
                 };
-                [*id, spec["name"].as_str().unwrap(), description]
-                    .iter()
-                    .any(|part| part.to_lowercase().contains(term))
+                [
+                    *id,
+                    setting_name(id),
+                    spec["name"].as_str().unwrap(),
+                    spec["description"].as_str().unwrap(),
+                    &description,
+                ]
+                .iter()
+                .any(|part| part.to_lowercase().contains(term))
             })
             .collect(),
     )
@@ -1663,7 +1644,10 @@ fn no_results(term: String, query: Signal<String>, pending: Signal<bool>) -> Any
     view()
         .gap(px(8.0))
         .items_start()
-        .child(text(format!("没有与「{term}」匹配的项目")))
+        .child(text(i18n::format(
+            "settings.noMatches",
+            &[("query", &term)],
+        )))
         .child(
             center_action(nsh_base::button())
                 .disabled(pending)
@@ -1672,7 +1656,7 @@ fn no_results(term: String, query: Signal<String>, pending: Signal<bool>) -> Any
                         query.set(String::new());
                     }
                 })
-                .child(text("清除搜索")),
+                .child(text(i18n::text("settings.clearSearch"))),
         )
         .into_element()
 }
@@ -2099,7 +2083,7 @@ mod tests {
                 }))
                 .unwrap()
             };
-            let search = measure("搜索设置");
+            let search = measure(i18n::text("settings.search"));
             let count = measure("1 项匹配");
             assert!(!labels.contains_key("当前文件夹"));
             assert!(count.page.x.0 >= search.page.x.0 + search.frame.size.width.0);

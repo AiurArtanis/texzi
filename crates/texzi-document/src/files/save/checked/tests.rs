@@ -60,7 +60,7 @@ fn real_replace_conflicts_preserve_the_verified_occupants_and_clean_staging() {
         file.sync_all().unwrap();
         drop(file);
         let stage_path = temp.path.clone();
-        let staged = Staged::pin(&stage_path, BYTES, false).unwrap();
+        let staged = Staged::pin(&stage_path, super::Contents::Bytes(BYTES), false).unwrap();
         previous.verify_path(&target).unwrap();
         if timing != Timing::NoChange {
             fs::rename(&target, &original).unwrap();

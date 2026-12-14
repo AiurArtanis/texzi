@@ -131,7 +131,10 @@ impl FileIdentity {
     }
 
     fn unavailable() -> io::Error {
-        io::Error::new(ErrorKind::Unsupported, "此文件没有可验证的 Windows 身份")
+        io::Error::new(
+            ErrorKind::Unsupported,
+            crate::i18n::text("location.thisFileHasNoVerifiableWindowsIdentity"),
+        )
     }
 }
 
@@ -202,7 +205,7 @@ fn open_shared(path: &Path) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
-            "原路径不是普通文件",
+            crate::i18n::text("location.theOriginalPathIsNotRegularFile"),
         ));
     }
     Ok(file)
@@ -231,7 +234,7 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
             }
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "Windows 返回了无效的文件路径",
+                crate::i18n::text("location.windowsReturnedAnInvalidFilePath"),
             ));
         }
         if count > MAX_PATH_UNITS {
@@ -242,7 +245,7 @@ fn final_path(file: &File) -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         ErrorKind::InvalidData,
-        "Windows 文件路径超出查询范围或正在变更",
+        crate::i18n::text("location.thePathIsChangingOrQueryLimit"),
     ))
 }
 

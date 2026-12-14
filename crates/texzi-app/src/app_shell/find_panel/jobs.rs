@@ -176,7 +176,7 @@ impl Index {
         cancel: Arc<AtomicBool>,
     ) -> Result<(u64, PreparedBulk), String> {
         if !matches!(self.subject.text, Text::Source(_)) {
-            return Err("替换需要纯文本视图".into());
+            return Err(crate::i18n::text("findJob.replaceRequiresPlainText").into());
         }
         let mut plan = PreparedBulkBuilder::new(snapshot, cancel.clone());
         let count = match &self.matcher {
@@ -274,7 +274,7 @@ impl Scan {
         let mut card = self.card;
         if let Some(content) = card.as_mut().and_then(|c| c.content.take()) {
             let Text::Rich(body) = &subject.text else {
-                return Err("属性卡与当前正文模式不符".into());
+                return Err(crate::i18n::text("findJob.thePropertiesCardDoesNotEditorMode").into());
             };
             subject.text = Text::Card(Arc::new(CardText::new(
                 body.clone(),
@@ -336,7 +336,7 @@ impl Scan {
                 cancel.load(Ordering::Relaxed)
             })
             .map_err(message)?
-            .ok_or("请输入查找文字")?;
+            .ok_or(crate::i18n::text("findJob.enterSearchText"))?;
             let visible = literal
                 .first_visible(rope, viewport.clone(), &scope, || {
                     cancel.load(Ordering::Relaxed)

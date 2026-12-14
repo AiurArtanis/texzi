@@ -15,6 +15,7 @@ pub(super) enum Group {
     Title,
     Controls,
     Toolbox,
+    Paging,
 }
 #[derive(Clone, Copy)]
 struct Warm {
@@ -47,22 +48,29 @@ fn wait(
     }
 }
 
-fn binding(command: &str) -> Option<String> {
-    if command.is_empty() {
-        return None;
+#[derive(Clone)]
+struct Keys(std::rc::Weak<settings::Settings>);
+
+pub(super) fn install_keys(settings: &Rc<settings::Settings>) {
+    provide_context(Keys(Rc::downgrade(settings)));
+}
+
+// Resolve inside the visible overlay. A cleared override has no keycap.
+pub(super) fn binding(command: &'static str) -> impl Fn() -> Option<SharedString> {
+    let keys = use_context::<Keys>();
+    move || {
+        if command.is_empty() {
+            return None;
+        }
+        match &keys {
+            Some(Keys(owner)) => owner.upgrade()?.shortcut_hint(command),
+            None => crate::shortcuts::Shortcuts::default()
+                .labels(command)
+                .into_iter()
+                .next(),
+        }
+        .map(SharedString::from)
     }
-    SHELL_SHORTCUTS
-        .iter()
-        .find(|(_, id)| *id == command)
-        .map(|(key, _)| crate::native_menu::shortcut_label(key))
-        .or_else(|| {
-            crate::native_menu::commands()
-                .into_iter()
-                .find(|item| item.id == command)?
-                .keys
-                .into_iter()
-                .next()
-        })
 }
 
 pub(super) fn bubble(
@@ -86,7 +94,7 @@ pub(super) fn with_label<L: Fn() -> &'static str + 'static, F: Fn() -> bool + 's
         glyph,
         enabled,
         move || SharedString::from(label()),
-        move || binding(command).map(SharedString::from),
+        binding(command),
         || None,
     )
 }

@@ -69,8 +69,15 @@ pub(super) fn toggle(
         let enabled = doc.clone();
         let shell = shell.clone();
         let doc = doc.clone();
+        let caption = move || {
+            crate::i18n::text(if rich {
+                "shell.richText"
+            } else {
+                "shell.plainText"
+            })
+        };
         let label = move || {
-            text(if rich { "富文本" } else { "纯文本" })
+            text(caption)
                 .number_of_lines(1)
                 .text_size(px(11.0))
                 .min_w(px(0.0))
@@ -85,18 +92,18 @@ pub(super) fn toggle(
         nsh_base::radio()
             .accessibility_label(move || {
                 Some(SharedString::from(match (rich, active.get()) {
-                    (true, true) => "富文本模式",
-                    (true, false) => "切换到富文本",
-                    (false, true) => "纯文本模式",
-                    (false, false) => "切换到纯文本",
+                    (true, true) => crate::i18n::text("shell.richTextMode"),
+                    (true, false) => crate::i18n::text("shell.switchToRichText"),
+                    (false, true) => crate::i18n::text("shell.plainTextMode"),
+                    (false, false) => crate::i18n::text("shell.switchToPlainText"),
                 }))
             })
             .checked(move || active.get())
             .child(hints::with_label(
                 hints::Group::Mode,
                 if rich { "rich-mode" } else { "source-mode" },
-                move || if rich { "富文本" } else { "纯文本" },
-                "",
+                caption,
+                "texzi.markdown.toggleSource",
                 move || width.get() < 112.0,
             ))
             .disabled(move || {
@@ -172,7 +179,9 @@ pub(super) fn toggle(
                 nsh_base::radio_group()
                     .size_full()
                     .flex_row()
-                    .accessibility_label("编辑模式")
+                    .accessibility_label(move || {
+                        Some(SharedString::from(crate::i18n::text("shell.editorMode")))
+                    })
                     .children(options),
             ),
         )

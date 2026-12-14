@@ -49,21 +49,21 @@ impl CardText {
         let header = content.source;
         let raw = source
             .get_byte_slice(header.clone())
-            .ok_or("笔记属性来源已变化")?;
+            .ok_or(crate::i18n::text("findCard.notePropertiesChanged"))?;
         let (mut rope, fields) = if let Some(segments) = content.segments {
             let mut builder = RopeBuilder::new();
             let mut fields = Vec::with_capacity(segments.len());
             let mut byte = 0;
             for segment in segments {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err("已取消查找".into());
+                    return Err(crate::i18n::text("findCard.searchCanceled").into());
                 }
                 if segment.text.is_empty() {
                     continue;
                 }
                 let token = source
                     .get_byte_slice(segment.source.clone())
-                    .ok_or("属性字段来源已变化")?;
+                    .ok_or(crate::i18n::text("findCard.propertySourceChanged"))?;
                 let verbatim_start = if token == segment.text.as_str() {
                     Some(segment.source.start)
                 } else if token.len_bytes() == segment.text.len() + 2

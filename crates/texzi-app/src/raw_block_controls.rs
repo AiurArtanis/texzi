@@ -61,16 +61,25 @@ impl NodeView for CodeCard {
                         .items_center()
                         .gap(px(4.0))
                         .role(AccessibilityRole::Group)
-                        .label(format!("原文块保护 · 第 {} 行", action.line))
-                        .child(badge("原文块保护"))
+                        .label(crate::i18n::format(
+                            "rawBlock.protectedLine",
+                            &[("line", &action.line)],
+                        ))
+                        .child(badge(crate::i18n::text("rawBlock.protectedSourceBlock")))
                         .child(
                             center_action(nsh_base::button())
-                                .accessibility_label(format!("选择整块 · 第 {} 行", action.line))
+                                .accessibility_label(crate::i18n::format(
+                                    "rawBlock.selectLine",
+                                    &[("line", &action.line)],
+                                ))
                                 .rounded(px(4.0))
                                 .px(px(5.0))
                                 .py(px(3.0))
                                 .app_class(CONTROL_STATES)
-                                .child(text("选择整块").text_size(px(font_size("meta"))))
+                                .child(
+                                    text(crate::i18n::text("rawBlock.selectEntireBlock"))
+                                        .text_size(px(font_size("meta"))),
+                                )
                                 .on_press(move |_: &()| {
                                     select.owner.run(|| {
                                         match select.gate.select_raw_block(&selected) {
@@ -82,15 +91,18 @@ impl NodeView for CodeCard {
                         )
                         .child(
                             center_action(nsh_base::button())
-                                .accessibility_label(format!(
-                                    "在纯文本中编辑 · 第 {} 行",
-                                    action.line
+                                .accessibility_label(crate::i18n::format(
+                                    "rawBlock.editLine",
+                                    &[("line", &action.line)],
                                 ))
                                 .rounded(px(4.0))
                                 .px(px(5.0))
                                 .py(px(3.0))
                                 .app_class(CONTROL_STATES)
-                                .child(text("在纯文本中编辑").text_size(px(font_size("meta"))))
+                                .child(
+                                    text(crate::i18n::text("rawBlock.editInPlainText"))
+                                        .text_size(px(font_size("meta"))),
+                                )
                                 .on_press(move |_: &()| {
                                     source
                                         .owner

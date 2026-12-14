@@ -159,7 +159,7 @@ pub(super) fn anchored(shell: Rc<Shell>, icon: impl IntoElement) -> impl IntoEle
         .focusable(false)
         .window_drag(false)
         .role(AccessibilityRole::Button)
-        .label("菜单")
+        .label(crate::i18n::text("titlemenu.menu"))
         .child(icon);
     let toggle = shell.clone();
     let layout = shell.clone();
@@ -348,7 +348,7 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
     menu_surface()
         .children(MenuGroup::ALL.into_iter().map(|group| {
             let shell = shell.clone();
-            let label = group.label().split_once('(').unwrap().0;
+            let label = group.title();
             nsh_base::submenu()
                 .offset(px(4.0))
                 .when(compact, |menu| menu.popup_class("w-[160px] rounded-xl"))
@@ -364,26 +364,38 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
         }))
         .child(compact.then(separator))
         .child(compact.then(|| {
-            item("资源管理器", None, false, true, move || {
-                files.toggle_files()
-            })
+            item(
+                crate::i18n::text("titlemenu.explorer"),
+                None,
+                false,
+                true,
+                move || files.toggle_files(),
+            )
         }))
         .child(
             (compact && shell.blocked("texzi.find.inFolder").is_none()).then(|| {
-                item("文件夹搜索", None, false, true, move || {
-                    search.run("texzi.find.inFolder")
-                })
+                item(
+                    crate::i18n::text("titlemenu.folderSearch"),
+                    None,
+                    false,
+                    true,
+                    move || search.run("texzi.find.inFolder"),
+                )
             }),
         )
         .child(compact.then(|| {
-            item("文字工具箱", None, false, true, move || {
-                toolbox.toggle_toolbox()
-            })
+            item(
+                crate::i18n::text("titlemenu.textToolbox"),
+                None,
+                false,
+                true,
+                move || toolbox.toggle_toolbox(),
+            )
         }))
         .child(
             (compact && shell.blocked(crate::native_menu::OUTLINE_COMMAND).is_none()).then(|| {
                 item(
-                    "切换组内大纲或缩略图",
+                    crate::i18n::text("titlemenu.toggleOutlineOrMinimap"),
                     None,
                     false,
                     true,
@@ -392,15 +404,19 @@ fn root_items(shell: Rc<Shell>, compact: bool) -> AnyElement {
             }),
         )
         .child(compact.then(|| {
-            item("设置", None, false, true, move || {
-                settings.show_settings()
-            })
+            item(
+                crate::i18n::text("common.settings"),
+                None,
+                false,
+                true,
+                move || settings.show_settings(),
+            )
         }))
         .into_element()
 }
 
 fn group_items(shell: Rc<Shell>, group: MenuGroup) -> AnyElement {
-    let commands = crate::native_menu::commands();
+    let commands = shell.settings.app_shortcuts().commands();
     if group == MenuGroup::Mode {
         use super::writing_modes::Mode;
         return menu_surface()
