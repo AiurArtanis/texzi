@@ -130,6 +130,16 @@ fn ordinary_mode_switch_is_silent_and_preserves_the_file_and_undo_step() {
         let source = NativeView::open_file(&path).unwrap();
         let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
         let clean = body(&source);
+        // A file-backed view uses profile v2. Its logical body includes
+        // authored EOLs, while the disk codec owns the BOM.
+        let export = |state: &BodyAudit| {
+            texzi_document::files::encode(
+                std::str::from_utf8(&state.bytes).unwrap(),
+                state.profile.file_format.unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(export(&clean), raw.as_bytes());
         let check = |expected: &BodyAudit| {
             let snapshot = source.snapshot().unwrap();
             let end = snapshot.rope.to_string().find("Keep").unwrap() + 4;
@@ -174,7 +184,7 @@ fn ordinary_mode_switch_is_silent_and_preserves_the_file_and_undo_step() {
         let dirty = body(&source);
         assert!(dirty.dirty);
         assert_eq!(
-            dirty.bytes,
+            export(&dirty),
             raw.replacen("Title", "New Title", 1).as_bytes()
         );
         assert_eq!(dirty.history, (1, 0));
