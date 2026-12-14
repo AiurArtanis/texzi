@@ -650,7 +650,11 @@ pub(in crate::app_shell) fn panel(s: Rc<Shell>) -> impl IntoElement {
                             .font_weight(FontWeight::SEMIBOLD)
                     },
                 ))
-                .child(text(move || message.get()).flex_1().min_w(px(0.0))),
+                .child(
+                    text(move || find_panel::display_status(message.get()))
+                        .flex_1()
+                        .min_w(px(0.0)),
+                ),
         )
         .child(when(file_matches, || {
             text("F3 / Shift+F3")

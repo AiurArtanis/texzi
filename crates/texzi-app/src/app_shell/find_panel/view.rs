@@ -434,9 +434,34 @@ pub(in crate::app_shell) fn overlay(
 
 // The find engine uses a canonical status grammar for counts and wrapping.
 // Translate at the presentation boundary, after classification.
-fn display_status(status: String) -> String {
-    if status == "正在准备替换…" {
-        return crate::i18n::text("find.replacing").to_owned();
+pub(in crate::app_shell) fn display_status(status: String) -> String {
+    let key = match status.as_str() {
+        "正在准备替换…" => Some("find.replacing"),
+        "请输入查找文字" => Some("findJob.enterSearchText"),
+        "正在查找…" => Some("find.inProgress"),
+        "已找到匹配，正在计数…" => Some("find.pendingCount"),
+        "查找线程已退出" => Some("find.workerExit"),
+        "已取消查找" => Some("find.cancelled"),
+        "正则查找超过 2 秒，已停止本次计算" => Some("find.timeout"),
+        "搜索请求或结果超过资源额度" => Some("find.quota"),
+        "无法传送只读搜索快照" => Some("find.staging"),
+        "搜索快照的长度或 UTF-8 编码无效" => Some("find.invalidSubject"),
+        "无法启动隔离搜索进程" => Some("find.launch"),
+        "隔离搜索进程未能返回完整结果" => Some("find.incomplete"),
+        _ => None,
+    };
+    if let Some(key) = key {
+        return crate::i18n::text(key).to_owned();
+    }
+    // The isolated worker sends a fixed diagnostic envelope. Preserve the
+    // engine's own text verbatim, including braces and the UTF-8 byte offset.
+    if let Some((byte, detail)) = status
+        .strip_prefix("正则表达式在字节 ")
+        .and_then(|value| value.strip_suffix('）'))
+        .and_then(|value| value.split_once(" 处有误（"))
+        .filter(|(byte, _)| byte.parse::<usize>().is_ok())
+    {
+        return crate::i18n::format("find.invalidRegex", &[("byte", &byte), ("detail", &detail)]);
     }
     if let Some((pos, total, wrapped)) = result_count(&status) {
         let scope = match status.split_once(" · ").unwrap().0 {
@@ -830,4 +855,30 @@ pub(in crate::app_shell) fn source_marks(s: &Shell, doc: &Rc<Document>) -> Vec<E
             d
         })
         .collect()
+}
+
+#[test]
+fn ui_language_preserves_search_classification_and_worker_details() {
+    use crate::i18n::Language;
+    let runtime = nsh_core::element::Runtime::default();
+    let _guard = runtime.enter();
+    let locale = nsh_core::prelude::global::<Language>();
+    let invalid = "正则表达式在字节 9 处有误（missing {byte}）";
+    let count = "选区 · 2/3 · 已回绕";
+    for language in [Language::Chinese, Language::English, Language::Chinese] {
+        locale.set(language);
+        assert!(invalid_search_pattern(invalid));
+        assert!(!invalid_search_pattern(count));
+        assert_eq!(match_count(count), "2 / 3");
+        let (error, wrapped) = match language {
+            Language::English => (
+                "Invalid regular expression at byte 9 (missing {byte})",
+                "Selection · 2/3 · Wrapped",
+            ),
+            Language::Chinese => (invalid, count),
+        };
+        assert_eq!(display_status(invalid.into()), error);
+        assert_eq!(display_status(count.into()), wrapped);
+        assert_eq!(display_status("文件夹{byte}.md".into()), "文件夹{byte}.md");
+    }
 }

@@ -252,10 +252,9 @@ pub(in crate::app_shell) fn sidebar_scope(s: &Shell) -> (bool, bool, String) {
         st.scoped.get(),
         st.has_scope.get(),
         if !st.has_scope.get() && !st.scoped.get() {
-            format!(
-                "{} · {} · 先选正文可限定选区",
-                doc.name(),
-                st.scope_summary(&doc)
+            crate::i18n::format(
+                "find.limitHint",
+                &[("name", &doc.name()), ("scope", &st.scope_summary(&doc))],
             )
         } else {
             format!("{} · {}", doc.name(), st.scope_summary(&doc))

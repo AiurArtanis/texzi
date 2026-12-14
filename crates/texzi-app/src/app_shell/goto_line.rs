@@ -18,7 +18,7 @@ mod tests;
 pub(super) const COMMAND: &str = "texzi.navigation.gotoLine";
 pub(super) const PANEL: &str = "line";
 
-const STALE_TARGET: &str = "活动文档已切换，请重新打开转到行/列";
+pub(super) const STALE_TARGET: &str = "活动文档已切换，请重新打开转到行/列";
 const INVALID_POSITION: &str = "请输入从 1 开始的行或行:列，例如 12 或 12:8";
 const CARD_TITLE: &str = "转到行与列";
 

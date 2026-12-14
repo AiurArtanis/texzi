@@ -23,7 +23,7 @@ use std::{
 };
 use texzi_search::{Hit, Navigation, Options};
 pub(super) use view::position as source_position;
-pub(super) use view::{overlay, source_marks, source_viewport};
+pub(super) use view::{display_status, overlay, source_marks, source_viewport};
 
 #[derive(PartialEq)]
 enum Intent {
@@ -976,7 +976,8 @@ pub(super) fn navigate(s: &Rc<Shell>, previous: bool) {
     if target(s).is_none() {
         let st = &s.find_panel;
         if st.query.get().is_empty() {
-            s.notice.set("请输入查找文字".into());
+            s.notice
+                .set(crate::i18n::text("findJob.enterSearchText").into());
             return;
         }
         let Some(doc) = s.current().filter(|d| d.editable_body_ready()) else {

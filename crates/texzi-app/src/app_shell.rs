@@ -6929,6 +6929,7 @@ const STATUS_INSET: f32 = 12.0;
 fn localized_status(message: &str) -> &str {
     match message {
         NO_PAGED_PREVIEW => crate::i18n::text("shell.noPreview"),
+        goto_line::STALE_TARGET => crate::i18n::text("goto.expired"),
         SAME_DOCUMENT_SPLIT_NOTICE => crate::i18n::text("shell.splitViews"),
         LARGE_IMPORT_COMPLETE => crate::i18n::text("shell.largeComplete"),
         LARGE_SOURCE_NO_HIGHLIGHT => crate::i18n::text("shell.largeNoHighlight"),

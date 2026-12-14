@@ -695,7 +695,7 @@ async fn recover_unresolved(shell: &Shell, doc: Option<&Rc<Document>>) -> Result
             (Some("copy"), Some(doc)) => {
                 message = match export_protected(shell, doc).await {
                     Ok(Some(path)) => {
-                        format!("独立副本已保存到 {}。原标签仍受保护。", display_path(&path))
+                        crate::i18n::format("handoff.savedCopy", &[("path", &display_path(&path))])
                     }
                     Ok(None) => {
                         crate::i18n::text("transfer.saveAsCanceledOriginalTabStillProtected").into()
@@ -1617,7 +1617,7 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
         }
         Payload::Settings { state, workspace } => {
             if !body.is_empty() {
-                return Err("设置标签交接包含意外的文档正文。".into());
+                return Err(crate::i18n::text("handoff.unexpectedText").into());
             }
             (None, attach_settings(shell, state, workspace.as_ref())?)
         }
@@ -1625,7 +1625,7 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
     let deadline = Instant::now() + HANDOFF_DEADLINE;
     while !mounted(shell, expected.as_ref()) {
         if Instant::now() >= deadline {
-            return Err("接收标签未能挂载".into());
+            return Err(crate::i18n::text("handoff.mount").into());
         }
         let _ = next_frame().await;
     }
@@ -1639,11 +1639,11 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
         match claim.decision().map_err(|error| error.to_string())? {
             Decision::Abort => {
                 let _ = claim.finish();
-                return Err("原窗口已取消交接".into());
+                return Err(crate::i18n::text("handoff.sourceCancelled").into());
             }
             Decision::Commit if !accepted => {
                 if !mounted(shell, expected.as_ref()) {
-                    return Err("接收标签已失效".into());
+                    return Err(crate::i18n::text("handoff.expired").into());
                 }
                 verify_settings_workspace(shell, claim.payload())?;
                 claim.accept().map_err(|error| error.to_string())?;
@@ -1680,7 +1680,7 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
                         let _ = claim.finish();
                         Ok(Received::Confirmed)
                     }
-                    Ok(Decision::Abort) => Err("标签交接已取消".into()),
+                    Ok(Decision::Abort) => Err(crate::i18n::text("handoff.aborted").into()),
                     Ok(Decision::Pending) => {
                         unreachable!("resolve_final waits for a terminal receipt")
                     }
@@ -1690,7 +1690,7 @@ async fn receive_inner(shell: &Rc<Shell>, token: Token) -> Result<Received, Stri
             _ => {}
         }
         if Instant::now() >= deadline {
-            return Err("原窗口未完成交接".into());
+            return Err(crate::i18n::text("handoff.incomplete").into());
         }
         let _ = next_frame().await;
     }
@@ -1709,13 +1709,13 @@ fn attach_settings(
     if let (Some(expected), Some(current)) = (scope, shell.root.get_untracked())
         && current.as_os_str() != expected.as_os_str()
     {
-        return Err("接收窗口已打开其他工作区。".into());
+        return Err(crate::i18n::text("handoff.workspaceMismatch").into());
     }
     // Scope and the imported drafts become observable together; no setting
     // action runs while the receiver is waiting for the final receipt.
     batch(|| -> Result<(), String> {
         if !shell.settings_view.receive_handoff(state, scope) {
-            return Err("设置标签状态无效。".into());
+            return Err(crate::i18n::text("handoff.invalidSettings").into());
         }
         shell.settings_view.set_transfer_pending(true);
         if let Some(scope) = scope {
@@ -1738,7 +1738,7 @@ fn verify_settings_workspace(shell: &Shell, payload: &Payload) -> Result<(), Str
             root.as_ref()
                 .is_some_and(|root| root.as_os_str() == expected.as_os_str())
         }) {
-            return Err("设置原工作区已从接收窗口移除。".into());
+            return Err(crate::i18n::text("handoff.removed").into());
         }
     }
     Ok(())
