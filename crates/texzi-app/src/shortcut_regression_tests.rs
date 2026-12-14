@@ -125,7 +125,19 @@ fn SourceRectangleFixture() -> impl IntoElement {
                 .into(),
         );
     }
+    let mut marks = Vec::new();
+    if tab == Some(TabCase::Wide) {
+        use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
+        let mut mark = EditorDecoration::default();
+        mark.range = EditorRange::new(EditorPosition::new(0, 1), EditorPosition::new(0, 2));
+        // Non-current Find class (find_panel::view::highlight_class(false)), no outline.
+        mark.class =
+            Some("bg-(--apricot-soft) underline decoration-(--apricot) decoration-1".into());
+        marks.push(mark);
+    }
     nsh_base::editor::editor()
+        .preserve_small_han_strokes(tab == Some(TabCase::Wide))
+        .decorations(marks)
         .styles(styles)
         .middle_button_rectangle(true)
         .soft_wrap(wrapped)
@@ -360,8 +372,17 @@ fn rectangle_session(
         ..Default::default()
     });
     WRAPPED_RECTANGLE.set(wrap_reverse.is_some());
-    core.mount_root(&Root::new::<SourceRectangleFixture>(|| ()));
+    let root = Root::new::<SourceRectangleFixture>(|| ());
+    if tab_case == Some(TabCase::Wide) {
+        let mut palette = nsh_core::element::Tokens::default();
+        palette.set_color("apricot-soft", AdaptiveColor::rgb(0x00ff00, 0x00ff00));
+        palette.set_color("apricot", AdaptiveColor::rgb(0xff0000, 0xff0000));
+        core.mount_root(&root.tokens(palette));
+    } else {
+        core.mount_root(&root);
+    }
 
+    let document_rows = RefCell::new(BTreeSet::new());
     let mut rows = None;
     let mut input = None;
     let mut keys = None;
@@ -388,6 +409,11 @@ fn rectangle_session(
                             labels.borrow_mut().insert(id, label);
                         }
                         MountItem::ViewProps { id, props } if tab_case.is_some() => {
+                            if props.native_id.as_deref().is_some_and(|name| {
+                                name.starts_with(nsh_base::editor::DOCUMENT_ROW_NATIVE_PREFIX)
+                            }) {
+                                document_rows.borrow_mut().insert(id);
+                            }
                             if props.test_id.as_deref() == Some("texzi.source.rectangle-selection")
                             {
                                 rows = Some(id);
@@ -514,6 +540,26 @@ fn rectangle_session(
                 .iter()
                 .map(|a| (a.index, a.width.0, a.height.0))
                 .collect();
+            if case == TabCase::Wide && !attachments.is_empty() {
+                assert!(document_rows.borrow().contains(&id));
+                let span = run
+                    .spans
+                    .iter()
+                    .find(|s| s.start == 1 && s.end == 2)
+                    .unwrap();
+                assert_eq!(
+                    span.style.background.unwrap().color,
+                    nsh_core::Color(0x00ff00ff)
+                );
+                assert!(span.style.decoration.underline);
+                assert_eq!(
+                    span.style.decoration_color,
+                    Some(nsh_core::Color(0xff0000ff))
+                );
+                assert_eq!(span.style.decoration_thickness, Some(px(1.0)));
+                assert!(run.background_at(0).is_none() && run.background_at(2).is_none());
+                eprintln!("tab-only span={span:?}");
+            }
             let name = labels
                 .borrow()
                 .get(&id)
