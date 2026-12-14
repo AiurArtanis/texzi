@@ -159,10 +159,14 @@ fn measure_viewport() {
             (initial.anchor(), initial.head())
         );
         assert_eq!(source.snapshot().unwrap().revision, revision);
-        let history = source
-            .inspect(|store, view| store.history_depth(store.view(view).unwrap().doc).unwrap());
-        assert_eq!(history, (0, 0));
-        SOURCE.with(|s| assert!(source.current_body().unwrap().to_utf8() == s.borrow().as_bytes()));
+        // The harness is outside Core's reactive scope between flushes.
+        // Inspect the same Store directly without subscribing the test thread.
+        source.inspect(|store, view| {
+            let doc = store.view(view).unwrap().doc;
+            assert_eq!(store.history_depth(doc).unwrap(), (0, 0));
+            let bytes = store.snapshot(doc).unwrap().body.to_utf8();
+            SOURCE.with(|s| assert!(bytes == s.borrow().as_bytes()));
+        });
     };
     check(&core, &m);
     sample(&core, &m, "head", [true, false]);
