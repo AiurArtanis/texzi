@@ -1,0 +1,591 @@
+//! Coordinates within a parser-identified block. Source ranges are logical
+//! UTF-8 bytes; rendered ranges are UTF-16 offsets from the view adapter.
+//! These coordinates belong to the snapshot used to construct the leaves.
+use std::ops::Range;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unit {
+    pub rich: Range<usize>,
+    pub source: Range<usize>,
+}
+
+/// Translate absolute logical source bytes by the distance between anchors.
+/// A span can precede either anchor; only arithmetic outside usize is invalid.
+pub fn shifted_range(source: &Range<usize>, old: usize, new: usize) -> Option<Range<usize>> {
+    if new >= old {
+        let delta = new - old;
+        Some(source.start.checked_add(delta)?..source.end.checked_add(delta)?)
+    } else {
+        let delta = old - new;
+        Some(source.start.checked_sub(delta)?..source.end.checked_sub(delta)?)
+    }
+}
+
+/// Parser-decoded text and the original bytes of each indivisible token.
+pub struct DecodedLeaf {
+    text: String,
+    units: Vec<(Range<usize>, Range<usize>)>,
+}
+
+fn entity(raw: &str) -> Option<String> {
+    // "&x&amp;" begins with two literal characters and ends with one entity.
+    let body = raw.strip_prefix('&')?.strip_suffix(';')?;
+    if let Some(number) = body.strip_prefix('#') {
+        let (digits, radix, max) = if let Some(hex) = number.strip_prefix(['x', 'X']) {
+            (hex, 16, 6)
+        } else {
+            (number, 10, 7)
+        };
+        let valid = !digits.is_empty()
+            && digits.len() <= max
+            && digits.bytes().all(|b| {
+                if radix == 16 {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
+                }
+            });
+        return valid.then(|| markdown::decode_numeric(digits, radix));
+    }
+    markdown::decode_named(body, true)
+}
+
+// A token owns all of its original bytes. An entity that expands to several
+// scalars has only two exact source boundaries, not invented interior offsets.
+fn decoded_atom(
+    raw: &str,
+    expected: &str,
+    start: usize,
+    code: bool,
+    table_code_pipe: bool,
+) -> Option<DecodedLeaf> {
+    start.checked_add(raw.len())?;
+    let mut units = Vec::new();
+    let (mut a, mut b) = (0, 0);
+    while a < raw.len() && b < expected.len() {
+        let tail = &raw[a..];
+        let (length, value) = if table_code_pipe && tail.starts_with("\\|") {
+            // GFM removes a pipe's escape before interpreting a code span in
+            // a table cell. This exception does not apply to ordinary code.
+            (2, "|".into())
+        } else if !code
+            && tail.starts_with('\\')
+            && tail.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation)
+        {
+            (2, tail[1..2].to_owned())
+        } else if !code && tail.starts_with('&') {
+            tail.as_bytes()
+                .iter()
+                .take(33)
+                .position(|&b| b == b';')
+                .and_then(|at| entity(&tail[..=at]).map(|v| (at + 1, v)))
+                .unwrap_or_else(|| (1, "&".into()))
+        } else if tail.starts_with("\r\n") && !expected[b..].starts_with("\r\n") {
+            (2, "\n".into())
+        } else {
+            let ch = tail.chars().next()?;
+            (ch.len_utf8(), ch.to_string())
+        };
+        if expected[b..].starts_with(&value) {
+            units.push((b..b + value.len(), start + a..start + a + length));
+            b += value.len();
+            a += length;
+            continue;
+        }
+        // mdast removes quote/list continuation prefixes. Map each remaining
+        // line independently; never attach those structural bytes to text.
+        if a == 0 || raw[..a].ends_with('\n') {
+            let line_end = tail.find('\n').unwrap_or(tail.len());
+            let mut found = None;
+            for (skip, _) in tail[..line_end].char_indices() {
+                if !tail[..skip]
+                    .bytes()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'>'))
+                {
+                    break;
+                }
+                if skip > 0 && expected[b..].starts_with(tail[skip..].chars().next()?) {
+                    if let Some(rest) = decoded_atom(
+                        &tail[skip..],
+                        &expected[b..],
+                        start + a + skip,
+                        code,
+                        table_code_pipe,
+                    ) {
+                        found = Some((skip, rest));
+                        break;
+                    }
+                }
+            }
+            if let Some((_, rest)) = found {
+                units.extend(
+                    rest.units
+                        .into_iter()
+                        .map(|(r, s)| (b + r.start..b + r.end, s)),
+                );
+                return Some(DecodedLeaf {
+                    text: expected.into(),
+                    units,
+                });
+            }
+        }
+        return None;
+    }
+    (a == raw.len() && b == expected.len()).then(|| DecodedLeaf {
+        text: expected.into(),
+        units,
+    })
+}
+
+/// Remove only the indentation owned by the opening fence. Spaces beyond
+/// that indentation are real code, even on lines with identical text.
+fn indented_fence_atom(
+    body: &str,
+    value: &str,
+    start: usize,
+    indent: usize,
+) -> Option<DecodedLeaf> {
+    let mut lines = value.split_inclusive('\n');
+    let mut units = Vec::new();
+    let (mut source_at, mut visible_at) = (start, 0);
+    for line in body.split_inclusive('\n') {
+        // mdast's terminal LF can be followed by a physical line that contains
+        // only the opening fence's indentation. That line owns no glyph.
+        let expected = lines.next().unwrap_or_default();
+        let skip = line.bytes().take(indent).take_while(|b| *b == b' ').count();
+        let content = &line[skip..];
+        if content != expected
+            && content
+                .strip_suffix("\r\n")
+                .zip(expected.strip_suffix('\n'))
+                .is_none_or(|(a, b)| a != b)
+        {
+            return None;
+        }
+        let atom = decoded_atom(content, expected, source_at + skip, true, false)?;
+        units.extend(
+            atom.units
+                .into_iter()
+                .map(|(range, source)| (visible_at + range.start..visible_at + range.end, source)),
+        );
+        visible_at += expected.len();
+        source_at += line.len();
+    }
+    lines.next().is_none().then(|| DecodedLeaf {
+        text: value.to_owned(),
+        units,
+    })
+}
+
+impl DecodedLeaf {
+    pub fn prose(raw: &str, rendered: &str, source_start: usize) -> Option<Self> {
+        decoded_atom(raw, rendered, source_start, false, false)
+    }
+
+    pub fn literal(raw: &str, source_start: usize) -> Option<Self> {
+        decoded_atom(raw, raw, source_start, true, false)
+    }
+
+    /// Ranges in the rendered leaf (UTF-8), paired with absolute source bytes.
+    pub fn into_byte_units(self) -> Vec<(Range<usize>, Range<usize>)> {
+        self.units
+    }
+
+    pub fn inline_code(
+        raw: &str,
+        rendered: &str,
+        source_start: usize,
+        table_cell: bool,
+    ) -> Option<Self> {
+        source_start.checked_add(raw.len())?;
+        let run = raw.bytes().take_while(|b| *b == b'`').count();
+        let body = raw.get(run..raw.len().checked_sub(run)?)?;
+        // CommonMark strips one surrounding space if the code is not all
+        // spaces. Its line endings become spaces inside an inline span.
+        let normalized = body.replace("\r\n", " ").replace(['\n', '\r'], " ");
+        let trim = normalized.starts_with(' ')
+            && normalized.ends_with(' ')
+            && normalized.trim_matches(' ').len() > 0;
+        let (body, at) = if trim {
+            (
+                body.get(1..body.len().checked_sub(1)?)?,
+                source_start + run + 1,
+            )
+        } else {
+            (body, source_start + run)
+        };
+        let mut atom = decoded_atom(body, rendered, at, true, table_cell);
+        if atom.is_none() && !body.contains('\r') {
+            let flattened = body.replace('\n', " ");
+            atom = decoded_atom(&flattened, rendered, at, true, table_cell);
+        }
+        atom
+    }
+
+    pub fn block_code(
+        raw: &str,
+        rendered: &str,
+        source_start: usize,
+        indent: usize,
+    ) -> Option<Self> {
+        source_start.checked_add(raw.len())?;
+        let first = raw.split('\n').next()?;
+        let trimmed = first.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let body_start = raw.find('\n')? + 1;
+            let last_line = raw.rfind('\n').map_or(body_start, |at| at + 1);
+            let closing = raw[last_line..].trim_start_matches([' ', '\t', '>']);
+            let marker = trimmed.as_bytes()[0];
+            let run = trimmed.bytes().take_while(|b| *b == marker).count();
+            let closing_run = closing.bytes().take_while(|b| *b == marker).count();
+            let closed = closing_run >= run && closing[closing_run..].trim().is_empty();
+            let body_end = if closed {
+                last_line.saturating_sub(1)
+            } else {
+                raw.len()
+            };
+            let body = raw.get(body_start..body_end.max(body_start))?;
+            let body = body.strip_suffix('\r').unwrap_or(body);
+            let at = source_start + body_start;
+            if indent == 0 {
+                Some(decoded_atom(body, rendered, at, true, false)?)
+            } else {
+                Some(
+                    indented_fence_atom(body, rendered, at, indent)
+                        .or_else(|| decoded_atom(body, rendered, at, true, false))?,
+                )
+            }
+        } else {
+            // Indented code owns only the content after each line's
+            // indentation. Bind lines independently to retain indentation.
+            let mut units = Vec::new();
+            let (mut offset, mut visible) = (source_start, 0);
+            for line in raw.split_inclusive('\n') {
+                let indent = if line.starts_with('\t') {
+                    1
+                } else {
+                    line.bytes().take_while(|b| *b == b' ').count().min(4)
+                };
+                let body = &line[indent..];
+                let remaining = rendered.get(visible..)?;
+                let length = body.len().min(remaining.len());
+                let atom = decoded_atom(
+                    body.get(..length)?,
+                    remaining.get(..length)?,
+                    offset + indent,
+                    true,
+                    false,
+                )?;
+                units.extend(
+                    atom.units
+                        .into_iter()
+                        .map(|(r, s)| (visible + r.start..visible + r.end, s)),
+                );
+                visible += length;
+                offset += line.len();
+                if visible == rendered.len() {
+                    break;
+                }
+            }
+            (visible == rendered.len()).then(|| Self {
+                text: rendered.to_owned(),
+                units,
+            })
+        }
+    }
+}
+
+/// Bind parser-owned leaves to view leaves in document order. Each view
+/// leaf supplies its starting UTF-16 position, including gaps for nodes.
+/// An entity split across view leaves grants no interior offset.
+pub fn bind_text(
+    leaves: &[(usize, impl AsRef<str>)],
+    decoded: Vec<DecodedLeaf>,
+) -> Option<Vec<Unit>> {
+    if !leaves
+        .iter()
+        .flat_map(|(_, t)| t.as_ref().bytes())
+        .eq(decoded.iter().flat_map(|a| a.text.bytes()))
+    {
+        return None;
+    }
+    let mut source_units = Vec::new();
+    let mut before = 0;
+    for atom in decoded {
+        for (r, source) in atom.units {
+            source_units.push((before + r.start..before + r.end, source));
+        }
+        before += atom.text.len();
+    }
+    let mut units = Vec::new();
+    let mut source_units = source_units.into_iter().peekable();
+    let mut before = 0;
+    for (at, text) in leaves {
+        let text = text.as_ref();
+        let end = before + text.len();
+        let mut byte = 0;
+        let mut rich = *at;
+        // Text leaves and decoded units both follow visible byte order.
+        // Visit each unit once and count UTF-16 only over new bytes.
+        while source_units.peek().is_some_and(|(r, _)| r.start < end) {
+            let (r, source) = source_units.next().unwrap();
+            if r.end > end {
+                // An entity spanning leaves has no exact per-leaf mapping.
+                continue;
+            }
+            let start = r.start - before;
+            let stop = r.end - before;
+            rich += text[byte..start].encode_utf16().count();
+            let rich_start = rich;
+            rich += text[start..stop].encode_utf16().count();
+            units.push(Unit {
+                rich: rich_start..rich,
+                source,
+            });
+            byte = stop;
+        }
+        before = end;
+    }
+    Some(units)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmapped {
+    /// Source markup, a view gap, or a coordinate outside this block.
+    NoOwnedBoundary,
+    /// Inside one scalar, source spelling, or inline object.
+    InsideUnit,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Position {
+    /// A text edge with exactly one matching offset in the other domain.
+    Exact(usize),
+    /// Object-only edge, synthetic caret, or distinct spellings at one view
+    /// boundary. Editing requires the owning object or verified source intent.
+    BoundaryOnly(Vec<usize>),
+    Unmappable(Unmapped),
+}
+
+impl Position {
+    /// Actual edges for the caller's source witnesses. These are candidates,
+    /// never nearest positions or permission to edit by choosing the first.
+    pub fn into_candidates(self) -> Vec<usize> {
+        match self {
+            Self::Exact(value) => vec![value],
+            Self::BoundaryOnly(values) => values,
+            Self::Unmappable(_) => Vec::new(),
+        }
+    }
+
+    /// A unique destination for a caret, including an object's outer edge.
+    /// Equal-looking text and distinct destinations are never tie breakers.
+    pub fn sole_boundary(&self) -> Option<usize> {
+        match self {
+            Self::Exact(value) => Some(*value),
+            Self::BoundaryOnly(values) if values.len() == 1 => Some(values[0]),
+            _ => None,
+        }
+    }
+}
+
+/// Both runs are in document order in each coordinate space. Objects are
+/// separate so text and adjacent objects can supply distinct boundary
+/// witnesses without sorting, coalescing, or changing their provenance.
+pub struct UnitEdges<'a> {
+    text: &'a [Unit],
+    objects: &'a [Unit],
+}
+
+impl<'a> UnitEdges<'a> {
+    pub fn new(text: &'a [Unit], objects: &'a [Unit]) -> Self {
+        Self { text, objects }
+    }
+
+    /// Rendered UTF-16 offset to logical source byte(s).
+    pub fn to_source(&self, rich: usize) -> Position {
+        self.resolve(rich, |unit| (&unit.rich, &unit.source))
+    }
+
+    /// Logical source byte to rendered UTF-16 offset(s).
+    pub fn to_rich(&self, source: usize) -> Position {
+        self.resolve(source, |unit| (&unit.source, &unit.rich))
+    }
+
+    fn resolve(&self, at: usize, axes: fn(&Unit) -> (&Range<usize>, &Range<usize>)) -> Position {
+        let mut first = None;
+        let mut additional = Vec::new();
+        let mut text_edge = false;
+        let mut reason = Unmapped::NoOwnedBoundary;
+        for (run, is_text) in [(self.text, true), (self.objects, false)] {
+            let i = run.partition_point(|unit| axes(unit).0.end < at);
+            for unit in &run[i..] {
+                let (from, to) = axes(unit);
+                if from.start > at {
+                    break;
+                }
+                if from.start < at && at < from.end {
+                    reason = Unmapped::InsideUnit;
+                }
+                for (edge, destination) in [(from.start, to.start), (from.end, to.end)] {
+                    if edge != at {
+                        continue;
+                    }
+                    text_edge |= is_text && !from.is_empty() && !to.is_empty();
+                    if let Some(value) = first {
+                        if value != destination && !additional.contains(&destination) {
+                            additional.push(destination);
+                        }
+                    } else {
+                        first = Some(destination);
+                    }
+                }
+            }
+        }
+        match first {
+            None => Position::Unmappable(reason),
+            Some(value) if text_edge && additional.is_empty() => Position::Exact(value),
+            Some(value) => {
+                additional.insert(0, value);
+                Position::BoundaryOnly(additional)
+            }
+        }
+    }
+
+    /// Rendered unit under the offset. Used with both edges for whole-object
+    /// operations, and never to invent an offset inside its source spelling.
+    pub fn unit_at(&self, rich: usize) -> Option<&'a Unit> {
+        [self.text, self.objects].into_iter().find_map(|run| {
+            let i = run.partition_point(|unit| unit.rich.end <= rich);
+            run.get(i).filter(|unit| unit.rich.contains(&rich))
+        })
+    }
+
+    /// Rendered envelope of complete units contained in a source span.
+    /// This query does not claim structural bytes between the units.
+    pub fn covered_rich_span(&self, source: &Range<usize>) -> Option<Range<usize>> {
+        let mut first = usize::MAX;
+        let mut end = 0;
+        for run in [self.text, self.objects] {
+            let i = run.partition_point(|unit| unit.source.end <= source.start);
+            for unit in run[i..]
+                .iter()
+                .take_while(|unit| unit.source.start < source.end)
+            {
+                if unit.source.start >= source.start && unit.source.end <= source.end {
+                    first = first.min(unit.rich.start);
+                    end = end.max(unit.rich.end);
+                }
+            }
+        }
+        (first < end).then_some(first..end)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_spelling_scalar_and_surrogate_interiors_do_not_map() {
+        let raw = "A&x&amp;&#x1F600;&NotEqualTilde;Z";
+        let visible = "A&x&😀≂\u{338}Z";
+        let leaf = DecodedLeaf::prose(raw, visible, 10).unwrap();
+        let units = bind_text(&[(1, visible)], vec![leaf]).unwrap();
+        let edges = UnitEdges::new(&units, &[]);
+        // &x is literal; the following &amp; occupies source 13..18.
+        assert_eq!(edges.to_source(3), Position::Exact(12));
+        assert_eq!(edges.to_source(4), Position::Exact(13));
+        assert_eq!(edges.to_source(5), Position::Exact(18));
+        assert_eq!(
+            edges.to_rich(14),
+            Position::Unmappable(Unmapped::InsideUnit)
+        );
+        // The surrogate pair and the two scalar HTML entity each own one spelling.
+        assert_eq!(
+            edges.to_source(6),
+            Position::Unmappable(Unmapped::InsideUnit)
+        );
+        assert_eq!(edges.to_source(7), Position::Exact(27));
+        assert_eq!(
+            edges.to_source(8),
+            Position::Unmappable(Unmapped::InsideUnit)
+        );
+        assert_eq!(edges.to_source(9), Position::Exact(42));
+        assert_eq!(edges.to_rich(42), Position::Exact(9));
+        assert_eq!(
+            edges.to_rich(9),
+            Position::Unmappable(Unmapped::NoOwnedBoundary)
+        );
+    }
+
+    #[test]
+    fn repeated_marked_text_uses_its_own_span_and_preserves_selection_direction() {
+        // aa**aa**aa: the same visible pair belongs to three distinct spans.
+        let decoded = [0, 4, 8].map(|pos| DecodedLeaf::prose("aa", "aa", pos).unwrap());
+        let units = bind_text(&[(1, "aa"), (3, "aa"), (5, "aa")], decoded.into()).unwrap();
+        let edges = UnitEdges::new(&units, &[]);
+        assert_eq!(edges.to_source(3), Position::BoundaryOnly(vec![2, 4]));
+        assert_eq!(edges.to_source(5), Position::BoundaryOnly(vec![6, 8]));
+        assert_eq!(edges.to_source(3).sole_boundary(), None);
+        let backward = [9, 1].map(|source| edges.to_rich(source).sole_boundary().unwrap());
+        assert_eq!(backward, [6, 2]);
+        assert_eq!(
+            backward.map(|rich| edges.to_source(rich)),
+            [Position::Exact(9), Position::Exact(1)]
+        );
+        assert_eq!(
+            edges.to_rich(3),
+            Position::Unmappable(Unmapped::NoOwnedBoundary)
+        );
+    }
+
+    #[test]
+    fn only_whole_objects_have_source_witnesses_and_adjacent_edges_stay_distinct() {
+        let objects = [
+            Unit {
+                rich: 2..3,
+                source: 3..15,
+            },
+            Unit {
+                rich: 3..4,
+                source: 18..25,
+            },
+        ];
+        let edges = UnitEdges::new(&[], &objects);
+        assert_eq!(edges.to_source(2), Position::BoundaryOnly(vec![3]));
+        assert_eq!(edges.to_source(3), Position::BoundaryOnly(vec![15, 18]));
+        assert_eq!(edges.to_rich(18), Position::BoundaryOnly(vec![3]));
+        assert_eq!(edges.to_rich(9), Position::Unmappable(Unmapped::InsideUnit));
+        assert_eq!(edges.covered_rich_span(&(4..15)), None);
+        assert_eq!(edges.unit_at(3), Some(&objects[1]));
+        // One authored byte can border two distinct rendered blocks.
+        let text = [
+            Unit {
+                rich: 1..2,
+                source: 0..1,
+            },
+            Unit {
+                rich: 5..6,
+                source: 1..2,
+            },
+        ];
+        let mapping = UnitEdges::new(&text, &[]).to_rich(1);
+        assert_eq!(mapping, Position::BoundaryOnly(vec![2, 5]));
+        assert_eq!(mapping.sole_boundary(), None);
+    }
+
+    #[test]
+    fn table_pipe_and_ordinary_code_have_distinct_authored_boundaries() {
+        let raw = r#"`a\|b`"#;
+        let table = DecodedLeaf::inline_code(raw, "a|b", 0, true).unwrap();
+        let plain = DecodedLeaf::inline_code(raw, r"a\|b", 0, false).unwrap();
+        assert_eq!(table.into_byte_units()[1], (1..2, 2..4));
+        assert_eq!(plain.into_byte_units()[1], (1..2, 2..3));
+        assert_eq!(
+            DecodedLeaf::prose(r"\*", "*", 6).unwrap().into_byte_units(),
+            vec![(0..1, 6..8)]
+        );
+        assert!(DecodedLeaf::prose("&amp;", "amp;", 0).is_none());
+    }
+}

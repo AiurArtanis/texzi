@@ -4,11 +4,8 @@ use markdown::mdast;
 use nsh_base::rich_editor::model::Node;
 use std::ops::Range;
 
-#[derive(Clone, Debug)]
-pub(super) struct Unit {
-    pub rich: Range<usize>,
-    pub source: Range<usize>,
-}
+pub(super) use texzi_markdown::mapping::Unit;
+use texzi_markdown::mapping::{DecodedLeaf, UnitEdges, bind_text};
 
 #[derive(Clone, Default)]
 pub(super) struct TextMap {
@@ -17,268 +14,59 @@ pub(super) struct TextMap {
     pub(super) wiki: Vec<super::wiki_projection::VisibleWiki>,
 }
 
-struct Atom {
-    text: String,
-    units: Vec<(Range<usize>, Range<usize>)>,
-}
-
-fn entity(raw: &str) -> Option<String> {
-    let ast = super::parse_import_gfm(raw).ok()?;
-    let [mdast::Node::Paragraph(p)] = ast.children()?.as_slice() else {
-        return None;
-    };
-    let [mdast::Node::Text(t)] = p.children.as_slice() else {
-        return None;
-    };
-    (t.value != raw).then(|| t.value.clone())
-}
-
-// A token owns all of its original bytes. An entity that expands to several
-// scalars has only two exact source boundaries, not invented interior offsets.
-fn decoded_atom(
-    raw: &str,
-    expected: &str,
-    start: usize,
-    code: bool,
-    table_code_pipe: bool,
-) -> Option<Atom> {
-    let mut units = Vec::new();
-    let (mut a, mut b) = (0, 0);
-    while a < raw.len() && b < expected.len() {
-        let tail = &raw[a..];
-        let (length, value) = if table_code_pipe && tail.starts_with("\\|") {
-            // GFM removes a pipe's escape before interpreting a code span in
-            // a table cell. This exception does not apply to ordinary code.
-            (2, "|".into())
-        } else if !code
-            && tail.starts_with('\\')
-            && tail.as_bytes().get(1).is_some_and(u8::is_ascii_punctuation)
-        {
-            (2, tail[1..2].to_owned())
-        } else if !code && tail.starts_with('&') {
-            tail.find(';')
-                .filter(|at| *at <= 64)
-                .and_then(|at| entity(&tail[..=at]).map(|v| (at + 1, v)))
-                .unwrap_or_else(|| (1, "&".into()))
-        } else if tail.starts_with("\r\n") && !expected[b..].starts_with("\r\n") {
-            (2, "\n".into())
-        } else {
-            let ch = tail.chars().next()?;
-            (ch.len_utf8(), ch.to_string())
-        };
-        if expected[b..].starts_with(&value) {
-            units.push((b..b + value.len(), start + a..start + a + length));
-            b += value.len();
-            a += length;
-            continue;
-        }
-        // mdast removes quote/list continuation prefixes. Map each remaining
-        // line independently; never attach those structural bytes to text.
-        if a == 0 || raw[..a].ends_with('\n') {
-            let line_end = tail.find('\n').unwrap_or(tail.len());
-            let mut found = None;
-            for (skip, _) in tail[..line_end].char_indices() {
-                if !tail[..skip]
-                    .bytes()
-                    .all(|b| matches!(b, b' ' | b'\t' | b'>'))
-                {
-                    break;
-                }
-                if skip > 0 && expected[b..].starts_with(tail[skip..].chars().next()?) {
-                    if let Some(rest) = decoded_atom(
-                        &tail[skip..],
-                        &expected[b..],
-                        start + a + skip,
-                        code,
-                        table_code_pipe,
-                    ) {
-                        found = Some((skip, rest));
-                        break;
-                    }
-                }
-            }
-            if let Some((_, rest)) = found {
-                units.extend(
-                    rest.units
-                        .into_iter()
-                        .map(|(r, s)| (b + r.start..b + r.end, s)),
-                );
-                return Some(Atom {
-                    text: expected.into(),
-                    units,
-                });
-            }
-        }
-        return None;
-    }
-    (a == raw.len() && b == expected.len()).then(|| Atom {
-        text: expected.into(),
-        units,
-    })
-}
-
 /// Source and rendered byte boundaries for unescaped syntax within one text leaf.
 pub(super) fn text_units(
     text: &mdast::Text,
     source: &str,
 ) -> Option<Vec<(Range<usize>, Range<usize>)>> {
     let at = text.position.as_ref()?;
-    decoded_atom(
+    DecodedLeaf::prose(
         source.get(at.start.offset..at.end.offset)?,
         &text.value,
         at.start.offset,
-        false,
-        false,
     )
-    .map(|atom| atom.units)
+    .map(DecodedLeaf::into_byte_units)
 }
 
-/// Remove only the indentation owned by the opening fence. Spaces beyond
-/// that indentation are real code, even on lines with identical text.
-fn indented_fence_atom(body: &str, value: &str, start: usize, indent: usize) -> Option<Atom> {
-    let mut lines = value.split_inclusive('\n');
-    let mut units = Vec::new();
-    let (mut source_at, mut visible_at) = (start, 0);
-    for line in body.split_inclusive('\n') {
-        // mdast's terminal LF can be followed by a physical line that contains
-        // only the opening fence's indentation. That line owns no glyph.
-        let expected = lines.next().unwrap_or_default();
-        let skip = line.bytes().take(indent).take_while(|b| *b == b' ').count();
-        let content = &line[skip..];
-        if content != expected
-            && content
-                .strip_suffix("\r\n")
-                .zip(expected.strip_suffix('\n'))
-                .is_none_or(|(a, b)| a != b)
-        {
-            return None;
-        }
-        let atom = decoded_atom(content, expected, source_at + skip, true, false)?;
-        units.extend(
-            atom.units
-                .into_iter()
-                .map(|(range, source)| (visible_at + range.start..visible_at + range.end, source)),
-        );
-        visible_at += expected.len();
-        source_at += line.len();
-    }
-    lines.next().is_none().then(|| Atom {
-        text: value.to_owned(),
-        units,
-    })
-}
-
-fn atoms(node: &mdast::Node, source: &str, out: &mut Vec<Atom>, in_table_cell: bool) -> Option<()> {
+fn atoms(
+    node: &mdast::Node,
+    source: &str,
+    out: &mut Vec<DecodedLeaf>,
+    in_table_cell: bool,
+) -> Option<()> {
     let p = node.position();
     let atom = match node {
         mdast::Node::InlineMath(m) if super::equations::inline_latex(source, m).is_none() => {
             let p = p?;
             let raw = source.get(p.start.offset..p.end.offset)?;
-            Some(decoded_atom(raw, raw, p.start.offset, true, false)?)
+            Some(DecodedLeaf::literal(raw, p.start.offset)?)
         }
         mdast::Node::Text(t) => {
             let p = p?;
-            Some(decoded_atom(
+            Some(DecodedLeaf::prose(
                 source.get(p.start.offset..p.end.offset)?,
                 &t.value,
                 p.start.offset,
-                false,
-                false,
             )?)
         }
         mdast::Node::InlineCode(c) => {
             let p = p?;
-            let raw = source.get(p.start.offset..p.end.offset)?;
-            let run = raw.bytes().take_while(|b| *b == b'`').count();
-            let body = raw.get(run..raw.len().checked_sub(run)?)?;
-            // CommonMark strips one surrounding space if the code is not all
-            // spaces. Its line endings become spaces inside an inline span.
-            let normalized = body.replace("\r\n", " ").replace(['\n', '\r'], " ");
-            let trim = normalized.starts_with(' ')
-                && normalized.ends_with(' ')
-                && normalized.trim_matches(' ').len() > 0;
-            let (body, at) = if trim {
-                (
-                    body.get(1..body.len().checked_sub(1)?)?,
-                    p.start.offset + run + 1,
-                )
-            } else {
-                (body, p.start.offset + run)
-            };
-            let mut atom = decoded_atom(body, &c.value, at, true, in_table_cell);
-            if atom.is_none() && !body.contains('\r') {
-                let flattened = body.replace('\n', " ");
-                atom = decoded_atom(&flattened, &c.value, at, true, in_table_cell);
-            }
-            Some(atom?)
+            Some(DecodedLeaf::inline_code(
+                source.get(p.start.offset..p.end.offset)?,
+                &c.value,
+                p.start.offset,
+                in_table_cell,
+            )?)
         }
         mdast::Node::Code(c) => {
             let p = p?;
-            let raw = source.get(p.start.offset..p.end.offset)?;
-            let first = raw.split('\n').next()?;
-            let trimmed = first.trim_start();
-            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-                let body_start = raw.find('\n')? + 1;
-                let last_line = raw.rfind('\n').map_or(body_start, |at| at + 1);
-                let closing = raw[last_line..].trim_start_matches([' ', '\t', '>']);
-                let marker = trimmed.as_bytes()[0];
-                let run = trimmed.bytes().take_while(|b| *b == marker).count();
-                let closing_run = closing.bytes().take_while(|b| *b == marker).count();
-                let closed = closing_run >= run && closing[closing_run..].trim().is_empty();
-                let body_end = if closed {
-                    last_line.saturating_sub(1)
-                } else {
-                    raw.len()
-                };
-                let body = raw.get(body_start..body_end.max(body_start))?;
-                let body = body.strip_suffix('\r').unwrap_or(body);
-                let at = p.start.offset + body_start;
-                let indent = super::top_level_fence_indent(source, p.start.offset);
-                if indent == 0 {
-                    Some(decoded_atom(body, &c.value, at, true, false)?)
-                } else {
-                    Some(
-                        indented_fence_atom(body, &c.value, at, indent)
-                            .or_else(|| decoded_atom(body, &c.value, at, true, false))?,
-                    )
-                }
-            } else {
-                // Indented code owns only the content after each line's
-                // indentation. Bind lines independently to retain indentation.
-                let mut units = Vec::new();
-                let (mut offset, mut visible) = (p.start.offset, 0);
-                for line in raw.split_inclusive('\n') {
-                    let indent = if line.starts_with('\t') {
-                        1
-                    } else {
-                        line.bytes().take_while(|b| *b == b' ').count().min(4)
-                    };
-                    let body = &line[indent..];
-                    let remaining = &c.value[visible..];
-                    let length = body.len().min(remaining.len());
-                    let atom = decoded_atom(
-                        &body[..length],
-                        &remaining[..length],
-                        offset + indent,
-                        true,
-                        false,
-                    )?;
-                    units.extend(
-                        atom.units
-                            .into_iter()
-                            .map(|(r, s)| (visible + r.start..visible + r.end, s)),
-                    );
-                    visible += length;
-                    offset += line.len();
-                    if visible == c.value.len() {
-                        break;
-                    }
-                }
-                (visible == c.value.len()).then(|| Atom {
-                    text: c.value.clone(),
-                    units,
-                })
-            }
+            let indent = super::top_level_fence_indent(source, p.start.offset);
+            Some(DecodedLeaf::block_code(
+                source.get(p.start.offset..p.end.offset)?,
+                &c.value,
+                p.start.offset,
+                indent,
+            )?)
         }
         // Images and hard breaks have rich node positions but no text leaf.
         mdast::Node::Image(_) | mdast::Node::Break(_) => None,
@@ -304,14 +92,34 @@ fn atoms(node: &mdast::Node, source: &str, out: &mut Vec<Atom>, in_table_cell: b
 
 impl TextMap {
     pub(super) fn shift_source(&mut self, bytes: usize) {
-        for hit in &mut self.wiki {
-            hit.link.source.start += bytes;
-            hit.link.source.end += bytes;
+        self.shift_source_between(0, bytes)
+            .expect("source spans fit in the containing document");
+    }
+
+    pub(super) fn shift_source_between(&mut self, old: usize, new: usize) -> Option<()> {
+        if old == new {
+            return Some(());
         }
-        for unit in &mut self.units {
-            unit.source.start += bytes;
-            unit.source.end += bytes;
+        let shift = |s: &Range<usize>| texzi_markdown::mapping::shifted_range(s, old, new);
+        // Check every span before changing the first one. The rich coordinates
+        // are block-local, and all wiki target/label offsets are link-local.
+        for span in self
+            .units
+            .iter()
+            .map(|u| &u.source)
+            .chain(self.wiki.iter().map(|hit| &hit.link.source))
+        {
+            shift(span)?;
         }
+        for span in self
+            .units
+            .iter_mut()
+            .map(|u| &mut u.source)
+            .chain(self.wiki.iter_mut().map(|hit| &mut hit.link.source))
+        {
+            *span = shift(span)?;
+        }
+        Some(())
     }
 
     pub fn build(
@@ -325,13 +133,12 @@ impl TextMap {
         let mut parsed = Vec::new();
         if opaque {
             let raw = &source[span.clone()];
-            if let Some(atom) = decoded_atom(raw, raw, span.start, true, false) {
+            if let Some(atom) = DecodedLeaf::literal(raw, span.start) {
                 parsed.push(atom);
             }
         } else if atoms(ast, source, &mut parsed, false).is_none() {
             return Self::default();
         }
-        let visible: String = parsed.iter().map(|a| a.text.as_str()).collect();
         let mut leaves = Vec::new();
         node.descendants(&mut |n, at, _, _| {
             if let Some(text) = n.text() {
@@ -339,45 +146,9 @@ impl TextMap {
             }
             true
         });
-        if leaves.iter().map(|(_, t)| t.as_str()).collect::<String>() != visible {
+        let Some(mut units) = bind_text(&leaves, parsed) else {
             return Self::default();
-        }
-        let mut source_units = Vec::new();
-        let mut before = 0;
-        for atom in parsed {
-            for (r, source) in atom.units {
-                source_units.push((before + r.start..before + r.end, source));
-            }
-            before += atom.text.len();
-        }
-        let mut units = Vec::new();
-        let mut source_units = source_units.into_iter().peekable();
-        let mut before = 0;
-        for (at, text) in leaves {
-            let end = before + text.len();
-            let mut byte = 0;
-            let mut rich = at;
-            // Text leaves and decoded units both follow visible byte order.
-            // Visit each unit once and count UTF-16 only over new bytes.
-            while source_units.peek().is_some_and(|(r, _)| r.start < end) {
-                let (r, source) = source_units.next().unwrap();
-                if r.end > end {
-                    // An entity spanning leaves has no exact per-leaf mapping.
-                    continue;
-                }
-                let start = r.start - before;
-                let stop = r.end - before;
-                rich += text[byte..start].encode_utf16().count();
-                let rich_start = rich;
-                rich += text[start..stop].encode_utf16().count();
-                units.push(Unit {
-                    rich: rich_start..rich,
-                    source,
-                });
-                byte = stop;
-            }
-            before = end;
-        }
+        };
         fn inline_atoms(
             node: &mdast::Node,
             source: &str,
@@ -469,65 +240,25 @@ impl TextMap {
         }
     }
 
-    pub fn source_positions(&self, rich: usize) -> Vec<usize> {
-        let mut out = Vec::new();
-        // Text leaves and appended inline atoms are each in document order.
-        // Visit the touching edges in their original order, including both
-        // sides when Markdown maps one rich position to two source boundaries.
-        let (text, atoms) = self.units.split_at(self.inline_start);
-        for run in [text, atoms] {
-            let i = run.partition_point(|unit| unit.rich.end < rich);
-            for unit in run[i..].iter().take_while(|unit| unit.rich.start <= rich) {
-                if unit.rich.start == rich && !out.contains(&unit.source.start) {
-                    out.push(unit.source.start);
-                }
-                if unit.rich.end == rich && !out.contains(&unit.source.end) {
-                    out.push(unit.source.end);
-                }
-            }
-        }
-        out
+    fn edges(&self) -> UnitEdges<'_> {
+        let (text, objects) = self.units.split_at(self.inline_start);
+        UnitEdges::new(text, objects)
     }
 
-    /// The actual rendered character at a UTF-16 offset, without choosing
-    /// either side's source boundary when two resources touch.
+    pub fn source_positions(&self, rich: usize) -> Vec<usize> {
+        self.edges().to_source(rich).into_candidates()
+    }
+
     pub(super) fn unit_at(&self, rich: usize) -> Option<&Unit> {
-        let (text, atoms) = self.units.split_at(self.inline_start);
-        [text, atoms].into_iter().find_map(|run| {
-            let i = run.partition_point(|unit| unit.rich.end <= rich);
-            run.get(i).filter(|unit| unit.rich.contains(&rich))
-        })
+        self.edges().unit_at(rich)
     }
 
     pub(super) fn rich_span_of_source(&self, source: &Range<usize>) -> Option<Range<usize>> {
-        let (text, atoms) = self.units.split_at(self.inline_start);
-        let mut first = usize::MAX;
-        let mut end = 0;
-        for run in [text, atoms] {
-            let i = run.partition_point(|unit| unit.source.end <= source.start);
-            for unit in run[i..]
-                .iter()
-                .take_while(|unit| unit.source.start < source.end)
-            {
-                if unit.source.start >= source.start && unit.source.end <= source.end {
-                    first = first.min(unit.rich.start);
-                    end = end.max(unit.rich.end);
-                }
-            }
-        }
-        (first < end).then_some(first..end)
+        self.edges().covered_rich_span(source)
     }
 
     pub fn rich_position(&self, source: usize) -> Option<usize> {
-        self.units.iter().rev().find_map(|u| {
-            if source == u.source.start {
-                Some(u.rich.start)
-            } else if source == u.source.end {
-                Some(u.rich.end)
-            } else {
-                None
-            }
-        })
+        self.edges().to_rich(source).sole_boundary()
     }
 }
 
@@ -540,6 +271,88 @@ mod tests {
     };
     use nsh_base::{editor::ExternalDocument, rich_editor::state::TextSelection};
     use nsh_core::prelude::*;
+
+    #[test]
+    fn invalid_reference_prefix_stays_editable_next_to_a_real_entity() {
+        let runtime = nsh_core::element::Runtime::default();
+        let _entered = runtime.enter();
+        let raw = "P&x&amp; &bogus; &#12345678; &#xFFFFFFF; &amp\r\n\r\nQ __keep__\n";
+        let source = NativeView::fixture(raw);
+        let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
+        gate.to_rich();
+        let session = gate.session();
+        let state = session.state();
+        assert!(gate.rich_mode.get(), "{}", gate.status.get());
+        assert_eq!(
+            state.doc().child(0).text_content(),
+            "P&x& &bogus; &#12345678; &#xFFFFFFF; &amp"
+        );
+        let p = Projection::parse(state.schema(), raw.into()).unwrap();
+        // Source offsets 1..3 are the ordinary "&x". Only 3..8 owns the entity.
+        for (at, rich) in [(1, 2), (2, 3), (3, 4), (8, 5)] {
+            assert_eq!(p.rich_position(at), Some(rich));
+            assert_eq!(p.source_position(rich), Some(at));
+        }
+        assert_eq!(p.rich_position(4), None);
+        for spelling in ["&bogus;", "&#12345678;", "&#xFFFFFFF;", "&amp\r"] {
+            let at = raw.find(spelling).unwrap() + 1;
+            assert_eq!(
+                p.rich_position(at).and_then(|r| p.source_position(r)),
+                Some(at)
+            );
+        }
+        let mut tr = state.tr();
+        tr.insert_text("Y", Some(3), Some(4));
+        session.dispatch(tr).unwrap();
+        assert!(gate.status.get().is_empty(), "{}", gate.status.get());
+        let read = || {
+            source.inspect(|store, id| {
+                let doc = store.view(id).unwrap().doc;
+                (
+                    store.snapshot(doc).unwrap().body.to_utf8(),
+                    store.history_depth(doc).unwrap(),
+                )
+            })
+        };
+        assert_eq!(read(), (raw.replacen("&x", "&Y", 1).into_bytes(), (1, 0)));
+        gate.shell_history(true).unwrap();
+        assert_eq!(read(), (raw.as_bytes().to_vec(), (0, 1)));
+    }
+
+    #[test]
+    fn rebasing_text_objects_and_wiki_spans_is_atomic_in_both_directions() {
+        let manager = manager();
+        let p =
+            Projection::parse(manager.schema(), "A [[Page|label]] ![alt](p.png)".into()).unwrap();
+        let mut map = p.blocks[0].text_map.clone();
+        let units = map.units.clone();
+        let [wiki] = &map.wiki[..] else {
+            panic!("expected an actual projected wiki link")
+        };
+        let link = wiki.link.source.clone();
+        let label = wiki.link.label_source();
+        assert!(
+            map.inline_start < units.len(),
+            "image is mapped as an object"
+        );
+        assert_eq!(map.shift_source_between(8, 15), Some(()));
+        for (before, after) in units.iter().zip(&map.units) {
+            assert_eq!(before.rich, after.rich);
+            assert_eq!(after.source, before.source.start + 7..before.source.end + 7);
+        }
+        assert_eq!(map.wiki[0].link.source, link.start + 7..link.end + 7);
+        assert_eq!(
+            map.wiki[0].link.label_source(),
+            label.start + 7..label.end + 7
+        );
+        assert_eq!(map.shift_source_between(15, 8), Some(()));
+        // Both extremes reject the whole batch even if its earliest span fits.
+        for (old, new) in [(1, 0), (0, usize::MAX - 1)] {
+            assert_eq!(map.shift_source_between(old, new), None);
+            assert_eq!(map.units, units);
+            assert_eq!(map.wiki[0].link.source, link);
+        }
+    }
 
     #[test]
     fn long_mixed_paragraph_keeps_utf16_mapping_across_marked_leaves() {
