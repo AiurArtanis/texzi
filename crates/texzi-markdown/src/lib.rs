@@ -8,6 +8,7 @@ pub mod list;
 pub mod mapping;
 pub mod outline;
 pub mod references;
+pub mod rendered;
 pub mod spelling;
 pub mod splice;
 pub mod wiki;

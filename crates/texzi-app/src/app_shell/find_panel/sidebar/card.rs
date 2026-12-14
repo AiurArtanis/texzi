@@ -1,7 +1,6 @@
 //! One searchable subject for the property card and the ordinary rich-text body.
 //! Card hits refer to a read-only widget. Only body hits have editor positions.
 use super::super::frontmatter_card::{SearchContent, SearchTarget};
-use crate::rich_owner::RenderedText;
 use std::{
     ops::Range,
     sync::{
@@ -9,6 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use texzi_markdown::rendered::RenderedText;
 use texzi_search::{Rope, RopeBuilder, Scope};
 
 pub(in crate::app_shell::find_panel) struct Request {
@@ -95,7 +95,7 @@ impl CardText {
             rope.append(Rope::from_str("\n"));
         }
         let body_start = rope.len_bytes();
-        rope.append(body.rope.clone());
+        rope.append(body.rope().clone());
         Ok(Self {
             rope,
             body,
@@ -195,7 +195,7 @@ impl CardText {
         }
         // RenderedText inserts a synthetic separator between the atom and the
         // next block. It is neither a YAML character nor part of the first paragraph.
-        let first = self.body_start + usize::from(self.body.rope.get_char(0) == Some('\n'));
+        let first = self.body_start + usize::from(self.body.rope().get_char(0) == Some('\n'));
         match body_ranges {
             None => visible.push(first..self.rope.len_bytes()),
             Some(ranges) => {

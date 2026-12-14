@@ -31,7 +31,7 @@ use crate::{
     rich_links::{self, LinkTarget},
     rich_projection::{FrontmatterField, Projection, manager},
 };
-pub(crate) use find::RenderedText;
+pub(crate) use find::rendered_text;
 use nsh_base::{
     editor::{ExternalDocument, ExternalSelections, ExternalSnapshot},
     rich_editor::{

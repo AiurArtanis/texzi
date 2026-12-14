@@ -1,5 +1,4 @@
 use super::sidebar::card::{CardText, Request as CardRequest};
-use crate::rich_owner::RenderedText;
 use nsh_base::rich_editor::model::Node;
 use std::{
     ops::{ControlFlow, Range},
@@ -9,6 +8,7 @@ use std::{
     },
 };
 use texzi_document::{BulkPart, PreparedBulk, PreparedBulkBuilder, Snapshot};
+use texzi_markdown::rendered::RenderedText;
 use texzi_search::{
     Collector, Hit, Literal, MAX_SELECTIONS, Navigation, Options, Rope, ScanEvent, Scope,
     SearchResults,
@@ -27,7 +27,7 @@ impl Text {
     pub(super) fn rope(&self) -> &Rope {
         match self {
             Self::Source(rope) => rope,
-            Self::Rich(text) => &text.rope,
+            Self::Rich(text) => text.rope(),
             Self::Card(text) => &text.rope,
         }
     }
@@ -265,7 +265,9 @@ impl Scan {
             Some(value) => value,
             None => Subject {
                 text: match self.rich {
-                    Some(root) => Text::Rich(Arc::new(RenderedText::build(&root, cancel)?)),
+                    Some(root) => {
+                        Text::Rich(Arc::new(crate::rich_owner::rendered_text(&root, cancel)?))
+                    }
                     None => Text::Source(self.snapshot.body.source().clone()),
                 },
                 regex: None,
