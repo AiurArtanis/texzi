@@ -93,7 +93,9 @@ pub struct Block {
 impl Block {
     pub(crate) fn unique_text_source(&self, relative: usize) -> Option<usize> {
         let positions = self.text_map.source_positions(relative);
-        let [byte] = positions.as_slice() else { return None };
+        let [byte] = positions.as_slice() else {
+            return None;
+        };
         Some(*byte)
     }
 

@@ -222,6 +222,12 @@ impl RichOwner {
     pub(super) fn recover_accepted(&self, message: &str) -> String {
         // Re-read the sole owner, never submit another edit on an uncertain
         // acknowledgement. Other views must see the already accepted update.
+        if self.native.is_composing() {
+            // The owner's existing composition-aware effect rebuilds when
+            // this input object is released. Keep the IME session alive.
+            self.native.notify();
+            return message.to_owned();
+        }
         let rebuilt = self.refresh_projection(true);
         self.native.notify();
         match rebuilt {

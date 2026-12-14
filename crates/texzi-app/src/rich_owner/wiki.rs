@@ -1,7 +1,5 @@
 //! An explicit wiki-link gesture emits a request for this rich editor only.
-pub(crate) use crate::rich_projection::markdown_wiki::{
-    WikiDestination, WikiError, WikiIndex, WikiLink,
-};
+pub(crate) use crate::rich_projection::markdown_wiki::{WikiDestination, WikiError, WikiLink};
 
 use super::{ExternalDocument, ModeGate, RichOwner};
 use nsh_base::rich_editor::state::{
