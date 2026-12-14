@@ -291,7 +291,12 @@ impl LargeFile {
                             },
                         )
                         .map_err(|_| io::Error::other("分页内容编码失败"))?;
-                        book.stage(n, String::from_utf8(bytes).map_err(io::Error::other)?)?;
+                        let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+                        if let Operation::Export(path) = &op {
+                            book.export_with_current(path, n, text)?;
+                            return Ok((book, None, None));
+                        }
+                        book.stage(n, text)?;
                     }
                     // A destination read must not turn an already committed
                     // save into an error on the old source identity. Other

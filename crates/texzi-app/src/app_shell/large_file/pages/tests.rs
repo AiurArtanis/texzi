@@ -233,3 +233,67 @@ fn real_257_mib_index_seek_stage_rewrite_and_verify() {
     }
     assert_eq!(input.read(&mut actual).unwrap(), 0);
 }
+
+#[test]
+fn a_full_journal_can_export_an_extra_page_and_recover_after_saving_a_full_page() {
+    let files = Files::new();
+    let original = b"a\r\nb\nc\rd";
+    fs::write(files.path(), original).unwrap();
+    let mut book = files.open(None, 1).unwrap();
+    let journal = Journal::base(&files.0.join("private"), &files.path()).with_extension("json");
+    let first = "A".repeat(MAX_PAGE);
+    let second = "B".repeat(MAX_PAGE);
+    book.stage(0, first.clone()).unwrap();
+    assert!(book.stage(0, "X".repeat(MAX_PAGE + 1)).is_err());
+    book.stage(1, second.clone()).unwrap();
+    book.checkpoint().unwrap();
+    let before = fs::read(&journal).unwrap();
+    assert!(book.stage(2, "Z".into()).is_err());
+    let copy = files.0.join("copy.log");
+    assert!(
+        book.export_with_current(&copy, 2, "X".repeat(MAX_PAGE + 1))
+            .is_err()
+    );
+    assert!(!copy.exists());
+    book.export_with_current(&copy, 2, "Z".into()).unwrap();
+    assert!(book.export_with_current(&copy, 2, "Q".into()).is_err());
+    assert_eq!(
+        fs::read_to_string(&copy).unwrap(),
+        format!("{first}\r\n{second}\nZ\rd")
+    );
+    assert_eq!(fs::read(files.path()).unwrap(), original);
+    assert_eq!(fs::read(&journal).unwrap(), before);
+    assert_eq!(book.dirty_count(), 2);
+    assert_eq!(book.page(2).unwrap().text, "c");
+    drop(book);
+    let book = files.open(None, 1).unwrap();
+    assert_eq!(book.dirty_count(), 2);
+    let saved = book.save(0).unwrap();
+    drop((book, saved));
+    assert_eq!(
+        fs::read_to_string(files.path()).unwrap(),
+        format!("{first}\r\nb\nc\rd")
+    );
+    let book = files.open(None, 1).unwrap();
+    assert_eq!(book.dirty_count(), 1);
+    assert_eq!(book.page(0).unwrap().text, first);
+    assert_eq!(book.page(1).unwrap().text, second);
+    assert_eq!(book.page(2).unwrap().text, "c");
+}
+
+#[test]
+#[ignore = "indexes more than two million empty rows with a one-row page preference"]
+fn dense_pages_reserve_the_trailing_empty_row_at_the_index_limit() {
+    let files = Files::new();
+    let bytes = 2 * 1024 * 1024;
+    fs::write(files.path(), vec![b'\n'; bytes]).unwrap();
+    let book = files.open(None, 1).unwrap();
+    assert!(book.index.len() <= MAX_SPANS);
+    assert_eq!(book.index.last().unwrap().last_line, bytes as u64 + 1);
+    assert!(
+        book.index
+            .windows(2)
+            .all(|w| w[0].end == w[1].start && w[0].last_line + 1 == w[1].first_line)
+    );
+    assert_eq!(book.index.last().unwrap().end, bytes as u64);
+}

@@ -171,7 +171,10 @@ impl Book {
             } else {
                 // For dense input, grow the minimum only when the requested
                 // row count would exhaust the index budget.
-                let remaining = (reader.len - start).div_ceil((MAX_SPANS - spans.len()) as u64);
+                // A run of N line feeds contains N+1 logical rows.
+                // Count the terminal empty row even when the file ends
+                // exactly at the last available page boundary.
+                let remaining = (reader.len - start + 1).div_ceil((MAX_SPANS - spans.len()) as u64);
                 let rows = if spans.len() >= MAX_SPANS / 2 {
                     rows.max(remaining.min(10_000) as usize)
                 } else {
@@ -185,7 +188,6 @@ impl Book {
                     })?;
                 (result.data.text, result.data.end, result.has_next)
             };
-            checked(&text)?;
             if end < start
                 || end > reader.len
                 || (!more && end != reader.len)
@@ -194,6 +196,9 @@ impl Book {
                 return Err(invalid("分页边界无效"));
             }
             let edge = edge(&text, more);
+            // Apply the same editable-text limit as stage(). A separator
+            // owned by the file is not part of the editor's 8 MiB budget.
+            checked(&text[..text.len() - edge.len()])?;
             let next = line + breaks(&text).iter().sum::<usize>() as u64;
             spans.push(Span {
                 start,
@@ -272,7 +277,7 @@ impl Book {
         })
     }
 
-    pub fn stage(&mut self, n: usize, text: String) -> io::Result<()> {
+    fn edits_with(&self, n: usize, text: String) -> io::Result<BTreeMap<usize, Arc<str>>> {
         checked(&text)?;
         let span = *self.index.get(n).ok_or_else(|| invalid("页码超出范围"))?;
         let original = self.read_text(span.start, span.end)?;
@@ -282,6 +287,11 @@ impl Book {
         } else {
             drafts.insert(n, text.into());
         }
+        Ok(drafts)
+    }
+
+    pub fn stage(&mut self, n: usize, text: String) -> io::Result<()> {
+        let drafts = self.edits_with(n, text)?;
         if drafts.values().map(|s| s.len()).sum::<usize>() > MAX_STAGED {
             return Err(invalid("暂存已达 16 MiB，请先保存或导出修改"));
         }
@@ -317,6 +327,14 @@ impl Book {
             from += len as u64;
         }
         Ok(())
+    }
+
+    /// A full journal must not trap an additional valid page in the editor.
+    /// Overlay it on an ephemeral snapshot just for the create-only copy.
+    pub fn export_with_current(&self, path: &Path, n: usize, text: String) -> io::Result<()> {
+        let mut copy = self.clone();
+        copy.drafts = self.edits_with(n, text)?;
+        copy.export(path)
     }
 
     // Export is deliberately create-only and includes ALL pending pages. It
