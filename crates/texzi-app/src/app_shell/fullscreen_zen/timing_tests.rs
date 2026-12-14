@@ -131,7 +131,11 @@ impl ColumnLayout {
                 self.columns.insert(*id);
             }
             MountItem::ViewProps { id, props } => {
-                for name in [workbench_chrome::OMNIBAR_ID, "texzi.rich.sticky-toolbar"] {
+                for name in [
+                    workbench_chrome::OMNIBAR_ID,
+                    "texzi.rich.sticky-toolbar",
+                    "texzi.editor.mode-toggle",
+                ] {
                     if props.test_id.as_deref() == Some(name) {
                         self.editor_chrome.insert(*id, name);
                     }
@@ -1153,7 +1157,7 @@ fn reading_column_handoffs(rich: bool) {
     let doc = one_reading_column(&mut workbench, rich);
     let original = doc.source.snapshot().unwrap();
     let normal = reading_frame(&mut workbench, &doc);
-    assert_document_chrome_visibility(&workbench, false);
+    assert_document_chrome_visibility(&workbench, false, rich);
     let mut seams = Vec::new();
     let mut trajectories = Vec::new();
 
@@ -1174,7 +1178,7 @@ fn reading_column_handoffs(rich: bool) {
         assert_eq!(workbench.native.lock().unwrap().len(), i);
         let before = reading_frame(&mut workbench, &doc);
         if enter {
-            assert_document_chrome_visibility(&workbench, true);
+            assert_document_chrome_visibility(&workbench, true, rich);
         }
         workbench.hold_native_task = false;
         workbench.pump();
@@ -1195,7 +1199,7 @@ fn reading_column_handoffs(rich: bool) {
         trajectory.push(after);
 
         if !enter {
-            assert_document_chrome_visibility(&workbench, true);
+            assert_document_chrome_visibility(&workbench, true, rich);
         }
         let mut reached = None;
         for _ in 0..24 {
@@ -1238,7 +1242,7 @@ fn reading_column_handoffs(rich: bool) {
         );
         trajectories.push((widths, title_gaps));
     }
-    assert_document_chrome_visibility(&workbench, false);
+    assert_document_chrome_visibility(&workbench, false, rich);
     let restored = doc.source.snapshot().unwrap();
     assert_eq!(restored.rope, original.rope);
     assert_eq!(restored.selections.ranges, original.selections.ranges);
@@ -1261,18 +1265,31 @@ fn reading_column_handoffs(rich: bool) {
     }
 }
 
-fn assert_document_chrome_visibility(workbench: &Workbench, hidden: bool) {
-    for name in [workbench_chrome::OMNIBAR_ID, "texzi.rich.sticky-toolbar"] {
+fn assert_document_chrome_visibility(workbench: &Workbench, hidden: bool, rich: bool) {
+    for name in [
+        workbench_chrome::OMNIBAR_ID,
+        "texzi.rich.sticky-toolbar",
+        "texzi.editor.mode-toggle",
+    ] {
         let mut nodes = workbench
             .column_layout
             .editor_chrome
             .iter()
             .filter(|(_, current)| **current == name);
-        let (node, _) = nodes
-            .next()
-            .expect("one mounted normal editor control subtree");
+        if name == "texzi.rich.sticky-toolbar" && !rich {
+            assert!(
+                nodes.next().is_none(),
+                "source mode reserves no rich toolbar"
+            );
+            continue;
+        }
+        let (node, _) = nodes.next().unwrap_or_else(|| panic!("one mounted {name}"));
         assert!(nodes.next().is_none());
-        let wrapper = workbench.column_layout.parents[node];
+        let wrapper = if name == "texzi.editor.mode-toggle" {
+            *node
+        } else {
+            workbench.column_layout.parents[node]
+        };
         assert_eq!(
             workbench
                 .view_paint
