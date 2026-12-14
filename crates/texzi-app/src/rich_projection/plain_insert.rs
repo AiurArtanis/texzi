@@ -2,11 +2,13 @@ use super::{Projection, SourceEdit, parse_options, text_map::TextMap};
 use markdown::mdast;
 use nsh_base::rich_editor::{formats::DocFormat, model::Node, transform::ReplaceStep};
 
-use texzi_markdown::{incremental::ParagraphEdit, mapping::shifted_range};
+use texzi_markdown::{
+    incremental::{BlockEdit, BlockKind},
+    mapping::shifted_range,
+};
 
-/// Reparse only an isolated, literal top-level paragraph. Excluding ASCII
-/// Markdown punctuation also rules out definitions, references and autolinks
-/// that could depend on text beyond this paragraph.
+/// Reimport a complete isolated block. A container edit must keep the same
+/// literal word in the same unmarked text leaf, with no global dependencies.
 pub(super) fn project(
     current: &Projection,
     next: &Node,
@@ -37,8 +39,28 @@ pub(super) fn project(
             base += block.node.node_size();
             (start < step.from && step.from < base).then(|| (index, step.from - start, block))
         })?;
-    if block.opaque || block.node.ty().name() != "paragraph" {
+    if block.opaque {
         return None;
+    }
+    let kind = match block.node.ty().name() {
+        "paragraph" => BlockKind::Paragraph,
+        "orderedList" | "bulletList" => BlockKind::List,
+        "blockquote" => BlockKind::Quote,
+        "table" => BlockKind::Table,
+        _ => return None,
+    };
+    if kind != BlockKind::Paragraph {
+        let start = current.doc.resolve(step.from).ok()?;
+        let finish = current.doc.resolve(step.to).ok()?;
+        let parent = start.parent();
+        if !start.same_parent(&finish)
+            || parent.ty().name() != "paragraph"
+            || parent.child_count() != 1
+            || !parent.child(0).is_text()
+            || !parent.child(0).marks().is_empty()
+        {
+            return None;
+        }
     }
     let span = &block.source;
     let end = offset.checked_add(step.to.checked_sub(step.from)?)?;
@@ -47,14 +69,23 @@ pub(super) fn project(
     }
     let at = block.unique_text_source(offset)?;
     let to = block.unique_text_source(end)?;
-    let plan = ParagraphEdit::plan(&current.source, span.clone(), at..to, text).ok()?;
-    let paragraph = plan.paragraph();
+    let plan = BlockEdit::plan(kind, &current.source, span.clone(), at..to, text).ok()?;
+    let paragraph = plan.replacement();
     let ast = super::import_format()
         .parse_mdast(paragraph, &parse_options())
         .ok()?;
-    let [plain @ mdast::Node::Paragraph(_)] = ast.children()?.as_slice() else {
+    let [plain] = ast.children()?.as_slice() else {
         return None;
     };
+    if !matches!(
+        (kind, plain),
+        (BlockKind::Paragraph, mdast::Node::Paragraph(_))
+            | (BlockKind::List, mdast::Node::List(_))
+            | (BlockKind::Quote, mdast::Node::Blockquote(_))
+            | (BlockKind::Table, mdast::Node::Table(_))
+    ) {
+        return None;
+    }
     let position = plain.position()?;
     if position.start.offset != 0 || position.end.offset != paragraph.len() {
         return None;
@@ -81,7 +112,24 @@ pub(super) fn project(
     let mut blocks = current.blocks.clone();
     blocks[index].node = node.clone();
     let new_end = at.checked_add(text.len())?;
-    blocks[index].source.end = span.start + paragraph.len();
+    // A container replacement can move an empty child or change the byte
+    // prefix of a nested list. Never carry its old local witnesses across.
+    if kind != BlockKind::Paragraph {
+        let block = &mut blocks[index];
+        block.list_item_offsets.take();
+        block.table_cells.take();
+        block.list_empty_offsets = None;
+        if kind == BlockKind::List {
+            block.source = 0..paragraph.len();
+            super::list_items::index_empty_items(
+                std::slice::from_mut(block),
+                paragraph,
+                &ast,
+                false,
+            );
+        }
+    }
+    blocks[index].source = span.start..span.start + paragraph.len();
     blocks[index].text_map = map;
     for later in &mut blocks[index + 1..] {
         later.source = shifted_range(&later.source, to, new_end)?;
@@ -177,6 +225,9 @@ impl Projection {
         (range == (at..at) && inserted == text && projected.source == source).then_some(projected)
     }
 }
+
+#[cfg(test)]
+mod container_tests;
 
 #[cfg(test)]
 mod tests {

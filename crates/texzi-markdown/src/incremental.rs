@@ -1,5 +1,5 @@
-//! Bounded edit plans for isolated paragraphs. The adapter must still import
-//! the entire replacement paragraph, prove that it occupies the whole span,
+//! Bounded edit plans for isolated blocks. The adapter must still import
+//! the entire replacement block, prove that it occupies the whole span,
 //! and compare the resulting document to the actual editor transaction.
 use std::ops::Range;
 
@@ -12,12 +12,35 @@ pub enum Fallback {
     Unchanged,
 }
 
+/// Containers may contain their own block delimiters. Require a word interior
+/// and keep reference labels, escapes, HTML, code fences and math on the full path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockKind {
+    Paragraph,
+    List,
+    Quote,
+    Table,
+}
+
+impl BlockKind {
+    fn allows(self, ch: char) -> bool {
+        ch == ' '
+            || literal(ch)
+            || match self {
+                Self::Paragraph => false,
+                Self::List => matches!(ch, '-' | '+' | '*' | '.' | ')'),
+                Self::Quote => ch == '>',
+                Self::Table => matches!(ch, '|' | ':' | '-'),
+            }
+    }
+}
+
 /// A candidate, never an authorization. Its byte offsets refer to the input
 /// snapshot. No whole-source allocation occurs until import has succeeded.
-pub struct ParagraphEdit<'a> {
+pub struct BlockEdit<'a> {
     source: &'a str,
     block: Range<usize>,
-    paragraph: String,
+    replacement: String,
     caret: usize,
 }
 
@@ -30,8 +53,9 @@ fn literal(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || (!ch.is_ascii() && !ch.is_control())
 }
 
-impl<'a> ParagraphEdit<'a> {
+impl<'a> BlockEdit<'a> {
     pub fn plan(
+        kind: BlockKind,
         source: &'a str,
         block: Range<usize>,
         range: Range<usize>,
@@ -54,7 +78,7 @@ impl<'a> ParagraphEdit<'a> {
         {
             return Err(Fallback::SharedBoundary);
         }
-        // ASCII punctuation can open a reference, fence, URL or another block.
+        // Imported delimiters may survive. No edit may add a new delimiter.
         if inserted != " "
             && !inserted
                 .chars()
@@ -63,15 +87,23 @@ impl<'a> ParagraphEdit<'a> {
                 line.strip_suffix('\r')
                     .unwrap_or(line)
                     .chars()
-                    .all(|ch| ch == ' ' || literal(ch))
+                    .all(|ch| kind.allows(ch))
             })
         {
             return Err(Fallback::Syntax);
         }
         let left = &source[block.start..range.start];
         let right = &source[range.end..block.end];
+        if kind != BlockKind::Paragraph
+            && (!inserted.chars().all(char::is_alphanumeric)
+                || !removed.chars().all(char::is_alphanumeric)
+                || !left.chars().next_back().is_some_and(char::is_alphabetic)
+                || !right.chars().next().is_some_and(char::is_alphabetic))
+        {
+            return Err(Fallback::SharedBoundary);
+        }
         // For replacement/deletion require both unchanged neighbours on this
-        // same line. Never remove a soft break or a paragraph/word boundary.
+        // same line. Never remove a soft break or a paragraph or word boundary.
         if !removed.is_empty()
             && (!removed.chars().all(|ch| literal(ch) && !ch.is_whitespace())
                 || !left.chars().next_back().is_some_and(char::is_alphanumeric)
@@ -91,36 +123,36 @@ impl<'a> ParagraphEdit<'a> {
         {
             return Err(Fallback::Whitespace);
         }
-        let mut paragraph = String::with_capacity(raw.len() - removed.len() + inserted.len());
-        paragraph.push_str(left);
-        paragraph.push_str(inserted);
-        let caret = paragraph.len();
-        paragraph.push_str(right);
+        let mut replacement = String::with_capacity(raw.len() - removed.len() + inserted.len());
+        replacement.push_str(left);
+        replacement.push_str(inserted);
+        let caret = replacement.len();
+        replacement.push_str(right);
         Ok(Self {
             source,
             block,
-            paragraph,
+            replacement,
             caret,
         })
     }
 
-    pub fn paragraph(&self) -> &str {
-        &self.paragraph
+    pub fn replacement(&self) -> &str {
+        &self.replacement
     }
 
-    /// Byte in the new paragraph, before rebasing it into the document.
+    /// Byte in the edited block, before rebasing it into the document.
     pub fn caret(&self) -> usize {
         self.caret
     }
 
     pub fn materialize(self) -> String {
         if self.block == (0..self.source.len()) {
-            return self.paragraph;
+            return self.replacement;
         }
         let mut next =
-            String::with_capacity(self.source.len() - self.block.len() + self.paragraph.len());
+            String::with_capacity(self.source.len() - self.block.len() + self.replacement.len());
         next.push_str(&self.source[..self.block.start]);
-        next.push_str(&self.paragraph);
+        next.push_str(&self.replacement);
         next.push_str(&self.source[self.block.end..]);
         next
     }
@@ -131,6 +163,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn container_changes_need_isolated_word_interiors_and_known_syntax() {
+        for (kind, source) in [
+            (BlockKind::List, "09) alphabet\n10) next"),
+            (BlockKind::Quote, "> alphabet\n> next"),
+            (BlockKind::Table, "| alphabet |\n| --- |\n| next |"),
+        ] {
+            let start = source.find("alphabet").unwrap();
+            let plan =
+                BlockEdit::plan(kind, source, 0..source.len(), start + 1..start + 4, "中").unwrap();
+            assert_eq!(plan.materialize(), source.replacen("alph", "a中", 1));
+            for text in ["\n", "*", " ", "x|y", "[ref]"] {
+                assert!(
+                    BlockEdit::plan(kind, source, 0..source.len(), start + 1..start + 4, text)
+                        .is_err()
+                );
+            }
+            assert!(BlockEdit::plan(kind, source, 0..source.len(), start..start, "x").is_err());
+        }
+        for source in [
+            "- abc [x][label]",
+            "- abc\n  ~~~",
+            "- abc &amp;",
+            "- abc $x$",
+            "- abc <em>z</em>",
+        ] {
+            assert!(BlockEdit::plan(BlockKind::List, source, 0..source.len(), 3..4, "x").is_err());
+        }
+    }
+
+    #[test]
     fn replacement_changes_only_the_requested_logical_bytes() {
         let before = "[ref]: ./A\r\n\r\n";
         let after = "\n\n- __unrelated__\n";
@@ -139,9 +201,14 @@ mod tests {
             let start = before.len() + 1;
             let block = before.len()..s.len() - after.len();
             for insert in ["", "字", "好🙂", " "] {
-                let plan =
-                    ParagraphEdit::plan(&s, block.clone(), start..start + removed.len(), insert)
-                        .unwrap();
+                let plan = BlockEdit::plan(
+                    BlockKind::Paragraph,
+                    &s,
+                    block.clone(),
+                    start..start + removed.len(),
+                    insert,
+                )
+                .unwrap();
                 assert_eq!(plan.caret(), 1 + insert.len());
                 assert_eq!(plan.materialize(), format!("{before}X{insert}Y{after}"));
             }
@@ -162,7 +229,7 @@ mod tests {
             ("ab", 0..2, 0..0, " ", Fallback::Whitespace),
         ] {
             assert_eq!(
-                ParagraphEdit::plan(source, block, range, replacement).err(),
+                BlockEdit::plan(BlockKind::Paragraph, source, block, range, replacement).err(),
                 Some(reason)
             );
         }
