@@ -36,9 +36,36 @@ impl<V> DefinitionIndex<V> {
     }
 }
 
+/// Unlike link definitions, a footnote label must match the author's exact
+/// spelling. Values are positions in a single projected document.
+#[derive(Default)]
+pub struct FootnoteIndex(HashMap<Box<str>, usize>);
+
+impl FootnoteIndex {
+    pub fn from_paragraphs<'a>(definitions: impl Iterator<Item = (&'a str, usize)>) -> Self {
+        let mut result = Self::default();
+        for (label, at) in definitions {
+            result.0.entry(label.into()).or_insert(at);
+        }
+        result
+    }
+
+    pub fn destination(&self, label: &str) -> Option<usize> {
+        self.0.get(label).copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::DefinitionIndex;
+    use super::{DefinitionIndex, FootnoteIndex};
+
+    #[test]
+    fn footnotes_keep_the_first_exact_label_including_case() {
+        let index = FootnoteIndex::from_paragraphs([("A", 8), ("a", 16), ("A", 24)].into_iter());
+        assert_eq!(index.destination("A"), Some(8));
+        assert_eq!(index.destination("a"), Some(16));
+        assert_eq!(index.destination(" a"), None);
+    }
 
     #[test]
     fn first_definition_and_unicode_lowercase_match_the_previous_ordered_lookup() {

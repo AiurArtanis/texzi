@@ -110,6 +110,7 @@ pub(super) fn project(
             blocks,
             handle_siblings: Default::default(),
             empty_items: Default::default(),
+            footnote_index: Default::default(),
             resources: Default::default(),
             authored_resources: Default::default(),
             literal_footnotes,
