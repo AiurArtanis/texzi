@@ -224,7 +224,15 @@ mod tests {
             signal(String::new()),
         )
         .unwrap();
-        let state = owner.session.state();
+        let initial = owner.session.state();
+        let mut selection = initial.tr();
+        selection.set_selection(nsh_base::rich_editor::state::TextSelection::create(
+            initial.doc(),
+            4,
+            None,
+        ));
+        let state = initial.apply(selection).unwrap();
+        assert_eq!(state.selection().head(), 4);
         let typed = super::super::equations::typed::on_input(&owner, &state, 4, "x").unwrap();
         let mut plain = state.tr();
         plain.insert_text("x", Some(4), Some(4));
