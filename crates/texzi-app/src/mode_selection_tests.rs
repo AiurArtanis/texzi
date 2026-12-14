@@ -130,40 +130,70 @@ fn ordinary_mode_switch_is_silent_and_preserves_the_file_and_undo_step() {
         let source = NativeView::open_file(&path).unwrap();
         let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
         let clean = body(&source);
-        for dirty in [false, true] {
-            if dirty {
-                let snapshot = source.snapshot().unwrap();
-                source
-                    .edit(
-                        snapshot.revision,
-                        snapshot.view_epoch,
-                        vec![(2..2, "New ".into())],
-                        ExternalSelections {
-                            primary: 0,
-                            ranges: vec![(6, 6)],
-                        },
-                        ExternalEditKind::Typing,
-                    )
-                    .unwrap();
+        let check = |expected: &BodyAudit| {
+            let snapshot = source.snapshot().unwrap();
+            let end = snapshot.rope.to_string().find("Keep").unwrap() + 4;
+            let reverse = ExternalSelections {
+                primary: 0,
+                ranges: vec![(end, end - 4)],
+            };
+            source
+                .select(snapshot.revision, snapshot.view_epoch, reverse.clone())
+                .unwrap();
+            for turn in 0..100 {
+                gate.to_rich();
+                assert!(gate.rich_mode.get(), "{}", gate.status.get());
+                assert!(gate.status.get().is_empty());
+                let state = gate.session().state();
+                assert!(state.selection().anchor() > state.selection().head());
+                assert_eq!(&body(&source), expected, "source -> rich turn {turn}");
+                gate.to_source();
+                gate.source_mounted();
+                assert!(!gate.rich_mode.get());
+                assert!(gate.status.get().is_empty());
+                assert_eq!(source.snapshot().unwrap().selections, reverse);
+                assert_eq!(&body(&source), expected, "rich -> source turn {turn}");
+                assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+                assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
             }
-            let before = body(&source);
-            assert_eq!(before.dirty, dirty);
-            gate.to_rich();
-            assert!(gate.rich_mode.get(), "{}", gate.status.get());
-            assert!(gate.status.get().is_empty());
-            gate.to_source();
-            gate.source_mounted();
-            assert!(!gate.rich_mode.get());
-            assert!(gate.status.get().is_empty());
-            assert_eq!(body(&source), before);
-            assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
-            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), written);
-        }
+        };
+        check(&clean);
+        let snapshot = source.snapshot().unwrap();
+        source
+            .edit(
+                snapshot.revision,
+                snapshot.view_epoch,
+                vec![(2..2, "New ".into())],
+                ExternalSelections {
+                    primary: 0,
+                    ranges: vec![(6, 6)],
+                },
+                ExternalEditKind::Typing,
+            )
+            .unwrap();
+        let dirty = body(&source);
+        assert!(dirty.dirty);
+        assert_eq!(
+            dirty.bytes,
+            raw.replacen("Title", "New Title", 1).as_bytes()
+        );
+        assert_eq!(dirty.history, (1, 0));
+        check(&dirty);
         gate.shell_history(true).unwrap();
         let restored = body(&source);
         assert_eq!(restored.bytes, clean.bytes);
+        assert_eq!(restored.token, clean.token);
         assert!(!restored.dirty);
         assert_eq!(restored.history, (0, 1));
+        check(&restored);
+        gate.shell_history(false).unwrap();
+        let redo = body(&source);
+        assert_eq!(
+            (redo.bytes, redo.token, redo.history),
+            (dirty.bytes, dirty.token, (1, 0))
+        );
+        assert!(redo.dirty);
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
         fs::remove_file(path).unwrap();
     });
 }

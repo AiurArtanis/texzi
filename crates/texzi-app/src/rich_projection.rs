@@ -155,7 +155,7 @@ pub(crate) use resources::new_image_source;
 pub(crate) fn headerless_table_marker() -> &'static str {
     table_header::MARKER
 }
-type SourceEdit = (Range<usize>, String);
+use texzi_markdown::change::SourceEdit;
 fn message(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -473,65 +473,37 @@ impl Projection {
         }
         None
     }
-    /// A single plain-text ReplaceStep supplies the identity of the edited
-    /// source range. Validate the complete projection before preferring it to
-    /// a structural serializer/diff; never infer newline identity from a diff.
-    pub fn transaction_edits(
+    pub(crate) fn object_edits(
         &self,
         next: &Node,
         applied: &[Transaction],
-    ) -> Result<Vec<SourceEdit>, String> {
-        self.plan_transaction_edits(next, applied, &mut None)
+    ) -> Result<Option<(Vec<SourceEdit>, Self)>, String> {
+        if let Some((edit, verified)) = image_width::verify(self, next, applied)? {
+            return Ok(Some((vec![edit], verified)));
+        }
+        if let Some((edit, verified)) = equations::verify(self, next, applied)? {
+            return Ok(Some((vec![edit], verified)));
+        }
+        if let Some((edits, verified)) = folded_edits::verified(self, next, applied)? {
+            return Ok(Some((edits, verified)));
+        }
+        if let Some((edit, verified)) = wiki_transfer::verified(self, next, applied)? {
+            return Ok(Some((vec![edit], verified)));
+        }
+        if let Some((edit, verified)) = selected_blocks::edit(self, next, applied)? {
+            return Ok(Some((vec![edit], verified)));
+        }
+        Ok(None)
     }
 
-    pub fn transaction_edits_with_projection(
-        &self,
-        next: &Node,
-        applied: &[Transaction],
-    ) -> Result<(Vec<SourceEdit>, Option<Self>), String> {
-        let mut projection = None;
-        let edits = self.plan_transaction_edits(next, applied, &mut projection)?;
-        Ok((edits, projection))
-    }
-
-    fn plan_transaction_edits(
+    /// Prefer a step's actual source identity over a serializer diff. Validate
+    /// the target projection before accepting structural or literal edits.
+    pub(crate) fn step_edits(
         &self,
         next: &Node,
         applied: &[Transaction],
         projection: &mut Option<Self>,
     ) -> Result<Vec<SourceEdit>, String> {
-        if let Some((edit, verified)) = image_width::verify(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(vec![edit]);
-        }
-        if let Some((edit, verified)) = equations::verify(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(vec![edit]);
-        }
-        if let Some((edits, verified)) = folded_edits::verified(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(edits);
-        }
-        if let Some((edit, verified)) = wiki_transfer::verified(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(vec![edit]);
-        }
-        if let Some((edit, verified)) = selected_blocks::edit(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(vec![edit]);
-        }
-        if let Some((edits, verified)) = crate::rich_commands::mark_edits(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(edits);
-        }
-        if let Some((edits, verified)) = crate::rich_owner::slash_edits(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(edits);
-        }
-        if let Some((edits, verified)) = crate::rich_commands::spacing_edits(self, next, applied)? {
-            *projection = Some(verified);
-            return Ok(edits);
-        }
         if applied
             .iter()
             .any(|tr| tr.get_meta("texziQuietToggleTodos").is_some())
