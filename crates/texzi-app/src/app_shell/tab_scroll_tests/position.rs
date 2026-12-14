@@ -53,7 +53,10 @@ fn scene(
     core.set_environment(env);
     core.set_task_runtime(rt.handle().clone());
     core.mount_root(&Root::new::<PositionWorkbench>(|| ()));
-    let mut mounts = Mounts::default();
+    let mut mounts = Mounts {
+        apply_initial: true,
+        ..Default::default()
+    };
     mounts.pump(&mut core);
     (core, mounts)
 }

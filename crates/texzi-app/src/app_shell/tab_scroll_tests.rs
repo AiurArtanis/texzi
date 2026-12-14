@@ -56,6 +56,7 @@ fn TabScrollWorkbench() -> impl IntoElement {
 
 #[derive(Default)]
 struct Mounts {
+    apply_initial: bool,
     labels: BTreeMap<NodeId, String>,
     created: BTreeSet<NodeId>,
     initial_scrolls: Vec<(NodeId, Point<Points>)>,
@@ -104,6 +105,10 @@ impl Mounts {
                         } => {
                             if self.created.contains(&id) {
                                 self.initial_scrolls.push((id, point(x, y)));
+                                // Mirror the native scroll before async row measurements run.
+                                if self.apply_initial {
+                                    core.set_scroll_offset(id, point(x, y), u32::MAX);
+                                }
                             }
                             self.scrolls.push((id, point(x, y)));
                         }
