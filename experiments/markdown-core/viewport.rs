@@ -57,6 +57,10 @@ fn ViewportFixture() -> impl IntoElement {
     let gate = ModeGate::new(source.clone(), source.sibling().unwrap());
     gate.to_rich();
     assert!(gate.rich_mode.get(), "{}", gate.status.get());
+    // Reads of the mode signal belong to the mounted reactive owner. Keep
+    // the check active through every flush, including both pending pages.
+    let mode = gate.rich_mode;
+    effect(move || assert!(mode.get(), "viewport left rich mode"));
     let session = gate.session();
     OWNER.with(|slot| slot.replace(Some((source, gate))));
     nsh_base::rich_editor::view::rich_editor()
@@ -154,7 +158,6 @@ fn measure_viewport() {
             (state.selection().anchor(), state.selection().head()),
             (initial.anchor(), initial.head())
         );
-        assert!(gate.rich_mode.get());
         assert_eq!(source.snapshot().unwrap().revision, revision);
         let history = source
             .inspect(|store, view| store.history_depth(store.view(view).unwrap().doc).unwrap());

@@ -164,17 +164,24 @@ fn measure_projection_work() {
             .match_indices("alpha012Omega")
             .map(|(at, _)| at + 5)
             .collect::<Vec<_>>();
-        let start = match event {
-            "insert" => points[0],
-            "delete" => *points.last().unwrap(),
-            _ => points[points.len() / 2],
-        };
-        // Keep the container edits strictly inside alphabetic text. The
-        // punctuation attempt must still take the ordinary structural path.
-        let start = if shape == "containers" && matches!(event, "insert" | "delete") {
-            start - 2
+        // In this shape each edit consumes one marker. Anchor by its
+        // container, never by the middle of the surviving marker list.
+        let start = if shape == "containers" {
+            let (needle, prefix) = match event {
+                "insert" => ("  - alpha012Omega", "  - alp"),
+                "replace" => ("| alpha012Omega |", "| alpha"),
+                "delete" => ("> alpha012Omega", "> alp"),
+                "asterisk" => ("| alpha两字Omega |", "| alpha"),
+                _ => unreachable!(),
+            };
+            assert_eq!(expected.matches(needle).count(), 1);
+            expected.find(needle).unwrap() + prefix.len()
         } else {
-            start
+            match event {
+                "insert" => points[0],
+                "delete" => *points.last().unwrap(),
+                _ => points[points.len() / 2],
+            }
         };
         let end = start + drop_bytes;
         ITEM_SOURCE_INPUT.take();
