@@ -4045,6 +4045,66 @@ mod tests {
         );
     }
     #[test]
+    fn a_selection_only_change_after_accepted_typing_keeps_the_new_direction_and_body() {
+        run(|| {
+            let source = NativeView::fixture("Alpha\r\n\r\n");
+            let rich = source.sibling().unwrap();
+            let owner = RichOwner::new(rich.clone(), signal(String::new())).unwrap();
+            owner.activate().unwrap();
+            select(&owner, owner.session.state().doc().child(0).node_size() + 1);
+            type_text(&owner, "#");
+            let captured = Rc::new(RefCell::new(None));
+            let seen = captured.clone();
+            *owner.input_rule_checkpoint.borrow_mut() = Some(Box::new(move |view| {
+                let typed = view.snapshot().unwrap();
+                let next = view
+                    .select(
+                        typed.revision,
+                        typed.view_epoch,
+                        ExternalSelections {
+                            primary: 0,
+                            ranges: vec![(4, 1)],
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(next.revision, typed.revision);
+                assert_ne!(next.view_epoch, typed.view_epoch);
+                *seen.borrow_mut() = Some((typed, md08_depth(view)));
+            }));
+            let state = owner.session.state();
+            let caret = state.selection().head();
+            let mut trigger = None;
+            assert!(state.plugins().iter().any(|p| p.handle_text_input(
+                &state,
+                caret,
+                caret,
+                " ",
+                &mut |tr| trigger = Some(tr)
+            )));
+            owner.session.dispatch(trigger.unwrap()).unwrap();
+            let (typed, history) = captured.borrow_mut().take().unwrap();
+            let live = rich.snapshot().unwrap();
+            assert!(
+                owner.status.get().contains("自动格式未执行"),
+                "{}",
+                owner.status.get()
+            );
+            assert_eq!(typed.rope, live.rope);
+            assert_eq!(live.revision, typed.revision);
+            assert_eq!(live.selections.ranges, [(4, 1)]);
+            assert_eq!(owner.epoch.get(), live.view_epoch);
+            assert_eq!(owner.projection.borrow().source, typed.rope.to_string());
+            let state = owner.session.state();
+            assert_eq!(state.doc().child(1).text_content(), "# ");
+            assert_eq!(
+                (state.selection().anchor(), state.selection().head()),
+                (5, 2)
+            );
+            assert_eq!(md08_depth(&source), history);
+        });
+    }
+
+    #[test]
     fn an_edit_between_typed_input_and_automatic_format_rebuilds_from_the_latest_store() {
         run(|| {
             let source = NativeView::fixture("# 首段\r\n\r\n");
