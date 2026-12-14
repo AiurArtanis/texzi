@@ -56,6 +56,7 @@ const RETAINED_EDITOR_ERROR: &str = "Retained editor fixture failed: ";
 
 thread_local! {
     static SHORT_COPY_SAMPLE: Cell<bool> = const { Cell::new(false) };
+    static SWITCH_WRAP: Cell<Option<bool>> = const { Cell::new(None) };
     static TAB_RECTANGLE: Cell<Option<TabCase>> = const { Cell::new(None) };
     static SEAM_RECTANGLE: Cell<bool> = const { Cell::new(false) };
     static WRAPPED_RECTANGLE: Cell<bool> = const { Cell::new(false) };
@@ -75,7 +76,13 @@ fn SourceRectangleFixture() -> impl IntoElement {
     let wrapped = WRAPPED_RECTANGLE.take();
     let seam = SEAM_RECTANGLE.take();
     let tab = TAB_RECTANGLE.take();
-    let text = if let Some(case) = tab {
+    let switching = SWITCH_WRAP.take().is_some();
+    let text = if switching {
+        provide_context(nsh_base::editor::EditorTextAdvance(|_, text| {
+            px(10. * text.chars().count() as f32)
+        }));
+        "abcdefghij\n".repeat(48)
+    } else if let Some(case) = tab {
         provide_context(nsh_base::editor::EditorTextAdvance(|_, text| {
             px(tab_run_width(text))
         }));
@@ -125,6 +132,17 @@ fn SourceRectangleFixture() -> impl IntoElement {
                 .into(),
         );
     }
+    let switch = switching.then(|| {
+        let shell = super::Shell::new();
+        shell.add(source.clone(), None);
+        let doc = shell.current().unwrap();
+        doc.gate.source_mounted();
+        doc.wrap.set(Some(false));
+        let owner = Owner::current();
+        let keys = shell.clone();
+        bind_shell_shortcuts(Rc::new(move |id| owner.run(|| keys.run(id))));
+        (shell, doc)
+    });
     let mut marks = Vec::new();
     if tab == Some(TabCase::Wide) {
         use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
@@ -140,7 +158,11 @@ fn SourceRectangleFixture() -> impl IntoElement {
         .decorations(marks)
         .styles(styles)
         .middle_button_rectangle(true)
-        .soft_wrap(wrapped)
+        .soft_wrap(move || {
+            switch
+                .as_ref()
+                .map_or(wrapped, |(shell, doc)| shell.source_wrap(doc))
+        })
         .component_ref(&reference)
         .font_family(Some(SharedString::from("monospace")))
         .font_size(px(16.0))
@@ -152,6 +174,18 @@ fn SourceRectangleFixture() -> impl IntoElement {
 
 #[test]
 fn mounted_source_rectangle_tracks_store_epochs_and_scrolls_both_axes_until_release() {
+    rectangle_gesture(None, None);
+}
+
+#[test]
+fn new_middle_drag_uses_new_anchor_after_alt_z_replaces_rows() {
+    SWITCH_WRAP.set(Some(false));
+    rectangle_gesture(None, None);
+}
+
+#[test]
+fn new_middle_drag_scrolls_after_alt_z_replaces_scrolling_rows() {
+    SWITCH_WRAP.set(Some(true));
     rectangle_gesture(None, None);
 }
 
@@ -359,6 +393,7 @@ fn rectangle_session(
         cut_case,
         Some(CutCase::TwoCuts | CutCase::CopyAfterCut | CutCase::FailedCopy)
     );
+    let switching = SWITCH_WRAP.get();
     let tab_case = TAB_RECTANGLE.get();
     SHORT_COPY_SAMPLE.set(short);
     SEAM_RECTANGLE.set(seam.is_some());
@@ -380,6 +415,7 @@ fn rectangle_session(
     }
     core.mount_root(&Root::new::<SourceRectangleFixture>(|| ()));
 
+    let removed = RefCell::new(BTreeSet::new());
     let document_rows = RefCell::new(BTreeSet::new());
     let mut rows = None;
     let mut input = None;
@@ -429,6 +465,7 @@ fn rectangle_session(
                             fills.borrow_mut().insert(id);
                         }
                         MountItem::Remove { id } | MountItem::Delete { id } => {
+                            removed.borrow_mut().insert(id);
                             runs.borrow_mut().remove(&id);
                             labels.borrow_mut().remove(&id);
                             fills.borrow_mut().remove(&id);
@@ -523,6 +560,127 @@ fn rectangle_session(
             &EventPayload::Map(vec![("written", PayloadValue::Bool(written))]),
         );
     };
+    if let Some(scrolling) = switching {
+        assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
+        settle(&mut core);
+        native(&mut core, "texziRectangleBegin", 1., 1.);
+        native(
+            &mut core,
+            "texziRectangleMove",
+            21.,
+            if scrolling { 145. } else { 25. },
+        );
+        let offset = |core: &mut Core<ApproxTextEngine>| {
+            let reference = reference.clone();
+            super::reading_column_tests::inspect(core, move || {
+                reference
+                    .api::<nsh_base::editor::EditorApi>()
+                    .unwrap()
+                    .scroll_offset()
+                    .y
+                    .0
+            })
+        };
+        let keys = settle(&mut core).3.unwrap();
+        if scrolling {
+            clock.advance_to(now() + Duration::from_millis(16));
+            let first = settle(&mut core).1;
+            let y = offset(&mut core);
+            eprintln!("old scroll={first:?} editor_y={y}");
+            assert!(y > 0. && first.iter().any(|(_, dy)| dy.0 == y));
+        }
+        let old = source.snapshot().unwrap();
+        assert!(old.rectangular);
+        assert_eq!(old.selections.ranges[0], (0, 2));
+        // Win32 drops the detached native drag without sending the old rows an End.
+        press(&mut core, &keys, "alt+z");
+        let next = settle(&mut core).0.unwrap();
+        let page = core.measure(next).unwrap().page;
+        let switched = source.snapshot().unwrap();
+        eprintln!(
+            "rows={rows:?}->{next:?} page={origin:?}->{page:?} removed={} before={:?} after={:?}",
+            removed.borrow().contains(&rows),
+            old.selections,
+            switched.selections
+        );
+        assert_ne!(rows, next);
+        assert!(removed.borrow().contains(&rows));
+        assert_eq!(old.selections, switched.selections);
+        assert!(switched.rectangular);
+        assert_eq!(switched.rope, before.rope);
+        let baseline = offset(&mut core);
+        clock.advance_to(now() + Duration::from_millis(16));
+        let idle = settle(&mut core).1;
+        eprintln!("replacement baseline={baseline} idle={idle:?}");
+        assert!(idle.is_empty());
+        assert_eq!(offset(&mut core), baseline);
+        let send = |core: &mut Core<ApproxTextEngine>, name: &str, x: f32, y: f32| {
+            let current = offset(core);
+            assert!(core.component_event(
+                next,
+                EventKind::NativeEvent,
+                &EventPayload::Native {
+                    name: name.into(),
+                    data: serde_json::json!([x, y + current, page.x.0 + x, origin.y.0 + y]),
+                }
+            ));
+        };
+        send(&mut core, "texziRectangleBegin", 31., 25.);
+        // An interior Move stops autoscroll. In the scrolling arm go
+        // straight to the edge so it cannot mask a stale timer handle.
+        if !scrolling {
+            send(&mut core, "texziRectangleMove", 61., 49.);
+            settle(&mut core);
+        }
+        let fresh = source.snapshot().unwrap();
+        send(&mut core, "texziRectangleMove", 61., 145.);
+        settle(&mut core);
+        clock.advance_to(now() + Duration::from_millis(16));
+        let scrolls = settle(&mut core).1;
+        let advanced = offset(&mut core);
+        send(&mut core, "texziRectangleEnd", 61., 145.);
+        settle(&mut core);
+        let released = source.snapshot().unwrap();
+        clock.advance_to(now() + Duration::from_millis(16));
+        let stopped = settle(&mut core).1;
+        eprintln!(
+            "new gesture={:?} scrolls={scrolls:?} end={:?} stopped={stopped:?}",
+            fresh.selections, released.selections
+        );
+        assert_eq!(released.revision, before.revision);
+        assert_eq!(released.rope, before.rope);
+        assert_eq!(released.selections, source.snapshot().unwrap().selections);
+        assert!(stopped.is_empty());
+        if !scrolling {
+            assert!(fresh.rectangular);
+            assert_eq!(fresh.selections.ranges, [(14, 17), (25, 28)]);
+            assert_eq!(fresh.selections.primary, 1);
+        }
+        assert!(advanced > baseline && scrolls.iter().any(|(_, y)| y.0 == advanced));
+        assert_eq!(offset(&mut core), advanced);
+        assert_eq!(released.selections.ranges[0].0 % 11, 3);
+        if !scrolling {
+            // A capture loss on the live node has its own cancellation path.
+            send(&mut core, "texziRectangleBegin", 11., 1.);
+            send(&mut core, "texziRectangleMove", 41., 145.);
+            settle(&mut core);
+            let cancelled = source.snapshot().unwrap();
+            assert_ne!(cancelled.selections, released.selections);
+            assert!(core.component_event(
+                next,
+                EventKind::NativeEvent,
+                &EventPayload::Native {
+                    name: "texziRectangleCancel".into(),
+                    data: serde_json::Value::Null,
+                }
+            ));
+            settle(&mut core);
+            clock.advance_to(now() + Duration::from_millis(16));
+            assert!(settle(&mut core).1.is_empty());
+            assert_eq!(source.snapshot().unwrap().selections, cancelled.selections);
+        }
+        return;
+    }
     if let Some(case) = tab_case {
         // Observe the actual inline attachments. The displayed character
         // advances come from the fixture, independent of the hit geometry.
