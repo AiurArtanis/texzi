@@ -354,9 +354,24 @@ fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
             assert_eq!(start, bounds(&core, control));
             for (label, want) in [("切换到富文本", true), ("切换到纯文本", false)] {
                 m.press(&mut core, label);
-                for _ in 0..6 {
+                // Rich projection runs on the blocking pool. Pump until that request settles.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
                     core.run_frame(std::time::Instant::now());
                     m.pump(&mut core);
+                    let state = inspect(&mut core, |s| {
+                        let doc = s.current().unwrap();
+                        (doc.pending_mode.get(), doc.displayed_rich())
+                    });
+                    if state.0.is_none() {
+                        eprintln!("{label} settled {state:?}");
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "{label} still waiting: {state:?}"
+                    );
+                    std::thread::yield_now();
                 }
                 assert!(
                     inspect(&mut core, move |s| {

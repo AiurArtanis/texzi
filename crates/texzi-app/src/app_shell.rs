@@ -4835,7 +4835,12 @@ fn document_path_row(shell: Rc<Shell>, doc: Rc<Document>) -> impl IntoElement {
         )
         .child(when(
             move || can_show_mode_button(&mode) && !mode.displayed_rich(),
-            || view().w(px(mode_switch::WIDTH)).flex_shrink_0(),
+            || {
+                view()
+                    .test_id("texzi.path.mode-slot")
+                    .w(px(mode_switch::WIDTH))
+                    .flex_shrink_0()
+            },
         ))
         .child(workbench_chrome::omnibar_split_control(shell))
 }
