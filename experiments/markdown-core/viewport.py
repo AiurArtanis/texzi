@@ -14,7 +14,7 @@ import time
 
 
 TEST = "rich_thumb_tests::viewport::measure_viewport"
-SAMPLES = (("mixed", 100_000), ("prose", 1_000_000), ("structured", 1_000_000))
+SAMPLES = (("mixed", 100_000), ("prose", 1_000_000), ("structured", 1_000_000), ("long", 1_000_000))
 PHASES = ("head", "to_tail", "tail", "to_head", "return")
 
 
@@ -60,11 +60,25 @@ def run(probe, arm, shape, size, repeat, out):
     assert proc.returncode == 0 and f"test {TEST} ... ok".encode() in stdout, err
     assert b"test result: ok. 1 passed; 0 failed;" in stdout and len(rows) == 1, err
     result = rows[0]
-    assert (result["shape"], result["bytes"]) == (shape, size) and result["blocks"] > 300, err
-    assert [s["phase"] for s in samples] == list(PHASES), err
+    assert (result["shape"], result["bytes"]) == (shape, size), err
     assert [m["fraction"] for m in result["moves"]] == [1.0, 0.0], err
-    assert result["moves"][0]["ticket"] != result["moves"][1]["ticket"], err
-    for sample, ends in zip(samples, [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0)], strict=True):
+    if shape == "long":
+        assert result["blocks"] == 1 and result["receiver"] is None, err
+        assert [s["phase"] for s in samples] == ["head", "tail", "return"], err
+        assert all("ticket" not in m for m in result["moves"]), err
+        for s in samples:
+            assert s["boxes"][0] == s["boxes"][1] and all(s["intersects"]), err
+        start, end, back = [s["boxes"][0] for s in samples]
+        assert start == back and start[3] > samples[0]["viewport"][1], err
+        assert abs(start[1] - end[1] - result["moves"][0]["offset"]) < 0.5, err
+        assert end[1] < 0 and end[1] + end[3] <= samples[1]["viewport"][1] + 0.5, err
+        presence = [(1, 1)] * 3
+    else:
+        assert result["blocks"] > 300 and result["receiver"] is not None, err
+        assert [s["phase"] for s in samples] == list(PHASES), err
+        assert result["moves"][0]["ticket"] != result["moves"][1]["ticket"], err
+        presence = [(1, 0), (1, 1), (0, 1), (1, 1), (1, 0)]
+    for sample, ends in zip(samples, presence, strict=True):
         assert tuple(box is not None for box in sample["boxes"]) == ends, err
         if ends != (1, 1):
             assert tuple(sample["intersects"]) == ends, err

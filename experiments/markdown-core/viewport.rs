@@ -117,7 +117,10 @@ fn measure_viewport() {
         .unwrap()
         .parse()
         .unwrap();
-    assert!(matches!(shape.as_str(), "mixed" | "prose" | "structured"));
+    assert!(matches!(
+        shape.as_str(),
+        "mixed" | "prose" | "structured" | "long"
+    ));
     assert!((100_000..=20_000_000).contains(&bytes));
     let original = workload(&shape, bytes);
     let digest = format!("{:x}", Sha256::digest(original.as_bytes()));
@@ -138,18 +141,29 @@ fn measure_viewport() {
     let (source, gate) = OWNER.with(|slot| slot.take().unwrap());
     let session = gate.session();
     let blocks = session.state().doc().child_count();
-    assert!(blocks > 300, "no cross-block thumb for {blocks} blocks");
+    let single = shape == "long";
+    if single {
+        assert_eq!(blocks, 1);
+    } else {
+        assert!(blocks > 300, "no cross-block thumb for {blocks} blocks");
+    }
     let revision = source.snapshot().unwrap().revision;
     let initial = session.state().selection().clone();
     let input = m.input.unwrap();
-    let receiver = m.receiver.unwrap();
-    let outer = m.parents[&receiver];
+    let receiver = m.receiver;
+    let outer = if single {
+        assert_eq!(receiver, None);
+        assert_eq!(m.scrolls.len(), 1);
+        *m.scrolls.iter().next().unwrap()
+    } else {
+        m.parents[&receiver.expect("windowed editor")]
+    };
     assert!(m.scrolls.contains(&outer));
     m.scroll = Some(outer);
     assert!(core.component_event(input, EventKind::Focus, &EventPayload::None));
     m.flush(&mut core);
     let check = |core: &Core<ApproxTextEngine>, m: &Mounted| {
-        assert_eq!(m.receiver, Some(receiver));
+        assert_eq!(m.receiver, receiver);
         assert_eq!(m.input, Some(input));
         assert!(m.viewport.nodes.contains(&input) && core.measure(input).is_some());
         assert!(session.is_focused() && !session.composing());
@@ -169,11 +183,28 @@ fn measure_viewport() {
         });
     };
     check(&core, &m);
-    sample(&core, &m, "head", [true, false]);
-    m.event(&mut core, "thumbBegin", json!([1]));
+    sample(&core, &m, "head", [true, single]);
+    if !single {
+        m.event(&mut core, "thumbBegin", json!([1]));
+    }
     let mut moves = Vec::new();
     for (fraction, pending, phase) in [(1.0_f32, "to_tail", "tail"), (0.0, "to_head", "return")] {
         let start = Instant::now();
+        if single {
+            // The unwindowed editor has no thumb receiver. Scroll its actual
+            // outer container, then measure the same long text's page box.
+            let max = (m.content[&outer].height - m.frames[&outer].size.height).0;
+            assert!(max > 600.0);
+            let offset = fraction * max;
+            core.set_scroll_offset(outer, Point::new(px(0.0), px(offset)), 0);
+            m.flush(&mut core);
+            let apply_us = start.elapsed().as_micros();
+            assert!(m.requests.is_empty());
+            check(&core, &m);
+            sample(&core, &m, phase, [true, true]);
+            moves.push(json!({"fraction":fraction,"offset":offset,"apply_us":apply_us}));
+            continue;
+        }
         m.event(&mut core, "thumbTarget", json!([1, fraction]));
         m.flush(&mut core);
         let prepare_us = start.elapsed().as_micros();
@@ -188,7 +219,7 @@ fn measure_viewport() {
         let [(node, 1, ticket, requested)] = m.requests[..] else {
             panic!("expected one fenced request: {:?}", m.requests)
         };
-        assert_eq!((node, requested), (receiver, fraction));
+        assert_eq!((Some(node), requested), (receiver, fraction));
         m.requests.clear();
         let max = (m.content[&outer].height - m.frames[&outer].size.height).0;
         assert!(max > 600.0);
