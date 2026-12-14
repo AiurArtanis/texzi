@@ -10,10 +10,19 @@ use std::{cell::Cell, path::Path, rc::Rc, sync::atomic::AtomicBool};
 use texzi_document::files::paged::FileSource;
 
 pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
+    let second_active = shell.second_active;
     let (shell, document) = (Rc::downgrade(shell), Rc::downgrade(document));
     let latest = Rc::new(Cell::new(0_u64));
     let retired = latest.clone();
     cleanup(move || retired.set(retired.get().wrapping_add(1)));
+    // Both panes can stay mounted across Ctrl+2, Ctrl+1. Retire on departure
+    // even if the native focus callbacks have not arrived yet.
+    let group_request = latest.clone();
+    effect(move || {
+        if second_active.get() != second {
+            group_request.set(group_request.get().wrapping_add(1));
+        }
+    });
     effect(move || {
         let Some(document) = document.upgrade() else {
             return;
@@ -28,6 +37,7 @@ pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
         let generation = latest.get().wrapping_add(1);
         latest.set(generation);
         let latest = latest.clone();
+        let focus_epoch = window.goto_line.focus_epoch();
         // Consuming the request reruns this effect. The window owns the
         // dispatch so the effect's cleanup cannot cancel its own request.
         window.owner.run(|| {
@@ -35,6 +45,7 @@ pub(super) fn bind(shell: &Rc<Shell>, document: &Rc<Document>, second: bool) {
                 let Some(shell) = shell.upgrade() else { return };
                 let current = || {
                     latest.get() == generation
+                        && shell.goto_line.focus_epoch() == focus_epoch
                         && active(&shell, &document, second)
                         && document.gate.accepts_wiki_activation(&activation)
                 };
