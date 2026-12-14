@@ -56,6 +56,7 @@ fn TabScrollWorkbench() -> impl IntoElement {
 
 #[derive(Default)]
 struct Mounts {
+    keys: Option<std::sync::Arc<nsh_core::keymap::Keymap>>,
     ids: BTreeMap<NodeId, String>,
     apply_initial: bool,
     labels: BTreeMap<NodeId, String>,
@@ -73,6 +74,7 @@ impl Mounts {
             if let Some(batch) = core.commit() {
                 for item in batch.items {
                     match item {
+                        MountItem::Keymap(keys) => self.keys = Some(keys),
                         MountItem::ViewProps { id, props } => {
                             if let Some(name) = props.test_id {
                                 self.ids.insert(id, name.to_string());

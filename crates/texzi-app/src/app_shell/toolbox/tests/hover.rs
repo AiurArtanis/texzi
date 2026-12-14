@@ -421,6 +421,8 @@ fn workbench_hints_require_a_visible_neighbour_and_cancel_on_leave() {
         (Some("甲"), 139, None),
         (Some("甲"), 1, Some("甲")),
         (None, 100, None),
+        (Some("甲"), 140, None),
+        (None, 550, None),
     ] {
         hover(target, &labels, &mut core);
         pump(0, &mut labels, &mut core);
@@ -433,4 +435,47 @@ fn workbench_hints_require_a_visible_neighbour_and_cancel_on_leave() {
             );
         }
     }
+
+    core.set_input_modality(InputModality::Keyboard);
+    let id = labels.one("甲");
+    core.set_states(id, nsh_core::tailwind::state::FOCUSED);
+    pump(0, &mut labels, &mut core);
+    pump(219, &mut labels, &mut core);
+    assert!(!visible("甲", &labels, &core));
+    pump(1, &mut labels, &mut core);
+    assert!(visible("甲", &labels, &core));
+    let esc = nsh_core::keymap::Keystroke::parse_with("escape", false).unwrap();
+    let command = labels
+        .keys
+        .as_ref()
+        .unwrap()
+        .find(esc, false, false)
+        .fired()
+        .expect("open tooltip installs Escape");
+    assert!(core.component_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(nsh_core::PayloadValue::Number(command as f64))
+    ));
+    pump(0, &mut labels, &mut core);
+    assert!(!visible("甲", &labels, &core));
+    core.set_states(id, 0);
+    core.set_input_modality(InputModality::Pointer);
+    core.set_environment(Environment {
+        os: Os::Windows,
+        idiom: Idiom::Desktop,
+        window: client,
+        reduce_motion: true,
+        ..Default::default()
+    });
+    pump(0, &mut labels, &mut core);
+    hover(Some("乙"), &labels, &mut core);
+    pump(0, &mut labels, &mut core);
+    pump(259, &mut labels, &mut core);
+    assert!(!visible("乙", &labels, &core));
+    pump(1, &mut labels, &mut core);
+    assert!(visible("乙", &labels, &core));
+    hover(None, &labels, &mut core);
+    pump(0, &mut labels, &mut core);
+    assert!(!visible("乙", &labels, &core));
 }

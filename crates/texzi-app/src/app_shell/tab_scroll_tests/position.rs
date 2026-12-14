@@ -357,7 +357,42 @@ fn mode_picker_expands_at_the_same_right_edge_in_both_layouts() {
             m.pump(&mut core);
             assert_eq!(start, bounds(&core, control));
             for (label, want) in [("切换到富文本", true), ("切换到纯文本", false)] {
-                m.press(&mut core, label);
+                if width == 960. {
+                    let (active, key) = if want {
+                        ("纯文本模式", "left")
+                    } else {
+                        ("富文本模式", "right")
+                    };
+                    let node = *m
+                        .labels
+                        .iter()
+                        .find(|(_, name)| name.as_str() == active)
+                        .expect("checked mode")
+                        .0;
+                    core.set_input_modality(nsh_core::platform::InputModality::Keyboard);
+                    core.set_states(node, nsh_core::tailwind::state::FOCUSED);
+                    core.component_event(node, EventKind::Focus, &EventPayload::None);
+                    m.pump(&mut core);
+                    assert_eq!(bounds(&core, control).2, 158., "focus within");
+                    let stroke = nsh_core::keymap::Keystroke::parse_with(key, false).unwrap();
+                    let command = m
+                        .keys
+                        .as_ref()
+                        .unwrap()
+                        .find(stroke, false, false)
+                        .fired()
+                        .expect("arrow in radio group");
+                    assert!(core.component_event(
+                        nsh_core::ROOT_ID,
+                        EventKind::KeyCommand,
+                        &EventPayload::Value(PayloadValue::Number(command as f64))
+                    ));
+                    core.set_states(node, 0);
+                    core.component_event(node, EventKind::Blur, &EventPayload::None);
+                    m.pump(&mut core);
+                } else {
+                    m.press(&mut core, label);
+                }
                 // Rich projection runs on the blocking pool. Pump until that request settles.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 loop {

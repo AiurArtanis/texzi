@@ -17,10 +17,16 @@ pub(super) enum Group {
     Toolbox,
 }
 #[derive(Clone, Copy)]
-struct Warm(Stored<Option<(Group, Instant)>>);
+struct Warm {
+    last: Stored<Option<(Group, u64, Instant)>>,
+    next: Stored<u64>,
+}
 
 pub(super) fn install() {
-    provide_context(Warm(stored(None)));
+    provide_context(Warm {
+        last: stored(None),
+        next: stored(0),
+    });
 }
 
 fn wait(
@@ -101,6 +107,11 @@ where
 {
     let motion = crate::origami_icons::hover_duration(glyph);
     let warm = use_context::<Warm>();
+    let item = warm.map_or(0, |w| {
+        let id = w.next.get().wrapping_add(1);
+        w.next.replace(id);
+        id
+    });
     let enabled = computed(enabled);
     let epoch = stored(0_u64);
     let mounted = signal(false);
@@ -138,8 +149,9 @@ where
                 return;
             }
             let last = warm
-                .and_then(|w| w.0.get())
-                .map(|(g, at)| (g, now().saturating_duration_since(at)));
+                .and_then(|w| w.last.get())
+                .filter(|(_, previous, _)| *previous != item)
+                .map(|(g, _, at)| (g, now().saturating_duration_since(at)));
             let ms = wait(group, *reason, motion, reduce_motion(), last);
             spawn(async move {
                 timer(Duration::from_millis(ms)).await;
@@ -162,7 +174,8 @@ where
             let id = ticket();
             let shown = visible.get_untracked();
             if shown && let Some(w) = warm {
-                w.0.replace((*reason == HintReason::Pointer).then(|| (group, now())));
+                w.last
+                    .replace((*reason == HintReason::Pointer).then(|| (group, item, now())));
             }
             visible.set(false);
             if !shown || reduce_motion() || *reason == HintReason::Escape {
