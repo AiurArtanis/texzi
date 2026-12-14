@@ -142,6 +142,7 @@ pub(super) fn project(
             handle_siblings: Default::default(),
             empty_items: Default::default(),
             resources: Default::default(),
+            authored_resources: Default::default(),
             literal_footnotes: current
                 .literal_footnotes
                 .iter()

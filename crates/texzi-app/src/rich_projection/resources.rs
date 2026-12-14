@@ -20,7 +20,7 @@ enum LinkSelection {
 #[cfg(test)]
 thread_local! {
     static RESOURCE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static WIDEN_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AUTHORED_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,76 +184,110 @@ fn format_node(node: &mdast::Node) -> bool {
     )
 }
 
+// Source editing uses unmodified GFM. The resource hit index intentionally
+// uses the importer's different treatment of bare URLs. Keep only byte ranges
+// and resource records, so a property form need not retain a second full AST.
+pub(super) struct AuthoredResources {
+    targets: Vec<ResourceTarget>,
+    definitions: Vec<(String, Option<Range<usize>>)>,
+    marks: Vec<AuthoredMark>,
+}
+
+struct AuthoredMark {
+    outer: Option<Range<usize>>,
+    first: Option<usize>,
+    last: Option<usize>,
+}
+
+impl AuthoredResources {
+    fn parse(source: &str) -> Result<Self, String> {
+        #[cfg(test)]
+        AUTHORED_PARSES.set(AUTHORED_PARSES.get() + 1);
+        let tree = markdown::to_mdast(source, &parse_options()).map_err(message)?;
+        let mut defs = Vec::new();
+        definitions(&tree, &mut defs);
+        let mut all = Vec::new();
+        targets(&tree, &defs, &mut all);
+        let definitions = defs
+            .into_iter()
+            .map(|def| {
+                (
+                    key(&def.identifier),
+                    def.position.as_ref().map(|p| p.start.offset..p.end.offset),
+                )
+            })
+            .collect();
+        let mut marks = Vec::new();
+        fn collect(node: &mdast::Node, marks: &mut Vec<AuthoredMark>) {
+            if format_node(node) {
+                let children = node.children().map(Vec::as_slice).unwrap_or_default();
+                marks.push(AuthoredMark {
+                    outer: node.position().map(|p| p.start.offset..p.end.offset),
+                    first: children
+                        .first()
+                        .and_then(mdast::Node::position)
+                        .map(|p| p.start.offset),
+                    last: children
+                        .last()
+                        .and_then(mdast::Node::position)
+                        .map(|p| p.end.offset),
+                });
+            }
+            if let Some(children) = node.children() {
+                for child in children {
+                    collect(child, marks);
+                }
+            }
+        }
+        collect(&tree, &mut marks);
+        Ok(Self {
+            targets: all,
+            definitions,
+            marks,
+        })
+    }
+}
+
 // Preserve the original selected bytes, including escapes/entities and mark
 // spelling. Fully selected emphasis delimiters belong inside the new link.
 // A range that crosses only one edge of an emphasis splits that same spelling
 // at the edge; complete tree equality below proves that no formatting moved.
 fn link_edges(p: &Projection, range: &Range<usize>) -> Result<(String, String, String), String> {
-    fn walk(
-        node: &mdast::Node,
-        raw: &str,
-        range: &Range<usize>,
-        start: &mut Vec<(String, String)>,
-        end: &mut Vec<(String, String)>,
-    ) -> Result<(), String> {
-        if format_node(node) {
-            let position = node.position().ok_or("格式范围缺少源码位置")?;
-            let a = position.start.offset;
-            let z = position.end.offset;
-            let at_start = a < range.start && range.start < z;
-            let at_end = a < range.end && range.end < z;
-            if at_start != at_end {
-                let children = node.children().ok_or("格式内容缺少源码位置")?;
-                let first = children
-                    .first()
-                    .and_then(mdast::Node::position)
-                    .ok_or("格式起点不能映射")?;
-                let last = children
-                    .last()
-                    .and_then(mdast::Node::position)
-                    .ok_or("格式终点不能映射")?;
-                let open = raw.get(a..first.start.offset).ok_or("格式起点不能映射")?;
-                let close = raw.get(last.end.offset..z).ok_or("格式终点不能映射")?;
-                if open.is_empty()
-                    || close.is_empty()
-                    || !open
-                        .bytes()
-                        .chain(close.bytes())
-                        .all(|b| matches!(b, b'*' | b'_' | b'~'))
-                {
-                    return Err("此格式边界请在源码中插入链接".into());
-                }
-                if at_start {
-                    start.push((open.into(), close.into()));
-                } else {
-                    end.push((open.into(), close.into()));
-                }
-            }
-        }
-        if let Some(children) = node.children() {
-            for child in children {
-                walk(child, raw, range, start, end)?;
-            }
-        }
-        Ok(())
-    }
-    let tree = markdown::to_mdast(&p.source, &parse_options()).map_err(message)?;
     let (mut start, mut end) = (Vec::new(), Vec::new());
-    walk(&tree, &p.source, range, &mut start, &mut end)?;
+    for mark in &p.authored_resource_index()?.marks {
+        let outer = mark.outer.as_ref().ok_or("格式范围缺少源码位置")?;
+        let a = outer.start;
+        let z = outer.end;
+        let at_start = a < range.start && range.start < z;
+        let at_end = a < range.end && range.end < z;
+        if at_start != at_end {
+            let first = mark.first.ok_or("格式起点不能映射")?;
+            let last = mark.last.ok_or("格式终点不能映射")?;
+            let open = p.source.get(a..first).ok_or("格式起点不能映射")?;
+            let close = p.source.get(last..z).ok_or("格式终点不能映射")?;
+            if open.is_empty()
+                || close.is_empty()
+                || !open
+                    .bytes()
+                    .chain(close.bytes())
+                    .all(|b| matches!(b, b'*' | b'_' | b'~'))
+            {
+                return Err("此格式边界请在源码中插入链接".into());
+            }
+            if at_start {
+                start.push((open, close));
+            } else {
+                end.push((open, close));
+            }
+        }
+    }
     let prefix = format!(
         "{}[{}",
-        start.iter().rev().map(|v| v.1.as_str()).collect::<String>(),
-        start.iter().map(|v| v.0.as_str()).collect::<String>()
+        start.iter().rev().map(|v| v.1).collect::<String>(),
+        start.iter().map(|v| v.0).collect::<String>()
     );
-    let suffix = format!(
-        "{}]",
-        end.iter().rev().map(|v| v.1.as_str()).collect::<String>()
-    );
-    Ok((
-        prefix,
-        suffix,
-        end.iter().map(|v| v.0.as_str()).collect::<String>(),
-    ))
+    let suffix = format!("{}]", end.iter().rev().map(|v| v.1).collect::<String>());
+    Ok((prefix, suffix, end.iter().map(|v| v.0).collect::<String>()))
 }
 
 fn creation_transaction(
@@ -394,16 +428,13 @@ fn edits(
     {
         return Err("地址不能为空，地址和属性须为单行文字".into());
     }
-    let tree = markdown::to_mdast(&p.source, &parse_options()).map_err(message)?;
-    let mut defs = Vec::new();
-    definitions(&tree, &mut defs);
-    let mut all = Vec::new();
-    targets(&tree, &defs, &mut all);
-    let actual = all
-        .into_iter()
+    let index = p.authored_resource_index()?;
+    let actual = index
+        .targets
+        .iter()
         .find(|a| a.source == wanted.source && a.kind == wanted.kind)
         .ok_or("该链接或图片已变化，请重新打开属性")?;
-    if actual != *wanted {
+    if actual != wanted {
         return Err("该链接或图片已变化，请重新打开属性".into());
     }
     if actual.values == *values {
@@ -431,12 +462,13 @@ fn edits(
     let mut changes = Vec::new();
     if let Some(id) = &actual.reference {
         if actual.values.url != values.url || actual.values.title != values.title {
-            let definition = defs
+            let id = key(id);
+            let (_, span) = index
+                .definitions
                 .iter()
-                .find(|d| key(&d.identifier) == key(id))
+                .find(|(name, _)| *name == id)
                 .ok_or("引用定义已不存在")?;
-            let position = definition.position.as_ref().ok_or("引用定义缺少源范围")?;
-            let span = position.start.offset..position.end.offset;
+            let span = span.clone().ok_or("引用定义缺少源范围")?;
             let original = &p.source[span.clone()];
             let end = bracket_end(original, 1).ok_or("引用定义前缀不能映射")?;
             if original.as_bytes().get(end + 1) != Some(&b':') {
@@ -489,9 +521,16 @@ fn edits(
 }
 
 impl Projection {
+    fn authored_resource_index(&self) -> Result<&AuthoredResources, String> {
+        self.authored_resources
+            .get_or_init(|| AuthoredResources::parse(&self.source))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     #[cfg(test)]
     pub(crate) fn link_parse_counts() -> (usize, usize) {
-        (RESOURCE_PARSES.get(), WIDEN_PARSES.get())
+        (RESOURCE_PARSES.get(), AUTHORED_PARSES.get())
     }
 
     fn new_link_source_range(
@@ -585,43 +624,31 @@ impl Projection {
     fn new_link_target(&self, selection: Range<usize>) -> Result<ResourceTarget, String> {
         let (block, base, mut source) = self.new_link_source_range(&selection)?;
         if !selection.is_empty() {
-            #[cfg(test)]
-            WIDEN_PARSES.set(WIDEN_PARSES.get() + 1);
-            let tree = markdown::to_mdast(&self.source, &parse_options()).map_err(message)?;
-            fn widen(
-                node: &mdast::Node,
-                units: &[super::text_map::Unit],
-                selection: &Range<usize>,
-                base: usize,
-                range: &mut Range<usize>,
-            ) {
-                if format_node(node)
-                    && let Some(position) = node.position()
-                {
-                    let owned: Vec<_> = units
-                        .iter()
-                        .filter(|unit| {
-                            unit.source.start >= position.start.offset
-                                && unit.source.end <= position.end.offset
-                        })
-                        .collect();
-                    if !owned.is_empty()
-                        && owned.iter().all(|unit| {
-                            base + unit.rich.start >= selection.start
-                                && base + unit.rich.end <= selection.end
-                        })
-                    {
-                        range.start = range.start.min(position.start.offset);
-                        range.end = range.end.max(position.end.offset);
-                    }
+            for outer in self
+                .authored_resource_index()?
+                .marks
+                .iter()
+                .filter_map(|m| m.outer.as_ref())
+            {
+                if outer.end <= block.source.start || outer.start >= block.source.end {
+                    continue;
                 }
-                if let Some(children) = node.children() {
-                    for child in children {
-                        widen(child, units, selection, base, range);
-                    }
+                let mut owned = block
+                    .text_map
+                    .units
+                    .iter()
+                    .filter(|unit| unit.source.start >= outer.start && unit.source.end <= outer.end)
+                    .peekable();
+                if owned.peek().is_some()
+                    && owned.all(|unit| {
+                        base + unit.rich.start >= selection.start
+                            && base + unit.rich.end <= selection.end
+                    })
+                {
+                    source.start = source.start.min(outer.start);
+                    source.end = source.end.max(outer.end);
                 }
             }
-            widen(&tree, &block.text_map.units, &selection, base, &mut source);
         }
         Ok(ResourceTarget {
             kind: ResourceKind::Link,
@@ -913,13 +940,10 @@ pub(super) fn transaction_edits(
         .as_u64()
         .and_then(|v| usize::try_from(v).ok())
         .ok_or("资源源范围无效")?;
-    let tree = markdown::to_mdast(&p.source, &parse_options()).map_err(message)?;
-    let mut defs = Vec::new();
-    definitions(&tree, &mut defs);
-    let mut all = Vec::new();
-    targets(&tree, &defs, &mut all);
-    let target = all
-        .into_iter()
+    let target = p
+        .authored_resource_index()?
+        .targets
+        .iter()
         .find(|t| t.kind == kind && t.source == (from..to))
         .ok_or("资源源范围已变化")?;
     let values = ResourceValues {
@@ -931,7 +955,7 @@ pub(super) fn transaction_edits(
         },
         alt: meta["alt"].as_str().ok_or("图片替代文本无效")?.into(),
     };
-    let changes = edits(p, &target, &values)?;
+    let changes = edits(p, target, &values)?;
     let mut raw = p.source.clone();
     for (range, text) in changes.iter().rev() {
         raw.replace_range(range.clone(), text);
@@ -1098,6 +1122,40 @@ mod tests {
         assert!(
             !p.verified_resource_transaction(next.doc(), &applied)
                 .unwrap()
+        );
+    }
+
+    #[test]
+    fn resource_form_and_transaction_reuse_authored_ranges_without_importing_bare_urls() {
+        let raw =
+            "[label][keep] then https://example.org\n\n[keep]: ./old 'verbatim'\n\n__neighbour__";
+        let (p, state) = selected(raw, 2, 2);
+        let before = Projection::link_parse_counts();
+        let target = p.link_target(&state).unwrap();
+        assert_eq!(target.reference.as_deref(), Some("keep"));
+        assert_eq!(p.resource_entries().unwrap().len(), 1);
+        let mut values = target.values.clone();
+        values.url = "./new".into();
+        let tr = p.resource_transaction(&state, &target, &values).unwrap();
+        let (after, applied) = state.apply_transaction(tr).unwrap();
+        let edits = transaction_edits(&p, after.doc(), &applied)
+            .unwrap()
+            .unwrap();
+        let mut saved = raw.to_owned();
+        for (range, text) in edits.into_iter().rev() {
+            saved.replace_range(range, &text);
+        }
+        assert_eq!(
+            saved,
+            raw.replace("./old 'verbatim'", "<./new> \"verbatim\"")
+        );
+        // Raw GFM recognizes the bare URL; the actual rendered resource hit
+        // list intentionally did not. Rechecking either must not parse again.
+        assert_eq!(p.authored_resource_index().unwrap().targets.len(), 2);
+        assert_eq!(p.resource_entries().unwrap().len(), 1);
+        assert_eq!(
+            Projection::link_parse_counts(),
+            (before.0 + 1, before.1 + 1)
         );
     }
 }

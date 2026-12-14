@@ -139,6 +139,7 @@ pub struct Projection {
     handle_siblings: block_handles::HandleSiblings,
     empty_items: OnceCell<list_items::EmptyItems>,
     resources: OnceCell<Result<Vec<ResourceTarget>, String>>,
+    authored_resources: OnceCell<Result<resources::AuthoredResources, String>>,
     pub(crate) generated_spaces: GeneratedSpaces,
     pub(crate) literal_footnotes: Vec<usize>,
 }
@@ -1190,6 +1191,7 @@ impl Projection {
             handle_siblings: Default::default(),
             empty_items: Default::default(),
             resources: OnceCell::new(),
+            authored_resources: Default::default(),
             literal_footnotes,
             generated_spaces: Default::default(),
         })
