@@ -1,6 +1,7 @@
 use super::NODE;
 use nsh_base::rich_editor::{model::Node, transform::ReplaceStep};
-use std::{collections::HashMap, ops::Range};
+use std::ops::Range;
+use texzi_markdown::splice::splits_html_pair;
 
 /// The Markdown reader exposes an HTML opening tag and its closing tag as
 /// separate atoms. Re-parsing a lone closing tag therefore still succeeds.
@@ -48,65 +49,44 @@ pub(in crate::rich_projection) fn protect_html_pairs(
 }
 
 fn splits_pair(paragraph: &Node, mut pos: usize, removed: &Range<usize>) -> bool {
-    let mut openings: HashMap<String, Vec<bool>> = HashMap::new();
-    for node in paragraph.content().iter() {
+    let atoms = paragraph.content().iter().filter_map(|node| {
         let selected = removed.contains(&pos);
         pos += node.node_size();
         if node.ty().name() != NODE {
-            continue;
+            return None;
         }
-        let Some((name, closing)) = node
-            .attrs()
-            .get("source")
-            .and_then(|s| s.as_str())
-            .and_then(tag)
-        else {
-            continue;
-        };
-        if closing {
-            if let Some(open_selected) = openings.get_mut(&name).and_then(Vec::pop)
-                && open_selected != selected
-            {
-                return true;
-            }
-        } else {
-            openings.entry(name).or_default().push(selected);
-        }
-    }
-    false
+        Some((node.attrs().get("source")?.as_str()?, selected))
+    });
+    splits_html_pair(atoms)
 }
 
-// The input is already an mdast HTML token. Comments, declarations, void
-// elements and self-closing tags have no paired endpoint to protect.
-fn tag(raw: &str) -> Option<(String, bool)> {
-    let body = raw.strip_prefix('<')?.strip_suffix('>')?.trim_end();
-    let closing = body.starts_with('/');
-    let body = body.strip_prefix('/').unwrap_or(body);
-    if !body.as_bytes().first()?.is_ascii_alphabetic() || body.ends_with('/') {
-        return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rich_projection::{Projection, manager};
+    use nsh_base::rich_editor::model::Slice;
+
+    #[test]
+    fn a_closed_slice_spanning_two_cells_checks_both_endpoint_paragraphs() {
+        let editor = manager();
+        let raw = "| Left | Right |\n| --- | --- |\n| <em>x</em> | <b>y</b> |";
+        let projection = Projection::parse(editor.schema(), raw.into()).unwrap();
+        let mut atoms = Vec::new();
+        projection.doc.descendants(&mut |node, pos, _, _| {
+            if node.ty().name() == NODE {
+                atoms.push(pos);
+            }
+            true
+        });
+        let [left_open, left_close, right_open, right_close] = atoms.as_slice() else {
+            panic!("expected both actual pairs, got {atoms:?}");
+        };
+        let guard = |from, to| {
+            let step = ReplaceStep::new(from, to, Slice::empty(), false);
+            protect_html_pairs(&projection.doc, &step)
+        };
+        assert!(guard(*left_open, right_close + 1).is_ok());
+        assert!(guard(*left_close, right_close + 1).is_err());
+        assert!(guard(*left_open, right_open + 1).is_err());
     }
-    let end = body
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-        .unwrap_or(body.len());
-    let name = body[..end].to_ascii_lowercase();
-    if matches!(
-        name.as_str(),
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    ) {
-        return None;
-    }
-    Some((name, closing))
 }

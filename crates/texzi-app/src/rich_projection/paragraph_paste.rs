@@ -5,6 +5,7 @@ use super::{
 use markdown::mdast;
 use nsh_base::rich_editor::{state::TransactionOrigin, transform::ReplaceAroundStep};
 use std::ops::Range;
+use texzi_markdown::splice::{has_only_layout_between, paste_candidates};
 
 const REFUSED: &str = "跨段粘贴暂不能保留原文写法，原文未变";
 
@@ -134,14 +135,8 @@ fn splice(
     // a fully selected run, but may never take any more visible text.
     let starts = source_edges(left, from.parent_offset);
     let ends = source_edges(right, to.parent_offset);
-    let mut ranges = Vec::new();
-    for start in starts {
-        ranges.extend(ends.iter().map(|&end| start..end));
-    }
-    ranges.sort_by_key(|range| range.len());
-
     let inserted = MarkdownFormat::default().serialize_fragment(content);
-    verify_source_splice(current, next, ranges, &inserted)
+    verify_source_splice(current, next, &starts, &ends, &inserted)
         .map(Some)
         .ok_or_else(|| REFUSED.into())
 }
@@ -228,46 +223,31 @@ pub(super) fn edit_from_quote(
         return Err(REFUSED.into());
     }
     let starts = left.text_map.source_positions(from.pos - from.before(1));
-    let [start] = starts.as_slice() else {
+    if starts.len() != 1 {
         return Err(REFUSED.into());
-    };
-    let mut ends = source_edges(right, to.parent_offset);
-    ends.sort_unstable();
+    }
+    let ends = source_edges(right, to.parent_offset);
     // Use the existing quote writer for subsequent lines. The authored
     // first-line prefix is already immediately before the splice.
     let quoted = MarkdownFormat::default().serialize_fragment(&step.slice.content);
     let inserted = quoted.strip_prefix("> ").ok_or(REFUSED)?;
-    verify_source_splice(
-        current,
-        next,
-        ends.into_iter().map(|end| *start..end),
-        inserted,
-    )
-    .map(Some)
-    .ok_or_else(|| REFUSED.into())
+    verify_source_splice(current, next, &starts, &ends, inserted)
+        .map(Some)
+        .ok_or_else(|| REFUSED.into())
 }
 
 fn verify_source_splice(
     current: &Projection,
     next: &Node,
-    ranges: impl IntoIterator<Item = Range<usize>>,
+    starts: &[usize],
+    ends: &[usize],
     inserted: &str,
 ) -> Option<(SourceEdit, Projection)> {
-    for range in ranges {
-        let Some(original) = current.source.get(range.clone()) else {
-            continue;
-        };
-        let replacement = if original.contains("\r\n") {
-            inserted.replace('\n', "\r\n")
-        } else {
-            inserted.to_owned()
-        };
-        let mut raw = current.source.clone();
-        raw.replace_range(range.clone(), &replacement);
+    for (edit, raw) in paste_candidates(&current.source, starts, ends, inserted) {
         if let Ok(projected) = Projection::parse_live(next, raw)
             && &projected.doc == next
         {
-            return Some(((range, replacement), projected));
+            return Some((edit, projected));
         }
     }
     None
@@ -577,17 +557,7 @@ fn is_replaceable_source_list(node: &Node) -> bool {
 }
 
 fn has_only_paragraph_source(source: &str, blocks: &[Block]) -> bool {
-    blocks
-        .iter()
-        .all(|block| source.get(block.source.clone()).is_some())
-        && blocks.windows(2).all(|pair| {
-            source
-                .get(pair[0].source.end..pair[1].source.start)
-                .is_some_and(|gap| {
-                    gap.bytes()
-                        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-                })
-        })
+    has_only_layout_between(source, blocks.iter().map(|block| &block.source))
 }
 
 fn source_edges(block: &Block, offset: usize) -> Vec<usize> {
