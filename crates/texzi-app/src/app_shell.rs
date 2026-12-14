@@ -4766,11 +4766,9 @@ fn editor(s: Rc<Shell>, doc: Rc<Document>, second: bool) -> impl IntoElement {
                             )
                             .style_when(
                                 move || !rich_mode.get(),
-                                |v| {
-                                    v.pointer_events(PointerEvents::None)
-                                        .accessibility_elements_hidden(true)
-                                },
+                                |v| v.pointer_events(PointerEvents::None),
                             )
+                            .accessibility_elements_hidden(move || !rich_mode.get())
                             .child(rich_toolbar::toolbar(
                                 toolbar_shell.clone(),
                                 toolbar_doc.clone(),
