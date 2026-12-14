@@ -374,8 +374,7 @@ impl Projection {
                 let nearest = block
                     .text_map
                     .units
-                    .iter()
-                    .flat_map(|u| [(u.source.start, u.rich.start), (u.source.end, u.rich.end)])
+                    .endpoints()
                     .chain(
                         list_items::empty_positions(self, block)
                             .chain(table_rows::empty_positions(block, &self.source))
@@ -393,15 +392,10 @@ impl Projection {
         let mut base = 0;
         let mut nearest = None;
         for block in &self.blocks {
-            for unit in &block.text_map.units {
-                for (at, pos) in [
-                    (unit.source.start, unit.rich.start),
-                    (unit.source.end, unit.rich.end),
-                ] {
-                    let distance = at.abs_diff(byte);
-                    if nearest.is_none_or(|(best, _)| distance < best) {
-                        nearest = Some((distance, base + pos));
-                    }
+            for (at, pos) in block.text_map.units.endpoints() {
+                let distance = at.abs_diff(byte);
+                if nearest.is_none_or(|(best, _)| distance < best) {
+                    nearest = Some((distance, base + pos));
                 }
             }
             base += block.node.node_size();

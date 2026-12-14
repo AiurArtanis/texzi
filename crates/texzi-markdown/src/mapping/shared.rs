@@ -64,6 +64,17 @@ impl SharedUnits {
         self.original_start + (absolute - self.current.start)
     }
 
+    /// Each unit's start and end, as (absolute source byte, block-local UTF-16).
+    /// Preserve storage order and shared edges for nearest-position tie breaking.
+    pub fn endpoints(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.original.iter().flat_map(|unit| {
+            [
+                (self.absolute_byte(unit.source.start), unit.rich.start),
+                (self.absolute_byte(unit.source.end), unit.rich.end),
+            ]
+        })
+    }
+
     pub fn to_source(&self, split: usize, rich: usize) -> Position {
         match self.edges(split).to_source(rich) {
             Position::Exact(byte) => Position::Exact(self.absolute_byte(byte)),
@@ -165,6 +176,42 @@ impl Eq for SharedUnits {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_scan_after_cache_invalidation_preserves_order_without_materializing() {
+        let mut units = SharedUnits::from(vec![
+            Unit {
+                rich: 1..3,
+                source: 10..14,
+            },
+            Unit {
+                rich: 4..5,
+                source: 18..19,
+            },
+            Unit {
+                rich: 3..4,
+                source: 14..18,
+            },
+        ]);
+        units.shift_source_between(10, 12).unwrap();
+        let mut current = 12;
+        for next in [16, 7] {
+            assert_eq!(units[0].source.start, current);
+            assert!(units.absolute.get().is_some());
+            units.shift_source_between(current, next).unwrap();
+            assert!(units.absolute.get().is_none());
+            assert!(units.endpoints().eq([
+                (next, 1),
+                (next + 4, 3),
+                (next + 8, 4),
+                (next + 9, 5),
+                (next + 4, 3),
+                (next + 8, 4),
+            ]));
+            assert!(units.absolute.get().is_none());
+            current = next;
+        }
+    }
 
     #[test]
     fn reusing_a_follower_across_forward_and_reverse_edits_needs_no_new_units() {
